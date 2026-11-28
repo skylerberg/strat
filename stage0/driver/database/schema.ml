@@ -69,7 +69,7 @@ let tables =
       [];
     keyed_by_columns "import"
       "file INTEGER NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, module BLOB NOT NULL, \
-       PRIMARY KEY (file, position)"
+       base INTEGER NOT NULL, stop INTEGER NOT NULL, PRIMARY KEY (file, position)"
       [];
     keyed_by_id "impl"
       "definition INTEGER PRIMARY KEY, package TEXT NOT NULL, module INTEGER NOT NULL, position \

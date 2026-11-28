@@ -74,7 +74,7 @@ definition (id, package, module, path, ordinal, name, owner, kind, visibility,
             is_generic, origin, synthesized_from, container, file, position,
             base, stop, text_hash)
 syntax     (definition, tree, spans, syntax_errors)
-import     (file, name, module)
+import     (file, position, name, module, base, stop)
 impl       (definition, package, trait, type)
 law_proof  (definition, package, trait, law, type)
 ```
@@ -88,9 +88,13 @@ law_proof  (definition, package, trait, law, type)
 | The impls of a trait, or of a type | `impl` rows, by an index on each column | The impl index and its two views |
 | A definition's syntax tree, its spans, and its syntax errors | Three columns of `syntax` | One tree in the file's parsed value and a second in the namespace |
 
+An `import` row holds one `use` item of the file: the last name of the
+module, the module that Declare resolves the item to, and the item's `base`
+and `stop` in the file.
+
 No syntax tree of a whole file is stored. Parsing is cheap and pure, so the
-orchestrator parses a file's text again when it declares the file's module
-and when it checks the file's imports.
+orchestrator parses a file's text again when it declares the file's module.
+Check imports parses nothing: it reads the file's `import` rows.
 
 The built-in types and operations are `entry` rows of the intrinsic module,
 written when the standard package is added.
@@ -237,7 +241,7 @@ The orchestrator runs the stages in this order. Each row is one recipe.
 | Synthesize | Impl | The trait's methods that the impl does not write | Name lookups | A `definition` row for each method the impl inherits or derives |
 | Resolve | Definition | `Resolve.resolve`, which walks the definition once | The definition's tree; name lookups | A `resolved` row for each section, `references` edges |
 | Resolve grants | Dependency | `Interface.Grants.resolve_grant` | The capabilities the manifest grants; name lookups | `grant` |
-| Check imports | File | `Resolve.list_file_diagnostics` | The file's text; the imports that a `references` edge names; whether a `resolved` row of the file holds no value | Diagnostics |
+| Check imports | File | `Resolve.list_file_diagnostics` | The file's `import` rows; the imports that a `references` edge names; whether a `resolved` row of the file holds no value, or Parse reported a syntax error in the file, either of which hides unused imports; lookups of the imported modules and of the entries of the file's module | Diagnostics |
 | Read trait headers | Trait | `Resolve.make_trait_header` | The tree and its resolved names | `trait_header` |
 | Evaluate constants | Constant | `Interface.Constants.evaluate_constant`, which evaluates a value that calls no function from its tree | The trees and resolved names of the constants it names and of the types it builds, whose field defaults it reads | `constant_value`: the value, or that it calls a function or has no value |
 | Elaborate headers | Trait, impl, or capability | `Interface.Elaborator.elaborate_header` | The tree and resolved names; trait headers, constant values, grants | `header` |
@@ -437,6 +441,7 @@ every proof that reads the constant standing.
 | A Key tests unit records no read. Its dependencies are its item's `lowered` code and the keys of the items that the code references, and the `references` edges of Lower already hold those. | A write of an item's `lowered` code marks the item's key stale, and a key that changes marks the keys of the items whose code references the item. The stage recorded the same reads as edges, once for each member of a reference cycle, so a cycle of n items stored n² edges. In a 15,000-line program whose parser is one such cycle, they were 72,202 of 582,376 edges. |
 | A search for a root that reaches an item goes depth first, and reads one referrer of an item at a time. | A breadth-first query read every referrer of an item before any referrer of those. For a function that every module calls, that is every caller, although the first caller's own caller is a root. Removing a module of 26 functions took 4.6 s on 10,400 functions, of which 4.1 s was 83 such searches. Depth first, a search reaches a root after as many steps as the chain to it is long. A search that finds no root still visits every item that reaches its target. |
 | A unit that reads an interface with its signature check records one edge, to the definition's checked interface. A write of the interface's value, and a write of the signature check, each mark the readers of that target. | The read recorded one edge to the interface and another to the signature check. These pairs were a third of the edges of a 15,000-line program: with one target its 853,105 edges are 582,376. The stages up to Check signatures read an interface before it is checked, and keep the interface as their target, so a signature check that fails does not mark them. |
+| An `import` row holds the span of its `use` item, and Check imports reads the rows and parses nothing. Declare marks the file's Check imports unit stale when it rewrites the rows, and marks the readers of a definition's imports only when an import's name or module changes. | Check imports parsed each file a third time, after Parse and Declare, only to place its diagnostics, and resolved each import again although Declare stores the resolution. Resolve reads no span, so a line added above the `use` items resolves no definition again. |
 | A lookup's statement has an index on every column that it filters by. | A statement that filters a package's definitions by member name with an index on the package alone reads the whole package each time it runs. The count of statements does not show it. |
 | A fact holds everything that its reader needs to use it. `type_facts` holds the type's generic parameters beside the conditions written over them. | A reader that must fetch a second fact to interpret the first makes every question cost both reads. Deciding whether a type is plain read the type's facts and then its whole interface for the parameters' names, at every operand of every body. |
 | A reader finds the interface of a top-level definition, an impl, a test, or a law proof by the key that its path determines, and reads no declaration first. | An absent row whose unit is not stale means that the path is not declared, and a first write or a removal of the interface marks its readers. The declaration read cost one statement and one edge at every mention of a definition. |

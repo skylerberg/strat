@@ -6,9 +6,11 @@ type declared_definition = {
   item : Syntax.definition Syntax.item;
 }
 
+type import = { name : string; module_ : Path.module_; base : int; stop : int }
+
 type module_declarations = {
   definitions : declared_definition list;
-  imports : (Path.file * (string * Path.module_) list) list;
+  imports : (Path.file * import list) list;
   impls : ((Path.t * Path.t) * Path.t) list;
   law_proofs : (Names.law_proof_name * Names.key) list;
 }

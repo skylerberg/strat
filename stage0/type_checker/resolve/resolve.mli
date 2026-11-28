@@ -84,8 +84,8 @@ val resolve :
 
 val list_file_diagnostics :
   Names.lookups ->
-  Path.file ->
-  Syntax.file ->
+  Path.module_ ->
+  Namespace.import list ->
   used:string list option ->
   Catalog.Resolve.import list
 

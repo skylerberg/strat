@@ -57,6 +57,17 @@ let encode_entry ~source ~(module_ : Path.module_) ~file_name position (entry : 
     is_generic = entry.generic;
   }
 
+let encode_import (import : Resolve.Namespace.import) : Store.import =
+  {
+    name = import.name;
+    module_ = Ids.encode import.module_;
+    base = import.base;
+    stop = import.stop;
+  }
+
+let decode_import (row : Store.import) : Resolve.Namespace.import =
+  { name = row.name; module_ = Marshal.from_string row.module_ 0; base = row.base; stop = row.stop }
+
 let written_origin = 0
 let derived_impl_origin = 1
 let inherited_method_origin = 2
@@ -156,7 +167,9 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
             match (require key (Store.find_placement store schema ~id)).file with
             | Some file ->
                 List.map
-                  (fun (name, module_) -> (name, (Marshal.from_string module_ 0 : Path.module_)))
+                  (fun row ->
+                    let import = decode_import row in
+                    (import.name, import.module_))
                   (Store.list_imports store schema ~file)
             | None -> []));
     module_exists =
@@ -356,6 +369,7 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
 
 type written = {
   changes : change list;
+  files_with_changed_imports : int list;
   added : Store.definition list;
   removed : Store.definition list;
 }
@@ -570,19 +584,23 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
           Store.replace_definition store row;
           Store.replace_syntax store ~definition:row.id syntax)
     rows;
+  let files_with_changed_imports = ref [] in
+  let list_named_modules imports =
+    List.map (fun (import : Store.import) -> (import.name, import.module_)) imports
+  in
   List.iter2
     (fun ((file : Path.file), _) before ->
+      let file_id = Ids.of_file file in
       let after =
-        List.map
-          (fun (name, imported) -> (name, Ids.encode (imported : Path.module_)))
-          (Option.value ~default:[] (List.assoc_opt file declarations.imports))
+        List.map encode_import (Option.value ~default:[] (List.assoc_opt file declarations.imports))
       in
       if before <> after then begin
-        Store.replace_imports store ~file:(Ids.of_file file) after;
-        List.iter
-          (fun (row : Store.definition) ->
-            if row.file = Some (Ids.of_file file) then add Imports row.id "")
-          (rows_before @ List.map fst rows)
+        Store.replace_imports store ~file:file_id after;
+        files_with_changed_imports := file_id :: !files_with_changed_imports;
+        if list_named_modules before <> list_named_modules after then
+          List.iter
+            (fun (row : Store.definition) -> if row.file = Some file_id then add Imports row.id "")
+            (rows_before @ List.map fst rows)
       end)
     files imports_before;
   let identify_impl (impl : Store.impl) =
@@ -678,6 +696,7 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
   in
   {
     changes = !changes;
+    files_with_changed_imports = !files_with_changed_imports;
     added =
       List.filter_map
         (fun ((row : Store.definition), _) ->

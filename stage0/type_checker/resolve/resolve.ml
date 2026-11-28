@@ -182,41 +182,25 @@ let resolve (lookups : Names.lookups) (key : Names.key) =
         else None ))
     sections
 
-let list_file_diagnostics (lookups : Names.lookups) (path : Path.file) (file : Syntax.file)
-    ~(used : string list option) =
-  let module_ = path.module_ in
-  let has_syntax_error (item : Syntax.definition Syntax.item) =
-    match item.value.kind with
-    | Definition_error _ -> true
-    | _ -> item.positions.syntax_errors <> []
-  in
-  let used =
-    if
-      List.exists
-        (fun (top_level : Syntax.top_level) ->
-          has_syntax_error top_level.definition || List.exists has_syntax_error top_level.methods)
-        file.definitions
-    then None
-    else used
-  in
+let list_file_diagnostics (lookups : Names.lookups) (module_ : Path.module_)
+    (imports : Namespace.import list) ~(used : string list option) =
   let diagnostics = ref [] in
   let report (import : Catalog.Resolve.import) = diagnostics := import :: !diagnostics in
   ignore
     (List.fold_left
-       (fun seen (item : Syntax.path Syntax.item) ->
-         let span = Source.make_span item.base item.stop in
-         let used_module = Names.resolve_used_module lookups ~from:module_ item.value in
-         let last = Names.Scope.extract_last_name used_module in
-         if Names.Scope.is_restricted_module ~from:module_ used_module then
+       (fun seen (import : Namespace.import) ->
+         let span = Source.make_span import.base import.stop and last = import.name in
+         if Names.Scope.is_restricted_module ~from:module_ import.module_ then
            report (Intrinsic_module { item = span })
-         else if not (Names.is_visible_module lookups ~from:module_ used_module) then
+         else if not (Names.is_visible_module lookups ~from:module_ import.module_) then
            report
              (Missing_module
                 {
                   item = span;
-                  module_ = used_module;
+                  module_ = import.module_;
                   path_start =
-                    (if Names.is_visible_package lookups ~from:module_ used_module.package then None
+                    (if Names.is_visible_package lookups ~from:module_ import.module_.package then
+                       None
                      else Some module_);
                 })
          else if List.mem last seen then report (Imported_twice { item = span; last })
@@ -228,11 +212,11 @@ let list_file_diagnostics (lookups : Names.lookups) (path : Path.file) (file : S
          else
            begin match used with
            | Some used when not (List.mem last used) ->
-               report (Unused_import { item = span; module_ = used_module })
+               report (Unused_import { item = span; module_ = import.module_ })
            | Some _ | None -> ()
            end;
          last :: seen)
-       [] file.uses);
+       [] imports);
   List.rev !diagnostics
 
 type trait_header = {
