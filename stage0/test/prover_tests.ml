@@ -4875,4 +4875,8 @@ let () =
     (fun () ->
       expect_proven Fixtures.Prover.run_forever_unless_bounded;
       expect_codes Fixtures.Prover.loop_that_may_not_end_where_its_condition_holds
-        [ "prover.termination" ])
+        [ "prover.termination" ]);
+  Harness.test "mutating a recursive child checks its invariant" (fun () ->
+      expect_codes Fixtures.Prover.recursive_child_mutated_violates_invariant [ "prover.invariant" ]);
+  Harness.test "mutually recursive types keep selector axioms for each type's invariant" (fun () ->
+      expect_proven Fixtures.Prover.mutually_recursive_types_keep_their_invariants)

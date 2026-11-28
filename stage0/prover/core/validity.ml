@@ -349,8 +349,8 @@ and state_predicate (frame : State.frame) ty =
   let outside =
     { (Facts.enter_top_level ~bound:[ symbol ] frame) with validating = ty :: frame.validating }
   in
-  let is_part_with_predicate field_type =
-    is_among field_type outside.validating && has_predicate frame field_type
+  let is_recursive_predicate field_type =
+    is_recursive_part environment ~whole:ty field_type && has_predicate outside field_type
   in
   let mark = Query.mark query in
   let invariants, facts =
@@ -379,10 +379,10 @@ and state_predicate (frame : State.frame) ty =
                  ( [ (symbol, sort) ],
                    Logic.( ==> ) (holds value) (guard_variant ty variant value valid) ))
           in
-          if is_part_with_predicate field_type then
+          if is_recursive_predicate field_type then
             let valid = Logic.Apply (Logic.Symbol.Valid field_type, [ selection ]) in
             state_selected valid ~trigger:[ valid ]
-          else if not (is_recursive_part environment ~whole:ty field_type) then
+          else
             match make_typed_validity outside ~includes_ranges:false field_type selection with
             | Logic.Boolean true -> ()
             | valid -> state_selected valid ~trigger:[ holds value; selection ])
@@ -403,18 +403,18 @@ and state_predicate (frame : State.frame) ty =
       let list_part_validity ~includes_ranges =
         List.map2
           (fun (_, field_type) (name, _) ->
-            if is_part_with_predicate field_type then
+            if is_recursive_predicate field_type then
               Logic.Apply (Logic.Symbol.Valid field_type, [ Logic.Symbol name ])
             else make_typed_validity outside ~includes_ranges field_type (Logic.Symbol name))
           fields parts
       in
-      let has_parts_with_predicate =
-        List.exists (fun (_, field_type) -> is_part_with_predicate field_type) fields
+      let has_recursive_predicate =
+        List.exists (fun (_, field_type) -> is_recursive_predicate field_type) fields
       in
       let stated =
         match invariants with
         | Some invariants ->
-            (if has_parts_with_predicate then Logic.( ==> ) else Logic.equal)
+            (if has_recursive_predicate then Logic.( ==> ) else Logic.equal)
               (holds constructed)
               (Logic.conjunction
                  (Logic.substitute [ (symbol, constructed) ] invariants
@@ -443,10 +443,7 @@ let rec make_checked_validity (frame : State.frame) ~deep ~includes_invariants t
         if includes_invariants then read_invariants frame ty term else Logic.Boolean true
       in
       let check_part field_type part =
-        if
-          is_recursive_part frame.environment ~whole:ty field_type
-          || not (has_invariants frame.environment field_type)
-        then Logic.Boolean true
+        if not (has_invariants frame.environment field_type) then Logic.Boolean true
         else if is_built_in_place field_type part then
           make_checked_validity frame ~deep ~includes_invariants:true field_type part
         else make_typed_validity frame ~includes_ranges:false field_type part
@@ -460,8 +457,7 @@ let make_assumed_validity (frame : State.frame) ~includes_invariants ~includes_r
   else
     Logic.conjunction
       (map_parts frame.environment ty term (fun field_type part ->
-           if is_recursive_part frame.environment ~whole:ty field_type then Logic.Boolean true
-           else make_typed_validity frame ~includes_ranges:false field_type part))
+           make_typed_validity frame ~includes_ranges:false field_type part))
 
 let make_validity (frame : State.frame) ~assuming ?(deep = true) ?(includes_invariants = true)
     ?(includes_ranges = false) ty term =
