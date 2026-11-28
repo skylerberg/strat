@@ -1,5 +1,6 @@
 val test : string -> (unit -> unit) -> unit
 val test_always : string -> (unit -> unit) -> unit
+val plan_shares : (string * float) list -> unit
 val is_in_share : string -> bool
 val is_wanted : string -> bool
 val fail : ('a, unit, string, 'b) format4 -> 'a

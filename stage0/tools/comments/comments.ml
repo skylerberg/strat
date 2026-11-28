@@ -9,7 +9,7 @@ let find_syntax path =
   | _, (".html" | ".md") -> Some (Markers [ "<!--" ])
   | ("dune" | "dune-project"), _ -> Some (Markers [ ";"; "#|" ])
   | (".gitignore" | ".ocamlformat" | ".ocamlformat-ignore"), _
-  | _, (".sh" | ".yml" | ".txt" | ".toml" | ".py") ->
+  | _, (".sh" | ".yml" | ".txt" | ".tsv" | ".toml" | ".py") ->
       Some Hash_at_word_start
   | _, ".truss" -> Some Truss
   | _, ".opam" -> Some Generated

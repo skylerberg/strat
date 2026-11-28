@@ -85,8 +85,27 @@ let test_always name body =
   current_test := enclosing_test;
   restore_environment environment
 
+let planned_shares = Hashtbl.create 64
+
+let plan_shares expected_seconds =
+  Option.iter
+    (fun (_, count) ->
+      let loads = Array.make count 0. in
+      List.iter
+        (fun (name, seconds) ->
+          let lightest = ref 0 in
+          Array.iteri (fun index load -> if load < loads.(!lightest) then lightest := index) loads;
+          loads.(!lightest) <- loads.(!lightest) +. seconds;
+          Hashtbl.replace planned_shares name !lightest)
+        (List.stable_sort (fun (_, left) (_, right) -> Float.compare right left) expected_seconds))
+    share
+
 let is_in_share name =
-  match share with Some (index, count) -> Hashtbl.hash name mod count = index | None -> true
+  match share with
+  | Some (index, count) ->
+      Option.value (Hashtbl.find_opt planned_shares name) ~default:(Hashtbl.hash name mod count)
+      = index
+  | None -> true
 
 let test name body = if is_wanted name && is_in_share name then test_always name body
 
