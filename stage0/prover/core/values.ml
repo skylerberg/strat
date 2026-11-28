@@ -205,8 +205,8 @@ let literal_bytes_limit = 256
 let rec make_literal_value (frame : State.frame) (ty : Types.ty) (value : Language.Literal.t) =
   let symbol = Logic.Symbol.Literal { type_ = ty; value } in
   let literal = Logic.Symbol symbol in
-  Query.run_once frame.query (Value_of symbol) (fun () ->
-      Validity.assume_valid (Facts.enter_top_level frame) ty literal;
+  Facts.run_once_at_top_level frame (Value_of symbol) (fun top_level ->
+      Validity.assume_valid top_level ty literal;
       let element, count, elements =
         match (value, ty) with
         | Text text, _ ->
@@ -216,33 +216,36 @@ let rec make_literal_value (frame : State.frame) (ty : Types.ty) (value : Langua
                 List.init (String.length text) (fun index -> Logic.int (Char.code text.[index]))
               else [] )
         | Elements elements, Types.Named { arguments = [ Types.Type element ]; _ } ->
-            (element, List.length elements, List.map (make_literal_value frame element) elements)
+            (element, List.length elements, List.map (make_literal_value top_level element) elements)
         | Elements _, _ -> Facts.raise_bug "a literal of elements has the type `%s`" (Types.show ty)
       in
       let assume_holds model =
-        Query.add_theorem frame.query ~because:(Specifies literal)
+        Query.add_theorem top_level.query ~because:(Specifies literal)
           (Logic.equal (Models.make_sequence_length element model) (Logic.int count));
         List.iteri
           (fun index at_index ->
             match
-              Models.index_sequence frame.environment frame.query element model (Logic.int index)
+              Models.index_sequence top_level.environment top_level.query element model
+                (Logic.int index)
             with
             | Some at ->
-                Query.add_theorem frame.query ~because:(Specifies literal) (Logic.equal at at_index)
+                Query.add_theorem top_level.query ~because:(Specifies literal)
+                  (Logic.equal at at_index)
             | None -> ())
           elements
       in
-      Option.iter assume_holds (Models.find_model frame.environment frame.query ty literal ~element);
-      match Encoding.find_constructors frame.environment ty with
+      Option.iter assume_holds
+        (Models.find_model top_level.environment top_level.query ty literal ~element);
+      match Encoding.find_constructors top_level.environment ty with
       | Some [ (None, [ (field, field_type) ]) ] -> (
-          let part = Encoding.select_field frame.environment ty None field literal in
+          let part = Encoding.select_field top_level.environment ty None field literal in
           match Encoding.find_storage_element field_type with
           | Some stored ->
               if Types.equal stored element then
                 assume_holds (Intrinsics.make_buffer_model Storage element part)
           | None ->
-              Query.add_theorem frame.query ~because:(Specifies literal)
-                (Logic.equal part (make_literal_value frame field_type value)))
+              Query.add_theorem top_level.query ~because:(Specifies literal)
+                (Logic.equal part (make_literal_value top_level field_type value)))
       | _ -> ());
   literal
 
@@ -322,17 +325,15 @@ let evaluate_constant (frame : State.frame) path substitution =
         then Evaluated (Constant_value path)
         else Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
       in
-      let empty =
-        Facts.make_clause_frame (Facts.enter_top_level frame) constant_source ~substitution
-      in
-      Query.run_once frame.query (Value_of symbol) (fun () ->
+      Facts.run_once_at_top_level frame (Value_of symbol) (fun top_level ->
+          let empty = Facts.make_clause_frame top_level constant_source ~substitution in
           let ty =
             Encoding.substitute_type empty
-              (Interface.Definition.read_constant_type frame.environment.lookups.interface path)
+              (Interface.Definition.read_constant_type top_level.environment.lookups.interface path)
           in
-          Query.declare frame.query (Logic.Constant (symbol, Encoding.sort_of ty));
-          let _, defined_value = Lambdas.run_code (Counters.stop_counting empty) code ~type_:ty in
-          Query.define frame.query (Logic.Symbol symbol) defined_value);
+          Query.declare top_level.query (Logic.Constant (symbol, Encoding.sort_of ty));
+          let _, defined_value = Lambdas.run_code empty code ~type_:ty in
+          Query.define top_level.query (Logic.Symbol symbol) defined_value);
       Logic.Symbol symbol
   | _ -> Facts.raise_bug "the constant %s has no initializer" (Path.show path)
 

@@ -15,6 +15,7 @@ val oblige :
   unit
 
 val make_closed_obligation :
+  ?holds_when:Types.condition ->
   State.frame ->
   Obligation.location ->
   Catalog.Prover.obligation ->

@@ -98,19 +98,21 @@ let make_derived_equal (frame : State.frame) (ty : Types.ty) left right =
   | Some (interface, _), Some shape
     when List.exists Encoding.is_standard_equal interface.derives
          && not (Logic.mentions frame.bound equal) ->
-      Query.run_once frame.query (Derived_equality equal) @@ fun () ->
+      Facts.run_once_at_top_level frame (Derived_equality equal) @@ fun top_level ->
       let fields_equal (variant, fields) =
         Logic.conjunction
           (List.map
              (fun (field, field_type) ->
-               let select = Encoding.select_field frame.environment ty variant field in
+               let select = Encoding.select_field top_level.environment ty variant field in
                let left = select left and right = select right in
-               if Encoding.is_equality_identity frame.environment field_type then
+               if Encoding.is_equality_identity top_level.environment field_type then
                  Logic.equal left right
                else if Encoding.find_float_format field_type <> None then
                  make_float_equal left right
                else
-                 match find_written_equal frame.environment frame.query field_type left right with
+                 match
+                   find_written_equal top_level.environment top_level.query field_type left right
+                 with
                  | Some equal -> equal
                  | None ->
                      let symbol = Logic.Symbol.Equal field_type in
@@ -130,7 +132,7 @@ let make_derived_equal (frame : State.frame) (ty : Types.ty) left right =
                    Logic.(is_variant left &&& is_variant right &&& fields_equal one))
                  variants)
       in
-      Facts.define frame equal defined
+      Facts.define top_level equal defined
   | _ -> ());
   equal
 

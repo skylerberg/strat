@@ -13,8 +13,37 @@ let make_obligation (frame : State.frame) location obligation goal =
     ~list_constructors:(Encoding.list_constructors frame.environment)
     ~condition:frame.condition location obligation goal
 
-let make_closed_obligation (frame : State.frame) location obligation goal =
-  if not frame.makes_obligations then None
+let is_failing_operation : Diagnostic.Code.prover -> bool = function
+  | Overflow | Division | Shift -> true
+  | _ -> false
+
+let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
+  match (obligation, code) with
+  | (Precondition_may_use { capability; _ } | Uses_where_ruled_out { capability; _ }), _ ->
+      Some capability
+  | _, (Diagnostic.Code.Overflow | Division | Shift) -> Some (Types.Built_in Panic)
+  | _, Termination -> Some (Types.Built_in Run_forever)
+  | _ -> None
+
+let is_skipped_by_policy ?holds_when (frame : State.frame) obligation =
+  let code = Catalog.Prover_description.find_code obligation in
+  let holds_when = Option.value holds_when ~default:frame.obligation_condition in
+  let guarded = find_guarded_capability obligation code in
+  let policy = frame.environment.policy in
+  let is_kept =
+    match (policy.keeps, guarded) with
+    | Every_capability, Some _ -> true
+    | Capabilities kept, Some capability -> List.mem capability kept
+    | _, None -> false
+  in
+  (is_failing_operation code && is_available frame (Built_in Panic))
+  || (match policy.ruled_out with
+    | Some ruled_out -> guarded <> Some ruled_out.capability
+    | None -> false)
+  || not (holds_when = frame.environment.condition || is_kept)
+
+let make_closed_obligation ?holds_when (frame : State.frame) location obligation goal =
+  if (not frame.makes_obligations) || is_skipped_by_policy ?holds_when frame obligation then None
   else if not (Logic.mentions frame.bound goal || Logic.mentions frame.bound frame.condition) then
     Some (make_obligation frame location obligation goal)
   else
@@ -30,38 +59,12 @@ let make_closed_obligation (frame : State.frame) location obligation goal =
           (make_obligation { frame with condition = Logic.Boolean true } location obligation closed)
     | None -> None
 
-let is_failing_operation : Diagnostic.Code.prover -> bool = function
-  | Overflow | Division | Shift -> true
-  | _ -> false
-
-let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
-  match (obligation, code) with
-  | (Precondition_may_use { capability; _ } | Uses_where_ruled_out { capability; _ }), _ ->
-      Some capability
-  | _, (Diagnostic.Code.Overflow | Division | Shift) -> Some (Types.Built_in Panic)
-  | _, Termination -> Some (Types.Built_in Run_forever)
-  | _ -> None
-
 let oblige ?cited ?(fixes = []) ?(can_be_required = true) ?(is_proven_by_evaluation = false)
     ?holds_when (frame : State.frame) location obligation goal =
-  let code = Catalog.Prover_description.find_code obligation in
-  let holds_when = Option.value holds_when ~default:frame.obligation_condition in
-  let guarded = find_guarded_capability obligation code in
-  let policy = frame.environment.policy in
-  let is_kept =
-    match (policy.keeps, guarded) with
-    | Every_capability, Some _ -> true
-    | Capabilities kept, Some capability -> List.mem capability kept
-    | _, None -> false
-  in
-  if
-    (is_failing_operation code && is_available frame (Built_in Panic))
-    || (match policy.ruled_out with
-      | Some ruled_out -> guarded <> Some ruled_out.capability
-      | None -> false)
-    || not (holds_when = frame.environment.condition || is_kept)
-  then Facts.assume frame goal
+  if is_skipped_by_policy ?holds_when frame obligation then Facts.assume frame goal
   else
+    let code = Catalog.Prover_description.find_code obligation in
+    let guarded = find_guarded_capability obligation code in
     let is_held =
       match goal with
       | Logic.Boolean _ -> false
@@ -73,7 +76,7 @@ let oblige ?cited ?(fixes = []) ?(can_be_required = true) ?(is_proven_by_evaluat
     if is_held then Facts.assume frame goal
     else
       match
-        make_closed_obligation frame location obligation
+        make_closed_obligation ?holds_when frame location obligation
           (Query.add_quantifier_facts frame.query
              ~binders:(List.map (fun (name, _, _) -> name) frame.binders)
              goal)

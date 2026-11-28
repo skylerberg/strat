@@ -122,73 +122,59 @@ let apply (frame : State.frame) ~path ~type_arguments ~sorts ~result_type ~argum
                  (Logic.Apply (symbol, List.map (fun (name, _) -> Logic.Symbol name) parameters)) )));
   { symbol; sorts; term; is_limited }
 
-let rec strip_binder_conditions names condition =
-  if not (Logic.mentions names condition) then condition
-  else
-    match condition with
-    | Logic.Operation (And, [ outer; _ ]) -> strip_binder_conditions names outer
-    | _ -> Logic.Boolean true
-
-let list_binders_reached (frame : State.frame) term =
-  let is_reached reached (name, _, _) =
-    Logic.mentions [ name ] term
-    || List.exists (fun (_, _, premise) -> Logic.mentions [ name ] premise) reached
-  in
-  let rec grow reached =
-    match
-      List.filter
-        (fun binder -> (not (List.memq binder reached)) && is_reached reached binder)
-        frame.binders
-    with
-    | [] -> reached
-    | added -> grow (reached @ added)
-  in
-  let reached = grow [] in
-  List.filter (fun binder -> List.memq binder reached) (List.rev frame.binders)
+let rec split_conjuncts = function
+  | Logic.Operation (And, parts) -> List.concat_map split_conjuncts parts
+  | Logic.Boolean true -> []
+  | term -> [ term ]
 
 let assume_can_call (frame : State.frame) (application : application) ~arguments =
   if Tables.Symbol_table.mem (read_state frame.query).needs_can_call application.symbol then
     let can_call = apply_can_call frame.query application arguments in
-    let outside =
-      {
-        frame with
-        condition =
-          strip_binder_conditions
-            (List.map (fun (name, _, _) -> name) frame.binders)
-            frame.condition;
-      }
-    in
-    match list_binders_reached frame can_call with
-    | [] -> assume_can_call_fact outside can_call
-    | outermost_first ->
-        let closed =
-          List.mapi
-            (fun index (name, sort, _) ->
-              (name, (Logic.Symbol.Variable { label = "closed"; numbers = [ index ] }, sort)))
-            outermost_first
+    match frame.binders with
+    | [] -> assume_can_call_fact frame can_call
+    | _ ->
+        let binder_names = List.map (fun (name, _, _) -> name) frame.binders in
+        let inner_conditions, outer_conditions =
+          List.partition (Logic.mentions binder_names) (split_conjuncts frame.condition)
         in
-        let rename =
-          Logic.substitute
-            (List.map (fun (name, (variable, _)) -> (name, Logic.Symbol variable)) closed)
+        let outside = { frame with condition = Logic.conjunction outer_conditions } in
+        let required_binders =
+          List.filter
+            (fun (name, _, _) ->
+              Logic.mentions [ name ] can_call
+              || List.exists (Logic.mentions [ name ]) inner_conditions)
+            (List.rev frame.binders)
         in
-        let variables = List.map snd closed in
-        let can_call = rename can_call and applied = rename application.term in
-        let covers term =
-          Logic.is_matchable term
-          && List.for_all (fun (name, _) -> Logic.mentions [ name ] term) variables
-        in
-        let trigger =
-          if Query.is_defined frame.query application.symbol then can_call else applied
-        in
-        if covers trigger then
-          assume_can_call_fact outside
-            (Logic.forall ~trigger:[ trigger ]
-               ( variables,
-                 Logic.( ==> )
-                   (Logic.conjunction
-                      (List.map (fun (_, _, premise) -> rename premise) outermost_first))
-                   can_call ));
-        Facts.assume frame (apply_can_call frame.query application arguments)
+        (match required_binders with
+        | [] -> assume_can_call_fact outside can_call
+        | outermost_first ->
+            let closed =
+              List.mapi
+                (fun index (name, sort, _) ->
+                  (name, (Logic.Symbol.Variable { label = "closed"; numbers = [ index ] }, sort)))
+                outermost_first
+            in
+            let rename =
+              Logic.substitute
+                (List.map (fun (name, (variable, _)) -> (name, Logic.Symbol variable)) closed)
+            in
+            let variables = List.map snd closed in
+            let renamed_can_call = rename can_call and applied = rename application.term in
+            let covers term =
+              Logic.is_matchable term
+              && List.for_all (fun (name, _) -> Logic.mentions [ name ] term) variables
+            in
+            let trigger =
+              if Query.is_defined frame.query application.symbol then renamed_can_call else applied
+            in
+            if covers trigger then
+              assume_can_call_fact outside
+                (Logic.forall ~trigger:[ trigger ]
+                   ( variables,
+                     Logic.( ==> )
+                       (Logic.conjunction (List.map rename inner_conditions))
+                       renamed_can_call )));
+        Facts.assume frame can_call
 
 let make_fresh_parameters (query : Query.t) label sorts =
   let axiom = Query.take_fresh_number query in
@@ -263,14 +249,14 @@ let state_with_trigger (outer : State.frame) (application : application) (contra
   let symbol = application.symbol and sorts = application.sorts in
   let callee_clauses = contract.callee_clauses
   and precondition = Contracts.select_precondition_clauses contract in
-  Query.run_once outer.query (Contract_of symbol) (fun () ->
-      let parameters = make_fresh_parameters outer.query "ensured" sorts in
+  Facts.run_once_at_top_level outer (Contract_of symbol) (fun top_level ->
+      let parameters = make_fresh_parameters top_level.query "ensured" sorts in
       let inputs = List.map (fun (name, _) -> Logic.Symbol name) parameters in
       let arguments = List.mapi (fun index input -> (index, input)) inputs in
       let applied = Logic.Apply (symbol, inputs) in
-      let mark = Query.mark outer.query in
+      let mark = Query.mark top_level.query in
       let stated, facts, typing_facts, can_call_facts =
-        axiomatize outer symbol parameters (fun axiom outside ->
+        axiomatize top_level symbol parameters (fun axiom outside ->
             let bind (clauses : State.clauses) =
               Contracts.make_entry_frame outside clauses ~arguments
                 ~substitution:(substitution_of clauses)

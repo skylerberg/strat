@@ -424,14 +424,13 @@ let read_named_function (frame : State.frame) (site : Invocation.site) path inst
       Query.declare frame.query (Logic.Constant (symbol, Encoding.sort_of type_));
       let term = Logic.Symbol symbol in
       note_named frame.query term function_type known;
-      Query.run_once frame.query (Value_of symbol) (fun () ->
-          let top_level = Facts.enter_top_level frame in
+      Facts.run_once_at_top_level frame (Value_of symbol) (fun top_level ->
           if not may_abort then begin
             if is_in_the_logic function_type && contract.is_logic_function then
               state_definition top_level function_type term ~path ~contract ~substitution_of
                 ~type_arguments ~group_member;
             Option.iter
-              (Query.add_theorem frame.query ~because:Lemma)
+              (Query.add_theorem top_level.query ~because:Lemma)
               (find_logic_link function_type term)
           end;
           state_relation top_level function_type term known ~proven_by:path);

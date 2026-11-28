@@ -130,20 +130,20 @@ let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Type
         Mir.Call_edges.list_impls_of_bounds environment.lookups.interface [ (ty, required) ]
       in
       let assume key ?below () =
-        Query.run_once frame.query key @@ fun () ->
+        Facts.run_once_at_top_level frame key @@ fun top_level ->
         let substitution = Contracts.make_trait_substitution environment.lookups required ty in
         List.iter
           (fun (source, (law : Mir.law)) ->
-            match make_law_facts ?below frame source ~substitution law with
+            match make_law_facts ?below top_level source ~substitution law with
             | [] -> ()
             | facts ->
                 Option.iter
                   (fun impl ->
-                    List.iter (Query.add_hole frame.query)
+                    List.iter (Query.add_hole top_level.query)
                       (Contracts.list_law_holes environment.lookups impl required ty law.name))
                   impl;
                 List.iter
-                  (Query.add_theorem frame.query
+                  (Query.add_theorem top_level.query
                      ~because:(match impl with Some impl -> Proven_by impl | None -> Hypothesis))
                   facts)
           (list_laws environment required.trait)

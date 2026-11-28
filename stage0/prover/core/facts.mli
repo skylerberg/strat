@@ -29,6 +29,7 @@ val is_home : State.frame -> bool
 val is_in_home_package : State.frame -> bool
 val make_empty_frame : State.environment -> Query.t -> State.source -> State.frame
 val enter_top_level : ?bound:Logic.symbol list -> State.frame -> State.frame
+val run_once_at_top_level : State.frame -> Tables.stated -> (State.frame -> unit) -> unit
 
 val run_in_axiom_scope :
   State.frame -> Logic.symbol list -> (State.frame -> 'value) -> 'value * Logic.term list

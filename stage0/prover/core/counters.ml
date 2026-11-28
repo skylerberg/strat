@@ -2,11 +2,17 @@ exception Blocks_credited_potential of string list
 
 type lambda_bound = Logic.term * Obligation.t list
 
+type recorded_lambda_cost = {
+  bound : Logic.term;
+  mutable showing : Obligation.t list;
+  mutable emitted : bool;
+}
+
 type state = {
   mutable recursive_costs_assumed : int;
   mutable unbounded_method_costs : (Logic.symbol * (Path.t * Types.ty)) list;
   mutable lambdas_assuming_recursive_costs : Logic.term list;
-  mutable lambda_costs : ((Logic.term * Language.Metric.t) * lambda_bound) list;
+  mutable lambda_costs : ((Logic.term * Language.Metric.t) * recorded_lambda_cost) list;
   mutable lambda_bounds :
     (Logic.term * ((Language.Metric.t * Logic.term) list * Core.local list)) list;
   mutable lambda_captures : (Logic.term * Core.local list) list;
@@ -50,12 +56,15 @@ let find_lambda_captures query lambda = List.assoc_opt lambda (read_state query)
 let assumes_recursive_costs query lambda =
   List.mem lambda (read_state query).lambdas_assuming_recursive_costs
 
-let take_lambda_cost query lambda metric =
-  let state = read_state query in
-  let bound = List.assoc_opt (lambda, metric) state.lambda_costs in
-  if Option.is_some bound then
-    state.lambda_costs <- List.remove_assoc (lambda, metric) state.lambda_costs;
-  bound
+let read_lambda_cost query lambda metric =
+  match List.assoc_opt (lambda, metric) (read_state query).lambda_costs with
+  | Some recorded ->
+      if not recorded.emitted then begin
+        recorded.emitted <- true;
+        List.iter (Query.add_obligation query) recorded.showing
+      end;
+      Some recorded.bound
+  | None -> None
 
 let lookup_spent (frame : State.frame) counter =
   match List.assoc_opt counter frame.spent with
@@ -366,7 +375,8 @@ let check_lambda_exits (query : Query.t) counters (exits : State.frame list) loc
             ( bound,
               List.filter_map
                 (fun ((exit_ : State.frame), spent) ->
-                  Obligations.make_closed_obligation exit_ location
+                  Obligations.make_closed_obligation ~holds_when:(read_condition exit_ counter)
+                    exit_ location
                     (Lambda_call_above_bound { metric })
                     (Logic.less_equal spent bound))
                 (List.combine exits spent) ) ))
@@ -387,5 +397,14 @@ let note_lambda (frame : State.frame) counters term ~captures ~bounds =
   state.lambda_captures <- (term, captures) :: state.lambda_captures;
   if state.recursive_costs_assumed > counters.recursive_costs_mark then
     state.lambdas_assuming_recursive_costs <- term :: state.lambdas_assuming_recursive_costs;
-  state.lambda_costs <-
-    List.map (fun (metric, bound) -> ((term, metric), bound)) bounds @ state.lambda_costs
+  List.iter
+    (fun (metric, (bound, showing)) ->
+      match List.assoc_opt (term, metric) state.lambda_costs with
+      | Some recorded when recorded.bound = bound ->
+          if recorded.emitted then List.iter (Query.add_obligation frame.query) showing
+          else recorded.showing <- recorded.showing @ showing
+      | Some _ | None ->
+          state.lambda_costs <-
+            ((term, metric), { bound; showing; emitted = false })
+            :: List.remove_assoc (term, metric) state.lambda_costs)
+    bounds
