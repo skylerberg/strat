@@ -609,7 +609,7 @@ let () =
         "The package name `same` is already used by one/truss.toml")
 
 let () =
-  test "a dependency nothing uses is a problem, which check --fix fixes by deleting its entry"
+  test "a dependency nothing uses is a warning, which check --fix fixes by deleting its entry"
     (fun () ->
       let root =
         make_directory
@@ -630,9 +630,13 @@ let () =
         not
           (List.exists
              (fun problem ->
-               String.includes ~affix:"app/truss.toml: Nothing in `app` uses `other`" problem)
+               String.includes ~affix:"app/truss.toml: warning: Nothing in `app` uses `other`"
+                 problem)
              problems)
       then fail "problems: [%s]" (String.concat "; " problems);
+      (match run_truss [ "check"; "-C"; app ] with
+      | 0, output when String.includes ~affix:"1 warning" output -> ()
+      | status, output -> fail "status %d: %s" status output);
       if run_quietly [ "check"; "-C"; app; "--fix" ] <> 0 then fail "still has errors";
       let manifest = read root "app/truss.toml" in
       if

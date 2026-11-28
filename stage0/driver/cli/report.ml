@@ -59,14 +59,18 @@ let of_files files = { checked = files; proofs = None; proven = Lazy.from_val []
 let force_proofs report = Option.map Lazy.force report.proofs
 let list_files report = report.checked @ Lazy.force report.proven
 let list_diagnostics report = List.concat_map (fun file -> file.diagnostics) (list_files report)
+let is_error_problem (problem : Project.problem) = Project_catalog.is_error problem.problem
 
 let count_errors report =
-  List.length report.problems
+  List.length (List.filter is_error_problem report.problems)
   + List.length (List.filter Diagnostic.is_error (list_diagnostics report))
 
 let count_warnings report =
-  List.length
-    (List.filter (fun diagnostic -> not (Diagnostic.is_error diagnostic)) (list_diagnostics report))
+  List.length (List.filter (fun problem -> not (is_error_problem problem)) report.problems)
+  + List.length
+      (List.filter
+         (fun diagnostic -> not (Diagnostic.is_error diagnostic))
+         (list_diagnostics report))
 
 let has_errors report = count_errors report > 0
 

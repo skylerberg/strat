@@ -1954,7 +1954,8 @@ The compiler checks grants at signatures, so a dependency cannot gain a
 capability by any route: calling it, passing its function as a value, or
 providing one of its types. No tool ever widens a grant for you.
 
-A dependency the package never uses is an error.
+A dependency the package never uses is a warning, and `truss check --fix`
+deletes its entry.
 
 ### Projects
 

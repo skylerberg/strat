@@ -5,3 +5,4 @@ val describe_lock_problem : Problem.lock -> string
 val describe_selection_problem : Problem.selection -> string
 val describe_difference : Problem.difference -> string
 val describe : Problem.t -> string
+val is_error : Problem.t -> bool
