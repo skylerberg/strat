@@ -252,21 +252,25 @@ let find_lambda_definition (frame : State.frame) (function_type : Types.function
         List.filter (fun name -> not (List.mem name quantified)) frame.bound
       in
       let entries = List.map (fun (name, _) -> Logic.Symbol name) bound in
+      let bound_names = List.map fst bound in
+      let inner = { frame with bound = bound_names @ frame.bound; makes_obligations = false } in
+      let inner_stated =
+        Option.map
+          (fun (source, (inside : State.frame), callback) ->
+            (source, { inside with bound = bound_names @ inside.bound }, callback))
+          stated
+      in
       let mark = Query.mark frame.query in
-      let are_valid, required =
-        Query.run_dropping_facts frame.query
-          ~drop:(fun fact ->
-            Logic.mentions (List.map fst bound) fact
-            || Query.mentions_fresh_since frame.query mark fact)
-          (fun () ->
+      let (are_valid, required), _ =
+        Query.run_in_scope frame.query bound_names (fun () ->
             ( Logic.conjunction
                 (List.map2
                    (fun (_, input) entry ->
-                     Validity.make_validity frame ~assuming:true ~includes_ranges:true
-                       (Encoding.substitute_type frame input)
+                     Validity.make_validity inner ~assuming:true ~includes_ranges:true
+                       (Encoding.substitute_type inner input)
                        entry)
                    function_type.inputs entries),
-              Logic.conjunction (List.map snd (Callbacks.read_requires stated entries)) ))
+              Logic.conjunction (List.map snd (Callbacks.read_requires inner_stated entries)) ))
       in
       let domain = Logic.( &&& ) are_valid required in
       match defined with

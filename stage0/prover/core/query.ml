@@ -112,38 +112,11 @@ let list_declarations_since query mark =
 let list_facts_since query mark = Fact_list.list_newest_since query.facts ~count:mark.fact_count
 let holds query ~under goal = Fact_list.holds query.facts ~under goal
 
-let run_dropping_facts query ~drop run =
-  let before = query.facts in
-  let result = run () in
-  query.facts <-
-    List.fold_left
-      (fun facts fact -> if drop fact then facts else Fact_list.add fact facts)
-      before
-      (List.rev (Fact_list.list_newest_since query.facts ~count:(Fact_list.count before)));
-  result
-
 let run_once query stated make =
   if not (Tables.Stated_table.mem query.stated stated) then begin
     Tables.Stated_table.replace query.stated stated ();
     make ()
   end
-
-let run_without_facts query run =
-  let facts = query.facts
-  and stated = Tables.Stated_table.copy query.stated
-  and defined_terms = Tables.Term_table.copy query.defined_terms
-  and specified_terms = Tables.Term_table.copy query.specified_terms in
-  query.facts <- Fact_list.empty;
-  Fun.protect
-    ~finally:(fun () ->
-      query.facts <- facts;
-      Tables.Stated_table.reset query.stated;
-      Tables.Stated_table.iter (Tables.Stated_table.replace query.stated) stated;
-      Tables.Term_table.reset query.defined_terms;
-      Tables.Term_table.iter (Tables.Term_table.replace query.defined_terms) defined_terms;
-      Tables.Term_table.reset query.specified_terms;
-      Tables.Term_table.iter (Tables.Term_table.replace query.specified_terms) specified_terms)
-    run
 
 let run_in_scope query symbols run =
   let facts = ref [] in

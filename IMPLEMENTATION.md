@@ -489,7 +489,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
   once they form no cycle. A group for which this finds no ranking gets no
   hypothesis beyond its calls. It also holds the measure of a loop. Its
   state is the group's verdict, a lazy field of the environment, and the
-  calls that the proof has read, private state of the environment;
+  calls that the proof has read, private state of the query;
   `Termination.enter_definition` gives the start frame the entry of the
   definition, `definition_entry`: its measures and the ranks of its
   parameters, which every later frame carries.
@@ -609,9 +609,9 @@ develop as well as make it easier to bootstrap the compiler in parts.
 
   A function that reads the environment and writes the query, and reads no
   path, takes the two: `Conditions.decide`, `Models.rank`. One function,
-  `Translate.make_empty_frame`, gives a frame its environment and its
-  query, and every other frame is a copy of a frame, so the frames of a
-  proof share one of each.
+  `Facts.make_empty_frame`, gives a frame its environment and its query,
+  and every other frame is derived from it (`Facts.make_clause_frame`,
+  `Facts.enter_top_level`, or a copy of a frame).
 
 - **A formula enters a query in one of three ways.** A fact that is true
   on one path and stated for every path makes the query prove false

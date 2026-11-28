@@ -25,6 +25,14 @@ type state = { mutable undecided : Types.condition list }
 let state = Private_state.make_key (fun () -> { undecided = [] })
 let list_undecided query = (Query.read_state query state).undecided
 
+let merge_undecided ~from ~into =
+  let target = Query.read_state into state in
+  List.iter
+    (fun condition ->
+      if not (List.mem condition target.undecided) then
+        target.undecided <- condition :: target.undecided)
+    (list_undecided from)
+
 let decide (environment : State.environment) (query : Query.t) ~substitution
     (holds_when : Types.condition) =
   match holds_when with

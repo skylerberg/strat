@@ -177,7 +177,7 @@ let check_size_change (frame : State.frame) location ~origin ~callee =
         (Lazy.force frame.environment.termination).calls_without_decrease
     with
     | Some call ->
-        let reached = Private_state.read frame.environment.memos reached_calls in
+        let reached = Query.read_state frame.query reached_calls in
         reached := (origin, callee) :: !reached;
         oblige_call_without_decrease frame location call
     | None -> ()
@@ -190,7 +190,7 @@ let is_rejected_at_its_call (environment : State.environment) (call : Mir.Size_c
 let reject_unreached_calls_without_decrease (frame : State.frame) =
   let environment = frame.environment in
   if makes_size_change_obligations frame then begin
-    let reached = !(Private_state.read environment.memos reached_calls) in
+    let reached = !(Query.read_state frame.query reached_calls) in
     List.iter
       (fun (call : Mir.Size_change.call) ->
         if

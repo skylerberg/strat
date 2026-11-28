@@ -405,28 +405,8 @@ let compute_construction_amount (environment : State.environment) (ty : Types.ty
   | Metric Time | Calls _ -> Costs.zero
 
 let make_static_frame (frame : State.frame) source ~substitution ~self_type =
-  {
-    frame with
-    State.source;
-    locals = Locals.empty;
-    types = Locals.empty;
-    old_locals = Locals.empty;
-    self = None;
-    old_self = None;
-    result = None;
-    condition = Logic.Boolean true;
-    makes_obligations = false;
-    bound = [];
-    binders = [];
-    substitution;
-    self_type = Some self_type;
-    visited = None;
-    final_result = None;
-    spent = [];
-    conditional_counters = [];
-    aliases = Locals.empty;
-    lends = Locals.empty;
-  }
+  Facts.make_clause_frame (Facts.enter_top_level frame) source ~substitution
+    ~self_type:(Some self_type)
 
 let is_static ~has_own_generics (amount : Mir.formula) =
   if has_own_generics then Option.is_some (Contracts.find_integer_literal amount)

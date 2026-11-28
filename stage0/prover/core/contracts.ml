@@ -339,22 +339,9 @@ let make_entry_frame frame (clauses : State.clauses) ~arguments ~substitution =
         | _ -> None)
       clauses.callbacks
   in
-  {
-    frame with
-    State.source = clauses.callee;
-    locals;
-    types;
-    old_locals = locals;
-    self = Option.map fst self;
-    old_self = Option.map fst self;
-    self_type = Option.map (fun (_, ty) -> Types.substitute_erased substitution ty) self;
-    result = None;
-    visited = None;
-    final_result = None;
-    makes_obligations = false;
-    substitution;
-    callbacks;
-  }
+  Facts.make_clause_frame frame clauses.callee ~locals ~types ~self:(Option.map fst self)
+    ~self_type:(Option.map (fun (_, ty) -> Types.substitute_erased substitution ty) self)
+    ~substitution ~callbacks
 
 let make_exit_frame frame (clauses : State.clauses) ~entries ~exits ~result ~substitution =
   let entry = make_entry_frame frame clauses ~arguments:entries ~substitution in
