@@ -5,6 +5,35 @@ build, test, and verify it. Development time then goes to builds, test
 suites, bugs, conflicts between agents, and security problems. Truss is
 designed to make each of those cheap ([GOALS.md](GOALS.md)).
 
+## Contents
+
+- [Overview](#overview)
+- [Source files](#source-files)
+- [Lexical elements](#lexical-elements): [Comments](#comments), [Names](#names), [Keywords](#keywords), [Number literals](#number-literals), [String literals](#string-literals), [Rejected sequences](#rejected-sequences), [Line breaks](#line-breaks)
+- [Files and definitions](#files-and-definitions): [Scope](#scope)
+- [Types](#types): [Built-in types](#built-in-types), [Type definitions](#type-definitions), [Tuple types](#tuple-types), [Recursive types](#recursive-types), [Generic parameters](#generic-parameters), [Invariants](#invariants)
+- [Values and ownership](#values-and-ownership): [Parameter modes](#parameter-modes), [Copying](#copying), [Views](#views), [Lending methods](#lending-methods), [Loops](#loops), [Cursors](#cursors), [Lambdas](#lambdas), [Handles](#handles)
+- [Constants](#constants)
+- [Functions](#functions): [Calls and arguments](#calls-and-arguments), [Explicit type arguments](#explicit-type-arguments), [Conditions](#conditions), [Termination](#termination), [Cost clauses](#cost-clauses), [Function types](#function-types), [Callback contracts](#callback-contracts)
+- [Methods](#methods): [Overloads by receiver mode](#overloads-by-receiver-mode)
+- [Statements and blocks](#statements-and-blocks): [Patterns](#patterns), [`match`](#match), [`is` and `let ... else`](#is-and-let--else), [Errors](#errors), [Ranges and collection literals](#ranges-and-collection-literals)
+- [Expressions](#expressions): [Operators](#operators), [Integers](#integers), [Floats](#floats)
+- [Failure](#failure)
+- [Capabilities](#capabilities): [Standard capabilities](#standard-capabilities), [`main`](#main), [Grants](#grants)
+- [Parallelism](#parallelism)
+- [Concurrency](#concurrency): [Shared state](#shared-state)
+- [Strings](#strings): [Tagged templates](#tagged-templates)
+- [Traits and laws](#traits-and-laws): [Implementations](#implementations), [Associated types](#associated-types), [Associated capability sets](#associated-capability-sets), [Equality](#equality), [Deriving](#deriving), [Method lookup](#method-lookup), [Dispatch](#dispatch)
+- [Tests](#tests)
+- [Proofs](#proofs): [Bodies and contracts in proofs](#bodies-and-contracts-in-proofs), [Writing specifications](#writing-specifications), [What proofs do not model](#what-proofs-do-not-model)
+- [Unfinished code](#unfinished-code)
+- [Debug output](#debug-output)
+- [Modules and visibility](#modules-and-visibility): [Module paths](#module-paths), [The prelude](#the-prelude), [Visibility](#visibility)
+- [The standard library](#the-standard-library): [Maps and sets](#maps-and-sets), [Conventions](#conventions)
+- [Packages](#packages): [Versions](#versions), [The registry](#the-registry)
+- [Target CPUs](#target-cpus)
+- [Omitted features](#omitted-features)
+
 ## Overview
 
 Three decisions shape the rest of the design.
@@ -102,15 +131,14 @@ The content of a comment moves into a form that the compiler checks:
 
 Rules: [Names](SPECIFICATION.md#names).
 
-**Names are ASCII.** This avoids confusable character attacks and is simple.
+**Names are ASCII.** This prevents confusable-character attacks.
 
 ### Keywords
 
 Rules: [Keywords](SPECIFICATION.md#keywords).
 
-| Rule | Reason |
-|---|---|
-| Keywords of other languages, such as `loop` and `async`, are reserved for later use. | Adding one later doesn't break code. |
+Keywords of other languages, such as `loop` and `async`, are reserved so
+adding them in a later language version does not break existing code.
 
 ### Number literals
 
@@ -119,7 +147,7 @@ Rules: [Number literals](SPECIFICATION.md#number-literals).
 | Rule | Reason |
 |---|---|
 | A literal takes its type from its context, and has no suffix. | *One spelling:* `3` is written one way for every integer type. |
-| A literal operand takes the type of the other operand. | Go's untyped constants work this way. The rule never consults the set of `impl`s, so adding an `impl` never changes the type of an existing literal. Rust lets the search for an `impl` decide, so an `impl` added later can make an existing call ambiguous. |
+| A literal operand takes the type of the other operand. | Typing never consults `impl`s, so adding an `impl` never makes an existing literal ambiguous, as Go's untyped constants do. |
 | A leading zero is an error. | `0755` is octal in C and the shell, where it sets file permissions. Read as decimal, it would silently set the wrong permissions (*LLM habits*). |
 
 [Functions](#functions) explains how a local that is declared from a literal
@@ -190,9 +218,9 @@ Rules: [Scope](SPECIFICATION.md#scope).
 | A binding shadows | Allowed | Reason |
 |---|---|---|
 | A local or a parameter of an enclosing scope | No | The inner binding loses an update or reads a stale value, as an inner `err :=` does in Go. C# and Java reject it too. |
-| A function, a constant, or a theorem of its module | Yes | The shadowing is safe: a call of the shadowed function no longer type-checks. Rejecting it would make it an error to add a definition to one file when another file of the module has a local of that name. Two correct edits could then merge into a broken build (*parallel agents*). |
-| A module | Yes | The local is declared in the enclosing function, and a use of the module through it no longer type-checks. Rejecting it would forbid a local named `text` or `list` in every file that imports the module of that name. |
-| A type, a trait, or a capability of its module, shadowed by a generic parameter | No | The head of an `impl` declares the names in its brackets, so `impl Shown for Box[Marker]` would mean every `Box` where the type `Marker` was meant. |
+| A function, constant, or theorem of its module | Yes | Shadowing is safe because calls to the shadowed definition fail to type-check. Rejecting it would let a new definition in one file break a local in another (*parallel agents*). |
+| A module | Yes | Uses of the module through the local fail to type-check, and rejecting it would forbid locals such as `text` or `list` whenever that module is imported. |
+| A type, trait, or capability of its module, shadowed by a generic parameter | No | An `impl` header declares the names in its brackets, so `impl Shown for Box[Marker]` would bind a type parameter instead of the type `Marker`. |
 
 ## Types
 
@@ -205,7 +233,7 @@ Rules: [Built-in types](SPECIFICATION.md#built-in-types).
 | Rule | Reason |
 |---|---|
 | A size, a length, and an index are `UInt64`, and an offset is `Int64`. | A length is never negative, and a bounds check is one comparison. A subtraction that may go below zero is a compile error, so an unsigned index does not wrap. |
-| A `Character` is a Unicode scalar value. | It has a fixed size, so it is `Plain`, and its definition does not change between Unicode versions. A grapheme cluster has no fixed size, and its boundaries change as Unicode adds rules, so a grapheme is a slice of its string. |
+| A `Character` is a Unicode scalar value. | It has a fixed size, so it is `Plain`, and its definition is stable across Unicode versions. Grapheme cluster boundaries vary by Unicode version, so a grapheme is a string slice. |
 
 ### Type definitions
 
@@ -213,8 +241,8 @@ Rules: [Type definitions](SPECIFICATION.md#type-definitions).
 
 | Rule | Reason |
 |---|---|
-| A type keeps its fields in the order they are declared. | Messages, fixes, a derived `Ordered`, and a derived `Serialize` show fields in the order their author wrote, and all of them read one list. Moving a field re-checks every reader of the type, but a move that changes nothing else is rare, and adding or changing a field re-checks them under any order. |
-| The compiler chooses a record's layout in memory: fields of larger alignment first, and fields of equal alignment in declared order. | Less padding fits more values in a cache line. No program depends on where a field sits, so a later compiler can change the layout, as Rust's and Zig's can. A type shared with C will need a declared layout, as Rust's `repr(C)` gives. |
+| A type keeps its fields in declared order. | Diagnostics, fixes, derived `Ordered`, and derived `Serialize` all read one canonical field order. |
+| Record memory layout is unspecified. | Reordering fields reduces padding without breaking programs, as in Rust and Zig. C interop would need an explicit layout declaration such as Rust's `repr(C)`. |
 
 ### Tuple types
 
@@ -230,11 +258,11 @@ binds each field by position to a name the reader chooses:
 
 | Rule | Reason |
 |---|---|
-| A record matches by position only where it is declared a tuple type. | Reordering two fields of one type would otherwise silently swap the bindings of every positional pattern. Only a type whose field names stand for positions commits to an order. |
-| A tuple pattern has no parentheses. | Parentheses match fields by name in every type, so the semantics of a pattern never depends on whether its type is a tuple type. `for (_, group) in groups`, a habit from Rust and Swift, is an error whose fix removes the parentheses (*LLM habits*). |
+| A record matches by position only where it is declared a tuple type. | Reordering two fields of an ordinary record would otherwise silently swap every positional binding. |
+| A tuple pattern has no parentheses. | Parentheses match fields by name in every type, so pattern semantics never depend on whether the scrutinee is a tuple type. `for (_, group) in groups` is rejected (*LLM habits*). |
 | A tuple pattern is the whole pattern of a `let`, a `var`, or a `for`. | Without parentheses it cannot nest, and in a `match` arm or a lambda's parameters a comma already separates values. |
-| A tuple type is built as a function is called, by position and then by label. | Its field order is already part of its API, and its field names stand for positions, so a label such as `first:` repeats the position. The construction names its type, so a reader sees that the type is a tuple type; a pattern's type comes from its scrutinee, which is why parentheses in a pattern still match by name. |
-| In a tuple pattern, and among the positional arguments that build a tuple type, a bare name that names another field is an error. | `for value, key in ports` would bind each key as `value`, and `Span(end, start)` would put `end` in the field `start`. |
+| A tuple type is constructed positionally, then by label. | Field order is part of its API and construction names the type explicitly. Patterns take their type from the scrutinee, so parenthesized patterns still match by name. |
+| In a tuple pattern or positional tuple construction, a bare name matching another field is an error. | `for value, key in ports` would bind each key as `value`, and `Span(end, start)` would put `end` in `start`. |
 
 ### Recursive types
 
@@ -272,15 +300,26 @@ returns to its caller. A private method that takes `mut self` neither
 assumes the invariant on entry nor establishes it on return, so `insert` can
 call a helper while the list is unsorted.
 
+**An invariant cannot call a function whose proof depends on its type.** A
+contract is proven only for arguments that satisfy their invariants, so any
+function that uses or constructs the type assumes the invariant. Calling
+such a function inside the invariant creates a circular proof, whether the
+function takes `self` or constructs the type indirectly.
+
+**An invariant cannot call a function on a part of the same type either,**
+such as `rest[0].head()`. Allowing it soundly would require checking that
+every path back to the invariant passes only strictly smaller parts, because
+a callee that constructs a larger value around its argument would still
+close an unsound cycle. Constraints on recursive parts are stated over their
+fields with patterns instead.
+
 | Rule | Reason |
 |---|---|
-| An invariant belongs to the whole type, never to one variant. | It can state a fact about the whole value, such as a bound that holds in every variant, and a clause after the last variant is unambiguous. A condition on one variant is a `match` in the invariant, or a field whose type carries the condition. |
-| An invariant cannot call a function whose proof depends on its type. | A contract is proven for arguments that meet their invariants, so a function that uses a value of the type assumes the invariant, and an invariant that reads its contract is a circular proof. With `invariant self.value() <= 10` and `ensures result <= 10` on `value`, `Counter(count: 500)` proved: the check of the new value assumed the postcondition, which was proven only of a value that already met the invariant. The cycle needs no `self`: `invariant through(count) >= 0` is circular when `through` builds a `Counter`, since a false postcondition of a method that `through` calls then proves from the invariant. |
-| An invariant cannot call a function on a part of the same type either, such as `rest[0].head()`. | Some such invariants are sound by induction on the value, and some are not: where `head` reaches a function that builds a larger value around its argument, a false postcondition of `head` proved. Telling the two apart needs every way back to the invariant to be on a part, which [Termination](#termination) asks of a recursive call and the prover compares only for calls. Until it compares the same for an invariant, the condition is stated over the part's fields, with a pattern. |
-| An invariant clause that calls a definition private to its type's module is opaque in other modules. | The clause can only be proven where its definition is visible, so other modules gain nothing from the definition, and each obligation that holds a value of the type would carry it: `Map`'s index invariant added about 1 MB of axioms to every obligation of `Set`, `json`, and `toml`, and some ran out of steps. A module that builds the value from its fields cannot prove the clause, so no module can make a value that breaks it. |
-| A type with an invariant can still expose its fields. | An invariant protects facts about the contents of a value. `opaque` does a different job: it controls where a value is constructed and hides the representation ([Visibility](#visibility)). |
-| A step of an update suspends only its own type's invariant. | The step exists to pass through states that break that invariant. The invariants of its fields' types are not its to break, so it assumes them and meets them when it returns. Without them, a step would prove at each call that passes a field a fact that no step changes, such as a `String` field holding UTF-8. |
-| Other packages neither assume nor prove an opaque type's invariant. | They cannot build a value of the type, so they cannot break the invariant, and assuming it would put its clauses on every value in each of their obligations. The UTF-8 invariant of `String` made a failing obligation with a `String` in scope come back unknown, and pushed a map literal of 100 string keys past the step limit. What other packages rely on is stated by the contracts of the type's public functions, as `is_boundary` states that offset 0 and the offset after a byte below 128 are boundaries. |
+| An invariant belongs to the whole type, never to one variant. | It can state facts across all variants, and a clause after the last variant is unambiguous. Per-variant conditions use `match` or a constrained field type. |
+| An invariant clause calling a module-private definition is opaque outside its module. | Other modules cannot see the private definition and cannot construct a value that breaks the clause without proving it. |
+| A type with an invariant can still expose its fields. | An invariant constrains values; `opaque` controls construction and hides representation ([Visibility](#visibility)). |
+| A private `mut self` helper suspends only its own type's invariant. | Its fields' invariants belong to their types, so the helper assumes and preserves them instead of re-proving unchanged facts such as UTF-8 validity. |
+| Other packages neither assume nor prove an opaque type's invariant. | They cannot construct the type, so they cannot break its invariant. Guarantees for other packages belong in the contracts of its public functions. |
 
 ## Values and ownership
 
@@ -341,10 +380,10 @@ change to its API.
 
 | Rule | Reason |
 |---|---|
-| A name bound to a `Plain` value is a copy, not a view. | A `Plain` value is copied wherever it is moved: into a `var`, an `own` parameter, or a field. If a `let` viewed it, `point.x = 7` would be an error while a `let` of `point` is live, where the same code on an integer is accepted. |
+| A name bound to a `Plain` value is a copy, not a view. | A `Plain` value copies wherever moved; viewing it in a `let` would forbid mutating `point.x` while the `let` is live, unlike integers. |
 | A handle is not `Copyable`. | Copying one would duplicate an operating-system handle, which can fail, and `copy()` cannot fail. |
 | Generic code copies only under a `Copyable` bound. | An unbounded type parameter then accepts every type, handles included. |
-| A string literal is a `String` constant, copied where an owned `String` is needed. | Every `String` that code mutates or drops then owns its buffer. Copy-on-write needs a run-time test of whether the buffer is static before each write, drop, and copy. |
+| A string literal is a `String` constant, copied where an owned `String` is needed. | Every owned `String` owns its buffer, avoiding a run-time static-buffer test on every write, drop, and copy. |
 
 ### Views
 
@@ -353,8 +392,6 @@ Rules: [Views](SPECIFICATION.md#views).
 A view is a read-only reference to a value that another variable owns.
 While a view is live, its original cannot be mutated or moved. This prevents
 a dangling view: a `push` may reallocate the list that a range views.
-
-Three decisions let views exist without lifetimes.
 
 **Making a view does not make a copy.** A view is observationally equivalent
 to a copy: its original cannot be mutated while the view is live, so a read
@@ -374,18 +411,35 @@ which with a lifetime parameter. Truss's rule over-approximates: an argument
 that the result does not view stays immutable while the result is live. The
 rule excludes `Plain` arguments, such as indexes, so that case is rare.
 
+**A view is a mode of `List` and `String`, written `view T`, not a separate
+type.** A second type would duplicate every collection method and force
+copies across APIs. With one type, ownership of storage is stated only where
+it matters: fields, type arguments, return types, and stored parameters.
+
+**Views are read-only; elements are mutated through a mutable range,** as in
+`sort(mut items[1..])`. Mutable access always names the underlying place so
+ownership checks can prove disjointness against sibling arguments and views,
+and proofs write updates back to that place. Storing mutable slice access in
+a variable would allow aliased mutation of overlapping ranges.
+
+**A view implements a trait through a compiler-derived `impl`.** Methods
+defined in the viewed type's `impl` forward to the owner's implementation,
+which rejects `own` or `mut` parameters that would write or drop borrowed
+elements. Inherited methods instantiate with `Self = view T`, copying and
+dropping only views. Checking the derived `impl` under the ordinary `impl`
+rules enforces every required trait uniformly. Views can therefore implement
+`Ordered` (inheriting `max`, `min`, and `clamp`), so views work as `Map` keys
+and in `sort`.
+
 | Rule | Reason |
 |---|---|
-| Whether a type is a view is derived from its fields and its type arguments, and a record that holds a view is a view. | A view cannot escape inside a record or a collection, and only the part that is a view is declared. |
+| Viewness is derived from a type's fields and type arguments. | A view cannot escape inside a record or collection, and only the viewed part is annotated. |
 | Generic code that keeps a value requires `Storable`. | A type parameter may stand for a view, and the bound stops generic code from storing one. |
-| `mut` access is never stored. | It lasts for one call, one iteration, or one `provide mut` block, so the ownership check tracks no mutable reference from one statement to the next. |
-| A view is a mode of `List` and `String`, written `view T`, and not a second type. | A second type doubles every signature's choices and every method: `List` and its view each need `contains`, and a caller that holds one copies to call a function that takes the other. One type with one set of methods leaves a single question, whether a value owns its elements, and only a field, a type argument, a result, and a kept parameter answer it in writing. |
-| A view is read-only, and elements are written through a range of a mutable place, as in `sort(mut items[1..])`. | Write access then always names the place it writes, so the ownership check compares the written place with every other argument and view, and the prover writes the callee's changes back to that place. Write access held in a variable would let `var target = items[1..5]` overwrite elements that `items[0..4]`, passed beside it, still views. |
-| A range is passed `mut` only to a parameter that its function declares `modifies items[..]`. | A range has no capacity of its own, so a `push` through it would write over the elements that follow it. The clause states that the callee keeps the length, which the body check enforces and the caller's proof uses, so one function serves a whole list and a range of one. |
-| A read-only argument is compared with its parameter's type without `view`, so a `List[view String]` passes to a `List[String]` parameter and a `view String` looks up a `Map[String, Int64]`. | A view has the layout of the type that it views, and a callee cannot mutate, move, drop, or store a read-only parameter, so it cannot tell a view from an owned value. Without the rule a lookup would allocate a `String`, and a function over a list of texts would be written twice. |
-| A place of a `List` or a `String` given where a type parameter is undecided makes the type argument a view, as in `let found = Some(names[0])`. | A `let` bound to the place alone is a view with no annotation, and the place cannot be moved, so the only other reading is an error that asks for a copy. A view costs nothing and the ownership check tracks it; where an owner is wanted, the declared type or `copy()` says so. |
-| A parameter declared `T` is lent for the call, and one declared `view T` may be stored. | Most functions only read their arguments, so the plain type is the short spelling and promises the caller that nothing stays borrowed. A function that keeps a view says so in its signature, where the caller's ownership check reads it: the argument then stays borrowed while the stored view is live. |
-| A view implements a trait through an `impl` that the compiler derives: it forwards each method that the viewed type's `impl` writes, and inherits the rest with the view as `Self`. The derived `impl` must be acceptable as any `impl` is. | Stated as a condition of its own, the rule is a second list of what an `impl` must meet, and an entry that the list lacks is a hole: it once lacked the traits that a trait requires. Stated as an `impl`, it has no list. A forwarded method is compiled for an owner, so the call's own typing keeps a view from an `own` or `mut` parameter, where the method would drop or write elements that the view borrows. An inherited method knows `Self` only through the trait and the traits that it requires, so compiled for `Self = view T` it copies and drops views and writes no element. `Ordered` is the case that matters: its `impl` writes `compare`, and `max`, `min`, and `clamp` are inherited, so a view is a key of a `Map` and an element that `sort` orders. |
+| `mut` access is never stored. | It lasts for one call, one iteration, or one `provide mut` block, so ownership checks track no mutable reference across statements. |
+| A range passes `mut` only to a parameter declared `modifies items[..]`. | A range has no capacity of its own, so `push` would overwrite following elements. `modifies items[..]` guarantees unchanged length so one function serves lists and ranges. |
+| Read-only arguments ignore `view` when matching parameter types. | A view shares the layout of its owned type and read-only parameters cannot mutate, drop, or store it, letting `view String` look up `Map[String, Int64]` without allocating. |
+| A `List` or `String` place at an undecided type parameter infers a view (e.g., `Some(names[0])`). | Moving the place is illegal; inferring a zero-cost tracked view avoids requiring `copy()` unless ownership is declared. |
+| A parameter declared `T` is borrowed for the call; `view T` may be stored in the result. | Most functions only read arguments, so `T` promises nothing stays borrowed while `view T` alerts the caller's ownership check. |
 
 ### Lending methods
 
@@ -416,11 +470,11 @@ mutated. Such a type takes the new value in an ordinary method, as
 
 | Rule | Reason |
 |---|---|
-| Reading an element and mutating it in place are separate traits, `Index` and `IndexMut`. | A collection that packs its elements, such as a `BitSet`, has no place to lend `mut`. It implements `Index` to read an element and `IndexAssign` to replace one. |
-| A method may lend a value that it computes, and a mutation of that value is not written back. | Writing back would be code after the lend. |
-| A method lends a part of its first parameter, or a whole value that it made, and never a part inside a value it owns. | Nothing of the method then has to outlive its call except the part, which the caller holds. So the method can be compiled as a function and call itself. Swift's accessors lend such a part by keeping the accessor's frame alive. |
-| A lending call lends its whole receiver. | The method was proven on the assumption that nothing else uses `self` while the part is lent. |
-| An element or a range of a `List` or an `Array` is a place, as a field is, and calls no method. | A lending call lends its whole receiver, so `mut items[0]` passed beside `items[1]` would conflict, and the ownership check and the prover would not see which element a call wrote. As places, elements are parts of the sequence: disjoint parts pass side by side, and a write changes one element of the prover's model. |
+| Reading an element and mutating it in place are separate traits, `Index` and `IndexMut`. | A packed collection such as `BitSet` has no place to lend `mut`; it implements `Index` and `IndexAssign`. |
+| A method may lend a computed value, and mutating it is not written back. | Writing back would require code to run after the lend. |
+| A method lends a part of its first parameter or a whole value it built, never a part of an owned local. | The method's stack frame need not outlive the call, so it compiles as an ordinary function and supports recursion. |
+| A lending call lends its whole receiver. | The method was proven assuming nothing else accesses `self` while the part is lent. |
+| An element or range of a `List` or `Array` is a place, not a lending call. | A lending call locks its whole receiver; treating elements as places lets disjoint elements such as `mut items[0]` and `items[1]` pass side by side. |
 
 ### Loops
 
@@ -450,9 +504,9 @@ positions. [Cursors](#cursors) cover both cases.
 
 | Rule | Reason |
 |---|---|
-| A `for` loop calls `count`, `element`, and `cursor` through `Iterable`, `IterableMut`, and `IntoCursor`, never a method found by its name. | A method found by its name cannot be named in a bound, so generic code could not loop over a type parameter, and a type with such methods would have loops but not `Iterable`'s `map`, `filter`, or `fold`. The trait also states what every loop relies on: `element` requires a position below `count`, and a `mut` element leaves `count` as it was. |
-| Lending elements to read and to mutate are separate traits, `Iterable` and `IterableMut`. | A collection that packs its elements, such as a `BitSet`, has no place to lend `mut`. |
-| Consuming a collection is a trait of its own, `IntoCursor`, whose `type Cursor: Cursor` is the cursor's type. | A view such as a `view List` or a map's `Keys` is iterable but owns no elements to give up, and a `Heap` gives up its elements in order but has no positions. |
+| `for` loops dispatch through `Iterable`, `IterableMut`, and `IntoCursor`, never by method name. | Trait bounds let generic code loop over type parameters, inherit `map`/`filter`/`fold`, and rely on the trait contracts. |
+| Lending elements to read and to mutate are separate traits, `Iterable` and `IterableMut`. | A packed collection such as `BitSet` has no place to lend `mut`. |
+| Consuming a collection is a separate trait, `IntoCursor`, with `type Cursor: Cursor`. | Views such as `view List` or `Keys` are iterable without owning elements to yield, while `Heap` yields owned elements without positions. |
 
 ### Cursors
 
@@ -467,9 +521,9 @@ be stored, passed, and returned.
 |---|---|
 | A cursor never holds `mut` access. | `mut` access is never stored. A `mut` loop mutates elements in place, by position. |
 | A tree is visited by recursion, by `fold`, or by a cursor that holds an explicit stack. | *Nothing hidden.* The stack's allocations are written. C# and Python allocate the same stack behind a recursive generator. |
-| A cursor whose values run out implements `FiniteCursor`, which adds `remaining()` and promises that each `next` that returns `Some` makes it smaller. | A loop over it terminates with no measure written, and generic code reaches the measure through a bound or a condition. A method found by its name, the alternative, cannot be named in a bound, so neither generic code nor an adapter such as `Take` could use it. |
-| `Zip` is a `FiniteCursor` where its first cursor is. | A type has one `impl` of each trait, so `Zip` cannot also be one where only its second cursor is. |
-| `Chain` and `Peekable` are not `FiniteCursor`s. | Each measure would add two counts: the `remaining()` of both cursors, or of the cursor and its peeked value. A sum of two `UInt64`s can overflow, and a sum that saturates need not decrease. |
+| A terminating cursor implements `FiniteCursor`, adding a decreasing `remaining()`. | Loops over it terminate without annotations, and generic code and adapters such as `Take` can bound on it. |
+| `Zip` is a `FiniteCursor` where its first cursor is. | A type has one `impl` of each trait, so `Zip` cannot also implement it when only its second cursor is finite. |
+| `Chain` and `Peekable` are not `FiniteCursor`s. | Adding two `UInt64` counts can overflow, and a saturating sum need not decrease. |
 
 ### Lambdas
 
@@ -495,15 +549,15 @@ caller reads from the lambda's body
 
 | Rule | Reason |
 |---|---|
-| Only a lambda that captures nothing can be stored. A function-typed parameter is non-escaping unless it is `own`. | A lambda that captures is a view, and a view cannot escape. |
-| A lambda's parameter types are decided before its body is checked: by its expected function type, or by an annotation. | *Local reasoning.* Rust checks a closure's body before it knows the parameter types, and "type annotations needed" is one of its commonest errors. |
-| A lambda's parameter may have an annotation, which states the mode and the type that the expected function type gives. | Type inference stops at the statement ([Functions](#functions)), and every other binding can state a type that its statement does not decide. Without the annotation, a stored lambda needs a typed `let` that restates its parameters by position, and a generic callee needs every type argument in brackets. An annotation that converted the argument would be the only annotation that converts. |
-| An annotation writes the mode as a function's parameter does. A parameter without an annotation writes none. | `score: Score` is read-only in a signature and in a lambda alike. A bare mode keyword would show nothing: at a call site it shows the mutation of an existing place, and a lambda's parameter is a new binding. |
-| A lambda declares no result type. | The body's value has a type, and the expected function type's result is checked against it. A written result type would restate one of the two. |
-| `return` exits the lambda. | Kotlin's non-local `return` from an inline lambda is a known source of confusion. |
-| A lambda has one form, `fn(x) { ... }`, passed inside the call's parentheses. | *One spelling.* A block's value is its last expression, so `x => x * 2` would be a second form, and a trailing lambda a second way to pass an argument. |
-| A lambda names its parameters. | An implicit parameter such as `it` or `$0` is not a descriptive name ([Names](#names)). |
-| A lambda has no `requires` or `ensures` of its own: its body is its contract. | A caller reads `visit.ensures` from the lambda's body, so an `ensures` on the lambda would restate the body. A lambda's own `requires` would bind no one, since the callee that calls it cannot see it. A callback that needs a contract of its own, to be reused or to hide its body, is a named function. |
+| Only a lambda that captures nothing can be stored; function parameters are non-escaping unless `own`. | A capturing lambda is a view, and a view cannot escape. |
+| Lambda parameter types are decided before the body is checked. | *Local reasoning.* Checking the body first, as in Rust, produces distant "type annotations needed" errors. |
+| A lambda parameter may annotate its mode and type. | Because inference stops at the statement ([Functions](#functions)), annotations avoid restating full types on stored lambdas or generic callees. |
+| Parameter annotations write modes as signatures do; unannotated parameters write none. | Modes match signatures uniformly, and a bare mode keyword on a new binding would add no clarity. |
+| A lambda declares no result type. | The body's expression already has a type checked against the expected function type. |
+| `return` exits the lambda. | Non-local `return`, as in Kotlin's inline lambdas, obscures control flow. |
+| A lambda has one form, `fn(x) { ... }`, passed inside call parentheses. | *One spelling.* Short arrows (`x => x * 2`) and trailing lambdas would create alternate forms. |
+| A lambda names its parameters. | Implicit parameters such as `it` or `$0` are placeholders, not descriptive names. |
+| A lambda has no `requires` or `ensures`; its body is its contract. | Callers read `visit.ensures` from the body, and callees cannot see a lambda's own `requires`. Reusable or opaque contracts use named functions. |
 
 ### Handles
 
@@ -531,20 +585,26 @@ therefore has no second kind of function for compile time, as Rust has
 functions can run. A lookup table or a `Regex` is then data in the program.
 No code builds it at startup, and no mutable global holds it.
 
+**A constant's value must be pure data.** Functions hold code addresses,
+handles represent operating-system resources that exist only at run time,
+and shared state would create mutable globals. An expression built solely
+from literals, constructors, and constants is judged by the values it
+actually constructs, so `shutdown: Option[Shutdown] = None` is valid even
+though `Option[Shutdown]` could hold shared state. A function call's
+result is judged by its concrete return type, which cannot mention a type
+parameter. Collection literals are allowed because they hold only their
+elements.
+
 | Rule | Reason |
 |---|---|
-| `truss check` evaluates a constant whose value calls a function. | The prover then knows the value, as it knows the value of `24 * 60 * 60`, and an evaluation that fails is an error of the check and not of a later build. The result is stored under a key over the code that the evaluation reaches, so a later check evaluates nothing until that code changes. |
-| A proof knows an evaluated value as far as it sees the type: every scalar, and every field of a record or a variant whose fields are visible to it. | The whole value reaches the prover, which states it with the constructors that the proof's own query declares. An opaque type of another package is abstract there, so its fields are never stated, and `opaque` hides the representation from an evaluated value as it does from an `ensures`. |
-| A proof knows a collection, and an opaque type of another package, by the contracts of the calls that build it. | To such a proof the value is its model, and `model()` returns a type that exists only in specifications, so no evaluation computes it yet. |
-| A constant that a type names calls no function. | A constant can appear in a type, as in `Array[UInt8, digest_size]`, so type checking never waits for code to run. A value computed by a call exists only after its callees are checked, compiled, and run, and the stages of the code database read only the facts of earlier stages. The compiler evaluates a value that calls no function from its text, before any type is decided, and the check of a `match`'s cases reads the same evaluation. |
-| Every constant expression follows one rule. | The value of a constant, a default, and the condition of an assertion by evaluation are the same construct, so a default that needs a call does not have to become a named constant, and one diagnostic names what an expression may hold. A site adds a rule only where its meaning needs it: a count calls no function, and an assertion names no type parameter. |
-| The value holds no `if`, `match`, or lambda of its own. | Every stage reads a value as one expression with no local variable. A function holds the other code, at the cost of one name. |
-| A constant's value is data: each value it stores is built from literals, constructors, and constants, or has a type that holds no function, handle, or state that tasks share. | The value is data in the program. A function holds the address of code. A handle stands for something that the operating system holds only while the program runs. State that tasks share would be a mutable global. A value built only from what the expression names holds only that, so `shutdown: Option[Shutdown] = None` is data although its type could hold shared state. A call could build any value of its type, and an instantiation could make a type parameter any type, so a call's result is judged by its type, and that type names no type parameter. A collection literal holds its elements and the fields of its own type, so `items: List[Item] = []` stays allowed. |
-| A constant cannot depend on itself through the code that it calls. | The compiler would need the value to compute the value. A read of a constant is an edge of the call graph, so the check that finds a recursion finds this cycle. |
-| An evaluation is limited by the CPU time that it uses. | A wall-clock limit would fail a build on a busy machine that an idle machine passes, and agents and CI jobs share machines. CPU time varies only with the speed of the processor, and the limit is far above the need of any constant. A count of steps would vary with nothing, but the count would be compiled into every function that an evaluation and a test both reach, or into a second copy of each. |
-| The evaluations that a check or a build needs run as the entries of one program, in the test runner. | A program for each evaluation costs a C compilation and a link for each computed constant and each tagged template. An evaluator is to the runner what a test is: a function with no parameter, whose output the runner captures, and which may panic, reach a `todo`, or pass a limit. The runner isolates each entry in a worker process and uses every core. An evaluator that reads an evaluated constant holds that value as data, so it is compiled after that constant is evaluated: the evaluations run in layers, and one program holds one layer. |
-| A `todo` that an evaluation reaches leaves the tests that reach the constant incomplete. | The constant is unfinished code, as a function with a `todo` body is, and the tests of the code beside it still run. |
-| A constant computed from a constant that depends on itself is unfinished, as one whose evaluation reaches a `todo` is. | The check reports the cycle once, at the constant that depends on itself. An evaluation error at each constant computed from it would be a cascading error, a second diagnostic for the same mistake. A proof that needs the value still fails, and says why the value is not known. |
+| `truss check` evaluates constants that call functions. | Proofs know the evaluated value, and evaluation failures surface during checking rather than in a later build. |
+| A proof knows an evaluated constant up to visibility boundaries. | Scalars and visible fields are known concretely; opaque types from other packages remain abstract so `opaque` hides representation from proofs. |
+| A proof knows collections and foreign opaque types by the contracts of the calls that build them. | Proofs reason about them through their specification-only `model()`. |
+| A constant used in a type cannot call functions. | Types such as `Array[UInt8, digest_size]` must resolve during type checking without compiling or running code. |
+| Constant values, parameter defaults, and `assert ... by evaluation` share one constant-expression rule. | Defaults that call pure functions need not become named constants; sites add limits only where needed (no calls in type counts; no type parameters in assertions). |
+| A constant expression holds no `if`, `match`, or lambda of its own. | Complex logic lives in a named pure function instead. |
+| A constant cannot depend on itself through called code. | Computing its value would require the value itself. |
+| A `todo` reached during evaluation leaves tests that reach the constant incomplete. | The constant is unfinished code, like a `todo` function body, and unrelated tests still run. |
 
 ## Functions
 
@@ -576,27 +636,30 @@ takes positional arguments and a construction takes labels.
 
 | Rule | Reason |
 |---|---|
-| Arguments are positional, and a label is optional. | Most languages pass arguments by position, and agents kept doing so in Truss after reading a rule that required labels. The required label prevented no swap: its fix labeled each argument with the parameter at its position, which keeps a swapped order, and agents apply a fix without reading it. |
-| Labeled arguments follow the positional ones, in any order. | A label exists so that the caller need not know the position. Swift requires the parameter order, so its caller must know both. Python, Kotlin, and C# accept labels in any order. |
-| A positional argument cannot follow a labeled one. | Its parameter would depend on the labels before it. Kotlin and C# allow it when each earlier label is at its own position, which is an order rule again. |
-| Arguments are evaluated in the order written. | A reader reads them in that order, and construction evaluates fields in the same order. |
-| A variable named like a parameter is positional. | `gcd(second, first % second)` passes `second` to `first`, as written. Matching by name would make a call's semantics depend on the names of the caller's variables. |
-| No declaration requires a label. | Swift lets each parameter's author require its label, so the syntax of a call depends on the callee's declaration. |
-| A call through a function value takes no labels. | Labels in function types would make types that differ only in labels convert into each other. |
-| A record with more than one field takes no positional argument, unless it is a tuple type. | Field order has no meaning, so a positional argument would make it part of the record's API. A variable named like a field needs no label, because its name already names the field. |
-| A construction and a record pattern report a mistake under the same code. | An agent learns one code for one mistake, and the tools that rank diagnostics by code count it once. |
-| A fix labels bare values only when their fields are certain: one field left open for one bare value, or a bare value for every field in declared order. | Agents write bare values in declared order, so the second case labels what they meant. Where some fields are labeled or skipped with `..`, the position of a bare value does not say which field it means, and a fix would apply a guess. |
-| Construction uses parentheses. | `{` then always starts a block in an expression. With braces, `if kind == Kind.Unit { x }` is ambiguous between a record and a block, which Rust and Go resolve with a special rule. |
+| Arguments are positional, with optional labels. | Most languages pass arguments positionally (*LLM habits*), and requiring labels does not prevent swaps when automated fixes label by position. |
+| Labeled arguments follow positional ones, in any order. | Labels exist so callers need not recall order; Python, Kotlin, and C# allow any order, whereas Swift requires parameter order. |
+| A positional argument cannot follow a labeled one. | Its target parameter would depend on preceding labels. |
+| Arguments are evaluated in written order. | Readers follow left-to-right order, matching record construction. |
+| A variable named like a parameter is still positional. | `gcd(second, first % second)` passes `second` to `first`; matching by variable name would make call semantics depend on caller names. |
+| No declaration requires a label. | Call syntax stays uniform instead of depending on per-parameter declarations as in Swift. |
+| Calls through function values take no labels. | Labels in function types would force conversions between types that differ only in parameter names. |
+| A multi-field record takes no positional arguments unless it is a tuple type. | Field order is not part of a record's API. A variable sharing a field's name needs no label because its name already identifies the field. |
+| Construction uses parentheses. | `{` always starts a block, avoiding Rust and Go's `if kind == Kind.Unit { x }` ambiguity. |
 
-A parameter can have a default:
+**A parameter with a default has one declaration.** A trait method may
+declare a default only if it has a body, and no `impl` may override it or
+restate it. With two declarations, C++ and C# use the static type's default
+(giving one call two results depending on the static type) while Scala and
+Python use dynamic defaults that generic callers and trait contracts cannot
+know. The cost is that adding a parameter to an `impl`-provided trait method
+edits every call.
 
 | Rule | Reason |
 |---|---|
-| An argument for a parameter with a default can be omitted. | Adding a parameter is then an edit in one place. Without defaults every call site is edited, which in a codebase shared by agents is a large diff that conflicts with their work (*parallel agents*). Truss has no overloading by parameter type, so a default is also the alternative to near-duplicates such as Rust's `sort`, `sort_by`, and `sort_by_key`, and to option structs and builders. |
-| A default is a constant expression, evaluated once. | It is the same at every call, has no effect, and costs one read of a constant: a read-only parameter views it, so `names: List[String] = ["ab", "cde"]` allocates nothing at a call, and a `mut` or `own` parameter receives a copy. Values cannot alias, so one value read at every call behaves as the expression written at each. |
-| A default that names a type parameter is evaluated for each instantiation. | `extra: Option[Item] = None` then needs no named constant, which could not name `Item`. A proof knows such a default by its code and the contracts of its calls, and the compiled program holds one evaluated value for each instantiation that it uses. |
-| The caller applies the default. | An omitted argument is then an ordinary argument: the callee takes no record of the arguments that were passed, and the prover and the compiled program read one value from one declaration. C# also copies a default into each caller, and there a caller compiled earlier keeps the old value. A Truss build compiles a caller again when a default that it reads changes. |
-| A method with a default has one declaration. A trait's method declares a default only if it has a body, and then no `impl` overrides it and no trait restates it. | A call on a known type names the `impl`'s method, and a call through a bound names the trait's. With two declarations, C++ and C# take the default of the static type, so one call on one value has two results. Scala and Python take the callee's default, which a caller through a bound cannot know and a trait's contract cannot state. Kotlin rejects a default in an override, and Swift rejects one in a protocol's requirement. The cost is that adding a parameter to a method that each `impl` writes edits every call. |
+| An argument for a parameter with a default can be omitted. | Adding a parameter edits one declaration instead of every call site (*parallel agents*) and replaces parameter-type overloads, option structs, and builders. |
+| A default is a constant expression, evaluated once. | It is effect-free and costs one constant read: read-only parameters view it without allocating, while `mut` and `own` parameters receive a copy. |
+| A default naming a type parameter is evaluated per instantiation. | `extra: Option[Item] = None` needs no named constant, and proofs reason about it from its expression and contracts. |
+| The caller supplies the default. | Omitted arguments become ordinary arguments, so callees do not track presence and proofs read one value from one declaration. |
 
 ### Explicit type arguments
 
@@ -622,26 +685,32 @@ the capabilities of the code that a function calls. A condition covers the
 other case: a capability that the function's own code needs for some type
 arguments only.
 
+**Any capability may carry a condition on values (`uses X unless P`).** This
+replaces `requires P` with a choice at each call site: prove `P`, or hold
+capability `X`. The rule is uniform across capabilities, while each
+capability's absence imposes its own obligations: without `Panic`, potentially
+failing operations must be proven; without `RunForever`, loops and recursion
+must be proven to terminate; without any other capability, calls using it
+must be ruled out.
+
 | Rule | Reason |
 |---|---|
-| A condition is a conjunction of bounds, or of expressions over the arguments. | A bound is decided by the `impl` lookup that a call's bounds already use, so the capability check decides a bound without the prover. The prover decides a condition on values. |
-| Any capability takes a condition on values. | It replaces `requires P` with a choice for each caller: prove `P`, or have the capability. The rule is the same for every capability; what a capability's absence obliges is its own: without `Panic` the operations that could fail are proven, without `RunForever` loops and recursions are proven to end, and without any capability the calls that use it are ruled out. |
-| A function whose `RunForever` has a condition on values states no `time` clause. | A `when` condition takes no values, so no clause could say where the time is bounded. |
-| A grant covers a capability with a condition on values as it covers the capability. | A dependency may call the function where the condition fails, so the package that depends on it must allow the capability. |
-| A call to a function that uses `X unless P` is never a type error. | The capability check cannot decide `P`. The prover obliges `P` where the caller lacks `X`. |
-| The body is proven with every capability it declares, and once more for each capability with a condition on values, assuming its condition without that capability. | Where `P` holds the function promises not to use `X`, so that run rules out every call that uses `X`. One run for each capability is enough: having another capability does not decide whether `X` is used, and the run without `Panic` proves the operations that would otherwise panic. |
-| A function with conditions on values is compiled once for each set of those capabilities that its callers have no evidence for. A caller calls the copy that assumes the conditions of the capabilities it lacks, and passes no evidence for them. | A caller that proved `P` runs as fast as with a `requires`. The caller's evidence picks the copy, so code generation reads no proof. |
-| A specification may call a function whose only capabilities have conditions on values, and proves the conditions there. | Where they hold the function uses no capability, and a specification uses none, so each condition is a precondition there as a `requires` is. `text.byte(i)` stays usable in an `invariant` after `byte` moved from `requires` to `Panic unless`. |
-| `expect` uses `Panic unless self is Some(_)`. | Code that proves its value present calls `expect` without declaring `Panic`. |
-| A trait's method takes a condition on values. An `impl`'s method states its own, which the trait's implies. | The integer conversions and the operator traits guard overflows, so generic code over them panics where code over a built-in type does. The trait's condition implies the `impl`'s as the trait's `requires` implies the `impl`'s, so a caller that proved the trait's condition can call the copy of the `impl`'s method that assumes the `impl`'s. |
-| An `impl`'s method of a trait method that uses `X unless P` uses no `X` without a condition. | The `impl`'s method would use `X` where `P` holds, in a caller without `X`. |
-| A capability's method takes no condition on values. | `provide` chooses the implementation when the program runs, and the implementation's capabilities are the provider's, so a caller's proof of the condition would not stop it from using them. |
-| `when` takes no condition on values. | `requires P ==> Q` and `ensures P ==> Q` already say it. |
-| Every clause of a function and of a loop takes a condition. | A clause with a condition is proven through the body's loops and recursion, and their invariants and measures name the methods that the clause names: an `ensures` of `extend` that counts the elements `when Source: FiniteCursor` needs a loop `invariant` that names `remaining()`, and a recursion over a cursor needs `decreases source.remaining() when Source: FiniteCursor`. A call decides the condition of a `requires` by the `impl` lookup that decides every other clause's. |
-| A condition names a type parameter or `Self`, as a bound does. | A generic list bounds no associated type: only the trait that declares one bounds it, and `[Element, Items: Cursor[Element = Element]]` names one through a parameter. A condition on `Items.Element` would be a bound that no generic list can write. |
-| An associated capability set takes conditions, as `uses` does. | An adapter's `next` that pulls its source in a loop terminates where the source is a `FiniteCursor`. Without a condition the set says `RunForever`, and every caller of the adapter needs it. |
-| A clause with a condition is checked and proven with the condition's bounds, and the body without them. | The body runs for every instantiation, so it calls only methods that every instantiation has. The clause describes the instantiations that meet the condition, so it can call the methods of the condition's traits, such as `source.remaining()`. |
-| The condition follows `when` or `unless`. | A line that starts with `if` begins a statement, so `if` could not put a condition on the line after a long `ensures`. `where` stays an error, because Rust's `where` states a bound that the caller must meet (*LLM habits*). |
+| A condition is a conjunction of trait bounds or of value expressions over arguments. | Type checking resolves bounds via `impl` lookup; the prover resolves value conditions. |
+| A function whose `RunForever` has a value condition states no `time` clause. | `when` accepts only bounds, so no `time` clause could express where the function terminates. |
+| A grant covers a value-conditioned capability as it covers the capability itself. | A dependency may call the function where the condition fails, so its manifest must grant the capability. |
+| Calling a function with `uses X unless P` is never a type error. | Type checking cannot decide `P`; the prover obliges `P` whenever the caller lacks `X`. |
+| A body with `uses X unless P` is proven both with `X` and under `P` without `X`. | Where `P` holds, the function promises not to use `X`, ruling out calls or panicking operations that require it. |
+| Specifications may call functions with value-conditioned capabilities by proving their conditions. | Where the conditions hold the call is pure, keeping functions such as `text.byte(i)` usable in invariants and contracts. |
+| `expect` uses `Panic unless self is Some(_)`. | Code that proves a value is `Some` calls `expect` without declaring `Panic`. |
+| Trait methods take value conditions; an `impl`'s condition must be implied by its trait's. | Generic operators and conversions guard overflows like built-in types, and proving the trait's condition satisfies every `impl`. |
+| An `impl` of a trait method with `uses X unless P` cannot use `X` unconditionally. | It would use `X` where `P` holds in callers without `X`. |
+| A capability method takes no value condition. | `provide` chooses the implementation at run time, so a caller's proof could not constrain the provider's effects. |
+| `when` takes no value condition. | `requires P ==> Q` and `ensures P ==> Q` already express conditional contracts. |
+| Every function and loop clause takes a `when` condition. | Conditional contracts require conditional loop invariants and measures that call methods from the condition's bounds, such as `source.remaining()`. |
+| A bound condition names only a type parameter or `Self`. | Associated types are not bounded directly in generic parameter lists. |
+| Associated capability sets take conditions, as `uses` does. | A cursor adapter whose `next` loops over its source can drop `RunForever` when `Source: FiniteCursor`. |
+| A conditional clause is checked with its bounds; the body is checked without them. | The body runs for every instantiation, while the clause describes only instantiations meeting its bounds. |
+| Conditions follow `when` or `unless`. | `if` starts a statement on a new line, and `where` stays an error because Rust uses it for caller bounds (*LLM habits*). |
 
 ### Termination
 
@@ -685,24 +754,35 @@ socket puts `RunForever` in its `Uses`, and a list's cursor does not, so
 `skip` over a list's cursor terminates and `skip` over the socket's may
 not.
 
+**Structural recursion uses size-change termination.** Every cycle of calls
+must pass some parameter a strictly smaller part of itself, without needing
+a fixed parameter order, as in Agda and Isabelle. To supply
+an induction hypothesis for proofs without an explicit `decreases`, the
+prover constructs a lexicographic ranking from the size-change graphs
+(following Krauss and Ben-Amram–Codish's SCNP) so mutual contracts cannot
+prove one another circularly.
+
+**Higher-order structural recursion relies on parametricity.** A generic
+function is checked once for all type arguments and cannot fabricate values
+of an unconstrained type parameter, so callbacks and trait methods receive
+only parts of the arguments it was given. This reasoning stops wherever a
+bound, callback, or type can produce fresh values of the type parameter, and
+it relies on Truss having no specialization, downcasting, or runtime type
+tests.
+
 | Rule | Reason |
 |---|---|
-| Structural recursion needs no annotation, and other recursion states `decreases`. | Lean accepts structural recursion in the same way. Dafny infers a measure. A structural check with an explicit clause is more predictable than an inference that may fail. |
-| Structural recursion is checked by size-change termination: every cycle of calls passes some parameter a part of itself. | It is the criterion that Agda and Isabelle use, and it needs no order chosen in advance. The order of the parameters as declared rejected recursions that end: a cycle through two functions, an `equal` whose generic callee may pass the two sides in either order, and a function whose first parameter grows while its second shrinks. The parts of an argument are read from the MIR, by the projections that take a field or an element out of a place, so a call needs no query of the solver. |
-| Code passed to a generic function is compared by parametricity. | A generic function is checked once, for every type argument, so it does not know the code that it is passed, but it has no value of the type parameter except those its arguments hold. The code is therefore called on parts of those arguments. The rule is void where the function can make a value of the type parameter, so a bound that makes values, a function parameter that returns one, and a type that holds one outside its value end the comparison. It also rests on a property of the language: specialization, downcasting, or a test of a value's type would each let generic code make a value of a type parameter. |
-| The induction hypothesis of a recursion without `decreases` is a ranking built from its size-change graphs. | A proof assumes a callee's contract at each call, so an order that the proof assumes contracts below must contain every call of the cycle, or the two assumptions prove each other. Size-change termination gives no such order. The ranking does: a lexicographic tuple of the largest size of some parameters of each function and a level of each function, which every call decreases. It is the form that Isabelle's size-change method certifies (Krauss; Ben-Amram and Codish's SCNP). A group for which no ranking is found ends all the same, and its proofs take contracts only at their calls. |
-| A `decreases` is not compared through code passed to a generic function. | A measure is a formula of the caller's parameters, and parametricity says only which values the generic function passes on, not how a measure of them compares with the caller's. |
-| A recursion through a method that an `impl` derives or inherits is rejected. | A derived method is generated, and an inherited method is the trait's provided body, which is checked once for every `impl`. Neither states a measure for the `impl`, so a caller on the cycle has nothing to compare, and accepting the call would assume that the cycle ends. A method written in the `impl` states the measure. The alternative is to check each provided body again for each `impl` that inherits it, which proves the same code once per `impl` and gives a trait's author errors in code that the author did not write. |
-| A `while` loop whose condition compares two sides with `<`, `<=`, `>`, or `>=`, or begins a chain of `&&` with such a comparison, has the distance between them as its default measure, and a `for` loop over a `FiniteCursor` has the cursor's `remaining()`. | Most loops count toward a bound that their condition names, so `decreases high - low` would only repeat the condition. The comparison that begins a chain of `&&` is the bounds check that guards the rest, as in `at < text.length() && text.byte(at) == 32`. Dafny takes the same default for a loop. A cursor's `remaining()` states its measure once, in its `impl` of `FiniteCursor`, for every loop over it. |
-| A written measure holds in every function, including one that uses `RunForever`. | A reader takes a written `decreases` as a fact. If `RunForever` switched measures off, a function that declares it for one loop would leave the measures of its other loops unchecked. A cursor's `remaining()` is written too, in its `impl` of `FiniteCursor`, and no loop body can change the cursor. |
-| A `while` loop's default measure and structural recursion are checked only in a function without `RunForever`. | Both are inferred from code that may not be meant to end. A loop that draws samples until it has accepted enough, as `sample_ntt` does, compares toward a bound that an iteration may not approach. |
-| Each part of a body that removing a capability would leave to prove uses the capability. A loop that takes its default measure and a recursion use `RunForever`, and an integer operation that can fail and a call of a function whose `Panic` has a condition use `Panic`. | Removing `RunForever` would check that measure or that recursion, and removing `Panic` would oblige the operation or the callee's condition. Either may not hold, as in `sample_ntt`. A warning cannot be silenced, so a warning whose fix fails the proof would stay. |
-| A call of another member of a recursion uses what the callee declares, as any call does. | A capability that the members declare only for each other is then not reported. Reporting it would need the recursion group's needs, computed once for the group, and each member's warning would have a fix that does not compile alone, since the other members still declare the capability that its calls require. |
-| A loop without a measure uses `RunForever`. | The capability check then covers the loop in every body, as it covers a call. A lambda's loop needs no rule of its own: the lambda's capabilities are inferred from its body. |
+| Structural recursion needs no annotation; other recursion states `decreases`. | An explicit clause for non-structural recursion is more predictable than inferring arbitrary measures, as in Lean. |
+| `decreases` is not tracked through callbacks passed to generic code. | Parametricity tracks sub-values, not arithmetic relationships between arbitrary measures. |
+| Recursion through a derived or inherited trait method is rejected. | Neither declares a measure for the `impl`, and re-proving a trait's provided body per `impl` breaks modular verification. Writing the method in the `impl` supplies the measure. |
+| Comparison-bounded `while` loops and `FiniteCursor` `for` loops have default measures. | Loops counting toward a bound (including `&&`-guarded bounds checks) default to the distance between bounds, as in Dafny, and `FiniteCursor` supplies `remaining()` once for every loop. |
+| Explicit `decreases` measures are always checked, even with `RunForever`. | A written measure is a contract; declaring `RunForever` for one loop must not silently disable termination checks on other loops. |
+| Default `while` measures and structural recursion are checked only without `RunForever`. | They are inferred from code that may intentionally loop indefinitely, such as rejection sampling. |
+| A loop without a measure uses `RunForever`. | The capability check then covers unbounded loops uniformly across functions and lambdas. |
 | Nothing implements `RunForever`. | A `provide` of it would let a function that does not declare `RunForever` run forever. |
-| A function that uses `RunForever` has no `time` clause, and one that uses `RunForever unless C` states its `time` clause `when` a condition that implies `C`. | A written clause holds, and the time of a function that may run forever has no bound. Where `C` holds, the function terminates, and its time has a bound. |
-| A manifest grants `RunForever` to a dependency as it grants any other capability. | A dependency that is granted nothing then terminates, as well as reaching nothing outside its arguments. |
-| A capability method that waits for the world terminates unless it declares `RunForever`. | A capability method returns to its caller once the world answers. If waiting counted as running forever, nearly every function that reads input would declare `RunForever`, and the capability would no longer separate a loop that has no measure from one that has. |
+| A function using `RunForever` has no `time` clause; under `RunForever unless C`, `time` requires a condition implying `C`. | A non-terminating function has no time bound; where `C` holds, it terminates and can be bounded. |
+| A manifest grants `RunForever` to a dependency as it grants any other capability. | A dependency granted no capabilities terminates and has no external effects. |
+| A capability method that waits for the world terminates unless it declares `RunForever`. | Waiting returns once the world answers; treating I/O waits as divergence would force `RunForever` onto nearly every I/O function. |
 
 ### Cost clauses
 
@@ -742,15 +822,14 @@ worst case instead.
 
 | Rule | Reason |
 |---|---|
-| A countable resource takes an exact bound, and time takes only `O(...)`. | An exact bound can state that each item is processed exactly once. A concrete time cannot be proven across machines. |
-| `O(f)` bounds the cost for every input, not only for large inputs. | The textbook definition is a limit, which a prover handles poorly, and it gives wrong answers for bounds in several variables. |
-| A bound can mention `result`. | An output-sensitive bound, such as the bound of a function that returns its matches, cannot be stated otherwise. |
-| The `time` of a generic function counts the methods of its bounds. | `O(self.length())` would be false for `contains` on a list of strings, where one comparison is not one step. `String` could not keep a promise of `O(1)` on `Equal.equal`, and a second trait for constant-time comparison would give every generic method two overloads. |
-| A type that declares a `cost potential` is not `Plain`. | An implicit copy would give two values one potential, and an amortized callee could spend it twice. |
-| A capability method's bound counts the change in its provider's potential, plain or `amortized`. | No caller can read a provider, which a `provide` block outside it supplies. The `impl` is where the provider's potential changes, so the `impl` is where the change is checked, and a collecting provider can still state a bound. |
-| `amortized` takes only an `O(...)` bound on `time`, `allocations`, or `allocated_bytes`. | Potential is credit in time or memory. Counted against calls it would let a push's credit pay for calls, and an exact `<=` or `==` count has no slack to borrow. |
-| A caller with an amortized bound counts an amortized callee at the callee's bound, not at its actual cost less the potential it makes. | Counting actual cost made every caller cancel each callee's potential against its own, through the capacity of `List`'s storage. In a loop the cancellation was syntactic, so a loop that pushed on one path and not the other failed to prove. |
-| A function that calls a callback bounds its allocations with `allocations(visit)`, and its allocated bytes with `allocated_bytes(visit)`. | `Option.map` allocates what its callback allocates. Without the term it states no allocation bound, and a function with `cost allocations <= 0` then calls no combinator, even with a lambda that allocates nothing. The alternative is an allocation clause on the type of every callback, which rejects each function that states none. |
+| A countable resource takes an exact bound, and time takes only `O(...)`. | Exact bounds verify counts such as one call per item; concrete time cannot be proven across machines. |
+| `O(f)` bounds the cost for every input, not only asymptotically. | Limits are poorly suited to automated provers and misbehave for multi-variable bounds. |
+| A bound can mention `result`. | Output-sensitive bounds cannot be stated otherwise. |
+| The `time` of a generic function counts the methods of its bounds. | `O(self.length())` would be false for `List[String].contains`, where `Equal.equal` is not `O(1)`. |
+| A type declaring a `cost potential` is not `Plain`. | An implicit copy would duplicate potential and let an amortized callee spend it twice. |
+| A capability method's bound counts the change in its provider's potential. | Callers cannot inspect providers, so potential changes are checked in the `impl`, allowing stateful providers to state bounds. |
+| `amortized` applies only to `O(...)` bounds on `time`, `allocations`, or `allocated_bytes`. | Potential is credit in time or memory; exact counts have no slack to borrow, and credit cannot pay for capability calls. |
+| Higher-order functions bound allocations with `allocations(visit)` and `allocated_bytes(visit)`. | Combinators such as `Option.map` allocate what their callback allocates; without these terms, zero-allocation code could not call them without constraining every callback's type. |
 
 ### Function types
 
@@ -761,9 +840,9 @@ A function type puts its clauses after its result, inside parentheses, as in
 whole clauses, not one or two effect keywords, so the clauses come in the
 order they have in a definition, and the parentheses mark where they end.
 
-| Rule | Reason |
-|---|---|
-| A bound in a function type is an integer literal. | Type checking compares a function value's clauses with its expected type's without the prover, and two literals compare as numbers. A bound that named a value would need a proof at each comparison, and a field's type or a type argument has no value in scope to name. |
+A cost bound in a function type must be an integer literal. Type checking
+compares function types without invoking the prover, and a field's type or
+type argument has no runtime values in scope to name.
 
 ### Callback contracts
 
@@ -771,11 +850,11 @@ Rules: [Callback contracts](SPECIFICATION.md#callback-contracts).
 
 | Rule | Reason |
 |---|---|
-| A `requires` or an `ensures` in a function type appears only on the type of a definition's parameter. | Type checking compares function types without the prover, so no type that values are stored in or compared by carries a clause that would need a proof. |
-| A callee names the postcondition of the function passed as `visit.ensures(...)`, a relation. | A callback that reads `Random` returns different results for one argument. Two occurrences of `transform(value)` in a formula are equal, so a contract that called the callback would promise what it does not keep. The relation holds of each call alone, so the prover still models no capability's state between calls ([What proofs do not model](#what-proofs-do-not-model)). |
-| Every term of a callback contract takes its value from the function passed by one rule: a lambda's body, a named function's contract, or the caller's own term. | `time(visit)`, `allocations(visit)`, and `visit.ensures` come from the same three places. One rule covers every term, so a new term needs no rule of its own. |
-| An `impl`'s method states the callback contracts of its trait's method, clause for clause. | A call through the trait proves its callback contracts of the function passed, and the method's body assumes its own. Contracts that differed would let the body assume what no caller proved. |
-| A law over a callback's answers is stated over `visit.ensures`, and a contract that needs it is an implication. | A comparator that logs, or panics only on bad input, but answers consistently keeps the conclusion. No condition on a capability parameter is needed, and a callback that breaks the law loses only the conclusion. |
+| `requires` and `ensures` in a function type appear only on a definition's parameter. | Type checking compares stored function types without the prover. |
+| A callee refers to a callback's postcondition via the relation `visit.ensures(...)`. | A callback using `Random` can return different results for one input, so treating it as a mathematical function in a formula would be unsound. |
+| Every callback contract term resolves by one rule: a lambda's body, a named function's contract, or the caller's own term. | `time(visit)`, `allocations(visit)`, and `visit.ensures` behave uniformly with no per-term rules. |
+| An `impl` method states its trait method's callback contracts clause for clause. | Callers through the trait prove the trait's callback contracts, so differing contracts would let the body assume unproven facts. |
+| A law over a callback's answers is stated over `visit.ensures`, and contracts needing it use implication. | A callback that logs or panics on bad input still keeps the conclusion when it answers consistently, with no capability restriction. |
 
 ## Methods
 
@@ -835,9 +914,9 @@ an API toward returning `Unit` when the result is usually not needed.
 
 | Rule | Reason |
 |---|---|
-| Every variable is used, and every `match` arm is reachable. | Such code is almost always a mistake, often a typo. The two rules also catch a constant that is written as a bare name in a pattern ([Patterns](#patterns)). A parameter is exempt, because an implementation of a trait may not need every parameter. |
-| Unreachable code is an error. | It is almost always a line left behind by an edit. The check uses types alone, so it never reasons about values. Code after a `todo` is unfinished, not unreachable. |
-| A comparison of a place with itself is an error outside specifications. | `x != x` tests for NaN in C, Java, and JavaScript, and is always false in Truss, where every NaN equals every NaN (*LLM habits*). Any other comparison of a place with itself is a typo, since the laws of `Equal` and `Ordered` decide its result. A law states such a comparison on purpose. |
+| Every variable is used, and every `match` arm is reachable. | Unused bindings and dead arms are usually typos, and these rules also catch a constant written as a bare name in a pattern ([Patterns](#patterns)). Parameters are exempt because trait implementations may ignore them. |
+| Unreachable code is an error. | It is usually code left behind by an edit. The check uses types alone and ignores values; code after `todo` is unfinished, not unreachable. |
+| Comparing a place with itself is an error outside specifications. | `x != x` tests for NaN in other languages but is always false in Truss, where every NaN equals every NaN (*LLM habits*). Any other self-comparison is redundant by `Equal` and `Ordered` laws. |
 
 ### Patterns
 
@@ -856,7 +935,7 @@ path.
 
 | Rule | Reason |
 |---|---|
-| A constant in a pattern has a type with structural equality. | The checks that a `match` covers every case and that every arm is reachable compare constants by their contents. Under float equality or a hand-written `Equal`, two constants with different contents can be equal, so an arm that never runs, such as one for a constant `-0.0` after one for a constant `0.0`, would pass as reachable. |
+| A constant in a pattern must have structural equality. | Exhaustiveness and reachability compare constants by content; under float or custom `Equal`, distinct values such as `-0.0` and `0.0` would collide. |
 | A variant is written under its type in an expression, and bare in a pattern. | The name shows its type, and two types can share a variant name. In a pattern the variant is resolved in the type of the scrutinee, as a method is resolved in the type of its receiver. |
 | A float literal is not a pattern. | `-0.0 == 0.0`, so a pattern `0.0` would silently match both. A guard states which is meant. |
 
@@ -911,7 +990,7 @@ Rules: [Ranges](SPECIFICATION.md#ranges),
 |---|---|
 | A range with no start or no end appears only in brackets. | `0..` anywhere else would allow a `for` loop with no end. |
 | Each collection has one literal form, `[a, b, c]` or `[key: value]`, which takes its type from its context. | *One spelling:* a collection that takes a literal has no `new()` and no `of(...)`. A map uses brackets because `{` starts a block. |
-| A type takes a literal by implementing `FromElements` or `FromEntries`. | Indexing, `for`, the operators, and tagged templates each belong to a prelude trait, so a package's collection is written as a standard one is. A literal for the compiler's types alone leaves every other collection to name a constructor of its own. |
+| A type takes a literal by implementing `FromElements` or `FromEntries`. | User collections get the same literal syntax as standard collections, just as indexing, `for`, operators, and tagged templates use prelude traits. |
 | Distinct keys are the `requires` of `from_entries`. | A duplicate key is a failed proof for every map type. Letting the last key win would hide a mistake. A repeated element of a set drops nothing, so `from_elements` requires nothing. |
 | A string cannot be indexed. | In UTF-8, byte `i` and character `i` differ, so code says which one it means. |
 
@@ -1010,11 +1089,9 @@ proves the operation, and its release build checks nothing.
 
 | Rule | Reason |
 |---|---|
-| Code that uses `Panic unless C` proves its integer operations where `C` holds. | A function that declares `Panic` for one `expect` would otherwise lose the compile-time check of every other operation. The condition keeps the check for the instantiations that never panic. |
-| A lambda whose capabilities are inferred takes `Panic` for an integer operation where the code it is written in has `Panic`. | A lambda passed to `map` would otherwise have to prove what the code around it need not. A lambda passed as a function type without `Panic` still proves its operations, since its caller relies on that type. |
-| Indexing, slicing, and `unreachable` are proven in code that has `Panic` too. | Indexing and slicing state their bounds as a `requires`, which every caller proves. `unreachable` claims that the point is not reached, and a crash there would contradict the claim. Code that panics on purpose calls `Panic.crash`, which its signature shows. |
-| A release build compiles a proven operation on a signed integer as C arithmetic whose overflow is undefined, and a `wrapping_` method as unsigned arithmetic. | The C compiler then has the fact that the prover proved: it folds `value + 1 > value`, and it counts the iterations of a loop whose signed counter steps by more than one. Under `-fwrapv` both kinds of operation wrapped, so the C compiler could assume nothing about either. |
-| A proven operation on an unsigned integer, and a proven index, tell the C compiler nothing. | C has no unsigned arithmetic whose overflow is undefined, so the fact can only be an assumption: `if (overflowed) __builtin_unreachable()`. Clang 21 turns that into an addition that does not wrap, and then vectorizes a loop over `values[index * 2]` that it otherwise does not. Apple clang 17 keeps the overflow check's intrinsic instead and stops vectorizing a loop that it vectorizes without the assumption. An assumption therefore waits for a test of what the C compiler does with one. |
+| Code using `Panic unless C` proves its integer operations where `C` holds. | Declaring `Panic` for one `expect` then does not disable overflow proofs for instantiations that never panic. |
+| A lambda with inferred capabilities takes `Panic` for integer operations if its enclosing code has `Panic`. | A lambda passed to `map` need not prove what its enclosing function does not, while a lambda matching a `Panic`-free function type still proves every operation. |
+| Indexing, slicing, and `unreachable` are proven even when `Panic` is available. | Indexing and slicing use `requires` preconditions, and `unreachable` asserts the point cannot execute. Deliberate crashes call `Panic.crash`. |
 
 **A panic cannot be caught.** Code that caught a panic could hold a value
 whose invariant was broken partway through an update. A program that must
@@ -1056,9 +1133,9 @@ narrowing limits the reach of one capability.
 | Rule | Reason |
 |---|---|
 | A callback uses capabilities only through a capability parameter. | One rule stays true: no `uses` means pure. A callback is pure by default, which is the safe default for code that runs in parallel. |
-| An intrinsic that reaches the operating system uses `System`, a capability that only the standard library names and that the runtime grants to the real implementations. | No `uses` means pure inside the standard library too. A helper that called `read` without declaring it would be a function in the logic, so the prover could prove that two reads return the same bytes. Nothing implements `System`, so no `provide` grants it to code that does not declare it. |
+| OS intrinsics use `System`, an un-implementable standard-library capability. | Purity holds inside the standard library too: an intrinsic like `read` cannot be treated as a pure logic function by the prover, and no `provide` can forge it. |
 | Providing a type provides every capability that the type implements. | A type that narrows both reading and writing cannot leave one of them unnarrowed by mistake. |
-| An `impl` of a capability can declare `uses`, and a `provide` of it requires those capabilities. | Capabilities layer instead of inheriting. `ReadDatabase` is implemented with `NetworkClient`, which is required where the implementation is provided. A dependency that is granted `ReadDatabase` alone never reaches the network. |
+| A capability `impl` can declare `uses`, which `provide` requires. | Capabilities layer without inheriting: `ReadDatabase` can be implemented via `NetworkClient` at `provide`, while a dependency granted `ReadDatabase` cannot reach the network. |
 
 ### Standard capabilities
 
@@ -1100,10 +1177,10 @@ each dependency its capabilities.
 |---|---|
 | Every dependency has a grant, the project's own packages included. | Much of a project's code is written by LLMs, and not all of it is reviewed, so the limit matters for the project's own code as it does for a stranger's. |
 | No tool adds a grant. | Giving a package more capabilities is always a line in a manifest that a reviewer sees. |
-| A grant is checked wherever a dependency's code is named, not only at calls. | Otherwise a package with no grant could have its `impl` run by a package that has one. The dependency's bodies are already checked against its signatures, so its code has no effect beyond them. |
+| A grant is checked wherever a dependency's code is named, not only at calls. | Otherwise an ungranted package could have its `impl` invoked by a caller that holds the capability. |
 | A package needs a grant even for a capability that it defines. | The provider of the capability decides its behavior. |
 | The lock file records the capabilities that each package holds. | An upgrade deep in the dependency graph that gives a package the network shows as a changed line. |
-| Nothing in a package runs when it is fetched or built. | An install script, a build script, or a procedural macro runs a dependency's code with everything the developer can reach. That is how a package that steals a publishing token goes on to publish itself under its victim's name. The code that runs at compile time is pure, and a dependency's external tests are never run by its users. |
+| Nothing in a package runs when it is fetched or built. | Install scripts, build scripts, and procedural macros execute dependency code with full developer access. Compile-time evaluation is pure, and users never run dependency external tests. |
 
 Grants need no rule for transitive dependencies. The `uses` of a function
 includes every capability that its callees use, so a package cannot pass its
@@ -1119,12 +1196,21 @@ Rules: [Parallelism](SPECIFICATION.md#parallelism).
 Parallelism in Truss is deterministic: a `parallel` block has the result of
 running its branches in order.
 
+**A `parallel` branch uses no capability except `Panic` and `RunForever`,
+and only where the enclosing function has it.** Two branches calling a
+stateful capability provider would race and depend on scheduling order.
+Because nothing can `provide` `Panic` or `RunForever`, neither introduces
+shared mutable state, while restricting them to the enclosing function's
+signature preserves guarantees such as panic-free server handlers
+([Failure](#failure)). A function containing `parallel` stays pure, so its
+tests are cached; branches that need other capabilities use
+[concurrency](#concurrency).
+
 | Rule | Reason |
 |---|---|
-| A place that one branch mutates is used by no other branch. | This is the rule for calls, where a place passed `mut` is used by nothing else during the call: `swap(mut first, second: mut first)` is rejected. Applied across branches, it prevents every data race. |
-| A branch uses no capability except `Panic` and `RunForever`, and uses each only where the enclosing function has it. | Two branches that called one stateful implementation would race, and the order of their calls would vary from run to run. No code can `provide` `Panic` or `RunForever`, so no branch calls a stateful implementation of either. A branch that panicked in a function without `Panic` would end a program that relies on the function's signature, such as a server whose handler type has no `Panic` ([Failure](#failure)). A function that contains `parallel` is therefore still pure, and a test that runs it is cached. Code whose branches use capabilities is [concurrent](#concurrency). |
-| The input decides where a computation is split, never the number of cores. | The result does not depend on the machine: a parallel float sum gives the same bits everywhere (*determinism*). |
-| A branch cannot exit the block early. | A branch uses no capability except `Panic`, so it cannot be asked to stop. An early exit would have to abandon the other branches, or wait for work whose result is discarded. |
+| A place that one branch mutates is used by no other branch. | The same disjointness rule that forbids `swap(mut first, second: mut first)` prevents data races across branches. |
+| The input decides where a computation is split, never the number of cores. | Results are independent of hardware: a parallel float sum produces the same bits on every machine (*determinism*). |
+| A branch cannot exit the block early. | Pure branches cannot be cancelled, so early exit would have to abandon or wait for discarded work. |
 
 ## Concurrency
 
@@ -1205,12 +1291,10 @@ Rules: [Strings](SPECIFICATION.md#strings).
 |---|---|
 | Strings have no concatenation operator. | `+` stays numeric, and each allocation is written as an interpolation or a call (*nothing hidden*). |
 | Adjacent literals do not join. | A missing comma in `["a" "b", "c"]` would silently merge two elements. |
-| A `String` holds well-formed UTF-8. | A check of text then reads the characters that every later reader decodes. Without it, an overlong encoding of `/` passes a check for `/` and decodes to `/` afterwards, and a slice can split a character. |
-| The invariant of `String` is stated over the bytes it stores: `utf8.is_valid(intrinsic.storage_model(storage))`. | `String.model` takes a `String`, so its proof assumes the invariant, and an invariant that called it would be proven from itself ([Circular proofs](SPECIFICATION.md#circular-proofs)). A view of a `String` is a `String`, so the one invariant holds of both. |
-| Viewing storage as a `String` proves the invariant where the view is built. | `String.part` views a range of a string's bytes as a `String`, and no constructor builds that value. Checked only where it is passed or returned, a view stored in a record would never be checked. |
-| The model of text is its bytes, and an offset counts bytes. | A slice at an offset costs O(1), and a proof about stored bytes needs no translation. An offset that counts characters costs a scan for each access. |
-| Bytes become text only through validation, at run time or in a proof. | `from_utf8` and `from_utf8_lossy` check each byte. `from_valid_utf8` requires `utf8.is_valid` of the bytes, so the prover checks them, and the conversion costs nothing at run time. |
-| A lossy conversion replaces each maximal subpart of an ill-formed sequence with one U+FFFD. | Unicode recommends this practice, and the WHATWG decoder follows it, so the same bytes give the same text in a browser and in Truss. Bytes from the operating system, such as a file name, convert the same way. |
+| A `String` holds well-formed UTF-8. | Prevents overlong-encoding bypasses and slicing mid-character; every reader decodes the same characters. |
+| The model of text is its bytes, and an offset counts bytes. | Byte-offset slicing is `O(1)` and matches stored bytes directly; character offsets require scanning. |
+| Bytes become text only through validation, at run time or in a proof. | `from_utf8` and `from_utf8_lossy` check bytes at run time; `from_valid_utf8` requires `utf8.is_valid` at compile time with zero runtime cost. |
+| A lossy conversion replaces each maximal subpart of an ill-formed sequence with one U+FFFD. | Matches Unicode and WHATWG decoding, so bytes (including OS file names) decode identically to browsers. |
 
 ### Tagged templates
 
@@ -1231,10 +1315,10 @@ values, which makes an injection attack impossible by construction:
 | Rule | Reason |
 |---|---|
 | The tag is a type. | The tag names the type of the result. |
-| Malformed literal text is a compile error. | A tag states the rules for its literal text in `is_valid_template`, which `from_template` requires. A tagged template is that call after `assert Tag.is_valid_template(literals) by evaluation`, so the check runs when the code is checked, and constructing the value cannot fail. |
-| A tagged template is ordinary code after type checking. | The literal text is a constant without a name, as a string literal is, so the assertion and the call name one value. Ownership, the prover, and code generation then have no rule for templates: the feature is `requires`, a constant, and an assertion by evaluation. A second mechanism for the check would have to be kept equal to the first in each of them. |
+| Malformed literal text is a compile error. | A tag checks literal text via `is_valid_template` (required by `from_template`) using `assert ... by evaluation`, so construction cannot fail at run time. |
+| A tagged template desugars to a constant, an `assert ... by evaluation`, and a `from_template` call. | It needs no separate ownership, verification, or runtime rules beyond those three constructs. |
 | A check cannot read anything outside the code, such as a live database schema. | A build has no capabilities. |
-| A character and a byte use the syntax of a tagged template: `Character"é"` and `UInt8"\n"`. | They need no lexer rule of their own and no second set of escapes. |
+| A character and a byte use tagged-template syntax: `Character"é"` and `UInt8"\n"`. | Avoids a second lexer rule and a second set of escapes. |
 
 ## Traits and laws
 
@@ -1249,8 +1333,13 @@ specialization, with no overlapping `impl`s.
 
 **An `impl` can promise more than its trait:** a stronger postcondition.
 `Index` can then say nothing about the lent part, while the `impl` for
-`List` says which element it is. The `impl`'s method has the trait's
-precondition, which it may restate in its own terms.
+`List` says which element it is.
+
+**An `impl` method keeps its trait's exact precondition.** It may restate
+the precondition in the type's own terms (such as `key < self.length()` for
+`Index`'s `self.contains_key(key)`), provided each implies the other.
+Disallowing weaker preconditions ensures every trait postcondition, cost
+clause, and restated clause holds for every call the method accepts.
 
 **A trait can promise more about a method of a trait it requires.**
 `FiniteCursor` restates `Cursor.next` with an `ensures` that `remaining()`
@@ -1261,17 +1350,20 @@ the package writes. This is specification inheritance: a subtype adds a
 specification case to a method, and the method's implementation meets
 every case.
 
+**Restated trait clauses are proven by the underlying `impl` method's body.**
+Verifying them together with the method's own contract keeps one set of
+assumptions (precondition, `Panic` condition, and dependencies) instead of
+maintaining a separate proof context.
+
 | Rule | Reason |
 |---|---|
-| The clauses that a trait adds to a restated method are clauses of the method that the type's `impl` of the required trait writes, and that method's body proves them. | The added clauses then have one proof, the method's, under the method's node of the proof graph and with the assumptions of every function's proof. They were first proven by each `impl` of the restating trait, from the method's contract. That second proof had assumptions of its own: it left out the method's precondition and its Panic condition, it assumed the clauses it was proving, and a use of an added clause had no edge to the contracts that the clause names. Each difference from the method's own proof was a defect, and several were false proofs. |
-| A trait that restates a method is implemented for a type in the package that writes the type's `impl` of the required trait. | The body that proves the added clauses is then in the package that states them. No proof reads another package's body, so a release that changes a body within its contract ([Versions](#versions)) breaks no other package's proof, and no package adds a clause to a method that is already proven. A derived `impl`, or one that the compiler gives, has no body to prove them. |
-| An `impl` of a restating trait with bounds of its own adds the clauses for the instantiations that meet the bounds. | `Skip`'s `next` is proven to decrease `remaining()` in a run of its proof under `Source: FiniteCursor`, which is the bound of `Skip`'s `impl` of `FiniteCursor`. A clause with a `when` condition is proven the same way. |
-| A restated method adds only `ensures` and `cost`, and has no body. | A caller through the required trait keeps every obligation it had, and a body would give one method two implementations. |
-| An `impl`'s method has its trait's precondition. A `requires` that it restates and the trait's each imply the other. | A contract then has one precondition, and every clause of it, the method's own, its trait's and those that restating traits add, is proven under that precondition and holds of every call that meets it. A method could first state a weaker `requires` than its trait. Its trait's clauses were then proven only for the arguments that the trait allows, every reader of a contract had to carry that premise, and a reader that dropped it assumed a clause of arguments that no proof covered: a call took its trait's cost bound for an argument that only the method allowed. No `impl` in the standard library widened a precondition. Thirteen restate one in the type's own terms, as `List`'s `at` writes `key < self.length()` for `Index`'s `self.contains_key(key)`, and that stays. |
-| A trait can require other traits. | A law can then span traits. `Ordered` requires `Equal`, so its law `agrees_with_equal` states that `compare` returns `Ordering.Equal` exactly when `==` holds. |
-| `Hash.hash` returns the `Hasher` it is given, updated. | A specification cannot call a function with a `mut` parameter, so only a `hash` that returns its result can appear in the law `agrees_with_equal`: equal values hash alike. A hash map proves from that law that a lookup finds an equal key. A derived `Hash` satisfies the law by construction. |
-| A type has one `impl` of each trait. | Two traits that both require `Equal` share that `impl`, so there is no diamond problem. |
-| An `impl`'s method has its trait's signature, which the `impl` restates. | The body of the method and every call of it are checked against the same types. A method with a signature of its own would have a body checked against types that no call is checked against. |
+| A restating trait can be implemented only in the package that writes the required trait's `impl`. | Proving added clauses requires the method body, and modular verification never inspects another package's bodies ([Versions](#versions)). |
+| A conditional `impl` of a restating trait adds its clauses under the `impl`'s bounds. | `Skip`'s `next` proves decreasing `remaining()` under `Source: FiniteCursor`, matching a `when` clause. |
+| A restated method adds only `ensures` and `cost`, and has no body. | Callers through the required trait keep their obligations, and a body would give one method two implementations. |
+| A trait can require other traits. | Laws can then span traits: `Ordered` requires `Equal` so `agrees_with_equal` relates `compare` to `==`. |
+| `Hash.hash` returns the updated `Hasher` instead of mutating it. | Specifications cannot call functions with `mut` parameters, so returning `Hasher` lets `agrees_with_equal` state that equal values hash alike. |
+| A type has one `impl` of each trait. | Two traits that both require `Equal` share that `impl`, preventing the diamond problem. |
+| An `impl` method restates its trait method's signature. | The method body and every call are checked against the same types. |
 
 ### Implementations
 
@@ -1323,7 +1415,7 @@ Rules: [Deriving](SPECIFICATION.md#deriving).
 | Rule | Reason |
 |---|---|
 | Deriving is opt-in. | An `Equal` on a public type is a promise to its users, and structural equality is wrong for some types, such as a set stored as an unsorted list. |
-| A derived `Ordered` or `Hash` needs a derived `Equal`. | The laws of `Ordered` relate it to `Equal`, and a map finds a key only when its hash agrees with `Equal`. Two derived implementations agree by construction. A hand-written `Equal`, such as that of a set stored as a list, would not agree with a field-by-field `Ordered` or `Hash`. |
+| A derived `Ordered` or `Hash` requires a derived `Equal`. | Field-by-field `Ordered` and `Hash` agree with derived `Equal` by construction, whereas a hand-written `Equal` (such as an unsorted-list set) would violate their laws. |
 | One derived `Serialize` serves every format. | Its methods are generic over a `Serializer`. A type that needs other field names writes the `impl`, because Truss has no attributes. |
 | Every type has debug output, with no derive. | The test runner can show any value. Text for people goes through `Display`, which is written by hand, because a structural dump is rarely fit for a user. |
 
@@ -1334,12 +1426,12 @@ Rules: [Method lookup](SPECIFICATION.md#method-lookup).
 | Rule | Reason |
 |---|---|
 | A trait method needs no import. | A forgotten import is a common error in the languages that need one. |
-| A method call finds only the traits of the standard library, of the calling package, and of the packages that its manifest lists. | An edit deep in the dependency graph cannot break a distant call. |
-| A call skips a method that its module cannot see before it chooses an overload, and reports a hidden method only when it finds nothing it can see. | A private or `internal` method is a detail of its module or package, so adding, renaming, or removing one changes no call outside it. Every other name is looked up the same way. The cost is that one call can reach different methods in different modules: if a type had a private `trim` and a trait's `trim` of the same mode, `name.trim()` would call the private one in its module and the trait's elsewhere. |
-| Two candidates for one name are an error, never a silent choice. | In Rust a type's own method wins over a trait's, so adding a method can silently change an existing call. In Truss an upgrade can break a call only with an error that names both candidates. A release that only adds names is still compatible, because otherwise no type could ever gain a method. |
-| An `Array` has the methods of the `List` of its elements. | `self` is a parameter, and an `Array` converts to the range of all its elements. Without the rule, every method of a `List` needs a forwarding method on `Array`, whose contract is stated and proven a second time. |
-| An `Array`'s own method hides the `List` method of the same name and mode. | The array can do better where its length is a constant. Both are written in one package, so no other package can change which one a call reaches. |
-| A trait's method named as a value is the lambda that calls it. | Dispatch, capabilities, contracts, and costs are then the call's, so no stage after type checking has a second kind of function value. |
+| A method call finds only traits from the standard library, the calling package, and its manifest dependencies. | An edit deep in the dependency graph cannot break a distant call. |
+| Inaccessible methods are filtered out before overload selection. | Adding or renaming a private or `internal` method cannot break callers outside its scope, though one call can resolve differently inside and outside that scope. |
+| Two candidates for one name are an error, never a silent choice. | Unlike Rust, where inherent methods shadow traits, adding a method never silently changes an existing call; it either succeeds or reports both candidates. |
+| An `Array` has the methods of `List` for its element type. | `Array` converts to a range of its elements, avoiding duplicated forwarding methods and re-proven contracts. |
+| An `Array`'s own method hides the `List` method of the same name and mode. | `Array` can specialize for a constant length, and both types live in one package. |
+| Naming a trait method as a value produces the lambda that calls it. | It inherits the method's dispatch, capabilities, contracts, and costs uniformly. |
 
 ### Dispatch
 
@@ -1357,7 +1449,7 @@ a trait, as Rust's `dyn Trait` and Go's interface values do.
 
 | Rule | Reason |
 |---|---|
-| No type hides a value's type behind a trait. | A program is whole when it is built, so the types behind a trait are a closed set, and a sum type states it. A `match` on the sum type is exhaustive, each arm is proven against the contract of its own `impl`, and nothing is allocated. A call through a hidden type is proven only against the trait's contract, and a change to the trait's `impl`s reaches every such call. |
+| No type hides a value's concrete type behind a trait. | A whole program has a closed set of types, which a sum type states explicitly: `match` is exhaustive, each arm uses its `impl`'s full contract, and nothing allocates. |
 | The sum type is written by the program, not derived by the compiler from the `impl`s. | Adding an `impl` would otherwise change the layout of a type in code that names neither. |
 
 Every other feature would also need a rule for a value of a hidden type:
@@ -1388,9 +1480,9 @@ in a test build takes constant time.
 
 | Rule | Reason |
 |---|---|
-| A test with `uses` is external: it gets the real implementations, and its result is never cached. | Its result depends on the world. It gets no hidden isolation: a test that wants a scratch directory narrows file access where a reader can see it. |
-| A test declares `Panic` and `RunForever` as a function does, and a test that declares only those is deterministic. | A test's signature states its effects like any other. Neither a panic nor a loop that runs forever depends on the world, so the suite caches the result of such a test. |
-| A test cannot expect a panic. | That would treat a panic as intended behavior, which is the job of `Result`. The misuse that other languages test this way, such as a violated precondition, does not compile. To check that a program crashes on bad input, an external test runs the program through `Processes`. |
+| A test with `uses` is external: it gets real implementations and is never cached. | Its result depends on the world, and any isolation (such as a scratch directory) is written explicitly via narrowing. |
+| A test declares `Panic` and `RunForever` as a function does; a test declaring only those is deterministic. | Neither panics nor non-termination depend on external state, so the result stays cacheable. |
+| A test cannot expect a panic. | Panics are bugs, not expected behavior (which uses `Result`). Invalid preconditions fail at compile time; testing a crash runs the binary through `Processes`. |
 
 [Shared state](#shared-state) explains how a test of concurrent code stays
 deterministic.
@@ -1416,37 +1508,43 @@ the start.
 |---|---|
 | Each obligation goes to an automated solver, as in Dafny. | A programmer writes a proof only where the solver fails. |
 | A proof is written in the language's own syntax: calls, `match`, `if`, and `assert`. | Programmers and LLMs already know that syntax. |
-| Universal introduction is a theorem call in a quantifier's body, not a statement of its own. | The prover already reads a call in a quantifier's body for each value of the binder. The quantifier states the conclusion where a reader sees it, and a statement form would be a second spelling of the same proof. |
+| Universal introduction is a theorem call inside a quantifier's body. | The quantifier states the conclusion directly, avoiding a second statement form (*one spelling*). |
 | A proof is a result of its own. | An edit to a proof re-checks proofs, with no rebuild of the program and no rerun of tests. A reviewer trusts a checked proof without reading it, and reads only signatures. |
 | There is no `assume`. | A missing proof that an addition cannot overflow would allow a failure that the signature does not show. A claim that is not ready is left out of the signature. |
-| A logic function's axiom holds where its can-call atom holds or its arguments are typed, and a call adds only the atom, as in Dafny's `f#canCall`. | The facts that reading a contract needs, such as the range of a field it reads, hold of every argument the function accepts, so the axiom states them once. When each call restated them, every query held a copy of the facts of every callee that its callees reached. |
-| The validity of a type is a predicate with axioms, not its invariants written out at each value. | The solver unfolds the predicate where a proof uses it. Written out, an invariant that calls a function was copied into each value of the type, and into each axiom with a parameter of the type. |
 
 ### Bodies and contracts in proofs
 
 Rules: [Bodies and contracts in proofs](SPECIFICATION.md#bodies-and-contracts-in-proofs).
 
-**A cycle of proofs is one fact of the dependency graph.** The proof of a
-definition depends on its callees, on the functions its contract calls, on
-the functions that a contract taken from its trait calls, on the types
-whose values it uses, and, for a type, on the functions its invariant
-calls. Each is an edge that the definition's own pass lists, and a
-cycle is a strongly connected component of those edges, as a recursion is of
-calls. A check that searched other definitions for the cycle would read
-their bodies, and would be recomputed by every edit to one. The rule is in
-[Circular proofs](SPECIFICATION.md#circular-proofs).
+**Proof circularity is rejected using a static dependency graph.** A
+definition's proof depends on its callees, functions called by its own or
+its trait's contracts, types whose values it uses, and (for a type)
+functions called by its invariant. Checking acyclicity on these
+signature-level edges keeps circularity detection modular
+([Circular proofs](SPECIFICATION.md#circular-proofs)).
+
+**Two contracts cannot call each other's functions.** Even when both clauses
+are true, tracking dependencies per contract rather than per clause cannot
+distinguish a sound pair from a mutually circular pair that proves each
+other's postconditions. Facts relating two functions (such as `Set.count`
+and `Set.element`) are instead stated as a separate theorem that neither
+contract calls.
+
+**The laws of an `impl` for a recursive type are proven by induction on
+value size.** Structural equality on `type Tree(value: Int64, children:
+List[Tree])` calls `List`'s `equal`, whose laws depend on `Tree`'s. The
+cycle is sound because each law assumes the laws only for strictly smaller
+parts (Dafny's automatic induction extended across `impl` cycles), relying
+on parametricity ([Termination](SPECIFICATION.md#termination)) for generic
+containers.
 
 | Rule | Reason |
 |---|---|
-| A contract cannot call a function whose proof depends on the contract, outside a recursion. | The proof of a clause assumes the contract of each call in it. With `ensures result == n` and `ensures clamp(n) <= 3` on `clamp`, the second clause proved from itself, and `clamp(500) <= 3` held for every caller. A recursion is different: its body's calls form the cycle, and a measure shows that it ends. |
-| Two contracts cannot call each other's functions, even where both clauses are true. | `Set.count` ensured that every member is `self.element(position)` for some position, and `Set.element` requires `position < self.count()`. With the same two references, `element ensures result <= 3` and `count ensures forall position in 0..result => self.element(position) <= 3` proved of an `element` that returns 500: each proof assumed the other's clause. Accepting the true pair needs the dependencies of each clause, not of each contract. Until the graph holds those, a fact that relates two functions is a theorem that neither contract calls, such as `set.every_member_is_an_element`, and a proof that quantifies over a set's members calls it. |
-| The proof of an `impl`'s method depends on the functions that its trait's contract calls, and on those that the clauses of a restating trait call. | The method's proof assumes the `requires` that the trait declares, whether or not the `impl` restates it, and proves the clauses that restating traits add. With `requires self.limit() >= 0` on a trait's `measure`, and `ensures self.measure() <= 3` on an `impl`'s `limit`, a false `ensures result <= 3` of `measure` proved, and no clause written in the `impl` showed the way back. |
-| A value of a generic type cannot be used where the type's invariant, at those type arguments, calls a function whose proof depends on the user. | `Box[Item: Measured]` with `invariant item.measure() >= 0` names no `impl`, so its own proof sees no cycle. The cycle exists at `Box[Marker]`, where `Marker.measure` calls a function that takes a `Box[Marker]`, and is reported at that value. The dependency is on the functions that the invariant calls, not on every method of the `impl`: `Cursor.skip` returns a `Skip[Self]`, whose invariant calls no method of the cursor. |
-| The dependencies of a generic type's value follow its fields, and enter each type once on a chain of fields. | A value meets the invariants of its fields, so `Shelf[Marker]` with a field of type `Box[Marker]` depends on what the invariant of `Box` calls. A type that holds itself with other type arguments has a new instance at every step, and `Nested[Element]` with a field of type `Nested[List[Element]]` has no last one. At a second instance of a type on one chain, the dependency is every method that the instance's type arguments pass to its bounds, which is the dependency of a call to generic code. |
-| A cycle through an invariant is reported at the invariant alone. | Every function on the cycle whose contract calls another is on it too, and reporting each would hide the one clause to change. |
-| The proof of an `impl`'s laws depends on the functions that its laws call. | The laws are proven from those functions' contracts. Without the edge, `impl Equal for Bad` with `ensures result == (self.compare(other) == Ordering.Equal)`, and `compare` returning `Ordering.Less`, proved both its false laws: the proof of `Equal`'s laws assumed `Ordered`'s, and the proof of `Ordered`'s assumed `Equal`'s. |
-| The laws of an `impl` for a type that holds itself are proven by induction on the size of values. | Structural equality on `type Tree(value: Int64, children: List[Tree])` compares the children with `List`'s `equal`, and the laws of `Equal` for `List[Tree]` are proven from those for `Tree`. The cycle is sound where each proof assumes the laws only for smaller values: the children are parts of the tree. This is Dafny's automatic induction, extended across the `impl`s of a cycle. Generic code holds only the values it is given, so its contract rests on the laws for the parts of its arguments, the parametricity argument of [Termination](SPECIFICATION.md#termination). |
-| Each law of such an `impl` is proven in a query of its own. | The induction bound is the largest size among the law's values, so it differs between laws, and a fact stated in a query holds for every obligation of the query. |
+| A contract cannot call a function whose proof depends on it, outside recursion. | Proving a clause assumes the contracts of its calls, so a non-recursive cycle would let a false `ensures` prove itself. Recursion is ordered by a measure. |
+| An `impl` method depends on functions called by its trait's and restating traits' contracts. | The method assumes the trait's `requires` and proves restated clauses, so omitting those edges would allow indirect cycles. |
+| A generic type instantiation is rejected where its invariant calls a function depending on the user. | A generic type's own check sees no concrete `impl`, so cycles through bounded methods are caught at instantiation, tracking only methods the invariant actually calls. |
+| Generic type dependencies follow fields, entering each type once per field chain. | A value satisfies its fields' invariants; to bound non-regular recursive types like `Nested[List[Element]]`, a repeated type falls back to all methods passed to its bounds. |
+| An `impl`'s law proofs depend on the functions those laws call. | Without that edge, mutually dependent traits such as `Equal` and `Ordered` could prove false laws from each other. |
 
 **A caller's proof reads the contract of its callee, never its body.** A
 function whose body is its definition, such as `is_sorted`, states the body
@@ -1462,18 +1560,24 @@ to the body re-proves that function alone. Verus knows an `exec fn` by its
 contract in the same way. Truss needs no second function, for specifications
 only, to state the definition.
 
+**Closed facts that the solver cannot derive use `assert ... by evaluation`.**
+Like Lean's `native_decide`, it evaluates a closed constant expression when
+checking code, which handles computed data such as verifying that a lookup
+table is sorted. Making evaluation explicit avoids letting a compatible patch
+release of a dependency break proofs at sites that never opted into
+evaluation. Its condition follows the same pure-expression rule as constants
+and defaults.
+
 | Rule | Reason |
 |---|---|
-| A method of a trait or of an `impl` is known by its contract too. | An `impl` states what it adds to the trait's contract in its own `ensures`: `Int64.compare` ensures the order of the integers. An edit to a provided body then changes no fact that callers know. An edit to an `impl`'s body re-proves that method and the `impl`'s laws alone. |
-| A clause applies only where every name it mentions is visible. | An `ensures` that reads the fields of an opaque type is a fact inside the type's package and no fact elsewhere, so `opaque` hides the representation from proofs too. |
-| A function names the parts of its `mut` parameters that it changes in `modifies`, and the compiler does not infer them. | Callers know a callee by its signature. A frame inferred from the body would make an edit to the body re-prove the callers, and a compatible release of a dependency could break their proofs. The compiler computes the body's changes to check the clause, and offers the part that the clause misses as the fix. |
-| `modifies` names the parts that change, not the parts that are kept. | A field added to a type is then kept by every function with a clause, and the check reports a body that changes it. A list of kept parts would let the new field change at every call. Boogie's and Dafny's `modifies` and ACSL's `assigns` name what changes for the same reason. |
-| `modifies` belongs to a function, not to a type: no rule says that a field of a type never changes. | Generic code could not keep such a rule. `fn replace[T](target: mut T, value: own T)` replaces a whole value without knowing its type, and a rule checked at each instantiation would end the modular proof of generic code. |
-| A public `requires` or `cost` names only public definitions, and an `ensures` may name a private function. | The proofs of callers in other packages read a `requires` and a `cost`, and a clause applies only where every name it mentions is visible. The `ensures` lets callers inside the package know a result in terms of private helpers. |
-| A constant is known by its value, which an evaluation gives where the value calls a function. | The declaration of the constant asks for the evaluation, as a tagged template asks for its check, so the place that makes a proof depend on a callee's body is written. A default is asked for by the proof of a call that leaves it out, which is where the default is written into the code. A proof that used an evaluated value trusts the compiled code, and the tools report that. |
-| A fact that the solver cannot derive is requested with `assert ... by evaluation`, which runs the condition when the code is checked. | A proof needs facts about data that code computes, such as "this table is sorted", and no contract can state every one in advance. The condition is closed, so it has one value, and the compiler computes that value by running the code that the program would run. Lean's `native_decide` is the precedent. The alternative is to evaluate every call on constants without being asked, and then a patch release of a dependency that changes a result within its contract could break a proof at a site that names no evaluation. |
-| The condition of `assert ... by evaluation` is code, and can be whatever the value of a constant can be. | One rule says which code the compiler runs: no variable, no capability, and so no panic and no loop without an end. A template's check, a constant's value, a default, and this assertion are then one mechanism, a symbol whose value an evaluation gives. |
-| A function cannot assert a fact about itself by evaluation, nor about a constant that it computes. | The proof would assume the function's own `ensures` for the call that the assertion evaluates, and would then prove that `ensures` from the assumption. The calls and the constants of an assertion are edges of the call graph, so the check that finds a recursion without a measure finds this one. |
+| Trait and `impl` methods are also known only by their contracts. | Editing a provided or `impl` body never changes facts callers rely on; it re-proves only that method and its `impl`'s laws. |
+| A clause applies only where every name it mentions is visible. | An `ensures` reading fields of an opaque type holds inside its package and nowhere else, preserving encapsulation in proofs. |
+| `modifies` is explicit and never inferred from the body. | Inferring frame conditions would make callers' proofs depend on callees' bodies, breaking modular verification and compatible upgrades. |
+| `modifies` names the parts that change, not the parts that are kept. | Adding a field to a type then defaults to unchanged in existing functions, matching Boogie, Dafny, and ACSL. |
+| `modifies` belongs to a function, never to a type's field. | A generic function such as `replace[T](target: mut T, value: own T)` replaces any value without knowing its fields, so per-field immutability would break modular generic proofs. |
+| Public `requires` and `cost` name only public definitions; `ensures` may name private functions. | Callers in other packages must see `requires` and `cost`, while package-private `ensures` help internal callers. |
+| Evaluated constants are trusted explicitly at their declaration. | The declaration marks where a proof depends on compiled code rather than a contract, and tooling reports proofs that rely on evaluation. |
+| A function cannot assert facts about itself or its own constants by evaluation. | The proof would otherwise prove its own `ensures` from an evaluation that assumes it. |
 | A bit-level fact is requested with `assert ... by bit_vector`. | Bit-blasting is slow on most queries, so only the assertion that asks for it is proven that way, as with Verus's `by (bit_vector)`. |
 | A quantifier over a range or a collection is also an expression in code. | The binder carries its range, so the body may rely on it. The standard library therefore has no `all` or `any` methods, and a test of every element has *one spelling*. |
 
@@ -1483,7 +1587,7 @@ Rules: [Writing specifications](SPECIFICATION.md#writing-specifications).
 
 | Rule | Reason |
 |---|---|
-| A function called in a specification is pure: it uses no capability, not even `Panic` or `RunForever`, except one with a condition on values that the specification proves. | A function that might not return, or might end the program, has no value to reason about, and a definition that is not well founded would make the logic unsound. |
+| A function called in a specification must be pure (or have value-conditioned capabilities proven at the call). | Functions that may diverge or crash have no well-defined mathematical value and would make the logic unsound. |
 | A specification is read left to right. | `index < items.length() && items[index] > 0` is well defined. |
 | `==>` exists. | "If this holds, then that holds" is the commonest form of a specification, and `!a \|\| b` hides it. `==>` binds more loosely than `&&` and `\|\|`, as in Dafny. |
 | Integer arithmetic in a specification is exact. | A specification cannot have an overflow bug, and `decreases high - low` can be negative, which is the case that the prover must rule out. |
@@ -1504,9 +1608,7 @@ then ensures `identical(self.model(), old(self.model()).append(item))`.
 |---|---|
 | The equality of the mathematical types is identity. | The prover substitutes through a model where the collection's own `Equal` is hand-written. |
 | An opaque type has a model. | Other packages reason about the type through its model, without its fields. |
-| `standard.specification` trusts only the structure of its types. Its `todo` bodies are its axioms: `Sequence`'s constructors `empty` and `append`, with `length` and indexing, and the operations of `FiniteSet` and `FiniteMap`. Every other function there has a body, so its `ensures` are proven. | An axiom is trusted, not proven, and a false one would let every program be proven. Proving each fact that follows from others keeps the axioms few enough to check by reading. A proven `ensures` reaches each call as an axiom's does, so callers lose nothing. |
-| `standard.intrinsic_contracts` states the contract of each storage operation that the compiler generates code for, such as `storage_push`. Its `todo` bodies are axioms too. | The prover needs the semantics of an operation with no Truss body. A contract in Truss is read by the rules of every other call and can be checked by reading it beside the library code that relies on it. The same facts written in the prover were axioms as well, in a second language. |
-| `identical(a, b)` is identity, and is separate from `==`. | A generic contract must say that an element is a given value, whatever its type. `==` cannot say that: it is the type's `Equal`, which `List[Element]` does not require, and which is an equivalence and not identity for a set stored as an unsorted list. `==` therefore keeps one meaning everywhere. |
+| `identical(a, b)` is distinct from `==`. | Generic contracts need identity without requiring `Equal`, and custom `Equal` (such as on an unsorted-list set) is an equivalence relation rather than identity. |
 
 ### What proofs do not model
 
@@ -1517,7 +1619,7 @@ proof.
 
 | Not modeled | Reason, or the section that gives it |
 |---|---|
-| A fact about a capability's state that relates two calls, such as a counter that never decreases or the order of a channel's messages | Such a fact needs ghost state or permissions that persist across calls, as Verus's tracked tokens and Iris provide. The prover never models an implementation's state between calls ([Shared state](#shared-state)), and it proves the invariant of the shared value's type, which each update re-establishes. |
+| Capability state across calls (e.g., a monotonic counter or channel message order) | Modeling cross-call state requires ghost state or tracked permissions, as in Verus or Iris. Truss proves only each shared type's invariant across individual updates ([Shared state](#shared-state)). |
 | Stored `mut` access: a cursor over mutable elements, a returned mutable view, or a record that holds one | [Views](#views): `mut` access is never stored. |
 | Code that runs after a lend | [Lending methods](#lending-methods) |
 
@@ -1532,7 +1634,7 @@ in place of an expression, a body, or a type definition.
 |---|---|
 | Code with a `todo` is type-checked and proven. | A caller's contracts are proven before its callees exist. |
 | A release build refuses a program that can reach a `todo`. | A `todo` that panicked when reached would be a failure that the signature does not show. |
-| Reaching follows proofs: to the definitions whose contracts a reached proof reads, and to the laws of each `impl` that reached code calls or passes to generic code. | A release build has no run-time checks, so an operation proven from an unproven contract or law would be undefined behavior. A theorem, or a function that only proofs call, never runs, so its `todo` cannot panic in place of the proof. |
+| Reachability follows proof dependencies, including contracts and trait laws. | Release builds omit run-time checks, so reaching code proven from an unproven contract or law `todo` would allow undefined behavior. |
 | A test that reaches a `todo` is incomplete, not failed. | Tests can be written first. |
 
 ## Debug output
@@ -1572,8 +1674,8 @@ keeps its own `use` lines, so a file shows the modules that it depends on.
 | Every path starts with a package name, even inside the package. | A path is written the same everywhere and is found by a text search. A relative path gives one module a different spelling at each place that names it. |
 | Modules can depend on each other in a cycle. | Dependencies are tracked between definitions, not between files. |
 | `.` separates every name of a path: a module's, a type's, and a value's. | Agents predict `.`, which Go, Python, Java, and Swift write for a module, and `:` is left to labels, fields, and map entries, so a call's labels do not look like its paths. |
-| A module's definitions, its submodules, and the modules its files import never share a name. | The files of a module share one namespace, so a name means one thing in all of them, as two files cannot define one name. An order among them would make a path's meaning depend on a rule the reader must recall, and a definition added to one file would silently change what a path in another file names. |
-| A path that starts with a name that is both a definition of its module and the first name of a package's path is an error, and the definition is not. | A package is named in the manifest, and an owner's name is chosen by someone else, so rejecting the definition would let adding a dependency break code that never names the package, and a package `json` could not define a function `json`. |
+| A module's definitions, submodules, and imported modules cannot share names. | Files in a module share one namespace; disallowing precedence rules prevents a new definition in one file from silently rebinding a path in another. |
+| Ambiguity between a module definition and a package name is an error at the path, not the definition. | Rejecting the definition would let adding a dependency break existing local names. |
 
 ### The prelude
 
@@ -1584,7 +1686,7 @@ in every file, so `List` or `Result` means one thing everywhere.
 
 | Rule | Reason |
 |---|---|
-| No definition can have a prelude name. | A prelude name then never means two things. The cost is that a name is in the prelude only if the signatures of most programs use it: `Path` is in it, and `Pair` is not, because a package may want that name. |
+| No definition can have a prelude name. | A prelude name always means one thing, so the prelude includes only pervasive types such as `Path` and omits common user names such as `Pair`. |
 | Every prelude name is `UpperCamelCase`. | A prelude name never conflicts with a variable or a function. |
 | The prelude changes only with a language version. | A new prelude name can conflict with a type that a package defines. |
 
@@ -1656,9 +1758,9 @@ clause can promise. This is why a key is `Ordered` as well as `Hash`.
 
 | Convention | Reason |
 |---|---|
-| A method is declared once, on `List` or `String`, with `self` read-only where it needs no ownership of the storage. | A view has the read-only methods of the type that it views, and an `Array` has the methods of `List` ([Method lookup](#method-lookup)), so no second declaration forwards to the first. A method that changes elements and keeps the length declares `modifies self[..]`, so it takes a range too: `mut names[1..].sort()`. |
-| A method that every integer type has, or both float types have, is declared once, in a sealed trait. | Generic code over the trait can call the method, and the method's contract in the trait holds for every type. A method declared on each type is a separate function per type, which generic code cannot call. |
-| `FloatingPoint` is sealed: only `Float32` and `Float64` implement it. | The trait describes their IEEE 754 formats, which its `Bits` and methods such as `is_nan` expose. In generic code over the trait, `is_nan` and the `ieee_` comparisons then mean what IEEE 754 defines, for every instantiation. |
+| Methods are declared once on `List` or `String` with read-only `self` when ownership is unnecessary. | Views inherit read-only methods, `Array` inherits `List` methods ([Method lookup](#method-lookup)), and `modifies self[..]` lets in-place methods accept ranges. |
+| Methods shared by all integer types or both float types live in a sealed trait. | Generic code can call them under a bound, and one contract applies to every conforming type. |
+| `FloatingPoint` is sealed to `Float32` and `Float64`. | Generic code over `FloatingPoint` can rely on IEEE 754 semantics for `Bits`, `is_nan`, and `ieee_` comparisons. |
 | A capability declares only primitive operations. | A narrowing implementation or a fake has few methods to write. |
 | A callback that receives an element of the receiver states so in its function type's `requires`. | A lambda knows a fact about its argument only where the callee states it, so a caller's fact about every element reaches the lambda only through that `requires`. |
 | Every failure of the operating system is a `SystemError`. | Code that reads a file and sends it over a connection handles one error type. |
@@ -1708,32 +1810,31 @@ Rules: [The registry](PACKAGES.md#the-registry).
 |---|---|
 | A package is published as its source. | The code that a reviewer reads in the registry is the code that compiles. |
 | The registry keeps an append-only public log of the hash of every version, as Go's checksum database does. | The registry cannot give two users different code under one version. |
-| The registry signs the proofs and test results that it computed for a release. | Proving a whole dependency tree on a machine that starts with nothing, such as an agent's new container, is the cost that GOALS.md sets out to remove. Each signed result is a function of its key, so a registry that signed a false result is caught by anyone who recomputes it. |
+| The registry signs proofs and test results computed for each release. | Fresh environments avoid re-proving the entire dependency graph, and any user can recompute and catch a forged signature. |
 
 ## Target CPUs
 
 **An x86-64 program is built for the x86-64-v3 level:** AVX2, FMA, BMI1,
 BMI2, LZCNT, MOVBE, F16C, and the features of the levels below. A project's
 manifest can name another level, from `"v1"`, the baseline, to `"v4"`. An
-ARM64 program is built for the C compiler's default: ARMv8.0 on Linux, and
-Apple silicon on macOS.
+ARM64 program targets ARMv8.0 on Linux and Apple silicon on macOS.
 
 | Option | Consequence |
 |---|---|
-| The x86-64 baseline, which Go and Rust build for | `fused_multiply_add`, `floor`, `ceiling`, `truncate`, and `round_to_even` are each a call into the C library, and `count_ones` is a sequence of about 20 instructions. The standard library's float functions are written with them ([Floats](#floats)), so they run at the level of the build. A C program calls a C library that selects its `sin` for the CPU when the program loads. |
-| x86-64-v2 | The rounding functions and `count_ones` are one instruction each. `fused_multiply_add` is still a call, and `leading_zeros` still branches on zero. |
-| x86-64-v3 | Each of them is one instruction, and a vectorized loop uses 256-bit registers. The program does not run on Intel's CPUs before Haswell (2013), on AMD's before Excavator (2015), on Atom-class cores before Gracemont (2021), or under an emulator or a virtual machine that provides no AVX. |
-| The CPU of the machine that builds | The program then depends on where it was built. A build is not reproducible, and an object in a cache that another machine restores can hold instructions that the machine lacks. |
+| x86-64 baseline (Go, Rust) | `fused_multiply_add`, rounding operations, and `count_ones` lack single instructions, slowing the standard library's portable float functions ([Floats](#floats)). |
+| x86-64-v2 | Rounding and `count_ones` become single instructions, but `fused_multiply_add` and branchless `leading_zeros` are still unavailable. |
+| x86-64-v3 | All of those operations are single instructions, with 256-bit vector registers. Excludes pre-Haswell Intel (2013), pre-Excavator AMD (2015), pre-Gracemont Atom (2021), and VMs without AVX. |
+| Host CPU | Builds cease to be reproducible, and cached artifacts can emit instructions unsupported on other machines. |
 
 | Rule | Reason |
 |---|---|
-| The level changes no result. | Two float operations are fused only where the code calls `fused_multiply_add`, and the C compiler may not reorder float arithmetic. A cached test result holds at every level (*determinism*). |
-| A development build has the level of a release build. | At a lower level a test would run the C library's `fma` and rounding functions, and the released program the CPU's instructions. |
-| A program checks the CPU for each feature it was built for before `main` runs, and exits with status 126 after naming one that is missing. | Without the check the program is killed by an illegal instruction signal, at whichever instruction the CPU lacks first, and neither the signal nor its address names the feature. Go's programs make the same check when they are built for a level above the baseline. |
-| The message names the highest level that the machine has. | The fix is then one line of the manifest, which an agent can write without knowing the CPU. |
-| The level is the project's, written in its manifest. | A program has one level, so a dependency cannot choose it, and a project deploys to machines that its manifest can record. An environment variable would be set again on every machine that builds. |
-| A manifest names a level, never a CPU or one feature. | The four levels are every value, so the check covers each one in full. A feature outside the levels would need a row of its own in the check, and a CPU's name is known only to the C compilers released after the CPU. |
-| ARM64 keeps the C compiler's default. | Raising the level on Linux gives the atomic instructions of ARMv8.1, and excludes the Cortex-A72 of the Raspberry Pi 4. |
+| The target level changes no result. | Float operations fuse only at explicit `fused_multiply_add` calls and are never reordered, so cached test results hold across levels (*determinism*). |
+| A development build uses the release target level. | Tests execute the same hardware instructions as release builds. |
+| Startup checks required CPU features before `main`, exiting with status 126 and naming the missing feature. | Prevents opaque illegal-instruction crashes, matching Go's target-level check. |
+| The startup error names the highest level supported by the machine. | An agent can fix the manifest in one line without inspecting CPU flags. |
+| The level is set in the project manifest, not an environment variable or dependency. | A program has one target level, recorded reproducibly in the project. |
+| A manifest names a level, never a CPU or individual feature. | The four levels form a closed, stable set that startup checks cover completely. |
+| ARM64 targets ARMv8.0 on Linux and Apple silicon on macOS. | Raising Linux to ARMv8.1 adds atomics at the cost of excluding Cortex-A72 hardware such as the Raspberry Pi 4. |
 
 ## Omitted features
 
@@ -1762,9 +1863,9 @@ Apple silicon on macOS.
 | `assume` | [Proofs](#proofs) |
 | Import aliases and relative module paths | [Modules and visibility](#modules-and-visibility) |
 | A visibility level between `internal` and `public` | [Visibility](#visibility) |
-| Foreign code and conditional compilation | Foreign code doesn't have any guarantees |
+| Foreign code and conditional compilation | Foreign code bypasses Truss's memory, capability, and proof guarantees. |
 | Version ranges, a version solver, and 0.x versions | [Versions](#versions) |
-| Optional features of a package, such as Cargo's features | Features exist to keep unwanted code out of a build. Truss never compiles code that nothing reaches and grants it nothing, so a switch has nothing to save. Features cost Cargo builds that work only with some sets of switches. |
+| Optional features of a package, such as Cargo's features | Unreachable code is never compiled or granted capabilities, so feature flags save nothing while creating untested combinations. |
 | A separate list of dependencies for tests | The dependencies that only tests reach are computed when a package is published. |
 | A dependency on a git repository or a directory | Unpublished code is worked on in the project that uses it. |
 | Build scripts, install scripts, and code generators | [Grants](#grants) |
