@@ -950,4 +950,17 @@ Every stage of stage0 is tested the same way:
   variables it needs and does not restore them itself.
 - **A test keeps its share.** `TRUSS_TEST_SHARE=index/count` runs the tests
   whose names hash to `index`, so adding or removing a test moves no other
-  test to another share.
+  test to another share. The proofs of the standard library are the
+  exception, below.
+- **The standard library's proofs are placed in shares by their cost.**
+  Proving a module takes from a tenth of a second to a minute, so hashing
+  left one of CI's sixteen shares two minutes of proofs and another five
+  seconds, and the slowest share is the critical path of the `proofs` job.
+  `standard_library_tests` gives `Harness.plan_shares` the seconds that each
+  module's proof took in CI, from `standard_library_seconds.tsv`, and the
+  harness places the modules longest first, each in the share with the
+  fewest seconds so far, so a module that takes longer than the average
+  share has a share to itself. A module that the table lacks counts as the
+  median. `.github/scripts/standard_library_seconds.py` rewrites the table
+  from the latest CI run that passed on `main`; run it when a module's
+  proof gets much slower or faster, or after modules are added.

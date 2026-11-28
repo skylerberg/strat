@@ -14,6 +14,30 @@ let solver =
       prerr_endline message;
       exit 1
 
+let name_proving_test module_name = module_name ^ " checks cleanly and proves"
+
+let () =
+  let measured =
+    List.filter_map
+      (fun line ->
+        match String.split_on_char '\t' line with
+        | [ "" ] -> None
+        | [ module_name; seconds ] -> Some (module_name, float_of_string seconds)
+        | _ -> failwith ("standard_library_seconds.tsv holds the line " ^ line))
+      (String.split_on_char '\n' Standard_library_seconds.text)
+  in
+  let median =
+    match List.sort Float.compare (List.map snd measured) with
+    | [] -> 0.
+    | sorted -> List.nth sorted (List.length sorted / 2)
+  in
+  Harness.plan_shares
+    (List.map
+       (fun ((module_ : Path.module_), _) ->
+         let name = Path.show_module module_ in
+         (name_proving_test name, Option.value (List.assoc_opt name measured) ~default:median))
+       library)
+
 let run_timed label work =
   let start = Unix.gettimeofday () in
   let runs_before = Solver.For_testing.count_queries_run solver in
@@ -43,7 +67,7 @@ let () =
   List.iter
     (fun ((module_ : Path.module_), files) ->
       let name = Path.show_module module_ in
-      Harness.test (name ^ " checks cleanly and proves") (fun () ->
+      Harness.test (name_proving_test name) (fun () ->
           run_timed name (fun () ->
               Database.decide
                 (Database.prove database (In_files (list_clean files)))
