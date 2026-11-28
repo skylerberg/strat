@@ -66,6 +66,7 @@ type diagnostic =
   | Prover of Prover.t
 
 val describe : diagnostic -> description
+val is_error : diagnostic -> bool
 
 type reported = Diagnostic.reported
 

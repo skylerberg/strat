@@ -218,10 +218,10 @@ let describe : Resolve.t -> Nodes.description = function
               (Path.show_module submodule) (Path.show_module module_) written
               (Path.show_module submodule)))
 
-let make_import ?(fixes = []) code item message =
+let make_import ?(severity = Diagnostic.Error) ?(fixes = []) code item message =
   {
     Description.code = Resolve code;
-    severity = Error;
+    severity;
     location = At item;
     message = say message;
     notes = [];
@@ -249,7 +249,7 @@ let describe_import = function
             would name either. Rename the definition, or write the module's full path."
            last (Path.show_module module_) last last)
   | Unused_import { item; module_ } ->
-      make_import Unused_import item
+      make_import Unused_import item ~severity:Warning
         ~fixes:
           [ { title = say "Delete the `use`."; edits = [ Remove_lines { covering = [ item ] } ] } ]
         (Printf.sprintf "Nothing in this file uses `%s`." (Path.show_module module_))

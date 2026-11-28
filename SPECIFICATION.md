@@ -1969,10 +1969,10 @@ fn summarize(scores: List[Int64]) -> Result[Summary, SummaryError] {
 - The left side of an assignment is a place.
 - **Every value is used.** A statement whose value is not `Unit` is an error;
   `let _ = expression` discards a value.
-- **Every variable is used.** A binding that nothing reads is an error.
-  Parameters are exempt. Assigning a variable as a whole does not read it,
-  and a compound assignment such as `+=` does.
-- **Unreachable code is an error:** a statement after an expression of type
+- A binding that nothing reads is a warning. Parameters are exempt.
+  Assigning a variable as a whole does not read it, and a compound
+  assignment such as `+=` does.
+- Unreachable code is a warning: a statement after an expression of type
   `Never`. The check uses types alone, so `if false { ... }` is not
   reported. Code after a `todo` is exempt.
 - **A comparison of a place with itself is an error,** as in `x != x` or
@@ -2069,7 +2069,8 @@ arm   = pattern { "," pattern } [ "if" expression ] "=>" statement ;
 - A guard takes the arm only when the patterns match and the guard is true.
 - **A `match` covers every case.** An arm with a guard never counts toward
   covering its patterns.
-- **Every arm is reachable.**
+- An unreachable arm is a warning, and so is an unreachable alternative of
+  a pattern.
 - A `match` on several values has one pattern per value in each arm.
   Coverage and reachability are checked across all the values.
 
@@ -3605,7 +3606,7 @@ let settings = json.parse(text)?
   names.
 - There are no import aliases. A full path works without a `use`, and
   importing two modules with the same last name is an error.
-- An unused `use` is an error. A `use` is used when a path in the file
+- An unused `use` is a warning. A `use` is used when a path in the file
   begins with its last name where no local has that name.
 
 ### Module paths
@@ -3680,11 +3681,10 @@ and the prelude changes only with a language version.
   trait or capability, and of a method of an `impl` that other packages can
   use call no private or `internal` function and name no such constant. An
   `ensures` may name any function the definition can.
-- An `internal` function, method, or constant that no definition of its
-  package uses is an error, and a private one is a warning. A method or
-  constant written in a trait, a capability, or an `impl` is not checked.
-  A use counts when the user is public, is a test, an `impl`, or another
-  definition the rule does not check, or is itself used, so definitions
-  that use only each other are reported together. The `main` of a
-  package's root module is exempt, and so is a definition the compiler
-  calls by name.
+- A private or `internal` function, method, or constant that no definition
+  of its package uses is a warning. A method or constant written in a
+  trait, a capability, or an `impl` is not checked. A use counts when the
+  user is public, is a test, an `impl`, or another definition the rule does
+  not check, or is itself used, so definitions that use only each other are
+  reported together. The `main` of a package's root module is exempt, and
+  so is a definition the compiler calls by name.

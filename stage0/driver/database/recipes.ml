@@ -182,10 +182,9 @@ let run_fact database stage fact (row : Store.definition) ~id compute =
   let outcome, diagnostics =
     Tracker.record database stage id (fun recorder -> block (fun () -> compute recorder))
   in
-  let state_before = Tracker.write database fact ~id (Some outcome) in
-  if state_before = Some Tracker.Has_failed || diagnostics <> [] then
-    Tracker.replace_definition_diagnostics database stage
-      ~package:(Declarations.decode_key row.key).module_.package ~definition:id diagnostics
+  ignore (Tracker.write database fact ~id (Some outcome));
+  Tracker.replace_definition_diagnostics database stage
+    ~package:(Declarations.decode_key row.key).module_.package ~definition:id diagnostics
 
 let run_trait_header database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -300,7 +299,7 @@ let run_check_signature database (row : Store.definition) =
 
 let check_types check database recorder key : Infer.checked Tracker.outcome * _ =
   match check (Lookups.make_infer database recorder) key with
-  | Ok checked -> (Value checked, [])
+  | Ok (checked, warnings) -> (Value checked, warnings)
   | Error [] -> (Blocked, [])
   | Error descriptions -> (Failed, descriptions)
 
@@ -346,10 +345,9 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
             | Failed | Blocked -> ());
             (outcome, diagnostics)))
   in
-  let state_before = Tracker.write database Facts.body ~id:row.id (Some outcome) in
-  if state_before = Some Tracker.Has_failed || diagnostics <> [] then
-    Tracker.replace_definition_diagnostics database Check_body ~package:key.module_.package
-      ~definition:row.id diagnostics
+  ignore (Tracker.write database Facts.body ~id:row.id (Some outcome));
+  Tracker.replace_definition_diagnostics database Check_body ~package:key.module_.package
+    ~definition:row.id diagnostics
 
 let run_build_body_mir (database : Tracker.t) (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -379,16 +377,14 @@ let run_build_contract_mir (database : Tracker.t) (row : Store.definition) =
 let run_check_usage database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   run_fact database Check_usage Facts.usage_check row ~id:row.id (fun recorder ->
-      match Usage.check (Lookups.make_usage database recorder) key with
-      | [] -> (Value (), [])
-      | descriptions -> (Failed, descriptions))
+      let diagnostics = Usage.check (Lookups.make_usage database recorder) key in
+      ((if List.exists Catalog.is_error diagnostics then Failed else Value ()), diagnostics))
 
 let run_check_ownership database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   run_fact database Check_ownership Facts.ownership row ~id:row.id (fun recorder ->
       let result = Ownership.check (Lookups.make_ownership database recorder) key in
-      let is_error diagnostic = (Catalog.describe diagnostic).severity = Error in
-      if List.exists is_error result.diagnostics then (Failed, result.diagnostics)
+      if List.exists Catalog.is_error result.diagnostics then (Failed, result.diagnostics)
       else (Value result.must_be_disjoint, result.diagnostics))
 
 let run_generate_mir (database : Tracker.t) (row : Store.definition) =

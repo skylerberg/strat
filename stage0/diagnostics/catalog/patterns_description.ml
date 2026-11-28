@@ -1,5 +1,5 @@
-let make ?(fixes = []) code location message : Nodes.description =
-  { code = Patterns code; severity = Error; location; message; notes = []; fixes }
+let make ?(severity = Diagnostic.Error) ?(fixes = []) code location message : Nodes.description =
+  { code = Patterns code; severity; location; message; notes = []; fixes }
 
 let unreachable = "Earlier arms already match everything this arm matches, so it is never reached."
 let is_any (field : Patterns.field_witness) = field.witness = Any
@@ -32,7 +32,7 @@ let show_row row = String.concat ", " (List.map show_witness row)
 let describe : Patterns.t -> Nodes.description = function
   | Shadowing_arm { arm; name; constant; bindings } ->
       let written = Path.show constant in
-      make Unreachable_arm (Build.at arm)
+      make Unreachable_arm (Build.at arm) ~severity:Warning
         ~fixes:
           [
             {
@@ -48,7 +48,7 @@ let describe : Patterns.t -> Nodes.description = function
                unreachable name written);
         ]
   | Unreachable_arm { arm } ->
-      make Unreachable_arm (Build.at arm)
+      make Unreachable_arm (Build.at arm) ~severity:Warning
         ~fixes:
           [
             {
@@ -66,7 +66,7 @@ let describe : Patterns.t -> Nodes.description = function
             Build.remove_entry { covering = [ alternative ] } (Next { covering = [ next ] })
         | None, None -> Build.delete (Start alternative) (Stop alternative)
       in
-      make Unreachable_alternative (Build.at alternative)
+      make Unreachable_alternative (Build.at alternative) ~severity:Warning
         ~fixes:[ { title = [ Text "Delete the alternative." ]; edits = [ deletion ] } ]
         [
           Text

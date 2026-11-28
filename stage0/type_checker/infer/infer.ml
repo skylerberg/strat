@@ -32,9 +32,9 @@ let check lookups (key : Resolve.Names.key) ~checks_body =
     (fun () ->
       try
         Result.bind (Body.check lookups key ~checks_body) (fun (checked : checked) ->
-            match Patterns.check lookups key checked.form with
-            | [] -> Ok checked
-            | diagnostics -> Error diagnostics)
+            let diagnostics = Patterns.check lookups key checked.form in
+            if List.exists Catalog.is_error diagnostics then Error diagnostics
+            else Ok (checked, diagnostics))
       with Interface.Properties.Recursion_limit diagnostic -> Error [ Catalog.Typing diagnostic ])
 
 let check_contract (lookups : Lookups.t) key =

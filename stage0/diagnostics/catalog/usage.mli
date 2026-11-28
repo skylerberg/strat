@@ -36,7 +36,6 @@ type t =
       name : Core.origin;
       definition : Path.t;
       kind : definition_kind;
-      visibility : visibility;
       is_used_by_unused : bool;
     }
 
@@ -46,4 +45,3 @@ and part_change =
   | Parameter_unchanged
 
 and definition_kind = Function | Constant
-and visibility = Internal | Private

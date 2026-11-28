@@ -639,11 +639,6 @@ let find_name (definition : Syntax.definition) : Core.origin =
 let report_unused (lookups : Lookups.t) (declaration : Resolve.Names.declaration) ~is_named =
   let kind : Catalog.Usage.definition_kind =
     match declaration.kind with Constant | Member_constant -> Constant | _ -> Function
-  and visibility : Catalog.Usage.visibility =
-    match declaration.visibility with
-    | Internal -> Internal
-    | Private -> Private
-    | Public | Public_opaque -> raise_bug "an unused definition that is public"
   in
   {
     key = declaration.key;
@@ -654,7 +649,6 @@ let report_unused (lookups : Lookups.t) (declaration : Resolve.Names.declaration
              name = find_name (read_definition lookups declaration);
              definition = declaration.key.path;
              kind;
-             visibility;
              is_used_by_unused = is_named;
            });
   }
