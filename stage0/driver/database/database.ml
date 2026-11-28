@@ -798,13 +798,6 @@ let list_linked (database : t) profile roots : Lowering.linked list =
                 (Lowered.Item.to_string item)))
     rows
 
-let render_unit (database : t) profile item =
-  match Recipes.render_unit database Tracker.untracked profile item with
-  | Some text -> text
-  | None ->
-      Compiler_bug.raise_bug ~stage:"Database" "%s is rendered, and has no code"
-        (Lowered.Item.to_string item)
-
 let find_lowered_lookups (database : t) packages : (Lowering.lowered_lookups, string) result =
   match Libc.host with
   | Error message -> Error message
@@ -844,7 +837,7 @@ let find_lowered_lookups (database : t) packages : (Lowering.lowered_lookups, st
                     "%s is read, and no root of lowering reaches it" (Lowered.Item.to_string item));
           read_test_key = read_reached database Facts.test_key;
           list_linked = list_linked database;
-          render_unit = render_unit database;
+          read_unit_text = (fun profile -> read_reached database (Facts.unit_text profile));
         }
 
 type read = {
@@ -1046,19 +1039,14 @@ let list_changes (database : t) (other : t) =
                    (Recipes.list_definition_facts ())))
        replaced)
 
-let build_package ~loaded (package : Project.package) ~into =
+let build_package ~loaded ?(check = ignore) (package : Project.package) ~into =
   let database = create_in_memory ~loaded ~records_reads:false [ package ] in
   Fun.protect
     ~finally:(fun () -> Store.close database.store)
     (fun () ->
+      check database;
       Store.keep_for_dependents database.store ~markers:(Kind.encode_markers [ Calls ]);
       Store.save database.store ~into)
-
-let list_package_diagnostics path package =
-  let database = create ~loaded:[ path ] [] in
-  Fun.protect
-    ~finally:(fun () -> close database)
-    (fun () -> list_dependency_diagnostics database package)
 
 let list_differences (database : t) (other : t) =
   let path = Filename.temp_file "truss-database" ".sqlite" in
