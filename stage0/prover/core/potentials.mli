@@ -37,10 +37,6 @@ type buffer = {
 
 val find_buffer : State.environment -> Query.t -> Types.ty -> buffer option
 val find_declared_element : Types.ty -> erased:Types.ty -> Types.ty
-
-val list_declared_fields :
-  State.environment -> Types.ty -> ((string option * string) * Types.ty) list option
-
 val spend_declared_potential : State.frame -> Types.ty -> Logic.term -> State.frame
 
 val spend_enclosing_change :

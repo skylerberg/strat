@@ -262,15 +262,12 @@ let compute_step_amount ?result (frame : State.frame) (callee : Callee.t)
                 List.find_opt (fun (passed : State.passed) -> passed.position = position) values
               with
               | Some passed -> (
-                  match passed.type_ with
-                  | Types.Named { path; arguments = [ Types.Type element ] } -> (
-                      match Well_known.find_builtin_type path with
-                      | Some Storage ->
-                          count
-                            (Models.make_sequence_length element
-                               (Intrinsics.make_buffer_model Storage element passed.term))
-                      | _ -> unknown ())
-                  | _ -> unknown ())
+                  match Encoding.find_storage_element passed.type_ with
+                  | Some element ->
+                      count
+                        (Models.make_sequence_length element
+                           (Intrinsics.make_buffer_model Storage element passed.term))
+                  | None -> unknown ())
               | None -> unknown ())
           | Linear_in_result, Units -> (
               match result with Some result -> count result | None -> unknown ())

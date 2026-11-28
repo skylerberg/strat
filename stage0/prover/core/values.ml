@@ -236,12 +236,11 @@ let rec make_literal_value (frame : State.frame) (ty : Types.ty) (value : Langua
       match Encoding.find_constructors frame.environment ty with
       | Some [ (None, [ (field, field_type) ]) ] -> (
           let part = Encoding.select_field frame.environment ty None field literal in
-          match field_type with
-          | Types.Named { path; arguments = [ Types.Type stored ] }
-            when Option.is_some (Well_known.find_builtin_type path) ->
-              if Well_known.find_builtin_type path = Some Storage && Types.equal stored element then
+          match Encoding.find_storage_element field_type with
+          | Some stored ->
+              if Types.equal stored element then
                 assume_holds (Intrinsics.make_buffer_model Storage element part)
-          | _ ->
+          | None ->
               Query.add_theorem frame.query ~because:(Specifies literal)
                 (Logic.equal part (make_literal_value frame field_type value)))
       | _ -> ());

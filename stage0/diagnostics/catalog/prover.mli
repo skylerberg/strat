@@ -26,7 +26,6 @@ type requirement =
   | Elements_read
   | Ends_with_zero
   | Element_at_index
-  | Range_within_storage
 
 type recursion_impl = Derives | Inherits
 
