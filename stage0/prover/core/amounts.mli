@@ -61,10 +61,9 @@ val spend_indirect_call :
 
 val spend_intrinsic :
   State.frame ->
-  Callee.t ->
   Intrinsic.operation ->
   State.passed list ->
-  changed:Logic.term list ->
+  changed:(int * Logic.term) list ->
   result_type:Types.ty ->
   result:Logic.term ->
   State.frame
