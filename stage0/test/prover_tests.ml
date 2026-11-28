@@ -1686,6 +1686,8 @@ let () =
         "prover.assertion");
   Harness.test "a bit-vector assertion states its hypotheses" (fun () ->
       expect_proven Fixtures.Prover.bit_vector_assertion_with_its_hypothesis);
+  Harness.test "a bit-vector assertion keeps a constant's definition after earlier uses" (fun () ->
+      expect_proven Fixtures.Prover.bit_vector_assertion_reading_a_constant);
   Harness.test "a bitwise fact that does not hold is not proven" (fun () ->
       expect_not_proven Fixtures.Prover.low_bit_ensured_zero "prover.ensures")
 

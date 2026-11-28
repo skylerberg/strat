@@ -27,6 +27,26 @@ val locate_source : State.environment -> State.source -> Core.origin -> Obligati
 val quote : State.source -> Core.origin -> Catalog.Prover.quoted
 val is_home : State.frame -> bool
 val is_in_home_package : State.frame -> bool
+val make_empty_frame : State.environment -> Query.t -> State.source -> State.frame
+val enter_top_level : ?bound:Logic.symbol list -> State.frame -> State.frame
+
+val run_in_axiom_scope :
+  State.frame -> Logic.symbol list -> (State.frame -> 'value) -> 'value * Logic.term list
+
+val make_clause_frame :
+  ?locals:Logic.term Locals.t ->
+  ?types:Types.ty Locals.t ->
+  ?old_locals:Logic.term Locals.t ->
+  ?self:Logic.term option ->
+  ?old_self:Logic.term option ->
+  ?self_type:Types.ty option ->
+  ?result:Logic.term option ->
+  ?substitution:Types.substitution ->
+  ?callbacks:(Logic.term * (Types.function_type * State.known_function)) list ->
+  State.frame ->
+  State.source ->
+  State.frame
+
 val bind : State.frame -> Locals.key -> Types.ty -> Logic.term -> State.frame
 val restrict : State.frame -> Logic.term -> State.frame
 val restrict_unless_proven : State.frame -> Logic.term -> State.frame

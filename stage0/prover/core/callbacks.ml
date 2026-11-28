@@ -369,26 +369,23 @@ let state_relation (frame : State.frame) (function_type : Types.function_type) t
   let holds = make_callback_ensures function_type term ~entries ~exits ~result in
   let mark = Query.mark frame.query in
   let bound = List.map fst parameters in
-  let is_inside_the_relation fact =
-    Logic.mentions bound fact || Query.mentions_fresh_since frame.query mark fact
-  in
-  let premise, ensures =
-    Query.run_dropping_facts frame.query ~drop:is_inside_the_relation (fun () ->
+  let (premise, ensures), _ =
+    Facts.run_in_axiom_scope frame bound (fun inside ->
         ( Logic.conjunction
             (List.map2
                (fun (_, input) entry ->
                  Logic.( &&& )
                    (Encoding.make_in_range input entry)
-                   (Validity.make_validity frame ~assuming:true input entry))
+                   (Validity.make_validity inside ~assuming:true input entry))
                function_type.inputs entries
-            @ List.map snd (list_requires frame known entries)),
-          List.map snd (list_ensures frame known ~entries ~exits ~result) ))
+            @ List.map snd (list_requires inside known entries)),
+          List.map snd (list_ensures inside known ~entries ~exits ~result) ))
   in
   if
     ensures <> []
     && not (List.exists (Query.mentions_fresh_since frame.query mark) (premise :: ensures))
   then
-    Facts.add_theorem frame ~because:(Proven_by proven_by)
+    Query.add_theorem frame.query ~because:(Proven_by proven_by)
       (Logic.forall ~trigger:[ holds ]
          (parameters, Logic.( ==> ) holds (Logic.( ==> ) premise (Logic.conjunction ensures))))
 
@@ -428,14 +425,15 @@ let read_named_function (frame : State.frame) (site : Invocation.site) path inst
       let term = Logic.Symbol symbol in
       note_named frame.query term function_type known;
       Query.run_once frame.query (Value_of symbol) (fun () ->
+          let top_level = Facts.enter_top_level frame in
           if not may_abort then begin
             if is_in_the_logic function_type && contract.is_logic_function then
-              state_definition frame function_type term ~path ~contract ~substitution_of
+              state_definition top_level function_type term ~path ~contract ~substitution_of
                 ~type_arguments ~group_member;
             Option.iter
-              (Facts.add_theorem frame ~because:Lemma)
+              (Query.add_theorem frame.query ~because:Lemma)
               (find_logic_link function_type term)
           end;
-          state_relation frame function_type term known ~proven_by:path);
+          state_relation top_level function_type term known ~proven_by:path);
       term
   | _ -> Facts.raise_unsupported location Unreadable_function_value

@@ -50,49 +50,9 @@ let note_entry (frame : State.frame) term ~name =
   | Logic.Symbol symbol -> { frame with entry = (symbol, name) :: frame.entry }
   | _ -> frame
 
-let make_empty_frame (environment : State.environment) (query : Query.t) source =
-  {
-    State.environment;
-    query;
-    source;
-    entry = [];
-    locals = Locals.empty;
-    types = Locals.empty;
-    old_locals = Locals.empty;
-    self = None;
-    old_self = None;
-    result = None;
-    condition = Logic.Boolean true;
-    makes_obligations = true;
-    is_ghost = false;
-    bound = [];
-    binders = [];
-    substitution = Types.no_substitution;
-    self_type = None;
-    aliases = Locals.empty;
-    lends = Locals.empty;
-    callbacks = [];
-    requires_being_read = None;
-    callees_whose_requires_are_read = [];
-    provided = [];
-    available = Types.no_capabilities;
-    declared_uses = None;
-    instantiating = [];
-    obligation_condition = [];
-    is_reading_callback = false;
-    validating = [];
-    terminates = environment.terminates;
-    lent_part_type = None;
-    definition_entry = None;
-    visited = None;
-    final_result = None;
-    spent = [];
-    conditional_counters = [];
-  }
-
 let start_proof ?blocked_holders ?proven_laws (lookups : Lookups.t) (source : State.source) ~current
     =
-  make_empty_frame
+  Facts.make_empty_frame
     (make_environment lookups ?blocked_holders ?proven_laws ~home:source.key ~current
        ~terminates:false ~measures:[] ~inherits_precondition:false)
     (Query.create ()) source
@@ -389,7 +349,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   let start =
     bind_parameters
       {
-        (make_empty_frame environment query source) with
+        (Facts.make_empty_frame environment query source) with
         substitution;
         is_ghost = is_specification_only;
         available;

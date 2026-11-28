@@ -96,6 +96,81 @@ let remove_panic (uses : Types.capability_set) =
 
 let quote (source : State.source) origin : Catalog.Prover.quoted = { key = source.key; origin }
 
+let make_empty_frame (environment : State.environment) (query : Query.t) source =
+  {
+    State.environment;
+    query;
+    source;
+    entry = [];
+    locals = Locals.empty;
+    types = Locals.empty;
+    old_locals = Locals.empty;
+    self = None;
+    old_self = None;
+    result = None;
+    condition = Logic.Boolean true;
+    makes_obligations = true;
+    is_ghost = false;
+    bound = [];
+    binders = [];
+    substitution = Types.no_substitution;
+    self_type = None;
+    aliases = Locals.empty;
+    lends = Locals.empty;
+    callbacks = [];
+    requires_being_read = None;
+    callees_whose_requires_are_read = [];
+    provided = [];
+    available = Types.no_capabilities;
+    declared_uses = None;
+    instantiating = [];
+    obligation_condition = [];
+    is_reading_callback = false;
+    validating = [];
+    terminates = environment.terminates;
+    lent_part_type = None;
+    definition_entry = None;
+    visited = None;
+    final_result = None;
+    spent = [];
+    conditional_counters = [];
+  }
+
+let enter_top_level ?(bound = []) (frame : State.frame) =
+  { frame with condition = Logic.Boolean true; bound; binders = []; makes_obligations = false }
+
+let run_in_axiom_scope (frame : State.frame) bound read =
+  let inside = enter_top_level ~bound frame in
+  Query.run_in_scope frame.query bound (fun () -> read inside)
+
+let make_clause_frame ?(locals = Locals.empty) ?(types = Locals.empty) ?old_locals ?(self = None)
+    ?old_self ?(self_type = None) ?(result = None) ?(substitution = Types.no_substitution)
+    ?(callbacks = []) (frame : State.frame) source =
+  let old_locals = Option.value old_locals ~default:locals in
+  let old_self = Option.value old_self ~default:self in
+  {
+    (make_empty_frame frame.environment frame.query source) with
+    locals;
+    types;
+    old_locals;
+    self;
+    old_self;
+    self_type;
+    result;
+    condition = frame.condition;
+    makes_obligations = false;
+    is_ghost = frame.is_ghost;
+    bound = frame.bound;
+    binders = frame.binders;
+    substitution;
+    callbacks;
+    callees_whose_requires_are_read = frame.callees_whose_requires_are_read;
+    instantiating = frame.instantiating;
+    validating = frame.validating;
+    terminates = frame.terminates;
+    definition_entry = frame.definition_entry;
+  }
+
 let bind (frame : State.frame) local ty term =
   {
     frame with

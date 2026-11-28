@@ -20,19 +20,7 @@ let bind_law_parameters frame source ~substitution (law : Mir.law) terms =
       (List.combine law.parameters types)
       terms
   in
-  {
-    frame with
-    State.source;
-    locals;
-    types;
-    old_locals = locals;
-    self = None;
-    old_self = None;
-    result = None;
-    makes_obligations = false;
-    substitution;
-    self_type = None;
-  }
+  Facts.make_clause_frame frame source ~locals ~types ~substitution
 
 let bound_law_parameters (frame : State.frame) symbols types ~below =
   match below with
@@ -69,36 +57,36 @@ let make_law_fact ?below (frame : State.frame) source ~substitution (law : Mir.l
         (fun index _ -> Logic.Symbol.Variable { label = "law"; numbers = [ number; index ] })
         types
     in
-    let inside =
-      bind_law_parameters
-        { frame with bound = symbols @ frame.bound; condition = Logic.Boolean true }
-        source ~substitution law
-        (List.map (fun symbol -> Logic.Symbol symbol) symbols)
-    in
-    try
-      Option.map
-        (fun smaller ->
-          let premise =
-            Logic.conjunction
-              (List.map
-                 (fun clause -> snd (Validity.read_specification inside clause))
-                 law.requires)
-          in
-          let valid =
-            Logic.conjunction
-              (List.map2
-                 (fun symbol ty ->
-                   Logic.( &&& )
-                     (Encoding.make_in_range ty (Logic.Symbol symbol))
-                     (Validity.make_validity inside ~assuming:true ty (Logic.Symbol symbol)))
-                 symbols types)
-          in
-          let _, holds = Validity.read_specification inside law.states in
-          Logic.forall
-            ( List.map2 (fun symbol ty -> (symbol, Encoding.sort_of ty)) symbols types,
-              Logic.( ==> ) (Logic.conjunction [ valid; smaller; premise ]) holds ))
-        (bound_law_parameters frame symbols types ~below)
-    with Facts.Unsupported _ -> None
+    fst
+      (Facts.run_in_axiom_scope frame symbols (fun outside ->
+           let inside =
+             bind_law_parameters outside source ~substitution law
+               (List.map (fun symbol -> Logic.Symbol symbol) symbols)
+           in
+           try
+             Option.map
+               (fun smaller ->
+                 let premise =
+                   Logic.conjunction
+                     (List.map
+                        (fun clause -> snd (Validity.read_specification inside clause))
+                        law.requires)
+                 in
+                 let valid =
+                   Logic.conjunction
+                     (List.map2
+                        (fun symbol ty ->
+                          Logic.( &&& )
+                            (Encoding.make_in_range ty (Logic.Symbol symbol))
+                            (Validity.make_validity inside ~assuming:true ty (Logic.Symbol symbol)))
+                        symbols types)
+                 in
+                 let _, holds = Validity.read_specification inside law.states in
+                 Logic.forall
+                   ( List.map2 (fun symbol ty -> (symbol, Encoding.sort_of ty)) symbols types,
+                     Logic.( ==> ) (Logic.conjunction [ valid; smaller; premise ]) holds ))
+               (bound_law_parameters outside symbols types ~below)
+           with Facts.Unsupported _ -> None))
   end
 
 let list_applied_functions term =
@@ -155,7 +143,7 @@ let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Type
                       (Contracts.list_law_holes environment.lookups impl required ty law.name))
                   impl;
                 List.iter
-                  (Facts.add_theorem frame
+                  (Query.add_theorem frame.query
                      ~because:(match impl with Some impl -> Proven_by impl | None -> Hypothesis))
                   facts)
           (list_laws environment required.trait)

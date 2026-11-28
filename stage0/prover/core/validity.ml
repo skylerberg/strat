@@ -59,9 +59,17 @@ let read_innermost selection =
   | innermost :: _ -> innermost
   | [] -> Facts.raise_bug "a selection of no range or element"
 
+let mentions_bound_in_place bound = function
+  | One index -> Logic.mentions bound index
+  | Run (start, stop) -> Logic.mentions bound start || Logic.mentions bound stop
+
 let note_place (frame : State.frame) ~node ~origin value =
   let mentions (first, second) = List.mem node first || List.mem node second in
-  if Facts.is_home frame && List.exists mentions frame.environment.disjoint then begin
+  if
+    frame.makes_obligations && Facts.is_home frame
+    && (not (mentions_bound_in_place frame.bound value))
+    && List.exists mentions frame.environment.disjoint
+  then begin
     let state = Query.read_state frame.query state in
     state.noted_places <- (node, { origin; value }) :: state.noted_places;
     let quote selection =
@@ -127,19 +135,7 @@ let make_type_frame (frame : State.frame) source (ty : Types.ty) ~self =
     | Some (_, substitution) -> substitution
     | None -> Types.no_substitution
   in
-  {
-    frame with
-    State.source;
-    locals = Locals.empty;
-    types = Locals.empty;
-    old_locals = Locals.empty;
-    self;
-    old_self = self;
-    self_type = Some ty;
-    result = None;
-    makes_obligations = false;
-    substitution;
-  }
+  Facts.make_clause_frame frame source ~self ~self_type:(Some ty) ~substitution
 
 let find_type_declaration (environment : State.environment) (ty : Types.ty) =
   let type_declarations = Private_state.read environment.memos type_declarations in
@@ -351,22 +347,15 @@ and state_predicate (frame : State.frame) ty =
   let sort = Encoding.sort_of ty in
   let holds term = Logic.Apply (Logic.Symbol.Valid ty, [ term ]) in
   let outside =
-    {
-      frame with
-      bound = [ symbol ];
-      binders = [];
-      condition = Logic.Boolean true;
-      makes_obligations = false;
-      validating = ty :: frame.validating;
-    }
+    { (Facts.enter_top_level ~bound:[ symbol ] frame) with validating = ty :: frame.validating }
   in
   let is_part_with_predicate field_type =
     is_among field_type outside.validating && has_predicate frame field_type
   in
   let mark = Query.mark query in
   let invariants, facts =
-    Query.run_in_scope query [ symbol ] (fun () ->
-        match read_invariants outside ty value with
+    Facts.run_in_axiom_scope frame [ symbol ] (fun scope ->
+        match read_invariants { scope with validating = outside.validating } ty value with
         | invariants when not (Query.mentions_fresh_since query mark invariants) -> Some invariants
         | _ -> None
         | exception Facts.Unsupported _ -> None)

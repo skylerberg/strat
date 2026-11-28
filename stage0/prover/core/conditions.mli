@@ -18,6 +18,7 @@ val decide_available :
   Types.capability_set
 
 val list_undecided : Query.t -> Types.condition list
+val merge_undecided : from:Query.t -> into:Query.t -> unit
 
 val decide :
   State.environment -> Query.t -> substitution:Types.substitution -> Types.condition -> decision

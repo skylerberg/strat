@@ -202,7 +202,8 @@ let find_readable_clause (query : Query.t) mark clause inside =
   | _ -> None
   | exception Facts.Unsupported _ -> None
 
-let axiomatize (query : Query.t) symbol parameters make =
+let axiomatize (outer : State.frame) symbol parameters make =
+  let query = outer.query in
   let mark = Query.mark query in
   let axiom =
     {
@@ -222,7 +223,7 @@ let axiomatize (query : Query.t) symbol parameters make =
       state.open_axioms <- open_axioms)
     (fun () ->
       let stated, newest_facts =
-        Query.run_in_scope query (List.map fst parameters) (fun () -> make axiom)
+        Facts.run_in_axiom_scope outer (List.map fst parameters) (fun outside -> make axiom outside)
       in
       let list_stated_once newest_first =
         let stated = Tables.Term_table.create 16 in
@@ -267,22 +268,13 @@ let state_with_trigger (outer : State.frame) (application : application) (contra
       let inputs = List.map (fun (name, _) -> Logic.Symbol name) parameters in
       let arguments = List.mapi (fun index input -> (index, input)) inputs in
       let applied = Logic.Apply (symbol, inputs) in
-      let outside =
-        {
-          outer with
-          bound = List.map fst parameters;
-          binders = [];
-          condition = Logic.Boolean true;
-          makes_obligations = false;
-        }
-      in
-      let bind (clauses : State.clauses) =
-        Contracts.make_entry_frame outside clauses ~arguments
-          ~substitution:(substitution_of clauses)
-      in
       let mark = Query.mark outer.query in
       let stated, facts, typing_facts, can_call_facts =
-        axiomatize outer.query symbol parameters (fun axiom ->
+        axiomatize outer symbol parameters (fun axiom outside ->
+            let bind (clauses : State.clauses) =
+              Contracts.make_entry_frame outside clauses ~arguments
+                ~substitution:(substitution_of clauses)
+            in
             let valid_arguments =
               Logic.conjunction
                 (List.map2

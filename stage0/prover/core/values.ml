@@ -206,9 +206,7 @@ let rec make_literal_value (frame : State.frame) (ty : Types.ty) (value : Langua
   let symbol = Logic.Symbol.Literal { type_ = ty; value } in
   let literal = Logic.Symbol symbol in
   Query.run_once frame.query (Value_of symbol) (fun () ->
-      Validity.assume_valid
-        { frame with condition = Logic.Boolean true; bound = []; binders = [] }
-        ty literal;
+      Validity.assume_valid (Facts.enter_top_level frame) ty literal;
       let element, count, elements =
         match (value, ty) with
         | Text text, _ ->
@@ -326,18 +324,7 @@ let evaluate_constant (frame : State.frame) path substitution =
         else Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
       in
       let empty =
-        {
-          frame with
-          State.source = constant_source;
-          locals = Locals.empty;
-          types = Locals.empty;
-          makes_obligations = false;
-          self = None;
-          condition = Logic.Boolean true;
-          bound = [];
-          binders = [];
-          substitution;
-        }
+        Facts.make_clause_frame (Facts.enter_top_level frame) constant_source ~substitution
       in
       Query.run_once frame.query (Value_of symbol) (fun () ->
           let ty =
