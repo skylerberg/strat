@@ -382,9 +382,11 @@ type declared_definition = {
   item : Syntax.definition Syntax.item;
 }
 
+type import = { name : string; module_ : Path.module_; base : int; stop : int }
+
 type module_declarations = {
   definitions : declared_definition list;
-  imports : (Path.file * (string * Path.module_) list) list;
+  imports : (Path.file * import list) list;
   impls : ((Path.t * Path.t) * Path.t) list;
   law_proofs : (Names.law_proof_name * Names.key) list;
 }
@@ -398,12 +400,21 @@ let declare (lookups : Names.lookups) (files : (Path.file * Syntax.file * string
         ( file,
           List.map
             (fun (item : Syntax.path Syntax.item) ->
-              let used = Names.resolve_used_module lookups ~from:file.module_ item.value in
-              (Names.Scope.extract_last_name used, used))
+              let module_ = Names.resolve_used_module lookups ~from:file.module_ item.value in
+              {
+                name = Names.Scope.extract_last_name module_;
+                module_;
+                base = item.base;
+                stop = item.stop;
+              })
             parsed.uses ))
       files
   in
-  let list_file_imports file = Option.value ~default:[] (List.assoc_opt file imports) in
+  let list_file_imports file =
+    List.map
+      (fun import -> (import.name, import.module_))
+      (Option.value ~default:[] (List.assoc_opt file imports))
+  in
   let written =
     number_written
       (List.concat_map

@@ -27,6 +27,7 @@ val list_replaced_lookups :
 
 type written = {
   changes : change list;
+  files_with_changed_imports : int list;
   added : Store.definition list;
   removed : Store.definition list;
 }
@@ -45,6 +46,7 @@ val encode_synthesized :
   Store.definition
 
 val decode_key : string -> Resolve.Names.key
+val decode_import : Store.import -> Resolve.Namespace.import
 val decode_declaration : Store.definition -> Resolve.Names.declaration
 val list_tests : Store.t -> Path.package -> string -> Resolve.Names.key list
 val decode_file : string -> Path.file

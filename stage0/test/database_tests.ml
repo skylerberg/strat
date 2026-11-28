@@ -50,6 +50,7 @@ type part =
   | Unit of Profile.t * Lowered.Item.t
 
 type name =
+  | Source of Path.file
   | Tree of Resolve.Names.key
   | Text of Resolve.Names.key
   | Place of Resolve.Names.key
@@ -91,6 +92,7 @@ let locate (part : part) : Database.For_testing.computed =
   | Unit (profile, item) -> of_item (Render profile) item
 
 let list_targets : read -> (Database.Kind.target * int * string) list = function
+  | Name (Source file) -> [ (Lookup Source, Database.For_testing.identify_file file, "") ]
   | Name (Tree key) -> [ (Lookup Tree, Database.For_testing.identify_key key, "") ]
   | Name (Text key) -> [ (Lookup Text, Database.For_testing.identify_key key, "") ]
   | Name (Place key) -> [ (Lookup Place, Database.For_testing.identify_key key, "") ]
@@ -742,6 +744,15 @@ let () =
             ~excludes:
               [ Name (Place (make_main_key "callee")); Name (Text (make_main_key "callee")) ])
         [ Checked_body (make_main_key "caller"); Proof (make_main_key "caller") ]);
+  Harness.test "an import check reads no text of its file" (fun () ->
+      let file = Support.parse_file "app.main" in
+      expect_reads
+        (build
+           [
+             ("app.tools", "public fn helper() -> Int64 { 1 }\n");
+             ("app.main", "use app.tools\npublic fn caller() -> Int64 { tools.helper() }\n");
+           ])
+        (Import_check file) ~includes:[] ~excludes:[ Name (Source file) ]);
   Harness.test "a package check reads no place" (fun () ->
       expect_reads
         (check_text "type Inner(value: Int64)\ntype Outer(inner: Inner)\n")
@@ -2117,6 +2128,34 @@ let () =
       expect_included
         (list_propagated ~before:[ tools_user; tools ] ~after:[ tools_user ])
         ~parts:[ Resolved (make_main_key "caller", Body) ]);
+  Harness.test
+    "a line added above the use items moves their diagnostics and resolves no definition again"
+    (fun () ->
+      let make_importer above =
+        ( "app.main",
+          above ^ "use app.tools\nuse app.extra\npublic fn caller() -> Int64 { tools.helper() }\n"
+        )
+      in
+      let before = [ make_importer ""; tools; extra ]
+      and after = [ make_importer "\n"; tools; extra ] in
+      let hot = build before in
+      let recomputed = (propagate hot ~before ~after).recomputed in
+      expect_included recomputed ~parts:[ Import_check (Support.parse_file "app.main") ];
+      expect_untouched recomputed ~is_excluded:(fun computed -> computed.stage = Resolve);
+      match Database.list_file_diagnostics hot (Support.parse_file "app.main") with
+      | [ diagnostic ]
+        when Diagnostic.Code.name diagnostic.code = "resolve.unused_import"
+             && diagnostic.span.start = String.length "\nuse app.tools\n" ->
+          ()
+      | diagnostics ->
+          Harness.fail "listed %s"
+            (String.concat "; "
+               (List.map
+                  (fun (diagnostic : Diagnostic.t) ->
+                    Printf.sprintf "%s at %d"
+                      (Diagnostic.Code.name diagnostic.code)
+                      diagnostic.span.start)
+                  diagnostics)));
   let read_callee_ownership database =
     Database.For_testing.read_ownership database (make_main_key "callee")
   in
@@ -2462,6 +2501,16 @@ let () =
                    after)
                  first steps))
   in
+  let tools = ("app.tools", "public fn helper() -> Int64 { 1 }\n") in
+  let importer = ("app.main", "use app.tools\npublic fn caller() -> Int64 { 1 }\n") in
+  expect_reports_after_edits
+    "an import is reported missing while its module is removed, with no edit to the importer"
+    ~code:"resolve.unknown_module"
+    [
+      ([ importer; tools ], [ ("app.main", 0) ]);
+      ([ importer ], [ ("app.main", 1) ]);
+      ([ importer; tools ], [ ("app.main", 0) ]);
+    ];
   let expect_unused_after_edits name texts =
     expect_reports_after_edits name ~code:"usage.unused_function"
       (List.map (fun (text, count) -> ([ ("app.main", text) ], [ ("app.main", count) ])) texts)

@@ -1442,20 +1442,41 @@ let replace_file store (file : file) =
 
 let remove_file store ~id = Sql.run store.sql "DELETE FROM main.file WHERE id = ?1" [ Integer id ]
 
+let find_file_key store ~id =
+  Sql.find_row store.sql "SELECT key FROM main.file WHERE id = ?1" [ Integer id ] (fun row ->
+      Sql.read_blob row 0)
+
+type import = { name : string; module_ : string; base : int; stop : int }
+
 let list_imports store schema ~file =
   Sql.list_rows store.sql
-    (Printf.sprintf "SELECT name, module FROM %s.import WHERE file = ?1 ORDER BY position"
+    (Printf.sprintf
+       "SELECT name, module, base, stop FROM %s.import WHERE file = ?1 ORDER BY position"
        (name_schema schema))
     [ Integer file ]
-    (fun row -> (Sql.read_text row 0, Sql.read_blob row 1))
+    (fun row ->
+      {
+        name = Sql.read_text row 0;
+        module_ = Sql.read_blob row 1;
+        base = Sql.read_integer row 2;
+        stop = Sql.read_integer row 3;
+      })
 
 let replace_imports store ~file imports =
   Sql.run store.sql "DELETE FROM main.import WHERE file = ?1" [ Integer file ];
   List.iteri
-    (fun position (name, module_) ->
+    (fun position (import : import) ->
       Sql.run store.sql
-        "INSERT INTO main.import (file, position, name, module) VALUES (?1, ?2, ?3, ?4)"
-        [ Integer file; Integer position; Text name; Blob module_ ])
+        "INSERT INTO main.import (file, position, name, module, base, stop) VALUES (?1, ?2, ?3, \
+         ?4, ?5, ?6)"
+        [
+          Integer file;
+          Integer position;
+          Text import.name;
+          Blob import.module_;
+          Integer import.base;
+          Integer import.stop;
+        ])
     imports
 
 type impl = {

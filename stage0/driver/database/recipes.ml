@@ -16,6 +16,11 @@ let read_file (database : Tracker.t) id =
   | Some file -> (Declarations.decode_file file.key, file.text)
   | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
 
+let read_file_path (database : Tracker.t) id =
+  match Store.find_file_key database.store ~id with
+  | Some key -> Declarations.decode_file key
+  | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
+
 let parse (file : Path.file) text =
   Parser.parse_source (Source.create ~path:(Path.show_file file) text)
 
@@ -145,19 +150,21 @@ let run_resolve (database : Tracker.t) (row : Store.definition) =
       (List.concat_map (fun (_, _, diagnostics) -> diagnostics) outcomes)
 
 let run_check_imports (database : Tracker.t) id =
-  let file, text = read_file database id in
+  let file = read_file_path database id in
   let diagnostics =
     Tracker.record database Check_imports id (fun recorder ->
-        recorder.note Reads (Lookup Source) id "";
         recorder.note Reads (Selection Unresolved) id "";
         recorder.note Reads (Selection Import_references) id "";
         List.map (fun import -> Renderer.Import import)
         @@ Resolve.list_file_diagnostics
              (Lookups.make_names database recorder)
-             file
-             (fst (parse file text))
+             file.module_
+             (List.map Declarations.decode_import (Store.list_imports database.store Main ~file:id))
              ~used:
-               (if Store.has_unresolved database.store ~file:id then None
+               (if
+                  Store.has_unresolved database.store ~file:id
+                  || Store.has_diagnostic database.store ~stage:(Kind.rank_stage Parse) ~unit:id
+                then None
                 else
                   Some
                     (Store.list_names_of_edges_into database.store
@@ -1362,6 +1369,7 @@ let run_declare (database : Tracker.t) id =
         | _ -> ()
       end)
     written.changes;
+  List.iter (Tracker.mark_stale database Check_imports) written.files_with_changed_imports;
   List.iter (forget_definition database) written.removed;
   List.iter (create_units database) written.added;
   Tracker.report Declare id

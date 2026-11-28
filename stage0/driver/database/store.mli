@@ -288,8 +288,12 @@ val find_file : t -> schema -> id:int -> file option
 val list_files : t -> schema -> selection -> file list
 val replace_file : t -> file -> unit
 val remove_file : t -> id:int -> unit
-val list_imports : t -> schema -> file:int -> (string * string) list
-val replace_imports : t -> file:int -> (string * string) list -> unit
+val find_file_key : t -> id:int -> string option
+
+type import = { name : string; module_ : string; base : int; stop : int }
+
+val list_imports : t -> schema -> file:int -> import list
+val replace_imports : t -> file:int -> import list -> unit
 
 type impl = {
   definition : int;
