@@ -230,17 +230,11 @@ let is_made_between query since until name =
     (fun order -> order > since.fresh_count && order <= until.fresh_count)
     (Tables.Symbol_table.find_opt query.fresh_order name)
 
-let mentions_fresh_since query since term =
+let mentions_fresh_since query since =
   let is_fresh_after name = is_made_between query since (mark query) name = Some true in
-  let rec walk = function
-    | Logic.Symbol name -> is_fresh_after name
-    | Logic.Integer _ | Logic.Boolean _ | Logic.Bits _ -> false
-    | Logic.Apply (name, arguments) -> is_fresh_after name || List.exists walk arguments
-    | Logic.Operation (_, arguments) -> List.exists walk arguments
-    | Logic.Is (_, argument) -> walk argument
-    | Logic.Forall (_, _, body) | Logic.Exists (_, body) -> walk body
-  in
-  walk term
+  Logic.exists_subterm (function
+    | Logic.Symbol name | Logic.Apply (name, _) -> is_fresh_after name
+    | _ -> false)
 
 let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condition location
     obligation goal : Obligation.t =

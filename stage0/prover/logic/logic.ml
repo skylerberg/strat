@@ -134,22 +134,63 @@ module Symbol_table = Hashtbl.Make (Structural_key.Make (struct
   type t = symbol
 end))
 
+let list_children = function
+  | Symbol _ | Integer _ | Boolean _ | Bits _ -> []
+  | Apply (_, arguments) | Operation (_, arguments) -> arguments
+  | Is (_, argument) -> [ argument ]
+  | Forall (_, triggers, body) -> triggers @ [ body ]
+  | Exists (_, body) -> [ body ]
+
+let map_children transform = function
+  | (Symbol _ | Integer _ | Boolean _ | Bits _) as term -> term
+  | Apply (name, arguments) -> Apply (name, List.map transform arguments)
+  | Operation (operator, arguments) -> Operation (operator, List.map transform arguments)
+  | Is (constructor, argument) -> Is (constructor, transform argument)
+  | Forall (bound, triggers, body) -> Forall (bound, List.map transform triggers, transform body)
+  | Exists (bound, body) -> Exists (bound, transform body)
+
+let rec map_bottom_up transform term = transform (map_children (map_bottom_up transform) term)
+
+let iter_subterms visit term =
+  let rec walk bound term =
+    visit ~bound term;
+    match term with
+    | Forall (variables, triggers, body) ->
+        let inner = variables @ bound in
+        List.iter (walk inner) triggers;
+        walk inner body
+    | Exists (variables, body) -> walk (variables @ bound) body
+    | _ -> List.iter (walk bound) (list_children term)
+  in
+  walk [] term
+
+exception Subterm_matched
+
+let exists_with_bound predicate term =
+  try
+    iter_subterms
+      (fun ~bound subterm -> if predicate ~bound subterm then raise_notrace Subterm_matched)
+      term;
+    false
+  with Subterm_matched -> true
+
+let exists_subterm predicate term = exists_with_bound (fun ~bound:_ term -> predicate term) term
+
 let rec hash_term term =
   let combine hash part = (hash * 31) + part in
-  let hash_terms seed terms =
-    List.fold_left (fun hash term -> combine hash (hash_term term)) seed terms
+  let seed =
+    match term with
+    | Symbol symbol -> combine 1 (Hashtbl.hash symbol)
+    | Integer value -> combine 2 (Z.hash value)
+    | Boolean value -> combine 3 (Hashtbl.hash value)
+    | Bits (width, value) -> combine (combine 4 width) (Z.hash value)
+    | Apply (symbol, _) -> combine 5 (Hashtbl.hash symbol)
+    | Is (symbol, _) -> combine 6 (Hashtbl.hash symbol)
+    | Operation (operator, _) -> combine 7 (Hashtbl.hash operator)
+    | Forall (variables, _, _) -> combine 8 (Hashtbl.hash variables)
+    | Exists (variables, _) -> combine 9 (Hashtbl.hash variables)
   in
-  match term with
-  | Symbol symbol -> combine 1 (Hashtbl.hash symbol)
-  | Integer value -> combine 2 (Z.hash value)
-  | Boolean value -> combine 3 (Hashtbl.hash value)
-  | Bits (width, value) -> combine (combine 4 width) (Z.hash value)
-  | Apply (symbol, arguments) -> hash_terms (combine 5 (Hashtbl.hash symbol)) arguments
-  | Is (symbol, argument) -> combine (combine 6 (Hashtbl.hash symbol)) (hash_term argument)
-  | Operation (operator, arguments) -> hash_terms (combine 7 (Hashtbl.hash operator)) arguments
-  | Forall (variables, triggers, body) ->
-      hash_terms (combine 8 (Hashtbl.hash variables)) (body :: triggers)
-  | Exists (variables, body) -> combine (combine 9 (Hashtbl.hash variables)) (hash_term body)
+  List.fold_left (fun hash child -> combine hash (hash_term child)) seed (list_children term)
 
 let show_bits width value =
   "#b" ^ String.init width (fun index -> if Z.testbit value (width - 1 - index) then '1' else '0')
@@ -226,6 +267,90 @@ let render_operator operator =
   | Fp_to_ubv { width; rounding_mode } ->
       render_rounded (Printf.sprintf "(_ fp.to_ubv %d)" width) rounding_mode
 
+type term_printer = {
+  render_symbol : symbol -> string;
+  render_sort : sort -> string;
+  name_binder : int -> symbol -> string;
+  list_triggers : (symbol * sort) list -> term list -> term -> term list list;
+}
+
+let rec print_term printer bound buffer term =
+  let add = Buffer.add_string buffer in
+  match term with
+  | Symbol name -> (
+      match List.assoc_opt name bound with
+      | Some canonical -> add canonical
+      | None -> add (printer.render_symbol name))
+  | Integer value -> add (show_integer value)
+  | Boolean value -> add (if value then "true" else "false")
+  | Bits (width, value) -> add (show_bits width value)
+  | Apply (name, arguments) ->
+      print_application printer bound buffer (printer.render_symbol name) arguments
+  | Operation (operator, arguments) ->
+      print_application printer bound buffer (render_operator operator) arguments
+  | Is (constructor, argument) ->
+      print_application printer bound buffer
+        (Printf.sprintf "(_ is %s)" (printer.render_symbol constructor))
+        [ argument ]
+  | Forall (variables, trigger, body) ->
+      print_quantifier printer bound buffer "forall" variables trigger body
+  | Exists (variables, body) -> print_quantifier printer bound buffer "exists" variables [] body
+
+and print_application printer bound buffer head = function
+  | [] -> Buffer.add_string buffer head
+  | arguments ->
+      Buffer.add_string buffer "(";
+      Buffer.add_string buffer head;
+      List.iter
+        (fun argument ->
+          Buffer.add_string buffer " ";
+          print_term printer bound buffer argument)
+        arguments;
+      Buffer.add_string buffer ")"
+
+and print_quantifier printer bound buffer word variables trigger body =
+  let add = Buffer.add_string buffer in
+  let depth = List.length bound in
+  let named =
+    List.mapi
+      (fun index (name, sort) -> (name, printer.name_binder (depth + index) name, sort))
+      variables
+  in
+  add "(";
+  add word;
+  add " (";
+  List.iteri
+    (fun index (_, canonical, sort) ->
+      if index > 0 then add " ";
+      add (Printf.sprintf "(%s %s)" canonical (printer.render_sort sort)))
+    named;
+  add ") ";
+  let bound = List.map (fun (name, canonical, _) -> (name, canonical)) named @ bound in
+  match printer.list_triggers variables trigger body with
+  | [] ->
+      print_term printer bound buffer body;
+      add ")"
+  | triggers ->
+      add "(! ";
+      print_term printer bound buffer body;
+      List.iter
+        (fun trigger ->
+          add " :pattern (";
+          List.iteri
+            (fun index term ->
+              if index > 0 then add " ";
+              print_term printer bound buffer term)
+            trigger;
+          add ")")
+        triggers;
+      add "))"
+
+let render_smt_sort ~render_named = function
+  | Int -> "Int"
+  | Bool -> "Bool"
+  | Float (exponent, significand) -> Printf.sprintf "(_ FloatingPoint %d %d)" exponent significand
+  | (Type_sort _ | Function_sort _) as sort -> render_named sort
+
 let show_type_arguments = function
   | [] -> ""
   | arguments -> "[" ^ String.concat ", " (List.map Types.show_argument arguments) ^ "]"
@@ -296,48 +421,16 @@ let rec show_symbol : symbol -> string = function
   | Integer_power -> "integer.power"
 
 and show_term term =
-  let rec show = function
-    | Symbol name -> show_symbol name
-    | Integer value -> show_integer value
-    | Boolean value -> if value then "true" else "false"
-    | Bits (width, value) -> show_bits width value
-    | Apply (name, arguments) -> show_applied (show_symbol name) arguments
-    | Operation (operator, arguments) -> show_applied (render_operator operator) arguments
-    | Is (constructor, argument) ->
-        show_applied (Printf.sprintf "(_ is %s)" (show_symbol constructor)) [ argument ]
-    | Forall (bound, _, body) -> show_binder "forall" bound body
-    | Exists (bound, body) -> show_binder "exists" bound body
-  and show_applied head = function
-    | [] -> head
-    | arguments -> "(" ^ String.concat " " (head :: List.map show arguments) ^ ")"
-  and show_binder word bound body =
-    let sort = function
-      | Int -> "Int"
-      | Bool -> "Bool"
-      | Float (exponent, significand) ->
-          Printf.sprintf "(_ FloatingPoint %d %d)" exponent significand
-      | (Type_sort _ | Function_sort _) as sort -> show_sort sort
-    in
-    Printf.sprintf "(%s (%s) %s)" word
-      (String.concat " "
-         (List.map
-            (fun (name, bound_sort) ->
-              Printf.sprintf "(%s %s)" (show_symbol name) (sort bound_sort))
-            bound))
-      (show body)
-  in
-  show term
-
-let list_arguments = function
-  | Apply (_, arguments) | Operation (_, arguments) -> arguments
-  | Is (_, argument) -> [ argument ]
-  | Symbol _ | Integer _ | Boolean _ | Bits _ | Forall _ | Exists _ -> []
-
-let map_arguments transform = function
-  | Apply (name, arguments) -> Apply (name, List.map transform arguments)
-  | Operation (operator, arguments) -> Operation (operator, List.map transform arguments)
-  | Is (constructor, argument) -> Is (constructor, transform argument)
-  | (Symbol _ | Integer _ | Boolean _ | Bits _ | Forall _ | Exists _) as term -> term
+  let buffer = Buffer.create 64 in
+  print_term
+    {
+      render_symbol = show_symbol;
+      render_sort = render_smt_sort ~render_named:show_sort;
+      name_binder = (fun _ name -> show_symbol name);
+      list_triggers = (fun _ _ _ -> []);
+    }
+    [] buffer term;
+  Buffer.contents buffer
 
 let int value = Integer (Z.of_int value)
 
@@ -521,41 +614,28 @@ let rec linearize term =
     (add_to sums, constant)
   and normalize_node = function
     | Apply (Symbol.Cost_most, [ left; right ]) -> (
-        let left = normalize_linear left and right = normalize_linear right in
-        let rec list_summands coefficient = function
-          | Operation (Add, parts) -> List.concat_map (list_summands coefficient) parts
-          | Operation (Negate, [ inner ]) -> list_summands (Z.neg coefficient) inner
-          | Operation (Subtract, first :: rest) ->
-              list_summands coefficient first
-              @ List.concat_map (list_summands (Z.neg coefficient)) rest
-          | Operation (Multiply, [ Integer factor; inner ]) ->
-              list_summands (Z.mul coefficient factor) inner
-          | Integer _ -> []
-          | other -> [ (other, coefficient) ]
-        in
-        match
-          List.filter
-            (fun part -> List.mem part (list_summands Z.one right))
-            (list_summands Z.one left)
-        with
-        | [] -> Apply (Symbol.Cost_most, [ left; right ])
+        let left_sums, left_constant = linearize left
+        and right_sums, right_constant = linearize right in
+        match List.filter (fun part -> List.mem part right_sums) left_sums with
+        | [] ->
+            Apply
+              ( Symbol.Cost_most,
+                [
+                  combine_linear (left_sums, left_constant);
+                  combine_linear (right_sums, right_constant);
+                ] )
         | common ->
-            let shared =
-              List.fold_left
-                (fun total (atom, coefficient) -> add total (multiply (Integer coefficient) atom))
-                (Integer Z.zero) common
-            in
-            add shared
+            let without_common sums = List.filter (fun part -> not (List.mem part common)) sums in
+            add
+              (combine_linear (common, Z.zero))
               (Apply
                  ( Symbol.Cost_most,
                    [
-                     normalize_linear (subtract left shared);
-                     normalize_linear (subtract right shared);
+                     combine_linear (without_common left_sums, left_constant);
+                     combine_linear (without_common right_sums, right_constant);
                    ] )))
-    | Apply (name, arguments) -> Apply (name, List.map normalize_linear arguments)
-    | Is (constructor, argument) -> Is (constructor, normalize_linear argument)
-    | Operation (operator, arguments) -> Operation (operator, List.map normalize_linear arguments)
-    | other -> other
+    | (Forall _ | Exists _) as term -> term
+    | term -> map_children normalize_linear term
   in
   let sums, constant = add_scaled Z.one term ([], Z.zero) in
   (List.filter (fun (_, coefficient) -> not (Z.equal coefficient Z.zero)) sums, constant)
@@ -599,29 +679,21 @@ let is_valid = function
   | Boolean value -> value
   | term -> decide_comparison_of_constant_difference term = Some true
 
-let rec mentions symbols = function
-  | Symbol name -> List.mem name symbols
-  | Integer _ | Boolean _ | Bits _ -> false
-  | Apply (name, arguments) -> List.mem name symbols || List.exists (mentions symbols) arguments
-  | Operation (_, arguments) -> List.exists (mentions symbols) arguments
-  | Is (_, argument) -> mentions symbols argument
-  | Forall (bound, _, body) | Exists (bound, body) ->
-      let shadowed = List.map fst bound in
-      mentions (List.filter (fun symbol -> not (List.mem symbol shadowed)) symbols) body
+let mentions symbols =
+  exists_with_bound (fun ~bound -> function
+    | Symbol name | Apply (name, _) -> List.mem name symbols && not (List.mem_assoc name bound)
+    | _ -> false)
 
-let rec list_free_constants = function
-  | Symbol name -> [ name ]
-  | Integer _ | Boolean _ | Bits _ -> []
-  | Apply (_, arguments) | Operation (_, arguments) -> List.concat_map list_free_constants arguments
-  | Is (_, argument) -> list_free_constants argument
-  | Forall (bound, _, body) | Exists (bound, body) ->
-      List.filter (fun name -> not (List.mem_assoc name bound)) (list_free_constants body)
+let list_free_constants term =
+  let constants = ref [] in
+  iter_subterms
+    (fun ~bound -> function
+      | Symbol name when not (List.mem_assoc name bound) -> constants := name :: !constants
+      | _ -> ())
+    term;
+  List.rev !constants
 
-let rec has_quantifier = function
-  | Forall _ | Exists _ -> true
-  | Symbol _ | Integer _ | Boolean _ | Bits _ -> false
-  | Apply (_, arguments) | Operation (_, arguments) -> List.exists has_quantifier arguments
-  | Is (_, argument) -> has_quantifier argument
+let has_quantifier = exists_subterm (function Forall _ | Exists _ -> true | _ -> false)
 
 let remove_quantified_facts query =
   let rec list_ground_parts = function
@@ -635,38 +707,28 @@ let rec replace ~from ~into term =
   if term = from then into
   else
     match term with
-    | Symbol _ | Integer _ | Boolean _ | Bits _ -> term
-    | Apply (name, arguments) -> Apply (name, List.map (replace ~from ~into) arguments)
-    | Operation (operator, arguments) ->
-        Operation (operator, List.map (replace ~from ~into) arguments)
-    | Is (constructor, argument) -> Is (constructor, replace ~from ~into argument)
-    | Forall (bound, trigger, body) ->
-        if mentions (List.map fst bound) from then term
-        else Forall (bound, List.map (replace ~from ~into) trigger, replace ~from ~into body)
-    | Exists (bound, body) ->
-        if mentions (List.map fst bound) from then term else Exists (bound, replace ~from ~into body)
+    | (Forall (bound, _, _) | Exists (bound, _)) when mentions (List.map fst bound) from -> term
+    | _ -> map_children (replace ~from ~into) term
 
 let rec substitute substitution term =
   match term with
-  | Symbol name -> ( match List.assoc_opt name substitution with Some into -> into | None -> term)
-  | Integer _ | Boolean _ | Bits _ -> term
-  | Apply (name, arguments) -> Apply (name, List.map (substitute substitution) arguments)
-  | Operation (operator, arguments) ->
-      Operation (operator, List.map (substitute substitution) arguments)
-  | Is (constructor, argument) -> Is (constructor, substitute substitution argument)
+  | Symbol name -> Option.value (List.assoc_opt name substitution) ~default:term
   | Forall (bound, trigger, body) ->
       let inner = remove_bound bound substitution in
       Forall (bound, List.map (substitute inner) trigger, substitute inner body)
   | Exists (bound, body) -> Exists (bound, substitute (remove_bound bound substitution) body)
+  | _ -> map_children (substitute substitution) term
 
 and remove_bound bound substitution =
   List.filter (fun (name, _) -> not (List.mem_assoc name bound)) substitution
 
-let rec is_matchable = function
-  | Operation ((Not | And | Or | Implies | Ite), _) | Forall _ | Exists _ -> false
-  | Apply (_, arguments) | Operation (_, arguments) -> List.for_all is_matchable arguments
-  | Is (_, argument) -> is_matchable argument
-  | Symbol _ | Integer _ | Boolean _ | Bits _ -> true
+let is_matchable term =
+  not
+    (exists_subterm
+       (function
+         | Operation ((Not | And | Or | Implies | Ite), _) | Forall _ | Exists _ -> true
+         | _ -> false)
+       term)
 
 let list_triggers ~is_triggering variables body =
   let names = List.map fst variables in
@@ -683,26 +745,20 @@ let list_triggers ~is_triggering variables body =
     | _ -> false
   in
   let applications = ref [] in
-  let rec walk term =
+  let rec collect_applications term =
     match term with
-    | Apply (_, arguments) ->
+    | Forall _ | Exists _ -> ()
+    | Apply _ ->
         if not (List.mem term !applications) then applications := term :: !applications;
-        List.iter walk arguments
-    | Operation (_, arguments) -> List.iter walk arguments
-    | Is (_, argument) -> walk argument
-    | Forall _ | Exists _ | Symbol _ | Integer _ | Boolean _ | Bits _ -> ()
+        List.iter collect_applications (list_children term)
+    | _ -> List.iter collect_applications (list_children term)
   in
-  walk body;
+  collect_applications body;
   let applications = List.rev !applications in
   let list_bound_names_in term = List.filter (fun name -> mentions [ name ] term) names in
-  let rec is_proper_subterm inner term =
+  let is_proper_subterm inner term =
     inner <> term
-    &&
-    match term with
-    | Apply (_, arguments) | Operation (_, arguments) ->
-        List.exists (fun argument -> argument = inner || is_proper_subterm inner argument) arguments
-    | Is (_, argument) -> argument = inner || is_proper_subterm inner argument
-    | _ -> false
+    && List.exists (exists_subterm (fun subterm -> subterm = inner)) (list_children term)
   in
   let rec find_matching bindings pattern term =
     match (pattern, bindings) with
@@ -821,19 +877,13 @@ let has_untriggered_fact ?(is_counted = fun _ -> true) query =
 
 let list_declared_symbols ~is_declared term =
   let symbols = ref [] in
-  let rec walk bound = function
-    | Symbol name ->
-        if (not (List.mem name bound)) && is_declared name then symbols := name :: !symbols
-    | Integer _ | Boolean _ | Bits _ -> ()
-    | Apply (name, arguments) ->
-        if is_declared name then symbols := name :: !symbols;
-        List.iter (walk bound) arguments
-    | Operation (_, arguments) -> List.iter (walk bound) arguments
-    | Is (_, argument) -> walk bound argument
-    | Forall (variables, _, body) | Exists (variables, body) ->
-        walk (List.map fst variables @ bound) body
-  in
-  walk [] term;
+  iter_subterms
+    (fun ~bound -> function
+      | Symbol name when (not (List.mem_assoc name bound)) && is_declared name ->
+          symbols := name :: !symbols
+      | Apply (name, _) when is_declared name -> symbols := name :: !symbols
+      | _ -> ())
+    term;
   !symbols
 
 let prune ~find_signature ~list_axioms query =
@@ -993,19 +1043,11 @@ let declare_derived ~find_signature ~list_constructors query =
             (find_signature name)
   in
   let reach_variables = List.iter (fun (_, sort) -> reach_sort sort) in
-  let rec reach_term = function
-    | Symbol name -> reach_symbol name
-    | Integer _ | Boolean _ | Bits _ -> ()
-    | Apply (name, arguments) ->
-        reach_symbol name;
-        List.iter reach_term arguments
-    | Operation (_, arguments) -> List.iter reach_term arguments
-    | Is (name, argument) ->
-        reach_symbol name;
-        reach_term argument
-    | Forall (variables, _, body) | Exists (variables, body) ->
-        reach_variables variables;
-        reach_term body
+  let reach_term =
+    iter_subterms (fun ~bound:_ -> function
+      | Symbol name | Apply (name, _) | Is (name, _) -> reach_symbol name
+      | Forall (variables, _, _) | Exists (variables, _) -> reach_variables variables
+      | Integer _ | Boolean _ | Bits _ | Operation _ -> ())
   in
   List.iter
     (function
@@ -1050,11 +1092,8 @@ let list_conjunct_queries query =
           prune ~find_signature:(fun _ -> None) ~list_axioms:(fun _ -> []) { query with goal })
         goals
 
-let rec render_sort_name numbering = function
-  | Int -> "Int"
-  | Bool -> "Bool"
-  | Float (exponent, significand) -> Printf.sprintf "(_ FloatingPoint %d %d)" exponent significand
-  | (Type_sort _ | Function_sort _) as sort -> (
+let rec render_sort_name numbering sort =
+  render_smt_sort sort ~render_named:(fun sort ->
       match Sort_table.find_opt numbering.sort_names sort with
       | Some canonical -> canonical
       | None ->
@@ -1112,75 +1151,14 @@ and render_function_name numbering name =
       | None -> invalid_arg ("Logic.text: undeclared symbol " ^ show_symbol name))
 
 and print numbering bound buffer term =
-  let add = Buffer.add_string buffer in
-  match term with
-  | Symbol name -> (
-      match List.assoc_opt name bound with
-      | Some canonical -> add canonical
-      | None -> add (render_function_name numbering name))
-  | Integer value -> add (show_integer value)
-  | Boolean value -> add (if value then "true" else "false")
-  | Bits (width, value) -> add (show_bits width value)
-  | Apply (name, arguments) ->
-      render_application numbering bound buffer (render_function_name numbering name) arguments
-  | Operation (operator, arguments) ->
-      render_application numbering bound buffer (render_operator operator) arguments
-  | Is (constructor, argument) ->
-      render_application numbering bound buffer
-        (Printf.sprintf "(_ is %s)" (render_function_name numbering constructor))
-        [ argument ]
-  | Forall (variables, trigger, body) ->
-      render_quantifier numbering bound buffer "forall" variables trigger body
-  | Exists (variables, body) -> render_quantifier numbering bound buffer "exists" variables [] body
-
-and render_application numbering bound buffer head = function
-  | [] -> Buffer.add_string buffer head
-  | arguments ->
-      Buffer.add_string buffer "(";
-      Buffer.add_string buffer head;
-      List.iter
-        (fun argument ->
-          Buffer.add_string buffer " ";
-          print numbering bound buffer argument)
-        arguments;
-      Buffer.add_string buffer ")"
-
-and render_quantifier numbering bound buffer word variables trigger body =
-  let add = Buffer.add_string buffer in
-  let depth = List.length bound in
-  let named =
-    List.mapi
-      (fun index (name, sort) -> (name, Printf.sprintf "b%d" (depth + index), sort))
-      variables
-  in
-  add "(";
-  add word;
-  add " (";
-  List.iteri
-    (fun index (_, canonical, sort) ->
-      if index > 0 then add " ";
-      add (Printf.sprintf "(%s %s)" canonical (render_sort_name numbering sort)))
-    named;
-  add ") ";
-  let bound = List.map (fun (name, canonical, _) -> (name, canonical)) named @ bound in
-  match choose_triggers ~is_triggering:numbering.is_triggering variables trigger body with
-  | [] ->
-      print numbering bound buffer body;
-      add ")"
-  | triggers ->
-      add "(! ";
-      print numbering bound buffer body;
-      List.iter
-        (fun trigger ->
-          add " :pattern (";
-          List.iteri
-            (fun index term ->
-              if index > 0 then add " ";
-              print numbering bound buffer term)
-            trigger;
-          add ")")
-        triggers;
-      add "))"
+  print_term
+    {
+      render_symbol = render_function_name numbering;
+      render_sort = render_sort_name numbering;
+      name_binder = (fun index _ -> Printf.sprintf "b%d" index);
+      list_triggers = choose_triggers ~is_triggering:numbering.is_triggering;
+    }
+    bound buffer term
 
 let number_symbols query =
   let declared = Symbol_table.create 64 in

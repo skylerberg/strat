@@ -103,24 +103,16 @@ type polarity = Grows | Shrinks | Both
 
 let flip = function Grows -> Shrinks | Shrinks -> Grows | Both -> Both
 
-let rec rewrite_choices_as_most = function
-  | Logic.Operation (Ite, [ _; left; right ]) ->
-      Logic.Apply
-        (Logic.Symbol.Cost_most, [ rewrite_choices_as_most left; rewrite_choices_as_most right ])
-  | Logic.Apply (name, arguments) -> Logic.Apply (name, List.map rewrite_choices_as_most arguments)
-  | Logic.Operation (operator, arguments) ->
-      Logic.Operation (operator, List.map rewrite_choices_as_most arguments)
-  | Logic.Is (constructor, argument) -> Logic.Is (constructor, rewrite_choices_as_most argument)
-  | other -> other
+let rewrite_choices_as_most =
+  Logic.map_bottom_up (function
+    | Logic.Operation (Ite, [ _; left; right ]) ->
+        Logic.Apply (Logic.Symbol.Cost_most, [ left; right ])
+    | other -> other)
 
-let rec rewrite_most_as_choices = function
-  | Logic.Apply (Logic.Symbol.Cost_most, [ left; right ]) ->
-      Logic.larger (rewrite_most_as_choices left) (rewrite_most_as_choices right)
-  | Logic.Apply (name, arguments) -> Logic.Apply (name, List.map rewrite_most_as_choices arguments)
-  | Logic.Operation (operator, arguments) ->
-      Logic.Operation (operator, List.map rewrite_most_as_choices arguments)
-  | Logic.Is (constructor, argument) -> Logic.Is (constructor, rewrite_most_as_choices argument)
-  | other -> other
+let rewrite_most_as_choices =
+  Logic.map_bottom_up (function
+    | Logic.Apply (Logic.Symbol.Cost_most, [ left; right ]) -> Logic.larger left right
+    | other -> other)
 
 let list_varying_parts varies term =
   let parts = ref [] in
@@ -255,8 +247,9 @@ let list_unbounded_parts ~varies ~facts cost =
     (list_within_depth 12 (Logic.normalize_linear (rewrite_choices_as_most cost)))
 
 let mentions_part ~part amount =
-  let rec holds term = term = part || List.exists holds (Logic.list_arguments term) in
-  holds (Logic.normalize_linear (rewrite_choices_as_most amount))
+  Logic.exists_subterm
+    (fun term -> term = part)
+    (Logic.normalize_linear (rewrite_choices_as_most amount))
 
 let list_upper_bounds ~varies ~facts term =
   List.filter_map
@@ -272,23 +265,13 @@ let rec is_potential = function
         arguments
   | _ -> false
 
-let mentions_potential term =
-  let rec walk term =
-    is_potential term
-    ||
-    match term with
-    | Logic.Forall (_, _, body) | Logic.Exists (_, body) -> walk body
-    | term -> List.exists walk (Logic.list_arguments term)
-  in
-  walk term
+let mentions_potential = Logic.exists_subterm is_potential
 
 let rec list_potentials term =
-  if is_potential term then [ term ]
-  else List.concat_map list_potentials (Logic.list_arguments term)
+  if is_potential term then [ term ] else List.concat_map list_potentials (Logic.list_children term)
 
 let rec take_potential_as_zero term =
-  if is_potential term then Logic.Integer Z.zero
-  else Logic.map_arguments take_potential_as_zero term
+  if is_potential term then Logic.Integer Z.zero else Logic.map_children take_potential_as_zero term
 
 let find_shared_potential_summands
     (values : (Logic.term * (Logic.term * Logic.term) list * Logic.term) list) =

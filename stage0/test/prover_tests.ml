@@ -3912,6 +3912,41 @@ let () =
           if about_second.facts <> [] then
             Harness.fail "the second query keeps a fact that its goal does not reach"
       | queries -> Harness.fail "%d queries" (List.length queries));
+  Harness.test "quantifier traversals visit explicit triggers and shadow bound variables" (fun () ->
+      let make_symbol label = Logic.Symbol.Variable { label; numbers = [] } in
+      let bound = make_symbol "bound"
+      and free = make_symbol "free"
+      and trigger_fn = Logic.Symbol.Integer_log in
+      let quantified =
+        Logic.forall
+          ~trigger:[ Logic.Apply (trigger_fn, [ Logic.Symbol bound; Logic.Symbol free ]) ]
+          ([ (bound, Logic.Int) ], Logic.Boolean true)
+      in
+      if Logic.mentions [ bound ] quantified then
+        Harness.fail "mentions treats a bound variable in a trigger as free";
+      if not (Logic.mentions [ free ] quantified) then
+        Harness.fail "mentions missed a free constant in a trigger";
+      if not (Logic.mentions [ trigger_fn ] quantified) then
+        Harness.fail "mentions missed a function symbol in a trigger";
+      if Logic.list_free_constants quantified <> [ free ] then
+        Harness.fail "list_free_constants did not collect only the free constant in the trigger";
+      let declared =
+        Logic.declare_derived
+          ~find_signature:(function
+            | Logic.Symbol.Integer_log -> Some ([ Logic.Int; Logic.Int ], Logic.Int) | _ -> None)
+          ~list_constructors:(fun _ -> None)
+          {
+            declarations = [ Logic.Constant (free, Logic.Int) ];
+            facts = [ quantified ];
+            goal = Logic.Boolean true;
+          }
+      in
+      if
+        not
+          (List.exists
+             (function Logic.Function (Logic.Symbol.Integer_log, _, _) -> true | _ -> false)
+             declared.declarations)
+      then Harness.fail "declare_derived missed a derived symbol in a trigger");
   let started = ref [] in
   let find_solver () =
     match Solver.find () with
