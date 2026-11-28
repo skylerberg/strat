@@ -12,6 +12,12 @@ type state = { mutable call_amounts : call_amount list }
 let state = Private_state.make_key (fun () -> { call_amounts = [] })
 let list_call_amounts query = List.rev (Query.read_state query state).call_amounts
 
+let is_plain (environment : State.environment) ty =
+  Interface.Impls.is_plain environment.lookups.interface ~list_bounds:environment.bounds ty
+
+let may_hold_potential (environment : State.environment) (query : Query.t) ty =
+  try Potentials.has_potential environment query ty with Facts.Unsupported _ -> true
+
 let declare_bounded_amount (frame : State.frame) bound =
   let amount = Facts.declare_fresh frame "spent" Logic.Int in
   Facts.assume frame Logic.(less_equal (int 0) amount &&& less_equal amount bound);
@@ -112,11 +118,11 @@ let find_capability_reach (frame : State.frame) ~(uses : Types.capability_set) c
               if used = Types.make_capability capability then Reached_directly else Not_reached
           | Capability path -> (
               match find_provider path with
-              | Some found -> reach_through found
+              | Some provider -> reach_through provider
               | None -> if Path.equal path capability then Reached_directly else Not_reached)
           | Capability_parameter _ | Capability_projection _ | Capability_variable _ ->
               List.fold_left
-                (fun reached found -> join_reach reached (reach_through found))
+                (fun reached provider -> join_reach reached (reach_through provider))
                 (match find_provider capability with
                 | Some _ -> Not_reached
                 | None -> Reached_directly)
@@ -141,165 +147,151 @@ let passes_lambda_assuming_recursive_costs (query : Query.t) (values : State.pas
     values
 
 let compute_callee_amount ?(method_cost : (Language.Metric.t -> Logic.term) option)
-    (query : Query.t) after ~is_recursive ~clauses:(declared_clauses : State.clauses list)
-    ~(bind_frame : State.clauses -> State.frame) ~uses ~(values : State.passed list)
-    ~counts_provider_potential (counter : Costs.counter) =
-  if is_recursive && counter.counting = Units then Counters.note_recursive_cost_assumed query;
-  let is_recursive_call =
-    is_recursive && counter.counting = Units && Cost_promises.is_bounded query counter
-  in
-  let list_matching_costs (clauses : State.clauses) =
-    let frame = bind_frame clauses in
-    List.filter_map
-      (fun (cost : Mir.cost) ->
-        if Costs.is_same_resource cost ~locals:frame.locals counter then Some (frame, cost)
-        else None)
-      clauses.costs
-  in
-  let compute_amount ((frame : State.frame), (cost : Mir.cost)) =
-    let exact_target =
-      match (cost.resource, counter.resource) with
-      | Calls (Capability _), Calls (Capability_method _) -> false
-      | _ -> true
-    in
-    let counts_potential =
-      cost.amortized
-      || (counts_provider_potential && match cost.bound with Order_of _ -> true | _ -> false)
-    in
-    {
-      Costs.amount =
-        compute_promised_amount after counter cost.bound
-          ~evaluate:(fun amount -> snd (Validity.read_specification frame amount))
-          ~is_recursive_call ~exact_target
-          ~is_converted:(counts_potential <> counter.amortized);
-      counted = (if counts_potential then Potential_change else No_potential);
-    }
-  in
+    ?capability_method ?(is_recursive = false) ?(clauses : State.clauses list = []) ?bind_frame
+    ?(counts_provider_potential = false) (query : Query.t) (after : State.frame) ~uses
+    ~(values : State.passed list) (counter : Costs.counter) =
   let make_counted amount = Costs.make_counted_charge counter amount in
-  let find_first_clauses () =
-    let amortized_first = counter.amortized in
-    List.find_map
-      (fun clauses ->
-        match list_matching_costs clauses with
-        | [] -> None
-        | costs ->
-            let amortized, plain =
-              List.partition (fun (_, (cost : Mir.cost)) -> cost.amortized) costs
-            in
-            Some (if amortized_first then amortized @ plain else plain @ amortized))
-      declared_clauses
-  in
-  if
-    counter.counting = Units && (not is_recursive_call)
-    && passes_lambda_assuming_recursive_costs query values
-  then make_counted (Counters.declare_unknown_amount after counter)
-  else
-    match counter.resource with
-    | Calls (Capability capability | Capability_method (capability, _)) ->
-        make_counted
-          (compute_capability_amount after ~uses capability counter ~direct:(fun () ->
-               match find_first_clauses () with
-               | Some (clause :: _) -> (compute_amount clause).amount
-               | Some [] | None -> Counters.declare_unknown_amount after counter))
-    | Calls (Through term) when make_reach_formula after values term = Logic.Boolean false ->
-        make_counted Costs.zero
-    | Calls (Through term) ->
-        let reaches = make_reach_formula after values term in
-        let receiving =
-          List.filter_map
-            (fun (passed : State.passed) ->
-              if passed.term = term then Some passed.position else None)
-            values
-        in
-        let captured =
-          List.exists
-            (fun (passed : State.passed) -> lambda_captures_target query passed.term term)
-            values
-        in
-        make_counted
-          (match find_first_clauses () with
-          | Some clauses
-            when (not captured) && List.length clauses >= List.length receiving && receiving <> []
-            ->
-              List.fold_left
-                (fun total clause -> Logic.add total (compute_amount clause).amount)
-                Costs.zero clauses
-          | _ ->
-              Costs.make_conditional_amount reaches (Counters.declare_unknown_amount after counter))
-    | Metric _ -> (
-        let compute_method_amount () =
-          match (method_cost, counter.resource, counter.counting) with
-          | Some compute_cost, Metric Time, Units ->
-              {
-                Costs.amount = Logic.add (compute_cost Time) (Logic.int 1);
-                counted = Potential_growth;
-              }
-          | Some compute_cost, Metric ((Allocations | Allocated_bytes) as metric), _ ->
-              {
-                Costs.amount = compute_amount_within after counter (compute_cost metric);
-                counted = No_potential;
-              }
-          | _ -> make_counted (Counters.declare_unknown_amount after counter)
-        in
-        match find_first_clauses () with
-        | Some (clause :: _) -> compute_amount clause
-        | Some [] | None -> compute_method_amount ())
-
-let compute_step_amount ?result (frame : State.frame) (callee : Callee.t)
-    (values : State.passed list) (counter : Costs.counter) =
-  let make_counted amount = Costs.make_counted_charge counter amount in
-  match callee.target with
-  | Intrinsic { operation; _ } -> (
-      let cost = Intrinsic_signatures.classify_cost operation in
-      let count amount = { Costs.amount; counted = No_potential } in
-      let unknown () = make_counted (Counters.declare_unknown_amount frame counter) in
-      match counter.resource with
-      | Metric Time -> (
-          match (cost.time, counter.counting) with
-          | Constant_time, _ -> count Costs.zero
-          | Linear_in position, Units -> (
-              match
-                List.find_opt (fun (passed : State.passed) -> passed.position = position) values
-              with
-              | Some passed -> (
-                  match Encoding.find_storage_element passed.type_ with
-                  | Some element ->
-                      count
-                        (Models.make_sequence_length element
-                           (Intrinsics.make_buffer_model Storage element passed.term))
-                  | None -> unknown ())
-              | None -> unknown ())
-          | Linear_in_result, Units -> (
-              match result with Some result -> count result | None -> unknown ())
-          | (Linear_in _ | Linear_in_result | Unbounded_time), _ -> unknown ())
-      | Metric (Allocations | Allocated_bytes) -> (
-          match (cost.allocations, counter.resource, counter.counting) with
-          | No_allocations, _, _ -> count Costs.zero
-          | Unknown_allocations, _, _ -> unknown ())
-      | Calls _ -> make_counted Costs.zero)
-  | Definition { capability_method = Some (capability, name); _ } -> (
-      match counter.resource with
-      | Calls (Capability counted | Capability_method (counted, _)) ->
-          make_counted
-            (compute_capability_amount frame ~uses:callee.uses counted counter ~direct:(fun () ->
-                 match counter.resource with
-                 | _ when not (Path.equal counted capability) ->
-                     Counters.declare_unknown_amount frame counter
-                 | Calls (Capability_method (_, method_)) when method_ <> name -> Costs.zero
-                 | Calls _ | Metric _ -> Logic.int 1))
-      | Calls (Through _) -> make_counted Costs.zero
-      | Metric _ -> make_counted (Counters.declare_unknown_amount frame counter))
-  | Definition _ | Function_value ->
+  let unknown () = Counters.declare_unknown_amount after counter in
+  match (capability_method, counter.resource) with
+  | Some (capability, name), Calls (Capability counted | Capability_method (counted, _)) ->
       make_counted
-        (match counter.resource with
+        (compute_capability_amount after ~uses counted counter ~direct:(fun () ->
+             match counter.resource with
+             | _ when not (Path.equal counted capability) -> unknown ()
+             | Calls (Capability_method (_, method_)) when method_ <> name -> Costs.zero
+             | Calls _ | Metric _ -> Logic.int 1))
+  | Some _, Calls (Through _) -> make_counted Costs.zero
+  | _ -> (
+      if is_recursive && counter.counting = Units then Counters.note_recursive_cost_assumed query;
+      let is_recursive_call =
+        is_recursive && counter.counting = Units && Cost_promises.is_bounded query counter
+      in
+      let bind_frame = Option.value bind_frame ~default:(fun _ -> after) in
+      let list_matching_costs (clauses : State.clauses) =
+        let frame = bind_frame clauses in
+        List.filter_map
+          (fun (cost : Mir.cost) ->
+            if Costs.is_same_resource cost ~locals:frame.locals counter then Some (frame, cost)
+            else None)
+          clauses.costs
+      in
+      let compute_amount ((frame : State.frame), (cost : Mir.cost)) =
+        let exact_target =
+          match (cost.resource, counter.resource) with
+          | Calls (Capability _), Calls (Capability_method _) -> false
+          | _ -> true
+        in
+        let counts_potential =
+          cost.amortized
+          || (counts_provider_potential && match cost.bound with Order_of _ -> true | _ -> false)
+        in
+        {
+          Costs.amount =
+            compute_promised_amount after counter cost.bound
+              ~evaluate:(fun amount -> snd (Validity.read_specification frame amount))
+              ~is_recursive_call ~exact_target
+              ~is_converted:(counts_potential <> counter.amortized);
+          counted = (if counts_potential then Potential_change else No_potential);
+        }
+      in
+      let find_first_clauses () =
+        let amortized_first = counter.amortized in
+        List.find_map
+          (fun clauses ->
+            match list_matching_costs clauses with
+            | [] -> None
+            | costs ->
+                let amortized, plain =
+                  List.partition (fun (_, (cost : Mir.cost)) -> cost.amortized) costs
+                in
+                Some (if amortized_first then amortized @ plain else plain @ amortized))
+          clauses
+      in
+      if
+        counter.counting = Units && (not is_recursive_call)
+        && passes_lambda_assuming_recursive_costs query values
+      then make_counted (unknown ())
+      else
+        match counter.resource with
         | Calls (Capability capability | Capability_method (capability, _)) ->
-            compute_capability_amount frame ~uses:callee.uses capability counter ~direct:(fun () ->
-                Counters.declare_unknown_amount frame counter)
-        | Calls (Through term) ->
-            Costs.make_conditional_amount
-              (make_reach_formula frame values term)
-              (Counters.declare_unknown_amount frame counter)
-        | Metric _ -> Counters.declare_unknown_amount frame counter)
+            make_counted
+              (compute_capability_amount after ~uses capability counter ~direct:(fun () ->
+                   match find_first_clauses () with
+                   | Some (clause :: _) -> (compute_amount clause).amount
+                   | Some [] | None -> unknown ()))
+        | Calls (Through term) -> (
+            match make_reach_formula after values term with
+            | Logic.Boolean false -> make_counted Costs.zero
+            | reaches ->
+                let receiving =
+                  List.filter_map
+                    (fun (passed : State.passed) ->
+                      if passed.term = term then Some passed.position else None)
+                    values
+                in
+                let captured =
+                  List.exists
+                    (fun (passed : State.passed) -> lambda_captures_target query passed.term term)
+                    values
+                in
+                make_counted
+                  (match find_first_clauses () with
+                  | Some clauses
+                    when (not captured)
+                         && List.length clauses >= List.length receiving
+                         && receiving <> [] ->
+                      List.fold_left
+                        (fun total clause -> Logic.add total (compute_amount clause).amount)
+                        Costs.zero clauses
+                  | _ -> Costs.make_conditional_amount reaches (unknown ())))
+        | Metric _ -> (
+            match find_first_clauses () with
+            | Some (clause :: _) -> compute_amount clause
+            | Some [] | None -> (
+                match (method_cost, counter.resource, counter.counting) with
+                | Some compute_cost, Metric Time, Units ->
+                    {
+                      Costs.amount = Logic.add (compute_cost Time) (Logic.int 1);
+                      counted = Potential_growth;
+                    }
+                | Some compute_cost, Metric ((Allocations | Allocated_bytes) as metric), _ ->
+                    {
+                      Costs.amount = compute_amount_within after counter (compute_cost metric);
+                      counted = No_potential;
+                    }
+                | _ -> make_counted (unknown ()))))
+
+let compute_intrinsic_amount (frame : State.frame) operation (values : State.passed list)
+    (counter : Costs.counter) =
+  let cost = Intrinsic_signatures.classify_cost operation in
+  let count amount = { Costs.amount; counted = No_potential } in
+  let unknown () =
+    Costs.make_counted_charge counter (Counters.declare_unknown_amount frame counter)
+  in
+  match counter.resource with
+  | Metric Time -> (
+      match (cost.time, counter.counting) with
+      | Constant_time, _ -> count Costs.zero
+      | Linear_in position, Units -> (
+          match
+            Option.bind
+              (List.find_opt (fun (passed : State.passed) -> passed.position = position) values)
+              (fun passed ->
+                Option.map
+                  (fun element -> (element, passed.term))
+                  (Encoding.find_storage_element passed.type_))
+          with
+          | Some (element, term) ->
+              count
+                (Models.make_sequence_length element
+                   (Intrinsics.make_buffer_model Storage element term))
+          | None -> unknown ())
+      | (Linear_in _ | Unbounded_time), _ -> unknown ())
+  | Metric (Allocations | Allocated_bytes) -> (
+      match cost.allocations with
+      | No_allocations -> count Costs.zero
+      | Unknown_allocations -> unknown ())
+  | Calls _ -> Costs.make_counted_charge counter Costs.zero
 
 let make_callback_cost (frame : State.frame) (metric : Language.Metric.t) (ty : Types.ty) term =
   let stated_by_type =
@@ -480,18 +472,13 @@ let find_body_cost (frame : State.frame) (metric : Language.Metric.t) path ~subs
 
 let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (method_ : Path.t)
     ~trait_arguments self_type =
-  let holds ty =
-    try Potentials.has_potential frame.environment frame.query ty with Facts.Unsupported _ -> true
-  in
-  let includes_potential_made = metric = Time in
+  let holds ty = may_hold_potential frame.environment frame.query ty in
+  let includes_created_potential = metric = Time in
   match method_ with
   | Method { owner = trait; name; receiver } -> (
       if Well_known.is Copyable trait then
-        if
-          Interface.Impls.is_plain frame.environment.lookups.interface
-            ~list_bounds:frame.environment.bounds self_type
-          && not (holds self_type)
-        then Some (Costs.least_amount (Metric metric))
+        if is_plain frame.environment self_type && not (holds self_type) then
+          Some (Costs.least_amount (Metric metric))
         else None
       else
         let reference : Types.trait_reference = { trait; trait_arguments; associated = [] } in
@@ -519,7 +506,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                               impl_generics))
                        signature.generics
                 in
-                let makes_no_potential =
+                let creates_no_potential =
                   List.for_all
                     (fun (parameter : Types.parameter_info) ->
                       parameter.mode <> Language.Mode.Mut || not (holds parameter.type_))
@@ -531,7 +518,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                   | Lends (_, part) -> not (holds (Types.substitute substitution part))
                 in
                 let stated_bound =
-                  if includes_potential_made && not makes_no_potential then None
+                  if includes_created_potential && not creates_no_potential then None
                   else
                     Option.bind
                       (Contracts.find_method_contract frame.environment reference name receiver
@@ -594,7 +581,7 @@ let has_method_cost (environment : State.environment) (definition : Callee.defin
 let list_held_types (environment : State.environment) (query : Query.t) (values : State.passed list)
     ~result_type =
   List.filter
-    (fun ty -> try Potentials.has_potential environment query ty with Facts.Unsupported _ -> true)
+    (may_hold_potential environment query)
     (result_type
     :: List.filter_map
          (fun (passed : State.passed) ->
@@ -603,24 +590,26 @@ let list_held_types (environment : State.environment) (query : Query.t) (values 
            | Read -> None)
          values)
 
+let spend_operation ?before ~(after : State.frame) ?(values = []) ?(result_type = Types.unit) ?note
+    ~potential_change charge_of =
+  let before = Option.value before ~default:after in
+  Counters.spend_operation after ~potential_change
+    ~held:(fun () -> list_held_types before.environment before.query values ~result_type)
+    ?note charge_of
+
 let spend_copy ?literal (frame : State.frame) ~(declared : Types.ty) term =
   let ty = Types.erase_views declared in
   let literal =
     match (literal, ty) with
     | Some (Language.Literal.Elements _), Types.Named { arguments = [ Types.Type element ]; _ }
-      when not
-             (Interface.Impls.is_plain frame.environment.lookups.interface
-                ~list_bounds:frame.environment.bounds element) ->
+      when not (is_plain frame.environment element) ->
         None
     | literal, _ -> literal
   in
   if
     frame.spent = []
-    || Interface.Impls.is_plain frame.environment.lookups.interface
-         ~list_bounds:frame.environment.bounds ty
-       && not
-            (try Potentials.has_potential frame.environment frame.query declared
-             with Facts.Unsupported _ -> true)
+    || is_plain frame.environment ty
+       && not (may_hold_potential frame.environment frame.query declared)
   then frame
   else
     let declare_copy_cost_of metric copied =
@@ -634,8 +623,7 @@ let spend_copy ?literal (frame : State.frame) ~(declared : Types.ty) term =
         (fun ({ element; model_of; _ } : Potentials.buffer) ->
           let per_element =
             if
-              Interface.Impls.is_plain frame.environment.lookups.interface
-                ~list_bounds:frame.environment.bounds
+              is_plain frame.environment
                 (Potentials.find_declared_element (Types.strip_view declared) ~erased:element)
             then Costs.least_amount (Metric metric)
             else declare_copy_cost_of metric element
@@ -643,20 +631,23 @@ let spend_copy ?literal (frame : State.frame) ~(declared : Types.ty) term =
           Logic.multiply (Models.make_sequence_length element (model_of term)) per_element)
         (Potentials.find_buffer frame.environment frame.query ty)
     in
-    Counters.spend_operation frame
+    spend_operation ~after:frame ~result_type:declared
       ~potential_change:(Some (fun () -> Potentials.compute_potential frame declared term))
-      ~held:(fun () -> list_held_types frame.environment frame.query [] ~result_type:declared)
       (fun (counter : Costs.counter) ->
         let make_plain amount = { Costs.amount; counted = No_potential } in
         let make_unknown () =
           Costs.make_counted_charge counter (Counters.declare_unknown_amount frame counter)
         in
         match (literal, counter.resource, counter.counting) with
-        | None, Metric Time, Units when Option.is_some (compute_elements_cost Time) ->
-            make_plain (Logic.add (Option.get (compute_elements_cost Time)) (Logic.int 1))
-        | _, Metric Time, Units ->
-            let time = match literal with Some _ -> Costs.zero | None -> declare_copy_cost Time in
-            { Costs.amount = Logic.add time (Logic.int 1); counted = Potential_change }
+        | None, Metric Time, Units -> (
+            match compute_elements_cost Time with
+            | Some cost -> make_plain (Logic.add cost (Logic.int 1))
+            | None ->
+                {
+                  Costs.amount = Logic.add (declare_copy_cost Time) (Logic.int 1);
+                  counted = Potential_change;
+                })
+        | Some _, Metric Time, Units -> { Costs.amount = Logic.int 1; counted = Potential_change }
         | Some literal, Metric (Allocations | Allocated_bytes), Units
         | Some literal, Metric Allocations, _ ->
             make_plain
@@ -666,12 +657,15 @@ let spend_copy ?literal (frame : State.frame) ~(declared : Types.ty) term =
             make_plain (Logic.int (String.length text))
         | Some (Elements _), Metric Allocated_bytes, (At_most | Exactly) -> make_unknown ()
         | Some _, Calls _, _ -> Costs.make_counted_charge counter Costs.zero
-        | None, Metric Allocations, _ when Option.is_some (compute_elements_cost Allocations) ->
-            make_plain
-              (compute_amount_within frame counter
-                 (Logic.add (Option.get (compute_elements_cost Allocations)) (Logic.int 1)))
-        | None, Metric ((Allocations | Allocated_bytes) as metric), _ ->
-            make_plain (compute_amount_within frame counter (declare_copy_cost metric))
+        | None, Metric Allocations, _ ->
+            let cost =
+              match compute_elements_cost Allocations with
+              | Some cost -> Logic.add cost (Logic.int 1)
+              | None -> declare_copy_cost Allocations
+            in
+            make_plain (compute_amount_within frame counter cost)
+        | None, Metric Allocated_bytes, _ ->
+            make_plain (compute_amount_within frame counter (declare_copy_cost Allocated_bytes))
         | _, Metric Time, (At_most | Exactly) | None, Calls _, _ -> make_unknown ())
 
 let spend_wait_for_tasks (frame : State.frame) =
@@ -729,62 +723,49 @@ let spend_contract_call ~(before : State.frame) ~(after : State.frame) (site : I
           :: state.call_amounts
     | Metric _ | Calls _ -> ()
   in
-  Counters.spend_operation after ~potential_change:(Some compute_potential_change)
-    ~held:(fun () -> list_held_types before.environment before.query values ~result_type)
-    ~note:note_amount
-    (fun counter ->
-      match (definition.capability_method, counter.resource) with
-      | Some _, Calls _ -> compute_step_amount after callee values counter
-      | _ ->
-          compute_callee_amount ?method_cost:(Lazy.force method_cost) before.query after
-            ~is_recursive ~clauses:declared_clauses ~bind_frame ~uses:callee.uses ~values
-            ~counts_provider_potential counter)
+  spend_operation ~before ~after ~values ~result_type ~note:note_amount
+    ~potential_change:(Some compute_potential_change) (fun counter ->
+      compute_callee_amount ?method_cost:(Lazy.force method_cost)
+        ?capability_method:definition.capability_method ~is_recursive ~clauses:declared_clauses
+        ~bind_frame ~counts_provider_potential before.query after ~uses:callee.uses ~values counter)
 
-let spend_call_without_a_contract (frame : State.frame) callee values =
-  Counters.spend_operation frame ~potential_change:None
-    ~held:(fun () -> list_held_types frame.environment frame.query values ~result_type:Types.unit)
-    (compute_step_amount frame callee values)
+let spend_call_without_a_contract (frame : State.frame) (callee : Callee.t) values =
+  let capability_method =
+    match callee.target with
+    | Definition { capability_method; _ } -> capability_method
+    | Function_value | Intrinsic _ -> None
+  in
+  spend_operation ~after:frame ~values ~potential_change:None
+    (compute_callee_amount ?capability_method frame.query frame ~uses:callee.uses ~values)
 
 let spend_derived_equality (frame : State.frame) (callee : Callee.t) values ~result_type ~result =
-  Counters.spend_operation frame
+  spend_operation ~after:frame ~values ~result_type
     ~potential_change:
       (Some
          (fun () ->
            Potentials.compute_call_potential_change ~before:frame ~after:frame values ~changed:[]
              ~result_type ~result))
-    ~held:(fun () -> list_held_types frame.environment frame.query values ~result_type)
     (compute_callee_amount
        ~method_cost:(fun metric -> compute_method_cost frame metric callee)
-       frame.query frame ~is_recursive:false ~clauses:[]
-       ~bind_frame:(fun _ -> frame)
-       ~uses:callee.uses ~values ~counts_provider_potential:false)
+       frame.query frame ~uses:callee.uses ~values)
 
-let spend_indirect_call ~before ~(after : State.frame) ~location function_type called
-    (values : State.passed list) ~changed ~result_type ~result =
-  Counters.spend_operation after
+let spend_indirect_call ~before ~(after : State.frame) ~location function_type called values
+    ~changed ~result_type ~result =
+  spend_operation ~before ~after ~values ~result_type
     ~potential_change:
       (Some
          (fun () ->
            Potentials.compute_call_potential_change ~before ~after values ~changed ~result_type
              ~result))
-    ~held:(fun () -> list_held_types after.environment after.query values ~result_type)
     (compute_function_value_amount after ~location function_type called ~values)
 
-let spend_intrinsic (frame : State.frame) callee operation (values : State.passed list) ~changed
-    ~result_type ~result =
-  Counters.spend_operation frame
+let spend_intrinsic (frame : State.frame) operation values ~changed ~result_type ~result =
+  spend_operation ~after:frame ~values ~result_type
     ~potential_change:
       (Some
          (fun () ->
            if Intrinsics.keeps_potential operation then Costs.zero
            else
-             Potentials.compute_call_potential_change ~before:frame ~after:frame values
-               ~changed:
-                 (List.filter_map
-                    (fun ((passed : State.passed), later) ->
-                      if passed.mode = Language.Mode.Mut then Some (passed.position, later)
-                      else None)
-                    (List.combine values changed))
+             Potentials.compute_call_potential_change ~before:frame ~after:frame values ~changed
                ~result_type ~result))
-    ~held:(fun () -> list_held_types frame.environment frame.query values ~result_type)
-    (compute_step_amount ~result frame callee values)
+    (compute_intrinsic_amount frame operation values)

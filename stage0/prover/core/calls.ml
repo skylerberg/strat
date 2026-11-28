@@ -564,8 +564,8 @@ let call_function_value (frame : State.frame) (site : Invocation.site) ~through
   havoc.end_writes frame;
   (frame, result)
 
-let call_intrinsic (frame : State.frame) ~(site : Invocation.site) (callee : Callee.t) operation
-    type_arguments (values : State.passed list) ~result_type ~declared_result_type =
+let call_intrinsic (frame : State.frame) ~(site : Invocation.site) operation type_arguments
+    (values : State.passed list) ~result_type ~declared_result_type =
   let havoc =
     match (operation : Intrinsic.operation) with
     | Lend _ -> { after = frame; written = []; end_writes = ignore }
@@ -582,8 +582,8 @@ let call_intrinsic (frame : State.frame) ~(site : Invocation.site) (callee : Cal
     Intrinsics.translate_intrinsic frame ~site operation types values ~changed result_type
   in
   let frame =
-    Amounts.spend_intrinsic frame callee operation values ~changed ~result_type:declared_result_type
-      ~result
+    Amounts.spend_intrinsic frame operation values ~changed:(List.rev havoc.written)
+      ~result_type:declared_result_type ~result
   in
   havoc.end_writes frame;
   (frame, result)
@@ -625,7 +625,7 @@ let apply_lend (frame : State.frame) (site : Invocation.site) (callee : Callee.t
     | Intrinsic { operation; type_arguments } ->
         Without_contract
           (Some
-             (call_intrinsic frame ~site callee operation type_arguments values ~result_type
+             (call_intrinsic frame ~site operation type_arguments values ~result_type
                 ~declared_result_type))
   in
   match modelled with

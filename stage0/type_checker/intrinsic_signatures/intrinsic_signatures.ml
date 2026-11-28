@@ -297,7 +297,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
   | Runtime (Libc_number number) ->
       make ~output:(Returns (make_libc_scalar_type (Libc.classify_number number))) []
 
-type time = Constant_time | Linear_in of int | Linear_in_result | Unbounded_time
+type time = Constant_time | Linear_in of int | Unbounded_time
 type allocations = No_allocations | Unknown_allocations
 type cost = { time : time; allocations : allocations }
 
@@ -320,9 +320,10 @@ let classify_cost (operation : Intrinsic.operation) =
       | Libc_number _ | System_is_os _ | System_is_architecture _ ) ->
       { time = Constant_time; allocations = No_allocations }
   | Runtime Holds_invariant -> { time = Unbounded_time; allocations = Unknown_allocations }
-  | Buffer (Compare_bytes | Storage_remove | Storage_insert) | Runtime Environment_entry ->
+  | Buffer (Compare_bytes | Storage_remove | Storage_insert) ->
       { time = Linear_in 0; allocations = No_allocations }
-  | Buffer Find_byte -> { time = Linear_in_result; allocations = No_allocations }
+  | Buffer Find_byte | Runtime Environment_entry ->
+      { time = Unbounded_time; allocations = No_allocations }
   | Buffer (Storage_set_capacity | Storage_with_capacity | Storage_from_array) ->
       { time = Linear_in 0; allocations = Unknown_allocations }
   | Runtime
