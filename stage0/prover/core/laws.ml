@@ -101,15 +101,14 @@ let make_law_fact ?below (frame : State.frame) source ~substitution (law : Mir.l
     with Facts.Unsupported _ -> None
   end
 
-let rec list_applied_functions (term : Logic.term) =
-  match term with
-  | Apply ((Function _ as symbol), arguments) ->
-      symbol :: List.concat_map list_applied_functions arguments
-  | Apply (_, arguments) | Operation (_, arguments) ->
-      List.concat_map list_applied_functions arguments
-  | Is (_, argument) -> list_applied_functions argument
-  | Forall (_, _, body) | Exists (_, body) -> list_applied_functions body
-  | Symbol _ | Integer _ | Boolean _ | Bits _ -> []
+let list_applied_functions term =
+  let applied = ref [] in
+  Logic.iter_subterms
+    (fun ~bound:_ -> function
+      | Logic.Apply ((Logic.Symbol.Function _ as symbol), _) -> applied := symbol :: !applied
+      | _ -> ())
+    term;
+  List.rev !applied
 
 let list_group_functions (environment : State.environment) fact =
   List.sort_uniq compare

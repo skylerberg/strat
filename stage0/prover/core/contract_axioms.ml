@@ -439,11 +439,8 @@ let states (query : Query.t) (application : application) (clauses : State.clause
   Axiom_clause_table.mem (read_state query).axiom_clauses
     (application.symbol, clauses.callee.key, clauses.callee.definition, clause.origin)
 
-let rec has_application_of symbol (term : Logic.term) =
-  match term with
-  | Apply (applied, _) when applied = symbol -> true
-  | Forall (_, _, body) | Exists (_, body) -> has_application_of symbol body
-  | _ -> List.exists (has_application_of symbol) (Logic.list_arguments term)
+let has_application_of symbol =
+  Logic.exists_subterm (function Logic.Apply (applied, _) -> applied = symbol | _ -> false)
 
 let find_definition (application : application) (term : Logic.term) =
   let defines body = not (has_application_of application.symbol body) in

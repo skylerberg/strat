@@ -1,8 +1,8 @@
 let name_term query ty term =
-  let rec holds_call = function
-    | Logic.Apply ((Logic.Symbol.Function _ | Logic.Symbol.Limited _), _) -> true
-    | Logic.Forall (_, _, body) | Logic.Exists (_, body) -> holds_call body
-    | term -> List.exists holds_call (Logic.list_arguments term)
+  let holds_call =
+    Logic.exists_subterm (function
+      | Logic.Apply ((Logic.Symbol.Function _ | Logic.Symbol.Limited _), _) -> true
+      | _ -> false)
   in
   if not (holds_call term) then term
   else

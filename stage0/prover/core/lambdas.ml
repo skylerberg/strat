@@ -46,20 +46,15 @@ let make_lifting (frame : State.frame) ~called ~arguments ~start ~end_ parameter
           | _ -> ())
       | _ -> ())
     declared_here;
-  let rec lift = function
+  Logic.map_bottom_up (function
     | Logic.Symbol name as symbol ->
         Option.value (Tables.Symbol_table.find_opt renamed name) ~default:symbol
-    | (Logic.Integer _ | Logic.Boolean _ | Logic.Bits _) as term -> term
     | Logic.Apply (name, _)
       when match called with Logic.Apply (called_name, _) -> called_name = name | _ -> false ->
         Logic.Boolean true
     | Logic.Apply (name, arguments) when Tables.Symbol_table.mem functions name ->
-        Logic.Apply (Tables.Symbol_table.find functions name, List.map lift arguments @ variables)
-    | (Logic.Apply _ | Logic.Operation _ | Logic.Is _) as term -> Logic.map_arguments lift term
-    | Logic.Forall (bound, trigger, body) -> Logic.Forall (bound, List.map lift trigger, lift body)
-    | Logic.Exists (bound, body) -> Logic.Exists (bound, lift body)
-  in
-  lift
+        Logic.Apply (Tables.Symbol_table.find functions name, arguments @ variables)
+    | term -> term)
 
 let add_quantified_theorem (frame : State.frame) ~capture_free ~because stated =
   if frame.bound = [] || capture_free then Query.add_theorem frame.query ~because stated
@@ -196,15 +191,13 @@ let canonicalize_binders term =
         match List.assoc_opt name renamed with
         | Some other -> Logic.Symbol other
         | None -> Logic.Symbol name)
-    | ( Logic.Integer _ | Logic.Boolean _ | Logic.Bits _ | Logic.Apply _ | Logic.Operation _
-      | Logic.Is _ ) as term ->
-        Logic.map_arguments (walk renamed) term
     | Logic.Forall (bound, trigger, body) ->
         let bound, renamed = rename renamed bound in
         Logic.Forall (bound, List.map (walk renamed) trigger, walk renamed body)
     | Logic.Exists (bound, body) ->
         let bound, renamed = rename renamed bound in
         Logic.Exists (bound, walk renamed body)
+    | term -> Logic.map_children (walk renamed) term
   and rename renamed bound =
     List.fold_right
       (fun (name, sort) (bound, renamed) ->

@@ -22,16 +22,15 @@ let find_bitwise_operation : Logic.symbol -> _ = function
 
 let add_bitwise_definitions (query : Logic.query) =
   let bitwise_terms = ref [] in
-  let rec walk bound = function
-    | Logic.Apply (name, arguments) as term ->
-        (if find_bitwise_operation name <> None && not (List.mem_assoc term !bitwise_terms) then
-           let named = List.filter (fun (symbol, _) -> Logic.mentions [ symbol ] term) bound in
-           bitwise_terms := (term, named) :: !bitwise_terms);
-        List.iter (walk bound) arguments
-    | Logic.Forall (symbols, _, body) | Logic.Exists (symbols, body) -> walk (symbols @ bound) body
-    | term -> List.iter (walk bound) (Logic.list_arguments term)
+  let collect =
+    Logic.iter_subterms (fun ~bound -> function
+      | Logic.Apply (name, _) as term
+        when find_bitwise_operation name <> None && not (List.mem_assoc term !bitwise_terms) ->
+          let named = List.filter (fun (symbol, _) -> Logic.mentions [ symbol ] term) bound in
+          bitwise_terms := (term, named) :: !bitwise_terms
+      | _ -> ())
   in
-  List.iter (walk []) (query.goal :: query.facts);
+  List.iter collect (query.goal :: query.facts);
   let find_definition term =
     match term with
     | Logic.Apply (name, arguments) -> (

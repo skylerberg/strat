@@ -126,8 +126,11 @@ type declaration =
 
 type query = { declarations : declaration list; facts : term list; goal : term }
 
-val list_arguments : term -> term list
-val map_arguments : (term -> term) -> term -> term
+val list_children : term -> term list
+val map_children : (term -> term) -> term -> term
+val map_bottom_up : (term -> term) -> term -> term
+val iter_subterms : (bound:(symbol * sort) list -> term -> unit) -> term -> unit
+val exists_subterm : (term -> bool) -> term -> bool
 val int : int -> term
 val ( &&& ) : term -> term -> term
 val ( ||| ) : term -> term -> term
