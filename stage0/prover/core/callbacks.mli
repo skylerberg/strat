@@ -2,6 +2,7 @@ val bind_own : State.frame -> (Core.local * string * Mir.callback) list -> State
 val apply_function : Types.function_type -> Logic.term -> Logic.term list -> Logic.term
 val returns_value : Types.function_type -> bool
 val is_in_the_logic : Types.function_type -> bool
+val declare_arguments : State.frame -> (Language.Mode.t * Types.ty) list -> Logic.term list
 
 val make_input_variables :
   Types.function_type -> label:string -> numbers:int list -> (Logic.symbol * Logic.sort) list
