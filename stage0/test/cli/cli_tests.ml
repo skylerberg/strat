@@ -821,7 +821,7 @@ let () =
   test "check's summary counts the diagnostics that --fix fixes" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.twice_with_one_fix) ] in
       let _, output = run_truss [ "check"; "-C"; root ] in
-      if not (String.includes ~affix:"1 error. `truss check --fix` fixes it." output) then
+      if not (String.includes ~affix:"1 warning. `truss check --fix` fixes it." output) then
         fail "%s" output);
   test "check's summary does not count a prover error's fix, which --fix does not apply" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.next_count) ] in
