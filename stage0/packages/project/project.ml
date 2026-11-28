@@ -52,7 +52,10 @@ type source_file = { path : string; directory : string; file : Path.file }
 type problem = { file : string; line : int option; problem : Project_catalog.Problem.t }
 
 let show_problem { file; line; problem } =
-  let message = Project_catalog.describe problem in
+  let message =
+    (if Project_catalog.is_error problem then "" else "warning: ")
+    ^ Project_catalog.describe problem
+  in
   match line with
   | Some line -> Printf.sprintf "%s:%d: %s" file line message
   | None -> Printf.sprintf "%s: %s" file message

@@ -253,3 +253,5 @@ let describe : Problem.t -> string = function
             Printf.sprintf "`%s` can be reached from `main`" (show_unfinished unfinished)
         | Unfinished_proof -> "`todo` leaves unfinished a proof that `main` relies on")
         (String.concat " -> " (List.map Path.show way))
+
+let is_error : Problem.t -> bool = function Unused_dependency _ -> false | _ -> true
