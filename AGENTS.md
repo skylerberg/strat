@@ -153,3 +153,20 @@ Then push. If CI reports a failure, fix it and push again.
 - A change to documents alone needs no local check.
 - CI runs on Linux only. Run a changed sequence of system calls in a loop
   on the development machine as well.
+
+## Building on macOS
+
+On macOS, `/usr/bin/clang` is a shim that runs `xcrun` to find Xcode's
+compiler every time it starts, and a build starts one compiler for each unit
+that it compiles. Point `TRUSS_CC` at Xcode's compiler, and pass the SDK that
+`xcrun` would have chosen:
+
+```sh
+export TRUSS_CC="$(xcrun --find clang)"
+export TRUSS_CFLAGS="-isysroot $(xcrun --show-sdk-path)"
+```
+
+Both variables reach the background `truss` server with every command, and
+both are part of the fingerprint that names an object, so changing them never
+reuses a stale object. Do not set the SDK through `SDKROOT`: the server keeps
+the value it started with, and the fingerprint leaves it out.
