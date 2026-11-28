@@ -21,7 +21,6 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Compare_bytes_order ->
       let bytes = Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) in
       Some ([ bytes; bytes ], Int)
-  | Handle_descriptor -> Some ([ Encoding.sort_of (Types.make_builtin Handle) ], Int)
   | Callback_cost { sort; _ } -> Some ([ sort ], Int)
   | Bit_count _ | Integer_log -> Some ([ Int ], Int)
   | Integer_power -> Some ([ Int; Int ], Int)

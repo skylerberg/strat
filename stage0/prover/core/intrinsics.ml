@@ -131,7 +131,6 @@ let assume_unchanged_outside (frame : State.frame) element ~before ~after ~start
            ==> (less_equal start index &&& less index stop
                ||| equal (at after index) (at before index))) ))
 
-let make_handle_descriptor handle = Logic.Apply (Logic.Symbol.Handle_descriptor, [ handle ])
 let make_libc_number (number : Libc.number) = Logic.Symbol (Logic.Symbol.Libc_number number)
 
 let make_buffer_capacity element term =
@@ -285,16 +284,9 @@ let append_element (frame : State.frame) element shorter appended =
                less_equal (int 0) (Symbol index)
                &&& less (Symbol index) length ==> equal after before) ))
   | _ -> ());
-  let measure = Query.make_fresh_name frame.query "measure" in
   Facts.assume frame
-    (Logic.forall
-       ( [ (measure, Encoding.sort_of (Types.Function (measure_type element))) ],
-         Logic.equal
-           (make_sequence_sum element longer (Logic.Symbol measure))
-           (Logic.add
-              (make_sequence_sum element shorter (Logic.Symbol measure))
-              (Callbacks.apply_function (measure_type element) (Logic.Symbol measure) [ appended ]))
-       ));
+    (make_each_sum frame.query element (fun sum apply ->
+         Logic.equal (sum longer) (Logic.add (sum shorter) (apply appended))));
   longer
 
 let make_byte_order left right = Logic.Apply (Logic.Symbol.Compare_bytes_order, [ left; right ])
@@ -332,7 +324,7 @@ let require_precondition (frame : State.frame) (site : Invocation.site) requirem
   Facts.restrict_unless_proven frame condition
 
 let translate_buffer_operation (frame : State.frame) ~(site : Invocation.site)
-    (operation : Intrinsic.buffer) element (values : State.passed list) ~changed result_type known =
+    (operation : Intrinsic.buffer) element (values : State.passed list) result_type known =
   let read_passed position =
     match List.nth_opt values position with
     | Some passed -> passed
@@ -345,16 +337,6 @@ let translate_buffer_operation (frame : State.frame) ~(site : Invocation.site)
   let length sequence = Models.make_sequence_length element sequence in
   let capacity term = make_buffer_capacity element term in
   let storage = model_storage frame element in
-  let require ?(requirement = Catalog.Prover.Room_written) condition =
-    require_precondition frame site requirement condition
-  in
-  let at = index_element frame.environment frame.query element in
-  let make_index_name () = Query.make_fresh_name frame.query "index" in
-  let in_interval index low high = Logic.(less_equal low index &&& less index high) in
-  let all name low high body =
-    Logic.forall ([ (name, Logic.Int) ], Logic.(in_interval (Symbol name) low high ==> body))
-  in
-  let read_changed_storage () = storage (List.hd changed) in
   match operation with
   | Storage_model -> storage (read_operand 0)
   | Array_model ->
@@ -365,39 +347,7 @@ let translate_buffer_operation (frame : State.frame) ~(site : Invocation.site)
       let buffer = read_operand 0 in
       ignore (storage buffer);
       capacity buffer
-  | Storage_lengthen ->
-      if
-        Option.is_none (Types.find_integer_bits element)
-        && Option.is_none (Encoding.find_float_format element)
-      then
-        Facts.raise_bug "`storage_lengthen` over `%s`, which has bit patterns that are no value"
-          (Types.show element);
-      let buffer = read_operand 0 and by = read_operand 1 in
-      let before = storage buffer and after = read_changed_storage () in
-      let defined = require (Logic.less_equal (Logic.add (length before) by) (capacity buffer)) in
-      Facts.assume defined (Logic.equal (capacity (List.hd changed)) (capacity buffer));
-      let limit = make_index_name () in
-      Facts.assume defined (Logic.equal (length after) (Logic.add (length before) by));
-      Facts.assume defined
-        (all limit (Logic.int 0) (length before)
-           (Logic.equal (at after (Logic.Symbol limit)) (at before (Logic.Symbol limit))));
-      known
   | Compare_bytes -> make_byte_order (storage (read_operand 0)) (storage (read_operand 1))
-  | Storage_range ->
-      let start = read_operand 1 and stop = read_operand 2 in
-      let whole = storage (read_operand 0) and part = storage known in
-      let defined =
-        require ~requirement:Range_within_storage
-          Logic.(
-            less_equal (int 0) start &&& less_equal start stop &&& less_equal stop (length whole))
-      in
-      let limit = make_index_name () in
-      Facts.assume defined (Logic.equal (length part) (Logic.subtract stop start));
-      Facts.assume defined
-        (all limit (Logic.int 0) (length part)
-           (Logic.equal (at part (Logic.Symbol limit))
-              (at whole (Logic.add start (Logic.Symbol limit)))));
-      known
   | Storage_as ->
       let built =
         Logic.Apply (Encoding.make_constructor_symbol result_type None, [ read_operand 0 ])
@@ -417,9 +367,9 @@ let translate_buffer_operation (frame : State.frame) ~(site : Invocation.site)
               &&& (greater length (int 0) ==> greater_equal known (int 1)));
           known
       | None -> known)
-  | Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_shorten | Storage_push
-  | Storage_pop | Storage_insert | Storage_remove | Storage_swap | Storage_from_array
-  | Array_from_storage | Find_byte ->
+  | Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen
+  | Storage_shorten | Storage_push | Storage_pop | Storage_insert | Storage_remove | Storage_swap
+  | Storage_range | Storage_from_array | Array_from_storage | Find_byte ->
       Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
         (Intrinsic.show_operation (Buffer operation))
 
@@ -483,19 +433,9 @@ let translate_runtime (frame : State.frame) ~(site : Invocation.site) (runtime :
                    ==> not_ (equal at (int 0))) ))
       | None -> ());
       Lazy.force known
-  | Handle_from -> (
-      match operands with
-      | [ descriptor ] ->
-          Facts.assume frame (Logic.equal (make_handle_descriptor (Lazy.force known)) descriptor);
-          Lazy.force known
-      | _ -> Lazy.force known)
-  | Handle_descriptor -> (
-      match operands with
-      | [ handle ] ->
-          let descriptor = make_handle_descriptor handle in
-          Facts.assume frame (Encoding.make_in_range (Types.make_builtin Int32) descriptor);
-          descriptor
-      | _ -> Lazy.force known)
+  | Handle_from | Handle_descriptor ->
+      Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
+        (Intrinsic.show_operation (Runtime runtime))
   | Crash | Handle_release | Run_test | Report_tests_to | Live_blocks | Coroutine_start
   | Coroutine_resume | Coroutine_suspend | Tasks_spawn | Shared_new | Shared_key ->
       Lazy.force known
@@ -516,8 +456,7 @@ let translate_intrinsic (frame : State.frame) ~(site : Invocation.site)
         | _, element :: _ -> element
         | _, [] -> Facts.raise_bug "`%s` has no element type" (Intrinsic.show_operation operation)
       in
-      translate_buffer_operation frame ~site buffer element values ~changed result_type
-        (Lazy.force known)
+      translate_buffer_operation frame ~site buffer element values result_type (Lazy.force known)
   | Lend lend -> translate_lend frame ~site lend types values
   | Runtime runtime -> translate_runtime frame ~site runtime values ~changed result_type known
 
@@ -607,7 +546,7 @@ let write_sequence (frame : State.frame) (sequence : Types.ty) before ~write_mod
     | _, Some [ (None, [ (field, buffer_type) ]) ] ->
         let buffer = Encoding.select_field frame.environment sequence None field before in
         let written = Encoding.arrive frame "changed" buffer_type in
-        if not (Types.is_builtin Storage buffer_type) then
+        if Option.is_none (Encoding.find_storage_element buffer_type) then
           Facts.raise_bug "the field of `%s` is no buffer" (Types.show sequence);
         write_model
           ~before:(make_buffer_model Storage element buffer)

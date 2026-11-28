@@ -18,38 +18,29 @@ let state =
       { holds_potential = Tables.Type_table.create 16; buffers = Tables.Type_table.create 16 })
 
 let compute_buffer (environment : State.environment) (query : Query.t) (ty : Types.ty) =
-  match ty with
-  | Types.Named { path; arguments = [ Types.Type element; Types.Value _ ] }
-    when Well_known.find_builtin_type path = Some Array ->
-      Option.map
-        (fun model_of -> { kind = Array; element; model_of })
-        (Models.find_model_function environment query ty
-           ~model:(Encoding.make_sequence_type element))
-  | Types.Named { path; arguments = [ Types.Type element ] }
-    when Well_known.find_builtin_type path = Some Storage ->
+  match Encoding.find_storage_element ty with
+  | Some element ->
       Some
         {
           kind = Storage;
           element;
           model_of = (fun term -> Intrinsics.make_buffer_model Storage element term);
         }
-  | Types.Named { path; arguments } when Types.find_builtin ty = None -> (
-      match Interface.Definition.find_interface environment.lookups.interface path with
-      | Some (Interface.Environment.Type_interface { shape = Record [ field ]; type_generics; _ })
-        -> (
-          let substitution = Types.make_substitution type_generics arguments in
-          match Types.substitute_erased substitution field.field_type with
-          | Types.Named { path = field_path; arguments = [ Types.Type element ] } -> (
-              match Well_known.find_builtin_type field_path with
-              | Some Storage ->
-                  Option.map
-                    (fun model_of -> { kind = Storage; element; model_of })
-                    (Models.find_model_function environment query ty
-                       ~model:(Encoding.make_sequence_type element))
-              | _ -> None)
-          | _ -> None)
-      | _ -> None)
-  | _ -> None
+  | None -> (
+      match ty with
+      | Types.Named { path; arguments = [ Types.Type element; Types.Value _ ] }
+        when Well_known.find_builtin_type path = Some Array ->
+          Option.map
+            (fun model_of -> { kind = Array; element; model_of })
+            (Models.find_model_function environment query ty
+               ~model:(Encoding.make_sequence_type element))
+      | _ ->
+          Option.bind (Encoding.find_storage_wrapper ~visible_only:false environment ty)
+            (fun (_, _, element) ->
+              Option.map
+                (fun model_of -> { kind = Storage; element; model_of })
+                (Models.find_model_function environment query ty
+                   ~model:(Encoding.make_sequence_type element))))
 
 let find_buffer (environment : State.environment) (query : Query.t) (ty : Types.ty) =
   let buffers = (Query.read_state query state).buffers in
@@ -99,28 +90,6 @@ let find_declared_element (declared : Types.ty) ~(erased : Types.ty) =
       element
   | _ -> erased
 
-let list_declared_fields (environment : State.environment) (declared : Types.ty) =
-  match declared with
-  | Types.Named { path; arguments } when Types.find_builtin declared = None -> (
-      match Interface.Definition.find_interface environment.lookups.interface path with
-      | Some (Interface.Environment.Type_interface interface) ->
-          let substitution = Types.make_substitution interface.type_generics arguments in
-          let declare variant =
-            List.map (fun (field : Types.field) ->
-                ((variant, field.field_name), Types.substitute substitution field.field_type))
-          in
-          Some
-            (match interface.shape with
-            | Record fields -> declare None fields
-            | Sum variants ->
-                List.concat_map
-                  (fun (variant : Types.variant) ->
-                    declare (Some variant.variant_name) (Option.value variant.fields ~default:[]))
-                  variants
-            | Todo_type | Builtin_type _ -> [])
-      | _ -> None)
-  | _ -> None
-
 let find_potential_clause (environment : State.environment) (ty : Types.ty) =
   match Validity.find_type_clauses environment ty with
   | Some (source, { potential = Some potential; _ }) -> Some (source, potential)
@@ -165,7 +134,7 @@ and holds_potential_type (environment : State.environment) (query : Query.t) ~se
               (find_declared_element declared ~erased:element)
         | None -> false)
     | Types.Named _ when Types.find_builtin ty = None -> (
-        match list_declared_fields environment declared with
+        match Encoding.find_declared_fields environment declared with
         | Some fields ->
             List.exists
               (fun (_, field_type) ->
@@ -249,7 +218,7 @@ and compute_potential (frame : State.frame) ?(seen = []) (declared : Types.ty) t
 and compute_parts_potential (frame : State.frame) ~seen declared term (variant, fields) =
   let ty = Types.erase_views declared in
   let declared_fields =
-    Option.value ~default:[] (list_declared_fields frame.environment declared)
+    Option.value ~default:[] (Encoding.find_declared_fields frame.environment declared)
   in
   List.fold_left
     (fun total (field, erased_field_type) ->
@@ -274,7 +243,7 @@ let compute_elements_potential (environment : State.environment) (query : Query.
       match Encoding.find_constructors environment ty with
       | Some shape -> (
           let declared_fields =
-            Option.value ~default:[] (list_declared_fields environment declared)
+            Option.value ~default:[] (Encoding.find_declared_fields environment declared)
           in
           let sum_fields (variant, fields) =
             List.fold_left

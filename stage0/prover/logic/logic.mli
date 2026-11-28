@@ -48,7 +48,6 @@ module Symbol : sig
     | Bit_count of { count : Intrinsic.scalar; width : int }
     | System of Intrinsic.runtime
     | Libc_number of Libc.number
-    | Handle_descriptor
     | Compare_bytes_order
     | Cost_most
     | Integer_log

@@ -79,7 +79,6 @@ let show_requirement = function
   | Elements_read -> "have the elements it reads"
   | Ends_with_zero -> "end with a zero, which it reads up to"
   | Element_at_index -> "have an element at its index"
-  | Range_within_storage -> "be given a range within the storage"
 
 let describe_difference = function
   | Prover.Upper_bound -> ("more than", "allows")

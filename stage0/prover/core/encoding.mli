@@ -9,6 +9,16 @@ val find_visible_type :
 val find_constructors :
   State.environment -> Types.ty -> (string option * (string * Types.ty) list) list option
 
+val find_field_type : State.environment -> Types.ty -> string option -> string -> Types.ty option
+
+val find_declared_fields :
+  State.environment -> Types.ty -> ((string option * string) * Types.ty) list option
+
+val find_storage_element : Types.ty -> Types.ty option
+
+val find_storage_wrapper :
+  ?visible_only:bool -> State.environment -> Types.ty -> (string * Types.ty * Types.ty) option
+
 val sort_of : Types.ty -> Logic.sort
 val sequence_path : Path.t
 val make_sequence_type : Types.ty -> Types.ty

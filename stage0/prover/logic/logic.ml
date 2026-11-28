@@ -48,7 +48,6 @@ module Symbol = struct
     | Bit_count of { count : Intrinsic.scalar; width : int }
     | System of Intrinsic.runtime
     | Libc_number of Libc.number
-    | Handle_descriptor
     | Compare_bytes_order
     | Cost_most
     | Integer_log
@@ -414,7 +413,6 @@ let rec show_symbol : symbol -> string = function
       Printf.sprintf "bits.%s.%d" (Intrinsic.show_operation (Scalar count)) width
   | System operation -> "system." ^ Intrinsic.show_operation (Runtime operation)
   | Libc_number number -> "libc.number." ^ Libc.show_number number
-  | Handle_descriptor -> "handle.descriptor"
   | Compare_bytes_order -> "compare_bytes.order"
   | Cost_most -> "cost.most"
   | Integer_log -> "integer.log"

@@ -49,27 +49,6 @@ let read_iteration run ~loop read =
 let resolve_callee (frame : State.frame) (callee : Mir.callee) ~lends =
   Callee.resolve frame callee.target ~lends ~uses:callee.uses
 
-let find_declared_fields (environment : State.environment) ty variant =
-  match Encoding.find_visible_type environment ty with
-  | Some (interface, substitution) -> (
-      let list_fields (list : Types.field list) =
-        List.map
-          (fun (field : Types.field) ->
-            (field.field_name, Types.substitute_erased substitution field.field_type))
-          list
-      in
-      match (interface.shape, variant) with
-      | Record list, None -> Some (list_fields list)
-      | Sum variants, Some name -> (
-          match
-            List.find_opt (fun (variant : Types.variant) -> variant.variant_name = name) variants
-          with
-          | Some { fields = Some list; _ } -> Some (list_fields list)
-          | Some { fields = None; _ } -> Some []
-          | None -> None)
-      | _ -> None)
-  | None -> None
-
 let rec compute_place_type (frame : State.frame) run (place : Mir.place) =
   match place.Mir.projections with
   | [] -> (
@@ -86,11 +65,7 @@ let rec compute_place_type (frame : State.frame) run (place : Mir.place) =
       in
       let base_type = compute_place_type frame run base in
       let find_field_type variant field =
-        match
-          Option.bind
-            (find_declared_fields frame.environment base_type variant)
-            (List.assoc_opt field)
-        with
+        match Encoding.find_field_type frame.environment base_type variant field with
         | Some field_type -> Encoding.substitute_type frame field_type
         | None -> Facts.raise_unsupported Whole_definition (Field field)
       in

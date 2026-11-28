@@ -28,7 +28,7 @@ let read_declared_part_type (environment : State.environment) (part : State.chan
     (fun declared field ->
       match
         Option.bind
-          (Potentials.list_declared_fields environment declared)
+          (Encoding.find_declared_fields environment declared)
           (List.assoc_opt (None, field))
       with
       | Some field_type -> field_type
