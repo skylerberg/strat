@@ -757,9 +757,18 @@ develop as well as make it easier to bootstrap the compiler in parts.
   written where a premise asks for them, and nothing where a value is
   assumed valid. A type that holds itself, as a tree does, has the
   predicate even without invariants, since its constructor axioms state the
-  ranges of every part. A field whose type reaches the type again has no
-  selector axiom, which would be a matching loop: the predicate of a part
-  would instantiate the axiom for the part's own parts without end.
+  ranges of every part. A valid tree has valid children, which an
+  induction over the tree's size needs: for a part of the type itself, or
+  of a type whose predicate is stated with it, the selector axiom states
+  the part's predicate, triggered by that predicate alone, as Dafny's `$Is`
+  axiom of a datatype's field is, and the constructor axiom implies it.
+  The constructor axiom of such a constructor is an implication, not an
+  equation: the converse made the solver case split at every node it met.
+  It cannot be `true` for the part, which with the selector axiom would make
+  a node of an invalid child both valid and invalid. The selector axiom
+  fires only where a proof asks whether a part is valid; triggered by the
+  tree's predicate and the selector, it fired at every child of every valid
+  tree and pushed proofs of `standard/map/tree.truss` past the step limit.
 - **A call's callee is resolved once.** `Callee.resolve` turns the target
   that the MIR writes into the definition that runs, its contract, the
   substitution of each of its clauses, and the type arguments that key its

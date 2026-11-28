@@ -360,6 +360,9 @@ and state_predicate (frame : State.frame) ty =
       validating = ty :: frame.validating;
     }
   in
+  let is_part_with_predicate field_type =
+    is_among field_type outside.validating && has_predicate frame field_type
+  in
   let mark = Query.mark query in
   let invariants, facts =
     Query.run_in_scope query [ symbol ] (fun () ->
@@ -381,15 +384,19 @@ and state_predicate (frame : State.frame) ty =
       List.iter
         (fun (field, field_type) ->
           let selection = Encoding.select_field environment ty variant field value in
-          if not (is_recursive_part environment ~whole:ty field_type) then
+          let state_selected valid ~trigger =
+            Query.add_theorem query ~because:Lemma
+              (Logic.forall ~trigger
+                 ( [ (symbol, sort) ],
+                   Logic.( ==> ) (holds value) (guard_variant ty variant value valid) ))
+          in
+          if is_part_with_predicate field_type then
+            let valid = Logic.Apply (Logic.Symbol.Valid field_type, [ selection ]) in
+            state_selected valid ~trigger:[ valid ]
+          else if not (is_recursive_part environment ~whole:ty field_type) then
             match make_typed_validity outside ~includes_ranges:false field_type selection with
             | Logic.Boolean true -> ()
-            | valid ->
-                Query.add_theorem query ~because:Lemma
-                  (Logic.forall
-                     ~trigger:[ holds value; selection ]
-                     ( [ (symbol, sort) ],
-                       Logic.( ==> ) (holds value) (guard_variant ty variant value valid) )))
+            | valid -> state_selected valid ~trigger:[ holds value; selection ])
         fields;
       let parts =
         List.mapi
@@ -407,13 +414,19 @@ and state_predicate (frame : State.frame) ty =
       let list_part_validity ~includes_ranges =
         List.map2
           (fun (_, field_type) (name, _) ->
-            make_typed_validity outside ~includes_ranges field_type (Logic.Symbol name))
+            if is_part_with_predicate field_type then
+              Logic.Apply (Logic.Symbol.Valid field_type, [ Logic.Symbol name ])
+            else make_typed_validity outside ~includes_ranges field_type (Logic.Symbol name))
           fields parts
+      in
+      let has_parts_with_predicate =
+        List.exists (fun (_, field_type) -> is_part_with_predicate field_type) fields
       in
       let stated =
         match invariants with
         | Some invariants ->
-            Logic.equal (holds constructed)
+            (if has_parts_with_predicate then Logic.( ==> ) else Logic.equal)
+              (holds constructed)
               (Logic.conjunction
                  (Logic.substitute [ (symbol, constructed) ] invariants
                  :: list_part_validity ~includes_ranges:true))
