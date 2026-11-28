@@ -878,8 +878,6 @@ an API toward returning `Unit` when the result is usually not needed.
 
 | Rule | Reason |
 |---|---|
-| Every variable is used, and every `match` arm is reachable. | Unused bindings and dead arms are usually typos, and these rules also catch a constant written as a bare name in a pattern ([Patterns](#patterns)). Parameters are exempt because trait implementations may ignore them. |
-| Unreachable code is an error. | It is usually code left behind by an edit. The check uses types alone and ignores values; code after `todo` is unfinished, not unreachable. |
 | Comparing a place with itself is an error outside specifications. | `x != x` tests for NaN in other languages but is always false in Truss, where every NaN equals every NaN (*LLM habits*). Any other self-comparison is redundant by `Equal` and `Ordered` laws. |
 
 ### Patterns
@@ -888,10 +886,7 @@ Rules: [Patterns](SPECIFICATION.md#patterns).
 
 **A bare name in a pattern always binds; constants must be qualified** with
 their module or type, as in Python. In Rust, adding a constant in one file
-can silently turn a bare binding in another file into a constant check. In
-Truss, accidentally writing a constant bare as `limit` creates a catch-all
-binding, which is caught immediately as either an unused variable or an
-unreachable subsequent arm.
+can silently turn a bare binding in another file into a constant check.
 
 | Rule | Reason |
 |---|---|
@@ -1631,12 +1626,6 @@ reasons:
 The fields of an opaque type are accessible throughout its package, not only
 in one file, because the methods of a type can live in any file of the
 package.
-
-**Unused `internal` definitions are errors; unused private definitions are
-warnings.** An unused `internal` definition is provably dead code across the
-entire package and keeps its callees alive. A private helper is often
-written before its first caller, so failing the build on it would disrupt
-incremental editing.
 
 **There is no level between `internal` and `public`.** Swift's `package`
 level works because the code it spans is versioned as one unit. Truss

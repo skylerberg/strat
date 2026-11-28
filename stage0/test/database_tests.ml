@@ -2506,6 +2506,27 @@ let () =
       ([ importer ], [ ("app.main", 1) ]);
       ([ importer; tools ], [ ("app.main", 0) ]);
     ];
+  let make_match arms =
+    ("app.main", "public fn classify(n: Int64) -> Int64 {\n  match n {\n" ^ arms ^ "  }\n}\n")
+  in
+  expect_reports_after_edits
+    "an unreachable arm is reported while it is unreachable, though its body checks either way"
+    ~code:"patterns.unreachable_arm"
+    [
+      ([ make_match "    _ => 1\n    0 => 2\n" ], [ ("app.main", 1) ]);
+      ([ make_match "    0 => 2\n    _ => 1\n" ], [ ("app.main", 0) ]);
+      ([ make_match "    _ => 1\n    0 => 2\n" ], [ ("app.main", 1) ]);
+    ];
+  let make_body statements =
+    ("app.main", "public fn compute() -> Int64 {\n" ^ statements ^ "  1\n}\n")
+  in
+  expect_reports_after_edits "an unused local is reported while nothing reads it"
+    ~code:"usage.unused_variable"
+    [
+      ([ make_body "  let unread = 2\n" ], [ ("app.main", 1) ]);
+      ([ make_body "" ], [ ("app.main", 0) ]);
+      ([ make_body "  let unread = 2\n" ], [ ("app.main", 1) ]);
+    ];
   let expect_unused_after_edits name texts =
     expect_reports_after_edits name ~code:"usage.unused_function"
       (List.map (fun (text, count) -> ([ ("app.main", text) ], [ ("app.main", count) ])) texts)

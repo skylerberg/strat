@@ -72,9 +72,9 @@ forecast = []
   that name, and otherwise a package of the registry, at the version in the
   project's lock file. A manifest holds no versions and no paths to other
   packages.
-- **A dependency the package never uses is a compile error,** as an unused
-  `use` is. A package uses a dependency by naming one of its modules, or by
-  calling a method of one of its traits with a dot.
+- **A dependency the package never uses is a compile error.** A package
+  uses a dependency by naming one of its modules, or by calling a method of
+  one of its traits with a dot.
 - **A manifest is TOML, read strictly.** A table or a key that is not
   described here is an error, and so is a version.
 

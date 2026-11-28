@@ -1672,11 +1672,11 @@ module bare, in a package named `lottery`, binds a new variable instead, and
 the compiler says how to match the constant:
 
 ```text
-main.truss:1:5: warning[usage.unused_constant]: Nothing in `lottery` uses the private constant `lottery.lucky`. Delete it.
+main.truss:1:5: warning[usage.unused_constant]: Nothing in `lottery` uses the constant `lottery.lucky`. Delete it.
   | let lucky: Int64 = 7
   |     ^^^^^
 
-main.truss:5:5: error[usage.unused_variable]: `lucky` is never used. A bare name in a pattern binds a variable, which matches every value. To match the constant, write `lottery.lucky`.
+main.truss:5:5: warning[usage.unused_variable]: `lucky` is never used. A bare name in a pattern binds a variable, which matches every value. To match the constant, write `lottery.lucky`.
   |     lucky => "lucky"
   |     ^^^^^
   fix: Write `lottery.lucky`.
@@ -1684,20 +1684,20 @@ main.truss:5:5: error[usage.unused_variable]: `lucky` is never used. A bare name
   fix: Write `_`.
     replace "lucky" with "_" at main.truss:5:5
 
-main.truss:6:5: error[patterns.unreachable_arm]: Earlier arms already match everything this arm matches, so it is never reached. `lucky` in an earlier arm binds a variable, which matches every value. To match the constant, write `lottery.lucky`.
+main.truss:6:5: warning[patterns.unreachable_arm]: Earlier arms already match everything this arm matches, so it is never reached. `lucky` in an earlier arm binds a variable, which matches every value. To match the constant, write `lottery.lucky`.
   |     _ => "plain"
   |     ^^^^^^^^^^^^
   fix: Write `lottery.lucky`.
     replace "lucky" with "lottery.lucky" at main.truss:5:5
 
-2 errors and 1 warning. `truss check --fix` fixes 1 of them.
+3 warnings. `truss check --fix` fixes 1 of them.
 ```
 
 A constant of a type, such as `Config.quiet`, is written with its type, as
 in `Config.quiet => ...`.
 
-The compiler checks two things about every `match`. It covers every case,
-and every arm can be reached:
+Every `match` covers every case, and the compiler warns about an
+unreachable arm:
 
 ```text
 main.truss:7:3: error[patterns.not_covered]: This `match` does not cover every case: `Empty` is not covered.
@@ -1710,13 +1710,13 @@ main.truss:7:3: error[patterns.not_covered]: This `match` does not cover every c
 ```
 
 ```text
-main.truss:4:5: error[patterns.unreachable_arm]: Earlier arms already match everything this arm matches, so it is never reached.
+main.truss:4:5: warning[patterns.unreachable_arm]: Earlier arms already match everything this arm matches, so it is never reached.
   |     0 => "none"
   |     ^^^^^^^^^^^
   fix: Delete the arm.
     delete "\n    0 => \"none\"" at main.truss:3:15
 
-1 error. `truss check --fix` fixes it.
+1 warning. `truss check --fix` fixes it.
 ```
 
 #### is
@@ -1863,7 +1863,7 @@ from it, so a reader always sees where a name comes from.
 - There are no import aliases. Importing two modules with the same last name
   is an error, and so is importing a module named like a definition of the
   file's module.
-- An unused `use` is an error, with a fix that deletes it.
+- An unused `use` is a warning, with a fix that deletes it.
 - The modules of a package may use each other in a cycle.
 
 The *prelude* is in scope everywhere with no `use`. It holds the built-in
@@ -1890,7 +1890,7 @@ app/main.truss:8:54: error[resolve.not_visible]: `geometry.origin` is private to
   |   Console.print_line("${measure.manhattan(geometry.origin(), to: corner)}")
   |                                                      ^^^^^^
 
-geometry/point.truss:4:4: warning[usage.unused_function]: Nothing in `geometry` uses the private function `geometry.origin`. Delete it.
+geometry/point.truss:4:4: warning[usage.unused_function]: Nothing in `geometry` uses the function `geometry.origin`. Delete it.
   | fn origin() -> Point {
   |    ^^^^^^
 
@@ -1954,7 +1954,7 @@ The compiler checks grants at signatures, so a dependency cannot gain a
 capability by any route: calling it, passing its function as a value, or
 providing one of its types. No tool ever widens a grant for you.
 
-A dependency the package never uses is an error, as an unused `use` is.
+A dependency the package never uses is an error.
 
 ### Projects
 

@@ -386,16 +386,16 @@ let expect_used ?(others = []) ?(file = "app.main") text =
   Support.expect_no_diagnostics ~check:check_package ((file, text) :: others)
 
 let () =
-  Harness.test "an internal function that nothing in its package uses is an error" (fun () ->
+  Harness.test "an internal function that nothing in its package uses is a warning" (fun () ->
       expect_unused Fixtures.Package_checks.internal_helpers "usage.unused_function"
-        ~says:"Nothing in `app` uses the internal function `app.main.double`";
-      expect_severity Fixtures.Package_checks.internal_helpers Error);
-  Harness.test "an internal constant that nothing in its package uses is rejected" (fun () ->
+        ~says:"Nothing in `app` uses the function `app.main.double`";
+      expect_severity Fixtures.Package_checks.internal_helpers Warning);
+  Harness.test "an internal constant that nothing in its package uses is reported" (fun () ->
       expect_unused Fixtures.Package_checks.internal_limit "usage.unused_constant");
-  Harness.test "an internal function that only calls itself is rejected" (fun () ->
+  Harness.test "an internal function that only calls itself is reported" (fun () ->
       expect_unused Fixtures.Package_checks.internal_function_used_only_by_itself
         "usage.unused_function" ~says:"Nothing in `app` uses");
-  Harness.test "internal functions that only unused definitions call are rejected together"
+  Harness.test "internal functions that only unused definitions call are reported together"
     (fun () ->
       let packages =
         Support.setup
@@ -407,9 +407,8 @@ let () =
           if
             messages
             <> [
-                 "Nothing in `app` uses the internal function `app.main.quadruple`. Delete it.";
-                 "Only unused definitions use the internal function `app.main.twice`. Delete it \
-                  with them.";
+                 "Nothing in `app` uses the function `app.main.quadruple`. Delete it.";
+                 "Only unused definitions use the function `app.main.twice`. Delete it with them.";
                ]
           then Harness.fail "found %s" (String.concat "; " messages)
       | found -> Harness.fail "found [%s]" (String.concat "; " (Support.list_codes found)));
@@ -429,7 +428,7 @@ let () =
         ~others:[ ("app.limits", Fixtures.Package_checks.internal_limit) ]);
   Harness.test "a private function that nothing in its package uses is a warning" (fun () ->
       expect_unused Fixtures.Package_checks.unused_private_function "usage.unused_function"
-        ~says:"Nothing in `app` uses the private function `app.main.double`";
+        ~says:"Nothing in `app` uses the function `app.main.double`";
       expect_severity Fixtures.Package_checks.unused_private_function Warning);
   Harness.test "a private function that a test calls is used" (fun () ->
       expect_used Fixtures.Package_checks.private_function_called_by_a_test);

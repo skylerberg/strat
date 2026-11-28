@@ -1,4 +1,4 @@
-let make ?(severity = Diagnostic.Error) ?(fixes = []) code location message : Nodes.description =
+let make ?(severity = Diagnostic.Warning) ?(fixes = []) code location message : Nodes.description =
   { code = Usage code; severity; location; message; notes = []; fixes }
 
 let describe_removal name = function
@@ -22,31 +22,27 @@ let show_comparison : Language.Comparison.t -> string * bool = function
   | Greater -> (">", false)
   | Greater_equal -> (">=", true)
 
-let describe_unused_definition ~name ~definition ~kind ~visibility ~is_used_by_unused =
+let describe_unused_definition ~name ~definition ~kind ~is_used_by_unused =
   let code, noun =
     match kind with
     | Usage.Constant -> (Diagnostic.Code.Unused_constant, "constant")
     | Function -> (Unused_function, "function")
-  and shown_visibility, severity =
-    match visibility with
-    | Usage.Internal -> ("internal", Diagnostic.Error)
-    | Private -> ("private", Warning)
   in
-  make code (Build.at name) ~severity
+  make code (Build.at name)
     [
       Text
         (if is_used_by_unused then
-           Printf.sprintf "Only unused definitions use the %s %s `%s`. Delete it with them."
-             shown_visibility noun (Path.show definition)
+           Printf.sprintf "Only unused definitions use the %s `%s`. Delete it with them." noun
+             (Path.show definition)
          else
-           Printf.sprintf "Nothing in `%s` uses the %s %s `%s`. Delete it."
+           Printf.sprintf "Nothing in `%s` uses the %s `%s`. Delete it."
              (Path.show_package (Path.locate_package definition))
-             shown_visibility noun (Path.show definition));
+             noun (Path.show definition));
     ]
 
 let describe : Usage.t -> Nodes.description = function
-  | Unused_definition { name; definition; kind; visibility; is_used_by_unused } ->
-      describe_unused_definition ~name ~definition ~kind ~visibility ~is_used_by_unused
+  | Unused_definition { name; definition; kind; is_used_by_unused } ->
+      describe_unused_definition ~name ~definition ~kind ~is_used_by_unused
   | Unread_variable { binding; name } ->
       make Unused_variable (Build.at binding)
         [
@@ -118,7 +114,7 @@ let describe : Usage.t -> Nodes.description = function
       | (Equal | Not_equal) when is_float ->
           let test = [ Build.quote operand; Text ".is_nan()" ] in
           let replacement = if operator = Equal then Description.Text "!" :: test else test in
-          make Self_comparison (Build.at comparison)
+          make Self_comparison (Build.at comparison) ~severity:Error
             ~fixes:
               [
                 {
@@ -130,10 +126,10 @@ let describe : Usage.t -> Nodes.description = function
             @ Description.Text
                 " `==` treats every NaN as equal to itself, so a test for NaN calls `" :: test
             @ [ Text "`." ])
-      | _ -> make Self_comparison (Build.at comparison) outcome)
+      | _ -> make Self_comparison (Build.at comparison) ~severity:Error outcome)
   | Unused_capability { definition; entry; siblings } ->
       let capability = [ Description.Text "`"; Build.quote_over entry; Text "`" ] in
-      make Unused_capability (Build.over entry) ~severity:Warning
+      make Unused_capability (Build.over entry)
         ~fixes:
           [
             {
@@ -152,7 +148,7 @@ let describe : Usage.t -> Nodes.description = function
   | Unmodified_part { entry; function_; parameter; part; change } ->
       let shown = Types.show_modified_part ~root:parameter part in
       let function_name = Build.show_callee function_ in
-      make Unmodified_part (Build.at entry) ~severity:Warning
+      make Unmodified_part (Build.at entry)
         ~fixes:
           (match change with
           | Named_part_changed siblings ->

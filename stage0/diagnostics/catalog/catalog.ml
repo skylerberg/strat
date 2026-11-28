@@ -85,6 +85,8 @@ let describe : diagnostic -> description = function
   | Inference diagnostic -> Inference_description.describe diagnostic
   | Prover diagnostic -> Prover_description.describe diagnostic
 
+let is_error diagnostic = (describe diagnostic).severity = Error
+
 type reported = Diagnostic.reported
 
 let make_reported (_ : diagnostic) = Diagnostic.reported_elsewhere
