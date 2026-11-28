@@ -16,11 +16,6 @@ let read_file (database : Tracker.t) id =
   | Some file -> (Declarations.decode_file file.key, file.text)
   | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
 
-let read_file_path (database : Tracker.t) id =
-  match Store.find_file_key database.store ~id with
-  | Some key -> Declarations.decode_file key
-  | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
-
 let parse (file : Path.file) text =
   Parser.parse_source (Source.create ~path:(Path.show_file file) text)
 
@@ -108,26 +103,45 @@ let is_unresolved : Tracker.state option -> bool = function
 
 let run_resolve (database : Tracker.t) (row : Store.definition) =
   let key = Declarations.decode_key row.key in
-  let outcomes =
+  let is_trait = Declarations.decode_kind row.kind = Trait in
+  let outcomes, trait_header =
     Tracker.record database Resolve row.id (fun recorder ->
         let names = Lookups.make_names database recorder in
-        List.map
-          (fun (section, outcome) ->
-            match (outcome : (Resolve.resolution, _) result option) with
-            | Some (Ok { resolved; used_imports }) ->
-                List.iter
-                  (fun path ->
-                    if not (Path.equal path key.path) then
-                      recorder.note References (Entity Definition) (Ids.of_path path) "")
-                  (Resolve.list_referenced_definitions resolved);
-                Option.iter
-                  (fun file ->
-                    List.iter (recorder.note References (Entity Import) file) used_imports)
-                  row.file;
-                (section, Tracker.Value resolved, [])
-            | Some (Error diagnostics) -> (section, Failed, diagnostics)
-            | None -> (section, Blocked, []))
-          (Resolve.resolve names key))
+        let outcomes =
+          List.map
+            (fun (section, outcome) ->
+              match (outcome : (Resolve.resolution, _) result option) with
+              | Some (Ok { resolved; used_imports }) ->
+                  List.iter
+                    (fun path ->
+                      if not (Path.equal path key.path) then
+                        recorder.note References (Entity Definition) (Ids.of_path path) "")
+                    (Resolve.list_referenced_definitions resolved);
+                  Option.iter
+                    (fun file ->
+                      List.iter (recorder.note References (Entity Import) file) used_imports)
+                    row.file;
+                  (section, Tracker.Value resolved, [])
+              | Some (Error diagnostics) -> (section, Failed, diagnostics)
+              | None -> (section, Blocked, []))
+            (Resolve.resolve names key)
+        in
+        let trait_header =
+          if not is_trait then None
+          else
+            match
+              List.find_map
+                (fun (section, outcome, _) ->
+                  if section = Resolve.Interface then Some outcome else None)
+                outcomes
+            with
+            | Some (Tracker.Value resolved) -> (
+                match Resolve.make_trait_header (names.read_definition key) resolved with
+                | Some header -> Some (Tracker.Value header)
+                | None -> Some Blocked)
+            | Some (Failed | Blocked) | None -> Some Blocked
+        in
+        (outcomes, trait_header))
   in
   let states_before =
     List.map
@@ -135,6 +149,7 @@ let run_resolve (database : Tracker.t) (row : Store.definition) =
         Tracker.write database (Facts.resolved section) ~id:row.id (Some outcome))
       outcomes
   in
+  if is_trait then ignore (Tracker.write database Facts.trait_header ~id:row.id trait_header);
   let is_unresolved_now =
     List.exists
       (fun (_, outcome, _) ->
@@ -149,32 +164,145 @@ let run_resolve (database : Tracker.t) (row : Store.definition) =
       ~definition:row.id
       (List.concat_map (fun (_, _, diagnostics) -> diagnostics) outcomes)
 
-let run_check_imports (database : Tracker.t) id =
-  let file = read_file_path database id in
-  let diagnostics =
-    Tracker.record database Check_imports id (fun recorder ->
+let list_grouped_by_schema store pairs =
+  let by_schema = Hashtbl.create 4 in
+  List.iter
+    (fun (package, value) ->
+      let schema = Store.locate_schema store package in
+      Hashtbl.add by_schema schema value)
+    pairs;
+  let schemas =
+    List.sort_uniq compare (Hashtbl.fold (fun schema _ schemas -> schema :: schemas) by_schema [])
+  in
+  List.map (fun schema -> (schema, Hashtbl.find_all by_schema schema)) schemas
+
+let drain_check_imports (database : Tracker.t) ?on_bug ids =
+  if ids <> [] then begin
+    let file_rows = Hashtbl.create (List.length ids) in
+    List.iter
+      (fun (row : Store.import_check_file) ->
+        Hashtbl.replace file_rows row.id (Declarations.decode_file row.key, row.hides_unused))
+      (Store.list_import_check_files database.store ~parse_stage:(Kind.rank_stage Parse) ~files:ids);
+    let imports_by_file = Hashtbl.create (List.length ids) in
+    List.iter
+      (fun (file_id, import) ->
+        Hashtbl.add imports_by_file file_id (Declarations.decode_import import))
+      (Store.list_imports_by_files database.store Main ~files:ids);
+    let files_with_imports =
+      List.filter_map
+        (fun id ->
+          Option.bind (Hashtbl.find_opt file_rows id) (fun (file, hides_unused) ->
+              match List.rev (Hashtbl.find_all imports_by_file id) with
+              | [] -> None
+              | imports -> Some (id, file, hides_unused, imports)))
+        ids
+    in
+    let used_by_file = Hashtbl.create (max 8 (List.length files_with_imports)) in
+    let files_needing_used =
+      List.filter_map
+        (fun (id, _, hides_unused, _) -> if hides_unused then None else Some id)
+        files_with_imports
+    in
+    List.iter
+      (fun (file_id, name) -> Hashtbl.add used_by_file file_id name)
+      (Store.list_names_of_edges_into_many database.store
+         ~kind:(Kind.rank_target (Entity Import))
+         ~ids:files_needing_used ~markers:references);
+    let dependencies_by_package = Hashtbl.create 4 in
+    List.iter
+      (fun (row : Store.dependency) ->
+        match (Path.parse_package row.package, Path.parse_package row.dependency) with
+        | Some package, Some dependency -> Hashtbl.add dependencies_by_package package dependency
+        | _ -> ())
+      (Store.list_dependencies_by_packages database.store Main
+         ~packages:
+           (List.map Path.show_package
+              (List.sort_uniq Path.compare_package
+                 (List.map
+                    (fun (_, (file : Path.file), _, _) -> file.module_.package)
+                    files_with_imports))));
+    let existing_modules = Hashtbl.create 16 in
+    List.iter
+      (fun (schema, module_ids) ->
+        List.iter
+          (fun module_id -> Hashtbl.replace existing_modules module_id ())
+          (Store.list_existing_modules database.store schema ~modules:module_ids))
+      (list_grouped_by_schema database.store
+         (List.map
+            (fun (module_ : Path.module_) -> (module_.package, Ids.of_module module_))
+            (List.sort_uniq compare
+               (List.concat_map
+                  (fun (_, _, _, imports) ->
+                    List.map (fun (import : Resolve.Namespace.import) -> import.module_) imports)
+                  files_with_imports))));
+    let local_entries = Hashtbl.create 16 in
+    List.iter
+      (fun (entry : Store.entry) ->
+        let pair = (entry.module_, entry.name) in
+        let is_earlier =
+          match Hashtbl.find_opt local_entries pair with
+          | None -> true
+          | Some (current : Store.entry) -> (
+              match String.compare entry.file_name current.file_name with
+              | 0 -> entry.position < current.position
+              | order -> order < 0)
+        in
+        if is_earlier then Hashtbl.replace local_entries pair entry)
+      (Store.list_entries_by_module_and_name database.store Main
+         ~pairs:
+           (List.sort_uniq compare
+              (List.concat_map
+                 (fun (_, (file : Path.file), _, imports) ->
+                   let module_id = Ids.of_module file.module_ in
+                   List.map
+                     (fun (import : Resolve.Namespace.import) -> (module_id, import.name))
+                     imports)
+                 files_with_imports)));
+    Tracker.run_batch database ?on_bug Check_imports ids
+      ~compute:(fun id recorder ->
+        let file, hides_unused =
+          match Hashtbl.find_opt file_rows id with
+          | Some row -> row
+          | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
+        in
         recorder.note Reads (Selection Unresolved) id "";
         recorder.note Reads (Selection Import_references) id "";
-        List.map (fun import -> Renderer.Import import)
-        @@ Resolve.list_file_diagnostics
-             (Lookups.make_names database recorder)
-             file.module_
-             (List.map Declarations.decode_import (Store.list_imports database.store Main ~file:id))
-             ~used:
-               (if
-                  Store.has_unresolved database.store ~file:id
-                  || Store.has_diagnostic database.store ~stage:(Kind.rank_stage Parse) ~unit:id
-                then None
-                else
-                  Some
-                    (Store.list_names_of_edges_into database.store
-                       ~kind:(Kind.rank_target (Entity Import))
-                       ~id ~markers:references)))
-  in
-  Tracker.report Check_imports id
-    ~is_changed:
-      (Tracker.replace_file_diagnostics database Check_imports ~package:file.module_.package
-         ~file:id diagnostics)
+        let used = if hides_unused then None else Some (Hashtbl.find_all used_by_file id) in
+        let diagnostics =
+          match List.rev (Hashtbl.find_all imports_by_file id) with
+          | [] -> []
+          | imports ->
+              let package = file.module_.package in
+              recorder.note Reads (Lookup Dependencies) (Ids.of_package package) "";
+              let dependencies = List.rev (Hashtbl.find_all dependencies_by_package package) in
+              let module_id = Ids.of_module file.module_ in
+              let checked_imports =
+                List.map
+                  (fun (import : Resolve.Namespace.import) : Resolve.checked_import ->
+                    let target_module_id = Ids.of_module import.module_ in
+                    recorder.note Reads (Lookup Module) target_module_id "";
+                    recorder.note Reads (Lookup Entry) module_id import.name;
+                    {
+                      import;
+                      module_exists = Hashtbl.mem existing_modules target_module_id;
+                      local_entry =
+                        Option.map Declarations.decode_entry
+                          (Hashtbl.find_opt local_entries (module_id, import.name));
+                    })
+                  imports
+              in
+              List.map
+                (fun import -> Renderer.Import import)
+                (Resolve.list_file_diagnostics ~module_:file.module_ ~dependencies ~used
+                   checked_imports)
+        in
+        (file.module_.package, diagnostics))
+      ~commit:(fun results ->
+        List.iter
+          (fun (id, is_changed) -> Tracker.report Check_imports id ~is_changed)
+          (Tracker.replace_file_diagnostics_batch database Check_imports
+             (List.map (fun (id, (package, diagnostics)) -> (package, id, diagnostics)) results)))
+  end
 
 let block compute = try compute () with Tracker.Reads_failed_fact -> (Tracker.Blocked, [])
 
@@ -185,18 +313,6 @@ let run_fact database stage fact (row : Store.definition) ~id compute =
   ignore (Tracker.write database fact ~id (Some outcome));
   Tracker.replace_definition_diagnostics database stage
     ~package:(Declarations.decode_key row.key).module_.package ~definition:id diagnostics
-
-let run_trait_header database (row : Store.definition) =
-  let key = Declarations.decode_key row.key in
-  run_fact database Read_trait_header Facts.trait_header row ~id:row.id (fun recorder ->
-      let definition = (Lookups.make_names database recorder).read_definition key in
-      let resolved =
-        Tracker.read_value database recorder (Facts.resolved Interface).whole key.module_.package
-          ~id:row.id
-      in
-      match Resolve.make_trait_header definition resolved with
-      | Some header -> (Value header, [])
-      | None -> (Blocked, []))
 
 let run_constant_value database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -307,7 +423,17 @@ let run_check_contract database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   run_fact database Check_contract Facts.contract row ~id:row.id (fun recorder ->
       match check_types Infer.check_contract database recorder key with
-      | Value checked, diagnostics -> (Value checked.form, diagnostics)
+      | Value checked, diagnostics ->
+          let type_interface =
+            match checked.form.definition with
+            | Type _ ->
+                Interface.Definition.find_type_interface
+                  (Lookups.make_interface database recorder ~is_checked:true)
+                  key.path
+            | Function _ | Trait _ | Constant _ | Test _ | Law_proof _ | Empty -> None
+          in
+          let mir = Mir.make_contract_part ?type_interface key.path checked.form in
+          (Value { Facts.form = checked.form; mir }, diagnostics)
       | Failed, diagnostics -> (Failed, diagnostics)
       | Blocked, diagnostics -> (Blocked, diagnostics))
 
@@ -322,7 +448,7 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
     Tracker.record database Check_body row.id (fun recorder ->
         block (fun () ->
             let outcome, diagnostics = check_types Infer.check_body database recorder key in
-            (match outcome with
+            match outcome with
             | Value checked ->
                 List.iter
                   (fun used ->
@@ -341,38 +467,18 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
                       in
                       note Instantiates;
                       if grows then note Grows)
-                    (Package_checks.list_instantiations key checked.form)
-            | Failed | Blocked -> ());
-            (outcome, diagnostics)))
+                    (Package_checks.list_instantiations key checked.form);
+                let interface =
+                  (Lookups.make_interface database recorder ~is_checked:true).read_interface key
+                in
+                let mir = Mir.make_body_part ~interface checked.form in
+                (Tracker.Value { Facts.checked; mir }, diagnostics)
+            | Failed -> (Failed, diagnostics)
+            | Blocked -> (Blocked, diagnostics)))
   in
   ignore (Tracker.write database Facts.body ~id:row.id (Some outcome));
   Tracker.replace_definition_diagnostics database Check_body ~package:key.module_.package
     ~definition:row.id diagnostics
-
-let run_build_body_mir (database : Tracker.t) (row : Store.definition) =
-  let key = Declarations.decode_key row.key in
-  run_fact database Build_body_mir Facts.body_mir row ~id:row.id (fun recorder ->
-      match Tracker.read database recorder Facts.body_form key.module_.package ~id:row.id with
-      | Value form ->
-          let interface =
-            (Lookups.make_interface database recorder ~is_checked:true).read_interface key
-          in
-          (Value (Mir.make_body_part ~interface form), [])
-      | Failed | Blocked -> (Blocked, []))
-
-let run_build_contract_mir (database : Tracker.t) (row : Store.definition) =
-  let key = Declarations.decode_key row.key in
-  run_fact database Build_contract_mir Facts.contract_mir row ~id:row.id (fun recorder ->
-      match Tracker.read database recorder Facts.contract.whole key.module_.package ~id:row.id with
-      | Value form ->
-          ( Value
-              (Mir.make_contract_part
-                 ~find_type_interface:
-                   (Interface.Definition.find_type_interface
-                      (Lookups.make_interface database recorder ~is_checked:true))
-                 key.path form),
-            [] )
-      | Failed | Blocked -> (Blocked, []))
 
 let run_check_usage database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -394,13 +500,7 @@ let run_generate_mir (database : Tracker.t) (row : Store.definition) =
         try
           Option.map
             (fun form : _ Tracker.outcome ->
-              Value
-                ( Mir.make_body_part form,
-                  Mir.make_contract_part
-                    ~find_type_interface:
-                      (Interface.Definition.find_type_interface
-                         (Lookups.make_interface database recorder ~is_checked:true))
-                    path form ))
+              Value (Mir.make_body_part form, Mir.make_contract_part path form))
             (Infer.derive_form (Lookups.make_infer database recorder) path)
         with Tracker.Reads_failed_fact -> Some Blocked)
   in
@@ -532,30 +632,26 @@ let replace_placed (database : Tracker.t) stage ~package ~unit placed =
   Tracker.report stage unit
     ~is_changed:(Tracker.replace_placed_diagnostics database stage ~package ~unit placed)
 
-let check_package_unit database stage ~package ~unit check =
+let check_package_unit database stage ~unit check =
   Tracker.record database stage unit (fun recorder ->
-      match Package_checks.run (Lookups.make_package_checks database recorder) package check with
-      | Placed placed ->
-          List.map
-            (fun ({ key; diagnostic } : Package_checks.placed) -> (Ids.of_key key, diagnostic))
-            placed
-      | Dependency_used _ ->
-          Compiler_bug.raise_bug ~stage:"Database"
-            "the check of a definition answered for a dependency"
-      | exception Tracker.Reads_failed_fact -> [])
+      try
+        List.map
+          (fun ({ key; diagnostic } : Package_checks.placed) -> (Ids.of_key key, diagnostic))
+          (Package_checks.run (Lookups.make_package_checks database recorder) check)
+      with Tracker.Reads_failed_fact -> [])
 
 let run_definition_check stage make_check database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   let package = key.module_.package in
   replace_placed database stage ~package ~unit:row.id
-    (check_package_unit database stage ~package ~unit:row.id (make_check key))
+    (check_package_unit database stage ~unit:row.id (make_check key))
 
 let replace_classified (database : Tracker.t) stage classified =
   let placed_by_unit =
     List.map
       (fun ((key : Resolve.Names.key), unit, reported) ->
         let package = key.module_.package in
-        (package, unit, Option.map (check_package_unit database stage ~package ~unit) reported))
+        (package, unit, Option.map (check_package_unit database stage ~unit) reported))
       classified
   in
   List.iter
@@ -1092,12 +1188,6 @@ let definition_stages =
   [
     { stage = Resolve; unit_id = Of_definition; applies = is_written; run = run_resolve };
     {
-      stage = Read_trait_header;
-      unit_id = Of_definition;
-      applies = (fun row -> is_written row && decode_kind row = Trait);
-      run = run_trait_header;
-    };
-    {
       stage = Evaluate_constant;
       unit_id = Of_path;
       applies =
@@ -1141,18 +1231,6 @@ let definition_stages =
       run = run_check_contract;
     };
     { stage = Check_body; unit_id = Of_definition; applies = is_written; run = run_check_body };
-    {
-      stage = Build_body_mir;
-      unit_id = Of_definition;
-      applies = is_written;
-      run = run_build_body_mir;
-    };
-    {
-      stage = Build_contract_mir;
-      unit_id = Of_definition;
-      applies = is_written;
-      run = run_build_contract_mir;
-    };
     {
       stage = Generate_mir;
       unit_id = Of_path;
@@ -1408,22 +1486,7 @@ let run_grant (database : Tracker.t) id =
   in
   ignore (Tracker.write database Facts.grant ~id (Some (Value grant)))
 
-let run_check_dependency (database : Tracker.t) id =
-  let _, package, dependency = read_dependency database id in
-  let is_used =
-    Tracker.record database Check_dependency id (fun recorder ->
-        match
-          Package_checks.run
-            (Lookups.make_package_checks database recorder)
-            package (Dependency dependency)
-        with
-        | Dependency_used is_used -> is_used
-        | Placed _ ->
-            Compiler_bug.raise_bug ~stage:"Database" "the check of a dependency placed a diagnostic")
-  in
-  ignore (Tracker.write database Facts.dependency_use ~id (Some (Value is_used)))
-
-let dependency_stages : Kind.stage list = [ Resolve_grant; Check_dependency ]
+let dependency_stages : Kind.stage list = [ Resolve_grant ]
 
 let forget_dependency database id =
   List.iter (fun stage -> Tracker.forget database stage id) dependency_stages
@@ -1498,13 +1561,12 @@ let locate_entity (stage : Kind.stage) : Store.unit_entity =
   | Lower | Key_tests | Evaluate | Run_test | Render _ -> Item_unit
   | Parse | Check_imports -> File_unit
   | Declare -> Module_unit
-  | Resolve_grant | Check_dependency -> Dependency_unit
+  | Resolve_grant -> Dependency_unit
   | Synthesize | Decide -> Definition_unit
-  | Resolve | Read_trait_header | Evaluate_constant | Elaborate_header | Elaborate
-  | Derive_interface | Compute_type_facts | Check_signature | Check_contract | Check_body
-  | Build_body_mir | Build_contract_mir | Generate_mir | List_calls | Group_recursion | Find_aborts
-  | Check_usage | Check_ownership | Check_sealed | Check_impl | Check_type | Check_instantiation
-  | Check_test | Check_unexported | Prove -> (
+  | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Derive_interface
+  | Compute_type_facts | Check_signature | Check_contract | Check_body | Generate_mir | List_calls
+  | Group_recursion | Find_aborts | Check_usage | Check_ownership | Check_sealed | Check_impl
+  | Check_type | Check_instantiation | Check_test | Check_unexported | Prove -> (
       match (find_recipe stage).unit_id with
       | Of_definition -> Definition_unit
       | Of_path -> Path_unit)
@@ -1574,7 +1636,7 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
   | Parse -> run_each run_parse
   | Declare -> run_each run_declare
   | Resolve_grant -> run_each run_grant
-  | Check_imports -> run_each run_check_imports
+  | Check_imports -> drain_check_imports database ?on_bug stale
   | Compute_type_facts -> if stale <> [] then drain_type_facts database ~guard stale
   | Check_contract ->
       let recipe = find_recipe stage in
@@ -1586,7 +1648,7 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
       List.iter
         (fun (row : Store.definition) ->
           if Store.unmark_stale database.store ~stage:rank ~id:row.id then
-            guard [ row.id ] (fun () -> recipe.run database row))
+            guard [ row.id ] (fun () -> run_check_contract database row))
         (constants @ others)
   | Group_recursion ->
       let recipe = find_recipe stage in
@@ -1612,7 +1674,6 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
           match Store.find_definition database.store Main ~id with
           | Some impl -> run_synthesize database impl
           | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale impl has no row")
-  | Check_dependency -> run_each run_check_dependency
   | Check_instantiation | Check_unexported ->
       let recipe = find_recipe stage in
       let find_unit id =
@@ -1682,7 +1743,7 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
             members;
           List.iter (Hashtbl.remove visiting) member_ids;
           run_units database ?on_bug stage member_ids (fun database id ->
-              recipe.run database (read_first_definition database recipe id));
+              run_find_aborts database (read_first_definition database recipe id));
           let aborts_outside member =
             match
               Tracker.find database Tracker.untracked Facts.aborts_outside_group.whole
@@ -1701,10 +1762,9 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
         end
       in
       List.iter run_after_callees stale
-  | Resolve | Read_trait_header | Evaluate_constant | Elaborate_header | Elaborate
-  | Derive_interface | Check_signature | Check_body | Build_body_mir | Build_contract_mir
-  | Generate_mir | List_calls | Check_usage | Check_ownership | Check_sealed | Check_impl
-  | Check_type | Check_test | Prove ->
+  | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Derive_interface | Check_signature
+  | Check_body | Generate_mir | List_calls | Check_usage | Check_ownership | Check_sealed
+  | Check_impl | Check_type | Check_test | Prove ->
       let recipe = find_recipe stage in
       run_each (fun database id -> recipe.run database (read_first_definition database recipe id)));
   stale <> []

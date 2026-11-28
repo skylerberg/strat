@@ -176,7 +176,7 @@ let list_laws (definition : Core.definition) =
         laws
   | Function _ | Type _ | Constant _ | Test _ | Law_proof _ | Empty -> []
 
-let find_type_clauses ~find_type_interface path (definition : Core.definition) =
+let find_type_clauses ~type_interface path (definition : Core.definition) =
   match definition with
   | Type { invariants; potential; _ } ->
       Option.map
@@ -206,15 +206,15 @@ let find_type_clauses ~find_type_interface path (definition : Core.definition) =
                 invariants;
             potential = Option.map (Builder.of_specification ~entry_locals:[]) potential;
           })
-        (find_type_interface path)
+        type_interface
   | Function _ | Trait _ | Constant _ | Test _ | Law_proof _ | Empty -> None
 
-let make_contract_part ~find_type_interface path (form : Core.t) : contract_part =
+let make_contract_part ?type_interface path (form : Core.t) : contract_part =
   {
     contract = find_contract form.definition;
     defaults = list_defaults form.definition;
     laws = list_laws form.definition;
-    type_clauses = find_type_clauses ~find_type_interface path form.definition;
+    type_clauses = find_type_clauses ~type_interface path form.definition;
   }
 
 let expand = Expansion.expand

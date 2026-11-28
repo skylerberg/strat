@@ -773,18 +773,14 @@ type check =
   | Instantiation of Resolve.Names.key
   | Test of Resolve.Names.key
   | Unexported of Resolve.Names.key * use
-  | Dependency of Path.package
-
-type outcome = Placed of placed list | Dependency_used of bool
 
 let check_definition (lookups : Lookups.t) key check_declaration =
   let names = lookups.interface.names in
-  match check_declaration (names.read_declaration key) with
-  | placed -> Placed placed
-  | exception Interface.Properties.Recursion_limit diagnostic ->
-      Placed [ { key; diagnostic = Catalog.Typing diagnostic } ]
+  try check_declaration (names.read_declaration key)
+  with Interface.Properties.Recursion_limit diagnostic ->
+    [ { key; diagnostic = Catalog.Typing diagnostic } ]
 
-let run (lookups : Lookups.t) package check =
+let run (lookups : Lookups.t) check =
   let list_contained = memoize (list_contained_types lookups) in
   match check with
   | Sealed key -> check_definition lookups key (check_sealed lookups)
@@ -793,4 +789,3 @@ let run (lookups : Lookups.t) package check =
   | Instantiation key -> check_definition lookups key (report_growing_cycle lookups)
   | Test key -> check_definition lookups key (check_test lookups)
   | Unexported (key, use) -> check_definition lookups key (check_unexported lookups use)
-  | Dependency dependency -> Dependency_used (lookups.is_package_used ~by:package dependency)

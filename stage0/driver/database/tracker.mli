@@ -32,6 +32,15 @@ val record_observed :
 val record_group :
   t -> Kind.stage -> int list -> own:Kind.fact list -> (recorder -> 'result) -> 'result
 
+val run_batch :
+  t ->
+  ?on_bug:(Compiler_bug.t -> unit) ->
+  Kind.stage ->
+  int list ->
+  compute:(int -> recorder -> 'result) ->
+  commit:((int * 'result) list -> unit) ->
+  unit
+
 val mark_stale : t -> Kind.stage -> int -> unit
 val mark_readers : t -> Kind.target -> int -> string -> unit
 val mark_readers_of_all : t -> (Kind.target * int * string) list -> unit
@@ -105,6 +114,9 @@ val forget : t -> Kind.stage -> int -> unit
 
 val replace_file_diagnostics :
   t -> Kind.stage -> package:Path.package -> file:int -> Renderer.file_diagnostic list -> bool
+
+val replace_file_diagnostics_batch :
+  t -> Kind.stage -> (Path.package * int * Renderer.file_diagnostic list) list -> (int * bool) list
 
 val replace_placed_diagnostics :
   t -> Kind.stage -> package:Path.package -> unit:int -> (int * Catalog.diagnostic) list -> bool

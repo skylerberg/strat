@@ -5,7 +5,6 @@ type stage =
   | Resolve
   | Resolve_grant
   | Check_imports
-  | Read_trait_header
   | Evaluate_constant
   | Elaborate_header
   | Elaborate
@@ -14,8 +13,6 @@ type stage =
   | Check_signature
   | Check_contract
   | Check_body
-  | Build_body_mir
-  | Build_contract_mir
   | Generate_mir
   | List_calls
   | Group_recursion
@@ -28,7 +25,6 @@ type stage =
   | Check_instantiation
   | Check_test
   | Check_unexported
-  | Check_dependency
   | Prove
   | Lower
   | Key_tests
@@ -45,7 +41,6 @@ let stages =
     Resolve;
     Resolve_grant;
     Check_imports;
-    Read_trait_header;
     Evaluate_constant;
     Elaborate_header;
     Elaborate;
@@ -54,8 +49,6 @@ let stages =
     Check_signature;
     Check_contract;
     Check_body;
-    Build_body_mir;
-    Build_contract_mir;
     Generate_mir;
     List_calls;
     Group_recursion;
@@ -68,7 +61,6 @@ let stages =
     Check_instantiation;
     Check_test;
     Check_unexported;
-    Check_dependency;
     Prove;
     Lower;
     Key_tests;
@@ -119,7 +111,6 @@ type fact =
   | May_abort
   | Usage_check
   | Ownership
-  | Dependency_use
   | Proof
   | Lowered
   | Test_key
@@ -159,7 +150,6 @@ let facts =
     May_abort;
     Usage_check;
     Ownership;
-    Dependency_use;
     Proof;
     Lowered;
     Test_key;
@@ -220,10 +210,10 @@ let lookups =
   ]
 
 type entity = Definition | Import | Package | Item
-type selection = Unresolved | Import_references | Package_references
+type selection = Unresolved | Import_references
 
 let entities = [ Definition; Import; Package; Item ]
-let selections = [ Unresolved; Import_references; Package_references ]
+let selections = [ Unresolved; Import_references ]
 
 type target = Fact of fact | Lookup of lookup | Entity of entity | Selection of selection
 
@@ -259,7 +249,6 @@ let show_stage = function
   | Resolve -> "resolved names"
   | Resolve_grant -> "grant"
   | Check_imports -> "import check"
-  | Read_trait_header -> "trait header"
   | Evaluate_constant -> "value"
   | Elaborate_header -> "header"
   | Elaborate -> "interface"
@@ -268,16 +257,13 @@ let show_stage = function
   | Check_signature -> "signature check"
   | Check_contract -> "contract"
   | Check_body -> "checked body"
-  | Build_body_mir -> "MIR of the body"
-  | Build_contract_mir -> "MIR of the contract"
   | Generate_mir -> "generated MIR"
   | List_calls -> "call edges"
   | Group_recursion -> "recursion group"
   | Find_aborts -> "abort sites"
   | Check_usage -> "usage check"
   | Check_ownership -> "ownership check"
-  | Check_sealed | Check_impl | Check_type | Check_instantiation | Check_test | Check_unexported
-  | Check_dependency ->
+  | Check_sealed | Check_impl | Check_type | Check_instantiation | Check_test | Check_unexported ->
       "package check"
   | Prove -> "proof"
   | Lower -> "lowered code"
@@ -313,7 +299,6 @@ let show_fact = function
   | Aborts_outside_group | May_abort -> "abort sites"
   | Usage_check -> "usage check"
   | Ownership -> "ownership check"
-  | Dependency_use -> "package check"
   | Proof -> "proof"
   | Lowered -> "lowered code"
   | Test_key -> "test key"
@@ -351,8 +336,8 @@ let is_signature = function
       true
   | Resolved _ | Grant | Body_form | Body_tables | Capability_uses | Ownership_modes | Body_mir
   | Generated_mir | Callees | Size_changes | Recursion_group | Proof_group | Termination
-  | Aborts_outside_group | May_abort | Usage_check | Ownership | Dependency_use | Proof | Lowered
-  | Test_key | Evaluation | Test_run | Unit _ ->
+  | Aborts_outside_group | May_abort | Usage_check | Ownership | Proof | Lowered | Test_key
+  | Evaluation | Test_run | Unit _ ->
       false
 
 let list_read_targets = function
@@ -362,8 +347,7 @@ let list_read_targets = function
     | Type_facts | Checked_interface | Contract | Body_form | Body_tables | Capability_uses
     | Ownership_modes | Body_mir | Contract_mir | Generated_mir | Callees | Size_changes
     | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort | Usage_check
-    | Ownership | Dependency_use | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ) as
-    fact ->
+    | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ) as fact ->
       [ fact ]
 
 let lookups_of_definition = [ Imports; Declaration; Tree; Text; Place; Container; Contained ]

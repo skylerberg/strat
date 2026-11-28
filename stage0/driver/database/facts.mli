@@ -10,14 +10,21 @@ val checked_elaborated : Interface.Environment.elaborated_interface Tracker.view
 val derived_interface : Types.impl_interface Tracker.fact
 val type_facts : Interface.Environment.type_facts Tracker.fact
 val signature_check : unit Tracker.fact
-val contract : Core.t Tracker.fact
-val body : Infer.checked Tracker.fact
-val body_form : Core.t Tracker.view
+
+type contract = { form : Core.t; mir : Mir.contract_part }
+
+val contract : contract Tracker.fact
+val contract_form : Core.t Tracker.view
+val contract_mir : Mir.contract_part Tracker.view
+
+type checked_body = { checked : Infer.checked; mir : Mir.body_part }
+
+val body : checked_body Tracker.fact
+val checked_body : Infer.checked Tracker.view
+val body_mir : Mir.body_part Tracker.view
 val body_tables : Infer.tables Tracker.view
 val capability_uses : Types.capability_set Tracker.view
 val ownership_modes : ((Syntax.id * Language.Mode.t) list * Core.mode_keyword list) Tracker.view
-val body_mir : Mir.body_part Tracker.fact
-val contract_mir : Mir.contract_part Tracker.fact
 val generated_mir : (Mir.body_part * Mir.contract_part) Tracker.fact
 
 type call_node = { callees : Path.t list; size_changes : Mir.Size_change.summary }
@@ -32,7 +39,6 @@ val aborts_outside_group : bool Tracker.fact
 val may_abort : bool Tracker.fact
 val usage_check : unit Tracker.fact
 val ownership : (Core.id list * Core.id list) list Tracker.fact
-val dependency_use : bool Tracker.fact
 val proof : Prover.proof Tracker.fact
 val lowered : (Lowering.lowered, Lowering.unbuildable) result Tracker.fact
 val test_key : (string, Lowering.unbuildable) result Tracker.fact
