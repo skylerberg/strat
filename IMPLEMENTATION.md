@@ -758,8 +758,8 @@ develop as well as make it easier to bootstrap the compiler in parts.
   assumed valid. A type that holds itself, as a tree does, has the
   predicate even without invariants, since its constructor axioms state the
   ranges of every part. A valid tree has valid children, which an
-  induction over the tree's size needs: for a part of the type itself, or
-  of a type whose predicate is stated with it, the selector axiom states
+  induction over the tree's size needs: for a recursive part whose type
+  reaches back to the enclosing type, the selector axiom states
   the part's predicate, triggered by that predicate alone, as Dafny's `$Is`
   axiom of a datatype's field is, and the constructor axiom implies it.
   The constructor axiom of such a constructor is an implication, not an
