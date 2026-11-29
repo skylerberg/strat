@@ -248,6 +248,7 @@ let replace_fact store fact ~id cells =
 let remove_fact store fact ~id = Sql.run store.sql fact.remove_text (Integer id :: fact.fixed)
 
 type diagnostic = {
+  package : string;
   definition : int option;
   file : int option;
   is_error : bool;
@@ -255,7 +256,7 @@ type diagnostic = {
   detail : string;
 }
 
-type unit_diagnostics = { unit : int; package : string; diagnostics : diagnostic list }
+type unit_diagnostics = { unit : int; diagnostics : diagnostic list }
 
 let encode_optional = function Some value -> Integer value | None -> Null
 
@@ -309,8 +310,7 @@ let replace_diagnostics store ~stage (units : unit_diagnostics list) =
               changed_units := item.unit :: !changed_units;
               List.iteri
                 (fun position diagnostic ->
-                  rows_to_insert :=
-                    (item.unit, position, item.package, diagnostic) :: !rows_to_insert)
+                  rows_to_insert := (item.unit, position, diagnostic) :: !rows_to_insert)
                 item.diagnostics
             end;
             (item.unit, is_changed))
@@ -323,7 +323,7 @@ let replace_diagnostics store ~stage (units : unit_diagnostics list) =
            json_each(?2))"
           [ Integer stage; Text (encode_integers changed_units) ];
         List.iter
-          (fun (unit, position, package, (diagnostic : diagnostic)) ->
+          (fun (unit, position, (diagnostic : diagnostic)) ->
             Sql.run store.sql
               "INSERT INTO main.diagnostic (stage, unit, position, package, definition, file, \
                severity, code, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
@@ -331,7 +331,7 @@ let replace_diagnostics store ~stage (units : unit_diagnostics list) =
                 Integer stage;
                 Integer unit;
                 Integer position;
-                Text package;
+                Text diagnostic.package;
                 encode_optional diagnostic.definition;
                 encode_optional diagnostic.file;
                 Text (if diagnostic.is_error then "error" else "warning");
@@ -934,11 +934,11 @@ let list_file_diagnostics store schema ~file ~test_kind =
         detail = Sql.read_blob row 7;
       })
 
-let has_error store ~package ~last_stage ~hidden_stage =
+let has_error store ~package ~hidden_stage =
   Sql.has_row store.sql
-    "SELECT 1 FROM main.diagnostic WHERE package = ?1 AND severity = 'error' AND stage <= ?2 AND \
-     stage IS NOT ?3 LIMIT 1"
-    [ Text package; Integer last_stage; encode_optional hidden_stage ]
+    "SELECT 1 FROM main.diagnostic WHERE package = ?1 AND severity = 'error' AND stage IS NOT ?2 \
+     LIMIT 1"
+    [ Text package; encode_optional hidden_stage ]
 
 type scope = Everything | Packages of string list | Files of int list
 
