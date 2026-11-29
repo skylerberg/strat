@@ -50,21 +50,19 @@ val eval_contract_requirements :
   Callee.definition ->
   Contracts.contract ->
   (int * Logic.term) list ->
-  Logic.term
+  unit
 
 val assume_contract_ensures :
   Vc.builder ->
   Spec.runner ->
   Callee.definition ->
   Contracts.contract ->
-  is_spec:bool ->
   spec_binders:(Logic.symbol * Logic.sort * Logic.term) list ->
   entries:(int * Logic.term) list ->
   exits:(int * Logic.term) list ->
   result:Logic.term option ->
   ?final_result:Logic.term ->
   ?logic_applied:Logic.symbol * Logic.term ->
-  required:Logic.term ->
   ?predicate:(Mir.formula -> bool) ->
   unit ->
   Logic.term option

@@ -13,6 +13,7 @@ val apply_lend :
   Store.t * Logic.term
 
 val finish_lends : Vc.builder -> Places.context -> Store.t -> Store.active_lend list -> Store.t
+val lower_dead_locals : Vc.builder -> Places.context -> Store.t -> Mir.local list -> Store.t
 val eval_yielded : Vc.builder -> Places.context -> Store.t -> Mir.yielded -> Logic.term
 
 val write_yielded :

@@ -162,18 +162,21 @@ and compute_parts_potential (env : Env.t) (symbols : Symbols.t) ~seen declared t
       else total)
     Costs.zero fields
 
-let axioms_for_potential_measure (element : Types.ty) : Logic.term list =
+let axioms_for_potential_measure (env : Env.t) (symbols : Symbols.t) (element : Types.ty) :
+    Logic.term list =
   let element = Types.erase_views element in
   let term = make_potential_measure element in
   let each = Symbols.make_variable "potential.element" in
   let elem_sort = Encoding.sort_of element in
   let apply_sym = Logic.Symbol.Apply [ elem_sort; Logic.Int ] in
+  let potential_value =
+    try compute_potential env symbols element (Logic.Symbol each)
+    with Env.Unsupported _ -> make_held_potential element (Logic.Symbol each)
+  in
   [
     Logic.forall
       ( [ (each, elem_sort) ],
-        Logic.equal
-          (Logic.Apply (apply_sym, [ term; Logic.Symbol each ]))
-          (make_held_potential element (Logic.Symbol each)) );
+        Logic.equal (Logic.Apply (apply_sym, [ term; Logic.Symbol each ])) potential_value );
   ]
 
 let axioms_for_potential (env : Env.t) (symbols : Symbols.t) ~eval_formula (declared : Types.ty)

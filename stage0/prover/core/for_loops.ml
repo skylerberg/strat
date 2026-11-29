@@ -78,16 +78,19 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
                 if spent = Costs.zero then Costs.zero
                 else Charges.declare_unknown_amount vc symbols counter)
   in
+  let iter_assumptions = Vc.collect_assumptions iter_vc in
   Vc.emit_assumes vc
     (Loops.lift_bound_assumptions idx_var ~in_bounds
        ~nonempty:(Logic.less (Logic.int 0) total_count)
-       (Vc.collect_assumptions iter_vc));
+       iter_assumptions);
   let result_term =
     match quantifier with
     | Language.Quantifier.Forall ->
         Logic.forall ([ (idx_var, Logic.Int) ], Logic.( ==> ) in_bounds holds)
     | Exists -> Logic.Exists ([ (idx_var, Logic.Int) ], Logic.( &&& ) in_bounds holds)
   in
+  let scoped_facts = List.filter (fun fact -> Logic.mentions [ idx_var ] fact) iter_assumptions in
+  if scoped_facts <> [] then Vc.emit_note vc (Quantifier_facts (result_term, scoped_facts));
   Places.continue_with (Store.bind after_count decides_key decides_ty result_term)
 
 let split_at_lend lent statements =
@@ -156,7 +159,6 @@ let build_range_prefix_facts ~lower_statements builder (ctx : Places.context)
                   Option.fold ~none:lifted
                     ~some:(fun lent_term ->
                       Logic.forall
-                        ~trigger:[ Sequences.make_at frame.visited_elem_ty frame.head_visited pos ]
                         ( [ (pos_var, Logic.Int) ],
                           Logic.( ==> ) pos_in_bounds
                             (Logic.equal

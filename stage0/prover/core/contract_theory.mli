@@ -1,4 +1,6 @@
-val axioms_for_limited_link : Logic.symbol -> Logic.symbol -> Logic.sort list -> Logic.term
+val axioms_for_limited_link :
+  fn_symbol:Logic.symbol -> limited_symbol:Logic.symbol -> Logic.sort list -> Logic.term
+
 val needs_can_call : Env.t -> Callee.definition -> Contracts.contract -> bool
 
 val axioms_for_contract :

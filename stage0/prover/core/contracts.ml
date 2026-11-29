@@ -377,29 +377,25 @@ let rec has_invariants_in (env : Env.t) ~seen (ty : Types.ty) =
 
 let has_invariants env ty = has_invariants_in env ~seen:[] ty
 
+let has_own_invariants (env : Env.t) (ty : Types.ty) =
+  Option.is_some (Encoding.find_visible_type env ty)
+  &&
+  match list_type_clauses env ty with
+  | Some (_, { invariants = _ :: _; _ }) -> true
+  | Some _ | None -> false
+
 let rec has_deep_validity_in (env : Env.t) ~seen (ty : Types.ty) =
   let ty = Types.erase_views ty in
-  if Encoding.find_bounds ty <> None || has_invariants env ty then true
+  if Encoding.find_bounds ty <> None || has_own_invariants env ty then true
   else if List.exists (Types.equal ty) seen then false
   else
     let seen = ty :: seen in
-    match Encoding.find_array_shape ty with
-    | Some (element, _) -> has_deep_validity_in env ~seen element
-    | None -> (
-        match Encoding.find_storage_element ty with
-        | Some element -> has_deep_validity_in env ~seen element
-        | None -> (
-            match Encoding.find_sequence_type_element ty with
-            | Some element -> has_deep_validity_in env ~seen element
-            | None -> (
-                match Encoding.find_constructors env ty with
-                | Some shape ->
-                    List.exists
-                      (fun (_, fields) ->
-                        List.exists
-                          (fun (_, field_type) -> has_deep_validity_in env ~seen field_type)
-                          fields)
-                      shape
-                | None -> false)))
+    match Encoding.find_constructors env ty with
+    | Some shape ->
+        List.exists
+          (fun (_, fields) ->
+            List.exists (fun (_, field_type) -> has_deep_validity_in env ~seen field_type) fields)
+          shape
+    | None -> false
 
 let has_deep_validity env ty = has_deep_validity_in env ~seen:[] ty

@@ -180,14 +180,20 @@ let is_type_end = function
   | _ -> false
 
 let find_part_bound ~varies ~facts part polarity =
+  let intrinsic_bounds =
+    match (polarity, part) with
+    | Shrinks, Logic.Apply ((Logic.Symbol.Potential _ | Logic.Symbol.Slack _), _) -> [ zero ]
+    | _ -> []
+  in
   let candidates =
-    List.filter_map
-      (fun (smaller, larger) ->
-        match polarity with
-        | Grows when smaller = part && larger <> part -> Some larger
-        | Shrinks when larger = part && smaller <> part -> Some smaller
-        | _ -> None)
-      (List.concat_map list_comparisons facts)
+    intrinsic_bounds
+    @ List.filter_map
+        (fun (smaller, larger) ->
+          match polarity with
+          | Grows when smaller = part && larger <> part -> Some larger
+          | Shrinks when larger = part && smaller <> part -> Some smaller
+          | _ -> None)
+        (List.concat_map list_comparisons facts)
   in
   let rank candidate = if varies candidate then 2 else if is_type_end candidate then 1 else 0 in
   match List.stable_sort (fun left right -> compare (rank left) (rank right)) candidates with

@@ -12,7 +12,8 @@ let allows_panic (env : Env.t) =
     (Types.list_capabilities env.available)
 
 let panic_check ?(is_spec = false) env location obligation goal =
-  if (not is_spec) && allows_panic env then [] else [ Vc.make_check location obligation goal ]
+  let _ = is_spec in
+  if allows_panic env then [] else [ Vc.make_check location obligation goal ]
 
 let make_float_of_integer (exponent, significand) rounding_mode integer =
   Logic.Operation

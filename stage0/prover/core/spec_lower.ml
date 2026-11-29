@@ -53,7 +53,8 @@ let lift_quantified_assumptions binder sort domain match_term match_assumes body
     else
       match assumption with
       | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) ->
-          let trigger = [ Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args) ] in
+          let fn_term = Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args) in
+          let trigger = if Logic.is_matchable fn_term then [ fn_term ] else [] in
           Some (Logic.forall ~trigger ([ (binder, sort) ], Logic.( ==> ) cond assumption))
       | Logic.Operation (Implies, [ _; conclusion ]) when not (Logic.mentions [ binder ] conclusion)
         ->
@@ -106,6 +107,13 @@ let eval_quantifier vc (ctx : Places.context) (store : Store.t) ~quantifier ~par
     | Forall -> Logic.forall ([ (binder, sort) ], body_term)
     | Exists -> Logic.Exists ([ (binder, sort) ], body_term)
   in
+  let scoped_facts =
+    List.filter
+      (fun fact -> Logic.mentions [ binder ] fact)
+      (match_ev.assumptions
+      @ List.map (fun fact -> Logic.( ==> ) match_ev.term fact) body_ev.assumptions)
+  in
+  if scoped_facts <> [] then Vc.emit_note vc (Quantifier_facts (formula, scoped_facts));
   Vc.emit_notes vc (extra_prefix_ev.notes @ match_ev.notes @ body_ev.notes);
   Vc.emit_asserts vc
     (extra_prefix_ev.checks
@@ -188,235 +196,57 @@ let lower_spec_for_quantifier ~lower_statements ~lower_block vc (ctx : Places.co
   in
   Places.continue_with (Store.bind store decides_key Types.bool formula)
 
-let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_body : Mir.body)
-    ~captures ~result_type =
-  let env = ctx.runner.env and symbols = ctx.runner.symbols in
-  let start_mark = Symbols.mark symbols in
-  let param_binders =
-    List.mapi
-      (fun index param_local ->
-        let ty =
-          Encoding.substitute_type env ctx.substitution lambda_body.locals.(param_local).type_
-        in
-        ( param_local,
-          ty,
-          Symbols.fresh_name symbols "lam.arg",
-          Symbols.make_variable "lam.arg" ~numbers:[ index ],
-          Encoding.sort_of ty ))
-      lambda_body.parameters
-  in
-  let lam_store =
-    List.fold_left
-      (fun store (cap_local, cap_ty, cap_term) ->
-        Store.bind store (Locals.Core_local cap_local) cap_ty cap_term)
-      Store.empty captures
-    |> fun base ->
-    List.fold_left
-      (fun store (param_local, ty, sym, _, _) ->
-        Store.bind store (Locals.make_key lambda_body.locals param_local) ty (Logic.Symbol sym))
-      base param_binders
-  in
-  let out_sort =
-    match result_type with
-    | Types.Function { output; _ } -> Encoding.sort_of output
-    | _ -> Encoding.sort_of result_type
-  in
-  let own_syms = List.map (fun (_, _, sym, _, _) -> sym) param_binders in
-  let returned = ref None in
-  let lam_ctx : Places.context =
-    {
-      ctx with
-      is_ghost = true;
-      bound_vars = own_syms @ ctx.bound_vars;
-      spec =
-        Some
-          {
-            (empty_spec_state out_sort) with
-            binders =
-              List.map
-                (fun (_, ty, sym, _, sort) ->
-                  (sym, sort, Validity_theory.make_valid_term env ty (Logic.Symbol sym)))
-                param_binders;
-          };
-      charges = None;
-      termination = None;
-      infos = lambda_body.locals;
-      provided_mut = [];
-      path = [];
-      exits =
-        {
-          Places.no_exits with
-          on_return = (fun _ _ _ value _ -> Option.iter (fun term -> returned := Some term) value);
-        };
-    }
-  in
-  let body_vc, _ =
-    Vc.build (fun builder -> lower_statements builder lam_ctx lam_store lambda_body.code.statements)
-  in
-  match !returned with
-  | None -> Env.raise_unsupported Whole_definition Unreadable_function_value
-  | Some body_term ->
-      let ev = Vc.flatten_to_evaluated body_vc body_term in
-      let has_fresh_body_symbol term =
-        let has_fresh = ref false in
-        Logic.iter_subterms
-          (fun ~bound -> function
-            | Logic.Symbol (Logic.Symbol.Variable { numbers = [ id ]; _ } as sym)
-              when id > start_mark
-                   && (not (List.mem sym own_syms))
-                   && not (List.mem_assoc sym bound) ->
-                has_fresh := true
-            | Logic.Symbol (Logic.Symbol.Lambda { definition; _ })
-              when Symbols.mentions_fresh_since start_mark definition ->
-                has_fresh := true
-            | _ -> ())
-          term;
-        !has_fresh
-      in
-      if has_fresh_body_symbol body_term || Logic.mentions ctx.bound_vars body_term then
-        Env.raise_unsupported Whole_definition Unreadable_function_value;
-      let rename_pairs =
-        List.map (fun (_, _, sym, canon, _) -> (sym, Logic.Symbol canon)) param_binders
-      in
-      let canonical_def = Logic.substitute rename_pairs body_term in
-      let sorts = List.map (fun (_, _, _, _, sort) -> sort) param_binders @ [ out_sort ] in
-      let lam_sym = Logic.Symbol.Lambda { sorts; definition = canonical_def } in
-      let mentioned_binders =
-        match ctx.spec with
-        | Some spec ->
-            List.rev
-              (List.filter
-                 (fun (binder_sym, _, _) -> Logic.mentions [ binder_sym ] canonical_def)
-                 spec.binders)
-        | None -> []
-      in
-      let lam_val =
-        match mentioned_binders with
-        | [] ->
-            Symbols.declare symbols (Logic.Constant (lam_sym, Encoding.sort_of result_type));
-            Logic.Symbol lam_sym
-        | binders ->
-            let binder_sorts = List.map (fun (_, sort, _) -> sort) binders in
-            let binder_terms = List.map (fun (sym, _, _) -> Logic.Symbol sym) binders in
-            Symbols.declare symbols
-              (Logic.Function (lam_sym, binder_sorts, Encoding.sort_of result_type));
-            Logic.Apply (lam_sym, binder_terms)
-      in
-      let def_vc =
-        Vc.build_block (fun builder ->
-            Vc.emit_notes builder ev.notes;
-            List.iter
-              (fun fact ->
-                if (not (has_fresh_body_symbol fact)) && not (Logic.mentions own_syms fact) then
-                  Vc.emit_assume builder fact)
-              ev.assumptions;
-            let binders = List.map (fun (_, _, sym, _, sort) -> (sym, sort)) param_binders in
-            let applied =
-              Logic.Apply
-                ( Logic.Symbol.Apply sorts,
-                  lam_val :: List.map (fun (sym, _) -> Logic.Symbol sym) binders )
-            in
-            Vc.emit_assume builder
-              (Logic.forall ~trigger:[ applied ] (binders, Logic.equal applied body_term));
-            match result_type with
-            | Types.Function fn_type ->
-                Callbacks.emit_logic_link builder symbols fn_type result_type lam_val
-            | _ -> ())
-      in
-      (lam_val, def_vc)
-
-let lower_lambda_assign ~lower_statements vc (ctx : Places.context) (store : Store.t) ~target
-    ~body_index ~captures ~is_argument ~origin =
-  let env = ctx.runner.env and symbols = ctx.runner.symbols in
-  let is_spec = Option.is_some ctx.spec in
-  let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
-  let eval_captures =
-    List.map
-      (fun (cap : Mir.capture) ->
-        let term = Places.read_place vc ctx store cap.place in
-        let ty = Encoding.substitute_type env ctx.substitution cap.type_ in
-        (cap.local, ty, term, Store.is_known_valid store ty term))
-      captures
-  in
-  let canonical =
-    if body_index < Array.length ctx.lambdas then
-      let lambda_body = ctx.lambdas.(body_index) in
-      match result_type with
-      | Types.Function { uses; inputs; _ }
-        when lambda_body.is_functional && uses = Types.no_capabilities
-             && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) inputs -> (
-          try
-            let cap_vals = List.map (fun (local, ty, term, _) -> (local, ty, term)) eval_captures in
-            let candidate, def_vc =
-              build_canonical_lambda ~lower_statements ctx ~lambda_body ~captures:cap_vals
-                ~result_type
-            in
-            if
-              (not is_spec) && store.costs.spent <> []
-              && (Option.is_some (Store.find_callable store candidate)
-                 || List.exists
-                      (fun metric ->
-                        Option.is_some (Charges.find_lambda_cost ctx.lambda_costs candidate metric))
-                      [ Language.Metric.Time; Allocations; Allocated_bytes ])
-            then None
-            else (
-              Vc.emit_block vc def_vc;
-              Some candidate)
-          with Env.Unsupported _ -> None)
-      | _ -> None
-    else None
-  in
-  let lam_term =
-    Option.value canonical
-      ~default:(Logic.Symbol (Symbols.fresh symbols "lambda" (Encoding.sort_of result_type)))
-  in
-  let store = Places.write_place vc ctx store target lam_term in
-  let store =
-    Store.record_callable store lam_term
-      (Lambda_body { body = body_index; captures = eval_captures; type_ = result_type })
-  in
-  if is_spec && Option.is_none canonical then
-    Lambdas.generalize_spec_lambda ~lower_statements vc ctx store ~body_index
-      ~captures:eval_captures ~lam_ty:result_type ~lam_term
-  else if (not is_spec) && not is_argument then
-    Lambdas.verify_lambda ~lower_statements vc ctx store ~body_index ~captures:eval_captures
-      ~lam_ty:result_type ~lam_term ~cb_opt:None ~lam_origin:origin;
-  Places.continue_with store
-
 let lower_ghost_assert vc (ctx : Places.context) (store : Store.t) ~location
     ~(condition : Mir.formula) ~by_bit_vector =
-  let ev =
-    Spec.eval
-      (Store.to_spec_context ctx.runner ~source:ctx.source ~substitution:ctx.substitution
-         ~holds_when:condition.holds_when store)
-      condition
+  let in_axiom = match ctx.spec with Some spec -> spec.in_axiom | None -> false in
+  let base_ctx =
+    Store.to_spec_context ctx.runner ~source:ctx.source ~substitution:ctx.substitution
+      ~holds_when:condition.holds_when store
   in
-  Vc.emit_evaluated vc ev;
-  if by_bit_vector then
-    let named =
-      List.filter_map
-        (fun parameter ->
-          match condition.locals.(parameter) with
-          | { kind = Source { local; _ }; type_; _ } -> Some (local, type_)
-          | { kind = Temporary | Lent _; _ } -> None)
-        condition.parameters
-    in
-    emit_bit_vector_check vc ctx ~location ~origin:condition.origin ~holds_when:condition.holds_when
-      ~named (fun builder iso_store ->
-        let iso_ev =
-          Spec.eval
-            (Store.to_spec_context ctx.runner ~source:ctx.source ~substitution:ctx.substitution
-               ~holds_when:condition.holds_when iso_store)
-            condition
-        in
-        Vc.emit_assumes builder iso_ev.assumptions;
-        Vc.emit_notes builder iso_ev.notes;
-        iso_ev.term)
-  else if not (is_test ctx.runner.env) then
-    Vc.emit_assert vc
-      (Vc.make_check ~holds_when:condition.holds_when location
-         (Assertion_may_fail { clause = Env.quote ctx.source condition.origin })
-         ev.term);
+  let spec_ctx =
+    match ctx.spec with
+    | Some spec ->
+        {
+          base_ctx with
+          result = spec.result;
+          final_result = spec.final_result;
+          binders = spec.binders;
+          evaluating_requires = spec.evaluating_requires;
+          limiting = spec.limiting;
+        }
+    | None -> base_ctx
+  in
+  let ev = ctx.runner.eval_spec ~in_axiom spec_ctx condition in
+  if in_axiom then (
+    Vc.emit_notes vc ev.notes;
+    Vc.emit_assumes vc ev.assumptions)
+  else (
+    Vc.emit_evaluated vc ev;
+    if by_bit_vector then
+      let named =
+        List.filter_map
+          (fun parameter ->
+            match condition.locals.(parameter) with
+            | { kind = Source { local; _ }; type_; _ } -> Some (local, type_)
+            | { kind = Temporary | Lent _; _ } -> None)
+          condition.parameters
+      in
+      emit_bit_vector_check vc ctx ~location ~origin:condition.origin
+        ~holds_when:condition.holds_when ~named (fun builder iso_store ->
+          let iso_ev =
+            Spec.eval
+              (Store.to_spec_context ctx.runner ~source:ctx.source ~substitution:ctx.substitution
+                 ~holds_when:condition.holds_when iso_store)
+              condition
+          in
+          Vc.emit_assumes builder iso_ev.assumptions;
+          Vc.emit_notes builder iso_ev.notes;
+          iso_ev.term)
+    else if not (is_test ctx.runner.env) then
+      Vc.emit_assert vc
+        (Vc.make_check ~holds_when:condition.holds_when location
+           (Assertion_may_fail { clause = Env.quote ctx.source condition.origin })
+           ev.term));
   Vc.emit_assume vc ev.term;
   Places.continue_with store
 
@@ -466,7 +296,7 @@ let lower_proof ~lower_statements vc (ctx : Places.context) (store : Store.t) (m
           }
         in
         let out : Places.outcome =
-          lower_statements inner proof_ctx store mir.body.code.statements
+          lower_statements inner proof_ctx (Store.strip_mir_locals store) mir.body.code.statements
         in
         Option.iter
           (fun _ -> reached_return := Logic.Boolean true :: !reached_return)
@@ -502,7 +332,7 @@ let lower_evaluated_assert ~lower_statements vc (ctx : Places.context) (store : 
         };
     }
   in
-  ignore (lower_statements vc ghost_ctx store code.body.code.statements);
+  ignore (lower_statements vc ghost_ctx (Store.strip_mir_locals store) code.body.code.statements);
   let holds = Option.value !holds_ref ~default:(Logic.Symbol eval_sym) in
   Vc.emit_assume vc (Logic.equal (Logic.Symbol eval_sym) holds);
   let obligation : Catalog.Prover.obligation =

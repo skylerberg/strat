@@ -200,7 +200,7 @@ let start_loop ?holds_parts (ctx : Places.context) ~cost_store ~entry_store ~(lo
               let changed = Frame_analysis.build_changed_parts ctx cost_store modified_parts in
               let holds =
                 Frame_analysis.build_changed_parts ctx cost_store
-                  (List.map (fun (key, _) -> (key, [])) holds_parts)
+                  (List.sort_uniq compare (List.map (fun (key, _) -> (key, [])) holds_parts))
               in
               Some
                 ( tracker,

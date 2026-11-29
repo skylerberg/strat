@@ -35,12 +35,10 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
       Calls.register_trait_laws vc definition;
       let store = Calls.check_argument_invariants vc runner store ~location values in
       let entries = Calls.entries_of values in
-      let required =
-        Calls.eval_contract_requirements vc runner ~location ~callee_path:definition.path
-          ~evaluating_requires:[] ~spec_binders:[]
-          ~filter_capability:(fun _ -> false)
-          definition contract entries
-      in
+      Calls.eval_contract_requirements vc runner ~location ~callee_path:definition.path
+        ~evaluating_requires:[] ~spec_binders:[]
+        ~filter_capability:(fun _ -> false)
+        definition contract entries;
       let store, pending_lend, written =
         Calls.havoc_mut vc ctx store values
           ~list_modified:(Contracts.list_modified_parts env definition.path)
@@ -48,8 +46,8 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
       let lent_term = Logic.Symbol (Symbols.fresh symbols "lent" (Encoding.sort_of part_type)) in
       Vc.emit_assume vc (Validity_theory.make_valid_term env part_type lent_term);
       ignore
-        (Calls.assume_contract_ensures vc runner definition contract ~is_spec:false ~spec_binders:[]
-           ~entries ~exits:(Calls.exits_of entries written) ~result:(Some lent_term) ~required
+        (Calls.assume_contract_ensures vc runner definition contract ~spec_binders:[] ~entries
+           ~exits:(Calls.exits_of entries written) ~result:(Some lent_term)
            ~predicate:Spec.holds_where_lent ());
       let store = Places.finalize_write vc store pending_lend in
       let store =
@@ -127,9 +125,9 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
           in
           let exits = Calls.exits_of entries lender_written in
           ignore
-            (Calls.assume_contract_ensures vc runner definition contract ~is_spec:false
-               ~spec_binders:[] ~entries ~exits ~result:(Some lent_term) ~final_result:final_val
-               ~required:(Logic.Boolean true) ~predicate:Spec.holds_at_lend_end ());
+            (Calls.assume_contract_ensures vc runner definition contract ~spec_binders:[] ~entries
+               ~exits ~result:(Some lent_term) ~final_result:final_val
+               ~predicate:Spec.holds_at_lend_end ());
           let store = Places.finalize_write vc store pending_end in
           Calls.spend_contract_call vc ctx store callee passed_args ~origin ~definition ~contract
             ~entries ~exits ~changed:exits ~result:lent_term ~result_type:declared_part_type
@@ -137,6 +135,41 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
 
 let finish_lends vc (ctx : Places.context) (store : Store.t) (lends : Store.active_lend list) =
   List.fold_left (finish_one_lend vc ctx) store lends
+
+let lower_dead_locals vc (ctx : Places.context) (store : Store.t) (locals : Mir.local list) =
+  let env = ctx.runner.env in
+  let store =
+    if ctx.is_ghost then store
+    else
+      List.fold_left
+        (fun store local ->
+          if Store.is_changed store local then
+            let info = ctx.infos.(local) in
+            let moment : Catalog.Prover.invariant_moment option =
+              match info.kind with
+              | Temporary -> Some Built_here
+              | Source { is_var = true; local = core_local; _ } ->
+                  Some
+                    (At_scope_end
+                       (match Mir.find_local_name core_local with
+                       | Some name -> Named name
+                       | None -> Compiler_local))
+              | Source { is_var = false; _ } | Lent _ -> None
+            in
+            match (moment, Locals.find_opt (Locals.make_key ctx.infos local) store.locals) with
+            | Some moment, Some term ->
+                let ty = Encoding.substitute_type env ctx.substitution info.type_ in
+                Calls.assert_type_invariant ~deep:true vc ctx.runner store
+                  ~location:(Env.locate env ctx.source info.origin)
+                  ~moment ty term
+            | _ -> store
+          else store)
+        store locals
+  in
+  let keys = List.map (Locals.make_key ctx.infos) locals in
+  let popped, store = Store.pop_lends_for_locals store keys in
+  let store = finish_lends vc ctx store popped in
+  Store.remove_locals store keys
 
 let rec eval_yielded vc (ctx : Places.context) (store : Store.t) (yielded : Mir.yielded) =
   let env = ctx.runner.env in

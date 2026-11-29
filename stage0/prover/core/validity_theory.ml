@@ -173,55 +173,133 @@ let axioms_for_valid (env : Env.t) ~eval_formula (ty : Types.ty) : Logic.term li
   let sort = Encoding.sort_of ty in
   let applied = Logic.Apply (symbol, [ value_term ]) in
   let binders = [ (value_symbol, sort, Logic.Boolean true) ] in
-  let body, extra_assumes =
+  let own_body, extra_assumes =
     compute_validity_body env ~eval_formula ~validating:[ ty ] ~includes_invariants:true
-      ~includes_ranges:true ~deep:true ~binders ty value_term
+      ~includes_ranges:true ~deep:false ~binders ty value_term
   in
-  let def_axiom =
-    Logic.forall ~trigger:[ applied ] ([ (value_symbol, sort) ], Logic.equal applied body)
+  let own_axiom =
+    match own_body with
+    | Logic.Boolean true -> []
+    | body ->
+        [ Logic.forall ~trigger:[ applied ] ([ (value_symbol, sort) ], Logic.( ==> ) applied body) ]
   in
   let assume_axioms =
-    List.map
-      (fun assume ->
-        let conclusion =
-          match assume with
-          | Logic.Apply (Logic.Symbol.Can_call _, _) -> assume
-          | _ -> Logic.( ==> ) applied assume
-        in
-        Logic.forall ~trigger:[ applied ] ([ (value_symbol, sort) ], conclusion))
-      extra_assumes
+    let can_calls, other =
+      List.partition
+        (function Logic.Apply (Logic.Symbol.Can_call _, _) -> true | _ -> false)
+        extra_assumes
+    in
+    let can_call_axioms =
+      match Logic.nest_under_conditions can_calls with
+      | Logic.Boolean true -> []
+      | nested -> [ Logic.forall ~trigger:[ applied ] ([ (value_symbol, sort) ], nested) ]
+    in
+    let other_axioms =
+      match Logic.nest_under_conditions other with
+      | Logic.Boolean true -> []
+      | nested ->
+          [
+            Logic.forall ~trigger:[ applied ]
+              ([ (value_symbol, sort) ], Logic.( ==> ) applied nested);
+          ]
+    in
+    can_call_axioms @ other_axioms
   in
-  let field_axioms =
+  let is_recursive_field field_type =
+    let rec reaches seen current =
+      let current = Types.erase_views current in
+      if Types.equal current ty then true
+      else if List.exists (Types.equal current) seen then false
+      else
+        match Encoding.find_constructors env current with
+        | Some shape ->
+            List.exists
+              (fun (_, fields) ->
+                List.exists (fun (_, fty) -> reaches (current :: seen) fty) fields)
+              shape
+        | None -> false
+    in
+    reaches [] field_type
+  in
+  let field_axioms, constructor_axioms =
     match Encoding.find_constructors env ty with
     | Some shape ->
-        List.concat_map
-          (fun (variant, fields) ->
-            let guard =
-              match shape with
-              | [ (None, _) ] -> applied
-              | _ ->
-                  Logic.(applied &&& Is (Encoding.make_constructor_symbol ty variant, value_term))
-            in
-            List.filter_map
-              (fun (field, field_type) ->
-                if not (Contracts.has_deep_validity env field_type) then None
-                else
-                  let selected = Encoding.select_field env ty variant field value_term in
-                  let field_valid, _ =
-                    expand_validity env ~eval_formula ~validating:[ ty ] ~includes_invariants:true
-                      ~includes_ranges:true ~deep:true ~binders field_type selected
-                  in
-                  match field_valid with
-                  | Logic.Boolean true -> None
-                  | field_valid ->
-                      Some
-                        (Logic.forall ~trigger:[ selected ]
-                           ([ (value_symbol, sort) ], Logic.( ==> ) guard field_valid)))
-              fields)
-          shape
-    | None -> []
+        let fields =
+          List.concat_map
+            (fun (variant, fields) ->
+              let guard =
+                match shape with
+                | [ (None, _) ] -> applied
+                | _ ->
+                    Logic.(applied &&& Is (Encoding.make_constructor_symbol ty variant, value_term))
+              in
+              List.filter_map
+                (fun (field, field_type) ->
+                  if not (Contracts.has_deep_validity env field_type) then None
+                  else
+                    let selected = Encoding.select_field env ty variant field value_term in
+                    let field_valid, _ =
+                      expand_validity env ~eval_formula ~validating:[ ty ] ~includes_invariants:true
+                        ~includes_ranges:true ~deep:true ~binders field_type selected
+                    in
+                    match field_valid with
+                    | Logic.Boolean true -> None
+                    | field_valid ->
+                        let trigger =
+                          if is_recursive_field field_type then [ field_valid ]
+                          else [ applied; selected ]
+                        in
+                        Some
+                          (Logic.forall ~trigger
+                             ([ (value_symbol, sort) ], Logic.( ==> ) guard field_valid)))
+                fields)
+            shape
+        in
+        let constructors =
+          List.filter_map
+            (fun (variant, fields) ->
+              let part_binders =
+                List.mapi
+                  (fun index (_, field_type) ->
+                    ( Symbols.make_variable "valid.part" ~numbers:[ index ],
+                      Encoding.sort_of field_type ))
+                  fields
+              in
+              let constructed =
+                Logic.Apply
+                  ( Encoding.make_constructor_symbol ty variant,
+                    List.map (fun (sym, _) -> Logic.Symbol sym) part_binders )
+              in
+              let valid_constructed = Logic.Apply (symbol, [ constructed ]) in
+              let part_valids =
+                List.map2
+                  (fun (_, field_type) (sym, _) ->
+                    fst
+                      (expand_validity env ~eval_formula ~validating:[ ty ]
+                         ~includes_invariants:true ~includes_ranges:true ~deep:true ~binders:[]
+                         field_type (Logic.Symbol sym)))
+                  fields part_binders
+              in
+              let has_rec_field = List.exists (fun (_, fty) -> is_recursive_field fty) fields in
+              let own_at_ctor = Logic.substitute [ (value_symbol, constructed) ] own_body in
+              let rhs = Logic.conjunction (own_at_ctor :: part_valids) in
+              let stmt =
+                if own_body <> Logic.Boolean true && not has_rec_field then
+                  Logic.equal valid_constructed rhs
+                else Logic.( ==> ) valid_constructed rhs
+              in
+              if stmt = Logic.Boolean true then None
+              else
+                Some
+                  (match part_binders with
+                  | [] -> stmt
+                  | _ -> Logic.forall ~trigger:[ valid_constructed ] (part_binders, stmt)))
+            shape
+        in
+        (fields, constructors)
+    | None -> ([], [])
   in
-  (def_axiom :: assume_axioms) @ field_axioms
+  own_axiom @ assume_axioms @ field_axioms @ constructor_axioms
 
 let find_equal (env : Env.t) ~declare ty left right =
   let equal = Well_known.locate_method Equal_equal in

@@ -1,3 +1,12 @@
+val assume_function_ref :
+  Vc.builder ->
+  Places.context ->
+  path:Path.t ->
+  instantiation:Types.instantiation ->
+  fn_ty:Types.ty ->
+  fn_val:Logic.term ->
+  unit
+
 val verify_function_ref :
   Vc.builder ->
   Places.context ->

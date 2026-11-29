@@ -34,7 +34,15 @@ type context = {
 }
 
 type exit = { path : Logic.term list; store : Store.t }
-type cancel_exit = { path : Logic.term list; winner : Mir.local; number : int; store : Store.t }
+
+type cancel_exit = {
+  path : Logic.term list;
+  winner : Mir.local;
+  number : int;
+  returned_key : Locals.local option;
+  store : Store.t;
+}
+
 type outcome = { fallthrough : Store.t option; breaks : exit list; cancels : cancel_exit list }
 
 type block_outcome = {

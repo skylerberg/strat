@@ -317,15 +317,30 @@ let havoc_parts vc (env : Env.t) (symbols : Symbols.t) store
       | None, _ -> store)
     store grouped
 
+let keep_core_locals map =
+  Locals.filter
+    (fun key _ -> match key with Locals.Core_local _ -> true | Mir_local _ -> false)
+    map
+
+let strip_mir_locals store =
+  {
+    store with
+    locals = keep_core_locals store.locals;
+    types = keep_core_locals store.types;
+    old_locals = keep_core_locals store.old_locals;
+    aliases = keep_core_locals store.aliases;
+  }
+
 let to_spec_context (runner : Spec.runner) ~source ~substitution ?result ?final_result
     ?(holds_when = []) store : Spec.context =
+  let stripped = strip_mir_locals store in
   {
     runner;
     source;
     substitution;
-    locals = store.locals;
-    types = store.types;
-    old_locals = store.old_locals;
+    locals = stripped.locals;
+    types = stripped.types;
+    old_locals = stripped.old_locals;
     result;
     final_result;
     visited = store.visited;

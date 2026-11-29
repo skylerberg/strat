@@ -35,6 +35,7 @@ type t = {
   callback_cost_cache : Logic.term list Callback_cost_table.t;
   law_cache : (Logic.term * Logic.symbol list) list Law_request_table.t;
   sequence_elements : unit Tables.Type_table.t;
+  quantifier_facts : Logic.term list Tables.Term_table.t;
   mutable law_bounds : (Types.trait_reference * Types.ty) list;
   mutable law_requests : (Types.trait_reference * Types.ty * Logic.term option) list;
   mutable holes : (Resolve.Names.key * Obligation.location) list;
@@ -70,6 +71,7 @@ let rec register_note cache (note : Vc.note) =
         Tables.Symbol_table.remove cache.symbol_cache (Encoding.make_sequence_at_symbol element);
         Tables.Symbol_table.remove cache.symbol_cache (Encoding.make_sequence_length_symbol element)
       end
+  | Quantifier_facts (term, facts) -> Tables.Term_table.replace cache.quantifier_facts term facts
 
 and add_law_bound cache ~trait ~for_type =
   let for_type = Types.erase_views for_type in
@@ -106,6 +108,7 @@ let create (runner : Spec.runner) ~lambda_costs =
       callback_cost_cache = Callback_cost_table.create 8;
       law_cache = Law_request_table.create 16;
       sequence_elements = Tables.Type_table.create 8;
+      quantifier_facts = Tables.Term_table.create 8;
       law_bounds = [];
       law_requests = [];
       holes = [];
@@ -298,9 +301,13 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
             match Symbols.find_argument_sorts symbols symbol with
             | Some arg_sorts ->
                 let full_symbol = Logic.Symbol.Function { callee; type_arguments } in
-                ([ Contract_theory.axioms_for_limited_link symbol full_symbol arg_sorts ], [])
+                ( [
+                    Contract_theory.axioms_for_limited_link ~fn_symbol:full_symbol
+                      ~limited_symbol:symbol arg_sorts;
+                  ],
+                  [] )
             | None -> ([], []))
-        | Potential_measure elem -> (Potentials.axioms_for_potential_measure elem, [])
+        | Potential_measure elem -> (Potentials.axioms_for_potential_measure env symbols elem, [])
         | Method_cost { metric; method_; trait_arguments; self_type } ->
             let cost_axioms, cost_notes, is_unbounded =
               Method_costs.axioms_for_method_cost env symbols ~eval_formula
@@ -476,6 +483,36 @@ let close cache ~facts ~goal =
   in
   drain ();
   List.rev !emitted
+
+let add_quantifier_facts cache term =
+  if Tables.Term_table.length cache.quantifier_facts = 0 then term
+  else
+    let rec walk positive term =
+      let facts =
+        Option.value ~default:[] (Tables.Term_table.find_opt cache.quantifier_facts term)
+      in
+      match term with
+      | Logic.Forall (symbols, trigger, body) when positive ->
+          let body = walk positive body in
+          Logic.Forall
+            ( symbols,
+              trigger,
+              match facts with [] -> body | facts -> Logic.( ==> ) (Logic.conjunction facts) body )
+      | Logic.Exists (symbols, body) when not positive ->
+          let body = walk positive body in
+          Logic.Exists
+            ( symbols,
+              match facts with [] -> body | facts -> Logic.( &&& ) (Logic.conjunction facts) body )
+      | Logic.Operation (((And | Or) as operator), parts) ->
+          Logic.Operation (operator, List.map (walk positive) parts)
+      | Logic.Operation (Implies, [ premise; conclusion ]) ->
+          Logic.Operation (Implies, [ walk (not positive) premise; walk positive conclusion ])
+      | Logic.Operation (Ite, [ condition; then_; else_ ]) ->
+          Logic.Operation (Ite, [ condition; walk positive then_; walk positive else_ ])
+      | Logic.Operation (Not, [ inner ]) -> Logic.Operation (Not, [ walk (not positive) inner ])
+      | term -> term
+    in
+    walk true term
 
 let list_holes cache = List.sort_uniq compare cache.holes
 let list_undecided cache = List.rev cache.undecided

@@ -6,8 +6,6 @@ type element_write = {
   invariant_checks : Vc.check list;
 }
 
-let pure = Vc.pure
-
 let make_length (element : Types.ty) seq =
   Logic.Apply (Encoding.make_sequence_length_symbol element, [ seq ])
 
@@ -456,94 +454,3 @@ let eval_map (env : Env.t) (symbols : Symbols.t) ~source ~origin map_ty entries 
         ~assumptions:(size_fact :: contains_iff :: entry_facts)
         ~checks:(build_dup_checks [] entries) map_term
   | _ -> Env.raise_unsupported (Env.locate env source origin) (Literal_of map_ty)
-
-let eval_buffer_intrinsic (env : Env.t) (symbols : Symbols.t) ~source ~origin
-    (operation : Intrinsic.buffer) type_arguments result_type operands : Vc.evaluated =
-  let location = Env.locate env source origin in
-  let element_from_args () =
-    List.find_map (function Types.Type ty -> Some ty | Types.Value _ -> None) type_arguments
-  in
-  let in_range_result term =
-    Vc.make_evaluated ~assumptions:[ Encoding.make_in_range result_type term ] term
-  in
-  let fresh_symbol label =
-    Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of result_type))
-  in
-  let storage_model element storage =
-    Logic.Apply (Logic.Symbol.Model (make_storage_type element), [ storage ])
-  in
-  match (operation, operands) with
-  | Storage_model, [ storage ] -> (
-      match Encoding.find_sequence_type_element result_type with
-      | Some element -> pure (storage_model element storage)
-      | None -> pure (fresh_symbol "storage_model"))
-  | Array_model, [ array ] -> (
-      match (element_from_args (), type_arguments) with
-      | Some element, [ Types.Type _; Types.Value count ] ->
-          let array_ty =
-            Types.Named
-              {
-                path = Well_known.make_builtin_type_path Array;
-                arguments = [ Types.Type element; Types.Value count ];
-              }
-          in
-          pure (Logic.Apply (Logic.Symbol.Model array_ty, [ array ]))
-      | _ -> pure (fresh_symbol "array_model"))
-  | Storage_length, [ storage ] ->
-      in_range_result
-        (match element_from_args () with
-        | Some element -> make_length element (storage_model element storage)
-        | None -> fresh_symbol "storage_length")
-  | Storage_capacity, [ storage ] ->
-      in_range_result
-        (match element_from_args () with
-        | Some element ->
-            Logic.Apply (Logic.Symbol.Capacity (make_storage_type element), [ storage ])
-        | None -> fresh_symbol "storage_capacity")
-  | Compare_bytes, [ left; right ] ->
-      let byte = Types.make_builtin UInt8 in
-      in_range_result
-        (Logic.Apply
-           (Logic.Symbol.Compare_bytes_order, [ storage_model byte left; storage_model byte right ]))
-  | Storage_as, [ storage ] ->
-      let built = Logic.Apply (Encoding.make_constructor_symbol result_type None, [ storage ]) in
-      Vc.make_evaluated
-        ~assumptions:[ Validity_theory.make_valid_term env result_type built ]
-        ~checks:(check_value_invariant env location Built_here result_type built)
-        built
-  | Storage_address, [ storage ] ->
-      let term = fresh_symbol "storage_address" in
-      let address_facts =
-        match
-          Option.bind (element_from_args ()) (fun elem ->
-              match Types.find_builtin elem with
-              | Some (Int8 | UInt8 | Bool) -> Some (elem, 1)
-              | Some (Int16 | UInt16) -> Some (elem, 2)
-              | Some (Int32 | UInt32 | Float32 | Character) -> Some (elem, 4)
-              | Some (Int64 | UInt64 | Float64) -> Some (elem, 8)
-              | _ -> None)
-        with
-        | Some (element, bytes) ->
-            let len = make_length element (storage_model element storage) in
-            [
-              Logic.(
-                less_equal (add term (multiply (int bytes) len)) (Integer (Z.shift_left Z.one 64))
-                &&& (greater len (int 0) ==> greater_equal term (int 1)));
-            ]
-        | None -> []
-      in
-      Vc.make_evaluated
-        ~assumptions:(Validity_theory.make_valid_term env result_type term :: address_facts)
-        term
-  | _ ->
-      Env.raise_unsupported location
-        (Intrinsic_at_parameter { operation = Buffer operation; parameter = result_type })
-
-let eval_runtime_intrinsic (env : Env.t) (symbols : Symbols.t) ~source:_ ~origin:_
-    (operation : Intrinsic.runtime) result_type _operands : Vc.evaluated =
-  match operation with
-  | System_is_os _ | System_is_architecture _ -> pure (Logic.Symbol (Logic.Symbol.System operation))
-  | Libc_number number -> pure (Logic.Symbol (Logic.Symbol.Libc_number number))
-  | _ ->
-      let term = Logic.Symbol (Symbols.fresh symbols "runtime" (Encoding.sort_of result_type)) in
-      Vc.make_evaluated ~assumptions:[ Validity_theory.make_valid_term env result_type term ] term

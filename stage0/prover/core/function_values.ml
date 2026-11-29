@@ -53,12 +53,10 @@ let emit_named_axioms vc (ctx : Places.context) ~(definition : Callee.definition
       Vc.emit_note vc
         (Register_contract
            { definition; contract; function_symbol = fn_sym; can_call_symbol = can_call_sym });
+      let applied = Callbacks.apply_function fn_type fn_val param_terms in
       Vc.emit_assume vc
-        (Logic.forall
-           ( param_binders,
-             Logic.equal
-               (Callbacks.apply_function fn_type fn_val param_terms)
-               (Logic.Apply (fn_sym, param_terms)) ));
+        (Logic.forall ~trigger:[ applied ]
+           (param_binders, Logic.equal applied (Logic.Apply (fn_sym, param_terms))));
       Vc.emit_assume vc
         (Logic.forall
            ~trigger:[ Logic.Apply (fn_sym, param_terms) ]
@@ -141,6 +139,15 @@ let check_definition_requires vc runner (definition : Callee.definition) contrac
         location
         (describe (Env.quote clauses.callee formula.origin))
         term)
+
+let assume_function_ref vc (ctx : Places.context) ~path ~instantiation ~fn_ty ~fn_val =
+  let env = ctx.runner.env in
+  match (resolve_named_definition env ctx.substitution path instantiation, fn_ty) with
+  | Some definition, Types.Function fn_type -> (
+      match Contracts.find_function_contract env definition.path with
+      | Some contract -> emit_named_axioms vc ctx ~definition ~contract ~fn_type ~fn_ty ~fn_val
+      | None -> ())
+  | _ -> ()
 
 let verify_function_ref vc (ctx : Places.context) ~path ~instantiation ~fn_ty ~fn_val ~cb_opt
     ~check_escaping ~origin =

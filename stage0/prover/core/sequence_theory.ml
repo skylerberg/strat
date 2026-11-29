@@ -72,6 +72,9 @@ let axioms_for_sequence (env : Env.t) ~include_ranges (element : Types.ty) : Log
             ==> equal (at seq idx) (at sliced (subtract idx start))) );
     ]
 
+let make_length_in_range value =
+  Logic.(less_equal (int 0) value &&& Encoding.make_in_range (Types.make_builtin Int64) value)
+
 let axioms_for_model (env : Env.t) (ty : Types.ty) : Types.ty option * Logic.term list =
   let _ = env in
   let ty = Types.erase_views ty in
@@ -82,11 +85,17 @@ let axioms_for_model (env : Env.t) (ty : Types.ty) : Types.ty option * Logic.ter
   match Encoding.find_array_shape ty with
   | Some (element, count_opt) ->
       let len = Logic.Apply (Encoding.make_sequence_length_symbol element, [ model ]) in
+      let range_axiom =
+        Logic.forall ~trigger:[ model ] ([ (value_var, sort) ], make_length_in_range len)
+      in
       let axioms =
         match count_opt with
         | Some count ->
-            [ Logic.forall ~trigger:[ model ] ([ (value_var, sort) ], Logic.equal len count) ]
-        | None -> []
+            [
+              Logic.forall ~trigger:[ model ] ([ (value_var, sort) ], Logic.equal len count);
+              range_axiom;
+            ]
+        | None -> [ range_axiom ]
       in
       (Some element, axioms)
   | None -> (
@@ -97,9 +106,11 @@ let axioms_for_model (env : Env.t) (ty : Types.ty) : Types.ty option * Logic.ter
           ( Some element,
             [
               Logic.forall ~trigger:[ model ]
-                ([ (value_var, sort) ], Logic.(less_equal (int 0) len &&& less_equal len cap));
+                ( [ (value_var, sort) ],
+                  Logic.(
+                    make_length_in_range len &&& less_equal len cap &&& make_length_in_range cap) );
               Logic.forall ~trigger:[ cap ]
-                ([ (value_var, sort) ], Logic.(less_equal (int 0) cap &&& less_equal len cap));
+                ([ (value_var, sort) ], Logic.(make_length_in_range cap &&& less_equal len cap));
             ] )
       | None ->
           if Types.is_well_known String ty then (Some (Types.make_builtin UInt8), []) else (None, [])

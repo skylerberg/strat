@@ -93,9 +93,11 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
           (function Logic.Constant (Logic.Symbol.Evaluated (Assertion _), _) -> true | _ -> false)
           (Symbols.list_declarations runner.symbols)
       in
-      let initial_goal = Logic.( ==> ) condition check.goal in
+      let enriched_goal = Axioms.add_quantifier_facts axioms check.goal in
+      let initial_goal = Logic.( ==> ) condition enriched_goal in
       if
-        (not check.is_proven_by_evaluation)
+        code <> Diagnostic.Code.Ensures
+        && (not check.is_proven_by_evaluation)
         && (not has_evaluated_assertion)
         && Option.is_none check.cost_comparison
         && is_trivially_valid initial_goal
@@ -111,7 +113,7 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
                     not (List.mem unbounded (Axioms.list_unbounded_method_costs axioms amount)))
                   (Axioms.list_unbounded_method_costs axioms spent)
               in
-              if unstated = [] then (check.obligation, check.goal)
+              if unstated = [] then (check.obligation, enriched_goal)
               else
                 let updated_obligation : Catalog.Prover.obligation =
                   match check.obligation with
@@ -119,11 +121,12 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
                   | other -> other
                 in
                 (updated_obligation, Logic.Boolean false)
-          | None -> (check.obligation, check.goal)
+          | None -> (check.obligation, enriched_goal)
         in
         let goal = Logic.( ==> ) condition effective_check_goal in
         if
-          (not check.is_proven_by_evaluation)
+          code <> Diagnostic.Code.Ensures
+          && (not check.is_proven_by_evaluation)
           && (not has_evaluated_assertion) && is_trivially_valid goal
         then None
         else

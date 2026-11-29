@@ -150,12 +150,16 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
         in
         let cancel_outcomes =
           List.map
-            (fun (branch_idx, ({ path; number; store = c_store; _ } : Places.cancel_exit)) ->
+            (fun ( branch_idx,
+                   ({ path; number; returned_key; store = c_store; _ } : Places.cancel_exit) ) ->
+              let is_exit_key key =
+                key = winner_key || Option.fold ~none:false ~some:(( = ) key) returned_key
+              in
               let sibling_parts =
                 List.concat_map
                   (fun (other_idx, _, _, other_parts, _) ->
                     if other_idx = branch_idx then []
-                    else List.filter (fun (key, _) -> key <> winner_key) other_parts)
+                    else List.filter (fun (key, _) -> not (is_exit_key key)) other_parts)
                   branch_results
               in
               let h_store = Store.havoc_parts vc env symbols c_store sibling_parts in
@@ -172,16 +176,37 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
                 | _ -> h_store
               in
               let cond = Logic.conjunction (Logic.equal winner_sym (Logic.int number) :: path) in
-              (cond, Store.bind h_store winner_key winner_ty winner_sym))
+              (number, path, cond, Store.bind h_store winner_key winner_ty winner_sym))
             indexed_cancels
         in
+        let paths_by_number =
+          List.fold_left
+            (fun acc (number, path, _, _) ->
+              let path_term = Logic.conjunction path in
+              match List.assoc_opt number acc with
+              | Some existing -> (number, path_term :: existing) :: List.remove_assoc number acc
+              | None -> (number, [ path_term ]) :: acc)
+            [] cancel_outcomes
+        in
+        List.iter
+          (fun (number, paths) ->
+            Vc.emit_assume vc
+              (Logic.( ==> ) (Logic.equal winner_sym (Logic.int number)) (Logic.disjunction paths)))
+          paths_by_number;
         let all_outcomes =
+          let cancels = List.map (fun (_, _, cond, s) -> (cond, s)) cancel_outcomes in
           match normal_store_opt with
           | Some n_store ->
               ( Logic.equal winner_sym (Logic.int 0),
                 Store.bind n_store winner_key winner_ty winner_sym )
-              :: cancel_outcomes
-          | None -> cancel_outcomes
+              :: cancels
+          | None ->
+              Vc.emit_assume vc
+                (Logic.disjunction
+                   (List.map
+                      (fun (number, _) -> Logic.equal winner_sym (Logic.int number))
+                      paths_by_number));
+              cancels
         in
         Places.merge_exit_stores all_outcomes
   in
@@ -214,37 +239,53 @@ let lower_resume ~lower_statements vc (ctx : Places.context) (store : Store.t) ~
     List.mapi
       (fun index (exit : Mir.early_exit) ->
         let guard = Logic.equal winner_term (Logic.int (index + 1)) in
-        let arm_store =
-          match exit.returned with
-          | Some ret_local ->
-              let key = Locals.make_key ctx.infos ret_local in
-              if Locals.mem key store.locals then store
-              else
-                let ty =
-                  Encoding.substitute_type env ctx.substitution ctx.infos.(ret_local).type_
-                in
-                let fresh =
-                  Logic.Symbol (Symbols.fresh symbols "resume.ret" (Encoding.sort_of ty))
-                in
-                Store.note_valid (Store.bind store key ty fresh) ty fresh
-          | None -> store
-        in
         let body, out =
-          Vc.build (fun b -> lower_statements b ctx arm_store exit.resumed.statements)
+          Vc.build (fun builder ->
+              let arm_store =
+                match exit.returned with
+                | Some ret_local ->
+                    let key = Locals.make_key ctx.infos ret_local in
+                    if Locals.mem key store.locals then store
+                    else
+                      let ty =
+                        Encoding.substitute_type env ctx.substitution ctx.infos.(ret_local).type_
+                      in
+                      let fresh =
+                        Logic.Symbol (Symbols.fresh symbols "resume.ret" (Encoding.sort_of ty))
+                      in
+                      Vc.emit_assume builder (Encoding.make_in_range ty fresh);
+                      Vc.emit_assume builder (Validity_theory.make_valid_term env ty fresh);
+                      Store.note_valid (Store.bind store key ty fresh) ty fresh
+                | None -> store
+              in
+              lower_statements builder ctx arm_store exit.resumed.statements)
         in
         (guard, body, out))
       exits
   in
   let normal_guard = Logic.equal winner_term (Logic.int 0) in
-  Vc.emit_branch vc
-    (List.map (fun (guard, body, _) -> ({ guard; body } : Vc.arm)) arm_results
-    @ [ { guard = normal_guard; body = [] } ]);
+  let live_arms, dead_arms =
+    List.partition
+      (fun (_, _, (out : Places.outcome)) -> Option.is_some out.fallthrough)
+      arm_results
+  in
+  List.iter
+    (fun (guard, body, _) ->
+      Vc.emit_scope vc (fun inner ->
+          Vc.emit_guard inner guard;
+          Vc.emit_block inner body))
+    dead_arms;
+  if live_arms = [] then ()
+  else
+    Vc.emit_branch vc
+      (List.map (fun (guard, body, _) -> ({ guard; body } : Vc.arm)) live_arms
+      @ [ { guard = normal_guard; body = [] } ]);
   let live_exits =
     (normal_guard, store)
     :: List.filter_map
          (fun (guard, _, (out : Places.outcome)) ->
            Option.map (fun s -> (guard, s)) out.fallthrough)
-         arm_results
+         live_arms
   in
   let breaks =
     List.concat_map (fun (g, _, (o : Places.outcome)) -> Places.guard_exits g o.breaks) arm_results
@@ -262,17 +303,25 @@ let lower_resume ~lower_statements vc (ctx : Places.context) (store : Store.t) ~
 let lower_cancel vc (ctx : Places.context) (store : Store.t) ~winner ~number ~returned :
     Places.outcome =
   let env = ctx.runner.env in
-  let cancel_store =
+  let returned_key, cancel_store =
     match returned with
     | Some (op, target_local) ->
         let term = Places.read_operand vc ctx store op in
         let ty = Encoding.substitute_type env ctx.substitution ctx.infos.(target_local).type_ in
-        Store.bind store (Locals.make_key ctx.infos target_local) ty term
-    | None -> store
+        let key = Locals.make_key ctx.infos target_local in
+        let bound = Store.bind store key ty term in
+        let bound =
+          if Store.is_known_valid store ty term then Store.note_valid bound ty term else bound
+        in
+        (Some key, bound)
+    | None -> (None, store)
   in
   let winner_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(winner).type_ in
   let cancel_store =
     havoc_provided_mut vc ctx
       (Store.bind cancel_store (Locals.make_key ctx.infos winner) winner_ty (Logic.int number))
   in
-  { Places.terminated with cancels = [ { path = []; winner; number; store = cancel_store } ] }
+  {
+    Places.terminated with
+    cancels = [ { path = []; winner; number; returned_key; store = cancel_store } ];
+  }

@@ -113,31 +113,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
       in
       let fn_val_sym = Logic.Symbol.Function_value { callee = path; type_arguments } in
       Symbols.declare symbols (Logic.Constant (fn_val_sym, Encoding.sort_of result_type));
-      let fn_val = Logic.Symbol fn_val_sym in
-      (if is_spec then
-         match (Contracts.find_function_contract env path, result_type) with
-         | Some contract, Types.Function { inputs; output; _ } when contract.is_logic_function ->
-             let fn_sym = Logic.Symbol.Function { callee = path; type_arguments } in
-             let can_call_sym = Logic.Symbol.Can_call { callee = path; type_arguments } in
-             let in_sorts = List.map (fun (_, ty) -> Encoding.sort_of ty) inputs in
-             let out_sort = Encoding.sort_of output in
-             Symbols.declare symbols (Logic.Function (fn_sym, in_sorts, out_sort));
-             Symbols.declare symbols (Logic.Function (can_call_sym, in_sorts, Logic.Bool));
-             let binders =
-               List.mapi
-                 (fun i (_, ty) ->
-                   (Symbols.make_variable "fn_arg" ~numbers:[ i ], Encoding.sort_of ty))
-                 inputs
-             in
-             let arg_terms = List.map (fun (sym, _) -> Logic.Symbol sym) binders in
-             let applied =
-               Logic.Apply (Logic.Symbol.Apply (in_sorts @ [ out_sort ]), fn_val :: arg_terms)
-             in
-             Vc.emit_assume vc
-               (Logic.forall ~trigger:[ applied ]
-                  (binders, Logic.equal applied (Logic.Apply (fn_sym, arg_terms))))
-         | _ -> ());
-      (store, fn_val)
+      (store, Logic.Symbol fn_val_sym)
   | Operand operand ->
       if is_spec then (store, read operand) else Places.read_operand_recording vc ctx store operand
   | Copy copied_operand ->

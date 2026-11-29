@@ -8,6 +8,7 @@ type element_write = {
 
 val make_length : Types.ty -> Logic.term -> Logic.term
 val make_at : Types.ty -> Logic.term -> Logic.term -> Logic.term
+val make_storage_type : Types.ty -> Types.ty
 val model_of : Env.t -> Types.ty -> Logic.term -> (Types.ty * Logic.term) option
 
 val read_element :
@@ -82,25 +83,4 @@ val eval_map :
   origin:Core.origin ->
   Types.ty ->
   (Logic.term * Logic.term * Core.origin) list ->
-  Vc.evaluated
-
-val eval_buffer_intrinsic :
-  Env.t ->
-  Symbols.t ->
-  source:Env.source ->
-  origin:Core.origin ->
-  Intrinsic.buffer ->
-  Types.argument list ->
-  Types.ty ->
-  Logic.term list ->
-  Vc.evaluated
-
-val eval_runtime_intrinsic :
-  Env.t ->
-  Symbols.t ->
-  source:Env.source ->
-  origin:Core.origin ->
-  Intrinsic.runtime ->
-  Types.ty ->
-  Logic.term list ->
   Vc.evaluated

@@ -28,6 +28,7 @@ type note =
       try_inline : bool;
     }
   | Register_sequence_elements of Types.ty
+  | Quantifier_facts of Logic.term * Logic.term list
 
 type arm = { guard : Logic.term; body : block }
 
@@ -74,6 +75,7 @@ val assert_all : check list -> block
 val scope : block -> block
 val keep_only_bit_vector_checks : cited_key:Resolve.Names.key -> block -> block
 val collect_assumptions : block -> Logic.term list
+val top_guards : block -> Logic.term
 val has_hole : block -> bool
 
 type builder

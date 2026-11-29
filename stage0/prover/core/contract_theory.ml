@@ -1,4 +1,4 @@
-let axioms_for_limited_link fn_symbol limited_symbol sorts =
+let axioms_for_limited_link ~fn_symbol ~limited_symbol sorts =
   let parameters =
     List.mapi (fun index sort -> (Symbols.make_variable "linked" ~numbers:[ index ], sort)) sorts
   in
@@ -281,12 +281,13 @@ let axioms_for_contract (env : Env.t) (symbols : Symbols.t) ~eval_formula ~induc
              body = Logic.ite base_premise body (Logic.Apply (unspecified, argument_terms));
            });
       let assume_axioms =
-        if not uses_can_call then []
-        else
-          List.map
-            (fun assume ->
-              Logic.forall ~trigger:[ can_call ] (binder_sorts, Logic.( ==> ) can_call assume))
-            assumptions
+        match Logic.nest_under_conditions assumptions with
+        | Logic.Boolean true -> []
+        | nested ->
+            let assume_trigger, guard =
+              if uses_can_call then ([ can_call ], can_call) else (trigger, base_premise)
+            in
+            [ Logic.forall ~trigger:assume_trigger (binder_sorts, Logic.( ==> ) guard nested) ]
       in
       (can_call_intro @ assume_axioms, [ body ])
   | None ->
@@ -300,31 +301,20 @@ let axioms_for_contract (env : Env.t) (symbols : Symbols.t) ~eval_formula ~induc
         | None -> []
       in
       let ensures_axioms =
-        List.concat_map
+        List.map
           (fun (ind_premise, term, assumptions) ->
-            let is_can_call_fact = function
-              | Logic.Apply (Logic.Symbol.Can_call _, _) -> true
-              | _ -> false
+            let premise = Logic.conjunction [ base_premise; ind_premise ] in
+            let non_recursive_assumes =
+              List.filter
+                (function
+                  | Logic.Apply (Logic.Symbol.Can_call { callee; _ }, _) ->
+                      not (List.exists (Path.equal callee) recursion_group)
+                  | _ -> true)
+                assumptions
             in
-            let can_call_facts, typing_facts = List.partition is_can_call_fact assumptions in
-            let typing_premise =
-              if uses_can_call then Logic.Boolean true else Logic.conjunction typing_facts
-            in
-            let premise = Logic.conjunction [ base_premise; ind_premise; typing_premise ] in
-            let assume_axioms =
-              List.filter_map
-                (fun assume ->
-                  let is_recursive_trigger =
-                    match assume with
-                    | Logic.Apply (Logic.Symbol.Can_call { callee; _ }, _) ->
-                        List.exists (Path.equal callee) recursion_group
-                    | _ -> false
-                  in
-                  if is_recursive_trigger then None
-                  else Some (Logic.forall ~trigger (binder_sorts, Logic.( ==> ) premise assume)))
-                (if uses_can_call then assumptions else can_call_facts)
-            in
-            assume_axioms @ [ Logic.forall ~trigger (binder_sorts, Logic.( ==> ) premise term) ])
+            let nested_assumes = Logic.nest_under_conditions non_recursive_assumes in
+            let conclusion = Logic.conjunction [ nested_assumes; term ] in
+            Logic.forall ~trigger (binder_sorts, Logic.( ==> ) premise conclusion))
           evaluated_ensures
       in
       (can_call_intro @ result_valid_axioms @ ensures_axioms, [])

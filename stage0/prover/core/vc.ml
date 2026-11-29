@@ -28,6 +28,7 @@ type note =
       try_inline : bool;
     }
   | Register_sequence_elements of Types.ty
+  | Quantifier_facts of Logic.term * Logic.term list
 
 type arm = { guard : Logic.term; body : block }
 
@@ -180,6 +181,9 @@ let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
   in
   let assumptions, checks, notes = walk ~path:[] ~facts:[] block in
   { term; assumptions; checks; notes }
+
+let top_guards (block : block) : Logic.term =
+  Logic.conjunction (List.filter_map (function Guard cond -> Some cond | _ -> None) block)
 
 type builder = stmt list ref
 

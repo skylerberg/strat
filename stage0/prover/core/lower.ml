@@ -49,7 +49,11 @@ and lower_block vc (ctx : Places.context) (store : Store.t) (block : Mir.block) 
 and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Places.block_outcome))
     (else_vc, (else_out : Places.block_outcome)) : Places.block_outcome =
   let not_cond = Logic.not_ condition in
-  Vc.emit_branch vc [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ];
+  let emit_dead guard body =
+    Vc.emit_scope vc (fun inner ->
+        Vc.emit_guard inner guard;
+        Vc.emit_block inner body)
+  in
   let breaks =
     Places.guard_exits condition then_out.breaks @ Places.guard_exits not_cond else_out.breaks
   and cancels =
@@ -58,6 +62,13 @@ and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Pl
   let value =
     match (then_out.value, else_out.value) with
     | Some (left_store, left_val), Some (right_store, right_val) ->
+        Vc.emit_branch vc
+          [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ];
+        let then_guard = Vc.top_guards then_vc and else_guard = Vc.top_guards else_vc in
+        if then_guard <> Logic.Boolean true || else_guard <> Logic.Boolean true then
+          Vc.emit_guard vc
+            (Logic.disjunction
+               [ Logic.( &&& ) condition then_guard; Logic.( &&& ) not_cond else_guard ]);
         let merged_store =
           if Option.is_none ctx.spec && ctx.bound_vars = [] then
             Store.merge ~vc ~symbols:ctx.runner.symbols ~condition left_store right_store
@@ -67,12 +78,19 @@ and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Pl
           ( merged_store,
             if left_val = right_val then left_val else Logic.ite condition left_val right_val )
     | Some (left_store, left_val), None ->
+        emit_dead not_cond else_vc;
         Vc.emit_guard vc condition;
+        Vc.emit_block vc then_vc;
         Some (left_store, left_val)
     | None, Some (right_store, right_val) ->
+        emit_dead condition then_vc;
         Vc.emit_guard vc not_cond;
+        Vc.emit_block vc else_vc;
         Some (right_store, right_val)
-    | None, None -> None
+    | None, None ->
+        Vc.emit_branch vc
+          [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ];
+        None
   in
   { value; breaks; cancels }
 
@@ -256,7 +274,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
           types = Locals.add key ty store.types;
         }
   | Basic (Assign { target; value = Lambda { body = body_index; captures; is_argument } }) ->
-      Spec_lower.lower_lambda_assign ~lower_statements vc ctx store ~target ~body_index ~captures
+      Lambda_values.lower_assign ~lower_statements vc ctx store ~target ~body_index ~captures
         ~is_argument ~origin:statement.origin
   | Basic (Assign { target; value = Function_value { path; instantiation; is_argument } as rvalue })
     ->
@@ -267,7 +285,9 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
         Store.record_callable store fn_val
           (Named_function { path; instantiation; type_ = result_type })
       in
-      if (not is_spec) && not is_argument then
+      if is_spec then
+        Function_values.assume_function_ref vc ctx ~path ~instantiation ~fn_ty:result_type ~fn_val
+      else if not is_argument then
         Function_values.verify_function_ref vc ctx ~path ~instantiation ~fn_ty:result_type ~fn_val
           ~cb_opt:None ~check_escaping:true ~origin:statement.origin;
       Places.continue_with store
@@ -356,52 +376,30 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       Places.continue_with (Store.bind store part_key part_type lent_term)
   | Basic (Loan_start _ | Loan_end _) -> Places.continue_with store
   | Basic (Dead locals) when not is_spec ->
-      if not ctx.is_ghost then
-        List.iter
-          (fun local ->
-            if Store.is_changed store local then
-              let info = ctx.infos.(local) in
-              let moment : Catalog.Prover.invariant_moment option =
-                match info.kind with
-                | Temporary -> Some Built_here
-                | Source { is_var = true; local = core_local; _ } ->
-                    Some
-                      (At_scope_end
-                         (match Mir.find_local_name core_local with
-                         | Some name -> Named name
-                         | None -> Compiler_local))
-                | Source { is_var = false; _ } | Lent _ -> None
-              in
-              match (moment, Locals.find_opt (Locals.make_key ctx.infos local) store.locals) with
-              | Some moment, Some term ->
-                  let ty = Encoding.substitute_type env ctx.substitution info.type_ in
-                  ignore
-                    (Calls.assert_type_invariant ~deep:true vc ctx.runner store
-                       ~location:(Env.locate env ctx.source info.origin)
-                       ~moment ty term)
-              | _ -> ())
-          locals;
-      let keys = List.map (Locals.make_key ctx.infos) locals in
-      let popped, store = Store.pop_lends_for_locals store keys in
-      let store = Lends.finish_lends vc ctx store popped in
-      Places.continue_with (Store.remove_locals store keys)
+      Places.continue_with (Lends.lower_dead_locals vc ctx store locals)
   | Basic (Live _ | Dead _ | Echo _) -> Places.continue_with store
-  | Basic (Assert operand) when not is_spec ->
+  | Basic (Assert operand) ->
       let cond = Places.read_operand vc ctx store operand in
-      if (not (Spec_lower.is_test env)) && not (Types.may_use (Built_in Panic) env.available) then
+      let in_axiom = match ctx.spec with Some spec -> spec.in_axiom | None -> false in
+      if
+        (not in_axiom)
+        && (not (Spec_lower.is_test env))
+        && (is_spec || not (Types.may_use (Built_in Panic) env.available))
+      then
         Vc.emit_assert vc
           (Vc.make_check location
              (Assertion_may_fail { clause = Env.quote ctx.source statement.origin })
              cond);
       Vc.emit_assume vc cond;
       Places.continue_with store
-  | Basic (Ghost_assert { condition; by_bit_vector }) when not is_spec ->
+  | Basic (Ghost_assert { condition; by_bit_vector }) ->
       Spec_lower.lower_ghost_assert vc ctx store ~location ~condition ~by_bit_vector
-  | Basic (Proof mir) when not is_spec -> Spec_lower.lower_proof ~lower_statements vc ctx store mir
+  | Basic (Proof mir) when match ctx.spec with Some spec -> not spec.in_axiom | None -> true ->
+      Spec_lower.lower_proof ~lower_statements vc ctx store mir
   | Basic (Evaluated_assert code) ->
       Spec_lower.lower_evaluated_assert ~lower_statements vc ctx store ~location
         ~origin:statement.origin code
-  | Basic (Assert _ | Ghost_assert _ | Proof _) -> Places.continue_with store
+  | Basic (Proof _) -> Places.continue_with store
   | Choose { target; choice } -> (
       let target_ty = Encoding.compute_place_type env ctx.substitution ctx.infos target in
       let choice_out =

@@ -104,6 +104,7 @@ val is_known_valid : t -> Types.ty -> Logic.term -> bool
 val remove_locals : t -> Locals.local list -> t
 val merge : ?vc:Vc.builder -> ?symbols:Symbols.t -> condition:Logic.term -> t -> t -> t
 val havoc_parts : Vc.builder -> Env.t -> Symbols.t -> t -> (Locals.local * string list) list -> t
+val strip_mir_locals : t -> t
 
 val to_spec_context :
   Spec.runner ->
