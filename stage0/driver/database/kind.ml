@@ -4,7 +4,6 @@ type stage =
   | Synthesize
   | Resolve
   | Resolve_grant
-  | Check_imports
   | Evaluate_constant
   | Elaborate_header
   | Elaborate
@@ -38,7 +37,6 @@ let stages =
     Synthesize;
     Resolve;
     Resolve_grant;
-    Check_imports;
     Evaluate_constant;
     Elaborate_header;
     Elaborate;
@@ -154,10 +152,8 @@ type lookup =
   | Packages
   | Files
   | Dependencies
-  | Module
-  | Entry
+  | Modules
   | Entries
-  | Imports
   | Declaration
   | Tree
   | Text
@@ -179,10 +175,8 @@ let lookups =
     Packages;
     Files;
     Dependencies;
-    Module;
-    Entry;
+    Modules;
     Entries;
-    Imports;
     Declaration;
     Tree;
     Text;
@@ -199,24 +193,20 @@ let lookups =
     Tests;
   ]
 
-type entity = Definition | Import | Package | Item
-type selection = Unresolved | Import_references
+type entity = Definition | Module | Package | Item
 
-let entities = [ Definition; Import; Package; Item ]
-let selections = [ Unresolved; Import_references ]
+let entities = [ Definition; Module; Package; Item ]
 
-type target = Fact of fact | Lookup of lookup | Entity of entity | Selection of selection
+type target = Fact of fact | Lookup of lookup | Entity of entity
 
 let rank_fact = make_ranker facts
 let rank_lookup = make_ranker lookups
 let rank_entity = make_ranker entities
-let rank_selection = make_ranker selections
 
 let rank_target = function
   | Fact fact -> 100 + rank_fact fact
   | Lookup lookup -> 1000 + rank_lookup lookup
   | Entity entity -> 2000 + rank_entity entity
-  | Selection selection -> 3000 + rank_selection selection
 
 let find_target rank =
   let find_in values first make =
@@ -229,7 +219,6 @@ let find_target rank =
       find_in facts 100 (fun fact -> Fact fact);
       find_in lookups 1000 (fun lookup -> Lookup lookup);
       find_in entities 2000 (fun entity -> Entity entity);
-      find_in selections 3000 (fun selection -> Selection selection);
     ]
 
 let show_stage = function
@@ -238,7 +227,6 @@ let show_stage = function
   | Synthesize -> "synthesized methods"
   | Resolve -> "resolved names"
   | Resolve_grant -> "grant"
-  | Check_imports -> "import check"
   | Evaluate_constant -> "value"
   | Elaborate_header -> "header"
   | Elaborate -> "interface"
@@ -299,10 +287,8 @@ let show_lookup = function
   | Packages -> "packages"
   | Files -> "files"
   | Dependencies -> "dependencies"
-  | Module -> "module"
-  | Entry -> "namespace entry"
+  | Modules -> "modules of a package"
   | Entries -> "namespace entries of its module"
-  | Imports -> "imports"
   | Declaration -> "declaration"
   | Tree -> "source tree"
   | Text -> "text"
@@ -336,7 +322,7 @@ let list_read_targets = function
     | Evaluation | Test_run | Unit _ ) as fact ->
       [ fact ]
 
-let lookups_of_definition = [ Imports; Declaration; Tree; Text; Place; Container; Contained ]
+let lookups_of_definition = [ Declaration; Tree; Text; Place; Container; Contained ]
 let facts_of_definition = facts
 
 type marker = Reads | References | Calls | Assumes | Instantiates | Grows | Roots

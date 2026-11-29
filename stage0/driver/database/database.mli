@@ -97,6 +97,7 @@ type manifest_problem =
 val list_manifest_problems : t -> Path.package -> manifest_problem list
 val find_code_packages : t -> Path.package -> Path.package list option
 val find_lowered_lookups : t -> Path.package list -> (Lowering.lowered_lookups, string) result
+val load_exports : t -> Path.package list * Resolve.Exports.t
 val make_name_lookups : t -> Resolve.Names.lookups
 val make_source_lookups : t -> Resolve.Names.source
 val list_definitions_naming : t -> Path.t -> Resolve.Names.key list
@@ -139,6 +140,7 @@ module For_testing : sig
   val identify_file : Path.file -> int
   val identify_module : Path.module_ -> int
   val identify_package : Path.package -> int
+  val identify_dependency : Path.package -> Path.package -> int
   val identify_item : Lowered.Item.t -> int
   val list_reads : t -> Kind.stage -> int -> (Kind.target * int * string) list
   val mark_stale : t -> Kind.stage -> int list -> unit

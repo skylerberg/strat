@@ -9,7 +9,7 @@ let list_definitions snapshot database argument =
         when Option.is_some (names.find_key path) ->
           Some path
       | Package _ | Module _ | Definition _ | Trait_member _ -> None)
-    (Path_argument.resolve names packages argument)
+    (Path_argument.resolve database packages argument)
 
 type line = { reader : Path.t; read_kinds : string list; read : Path.t; reader_kinds : string list }
 

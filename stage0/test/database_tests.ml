@@ -25,8 +25,8 @@ let make_code_item name = make_code_item_of (make_main_path name)
 type part =
   | Parsed of Path.file
   | Declared of Path.module_
+  | Resolved_module of Path.module_
   | Resolved of Resolve.Names.key * Resolve.section
-  | Import_check of Path.file
   | Interface of Resolve.Names.key
   | Type_facts of Path.t
   | Signature_check of Resolve.Names.key
@@ -61,14 +61,16 @@ let locate (part : part) : Database.For_testing.computed =
     { stage; id = Database.For_testing.identify_path path }
   and of_file (stage : Database.Kind.stage) file : Database.For_testing.computed =
     { stage; id = Database.For_testing.identify_file file }
+  and of_module (stage : Database.Kind.stage) module_ : Database.For_testing.computed =
+    { stage; id = Database.For_testing.identify_module module_ }
   and of_item (stage : Database.Kind.stage) item : Database.For_testing.computed =
     { stage; id = Database.For_testing.identify_item item }
   in
   match part with
   | Parsed file -> of_file Parse file
-  | Declared module_ -> { stage = Declare; id = Database.For_testing.identify_module module_ }
-  | Resolved (key, _) -> of_key Resolve key
-  | Import_check file -> of_file Check_imports file
+  | Declared module_ -> of_module Declare module_
+  | Resolved_module module_ -> of_module Resolve module_
+  | Resolved (key, _) -> of_module Resolve key.module_
   | Interface key -> of_key Elaborate key
   | Type_facts path -> of_path Compute_type_facts path
   | Signature_check key -> of_key Check_signature key
@@ -99,11 +101,15 @@ let list_targets : read -> (Database.Kind.target * int * string) list = function
       [ (Lookup Dependencies, Database.For_testing.identify_package package, "") ]
   | Stored part -> (
       let id = (locate part).id in
-      let of_facts facts =
-        List.map (fun fact : (Database.Kind.target * int * string) -> (Fact fact, id, "")) facts
+      let of_facts_id target_id facts =
+        List.map
+          (fun fact : (Database.Kind.target * int * string) -> (Fact fact, target_id, ""))
+          facts
       in
+      let of_facts = of_facts_id id in
       match part with
-      | Resolved (_, section) -> of_facts [ Resolved section ]
+      | Resolved (key, section) ->
+          of_facts_id (Database.For_testing.identify_key key) [ Resolved section ]
       | Interface _ -> of_facts [ Interface; Elaboration; Checked_interface ]
       | Type_facts _ -> of_facts [ Type_facts ]
       | Signature_check _ -> of_facts [ Checked_interface ]
@@ -118,7 +124,7 @@ let list_targets : read -> (Database.Kind.target * int * string) list = function
       | Lowered _ -> of_facts [ Lowered ]
       | Test_key _ -> of_facts [ Test_key ]
       | Unit (profile, _) -> of_facts [ Unit profile ]
-      | Parsed _ | Declared _ | Import_check _ | Type_check _ | Verdicts _ -> [])
+      | Parsed _ | Declared _ | Resolved_module _ | Type_check _ | Verdicts _ -> [])
 
 let show_computed ({ stage; id } : Database.For_testing.computed) =
   Printf.sprintf "%s of %d" (Database.Kind.show_stage stage) id
@@ -697,7 +703,7 @@ let () =
             match target with
             | Fact fact ->
                 List.mem (Database.Kind.show_fact fact) [ "interface"; "signature check" ]
-            | Lookup _ | Entity _ | Selection _ -> false)
+            | Lookup _ | Entity _ -> false)
           (Database.For_testing.list_reads database caller.stage caller.id)
       with
       | [ _ ] -> ()
@@ -739,7 +745,7 @@ let () =
             ~excludes:
               [ Name (Place (make_main_key "callee")); Name (Text (make_main_key "callee")) ])
         [ Checked_body (make_main_key "caller"); Proof (make_main_key "caller") ]);
-  Harness.test "an import check reads no text of its file" (fun () ->
+  Harness.test "resolving a module reads no text of its files" (fun () ->
       let file = Support.parse_file "app.main" in
       expect_reads
         (build
@@ -747,7 +753,7 @@ let () =
              ("app.tools", "public fn helper() -> Int64 { 1 }\n");
              ("app.main", "use app.tools\npublic fn caller() -> Int64 { tools.helper() }\n");
            ])
-        (Import_check file) ~includes:[] ~excludes:[ Name (Source file) ]);
+        (Resolved_module file.module_) ~includes:[] ~excludes:[ Name (Source file) ]);
   Harness.test "a package check reads no place" (fun () ->
       expect_reads
         (check_text "type Inner(value: Int64)\ntype Outer(inner: Inner)\n")
@@ -767,11 +773,7 @@ let () =
                   public fn caller() -> Int64 { callee(1) }\n" );
              ])
         ~exactly:
-          [
-            Import_check (Support.parse_file "app.main");
-            Declared (Support.parse_module "app.main");
-            Parsed (Support.parse_file "app.main");
-          ]);
+          [ Declared (Support.parse_module "app.main"); Parsed (Support.parse_file "app.main") ]);
   Harness.test "a reformat inside a definition with a type error recomputes no check of it"
     (fun () ->
       let before = "public fn f() -> Int64 { \"one\" }\n"
@@ -785,11 +787,7 @@ let () =
       in
       expect_recomputed observed.recomputed
         ~exactly:
-          [
-            Import_check (Support.parse_file "app.main");
-            Declared (Support.parse_module "app.main");
-            Parsed (Support.parse_file "app.main");
-          ];
+          [ Declared (Support.parse_module "app.main"); Parsed (Support.parse_file "app.main") ];
       match Database.list_file_diagnostics database (Support.parse_file "app.main") with
       | [ diagnostic ] when diagnostic.span.start = String.index after '"' -> ()
       | diagnostics ->
@@ -813,8 +811,7 @@ let () =
              ])
         ~exactly:
           [
-            Import_check (Support.parse_file "app.main");
-            Import_check (Support.parse_file "app.main/other");
+            Resolved_module (Support.parse_module "app.main");
             Declared (Support.parse_module "app.main");
             Parsed (Support.parse_file "app.main");
             Parsed (Support.parse_file "app.main/other");
@@ -1317,11 +1314,7 @@ let () =
                   public fn caller() -> Int64 { callee(1) }\n" );
              ])
         ~exactly:
-          [
-            Import_check (Support.parse_file "app.main");
-            Declared (Support.parse_module "app.main");
-            Parsed (Support.parse_file "app.main");
-          ]);
+          [ Declared (Support.parse_module "app.main"); Parsed (Support.parse_file "app.main") ]);
   Harness.test "an edit to a callee's body recomputes its lowered code and not its caller's"
     (fun () ->
       let recomputed =
@@ -1750,7 +1743,6 @@ let () =
                       trait = Support.make_top_path "standard.serialization" "Deserialize";
                     })
                  "deserialize" Static);
-            Import_check (Support.parse_file "app.main");
             Declared (Support.parse_module "app.main");
             Parsed (Support.parse_file "app.main");
           ])
@@ -2034,11 +2026,11 @@ let () =
              public fn caller() -> Int64 { callee(1) }\n" );
         ]
       in
-      let import_check =
-        extract_counts (count_propagation (build before) ~before ~after) "import check"
+      let parsed_file =
+        extract_counts (count_propagation (build before) ~before ~after) "parsed file"
       in
-      if (import_check.computed, import_check.unchanged, import_check.writes) <> (1, 1, 0) then
-        Harness.fail "counted %s" (show_counts import_check));
+      if (parsed_file.computed, parsed_file.unchanged, parsed_file.writes) <> (1, 1, 0) then
+        Harness.fail "counted %s" (show_counts parsed_file));
   Harness.test "a lookup that a computation repeats is a read and not another distinct read"
     (fun () ->
       let count_checked_bodies reader_body =
@@ -2110,21 +2102,25 @@ let () =
   let tools_user = ("app.main", "use app.tools\n\nfn caller() -> Int64 {\n  tools.helper()\n}\n") in
   let tools = ("app.tools", "public fn helper() -> Int64 { 1 }\n") in
   let extra = ("app.extra", "public fn unused() -> Int64 { 2 }\n") in
-  let is_main_resolution computed = computed = locate (Resolved (make_main_key "caller", Body)) in
-  Harness.test "adding a module re-resolves no definition that does not name it" (fun () ->
+  let is_caller_check (computed : Database.For_testing.computed) =
+    computed = locate (Interface (make_main_key "caller"))
+    || computed = locate (Checked_body (make_main_key "caller"))
+  in
+  Harness.test "adding an unrelated module re-checks no definition that does not name it" (fun () ->
       expect_untouched
         (list_propagated ~before:[ tools_user; tools ] ~after:[ tools_user; tools; extra ])
-        ~is_excluded:is_main_resolution);
-  Harness.test "removing a module re-resolves no definition that does not name it" (fun () ->
+        ~is_excluded:is_caller_check);
+  Harness.test "removing an unrelated module re-checks no definition that does not name it"
+    (fun () ->
       expect_untouched
         (list_propagated ~before:[ tools_user; tools; extra ] ~after:[ tools_user; tools ])
-        ~is_excluded:is_main_resolution);
+        ~is_excluded:is_caller_check);
   Harness.test "removing the module that a use names re-resolves the user" (fun () ->
       expect_included
         (list_propagated ~before:[ tools_user; tools ] ~after:[ tools_user ])
-        ~parts:[ Resolved (make_main_key "caller", Body) ]);
+        ~parts:[ Resolved_module (Support.parse_module "app.main") ]);
   Harness.test
-    "a line added above the use items moves their diagnostics and resolves no definition again"
+    "a line added above the use items moves their diagnostics and re-checks no definition"
     (fun () ->
       let make_importer above =
         ( "app.main",
@@ -2135,8 +2131,8 @@ let () =
       and after = [ make_importer "\n"; tools; extra ] in
       let hot = build before in
       let recomputed = (propagate hot ~before ~after).recomputed in
-      expect_included recomputed ~parts:[ Import_check (Support.parse_file "app.main") ];
-      expect_untouched recomputed ~is_excluded:(fun computed -> computed.stage = Resolve);
+      expect_included recomputed ~parts:[ Resolved_module (Support.parse_module "app.main") ];
+      expect_untouched recomputed ~is_excluded:is_caller_check;
       match Database.list_file_diagnostics hot (Support.parse_file "app.main") with
       | [ diagnostic ]
         when Diagnostic.Code.name diagnostic.code = "resolve.unused_import"
@@ -3095,40 +3091,79 @@ let () =
     Database.close_uncommitted copy;
     (unchanged_runs, write_runs)
   in
-  Harness.test "draining Check_imports executes a constant number of SQL statements" (fun () ->
-      let measure count =
-        let shared =
-          [
-            ("lib.util", "public fn helper() -> Int64 { 1 }\n");
-            ("app.local", "public fn value() -> Int64 { 2 }\n");
-          ]
+  let expect_constant_statements name ~writes_per_unit stage make_case =
+    Harness.test name (fun () ->
+        let measure count =
+          let packages, ids = make_case count in
+          let database = Support.make_database packages in
+          let runs = drain_and_count database stage ids in
+          expect_equal_to_cold database packages;
+          runs
         in
-        let files =
-          List.init count (fun index ->
-              ( Printf.sprintf "app.part%d" index,
-                Printf.sprintf
-                  "use lib.util\n\
-                   use app.local\n\
-                   fn caller%d() -> Int64 { util.helper() + local.value() }\n"
-                  index ))
-        in
-        let packages = Support.setup ~dependencies:[ ("app", "lib") ] (shared @ files) in
-        let database = Support.make_database packages in
-        let ids =
-          List.map
-            (fun (name, _) -> Database.For_testing.identify_file (Support.parse_file name))
-            files
-        in
-        let runs = drain_and_count database Check_imports ids in
-        expect_equal_to_cold database packages;
-        runs
+        let for_four_unchanged, for_four_write = measure 4
+        and for_forty_unchanged, for_forty_write = measure 40 in
+        let expected_write_delta = writes_per_unit * 36 in
+        if
+          for_four_unchanged <> for_forty_unchanged
+          || for_forty_write - for_four_write <> expected_write_delta
+        then
+          Harness.fail "ran (%d, %d) statements for 4 units and (%d, %d) for 40" for_four_unchanged
+            for_four_write for_forty_unchanged for_forty_write)
+  in
+  let make_frontend_case count =
+    let shared =
+      [
+        ("lib.util", "public fn helper() -> Int64 { 1 }\n");
+        ("app.local", "public fn value() -> Int64 { 2 }\n");
+      ]
+    in
+    let files =
+      List.init count (fun index ->
+          ( Printf.sprintf "app.part%d" index,
+            Printf.sprintf
+              "use lib.util\n\
+               use app.local\n\
+               fn caller%d() -> Int64 { util.helper() + local.value() }\n"
+              index ))
+    in
+    (Support.setup ~dependencies:[ ("app", "lib") ] (shared @ files), files)
+  in
+  expect_constant_statements "draining Parse executes a constant number of SQL statements"
+    ~writes_per_unit:0 Parse (fun count ->
+      let packages, files = make_frontend_case count in
+      ( packages,
+        List.map
+          (fun (name, _) -> Database.For_testing.identify_file (Support.parse_file name))
+          files ));
+  expect_constant_statements "draining Declare executes a constant number of SQL statements"
+    ~writes_per_unit:0 Declare (fun count ->
+      let packages, files = make_frontend_case count in
+      ( packages,
+        List.map
+          (fun (name, _) -> Database.For_testing.identify_module (Support.parse_module name))
+          files ));
+  expect_constant_statements "draining Resolve executes a constant number of SQL statements"
+    ~writes_per_unit:3 Resolve (fun count ->
+      let packages, files = make_frontend_case count in
+      ( packages,
+        List.map
+          (fun (name, _) -> Database.For_testing.identify_module (Support.parse_module name))
+          files ));
+  expect_constant_statements "draining Resolve_grant executes a constant number of SQL statements"
+    ~writes_per_unit:1 Resolve_grant (fun count ->
+      let dependencies = List.init count (fun index -> Printf.sprintf "dep%d" index) in
+      let files =
+        ("app.main", "public fn ok() -> Int64 { 1 }\n")
+        :: List.map (fun name -> (name ^ ".caps", "public capability Cap\n")) dependencies
       in
-      let for_four_unchanged, for_four_write = measure 4
-      and for_forty_unchanged, for_forty_write = measure 40 in
-      if for_four_unchanged <> for_forty_unchanged || for_four_write <> for_forty_write then
-        Harness.fail "ran (%d, %d) statements for 4 files and (%d, %d) for 40" for_four_unchanged
-          for_four_write for_forty_unchanged for_forty_write);
-  Harness.test "Check_imports reports duplicate, missing, shadowed, and unused imports across files"
+      let packages =
+        Support.setup ~dependencies:(List.map (fun name -> ("app", name)) dependencies) files
+      in
+      ( packages,
+        List.map
+          (fun name -> Database.For_testing.identify_dependency app { Path.owner = None; name })
+          dependencies ));
+  Harness.test "Resolve reports duplicate, missing, shadowed, and unused imports across files"
     (fun () ->
       let packages =
         Support.setup
@@ -3147,6 +3182,7 @@ let () =
                fn shadowed() -> Int64 { 0 }\n\
                fn caller() -> Int64 { util.helper() + local.value() }\n" );
             ("app.broken", "use app.local\nfn broken() -> Int64 { unknown_name }\n");
+            ("app.parse_error", "use app.local\nfn broken( -> Int64 { 1 }\n");
           ]
       in
       let database = Support.make_database packages in
@@ -3165,15 +3201,18 @@ let () =
       then
         Harness.fail "expected 2 duplicate_import diagnostics in %s"
           (String.concat ", " codes_of_first);
-      let codes_of_broken =
-        Support.list_codes
-          (Database.For_testing.list_diagnostics [ Resolve ] database
-             (Support.parse_file "app.broken"))
-      in
-      if List.mem "resolve.unused_import" codes_of_broken then
-        Harness.fail "unresolved file did not hide unused import";
+      List.iter
+        (fun file_name ->
+          let codes =
+            Support.list_codes
+              (Database.For_testing.list_diagnostics [ Resolve ] database
+                 (Support.parse_file file_name))
+          in
+          if List.mem "resolve.unused_import" codes then
+            Harness.fail "%s did not hide unused import" file_name)
+        [ "app.broken"; "app.parse_error" ];
       expect_equal_to_cold database packages);
-  Harness.test "a compiler bug in Check_imports isolates only the failing file" (fun () ->
+  Harness.test "a compiler bug in Resolve isolates only the failing module" (fun () ->
       let files =
         [
           ("app.helper", "public fn value() -> Int64 { 1 }\n");
@@ -3184,31 +3223,30 @@ let () =
       in
       let packages = Support.setup files in
       let database = Support.make_database packages in
-      let first_file = Support.parse_file "app.first"
-      and second_file = Support.parse_file "app.second"
-      and third_file = Support.parse_file "app.third" in
-      let first_id = Database.For_testing.identify_file first_file
-      and second_id = Database.For_testing.identify_file second_file
-      and third_id = Database.For_testing.identify_file third_file in
-      Database.For_testing.mark_stale database Check_imports [ first_id; second_id; third_id ];
+      let first_module = Support.parse_module "app.first"
+      and second_module = Support.parse_module "app.second"
+      and third_module = Support.parse_module "app.third" in
+      let first_id = Database.For_testing.identify_module first_module
+      and second_id = Database.For_testing.identify_module second_module
+      and third_id = Database.For_testing.identify_module third_module in
+      Database.For_testing.mark_stale database Resolve [ first_id; second_id; third_id ];
       let bugs = ref 0 in
       let _, observed =
         Database.For_testing.observe (fun () ->
-            Database.For_testing.with_failing_unit Check_imports second_id (fun () ->
-                Database.For_testing.drain_stage ~on_bug:(fun _ -> incr bugs) database Check_imports))
+            Database.For_testing.with_failing_unit Resolve second_id (fun () ->
+                Database.For_testing.drain_stage ~on_bug:(fun _ -> incr bugs) database Resolve))
       in
       if !bugs <> 1 then Harness.fail "expected 1 bug, got %d" !bugs;
       expect_same_units observed.recomputed
         ~as_:
           (List.sort_uniq compare
-             [ locate (Import_check first_file); locate (Import_check third_file) ]);
+             [ locate (Resolved_module first_module); locate (Resolved_module third_module) ]);
       let _, retried =
-        Database.For_testing.observe (fun () ->
-            Database.For_testing.drain_stage database Check_imports)
+        Database.For_testing.observe (fun () -> Database.For_testing.drain_stage database Resolve)
       in
-      expect_same_units retried.recomputed ~as_:[ locate (Import_check second_file) ];
+      expect_same_units retried.recomputed ~as_:[ locate (Resolved_module second_module) ];
       expect_equal_to_cold database packages);
-  Harness.test "a non-bug exception in Check_imports leaves every file stale for retry" (fun () ->
+  Harness.test "a non-bug exception in Resolve leaves every module stale for retry" (fun () ->
       let files =
         [
           ("app.helper", "public fn value() -> Int64 { 1 }\n");
@@ -3219,30 +3257,29 @@ let () =
       in
       let packages = Support.setup files in
       let database = Support.make_database packages in
-      let first_file = Support.parse_file "app.first"
-      and second_file = Support.parse_file "app.second"
-      and third_file = Support.parse_file "app.third" in
-      let first_id = Database.For_testing.identify_file first_file
-      and second_id = Database.For_testing.identify_file second_file
-      and third_id = Database.For_testing.identify_file third_file in
-      Database.For_testing.mark_stale database Check_imports [ first_id; second_id; third_id ];
+      let first_module = Support.parse_module "app.first"
+      and second_module = Support.parse_module "app.second"
+      and third_module = Support.parse_module "app.third" in
+      let first_id = Database.For_testing.identify_module first_module
+      and second_id = Database.For_testing.identify_module second_module
+      and third_id = Database.For_testing.identify_module third_module in
+      Database.For_testing.mark_stale database Resolve [ first_id; second_id; third_id ];
       (match
-         Database.For_testing.with_failing_unit ~raising:Exit Check_imports second_id (fun () ->
-             Database.For_testing.drain_stage database Check_imports)
+         Database.For_testing.with_failing_unit ~raising:Exit Resolve second_id (fun () ->
+             Database.For_testing.drain_stage database Resolve)
        with
       | () -> Harness.fail "Exit did not escape"
       | exception Exit -> ());
       let _, retried =
-        Database.For_testing.observe (fun () ->
-            Database.For_testing.drain_stage database Check_imports)
+        Database.For_testing.observe (fun () -> Database.For_testing.drain_stage database Resolve)
       in
       expect_same_units retried.recomputed
         ~as_:
           (List.sort_uniq compare
              [
-               locate (Import_check first_file);
-               locate (Import_check second_file);
-               locate (Import_check third_file);
+               locate (Resolved_module first_module);
+               locate (Resolved_module second_module);
+               locate (Resolved_module third_module);
              ]);
       expect_equal_to_cold database packages);
   Harness.test "listing manifest problems reports unused dependencies across many packages"

@@ -3,6 +3,7 @@ type 'value outcome = 'value Tracker.outcome = Value of 'value | Failed | Blocke
 
 exception Unusable = Sql.Failed
 
+let load_exports = Recipes.load_all_exports
 let make_name_lookups database = Lookups.make_names database Tracker.untracked
 let make_source_lookups database = Lookups.make_source database Tracker.untracked
 
@@ -55,10 +56,11 @@ let run_past_bugs (database : t) ?on_bug drain =
   | None, [] -> ()
 
 let drain_stages (database : t) ?on_bug stages ~scope =
+  let parsed_files = Hashtbl.create 16 in
   run_past_bugs database ?on_bug (fun ~on_bug ->
       List.iter
         (fun stage ->
-          while Recipes.drain_stage database ~on_bug stage ~scope do
+          while Recipes.drain_stage database ~on_bug ~parsed_files stage ~scope do
             ()
           done)
         stages)
@@ -300,7 +302,7 @@ type checker =
 let find_checker (stage : Kind.stage) : checker option =
   match stage with
   | Parse -> Some Parse
-  | Resolve | Check_imports -> Some Resolve
+  | Resolve -> Some Resolve
   | Elaborate_header | Elaborate | Check_signature -> Some Interface
   | Check_contract | Check_body -> Some Infer
   | Check_ownership -> Some Ownership
@@ -862,7 +864,7 @@ let describe_target rank =
   | Some (Fact fact) -> Some (Kind.show_fact fact, Kind.is_signature fact)
   | Some (Lookup lookup) when List.mem lookup Kind.lookups_of_definition ->
       Some (Kind.show_lookup lookup, false)
-  | Some (Lookup _ | Entity _ | Selection _) | None -> None
+  | Some (Lookup _ | Entity _) | None -> None
 
 let list_reads (database : t) paths ~is_source =
   let reads = Kind.encode_markers [ Reads ] in
@@ -1079,43 +1081,82 @@ let list_definitions_naming (database : t) (path : Path.t) =
                ((make_name_lookups database).list_members owner name))
     | Top _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _ | Unresolved _ -> [ path ]
   in
+  let references = Kind.encode_markers [ References ] in
+  let resolve_rank = Kind.rank_stage Resolve in
   List.sort_uniq compare
     (List.concat_map
        (fun path ->
          let id = Ids.of_path path in
+         let target = Tracker.locate (Entity Definition) id "" in
+         let resolve_modules =
+           List.filter_map
+             (fun (source : Store.endpoint) ->
+               if source.kind = resolve_rank then Some source.id else None)
+             (Store.list_sources database.store ~target ~markers:references)
+         in
+         let resolve_referrers =
+           List.filter_map
+             (fun (row : Store.definition) ->
+               if row.origin = Declarations.written_origin then
+                 let key = Declarations.decode_key row.key in
+                 match read_resolved database key with
+                 | Some resolved
+                   when List.exists (Path.equal path) (Resolve.list_referenced_definitions resolved)
+                   ->
+                     Some key
+                 | Some _ | None -> None
+               else None)
+             (Store.list_definitions_by_modules database.store ~modules:resolve_modules)
+         in
          List.map Declarations.decode_key
            (List.map
               (fun (row : Store.definition) -> row.key)
               (Store.list_definitions database.store Main (Of_path id))
-           @ Store.list_definitions_naming database.store
-               ~target:(Tracker.locate (Entity Definition) id "")
-               ~markers:(Kind.encode_markers [ References ])))
+           @ Store.list_definitions_naming database.store ~target ~markers:references)
+         @ resolve_referrers)
        paths)
 
 let list_readers_of_module (database : t) (module_ : Path.module_) =
-  let edges =
-    Store.list_edges_into database.store
-      ~target_kinds:[ Kind.rank_target (Lookup Module) ]
-      ~targets:[ Ids.of_module module_ ]
-      ~markers:(Kind.encode_markers [ Reads ])
-  in
-  let list_units stage =
+  let resolve_rank = Kind.rank_stage Resolve in
+  let module_ids =
     List.filter_map
-      (fun (edge : Store.read_edge) ->
-        if edge.source_kind = Kind.rank_stage stage then Some edge.source else None)
-      edges
+      (fun (source : Store.endpoint) -> if source.kind = resolve_rank then Some source.id else None)
+      (Store.list_sources database.store
+         ~target:(Tracker.locate (Entity Module) (Ids.of_module module_) "")
+         ~markers:(Kind.encode_markers [ References ]))
   in
-  ( List.sort_uniq compare
-      (List.map
-         (fun (_, _, key) -> Declarations.decode_key key)
-         (Store.list_definitions_identified database.store ~ids:(list_units Resolve))),
+  let files = Store.list_files_by_modules database.store ~modules:module_ids in
+  let file_by_id = Hashtbl.create (max 4 (List.length files)) in
+  let file_ids =
+    List.map
+      (fun (row : Store.file) ->
+        Hashtbl.replace file_by_id row.id (Declarations.decode_file row.key);
+        row.id)
+      files
+  in
+  let importing_files =
     List.sort_uniq compare
       (List.filter_map
-         (fun id ->
-           Option.map
-             (fun (row : Store.file) -> Declarations.decode_file row.key)
-             (Store.find_file database.store Main ~id))
-         (list_units Check_imports)) )
+         (fun (file_id, import) ->
+           if (Declarations.decode_import import).module_ = module_ then
+             Hashtbl.find_opt file_by_id file_id
+           else None)
+         (Store.list_imports_by_files database.store Main ~files:file_ids))
+  in
+  let definitions =
+    List.sort_uniq compare
+      (List.filter_map
+         (fun (row : Store.definition) ->
+           if row.origin = Declarations.written_origin then
+             let key = Declarations.decode_key row.key in
+             match read_resolved database key with
+             | Some resolved when List.mem module_ (Resolve.list_referenced_modules resolved) ->
+                 Some key
+             | Some _ | None -> None
+           else None)
+         (Store.list_definitions_by_modules database.store ~modules:module_ids))
+  in
+  (definitions, importing_files)
 
 module Kind = Kind
 
@@ -1251,6 +1292,7 @@ module For_testing = struct
   let identify_file = Ids.of_file
   let identify_module = Ids.of_module
   let identify_package = Ids.of_package
+  let identify_dependency = Ids.of_dependency
   let identify_item = Ids.of_item
 
   let list_reads (database : t) stage id =

@@ -1,8 +1,3 @@
-let is_public (lookups : Lookups.t) (module_ : Path.module_) name =
-  match lookups.interface.names.find module_ name with
-  | Some entry -> Resolve.Names.is_public entry.visibility
-  | None -> true
-
 let is_declared_public (lookups : Lookups.t) path =
   match lookups.interface.names.find_key path with
   | Some key -> Resolve.Names.is_public (lookups.interface.names.read_declaration key).visibility
@@ -10,7 +5,7 @@ let is_declared_public (lookups : Lookups.t) path =
 
 let rec is_visible_to_other_packages (lookups : Lookups.t) (path : Path.t) =
   match path with
-  | Top { module_; name } -> module_ = Well_known.intrinsic_module || is_public lookups module_ name
+  | Top { module_; _ } -> module_ = Well_known.intrinsic_module || is_declared_public lookups path
   | Method { owner; _ } | Member_constant { owner; _ } ->
       is_visible_to_other_packages lookups owner && is_declared_public lookups path
   | Default { owner; _ } -> is_visible_to_other_packages lookups owner

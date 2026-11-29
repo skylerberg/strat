@@ -63,7 +63,6 @@ let mark_position_holders tracker target id name =
     Store.mark_position_holders_stale tracker.store ~target:(locate target id name) ~markers:reads
       ~stages:stages_holding_positions
 
-let import_kind = Kind.rank_target (Entity Import)
 let definition_kind = Kind.rank_target (Entity Definition)
 
 let proof_graph : Store.proof_graph =
@@ -86,7 +85,6 @@ let follow_edge_changes tracker (stage : Kind.stage) changes_by_unit =
   in
   let unexported_paths = ref [] in
   let instantiation_ids = ref [] in
-  let reader_targets = ref [] in
   let recursion_paths = ref [] in
   List.iter
     (fun (id, changes) ->
@@ -104,12 +102,6 @@ let follow_edge_changes tracker (stage : Kind.stage) changes_by_unit =
             changes
         then instantiation_ids := id :: !instantiation_ids
       end;
-      List.iter
-        (fun (change : Store.edge_change) ->
-          if change.changed.kind = import_kind && differs change References then
-            reader_targets :=
-              (Kind.Selection Import_references, change.changed.id, "") :: !reader_targets)
-        changes;
       if
         stage = List_calls
         && List.exists
@@ -128,7 +120,6 @@ let follow_edge_changes tracker (stage : Kind.stage) changes_by_unit =
     Store.mark_stale tracker.store ~stage ~ids:!instantiation_ids;
     Store.mark_reported_units_stale tracker.store ~stage
   end;
-  if !reader_targets <> [] then mark_readers_of_all tracker !reader_targets;
   if !recursion_paths <> [] then mark_groups_stale tracker !recursion_paths
 
 let replace_edges tracker stage units =
@@ -207,7 +198,7 @@ type 'result computed_unit = {
   distinct_reads : int;
 }
 
-let run_batch tracker ?on_bug stage ids ~compute ~commit =
+let run_batch_observed tracker ?on_bug stage ids ~compute ~commit =
   if ids <> [] then begin
     let succeeded = ref [] in
     List.iter
@@ -250,15 +241,23 @@ let run_batch tracker ?on_bug stage ids ~compute ~commit =
                    distinct_reads = unit.distinct_reads;
                  }))
           succeeded;
-        ignore
-          (replace_edges tracker stage (List.map (fun unit -> (unit.id, unit.edges)) succeeded));
-        commit (List.map (fun unit -> (unit.id, unit.result)) succeeded)
+        let edge_changes =
+          replace_edges tracker stage (List.map (fun unit -> (unit.id, unit.edges)) succeeded)
+        in
+        commit
+          (List.map2
+             (fun unit (_, changes) -> (unit.id, unit.result, changes))
+             succeeded edge_changes)
       with raised ->
         let backtrace = Printexc.get_raw_backtrace () in
         Store.mark_stale tracker.store ~stage:rank ~ids:succeeded_ids;
         Printexc.raise_with_backtrace raised backtrace
     end
   end
+
+let run_batch tracker ?on_bug stage ids ~compute ~commit =
+  run_batch_observed tracker ?on_bug stage ids ~compute ~commit:(fun results ->
+      commit (List.map (fun (id, result, _) -> (id, result)) results))
 
 let remove_edges tracker stage id = ignore (replace_edges tracker stage [ (id, []) ])
 
@@ -289,8 +288,8 @@ type 'value fact = {
 
 type any_fact = Any : 'value fact -> any_fact
 
-let make_stored ~table ~id_column ~fixed ~columns =
-  Store.make_fact ~table ~id_column ~fixed ~columns:("state" :: columns)
+let make_stored ~stale_of_module ~table ~id_column ~fixed ~columns =
+  Store.make_fact ~stale_of_module ~table ~id_column ~fixed ~columns:("state" :: columns)
 
 let facts_of_stages : (Kind.stage, any_fact) Hashtbl.t = Hashtbl.create 32
 let list_facts stage = List.rev (Hashtbl.find_all facts_of_stages stage)
@@ -304,7 +303,8 @@ let make_fact ~stage ~table ~id_column ~fixed ~groups ~encode ~decode =
           table;
           stage;
           targets = List.map fst groups;
-          stored = make_stored ~table ~id_column ~fixed ~columns;
+          stored =
+            make_stored ~stale_of_module:(stage = Kind.Resolve) ~table ~id_column ~fixed ~columns;
           width = List.length columns;
           id_column;
           is_keyed_by_path = id_column = "path";
@@ -323,7 +323,7 @@ let make_view ~stage ~table ~id_column ~fixed ~target ~columns ~decode =
     table;
     stage;
     targets = [ target ];
-    stored = make_stored ~table ~id_column ~fixed ~columns;
+    stored = make_stored ~stale_of_module:false ~table ~id_column ~fixed ~columns;
     width = List.length columns;
     id_column;
     is_keyed_by_path = id_column = "path";
@@ -397,7 +397,15 @@ let find tracker recorder view package ~id =
   | Stale -> (
       match
         List.find_map
-          (fun stage -> Hashtbl.find_opt tracker.bugs (Kind.rank_stage stage, id))
+          (fun stage ->
+            let bug_id =
+              if stage = Kind.Resolve then
+                match Store.find_definition tracker.store Main ~id with
+                | Some row -> row.module_
+                | None -> id
+              else id
+            in
+            Hashtbl.find_opt tracker.bugs (Kind.rank_stage stage, bug_id))
           (view.stage :: List.map (fun guard -> guard.guard_stage) (Option.to_list view.guard))
       with
       | Some bug -> raise (Compiler_bug.Bug bug)
@@ -431,35 +439,65 @@ let rec list_changed_groups groups before after =
       let changed = list_changed_groups rest (List.drop width before) (List.drop width after) in
       if is_equal then changed else target :: changed
 
+let write_batch_observed tracker fact items =
+  match items with
+  | [] -> []
+  | items ->
+      let stored = fact.whole.stored in
+      let before_by_id = Hashtbl.create (List.length items) in
+      List.iter
+        (fun (id, cells) -> Hashtbl.replace before_by_id id cells)
+        (Store.list_stored_facts tracker.store stored ~ids:(List.map fst items));
+      let reader_targets = ref [] in
+      let size_changed = ref [] in
+      let results =
+        List.map
+          (fun (id, outcome) ->
+            let before = Hashtbl.find_opt before_by_id id in
+            let changed =
+              match (before, Option.map (encode fact) outcome) with
+              | None, None -> []
+              | Some _, None ->
+                  Store.remove_fact tracker.store stored ~id;
+                  fact.whole.targets
+              | before, Some cells ->
+                  let changed =
+                    match Option.map Array.to_list before with
+                    | Some (state_before :: before) when state_before = List.hd cells ->
+                        list_changed_groups fact.groups before (List.tl cells)
+                    | Some _ | None -> fact.whole.targets
+                  in
+                  if Option.map Array.to_list before <> Some cells then
+                    Store.replace_fact tracker.store stored ~id cells;
+                  changed
+            in
+            List.iter
+              (fun target -> reader_targets := (Kind.Fact target, id, "") :: !reader_targets)
+              (List.concat_map Kind.list_read_targets changed);
+            if List.mem Kind.Size_changes changed then size_changed := id :: !size_changed;
+            !observer
+              (if changed = [] then Unchanged { stage = fact.whole.stage; id }
+               else Written { stage = fact.whole.stage; id; is_removal = Option.is_none outcome });
+            ( id,
+              Option.map
+                (fun (cells : Store.cell array) -> decode_state fact.whole.table cells.(0))
+                before,
+              changed <> [] ))
+          items
+      in
+      mark_readers_of_all tracker !reader_targets;
+      mark_groups_stale tracker !size_changed;
+      results
+
+let write_batch tracker fact items =
+  List.map
+    (fun (id, state_before, _) -> (id, state_before))
+    (write_batch_observed tracker fact items)
+
 let write_observed tracker fact ~id outcome =
-  let stored = fact.whole.stored in
-  let before = Store.find_stored_fact tracker.store stored ~id in
-  let changed =
-    match (before, Option.map (encode fact) outcome) with
-    | None, None -> []
-    | Some _, None ->
-        Store.remove_fact tracker.store stored ~id;
-        fact.whole.targets
-    | before, Some cells ->
-        let changed =
-          match Option.map Array.to_list before with
-          | Some (state_before :: before) when state_before = List.hd cells ->
-              list_changed_groups fact.groups before (List.tl cells)
-          | Some _ | None -> fact.whole.targets
-        in
-        if Option.map Array.to_list before <> Some cells then
-          Store.replace_fact tracker.store stored ~id cells;
-        changed
-  in
-  List.iter
-    (fun target -> mark_readers tracker (Fact target) id "")
-    (List.concat_map Kind.list_read_targets changed);
-  if List.mem Kind.Size_changes changed then mark_groups_stale tracker [ id ];
-  !observer
-    (if changed = [] then Unchanged { stage = fact.whole.stage; id }
-     else Written { stage = fact.whole.stage; id; is_removal = Option.is_none outcome });
-  ( Option.map (fun (cells : Store.cell array) -> decode_state fact.whole.table cells.(0)) before,
-    changed <> [] )
+  match write_batch_observed tracker fact [ (id, outcome) ] with
+  | [ (_, state_before, is_changed) ] -> (state_before, is_changed)
+  | _ -> (None, false)
 
 let write tracker fact ~id outcome = fst (write_observed tracker fact ~id outcome)
 
@@ -470,7 +508,17 @@ let report stage id ~is_changed =
 let report_computed stage ids = !observer (Computed { stage; ids; reads = 0; distinct_reads = 0 })
 
 let forget tracker stage id =
-  List.iter (fun (Any fact) -> ignore (write tracker fact ~id None)) (list_facts stage);
+  let fact_ids =
+    if stage = Kind.Resolve then
+      List.map
+        (fun (row : Store.definition) -> row.id)
+        (Store.list_definitions tracker.store Main (Of_module id))
+    else [ id ]
+  in
+  List.iter
+    (fun (Any fact) ->
+      ignore (write_batch tracker fact (List.map (fun fact_id -> (fact_id, None)) fact_ids)))
+    (list_facts stage);
   remove_edges tracker stage id;
   ignore
     (Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
@@ -503,10 +551,28 @@ let replace_file_diagnostics_batch tracker stage items =
          })
        items)
 
-let replace_file_diagnostics tracker stage ~package ~file diagnostics =
-  match replace_file_diagnostics_batch tracker stage [ (package, file, diagnostics) ] with
-  | [ (_, is_changed) ] -> is_changed
-  | _ -> false
+let replace_module_diagnostics_batch tracker stage items =
+  Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
+    (List.map
+       (fun (package, module_id, definition_diagnostics, file_diagnostics) : Store.unit_diagnostics
+          ->
+         {
+           unit = module_id;
+           package = Path.show_package package;
+           diagnostics =
+             List.map
+               (fun (definition, diagnostic) ->
+                 encode_diagnostic ~definition:(Some definition) ~file:None
+                   (Catalog.describe diagnostic) diagnostic)
+               definition_diagnostics
+             @ List.map
+                 (fun (file, diagnostic) ->
+                   encode_diagnostic ~definition:None ~file:(Some file)
+                     (Renderer.describe_file_diagnostic diagnostic)
+                     diagnostic)
+                 file_diagnostics;
+         })
+       items)
 
 let replace_placed_diagnostics tracker stage ~package ~unit placed =
   match

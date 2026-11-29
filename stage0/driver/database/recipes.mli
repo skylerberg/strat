@@ -1,5 +1,6 @@
 val dependency_stages : Kind.stage list
 val item_stages : Kind.stage list
+val load_all_exports : Tracker.t -> Path.package list * Resolve.Exports.t
 val replace_builtin_entries : Tracker.t -> unit
 val write_file : Tracker.t -> package:string -> Path.file -> string -> unit
 val remove_file : Tracker.t -> Path.file -> unit
@@ -12,7 +13,12 @@ val drain_decide :
   Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> scope:Store.scope -> Solver.t Lazy.t -> unit
 
 val drain_stage :
-  Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> Kind.stage -> scope:Store.scope -> bool
+  Tracker.t ->
+  ?on_bug:(Compiler_bug.t -> unit) ->
+  ?parsed_files:(int, Syntax.file) Hashtbl.t ->
+  Kind.stage ->
+  scope:Store.scope ->
+  bool
 
 val drain_live_items : Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> string list option -> unit
 

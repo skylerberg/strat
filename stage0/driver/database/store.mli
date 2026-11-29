@@ -25,13 +25,18 @@ val write_meta : t -> string -> string -> unit
 type fact
 
 val make_fact :
-  table:string -> id_column:string -> fixed:(string * cell) list -> columns:string list -> fact
+  stale_of_module:bool ->
+  table:string ->
+  id_column:string ->
+  fixed:(string * cell) list ->
+  columns:string list ->
+  fact
 
 type 'row current = Current of 'row | Absent | Stale
 
 val guard_fact : fact -> table:string -> id_column:string -> fact
 val find_fact : t -> schema -> fact -> id:int -> stages:int list -> cell array current
-val find_stored_fact : t -> fact -> id:int -> cell array option
+val list_stored_facts : t -> fact -> ids:int list -> (int * cell array) list
 val replace_fact : t -> fact -> id:int -> cell list -> unit
 val remove_fact : t -> fact -> id:int -> unit
 
@@ -46,6 +51,7 @@ type diagnostic = {
 type unit_diagnostics = { unit : int; package : string; diagnostics : diagnostic list }
 
 val has_diagnostic : t -> stage:int -> unit:int -> bool
+val list_diagnostic_units : t -> stage:int -> units:int list -> int list
 val mark_reported_units_stale : t -> stage:int -> unit
 val replace_diagnostics : t -> stage:int -> unit_diagnostics list -> (int * bool) list
 val has_unchecked_body : t -> package:string -> skipped_kind:int option -> bool
@@ -69,10 +75,6 @@ val list_targets_with_source :
 
 val list_sources : t -> target:endpoint -> markers:int -> endpoint list
 val list_definitions_naming : t -> target:endpoint -> markers:int -> string list
-
-val list_names_of_edges_into_many :
-  t -> kind:int -> ids:int list -> markers:int -> (int * string) list
-
 val mark_sources_stale : t -> target:endpoint -> markers:int -> unit
 
 val mark_stage_of_sources_stale :
@@ -217,11 +219,9 @@ type entry = {
   is_generic : bool;
 }
 
-val list_file_entries : t -> file:int -> entry list
-val replace_file_entries : t -> file:int -> entry list -> unit
-val find_entry : t -> schema -> module_:int -> name:string -> entry option
-val list_entries_by_module_and_name : t -> schema -> pairs:(int * string) list -> entry list
-val list_module_entries : t -> schema -> module_:int -> entry list
+val list_file_entries : t -> files:int list -> entry list
+val replace_file_entries : t -> files:int list -> entry list -> unit
+val list_schema_entries : t -> schema -> entry list
 
 type definition = {
   id : int;
@@ -254,6 +254,7 @@ type selection =
   | Of_path of int
 
 val find_definition : t -> schema -> id:int -> definition option
+val list_definitions_by_modules : t -> modules:int list -> definition list
 val list_definitions : t -> schema -> selection -> definition list
 
 val find_source_definition :
@@ -269,8 +270,11 @@ val replace_definition : t -> definition -> unit
 val remove_definition : t -> id:int -> unit
 
 type syntax = { tree : string; spans : string; syntax_errors : string }
+type definition_syntax = { definition : definition; syntax : syntax }
 
-val find_syntax : t -> schema -> definition:int -> syntax option
+val list_definition_syntax_by_modules : t -> modules:int list -> definition_syntax list
+val list_syntax_by_definitions : t -> ids:int list -> (int * syntax) list
+val list_trees_routed : t -> ids:(Path.package * int) list -> (int * string) list
 val find_tree : t -> schema -> definition:int -> string option
 val find_spans : t -> schema -> definition:int -> string option
 val find_syntax_errors : t -> schema -> definition:int -> string option
@@ -283,7 +287,7 @@ val remove_package : t -> name:string -> unit
 val list_packages : t -> schema -> string list
 val list_dependencies : t -> schema -> package:string -> dependency list
 val list_dependencies_by_packages : t -> schema -> packages:string list -> dependency list
-val find_dependency : t -> id:int -> dependency option
+val list_dependencies_by_id : t -> ids:int list -> dependency list
 
 type file = {
   id : int;
@@ -295,17 +299,14 @@ type file = {
 }
 
 val find_file : t -> schema -> id:int -> file option
+val list_files_by_id : t -> ids:int list -> file list
+val list_files_by_modules : t -> modules:int list -> file list
 val list_files : t -> schema -> selection -> file list
 val replace_file : t -> file -> unit
 val remove_file : t -> id:int -> unit
 
-type import_check_file = { id : int; key : string; hides_unused : bool }
-
-val list_import_check_files : t -> parse_stage:int -> files:int list -> import_check_file list
-
 type import = { name : string; module_ : string; base : int; stop : int }
 
-val list_imports : t -> schema -> file:int -> import list
 val list_imports_by_files : t -> schema -> files:int list -> (int * import) list
 val replace_imports : t -> file:int -> import list -> unit
 
@@ -318,9 +319,10 @@ type impl = {
   entry : string;
 }
 
-type impl_selection = Impls_of_trait of int | Impls_of_type of int | Impls_of_module of int
+type impl_selection = Impls_of_trait of int | Impls_of_type of int
 
 val list_impls : t -> schema -> package:string -> impl_selection -> impl list
+val list_impls_by_modules : t -> modules:int list -> impl list
 val replace_module_impls : t -> package:string -> module_:int -> impl list -> unit
 
 type law_proof = { definition : int; module_ : int; trait : int; law : string; type_ : int }
@@ -328,13 +330,9 @@ type law_proof = { definition : int; module_ : int; trait : int; law : string; t
 val list_law_proofs :
   t -> schema -> package:string -> trait:int -> law:string -> type_:int -> int list
 
-val replace_module_law_proofs :
-  t -> package:string -> module_:int -> law_proof list -> law_proof list
-
-val has_module : t -> schema -> module_:int -> bool
-val list_existing_modules : t -> modules:(Path.package * int) list -> int list
+val list_law_proofs_by_modules : t -> modules:int list -> law_proof list
+val replace_module_law_proofs : t -> package:string -> module_:int -> law_proof list -> unit
 val find_place : t -> schema -> definition:int -> (string * int) option
-val find_file_order : t -> schema -> definition:int -> (string * int) option
 val find_text : t -> schema -> definition:int -> string option
 val find_definition_key : t -> schema -> id:int -> string option
 val list_member_keys : t -> schema -> owner:int -> member:string -> origin:int -> string list
@@ -357,4 +355,5 @@ val list_containers_of_member :
 
 val replace_module : t -> id:int -> package:string -> name:string -> key:string -> unit
 val remove_module : t -> id:int -> unit
-val find_module_key : t -> schema -> id:int -> string option
+val list_module_keys_by_id : t -> ids:int list -> (int * string) list
+val list_schema_modules : t -> schema -> (int * string) list

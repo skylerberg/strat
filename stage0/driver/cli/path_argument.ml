@@ -38,22 +38,25 @@ let list_shown_declarations (names : Resolve.Names.lookups) packages =
   |> List.filter (fun (declaration : Resolve.Names.declaration) ->
       declaration.key.ordinal = 0 && is_shown packages declaration)
 
-let find_module (names : Resolve.Names.lookups) written =
-  match names.split_module written with
-  | Some module_ when names.module_exists module_ -> Some module_
+let find_module exports shown_packages written =
+  match Path.split_module ~is_package:(fun package -> List.mem package shown_packages) written with
+  | Some module_ when Resolve.Exports.has_module exports module_ -> Some module_
   | Some _ | None -> None
 
-let list_bare_name_modules (names : Resolve.Names.lookups) packages name =
+let list_bare_name_modules exports packages name =
   match
     List.filter
-      (fun module_ -> Option.is_some (names.find module_ name))
+      (fun module_ -> Option.is_some (Resolve.Exports.find exports module_ name))
       (List.map (fun package : Path.module_ -> { package; modules = [] }) packages)
   with
   | [] -> Option.to_list (Resolve.Prelude.find_type name)
   | roots -> roots
 
-let resolve_exactly (names : Resolve.Names.lookups) packages written =
-  match (names.split_module written, find_module names written) with
+let resolve_exactly exports shown_packages packages written =
+  let split =
+    Path.split_module ~is_package:(fun package -> List.mem package shown_packages) written
+  in
+  match (split, find_module exports shown_packages written) with
   | Some { package; modules = [] }, _ -> [ Package package ]
   | _, Some module_ -> [ Module module_ ]
   | _, None -> (
@@ -62,13 +65,13 @@ let resolve_exactly (names : Resolve.Names.lookups) packages written =
       | name :: reversed_prefix ->
           List.filter_map
             (fun (module_ : Path.module_) ->
-              match names.find module_ name with
+              match Resolve.Exports.find exports module_ name with
               | Some entry when is_visible packages module_ entry.visibility ->
                   Some (Definition (Top { module_; name }))
               | Some _ | None -> None)
             (match List.rev reversed_prefix with
-            | [] -> list_bare_name_modules names packages name
-            | prefix -> Option.to_list (find_module names prefix)))
+            | [] -> list_bare_name_modules exports packages name
+            | prefix -> Option.to_list (find_module exports shown_packages prefix)))
 
 let has_suffix names ~suffix =
   let skipped = List.length names - List.length suffix in
@@ -160,12 +163,12 @@ let list_type_members names packages candidates type_ =
     (List.filter (is_member_of type_) candidates @ list_array_methods_of_list candidates type_)
   @ List.concat_map list_trait_members (list_implemented_traits names packages type_)
 
-let list_owners (names : Resolve.Names.lookups) packages argument declarations =
+let list_owners exports shown_packages packages argument declarations =
   let written = argument.prefix @ [ argument.last ] in
   match
     List.filter_map
       (function Definition path -> Some path | Package _ | Module _ | Trait_member _ -> None)
-      (resolve_exactly names packages written)
+      (resolve_exactly exports shown_packages packages written)
   with
   | [] ->
       List.filter_map
@@ -174,32 +177,36 @@ let list_owners (names : Resolve.Names.lookups) packages argument declarations =
         (Lazy.force declarations)
   | owners -> owners
 
-let resolve names packages argument =
+let resolve database packages argument =
+  let names = Database.make_name_lookups database in
+  let all_packages, exports = Database.load_exports database in
   let declarations = lazy (list_shown_declarations names packages) in
   match argument.member with
   | None -> (
       let written = argument.prefix @ [ argument.last ] in
-      match resolve_exactly names packages written with
+      match resolve_exactly exports all_packages packages written with
       | [] -> resolve_by_suffix (Lazy.force declarations) written
       | exact -> exact)
   | Some member ->
       let candidates = list_named_members (Lazy.force declarations) member in
       List.concat_map
         (list_type_members names packages candidates)
-        (list_owners names packages argument declarations)
+        (list_owners exports all_packages packages argument declarations)
 
 let is_related ~type_ other =
   let name = Path.show_name type_ and other_name = Path.show_name other in
   (not (Path.equal type_ other))
   && (String.includes ~affix:name other_name || String.includes ~affix:other_name name)
 
-let explain_missing names packages text =
+let explain_missing database packages text =
+  let names = Database.make_name_lookups database in
+  let all_packages, exports = Database.load_exports database in
   let argument = parse text in
   let declarations = lazy (list_shown_declarations names packages) in
   match argument.member with
   | None -> Printf.sprintf "Nothing named `%s` is visible here." text
   | Some member -> (
-      match list_owners names packages argument declarations with
+      match list_owners exports all_packages packages argument declarations with
       | [] -> Printf.sprintf "Nothing named `%s` is visible here." text
       | owners ->
           let candidates = list_named_members (Lazy.force declarations) member in

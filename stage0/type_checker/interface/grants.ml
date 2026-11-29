@@ -1,33 +1,43 @@
-let resolve_capability (names : Resolve.Names.lookups) ~package (capability : Grant.capability) :
-    Path.t option =
+let resolve_grant ~exports ~all_packages ~(package : Path.package) ~dependencies capabilities :
+    Environment.grant * Path.module_ list =
+  let from : Path.module_ = { package; modules = [] } in
+  let is_package candidate = List.mem candidate all_packages in
+  let read_modules = ref [] in
+  let note_module module_ =
+    if not (List.mem module_ !read_modules) then read_modules := module_ :: !read_modules
+  in
   let find_visible_capability (module_ : Path.module_) name =
-    if not (Resolve.Names.is_visible_module names ~from:{ package; modules = [] } module_) then None
-    else
-      match names.find module_ name with
+    if
+      not
+        (Resolve.Names.is_package_visible ~from ~dependencies module_.package
+        && Resolve.Exports.has_module exports module_)
+    then None
+    else begin
+      note_module module_;
+      match Resolve.Exports.find exports module_ name with
       | Some { kind = Capability; visibility; _ }
         when Resolve.Names.is_visible_to_package ~package module_ visibility ->
           Some (Path.Top { module_; name })
       | _ -> None
+    end
   in
-  match capability with
-  | Prelude name -> find_visible_capability Grant.prelude_capability_module name
-  | Full_path { module_names; name } ->
-      Option.bind (names.split_module module_names) (fun module_ ->
-          find_visible_capability module_ name)
-
-let resolve_grant names ~package capabilities : Environment.grant =
+  let resolve_capability : Grant.capability -> Path.t option = function
+    | Prelude name -> find_visible_capability Grant.prelude_capability_module name
+    | Full_path { module_names; name } ->
+        Option.bind (Path.split_module ~is_package module_names) (fun module_ ->
+            find_visible_capability module_ name)
+  in
   let resolved =
-    List.map
-      (fun capability -> (capability, resolve_capability names ~package capability))
-      capabilities
+    List.map (fun capability -> (capability, resolve_capability capability)) capabilities
   in
-  {
-    capabilities = List.filter_map snd resolved;
-    unknown =
-      List.filter_map
-        (fun (capability, path) -> if path = None then Some capability else None)
-        resolved;
-  }
+  ( {
+      capabilities = List.filter_map snd resolved;
+      unknown =
+        List.filter_map
+          (fun (capability, path) -> if path = None then Some capability else None)
+          resolved;
+    },
+    List.sort_uniq compare !read_modules )
 
 let needs_grant ~package ~of_ = of_ <> package && of_ <> Path.standard_package
 

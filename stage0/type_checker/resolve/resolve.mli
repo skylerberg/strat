@@ -1,3 +1,13 @@
+module Exports : sig
+  type t = Exports.t
+
+  val empty : t
+  val of_entries : modules:Path.module_ list -> entries:(Path.module_ * Names.entry list) list -> t
+  val has_module : t -> Path.module_ -> bool
+  val find : t -> Path.module_ -> string -> Names.entry option
+  val list_entries : t -> Path.module_ -> Names.entry list
+end
+
 module Names : module type of struct
   include Names
 end
@@ -70,6 +80,7 @@ type resolution = { resolved : resolved; used_imports : string list }
 val sections : section list
 val merge : resolved list -> resolved
 val list_referenced_definitions : resolved -> Path.t list
+val list_referenced_modules : resolved -> Path.module_ list
 
 type head = {
   name : Syntax.name;
@@ -79,22 +90,6 @@ type head = {
 
 val find_head : resolved -> Syntax.expression -> head option
 
-val resolve :
-  Names.lookups -> Names.key -> (section * (resolution, Catalog.diagnostic list) result option) list
-
-type checked_import = {
-  import : Namespace.import;
-  module_exists : bool;
-  local_entry : Names.entry option;
-}
-
-val list_file_diagnostics :
-  module_:Path.module_ ->
-  dependencies:Path.package list ->
-  used:string list option ->
-  checked_import list ->
-  Catalog.Resolve.import list
-
 type trait_header = {
   associated : string list;
   capabilities : string list;
@@ -102,4 +97,50 @@ type trait_header = {
   laws : string list;
 }
 
-val make_trait_header : Syntax.definition -> resolved -> trait_header option
+type module_file = { file : Path.file; imports : Namespace.import list; has_parse_errors : bool }
+type container = { path : Path.t; definition : Syntax.definition; is_header_broken : bool }
+
+type module_definition = {
+  key : Names.key;
+  definition : Syntax.definition;
+  node_count : int;
+  broken_parts : Parts.part list;
+  container : container option;
+  file : Path.file;
+  position : int;
+}
+
+type module_input = {
+  module_ : Path.module_;
+  files : module_file list;
+  definitions : module_definition list;
+}
+
+type definition_resolution = {
+  key : Names.key;
+  file : Path.file;
+  is_trait : bool;
+  sections : (section * (resolution, Catalog.diagnostic list) result option) list;
+  trait_header : trait_header option;
+  referenced_definitions : Path.t list;
+  referenced_modules : Path.module_ list;
+}
+
+type module_resolution = {
+  definitions : definition_resolution list;
+  file_diagnostics : (Path.file * Catalog.Resolve.import list) list;
+  read_modules : Path.module_ list;
+}
+
+val extract_trait_laws : Syntax.definition -> (string * string list) list
+
+val list_law_proof_traits :
+  exports:Exports.t -> visible_packages:Path.package list -> module_input -> Path.t list
+
+val resolve_module :
+  exports:Exports.t ->
+  visible_packages:Path.package list ->
+  dependencies:Path.package list ->
+  law_parameters:(Path.t * (string * string list) list) list ->
+  module_input ->
+  module_resolution

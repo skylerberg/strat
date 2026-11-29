@@ -103,12 +103,7 @@ let list_trait_paths (trait : Types.trait_reference) =
   trait.trait :: List.concat_map list_argument_paths trait.trait_arguments
 
 let find_visibility (state : Checking.state) (path : Path.t) =
-  match path with
-  | Top { module_; name } -> (
-      match state.lookups.names.find module_ name with
-      | Some entry -> Some entry.visibility
-      | None -> None)
-  | _ -> None
+  Option.map snd (Resolve.Names.find_top_declaration state.lookups.names path)
 
 let check_private_in_public state ~visibility paths (span : Core.origin) =
   if Resolve.Names.is_public visibility then
@@ -126,9 +121,9 @@ let check_method_location (state : Checking.state) (head : Syntax.type_head) =
     | _ -> None
   in
   match owner with
-  | Some (Top { module_ = owner_module; name } as owner) -> (
-      match state.lookups.names.find owner_module name with
-      | Some { kind = Type; visibility; _ } ->
+  | Some (Top { module_ = owner_module; _ } as owner) -> (
+      match Resolve.Names.find_top_declaration state.lookups.names owner with
+      | Some (Type, visibility) ->
           if owner_module.package <> state.key.module_.package then
             Checking.report state
               (Method_outside_package

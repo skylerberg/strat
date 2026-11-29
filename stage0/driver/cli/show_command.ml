@@ -61,7 +61,7 @@ let show_definition snapshot database (names : Resolve.Names.lookups) packages ~
   }
 
 let find snapshot database names packages ~body text =
-  match Path_argument.resolve names packages (Path_argument.parse text) with
+  match Path_argument.resolve database packages (Path_argument.parse text) with
   | [] -> None
   | targets ->
       Some
@@ -133,7 +133,7 @@ let run ~paths ~body =
     List.iter
       (fun (path, definitions) ->
         match definitions with
-        | None -> Output.eprint_line (Path_argument.explain_missing names packages path)
+        | None -> Output.eprint_line (Path_argument.explain_missing database packages path)
         | Some [] -> Output.eprintf "`%s` is visible here but has no definition to show.\n" path
         | Some (_ :: _) -> ())
       results

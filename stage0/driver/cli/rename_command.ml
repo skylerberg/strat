@@ -52,7 +52,7 @@ let resolve_target database packages from_ =
   let names = Database.make_name_lookups database in
   match
     List.filter_map (find_renamed names packages)
-      (Path_argument.resolve names packages (Path_argument.parse from_))
+      (Path_argument.resolve database packages (Path_argument.parse from_))
   with
   | [ target ] -> target
   | [] -> Outcome.raise_cannot_run "Nothing named `%s` is defined in this project's packages." from_

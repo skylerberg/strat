@@ -1,5 +1,10 @@
 val resolve_grant :
-  Resolve.Names.lookups -> package:Path.package -> Grant.capability list -> Environment.grant
+  exports:Resolve.Exports.t ->
+  all_packages:Path.package list ->
+  package:Path.package ->
+  dependencies:Path.package list ->
+  Grant.capability list ->
+  Environment.grant * Path.module_ list
 
 val needs_grant : package:Path.package -> of_:Path.package -> bool
 

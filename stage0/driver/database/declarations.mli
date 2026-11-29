@@ -11,7 +11,6 @@ type impl_entry = { declared_in : Path.module_; entry : (Path.t * Path.t) * Path
 val make_lookups :
   Store.t ->
   note:(Kind.lookup -> int -> string -> unit) ->
-  is_package:(Path.package -> bool) ->
   list_dependency_names:(Path.package -> Path.package list) ->
   Resolve.Names.lookups
 
@@ -27,7 +26,7 @@ val list_replaced_lookups :
 
 type written = {
   changes : change list;
-  files_with_changed_imports : int list;
+  has_changed_imports : bool;
   added : Store.definition list;
   removed : Store.definition list;
 }
@@ -54,9 +53,7 @@ val decode_file : string -> Path.file
 val decode_kind : int -> Resolve.Names.kind
 val rank_kind : Resolve.Names.kind -> int
 
-val write_module :
+val write_modules :
   Store.t ->
-  Path.module_ ->
-  files:(Path.file * string) list ->
-  Resolve.Namespace.module_declarations ->
-  written
+  (int * Path.module_ * (Path.file * string) list * Resolve.Namespace.module_declarations) list ->
+  (int * written) list

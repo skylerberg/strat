@@ -1,7 +1,3 @@
-let is_package (database : Tracker.t) package =
-  List.mem package (Store.list_project database.store)
-  || Store.locate_schema database.store package <> Main
-
 let is_worked_on (database : Tracker.t) package =
   List.mem package (Store.list_project database.store)
 
@@ -30,7 +26,7 @@ let make_names (database : Tracker.t) (recorder : Tracker.recorder) =
   let names =
     Declarations.make_lookups database.store
       ~note:(fun lookup scope name -> recorder.note Reads (Lookup lookup) scope name)
-      ~is_package:(is_package database) ~list_dependency_names:(list_dependency_names database)
+      ~list_dependency_names:(list_dependency_names database)
   in
   if recorder == Tracker.untracked then names
   else
