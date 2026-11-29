@@ -6,6 +6,8 @@ type check = {
   holds_when : Types.condition;
   goal : Logic.term;
   is_proven_by_evaluation : bool;
+  is_bit_vector : bool;
+  is_panic_gated : bool;
   can_be_required : bool;
 }
 
@@ -21,8 +23,20 @@ and stmt =
 and block = stmt list
 
 let make_check ?cited ?(fixes = []) ?(holds_when = []) ?(is_proven_by_evaluation = false)
-    ?(can_be_required = false) location obligation goal =
-  { obligation; location; cited; fixes; holds_when; goal; is_proven_by_evaluation; can_be_required }
+    ?(is_bit_vector = false) ?(is_panic_gated = false) ?(can_be_required = false) location
+    obligation goal =
+  {
+    obligation;
+    location;
+    cited;
+    fixes;
+    holds_when;
+    goal;
+    is_proven_by_evaluation;
+    is_bit_vector;
+    is_panic_gated;
+    can_be_required;
+  }
 
 let assume = function Logic.Boolean true -> [] | fact -> [ Assume fact ]
 

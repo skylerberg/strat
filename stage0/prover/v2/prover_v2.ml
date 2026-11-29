@@ -59,7 +59,12 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
     match declaration.kind with
     | (Function | Method | Test) when Mir.find_code (lookups.mir.read_body_part key) = None ->
         Not_proven_here
-    | Trait | Capability | Impl | Law_proof -> Not_proven_here
+    | Trait | Capability -> Not_proven_here
+    | Impl -> (
+        match Translate.translate_impl lookups source ~path:key.path with
+        | Some outcome -> Obligations outcome
+        | None -> Not_proven_here)
+    | Law_proof -> Obligations (Translate.translate_law_proof lookups source ~path:key.path)
     | Theorem -> Obligations (Translate.translate_function lookups source ~path:key.path)
     | Function | Method | Test -> (
         let prove_with substitution =
@@ -85,13 +90,22 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
             Obligations (Translate.merge_outcomes outcomes))
     | Constant | Member_constant ->
         Obligations (Translate.translate_constant lookups source ~path:key.path)
-    | Type -> (
-        match Mir.read_type_clauses lookups.mir key.path with
-        | Some { form = { invariants = _ :: _; _ }; _ } ->
-            Obligations (Translate.translate_type lookups source ~path:key.path)
-        | Some { form = { potential = Some _; _ }; _ } ->
-            Obligations (Translate.translate_type lookups source ~path:key.path)
-        | Some _ | None -> Not_proven_here)
+    | Type ->
+        let has_clauses =
+          match Mir.read_type_clauses lookups.mir key.path with
+          | Some { form = { invariants = _ :: _; _ }; _ }
+          | Some { form = { potential = Some _; _ }; _ } ->
+              true
+          | Some _ | None -> false
+        in
+        let has_defaults =
+          match Mir.read_defaults lookups.mir key.path with
+          | Some { form = _ :: _; _ } -> true
+          | Some _ | None -> false
+        in
+        if has_clauses || has_defaults then
+          Obligations (Translate.translate_type lookups source ~path:key.path)
+        else Not_proven_here
   with Env.Unsupported { location; construct; foreign_definition } ->
     Unsupported { location; construct; foreign = foreign_definition }
 

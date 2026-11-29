@@ -52,7 +52,9 @@ let fail format =
 let is_wanted =
   match Sys.getenv_opt "TRUSS_TEST" with
   | None | Some "" -> fun _ -> true
-  | Some affix -> String.includes ~affix
+  | Some filter ->
+      let affixes = List.filter (( <> ) "") (String.split_on_char '|' filter) in
+      fun name -> List.exists (fun affix -> String.includes ~affix name) affixes
 
 let read_environment () =
   List.filter_map (String.split_first ~sep:"=") (Array.to_list (Unix.environment ()))

@@ -3,6 +3,8 @@ type axiom_key =
   | Contract_axiom of Path.t * Types.argument list
   | Derived_equality of Types.ty
   | Constant_value of Logic.symbol
+  | Rank_axioms of Types.ty
+  | Trait_laws of Types.trait_reference * Types.ty
 
 module Axiom_table = Hashtbl.Make (Structural_key.Make (struct
   type t = axiom_key
@@ -19,6 +21,7 @@ type t = {
   withheld : Path.t Tables.Symbol_table.t;
   written_quantifiers : unit Tables.Term_table.t;
   mutable holes : (Resolve.Names.key * Obligation.location) list;
+  mutable evaluated_constants : Path.t list;
   has_predicate_cache : bool Tables.Type_table.t;
   mutable powers : (Logic.term * Logic.term) list;
   mutable logs : (Logic.term * bool) list;
@@ -48,6 +51,7 @@ let create env ~eval_formula =
     withheld = Tables.Symbol_table.create 4;
     written_quantifiers = Tables.Term_table.create 4;
     holes = [];
+    evaluated_constants = [];
     has_predicate_cache = Tables.Type_table.create 16;
     powers = [];
     logs = [];
@@ -69,6 +73,12 @@ let add_hole theory hole =
   if not (List.mem hole theory.holes) then theory.holes <- hole :: theory.holes
 
 let list_holes theory = List.rev theory.holes
+
+let add_evaluated_constant theory path =
+  if not (List.exists (Path.equal path) theory.evaluated_constants) then
+    theory.evaluated_constants <- path :: theory.evaluated_constants
+
+let list_evaluated_constants theory = List.rev theory.evaluated_constants
 
 let add_axiom theory term =
   match term with Logic.Boolean true -> () | fact -> theory.axioms <- fact :: theory.axioms
@@ -426,6 +436,7 @@ let ensure_contract_axiom theory (definition : Callee.definition) (contract : Co
                 (Logic.forall ~trigger:[ can_call ]
                    (binder_sorts, Logic.( ==> ) premise valid_result)))
       | None -> ());
+      let recursion_group = theory.env.lookups.list_recursion_group definition.path in
       List.iter
         (fun (clauses : Contracts.clauses) ->
           let substitution, self, locals = bind_for_clauses clauses in
@@ -438,9 +449,16 @@ let ensure_contract_axiom theory (definition : Callee.definition) (contract : Co
                 in
                 List.iter
                   (fun assume ->
-                    add_axiom theory
-                      (Logic.forall ~trigger:[ can_call ]
-                         (binder_sorts, Logic.( ==> ) premise assume)))
+                    let is_recursive_trigger =
+                      match assume with
+                      | Logic.Apply (Logic.Symbol.Can_call { callee; _ }, _) ->
+                          List.exists (Path.equal callee) recursion_group
+                      | _ -> false
+                    in
+                    if not is_recursive_trigger then
+                      add_axiom theory
+                        (Logic.forall ~trigger:[ can_call ]
+                           (binder_sorts, Logic.( ==> ) premise assume)))
                   assumptions;
                 add_axiom theory
                   (Logic.forall ~trigger:[ can_call ] (binder_sorts, Logic.( ==> ) premise term))
@@ -531,6 +549,49 @@ let rec make_equality theory (ty : Types.ty) left right =
                      ([ (left_sym, sort); (right_sym, sort) ], Logic.equal applied defined)))
         | _ -> ());
         equal
+
+let rec ensure_rank_axioms theory (ty : Types.ty) =
+  let ty = Types.erase_views ty in
+  emit_once theory (Rank_axioms ty) (fun () ->
+      match Encoding.find_constructors theory.env ty with
+      | Some shape ->
+          let value_symbol = Symbols.make_variable "rank.value" in
+          let value_term = Logic.Symbol value_symbol in
+          let sort = Encoding.sort_of ty in
+          let parent_rank = Logic.Apply (Logic.Symbol.Rank ty, [ value_term ]) in
+          List.iter
+            (fun (variant, fields) ->
+              let guard =
+                match shape with
+                | [ (None, _) ] -> Logic.Boolean true
+                | _ -> Logic.Is (Encoding.make_constructor_symbol ty variant, value_term)
+              in
+              List.iter
+                (fun (field, field_type) ->
+                  let field_type = Types.erase_views field_type in
+                  match Encoding.find_constructors theory.env field_type with
+                  | Some _ ->
+                      ensure_rank_axioms theory field_type;
+                      let selected = Encoding.select_field theory.env ty variant field value_term in
+                      let child_rank = Logic.Apply (Logic.Symbol.Rank field_type, [ selected ]) in
+                      add_axiom theory
+                        (Logic.forall ~trigger:[ parent_rank; selected ]
+                           ( [ (value_symbol, sort) ],
+                             Logic.( ==> ) guard (Logic.less child_rank parent_rank) ))
+                  | None -> ())
+                fields)
+            shape
+      | None -> ())
+
+let make_rank theory (ty : Types.ty) term =
+  let ty = Types.erase_views ty in
+  match Encoding.sort_of ty with
+  | Logic.Int -> term
+  | Logic.Bool -> Logic.ite term (Logic.int 1) (Logic.int 0)
+  | Logic.Type_sort _ ->
+      ensure_rank_axioms theory ty;
+      Logic.Apply (Logic.Symbol.Rank ty, [ term ])
+  | Logic.Float _ | Logic.Function_sort _ -> Logic.Apply (Logic.Symbol.Rank ty, [ term ])
 
 let make_power_facts base exponent =
   let power exponent = Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ]) in
@@ -644,3 +705,142 @@ let evaluate_constant theory path substitution =
       Symbols.declare theory.symbols (Logic.Constant (symbol, Encoding.sort_of ty));
       add_axiom theory (make_validity theory ty (Logic.Symbol symbol)));
   Logic.Symbol symbol
+
+let read_trait_laws (env : Env.t) (trait : Path.t) : (Env.source * Mir.law list) option =
+  match Env.find_source env.lookups trait with
+  | Some (source, _, _) ->
+      let contract_part = env.lookups.mir.read_contract_part source.key in
+      if contract_part.laws = [] then None else Some (source, contract_part.laws)
+  | None -> None
+
+let emit_trait_laws theory ~(trait : Types.trait_reference) ~(for_type : Types.ty) =
+  let env = theory.env in
+  let for_type = Types.erase_views for_type in
+  emit_once theory
+    (Trait_laws (trait, for_type))
+    (fun () ->
+      match read_trait_laws env trait.trait with
+      | None -> ()
+      | Some (trait_source, laws) ->
+          let substitution = Contracts.make_trait_substitution env.lookups trait for_type in
+          List.iter
+            (fun (law : Mir.law) ->
+              try
+                let bound_params =
+                  List.mapi
+                    (fun index (local, param_ty) ->
+                      let ty = Encoding.substitute_type env substitution param_ty in
+                      let label =
+                        match Mir.find_local_name local with Some name -> name | None -> "law"
+                      in
+                      let symbol = Symbols.make_variable label ~numbers:[ index ] in
+                      ( local,
+                        symbol,
+                        ty,
+                        Encoding.sort_of ty,
+                        make_validity theory ty (Logic.Symbol symbol) ))
+                    law.parameters
+                in
+                let binders =
+                  List.map (fun (_, sym, _, sort, valid) -> (sym, sort, valid)) bound_params
+                in
+                let binder_sorts =
+                  List.map (fun (_, sym, _, sort, _) -> (sym, sort)) bound_params
+                in
+                let locals =
+                  List.map
+                    (fun (local, sym, ty, _, _) -> (Locals.Core_local local, ty, Logic.Symbol sym))
+                    bound_params
+                in
+                let valid_terms = List.map (fun (_, _, _, _, valid) -> valid) bound_params in
+                let req_results =
+                  List.map
+                    (fun (req : Mir.formula) ->
+                      theory.eval_formula theory ~source:trait_source ~substitution ~self:None
+                        ~locals ~result:None ~binders req)
+                    law.requires
+                in
+                let req_terms = List.map fst req_results in
+                let req_assumes = List.concat_map snd req_results in
+                let states_term, states_assumes =
+                  theory.eval_formula theory ~source:trait_source ~substitution ~self:None ~locals
+                    ~result:None ~binders law.states
+                in
+                let premise = Logic.conjunction (valid_terms @ req_terms) in
+                let all_assumes = req_assumes @ states_assumes in
+                List.iter
+                  (fun assume ->
+                    match assume with
+                    | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) ->
+                        let fn_trigger =
+                          Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args)
+                        in
+                        if
+                          List.for_all
+                            (fun (sym, _) -> Logic.mentions [ sym ] fn_trigger)
+                            binder_sorts
+                        then
+                          add_axiom theory
+                            (Logic.forall ~trigger:[ fn_trigger ]
+                               (binder_sorts, Logic.( ==> ) premise assume))
+                    | _ -> ())
+                  all_assumes;
+                add_axiom theory (Logic.forall (binder_sorts, Logic.( ==> ) premise states_term))
+              with Env.Unsupported _ -> ())
+            laws)
+
+let ensure_assumed_laws theory =
+  let env = theory.env in
+  let proof_group = env.lookups.list_proof_group env.current in
+  let call_lookups : Mir.Call_edges.lookups =
+    { interface = env.lookups.interface; mir = env.lookups.mir }
+  in
+  let is_self_proven trait for_type =
+    match env.proven_laws with
+    | Some (proven_trait, proven_type) ->
+        Interface.Impls.is_same_trait proven_trait trait
+        && Types.equal (Types.erase_views proven_type) (Types.erase_views for_type)
+    | None -> false
+  in
+  List.iter
+    (fun (assumed : Mir.Call_edges.assumed_laws) ->
+      if
+        (not (List.exists (Path.equal assumed.impl) proof_group))
+        && (not (Path.equal assumed.impl env.current))
+        && not (is_self_proven assumed.trait assumed.type_)
+      then emit_trait_laws theory ~trait:assumed.trait ~for_type:assumed.type_)
+    (Mir.Call_edges.list_assumed_laws call_lookups env.current);
+  let generics =
+    let impl_generics path =
+      match Interface.Definition.find_impl_interface env.lookups.interface path with
+      | Some interface -> interface.impl_generics
+      | None -> []
+    in
+    match env.current with
+    | Method { owner; _ } -> (
+        impl_generics owner
+        @
+        match Interface.Impls.read_signature env.lookups.interface env.current with
+        | Some signature -> signature.generics
+        | None -> [])
+    | _ -> (
+        match Interface.Definition.find_interface env.lookups.interface env.current with
+        | Some
+            (Function_interface signature | Test_interface signature | Theorem_interface signature)
+          ->
+            signature.generics
+        | Some (Impl_interface interface) -> interface.impl_generics
+        | Some (Law_proof_interface { generics; _ }) -> generics
+        | Some (Type_interface interface) -> interface.type_generics
+        | _ -> [])
+  in
+  List.iter
+    (fun (generic : Types.generic) ->
+      let param = generic.generic in
+      let param_ty = Types.Parameter param in
+      List.iter
+        (fun trait ->
+          if not (is_self_proven trait param_ty) then
+            emit_trait_laws theory ~trait ~for_type:param_ty)
+        (Interface.Properties.Bounds.list env.bounds param))
+    generics

@@ -6,6 +6,8 @@ type check = {
   holds_when : Types.condition;
   goal : Logic.term;
   is_proven_by_evaluation : bool;
+  is_bit_vector : bool;
+  is_panic_gated : bool;
   can_be_required : bool;
 }
 
@@ -25,6 +27,8 @@ val make_check :
   ?fixes:Catalog.Prover.fix list ->
   ?holds_when:Types.condition ->
   ?is_proven_by_evaluation:bool ->
+  ?is_bit_vector:bool ->
+  ?is_panic_gated:bool ->
   ?can_be_required:bool ->
   Obligation.location ->
   Catalog.Prover.obligation ->

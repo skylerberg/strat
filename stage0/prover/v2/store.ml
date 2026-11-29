@@ -8,6 +8,7 @@ type t = {
   aliases : (Logic.term * Mir.place) list Locals.t;
   changed_in_place : Mir.local list;
   valid_terms : (Types.ty * Logic.term) list;
+  visited : Logic.term option;
 }
 
 let empty =
@@ -21,12 +22,14 @@ let empty =
     aliases = Locals.empty;
     changed_in_place = [];
     valid_terms = [];
+    visited = None;
   }
 
 let bind store key ty term =
   { store with locals = Locals.add key term store.locals; types = Locals.add key ty store.types }
 
 let bind_self store ty term = { store with self = Some term; self_type = Some ty }
+let with_visited store visited = { store with visited }
 let snapshot_old store = { store with old_locals = store.locals; old_self = store.self }
 
 let mark_changed store local =
@@ -89,6 +92,32 @@ let merge ~condition left right =
   let valid_terms = List.filter (fun (ty, term) -> is_known_valid right ty term) left.valid_terms in
   { left with locals; types; self; aliases; changed_in_place; valid_terms }
 
+let havoc_locals (theory : Theory.t) ~is_update_step (store : t) (keys : Locals.local list) =
+  let symbols = Theory.symbols theory in
+  List.fold_left
+    (fun (vc, store) key ->
+      match key with
+      | Locals.Core_local Self -> (
+          match store.self_type with
+          | Some ty ->
+              let fresh = Logic.Symbol (Symbols.fresh symbols "loop.self" (Encoding.sort_of ty)) in
+              let valid =
+                Theory.make_validity theory ~includes_invariants:(not is_update_step) ty fresh
+              in
+              let store = bind_self store ty fresh in
+              let store = if not is_update_step then note_valid store ty fresh else store in
+              (vc @ Vc.assume valid, store)
+          | None -> (vc, store))
+      | _ -> (
+          match Locals.find_opt key store.types with
+          | Some ty ->
+              let fresh = Logic.Symbol (Symbols.fresh symbols "loop.local" (Encoding.sort_of ty)) in
+              let valid = Theory.make_validity theory ty fresh in
+              let store = note_valid (bind store key ty fresh) ty fresh in
+              (vc @ Vc.assume valid, store)
+          | None -> (vc, store)))
+    ([], store) keys
+
 let to_spec_context theory ~source ~substitution ?result ?(holds_when = []) store : Spec.context =
   {
     theory;
@@ -101,6 +130,7 @@ let to_spec_context theory ~source ~substitution ?result ?(holds_when = []) stor
     old_self = store.old_self;
     self_type = store.self_type;
     result;
+    visited = store.visited;
     binders = [];
     holds_when;
   }

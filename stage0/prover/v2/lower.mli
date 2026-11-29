@@ -5,6 +5,9 @@ val lower_body :
   source:Env.source ->
   substitution:Types.substitution ->
   is_ghost:bool ->
+  is_update_step:bool ->
+  ?derived_default_for:Types.ty ->
+  termination:Termination.t option ->
   on_return:on_return ->
   Store.t ->
   Mir.body ->

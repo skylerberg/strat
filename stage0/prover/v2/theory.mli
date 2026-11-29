@@ -47,6 +47,10 @@ val ensure_contract_axiom :
   t -> Callee.definition -> Contracts.contract -> Logic.symbol -> Logic.symbol -> unit
 
 val make_equality : t -> Types.ty -> Logic.term -> Logic.term -> Logic.term
+val make_rank : t -> Types.ty -> Logic.term -> Logic.term
 val make_power : t -> Logic.term -> Logic.term -> Logic.term
 val make_log : t -> Logic.term -> Logic.term
 val evaluate_constant : t -> Path.t -> Types.substitution -> Logic.term
+val add_evaluated_constant : t -> Path.t -> unit
+val list_evaluated_constants : t -> Path.t list
+val ensure_assumed_laws : t -> unit

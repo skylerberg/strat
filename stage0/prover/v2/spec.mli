@@ -9,6 +9,7 @@ type context = {
   old_self : Logic.term option;
   self_type : Types.ty option;
   result : Logic.term option;
+  visited : Logic.term option;
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   holds_when : Types.condition;
 }

@@ -90,6 +90,7 @@ let bind_clauses_context theory (clauses : Contracts.clauses) ~substitution ~ent
     old_self = !old_self;
     self_type = !self_type;
     result;
+    visited = None;
     binders = [];
     holds_when = [];
   }

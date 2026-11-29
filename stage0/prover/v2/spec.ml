@@ -9,6 +9,7 @@ type context = {
   old_self : Logic.term option;
   self_type : Types.ty option;
   result : Logic.term option;
+  visited : Logic.term option;
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   holds_when : Types.condition;
 }
@@ -442,7 +443,13 @@ and eval_rvalue (ctx : context) infos (value : Mir.rvalue) ~origin ~result_type 
       eval_quantifier ctx infos quantifier range ~parameter ~matches ~body
   | Array _ -> Env.raise_unsupported location (Literal_of result_type)
   | Function_value _ | Lambda _ -> Env.raise_unsupported location Unreadable_function_value
-  | Specification (Visited | Final_result | Method_cost _ | Map _) ->
+  | Specification Visited -> (
+      match ctx.visited with
+      | Some visited -> { term = visited; assumptions = []; checks = [] }
+      | None ->
+          Env.raise_bug "`%s` reads `visited` outside a `for` loop"
+            (Resolve.Names.show_key ctx.source.key))
+  | Specification (Final_result | Method_cost _ | Map _) ->
       Env.raise_unsupported location Specification_function
 
 and eval_quantifier (ctx : context) infos (quantifier : Language.Quantifier.t)
@@ -692,6 +699,7 @@ let eval_for_axiom theory ~source ~substitution ~self ~locals ~result ~binders
       old_self = Option.map snd self;
       self_type = Option.map fst self;
       result;
+      visited = None;
       binders;
       holds_when = formula.holds_when;
     }
