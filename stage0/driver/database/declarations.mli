@@ -54,9 +54,7 @@ val decode_file : string -> Path.file
 val decode_kind : int -> Resolve.Names.kind
 val rank_kind : Resolve.Names.kind -> int
 
-val write_module :
+val write_modules :
   Store.t ->
-  Path.module_ ->
-  files:(Path.file * string) list ->
-  Resolve.Namespace.module_declarations ->
-  written
+  (int * Path.module_ * (Path.file * string) list * Resolve.Namespace.module_declarations) list ->
+  (int * written) list

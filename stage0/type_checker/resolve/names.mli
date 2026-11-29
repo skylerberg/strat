@@ -73,7 +73,6 @@ val list_visible_packages : lookups -> Path.package -> Path.package list
 val list_package_roots : Path.package list -> string list
 val list_transitive_dependencies : lookups -> Path.package -> Path.package list
 val is_package_visible : from:Path.module_ -> dependencies:Path.package list -> Path.package -> bool
-val is_visible_module : lookups -> from:Path.module_ -> Path.module_ -> bool
 val find_definition : lookups -> Path.t -> (key * Syntax.definition) option
 
 type generic_kind = Type_kind | Value_kind
@@ -86,6 +85,7 @@ val find_generics : lookups -> Path.t -> (string * generic_kind) list option
 type 'visible lookup = Visible of 'visible | Hidden of (Path.t * visibility) | Absent
 
 module Scope : sig
+  val resolve_used_module : visible_packages:Path.package list -> Syntax.path -> Path.module_
   val extract_last_name : Path.module_ -> string
   val is_type_kind : named -> bool
   val is_value_kind : named -> bool
@@ -99,8 +99,15 @@ module Scope : sig
     | No_module
     | No_package
 
+  val list_candidate_modules :
+    visible_packages:Path.package list ->
+    imports:(string * Path.module_) list ->
+    string ->
+    string list ->
+    Path.module_ list
+
   val lookup_module :
-    lookups ->
+    module_exists:(Path.module_ -> bool) ->
     visible_packages:Path.package list ->
     from:Path.module_ ->
     imports:(string * Path.module_) list ->
@@ -111,14 +118,18 @@ module Scope : sig
   val make_top_path : Path.module_ -> string -> Path.t
 
   val lookup_in :
-    lookups ->
+    find:(Path.module_ -> string -> entry option) ->
     from:Path.module_ ->
     Path.module_ ->
     string ->
     is_kind:(named -> bool) ->
     (entry * Path.t) lookup
 
-  val find_bare_type : lookups -> from:Path.module_ -> string -> (entry * Path.t) option
+  val find_bare_type :
+    find:(Path.module_ -> string -> entry option) ->
+    from:Path.module_ ->
+    string ->
+    (entry * Path.t) option
 end
 
 val lookup_member : lookups -> from:Path.module_ -> Path.t -> Path.t lookup

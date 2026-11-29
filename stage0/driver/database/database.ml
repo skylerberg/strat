@@ -1251,6 +1251,7 @@ module For_testing = struct
   let identify_file = Ids.of_file
   let identify_module = Ids.of_module
   let identify_package = Ids.of_package
+  let identify_dependency = Ids.of_dependency
   let identify_item = Ids.of_item
 
   let list_reads (database : t) stage id =

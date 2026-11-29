@@ -11,11 +11,6 @@ let reads = Kind.encode_markers [ Reads ]
 let file_stages : Kind.stage list = [ Parse; Check_imports ]
 let references = Kind.encode_markers [ References ]
 
-let read_file (database : Tracker.t) id =
-  match Store.find_file database.store Main ~id with
-  | Some file -> (Declarations.decode_file file.key, file.text)
-  | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
-
 let parse (file : Path.file) text =
   Parser.parse_source (Source.create ~path:(Path.show_file file) text)
 
@@ -23,50 +18,132 @@ let parse_with_diagnostics file text =
   let tree, diagnostics = parse file text in
   (tree, List.map (fun diagnostic -> Renderer.Syntax diagnostic) diagnostics)
 
-let replace_entries (database : Tracker.t) ~source (module_ : Path.module_) ~file_name entries =
-  let module_id = Ids.of_module module_ in
-  let names = Lookups.make_names database Tracker.untracked in
-  let entries = List.mapi (Declarations.encode_entry ~source ~module_ ~file_name) entries in
-  let entries_before = Store.list_file_entries database.store ~file:source in
-  if entries_before <> entries then begin
-    let list_names rows = List.map (fun (entry : Store.entry) -> entry.name) rows in
-    let touched = List.sort_uniq String.compare (list_names entries_before @ list_names entries) in
-    let entries_found_before = List.map (names.find module_) touched in
-    let existed = names.module_exists module_ in
-    Store.replace_file_entries database.store ~file:source entries;
-    List.iter2
-      (fun name before ->
-        if names.find module_ name <> before then
-          Tracker.mark_readers database (Lookup Entry) module_id name)
-      touched entries_found_before;
-    Tracker.mark_readers database (Lookup Entries) module_id "";
-    if names.module_exists module_ <> existed then
-      Tracker.mark_readers database (Lookup Module) module_id ""
-  end;
-  entries_before <> entries
+let replace_entries_batch (database : Tracker.t) updates =
+  match updates with
+  | [] -> []
+  | updates ->
+      let sources = List.map (fun (source, _, _, _) -> source) updates in
+      let before_by_source = Hashtbl.create (List.length updates) in
+      List.iter
+        (fun (entry : Store.entry) -> Hashtbl.add before_by_source entry.file entry)
+        (Store.list_file_entries database.store ~files:sources);
+      let changed_sources = ref [] in
+      let changed_entries = ref [] in
+      let touched_pairs = ref [] in
+      let touched_modules = ref [] in
+      let results =
+        List.map
+          (fun (source, (module_ : Path.module_), file_name, entries) ->
+            let entries_before = List.rev (Hashtbl.find_all before_by_source source) in
+            let entries_after =
+              List.mapi (Declarations.encode_entry ~source ~module_ ~file_name) entries
+            in
+            let is_changed = entries_before <> entries_after in
+            if is_changed then begin
+              let module_id = Ids.of_module module_ in
+              changed_sources := source :: !changed_sources;
+              changed_entries := List.rev_append entries_after !changed_entries;
+              touched_modules := (module_.package, module_id) :: !touched_modules;
+              List.iter
+                (fun (entry : Store.entry) ->
+                  touched_pairs := (module_.package, module_id, entry.name) :: !touched_pairs)
+                (entries_before @ entries_after)
+            end;
+            (source, is_changed))
+          updates
+      in
+      if !changed_sources <> [] then begin
+        let touched_pairs = List.sort_uniq compare !touched_pairs in
+        let touched_modules = List.sort_uniq compare !touched_modules in
+        let index_entries pairs =
+          let table = Hashtbl.create (max 16 (List.length pairs)) in
+          List.iter
+            (fun (entry : Store.entry) ->
+              Hashtbl.replace table (entry.module_, entry.name) (Declarations.decode_entry entry))
+            (Store.list_entries_by_module_and_name database.store ~pairs);
+          table
+        in
+        let index_modules modules =
+          let table = Hashtbl.create (max 8 (List.length modules)) in
+          List.iter
+            (fun module_id -> Hashtbl.replace table module_id ())
+            (Store.list_existing_modules database.store ~modules);
+          table
+        in
+        let entries_before = index_entries touched_pairs in
+        let modules_before = index_modules touched_modules in
+        Store.replace_file_entries database.store ~files:!changed_sources
+          (List.rev !changed_entries);
+        let entries_after = index_entries touched_pairs in
+        let modules_after = index_modules touched_modules in
+        let targets =
+          List.filter_map
+            (fun (_, module_id, name) ->
+              if
+                Hashtbl.find_opt entries_before (module_id, name)
+                <> Hashtbl.find_opt entries_after (module_id, name)
+              then Some (Kind.Lookup Entry, module_id, name)
+              else None)
+            touched_pairs
+          @ List.map (fun (_, module_id) -> (Kind.Lookup Entries, module_id, "")) touched_modules
+          @ List.filter_map
+              (fun (_, module_id) ->
+                if Hashtbl.mem modules_before module_id <> Hashtbl.mem modules_after module_id then
+                  Some (Kind.Lookup Module, module_id, "")
+                else None)
+              touched_modules
+        in
+        Tracker.mark_readers_of_all database targets
+      end;
+      results
 
 let replace_builtin_entries database =
   ignore
-    (replace_entries database
-       ~source:(Ids.of_module Well_known.intrinsic_module)
-       Well_known.intrinsic_module ~file_name:"" Resolve.Namespace.builtin_entries)
+    (replace_entries_batch database
+       [
+         ( Ids.of_module Well_known.intrinsic_module,
+           Well_known.intrinsic_module,
+           "",
+           Resolve.Namespace.builtin_entries );
+       ])
 
-let run_parse (database : Tracker.t) id =
-  let file, text = read_file database id in
-  let tree, diagnostics =
-    Tracker.record database Parse id (fun recorder ->
+let drain_parse (database : Tracker.t) ?on_bug ids =
+  if ids <> [] then begin
+    let files_by_id = Hashtbl.create (List.length ids) in
+    List.iter
+      (fun (row : Store.file) ->
+        Hashtbl.replace files_by_id row.id (Declarations.decode_file row.key, row.text))
+      (Store.list_files_by_id database.store ~ids);
+    Tracker.run_batch database ?on_bug Parse ids
+      ~compute:(fun id recorder ->
+        let file, text =
+          match Hashtbl.find_opt files_by_id id with
+          | Some pair -> pair
+          | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
+        in
         recorder.note Reads (Lookup Source) id "";
-        parse_with_diagnostics file text)
-  in
-  let is_diagnosed_otherwise =
-    Tracker.replace_file_diagnostics database Parse ~package:file.module_.package ~file:id
-      diagnostics
-  in
-  let is_named_otherwise =
-    replace_entries database ~source:id file.module_ ~file_name:file.name
-      (Resolve.Namespace.list_entries tree)
-  in
-  Tracker.report Parse id ~is_changed:(is_diagnosed_otherwise || is_named_otherwise)
+        let tree, diagnostics = parse_with_diagnostics file text in
+        (file, diagnostics, Resolve.Namespace.list_entries tree))
+      ~commit:(fun results ->
+        let diagnosed =
+          Tracker.replace_file_diagnostics_batch database Parse
+            (List.map
+               (fun (id, ((file : Path.file), diagnostics, _)) ->
+                 (file.module_.package, id, diagnostics))
+               results)
+        in
+        let named =
+          replace_entries_batch database
+            (List.map
+               (fun (id, ((file : Path.file), _, entries)) ->
+                 (id, file.module_, file.name, entries))
+               results)
+        in
+        List.iter2
+          (fun (id, is_diagnosed) (_, is_named) ->
+            Tracker.report Parse id ~is_changed:(is_diagnosed || is_named))
+          diagnosed named)
+  end
 
 let write_file (database : Tracker.t) ~package (file : Path.file) text =
   let id = Ids.of_file file and module_id = Ids.of_module file.module_ in
@@ -87,7 +164,7 @@ let remove_file (database : Tracker.t) (file : Path.file) =
   let id = Ids.of_file file and module_id = Ids.of_module file.module_ in
   if Option.is_some (Store.find_file database.store Main ~id) then begin
     Store.remove_file database.store ~id;
-    ignore (replace_entries database ~source:id file.module_ ~file_name:file.name []);
+    ignore (replace_entries_batch database [ (id, file.module_, file.name, []) ]);
     Store.replace_imports database.store ~file:id [];
     List.iter (fun stage -> Tracker.forget database stage id) file_stages;
     Tracker.mark_stale database Declare module_id;
@@ -101,12 +178,253 @@ let is_unresolved : Tracker.state option -> bool = function
   | Some (Has_failed | Is_blocked) -> true
   | Some Has_value | None -> false
 
-let run_resolve (database : Tracker.t) (row : Store.definition) =
+let load_visible_packages (database : Tracker.t) packages =
+  let unique_packages = List.sort_uniq Path.compare_package packages in
+  let dependencies_by_package = Hashtbl.create (max 4 (List.length unique_packages)) in
+  List.iter
+    (fun (row : Store.dependency) ->
+      match (Path.parse_package row.package, Path.parse_package row.dependency) with
+      | Some package, Some dependency -> Hashtbl.add dependencies_by_package package dependency
+      | _ -> ())
+    (Store.list_dependencies_by_packages database.store Main
+       ~packages:(List.map Path.show_package unique_packages));
+  fun package ->
+    List.sort_uniq compare
+      (package :: Path.standard_package :: Hashtbl.find_all dependencies_by_package package)
+
+let decode_definition_syntax ({ definition = row; syntax } : Store.definition_syntax) =
   let key = Declarations.decode_key row.key in
-  let is_trait = Declarations.decode_kind row.kind = Trait in
-  let outcomes, trait_header =
-    Tracker.record database Resolve row.id (fun recorder ->
-        let names = Lookups.make_names database recorder in
+  let definition : Syntax.definition = Marshal.from_string syntax.tree 0 in
+  let spans : Source.Definition_span.t array = Marshal.from_string syntax.spans 0 in
+  let syntax_errors : Source.Definition_span.t list = Marshal.from_string syntax.syntax_errors 0 in
+  let broken_parts = Resolve.Parts.list_broken_parts ~spans ~syntax_errors definition in
+  (row, key, definition, Array.length spans, broken_parts)
+
+let list_types_with_variant (names : Resolve.Names.lookups) module_ text =
+  let declared_types =
+    List.filter_map
+      (fun (declaration : Resolve.Names.declaration) ->
+        match declaration.kind with
+        | Type -> (
+            match (names.read_definition declaration.key).kind with
+            | Type_definition { name; body = Variants variants; _ }
+              when List.exists (fun (variant : Syntax.variant) -> variant.name.text = text) variants
+              ->
+                Some (names.read_file_order declaration.key, name.text)
+            | _ -> None)
+        | _ -> None)
+      (names.list_declarations module_)
+  in
+  List.map snd (List.sort (fun (first, _) (second, _) -> compare first second) declared_types)
+
+let drain_resolve (database : Tracker.t) ?on_bug ids =
+  if ids <> [] then begin
+    let definitions_by_id = Hashtbl.create (List.length ids) in
+    let container_ids = ref [] in
+    let file_ids = ref [] in
+    let packages = ref [] in
+    let own_modules = ref [] in
+    let redefined_first_ids = ref [] in
+    List.iter
+      (fun entry ->
+        let (((row : Store.definition), key, _, _, _) as decoded) =
+          decode_definition_syntax entry
+        in
+        Hashtbl.replace definitions_by_id row.id decoded;
+        Option.iter (fun container -> container_ids := container :: !container_ids) row.container;
+        Option.iter (fun file -> file_ids := file :: !file_ids) row.file;
+        packages := key.module_.package :: !packages;
+        own_modules := row.module_ :: !own_modules;
+        if key.ordinal > 0 && Path.is_resolved key.path then
+          redefined_first_ids := Ids.of_key { key with ordinal = 0 } :: !redefined_first_ids)
+      (Store.list_definition_syntax_by_id database.store ~ids);
+    let missing_containers =
+      List.filter (fun id -> not (Hashtbl.mem definitions_by_id id)) !container_ids
+    in
+    List.iter
+      (fun entry ->
+        let (((row : Store.definition), _, _, _, _) as decoded) = decode_definition_syntax entry in
+        Hashtbl.replace definitions_by_id row.id decoded)
+      (Store.list_definition_syntax_by_id database.store ~ids:missing_containers);
+    let imports_by_file = Hashtbl.create (max 8 (List.length !file_ids)) in
+    List.iter
+      (fun (file_id, row) ->
+        let import = Declarations.decode_import row in
+        Hashtbl.add imports_by_file file_id (import.name, import.module_))
+      (Store.list_imports_by_files database.store Main ~files:!file_ids);
+    let visible_packages_of = load_visible_packages database !packages in
+    let own_module_set = Hashtbl.create (max 8 (List.length !own_modules)) in
+    List.iter (fun module_id -> Hashtbl.replace own_module_set module_id ()) !own_modules;
+    let own_entries_by_module = Hashtbl.create (max 8 (List.length !own_modules)) in
+    let own_first_entry = Hashtbl.create 64 in
+    List.iter
+      (fun (row : Store.entry) ->
+        let entry = Declarations.decode_entry row in
+        Hashtbl.add own_entries_by_module row.module_ entry;
+        if not (Hashtbl.mem own_first_entry (row.module_, row.name)) then
+          Hashtbl.replace own_first_entry (row.module_, row.name) entry)
+      (Store.list_entries_by_modules database.store Main ~modules:!own_modules);
+    let first_file_by_id = Hashtbl.create (max 4 (List.length !redefined_first_ids)) in
+    List.iter
+      (fun (definition_id, file_id, file_key) ->
+        Hashtbl.replace first_file_by_id definition_id (file_id, Declarations.decode_file file_key))
+      (Store.list_definition_files_by_id database.store ~ids:!redefined_first_ids);
+    let needed_modules = ref [] in
+    let needed_entries = ref [] in
+    let needed_law_traits = ref [] in
+    List.iter
+      (fun id ->
+        Option.iter
+          (fun ((row : Store.definition), (key : Resolve.Names.key), definition, _, _) ->
+            let imports =
+              match row.file with
+              | Some file_id -> List.rev (Hashtbl.find_all imports_by_file file_id)
+              | None -> []
+            in
+            let needed =
+              Resolve.list_needed_lookups ~from:key.module_
+                ~visible_packages:(visible_packages_of key.module_.package)
+                ~imports ~is_first:(row.ordinal = 0) definition
+            in
+            List.iter
+              (fun (module_ : Path.module_) ->
+                needed_modules := (module_.package, Ids.of_module module_) :: !needed_modules)
+              needed.modules;
+            List.iter
+              (fun ((module_ : Path.module_), name) ->
+                let module_id = Ids.of_module module_ in
+                if not (Hashtbl.mem own_module_set module_id) then
+                  needed_entries := (module_.package, module_id, name) :: !needed_entries)
+              needed.entries;
+            List.iter
+              (fun ((module_ : Path.module_), name) ->
+                if module_ <> Well_known.intrinsic_module then
+                  let trait_id =
+                    Ids.of_key { module_; path = Top { module_; name }; ordinal = 0 }
+                  in
+                  needed_law_traits := (module_.package, trait_id) :: !needed_law_traits)
+              needed.law_traits)
+          (Hashtbl.find_opt definitions_by_id id))
+      ids;
+    let existing_modules = Hashtbl.create 16 in
+    List.iter
+      (fun module_id -> Hashtbl.replace existing_modules module_id ())
+      (Store.list_existing_modules database.store ~modules:!needed_modules);
+    let external_entries = Hashtbl.create 32 in
+    List.iter
+      (fun (row : Store.entry) ->
+        Hashtbl.replace external_entries (row.module_, row.name) (Declarations.decode_entry row))
+      (Store.list_entries_by_module_and_name database.store ~pairs:!needed_entries);
+    let law_trait_definitions = Hashtbl.create (max 4 (List.length !needed_law_traits)) in
+    List.iter
+      (fun (trait_id, tree) ->
+        Hashtbl.replace law_trait_definitions trait_id (Marshal.from_string tree 0))
+      (Store.list_trees_routed database.store ~ids:!needed_law_traits);
+    Tracker.run_batch database ?on_bug Resolve ids
+      ~compute:(fun id recorder ->
+        let row, key, definition, node_count, broken_parts =
+          match Hashtbl.find_opt definitions_by_id id with
+          | Some entry -> entry
+          | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale definition has no row"
+        in
+        let is_trait = Declarations.decode_kind row.kind = Trait in
+        recorder.note Reads (Lookup Tree) id "";
+        recorder.note Reads (Lookup Container) id "";
+        let container =
+          Option.map
+            (fun container_id ->
+              match Hashtbl.find_opt definitions_by_id container_id with
+              | Some (_, container_key, container_definition, _, container_broken) ->
+                  recorder.note Reads (Lookup Tree) container_id "";
+                  ({
+                     path = container_key.path;
+                     definition = container_definition;
+                     is_header_broken = List.mem Resolve.Parts.Header container_broken;
+                   }
+                    : Resolve.container)
+              | None -> Compiler_bug.raise_bug ~stage:"Database" "a container definition has no row")
+            row.container
+        in
+        let first_file =
+          lazy
+            (let first_id = Ids.of_key { key with ordinal = 0 } in
+             recorder.note Reads (Lookup Place) first_id "";
+             recorder.note Reads (Lookup Place) id "";
+             match (Hashtbl.find_opt first_file_by_id first_id, row.file) with
+             | Some (first_file_id, file), Some self_file_id when first_file_id <> self_file_id ->
+                 Some file
+             | Some _, Some _ -> None
+             | _ ->
+                 Compiler_bug.raise_bug ~stage:"Database" "%s is not declared"
+                   (Resolve.Names.show_key key))
+        in
+        let imports =
+          lazy
+            (recorder.note Reads (Lookup Imports) id "";
+             match row.file with
+             | Some file_id -> List.rev (Hashtbl.find_all imports_by_file file_id)
+             | None -> [])
+        in
+        let visible_packages =
+          lazy
+            (recorder.note Reads (Lookup Dependencies) (Ids.of_package key.module_.package) "";
+             visible_packages_of key.module_.package)
+        in
+        let find (module_ : Path.module_) name =
+          let module_id = Ids.of_module module_ in
+          recorder.note Reads (Lookup Entry) module_id name;
+          if Hashtbl.mem own_module_set module_id then
+            Hashtbl.find_opt own_first_entry (module_id, name)
+          else Hashtbl.find_opt external_entries (module_id, name)
+        in
+        let module_exists (module_ : Path.module_) =
+          let module_id = Ids.of_module module_ in
+          recorder.note Reads (Lookup Module) module_id "";
+          Hashtbl.mem existing_modules module_id
+        in
+        let find_law_parameters (trait : Path.t) law =
+          match trait with
+          | Top { module_; _ } ->
+              let trait_id = Ids.of_key { module_; path = trait; ordinal = 0 } in
+              recorder.note Reads (Lookup Declaration) trait_id "";
+              if module_ = Well_known.intrinsic_module then None
+              else
+                Option.bind (Hashtbl.find_opt law_trait_definitions trait_id)
+                  (fun trait_definition ->
+                    recorder.note Reads (Lookup Tree) trait_id "";
+                    Resolve.extract_law_parameters trait_definition law)
+          | _ -> None
+        in
+        let list_entries (module_ : Path.module_) =
+          let module_id = Ids.of_module module_ in
+          recorder.note Reads (Lookup Entries) module_id "";
+          if Hashtbl.mem own_module_set module_id then
+            List.rev (Hashtbl.find_all own_entries_by_module module_id)
+          else
+            List.map Declarations.decode_entry
+              (Store.list_module_entries database.store
+                 (Store.locate_schema database.store module_.package)
+                 ~module_:module_id)
+        in
+        let inputs : Resolve.inputs =
+          {
+            key;
+            definition;
+            node_count;
+            broken_parts;
+            container;
+            first_file;
+            imports;
+            visible_packages;
+            find;
+            module_exists;
+            find_law_parameters;
+            list_entries;
+            list_types_with_variant =
+              (fun text ->
+                list_types_with_variant (Lookups.make_names database recorder) key.module_ text);
+          }
+        in
         let outcomes =
           List.map
             (fun (section, outcome) ->
@@ -124,7 +442,7 @@ let run_resolve (database : Tracker.t) (row : Store.definition) =
                   (section, Tracker.Value resolved, [])
               | Some (Error diagnostics) -> (section, Failed, diagnostics)
               | None -> (section, Blocked, []))
-            (Resolve.resolve names key)
+            (Resolve.resolve inputs)
         in
         let trait_header =
           if not is_trait then None
@@ -136,33 +454,61 @@ let run_resolve (database : Tracker.t) (row : Store.definition) =
                 outcomes
             with
             | Some (Tracker.Value resolved) -> (
-                match Resolve.make_trait_header (names.read_definition key) resolved with
+                match Resolve.make_trait_header definition resolved with
                 | Some header -> Some (Tracker.Value header)
                 | None -> Some Blocked)
             | Some (Failed | Blocked) | None -> Some Blocked
         in
-        (outcomes, trait_header))
-  in
-  let states_before =
-    List.map
-      (fun (section, outcome, _) ->
-        Tracker.write database (Facts.resolved section) ~id:row.id (Some outcome))
-      outcomes
-  in
-  if is_trait then ignore (Tracker.write database Facts.trait_header ~id:row.id trait_header);
-  let is_unresolved_now =
-    List.exists
-      (fun (_, outcome, _) ->
-        match outcome with Tracker.Value _ -> false | Failed | Blocked -> true)
-      outcomes
-  in
-  if List.exists is_unresolved states_before <> is_unresolved_now then
-    Option.iter (fun file -> Tracker.mark_readers database (Selection Unresolved) file "") row.file;
-  let has_failed = List.exists (fun (_, _, diagnostics) -> diagnostics <> []) outcomes in
-  if List.mem (Some Tracker.Has_failed) states_before || has_failed then
-    Tracker.replace_definition_diagnostics database Resolve ~package:key.module_.package
-      ~definition:row.id
-      (List.concat_map (fun (_, _, diagnostics) -> diagnostics) outcomes)
+        (key.module_.package, row.file, is_trait, outcomes, trait_header))
+      ~commit:(fun results ->
+        let states_before_by_id = Hashtbl.create (List.length results) in
+        List.iter
+          (fun section ->
+            let written =
+              Tracker.write_batch database (Facts.resolved section)
+                (List.map
+                   (fun (id, (_, _, _, outcomes, _)) ->
+                     let _, outcome, _ =
+                       List.find (fun (item_section, _, _) -> item_section = section) outcomes
+                     in
+                     (id, Some outcome))
+                   results)
+            in
+            List.iter (fun (id, state) -> Hashtbl.add states_before_by_id id state) written)
+          Resolve.sections;
+        let trait_headers =
+          List.filter_map
+            (fun (id, (_, _, is_trait, _, trait_header)) ->
+              if is_trait then Some (id, trait_header) else None)
+            results
+        in
+        ignore (Tracker.write_batch database Facts.trait_header trait_headers);
+        let unresolved_files = ref [] in
+        let diagnostics_updates = ref [] in
+        List.iter
+          (fun (id, (package, file, _, outcomes, _)) ->
+            let states_before = Hashtbl.find_all states_before_by_id id in
+            let is_unresolved_now =
+              List.exists
+                (fun (_, outcome, _) ->
+                  match outcome with Tracker.Value _ -> false | Failed | Blocked -> true)
+                outcomes
+            in
+            if List.exists is_unresolved states_before <> is_unresolved_now then
+              Option.iter
+                (fun file_id ->
+                  unresolved_files := (Kind.Selection Unresolved, file_id, "") :: !unresolved_files)
+                file;
+            let has_failed = List.exists (fun (_, _, diagnostics) -> diagnostics <> []) outcomes in
+            if List.mem (Some Tracker.Has_failed) states_before || has_failed then
+              diagnostics_updates :=
+                (package, id, List.concat_map (fun (_, _, diagnostics) -> diagnostics) outcomes)
+                :: !diagnostics_updates)
+          results;
+        Tracker.mark_readers_of_all database !unresolved_files;
+        Tracker.replace_definition_diagnostics_batch database Resolve
+          (List.rev !diagnostics_updates))
+  end
 
 let drain_check_imports (database : Tracker.t) ?on_bug ids =
   if ids <> [] then begin
@@ -224,26 +570,17 @@ let drain_check_imports (database : Tracker.t) ?on_bug ids =
     let local_entries = Hashtbl.create 16 in
     List.iter
       (fun (entry : Store.entry) ->
-        let pair = (entry.module_, entry.name) in
-        let is_earlier =
-          match Hashtbl.find_opt local_entries pair with
-          | None -> true
-          | Some (current : Store.entry) -> (
-              match String.compare entry.file_name current.file_name with
-              | 0 -> entry.position < current.position
-              | order -> order < 0)
-        in
-        if is_earlier then Hashtbl.replace local_entries pair entry)
-      (Store.list_entries_by_module_and_name database.store Main
+        Hashtbl.replace local_entries (entry.module_, entry.name) (Declarations.decode_entry entry))
+      (Store.list_entries_by_module_and_name database.store
          ~pairs:
-           (List.sort_uniq compare
-              (List.concat_map
-                 (fun (_, (file : Path.file), _, imports) ->
-                   let module_id = Ids.of_module file.module_ in
-                   List.map
-                     (fun (import : Resolve.Namespace.import) -> (module_id, import.name))
-                     imports)
-                 files_with_imports)));
+           (List.concat_map
+              (fun (_, (file : Path.file), _, imports) ->
+                let module_id = Ids.of_module file.module_ in
+                List.map
+                  (fun (import : Resolve.Namespace.import) ->
+                    (file.module_.package, module_id, import.name))
+                  imports)
+              files_with_imports));
     Tracker.run_batch database ?on_bug Check_imports ids
       ~compute:(fun id recorder ->
         let file, hides_unused =
@@ -271,9 +608,7 @@ let drain_check_imports (database : Tracker.t) ?on_bug ids =
                     {
                       import;
                       module_exists = Hashtbl.mem existing_modules target_module_id;
-                      local_entry =
-                        Option.map Declarations.decode_entry
-                          (Hashtbl.find_opt local_entries (module_id, import.name));
+                      local_entry = Hashtbl.find_opt local_entries (module_id, import.name);
                     })
                   imports
               in
@@ -1187,7 +1522,12 @@ let has_call_node (row : Store.definition) =
 
 let definition_stages =
   [
-    { stage = Resolve; unit_id = Of_definition; applies = is_written; run = run_resolve };
+    {
+      stage = Resolve;
+      unit_id = Of_definition;
+      applies = is_written;
+      run = (fun database row -> drain_resolve database [ row.id ]);
+    };
     {
       stage = Evaluate_constant;
       unit_id = Of_path;
@@ -1329,63 +1669,141 @@ let rec forget_definition (database : Tracker.t) (row : Store.definition) =
     Tracker.forget database Synthesize row.id
   end
 
-let create_units database (row : Store.definition) =
-  List.iter
-    (fun recipe ->
-      if recipe.applies row then Tracker.mark_stale database recipe.stage (identify_unit recipe row))
-    definition_stages;
-  if is_proven_definition row then Tracker.mark_stale database Decide row.id;
-  if is_impl row then Tracker.mark_stale database Synthesize row.id
+let create_units_batch (database : Tracker.t) (rows : Store.definition list) =
+  if rows <> [] then begin
+    List.iter
+      (fun recipe ->
+        let ids =
+          List.filter_map
+            (fun row -> if recipe.applies row then Some (identify_unit recipe row) else None)
+            rows
+        in
+        if ids <> [] then Store.mark_stale database.store ~stage:(Kind.rank_stage recipe.stage) ~ids)
+      definition_stages;
+    let proven_ids =
+      List.filter_map (fun row -> if is_proven_definition row then Some row.id else None) rows
+    in
+    if proven_ids <> [] then
+      Store.mark_stale database.store ~stage:(Kind.rank_stage Decide) ~ids:proven_ids;
+    let impl_ids = List.filter_map (fun row -> if is_impl row then Some row.id else None) rows in
+    if impl_ids <> [] then
+      Store.mark_stale database.store ~stage:(Kind.rank_stage Synthesize) ~ids:impl_ids
+  end
 
-let run_synthesize (database : Tracker.t) (impl : Store.definition) =
-  let key = Declarations.decode_key impl.key in
-  let trait =
-    match key.path with
-    | Impl { trait; _ } -> Some trait.path
-    | Derived { trait; _ } -> Some trait
-    | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ -> None
-  in
-  let synthesized =
-    Tracker.record database Synthesize impl.id (fun recorder ->
-        let names = Lookups.make_names database recorder in
-        match Option.bind trait names.find_key with
-        | Some trait_key when (names.read_declaration trait_key).kind = Trait ->
-            List.filter_map
-              (fun (member : Resolve.Names.key) ->
-                match member.path with
-                | Method { name; receiver; _ } ->
-                    let method_ = Path.Method { owner = key.path; name; receiver } in
-                    if Option.is_some (names.find_key method_) then None
-                    else
-                      Some
-                        (Declarations.encode_synthesized
-                           ~origin:
-                             (if Infer.is_derived_method method_ then
-                                Declarations.derived_method_origin
-                              else Declarations.inherited_method_origin)
-                           ~kind:Method
-                           { module_ = key.module_; path = method_; ordinal = 0 }
-                           ~synthesized_from:(Ids.of_key member) ~container:(Some impl.id))
-                | _ -> None)
-              (names.list_contained trait_key)
-        | Some _ | None -> [])
-  in
-  let synthesized_before = list_synthesized_methods database impl in
-  let has_row rows (row : Store.definition) =
-    List.exists (fun (candidate : Store.definition) -> candidate.id = row.id) rows
-  in
-  List.iter
-    (fun (row : Store.definition) ->
-      if not (has_row synthesized row) then begin
-        Store.remove_definition database.store ~id:row.id;
-        forget_definition database row
-      end)
-    synthesized_before;
-  List.iter
-    (fun (row : Store.definition) ->
-      if not (List.mem row synthesized_before) then Store.replace_definition database.store row;
-      if not (has_row synthesized_before row) then create_units database row)
-    synthesized
+let drain_synthesize (database : Tracker.t) ?on_bug ids =
+  if ids <> [] then begin
+    let impls_by_id = Hashtbl.create (List.length ids) in
+    let trait_key_of (path : Path.t) =
+      match path with
+      | Impl { trait = { path = Top { module_; _ } as trait; _ }; _ }
+      | Derived { trait = Top { module_; _ } as trait; _ } ->
+          Some { Resolve.Names.module_; path = trait; ordinal = 0 }
+      | _ -> None
+    in
+    let trait_targets = ref [] in
+    let impl_containers = ref [] in
+    List.iter
+      (fun (row : Store.definition) ->
+        let key = Declarations.decode_key row.key in
+        let trait_key = trait_key_of key.path in
+        Hashtbl.replace impls_by_id row.id (row, key, trait_key);
+        impl_containers := (key.module_.package, row.id) :: !impl_containers;
+        Option.iter
+          (fun (trait : Resolve.Names.key) ->
+            if trait.module_ <> Well_known.intrinsic_module then
+              trait_targets := (trait.module_.package, Ids.of_key trait) :: !trait_targets)
+          trait_key)
+      (Store.list_definitions_by_id database.store ~ids);
+    let traits_by_id = Hashtbl.create (max 8 (List.length !trait_targets)) in
+    let trait_containers = ref [] in
+    List.iter
+      (fun (row : Store.definition) ->
+        Hashtbl.replace traits_by_id row.id row;
+        if Declarations.decode_kind row.kind = Trait then
+          trait_containers :=
+            ((Declarations.decode_key row.key).module_.package, row.id) :: !trait_containers)
+      (Store.list_definitions_routed database.store ~ids:!trait_targets);
+    let trait_members_by_container = Hashtbl.create (max 8 (List.length !trait_containers)) in
+    List.iter
+      (fun (row : Store.definition) ->
+        if row.origin = Declarations.written_origin then
+          Option.iter
+            (fun container ->
+              Hashtbl.add trait_members_by_container container (Declarations.decode_key row.key))
+            row.container)
+      (Store.list_contained_definitions database.store ~containers:!trait_containers);
+    let existing_written_paths = Hashtbl.create 16 in
+    let synthesized_before_by_impl = Hashtbl.create (List.length ids) in
+    List.iter
+      (fun (row : Store.definition) ->
+        Option.iter
+          (fun container ->
+            if is_synthesized_method row then Hashtbl.add synthesized_before_by_impl container row
+            else if row.origin = Declarations.written_origin && row.ordinal = 0 then
+              Hashtbl.replace existing_written_paths (Declarations.decode_key row.key).path ())
+          row.container)
+      (Store.list_contained_definitions database.store ~containers:!impl_containers);
+    Tracker.run_batch database ?on_bug Synthesize ids
+      ~compute:(fun id recorder ->
+        let _, key, trait_key =
+          match Hashtbl.find_opt impls_by_id id with
+          | Some entry -> entry
+          | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale impl has no row"
+        in
+        match trait_key with
+        | Some trait_key -> (
+            let trait_id = Ids.of_key trait_key in
+            recorder.note Reads (Lookup Declaration) trait_id "";
+            if trait_key.module_ = Well_known.intrinsic_module then []
+            else
+              match Hashtbl.find_opt traits_by_id trait_id with
+              | Some trait_row when Declarations.decode_kind trait_row.kind = Trait ->
+                  recorder.note Reads (Lookup Contained) trait_id "";
+                  List.filter_map
+                    (fun (member : Resolve.Names.key) ->
+                      match member.path with
+                      | Method { name; receiver; _ } ->
+                          recorder.note Reads (Lookup Members) (Ids.of_path key.path) name;
+                          let method_ = Path.Method { owner = key.path; name; receiver } in
+                          if Hashtbl.mem existing_written_paths method_ then None
+                          else
+                            Some
+                              (Declarations.encode_synthesized
+                                 ~origin:
+                                   (if Infer.is_derived_method method_ then
+                                      Declarations.derived_method_origin
+                                    else Declarations.inherited_method_origin)
+                                 ~kind:Method
+                                 { module_ = key.module_; path = method_; ordinal = 0 }
+                                 ~synthesized_from:(Ids.of_key member) ~container:(Some id))
+                      | _ -> None)
+                    (List.rev (Hashtbl.find_all trait_members_by_container trait_id))
+              | Some _ | None -> [])
+        | None -> [])
+      ~commit:(fun results ->
+        let has_row rows (row : Store.definition) =
+          List.exists (fun (candidate : Store.definition) -> candidate.id = row.id) rows
+        in
+        let added = ref [] in
+        List.iter
+          (fun (id, synthesized) ->
+            let synthesized_before = List.rev (Hashtbl.find_all synthesized_before_by_impl id) in
+            List.iter
+              (fun (row : Store.definition) ->
+                if not (has_row synthesized row) then begin
+                  Store.remove_definition database.store ~id:row.id;
+                  forget_definition database row
+                end)
+              synthesized_before;
+            List.iter
+              (fun (row : Store.definition) ->
+                if not (List.mem row synthesized_before) then
+                  Store.replace_definition database.store row;
+                if not (has_row synthesized_before row) then added := row :: !added)
+              synthesized)
+          results;
+        create_units_batch database (List.rev !added))
+  end
 
 let list_roots (declarations : Resolve.Namespace.module_declarations) =
   if Result.is_error Libc.host then []
@@ -1402,83 +1820,269 @@ let list_roots (declarations : Resolve.Namespace.module_declarations) =
         (list_paths (fun declaration ->
              declaration.kind = Function && Path.is_entry_point declaration.key.path))
 
-let run_declare (database : Tracker.t) id =
-  let module_ : Path.module_ =
-    match Store.find_module_key database.store Main ~id with
-    | Some bytes -> Marshal.from_string bytes 0
-    | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale module has no row"
-  in
-  let files =
-    List.map
-      (fun (file : Store.file) -> (Declarations.decode_file file.key, file.text))
-      (Store.list_files database.store Main (Of_module id))
-  in
-  let (declarations, roots), changes =
-    Tracker.record_observed database Declare id (fun recorder ->
+let drain_declare (database : Tracker.t) ?on_bug ids =
+  if ids <> [] then begin
+    let modules_by_id = Hashtbl.create (List.length ids) in
+    let packages = ref [] in
+    List.iter
+      (fun (id, key_bytes) ->
+        let module_ : Path.module_ = Marshal.from_string key_bytes 0 in
+        Hashtbl.replace modules_by_id id module_;
+        packages := module_.package :: !packages)
+      (Store.list_module_keys_by_id database.store ~ids);
+    let parsed_by_module = Hashtbl.create (List.length ids) in
+    List.iter
+      (fun (row : Store.file) ->
+        let file = Declarations.decode_file row.key in
+        let parsed = fst (parse file row.text) in
+        Hashtbl.add parsed_by_module row.module_ (file, parsed, row.text))
+      (Store.list_files_by_modules database.store ~modules:ids);
+    let visible_packages_of = load_visible_packages database !packages in
+    let own_module_set = Hashtbl.create (List.length ids) in
+    List.iter (fun id -> Hashtbl.replace own_module_set id ()) ids;
+    let own_first_entry = Hashtbl.create 64 in
+    List.iter
+      (fun (row : Store.entry) ->
+        if not (Hashtbl.mem own_first_entry (row.module_, row.name)) then
+          Hashtbl.replace own_first_entry (row.module_, row.name) (Declarations.decode_entry row))
+      (Store.list_entries_by_modules database.store Main ~modules:ids);
+    let needed_modules = ref [] in
+    let needed_entries = ref [] in
+    List.iter
+      (fun id ->
+        Option.iter
+          (fun (module_ : Path.module_) ->
+            let files =
+              List.map
+                (fun (file, parsed, _) -> (file, parsed))
+                (List.rev (Hashtbl.find_all parsed_by_module id))
+            in
+            let discovered_modules, discovered_entries =
+              Resolve.Namespace.list_needed_lookups
+                ~visible_packages:(visible_packages_of module_.package)
+                files
+            in
+            List.iter
+              (fun (candidate : Path.module_) ->
+                needed_modules := (candidate.package, Ids.of_module candidate) :: !needed_modules)
+              discovered_modules;
+            List.iter
+              (fun ((candidate : Path.module_), name) ->
+                let candidate_id = Ids.of_module candidate in
+                if not (Hashtbl.mem own_module_set candidate_id) then
+                  needed_entries := (candidate.package, candidate_id, name) :: !needed_entries)
+              discovered_entries)
+          (Hashtbl.find_opt modules_by_id id))
+      ids;
+    let existing_modules = Hashtbl.create 16 in
+    List.iter
+      (fun module_id -> Hashtbl.replace existing_modules module_id ())
+      (Store.list_existing_modules database.store ~modules:!needed_modules);
+    let external_entries = Hashtbl.create 32 in
+    List.iter
+      (fun (row : Store.entry) ->
+        Hashtbl.replace external_entries (row.module_, row.name) (Declarations.decode_entry row))
+      (Store.list_entries_by_module_and_name database.store ~pairs:!needed_entries);
+    Tracker.run_batch_observed database ?on_bug Declare ids
+      ~compute:(fun id recorder ->
+        let module_ =
+          match Hashtbl.find_opt modules_by_id id with
+          | Some module_ -> module_
+          | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale module has no row"
+        in
+        let parsed_files = List.rev (Hashtbl.find_all parsed_by_module id) in
         recorder.note Reads (Lookup Files) id "";
         List.iter
-          (fun ((file : Path.file), _) -> recorder.note Reads (Lookup Source) (Ids.of_file file) "")
-          files;
-        let declarations =
-          Resolve.Namespace.declare
-            (Lookups.make_names database recorder)
-            (List.map (fun (file, text) -> (file, fst (parse file text), text)) files)
+          (fun ((file : Path.file), _, _) ->
+            recorder.note Reads (Lookup Source) (Ids.of_file file) "")
+          parsed_files;
+        let lookups : Resolve.Namespace.lookups =
+          {
+            visible_packages =
+              (fun package ->
+                recorder.note Reads (Lookup Dependencies) (Ids.of_package package) "";
+                visible_packages_of package);
+            module_exists =
+              (fun (candidate : Path.module_) ->
+                let candidate_id = Ids.of_module candidate in
+                recorder.note Reads (Lookup Module) candidate_id "";
+                Hashtbl.mem existing_modules candidate_id);
+            find =
+              (fun (candidate : Path.module_) name ->
+                let candidate_id = Ids.of_module candidate in
+                recorder.note Reads (Lookup Entry) candidate_id name;
+                if Hashtbl.mem own_module_set candidate_id then
+                  Hashtbl.find_opt own_first_entry (candidate_id, name)
+                else Hashtbl.find_opt external_entries (candidate_id, name));
+          }
         in
+        let declarations = Resolve.Namespace.declare lookups parsed_files in
         let roots = list_roots declarations in
         List.iter (fun root -> recorder.note Roots (Entity Item) (Ids.of_item root) "") roots;
-        (declarations, roots))
-  in
-  follow_item_edges database ~items:roots changes;
-  let written = Declarations.write_module database.store module_ ~files declarations in
-  let is_added id = List.exists (fun (row : Store.definition) -> row.id = id) written.added in
-  List.iter
-    (fun ({ lookup; scope; name; is_spans_only } : Declarations.change) ->
-      if is_spans_only then Tracker.mark_position_holders database (Lookup lookup) scope name
-      else begin
-        Tracker.mark_readers database (Lookup lookup) scope name;
-        match lookup with
-        | (Declaration | Container) when not (is_added scope) ->
-            Option.iter
-              (fun (row : Store.definition) ->
-                Tracker.mark_stale database Check_unexported row.path)
-              (Store.find_definition database.store Main ~id:scope)
-        | _ -> ()
-      end)
-    written.changes;
-  List.iter (Tracker.mark_stale database Check_imports) written.files_with_changed_imports;
-  List.iter (forget_definition database) written.removed;
-  List.iter (create_units database) written.added;
-  Tracker.report Declare id
-    ~is_changed:(written.changes <> [] || written.added <> [] || written.removed <> []);
-  if files = [] then begin
-    Store.remove_module database.store ~id;
-    Tracker.forget database Declare id
+        let files = List.map (fun (file, _, text) -> (file, text)) parsed_files in
+        (module_, files, declarations, roots))
+      ~commit:(fun results ->
+        let all_roots = List.concat_map (fun (_, (_, _, _, roots), _) -> roots) results in
+        let all_edge_changes = List.concat_map (fun (_, _, changes) -> changes) results in
+        if all_edge_changes <> [] then follow_item_edges database ~items:all_roots all_edge_changes;
+        let written_list =
+          Declarations.write_modules database.store
+            (List.map
+               (fun (id, (module_, files, declarations, _), _) ->
+                 (id, module_, files, declarations))
+               results)
+        in
+        let reader_targets = ref [] in
+        let unexported_candidates = ref [] in
+        let changed_import_files = ref [] in
+        let all_added = ref [] in
+        List.iter2
+          (fun (id, (_, files, _, _), _) (_, (written : Declarations.written)) ->
+            let is_added scope =
+              List.exists (fun (row : Store.definition) -> row.id = scope) written.added
+            in
+            List.iter
+              (fun ({ lookup; scope; name; is_spans_only } : Declarations.change) ->
+                if is_spans_only then
+                  Tracker.mark_position_holders database (Lookup lookup) scope name
+                else begin
+                  reader_targets := (Kind.Lookup lookup, scope, name) :: !reader_targets;
+                  match lookup with
+                  | (Declaration | Container) when not (is_added scope) ->
+                      unexported_candidates := scope :: !unexported_candidates
+                  | _ -> ()
+                end)
+              written.changes;
+            changed_import_files :=
+              List.rev_append written.files_with_changed_imports !changed_import_files;
+            List.iter (forget_definition database) written.removed;
+            all_added := List.rev_append written.added !all_added;
+            Tracker.report Declare id
+              ~is_changed:(written.changes <> [] || written.added <> [] || written.removed <> []);
+            if files = [] then begin
+              Store.remove_module database.store ~id;
+              Tracker.forget database Declare id
+            end)
+          results written_list;
+        Tracker.mark_readers_of_all database !reader_targets;
+        if !unexported_candidates <> [] then begin
+          let paths =
+            List.map
+              (fun (row : Store.definition) -> row.path)
+              (Store.list_definitions_by_id database.store ~ids:!unexported_candidates)
+          in
+          if paths <> [] then
+            Store.mark_stale database.store ~stage:(Kind.rank_stage Check_unexported) ~ids:paths
+        end;
+        if !changed_import_files <> [] then
+          Store.mark_stale database.store ~stage:(Kind.rank_stage Check_imports)
+            ~ids:!changed_import_files;
+        create_units_batch database (List.rev !all_added))
   end
 
-let read_dependency (database : Tracker.t) id =
-  let dependency =
-    match Store.find_dependency database.store ~id with
-    | Some dependency -> dependency
-    | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale dependency has no row"
-  in
-  let parse name =
-    match Path.parse_package name with
-    | Some package -> package
-    | None -> Compiler_bug.raise_bug ~stage:"Database" "a dependency names no package"
-  in
-  (dependency, parse dependency.package, parse dependency.dependency)
-
-let run_grant (database : Tracker.t) id =
-  let dependency, package, _ = read_dependency database id in
-  let grant =
-    Tracker.record database Resolve_grant id (fun recorder ->
+let drain_grants (database : Tracker.t) ?on_bug ids =
+  if ids <> [] then begin
+    let is_package = Lookups.is_package database in
+    let parse_package name =
+      match Path.parse_package name with
+      | Some package -> package
+      | None -> Compiler_bug.raise_bug ~stage:"Database" "a dependency names no package"
+    in
+    let dependencies_by_id = Hashtbl.create (List.length ids) in
+    let packages = ref [] in
+    let capability_modules = ref [] in
+    let capability_entries = ref [] in
+    List.iter
+      (fun (row : Store.dependency) ->
+        let package = parse_package row.package in
+        let capabilities : Grant.capability list = Marshal.from_string row.capabilities 0 in
+        let located =
+          List.map
+            (fun (capability : Grant.capability) ->
+              let module_, name =
+                match capability with
+                | Prelude name -> (Some Grant.prelude_capability_module, name)
+                | Full_path { module_names; name } ->
+                    (Path.split_module ~is_package module_names, name)
+              in
+              Option.iter
+                (fun (module_ : Path.module_) ->
+                  let module_id = Ids.of_module module_ in
+                  capability_modules := (module_.package, module_id) :: !capability_modules;
+                  capability_entries := (module_.package, module_id, name) :: !capability_entries)
+                module_;
+              (capability, module_, name))
+            capabilities
+        in
+        Hashtbl.replace dependencies_by_id row.id (package, located);
+        packages := package :: !packages)
+      (Store.list_dependencies_by_id database.store ~ids);
+    let dependencies_by_package = Hashtbl.create 4 in
+    List.iter
+      (fun (row : Store.dependency) ->
+        match (Path.parse_package row.package, Path.parse_package row.dependency) with
+        | Some package, Some dependency -> Hashtbl.add dependencies_by_package package dependency
+        | _ -> ())
+      (Store.list_dependencies_by_packages database.store Main
+         ~packages:(List.map Path.show_package (List.sort_uniq Path.compare_package !packages)));
+    let existing_modules = Hashtbl.create 8 in
+    List.iter
+      (fun module_id -> Hashtbl.replace existing_modules module_id ())
+      (Store.list_existing_modules database.store ~modules:!capability_modules);
+    let entries_by_pair = Hashtbl.create 8 in
+    List.iter
+      (fun (entry : Store.entry) ->
+        Hashtbl.replace entries_by_pair (entry.module_, entry.name)
+          (Declarations.decode_entry entry))
+      (Store.list_entries_by_module_and_name database.store ~pairs:!capability_entries);
+    Tracker.run_batch database ?on_bug Resolve_grant ids
+      ~compute:(fun id recorder ->
+        let package, located =
+          match Hashtbl.find_opt dependencies_by_id id with
+          | Some entry -> entry
+          | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale dependency has no row"
+        in
         recorder.note Reads (Lookup Dependencies) (Ids.of_package package) "";
-        Interface.Grants.resolve_grant
-          (Lookups.make_names database recorder)
-          ~package
-          (Marshal.from_string dependency.capabilities 0))
-  in
-  ignore (Tracker.write database Facts.grant ~id (Some (Value grant)))
+        let dependencies = List.rev (Hashtbl.find_all dependencies_by_package package) in
+        let checked =
+          List.map
+            (fun ((capability : Grant.capability), module_, name) :
+                 Interface.Grants.checked_capability ->
+              (match capability with
+              | Full_path _ -> recorder.note Reads (Lookup Packages) 0 ""
+              | Prelude _ -> ());
+              match module_ with
+              | None -> { capability; module_ = None; module_exists = false; entry = None }
+              | Some (module_ : Path.module_) ->
+                  let is_visible =
+                    Resolve.Names.is_package_visible ~from:{ package; modules = [] } ~dependencies
+                      module_.package
+                  in
+                  let module_exists =
+                    if not is_visible then false
+                    else begin
+                      let module_id = Ids.of_module module_ in
+                      recorder.note Reads (Lookup Module) module_id "";
+                      Hashtbl.mem existing_modules module_id
+                    end
+                  in
+                  let entry =
+                    if not module_exists then None
+                    else begin
+                      let module_id = Ids.of_module module_ in
+                      recorder.note Reads (Lookup Entry) module_id name;
+                      Hashtbl.find_opt entries_by_pair (module_id, name)
+                    end
+                  in
+                  { capability; module_ = Some module_; module_exists; entry })
+            located
+        in
+        Interface.Grants.resolve_grant ~package ~dependencies checked)
+      ~commit:(fun results ->
+        ignore
+          (Tracker.write_batch database Facts.grant
+             (List.map (fun (id, grant) -> (id, Some (Tracker.Value grant))) results)))
+  end
 
 let dependency_stages : Kind.stage list = [ Resolve_grant ]
 
@@ -1627,9 +2231,9 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
   let guard = guard_units database ?on_bug stage in
   let run_each = run_units database ?on_bug stage stale in
   (match stage with
-  | Parse -> run_each run_parse
-  | Declare -> run_each run_declare
-  | Resolve_grant -> run_each run_grant
+  | Parse -> drain_parse database ?on_bug stale
+  | Declare -> drain_declare database ?on_bug stale
+  | Resolve_grant -> drain_grants database ?on_bug stale
   | Check_imports -> drain_check_imports database ?on_bug stale
   | Compute_type_facts -> if stale <> [] then drain_type_facts database ~guard stale
   | Check_contract ->
@@ -1663,11 +2267,7 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
               ~is_node:(fun ~package id ->
                 match find_node id with Some row -> row.package = package | None -> false)
               rows)
-  | Synthesize ->
-      run_each (fun database id ->
-          match Store.find_definition database.store Main ~id with
-          | Some impl -> run_synthesize database impl
-          | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale impl has no row")
+  | Synthesize -> drain_synthesize database ?on_bug stale
   | Check_instantiation | Check_unexported ->
       let recipe = find_recipe stage in
       let find_unit id =
@@ -1756,7 +2356,8 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
         end
       in
       List.iter run_after_callees stale
-  | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Derive_interface | Check_signature
+  | Resolve -> drain_resolve database ?on_bug stale
+  | Evaluate_constant | Elaborate_header | Elaborate | Derive_interface | Check_signature
   | Check_body | Generate_mir | List_calls | Check_ownership | Check_impl | Check_type | Check_test
   | Prove ->
       let recipe = find_recipe stage in

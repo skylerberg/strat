@@ -1,5 +1,15 @@
+type checked_capability = {
+  capability : Grant.capability;
+  module_ : Path.module_ option;
+  module_exists : bool;
+  entry : Resolve.Names.entry option;
+}
+
 val resolve_grant :
-  Resolve.Names.lookups -> package:Path.package -> Grant.capability list -> Environment.grant
+  package:Path.package ->
+  dependencies:Path.package list ->
+  checked_capability list ->
+  Environment.grant
 
 val needs_grant : package:Path.package -> of_:Path.package -> bool
 

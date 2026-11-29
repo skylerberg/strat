@@ -70,6 +70,18 @@ let locate_schema store package =
   if List.mem package store.project then Main
   else match List.assoc_opt package store.routes with Some name -> Attached name | None -> Main
 
+let list_grouped_by_schema store pairs =
+  let by_schema = Hashtbl.create 4 in
+  List.iter
+    (fun (package, value) ->
+      let schema = locate_schema store package in
+      Hashtbl.add by_schema schema value)
+    pairs;
+  let schemas =
+    List.sort_uniq compare (Hashtbl.fold (fun schema _ schemas -> schema :: schemas) by_schema [])
+  in
+  List.map (fun schema -> (schema, Hashtbl.find_all by_schema schema)) schemas
+
 let copy store =
   let copied = wrap (Sql.open_memory ()) in
   Sql.copy_into ~source:store.sql ~schema:"main" copied.sql;
@@ -156,6 +168,7 @@ type fact = {
   fixed : cell list;
   condition : string;
   find_stored_text : string;
+  list_stored_text : string;
   replace_text : string;
   remove_text : string;
   guard : (string * string) option;
@@ -165,10 +178,17 @@ type fact = {
 let quote_columns columns = String.concat ", " (List.map (Printf.sprintf "\"%s\"") columns)
 
 let make_fact ~table ~id_column ~fixed ~columns =
-  let key_columns = id_column :: List.map fst fixed in
+  let fixed_columns = List.map fst fixed in
+  let key_columns = id_column :: fixed_columns in
   let condition =
     String.concat " AND "
       (List.mapi (fun index column -> Printf.sprintf "\"%s\" = ?%d" column (index + 1)) key_columns)
+  in
+  let fixed_join =
+    String.concat ""
+      (List.mapi
+         (fun index column -> Printf.sprintf " AND f.\"%s\" = ?%d" column (index + 2))
+         fixed_columns)
   in
   let written = key_columns @ columns in
   {
@@ -178,6 +198,13 @@ let make_fact ~table ~id_column ~fixed ~columns =
     condition;
     find_stored_text =
       Printf.sprintf "SELECT %s FROM main.\"%s\" WHERE %s" (quote_columns columns) table condition;
+    list_stored_text =
+      Printf.sprintf
+        "SELECT f.\"%s\", %s FROM json_each(?1) ids CROSS JOIN main.\"%s\" f ON f.\"%s\" = \
+         ids.value%s"
+        id_column
+        (String.concat ", " (List.map (Printf.sprintf "f.\"%s\"") columns))
+        table id_column fixed_join;
     replace_text =
       Printf.sprintf "INSERT INTO main.\"%s\" (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s"
         table (quote_columns written)
@@ -238,9 +265,21 @@ let find_fact store schema fact ~id ~stages =
   if List.exists fst rows then Stale
   else match rows with (_, cells) :: _ -> Current cells | [] -> Absent
 
-let find_stored_fact store fact ~id =
-  Sql.find_row store.sql fact.find_stored_text (Integer id :: fact.fixed)
-    (read_cells (List.length fact.columns))
+let list_stored_facts store fact ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | [ id ] ->
+      Option.to_list
+        (Option.map
+           (fun cells -> (id, cells))
+           (Sql.find_row store.sql fact.find_stored_text (Integer id :: fact.fixed)
+              (read_cells (List.length fact.columns))))
+  | ids ->
+      let count = List.length fact.columns in
+      Sql.list_rows store.sql fact.list_stored_text
+        (Text (encode_integers ids) :: fact.fixed)
+        (fun row ->
+          (Sql.read_integer row 0, Array.init count (fun index -> Sql.read_cell row (index + 1))))
 
 let replace_fact store fact ~id cells =
   Sql.run store.sql fact.replace_text ((Integer id :: fact.fixed) @ cells)
@@ -1217,13 +1256,39 @@ let read_entry row =
     is_generic = Sql.read_integer row 7 <> 0;
   }
 
-let list_file_entries store ~file =
-  Sql.list_rows store.sql
-    (Printf.sprintf "SELECT %s FROM main.entry WHERE file = ?1 ORDER BY position" entry_columns)
-    [ Integer file ] read_entry
+let qualified_entry_columns =
+  "e.file, e.position, e.module, e.file_name, e.name, e.kind, e.visibility, e.is_generic"
 
-let replace_file_entries store ~file entries =
-  Sql.run store.sql "DELETE FROM main.entry WHERE file = ?1" [ Integer file ];
+let list_file_entries store ~files =
+  match List.sort_uniq Int.compare files with
+  | [] -> []
+  | [ file ] ->
+      Sql.list_rows store.sql
+        (Printf.sprintf "SELECT %s FROM main.entry WHERE file = ?1 ORDER BY position" entry_columns)
+        [ Integer file ] read_entry
+  | files ->
+      let rows =
+        Sql.list_rows store.sql
+          (Printf.sprintf
+             "SELECT %s FROM json_each(?1) ids CROSS JOIN main.entry e ON e.file = ids.value"
+             qualified_entry_columns)
+          [ Text (encode_integers files) ]
+          read_entry
+      in
+      List.sort
+        (fun (left : entry) (right : entry) ->
+          match Int.compare left.file right.file with
+          | 0 -> Int.compare left.position right.position
+          | order -> order)
+        rows
+
+let replace_file_entries store ~files entries =
+  (match List.sort_uniq Int.compare files with
+  | [] -> ()
+  | [ file ] -> Sql.run store.sql "DELETE FROM main.entry WHERE file = ?1" [ Integer file ]
+  | files ->
+      Sql.run store.sql "DELETE FROM main.entry WHERE file IN (SELECT value FROM json_each(?1))"
+        [ Text (encode_integers files) ]);
   List.iter
     (fun (entry : entry) ->
       Sql.run store.sql
@@ -1249,29 +1314,63 @@ let find_entry store schema ~module_ ~name =
        entry_columns (name_schema schema))
     [ Integer module_; Text name ] read_entry
 
-let list_entries_by_module_and_name store schema ~pairs =
-  match List.sort_uniq compare pairs with
+let list_entries_by_module_and_name store ~pairs =
+  let best_by_pair = Hashtbl.create (max 16 (List.length pairs)) in
+  List.iter
+    (fun (schema, schema_pairs) ->
+      match List.sort_uniq compare schema_pairs with
+      | [] -> ()
+      | schema_pairs ->
+          List.iter
+            (fun (entry : entry) ->
+              let pair = (entry.module_, entry.name) in
+              let is_earlier =
+                match Hashtbl.find_opt best_by_pair pair with
+                | None -> true
+                | Some (current : entry) -> (
+                    match String.compare entry.file_name current.file_name with
+                    | 0 -> entry.position < current.position
+                    | order -> order < 0)
+              in
+              if is_earlier then Hashtbl.replace best_by_pair pair entry)
+            (Sql.list_rows store.sql
+               (Printf.sprintf
+                  "SELECT %s FROM json_each(?1) pair CROSS JOIN %s.entry e ON e.module = \
+                   json_extract(pair.value, '$[0]') AND e.name = json_extract(pair.value, '$[1]')"
+                  qualified_entry_columns (name_schema schema))
+               [
+                 Text
+                   ("["
+                   ^ String.concat ","
+                       (List.map
+                          (fun (module_, name) ->
+                            Printf.sprintf "[%d,%s]" module_ (Diagnostic.encode_json_string name))
+                          schema_pairs)
+                   ^ "]");
+               ]
+               read_entry))
+    (list_grouped_by_schema store
+       (List.map (fun (package, module_, name) -> (package, (module_, name))) pairs));
+  Hashtbl.fold (fun _ entry result -> entry :: result) best_by_pair []
+
+let list_entries_by_modules store schema ~modules =
+  match List.sort_uniq Int.compare modules with
   | [] -> []
-  | pairs ->
-      let qualified_entry_columns =
-        "e.file, e.position, e.module, e.file_name, e.name, e.kind, e.visibility, e.is_generic"
+  | modules ->
+      let rows =
+        Sql.list_rows store.sql
+          (Printf.sprintf
+             "SELECT %s FROM json_each(?1) m CROSS JOIN %s.entry e ON e.module = m.value"
+             qualified_entry_columns (name_schema schema))
+          [ Text (encode_integers modules) ]
+          read_entry
       in
-      Sql.list_rows store.sql
-        (Printf.sprintf
-           "SELECT %s FROM json_each(?1) pair CROSS JOIN %s.entry e ON e.module = \
-            json_extract(pair.value, '$[0]') AND e.name = json_extract(pair.value, '$[1]')"
-           qualified_entry_columns (name_schema schema))
-        [
-          Text
-            ("["
-            ^ String.concat ","
-                (List.map
-                   (fun (module_, name) ->
-                     Printf.sprintf "[%d,%s]" module_ (Diagnostic.encode_json_string name))
-                   pairs)
-            ^ "]");
-        ]
-        read_entry
+      List.sort
+        (fun (left : entry) (right : entry) ->
+          compare
+            (left.module_, left.file_name, left.position)
+            (right.module_, right.file_name, right.position))
+        rows
 
 let list_module_entries store schema ~module_ =
   Sql.list_rows store.sql
@@ -1373,6 +1472,65 @@ let find_definition store schema ~id =
 let qualified_definition_columns =
   String.concat ", " (List.map (fun column -> "d." ^ column) definition_column_names)
 
+let list_definitions_by_id store ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | ids ->
+      Sql.list_rows store.sql
+        (Printf.sprintf
+           "SELECT %s FROM json_each(?1) ids CROSS JOIN main.definition d ON d.id = ids.value"
+           qualified_definition_columns)
+        [ Text (encode_integers ids) ]
+        read_definition
+
+let list_definitions_by_modules store ~modules =
+  match List.sort_uniq Int.compare modules with
+  | [] -> []
+  | modules ->
+      Sql.list_rows store.sql
+        (Printf.sprintf
+           "SELECT %s FROM json_each(?1) m CROSS JOIN main.definition d ON d.module = m.value"
+           qualified_definition_columns)
+        [ Text (encode_integers modules) ]
+        read_definition
+
+let list_definitions_routed store ~ids =
+  List.concat_map
+    (fun (schema, definition_ids) ->
+      match List.sort_uniq Int.compare definition_ids with
+      | [] -> []
+      | definition_ids ->
+          Sql.list_rows store.sql
+            (Printf.sprintf
+               "SELECT %s FROM json_each(?1) ids CROSS JOIN %s.definition d ON d.id = ids.value"
+               qualified_definition_columns (name_schema schema))
+            [ Text (encode_integers definition_ids) ]
+            read_definition)
+    (list_grouped_by_schema store ids)
+
+let list_contained_definitions store ~containers =
+  List.concat_map
+    (fun (schema, container_ids) ->
+      match List.sort_uniq Int.compare container_ids with
+      | [] -> []
+      | container_ids ->
+          let rows =
+            Sql.list_rows store.sql
+              (Printf.sprintf
+                 "SELECT %s FROM json_each(?1) ids CROSS JOIN %s.definition d ON d.container = \
+                  ids.value"
+                 qualified_definition_columns (name_schema schema))
+              [ Text (encode_integers container_ids) ]
+              read_definition
+          in
+          List.sort
+            (fun (left : definition) (right : definition) ->
+              match Option.compare Int.compare left.container right.container with
+              | 0 -> Option.compare Int.compare left.position right.position
+              | order -> order)
+            rows)
+    (list_grouped_by_schema store containers)
+
 let list_definitions store schema selection =
   let condition, arguments =
     match selection with
@@ -1457,18 +1615,70 @@ let remove_definition store ~id =
   Sql.run store.sql "DELETE FROM main.syntax WHERE definition = ?1" [ Integer id ]
 
 type syntax = { tree : string; spans : string; syntax_errors : string }
+type definition_syntax = { definition : definition; syntax : syntax }
 
-let find_syntax store schema ~definition =
-  Sql.find_row store.sql
-    (Printf.sprintf "SELECT tree, spans, syntax_errors FROM %s.syntax WHERE definition = ?1"
-       (name_schema schema))
-    [ Integer definition ]
-    (fun row ->
-      {
-        tree = Sql.read_blob row 0;
-        spans = Sql.read_blob row 1;
-        syntax_errors = Sql.read_blob row 2;
-      })
+let list_definition_syntax_by_id store ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | ids ->
+      Sql.list_rows store.sql
+        (Printf.sprintf
+           "SELECT %s, s.tree, s.spans, s.syntax_errors FROM json_each(?1) ids CROSS JOIN \
+            main.definition d ON d.id = ids.value CROSS JOIN main.syntax s ON s.definition = d.id"
+           qualified_definition_columns)
+        [ Text (encode_integers ids) ]
+        (fun row ->
+          {
+            definition = read_definition row;
+            syntax =
+              {
+                tree = Sql.read_blob row 20;
+                spans = Sql.read_blob row 21;
+                syntax_errors = Sql.read_blob row 22;
+              };
+          })
+
+let list_definition_files_by_id store ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | ids ->
+      Sql.list_rows store.sql
+        "SELECT d.id, f.id, f.key FROM json_each(?1) ids CROSS JOIN main.definition d ON d.id = \
+         ids.value CROSS JOIN main.file f ON f.id = d.file"
+        [ Text (encode_integers ids) ]
+        (fun row -> (Sql.read_integer row 0, Sql.read_integer row 1, Sql.read_blob row 2))
+
+let list_trees_routed store ~ids =
+  List.concat_map
+    (fun (schema, definition_ids) ->
+      match List.sort_uniq Int.compare definition_ids with
+      | [] -> []
+      | definition_ids ->
+          let schema = name_schema schema in
+          Sql.list_rows store.sql
+            (Printf.sprintf
+               "SELECT d.id, s.tree FROM json_each(?1) ids CROSS JOIN %s.definition d ON d.id = \
+                ids.value CROSS JOIN %s.syntax s ON s.definition = d.id"
+               schema schema)
+            [ Text (encode_integers definition_ids) ]
+            (fun row -> (Sql.read_integer row 0, Sql.read_blob row 1)))
+    (list_grouped_by_schema store ids)
+
+let list_syntax_by_definitions store ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | ids ->
+      Sql.list_rows store.sql
+        "SELECT s.definition, s.tree, s.spans, s.syntax_errors FROM json_each(?1) ids CROSS JOIN \
+         main.syntax s ON s.definition = ids.value"
+        [ Text (encode_integers ids) ]
+        (fun row ->
+          ( Sql.read_integer row 0,
+            {
+              tree = Sql.read_blob row 1;
+              spans = Sql.read_blob row 2;
+              syntax_errors = Sql.read_blob row 3;
+            } ))
 
 let find_syntax_column store schema ~definition ~column =
   Sql.find_row store.sql
@@ -1557,10 +1767,15 @@ let list_dependencies_by_packages store schema ~packages =
              | order -> order)
            rows)
 
-let find_dependency store ~id =
-  Sql.find_row store.sql
-    "SELECT id, package, dependency, capabilities FROM main.dependency WHERE id = ?1" [ Integer id ]
-    read_dependency
+let list_dependencies_by_id store ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | ids ->
+      Sql.list_rows store.sql
+        "SELECT d.id, d.package, d.dependency, d.capabilities FROM json_each(?1) ids CROSS JOIN \
+         main.dependency d ON d.id = ids.value"
+        [ Text (encode_integers ids) ]
+        read_dependency
 
 type file = {
   id : int;
@@ -1586,6 +1801,32 @@ let find_file store schema ~id =
     (Printf.sprintf "SELECT id, package, module, name, key, text FROM %s.file WHERE id = ?1"
        (name_schema schema))
     [ Integer id ] read_file
+
+let list_files_by_id store ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | ids ->
+      Sql.list_rows store.sql
+        "SELECT f.id, f.package, f.module, f.name, f.key, f.text FROM json_each(?1) ids CROSS JOIN \
+         main.file f ON f.id = ids.value"
+        [ Text (encode_integers ids) ]
+        read_file
+
+let list_files_by_modules store ~modules =
+  match List.sort_uniq Int.compare modules with
+  | [] -> []
+  | modules ->
+      let rows =
+        Sql.list_rows store.sql
+          "SELECT f.id, f.package, f.module, f.name, f.key, f.text FROM json_each(?1) m CROSS JOIN \
+           main.file f ON f.module = m.value"
+          [ Text (encode_integers modules) ]
+          read_file
+      in
+      List.sort
+        (fun (left : file) (right : file) ->
+          compare (left.module_, left.name) (right.module_, right.name))
+        rows
 
 let list_files store schema selection =
   let condition, arguments =
@@ -1707,28 +1948,38 @@ type impl = {
   entry : string;
 }
 
-type impl_selection = Impls_of_trait of int | Impls_of_type of int | Impls_of_module of int
+type impl_selection = Impls_of_trait of int | Impls_of_type of int
+
+let read_impl row =
+  {
+    definition = Sql.read_integer row 0;
+    module_ = Sql.read_integer row 1;
+    position = Sql.read_integer row 2;
+    trait = Sql.read_integer row 3;
+    type_ = Sql.read_integer row 4;
+    entry = Sql.read_blob row 5;
+  }
 
 let list_impls store schema ~package selection =
   let condition, arguments =
     match selection with
     | Impls_of_trait trait -> ("package = ?1 AND trait = ?2", [ Text package; Integer trait ])
     | Impls_of_type type_ -> ("package = ?1 AND type = ?2", [ Text package; Integer type_ ])
-    | Impls_of_module module_ -> ("package = ?1 AND module = ?2", [ Text package; Integer module_ ])
   in
   Sql.list_rows store.sql
     (Printf.sprintf "SELECT definition, module, position, trait, type, entry FROM %s.impl WHERE %s"
        (name_schema schema) condition)
-    arguments
-    (fun row ->
-      {
-        definition = Sql.read_integer row 0;
-        module_ = Sql.read_integer row 1;
-        position = Sql.read_integer row 2;
-        trait = Sql.read_integer row 3;
-        type_ = Sql.read_integer row 4;
-        entry = Sql.read_blob row 5;
-      })
+    arguments read_impl
+
+let list_impls_by_modules store ~modules =
+  match List.sort_uniq Int.compare modules with
+  | [] -> []
+  | modules ->
+      Sql.list_rows store.sql
+        "SELECT i.definition, i.module, i.position, i.trait, i.type, i.entry FROM json_each(?1) m \
+         CROSS JOIN main.impl i ON i.module = m.value"
+        [ Text (encode_integers modules) ]
+        read_impl
 
 let replace_module_impls store ~package ~module_ impls =
   Sql.run store.sql "DELETE FROM main.impl WHERE module = ?1" [ Integer module_ ];
@@ -1759,39 +2010,39 @@ let list_law_proofs store schema ~package ~trait ~law ~type_ =
     [ Text package; Integer trait; Text law; Integer type_ ]
     (fun row -> Sql.read_integer row 0)
 
-let replace_module_law_proofs store ~package ~module_ law_proofs =
-  let before =
-    Sql.list_rows store.sql
-      "SELECT definition, trait, law, type FROM main.law_proof WHERE module = ?1"
-      [ Integer module_ ] (fun row ->
-        {
-          definition = Sql.read_integer row 0;
-          module_;
-          trait = Sql.read_integer row 1;
-          law = Sql.read_text row 2;
-          type_ = Sql.read_integer row 3;
-        })
-  in
-  let list_missing_from others rows = List.filter (fun row -> not (List.mem row others)) rows in
-  match list_missing_from law_proofs before @ list_missing_from before law_proofs with
+let list_law_proofs_by_modules store ~modules =
+  match List.sort_uniq Int.compare modules with
   | [] -> []
-  | differing ->
-      Sql.run store.sql "DELETE FROM main.law_proof WHERE module = ?1" [ Integer module_ ];
-      List.iter
-        (fun (law_proof : law_proof) ->
-          Sql.run store.sql
-            "INSERT OR REPLACE INTO main.law_proof (definition, package, module, trait, law, type) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-            [
-              Integer law_proof.definition;
-              Text package;
-              Integer law_proof.module_;
-              Integer law_proof.trait;
-              Text law_proof.law;
-              Integer law_proof.type_;
-            ])
-        law_proofs;
-      differing
+  | modules ->
+      Sql.list_rows store.sql
+        "SELECT lp.definition, lp.module, lp.trait, lp.law, lp.type FROM json_each(?1) m CROSS \
+         JOIN main.law_proof lp ON lp.module = m.value"
+        [ Text (encode_integers modules) ]
+        (fun row ->
+          {
+            definition = Sql.read_integer row 0;
+            module_ = Sql.read_integer row 1;
+            trait = Sql.read_integer row 2;
+            law = Sql.read_text row 3;
+            type_ = Sql.read_integer row 4;
+          })
+
+let replace_module_law_proofs store ~package ~module_ law_proofs =
+  Sql.run store.sql "DELETE FROM main.law_proof WHERE module = ?1" [ Integer module_ ];
+  List.iter
+    (fun (law_proof : law_proof) ->
+      Sql.run store.sql
+        "INSERT OR REPLACE INTO main.law_proof (definition, package, module, trait, law, type) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+        [
+          Integer law_proof.definition;
+          Text package;
+          Integer law_proof.module_;
+          Integer law_proof.trait;
+          Text law_proof.law;
+          Integer law_proof.type_;
+        ])
+    law_proofs
 
 let has_module store schema ~module_ =
   let schema = name_schema schema in
@@ -1801,18 +2052,6 @@ let has_module store schema ~module_ =
         LIMIT 1"
        schema schema)
     [ Integer module_ ]
-
-let list_grouped_by_schema store pairs =
-  let by_schema = Hashtbl.create 4 in
-  List.iter
-    (fun (package, value) ->
-      let schema = locate_schema store package in
-      Hashtbl.add by_schema schema value)
-    pairs;
-  let schemas =
-    List.sort_uniq compare (Hashtbl.fold (fun schema _ schemas -> schema :: schemas) by_schema [])
-  in
-  List.map (fun schema -> (schema, Hashtbl.find_all by_schema schema)) schemas
 
 let list_existing_modules store ~modules =
   List.concat_map
@@ -1916,8 +2155,11 @@ let replace_module store ~id ~package ~name ~key =
 let remove_module store ~id =
   Sql.run store.sql "DELETE FROM main.module WHERE id = ?1" [ Integer id ]
 
-let find_module_key store schema ~id =
-  Sql.find_row store.sql
-    (Printf.sprintf "SELECT key FROM %s.module WHERE id = ?1" (name_schema schema))
-    [ Integer id ]
-    (fun row -> Sql.read_blob row 0)
+let list_module_keys_by_id store ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | ids ->
+      Sql.list_rows store.sql
+        "SELECT m.id, m.key FROM json_each(?1) ids CROSS JOIN main.module m ON m.id = ids.value"
+        [ Text (encode_integers ids) ]
+        (fun row -> (Sql.read_integer row 0, Sql.read_blob row 1))

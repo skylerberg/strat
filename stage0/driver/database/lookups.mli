@@ -1,3 +1,4 @@
+val is_package : Tracker.t -> Path.package -> bool
 val sort_in_dependency_order : Tracker.t -> Path.package list -> Path.package list
 val make_names : Tracker.t -> Tracker.recorder -> Resolve.Names.lookups
 val make_interface : Tracker.t -> Tracker.recorder -> is_checked:bool -> Interface.Lookups.t

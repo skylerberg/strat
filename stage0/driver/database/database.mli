@@ -139,6 +139,7 @@ module For_testing : sig
   val identify_file : Path.file -> int
   val identify_module : Path.module_ -> int
   val identify_package : Path.package -> int
+  val identify_dependency : Path.package -> Path.package -> int
   val identify_item : Lowered.Item.t -> int
   val list_reads : t -> Kind.stage -> int -> (Kind.target * int * string) list
   val mark_stale : t -> Kind.stage -> int list -> unit

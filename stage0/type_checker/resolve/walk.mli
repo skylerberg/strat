@@ -42,11 +42,43 @@ type section_names = {
   mutable used_imports : string list;
 }
 
+type container = { path : Path.t; definition : Syntax.definition; is_header_broken : bool }
+
+type inputs = {
+  key : Names.key;
+  definition : Syntax.definition;
+  node_count : int;
+  broken_parts : Parts.part list;
+  container : container option;
+  first_file : Path.file option Lazy.t;
+  imports : (string * Path.module_) list Lazy.t;
+  visible_packages : Path.package list Lazy.t;
+  find : Path.module_ -> string -> Names.entry option;
+  module_exists : Path.module_ -> bool;
+  find_law_parameters : Path.t -> string -> string list option;
+  list_entries : Path.module_ -> Names.entry list;
+  list_types_with_variant : string -> string list;
+}
+
+type needed_lookups = {
+  modules : Path.module_ list;
+  entries : (Path.module_ * string) list;
+  law_traits : (Path.module_ * string) list;
+}
+
 type state
 
-val create : Names.lookups -> Names.key -> state
+val create : inputs -> state
 val lookup_section_names : state -> section -> section_names
 val report : state -> Catalog.Resolve.t -> unit
+val extract_law_parameters : Syntax.definition -> string -> string list option
+
+val list_needed_lookups :
+  from:Path.module_ ->
+  visible_packages:Path.package list ->
+  imports:(string * Path.module_) list ->
+  Syntax.definition ->
+  needed_lookups
 
 val resolve_definition :
   state -> path:Path.t -> ?container:Path.t * Syntax.definition -> Syntax.definition -> unit

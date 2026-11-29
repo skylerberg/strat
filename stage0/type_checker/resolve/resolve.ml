@@ -108,23 +108,57 @@ let find_value_name (definition : Syntax.definition) : Syntax.name option =
       Some name
   | _ -> None
 
-let resolve (lookups : Names.lookups) (key : Names.key) =
-  let definition = lookups.read_definition key and broken_parts = lookups.list_broken_parts key in
-  let is_broken part = List.mem part broken_parts in
+type container = Walk.container = {
+  path : Path.t;
+  definition : Syntax.definition;
+  is_header_broken : bool;
+}
+
+type inputs = Walk.inputs = {
+  key : Names.key;
+  definition : Syntax.definition;
+  node_count : int;
+  broken_parts : Parts.part list;
+  container : container option;
+  first_file : Path.file option Lazy.t;
+  imports : (string * Path.module_) list Lazy.t;
+  visible_packages : Path.package list Lazy.t;
+  find : Path.module_ -> string -> Names.entry option;
+  module_exists : Path.module_ -> bool;
+  find_law_parameters : Path.t -> string -> string list option;
+  list_entries : Path.module_ -> Names.entry list;
+  list_types_with_variant : string -> string list;
+}
+
+type needed_lookups = Walk.needed_lookups = {
+  modules : Path.module_ list;
+  entries : (Path.module_ * string) list;
+  law_traits : (Path.module_ * string) list;
+}
+
+let extract_law_parameters = Walk.extract_law_parameters
+
+let list_needed_lookups ~(from : Path.module_) ~visible_packages ~imports ~is_first definition =
+  let needed = Walk.list_needed_lookups ~from ~visible_packages ~imports definition in
+  match find_value_name definition with
+  | Some name when is_first ->
+      let submodule : Path.module_ = { from with modules = from.modules @ [ name.text ] } in
+      { needed with modules = submodule :: needed.modules }
+  | Some _ | None -> needed
+
+let resolve (inputs : inputs) =
+  let key = inputs.key and definition = inputs.definition in
+  let is_broken part = List.mem part inputs.broken_parts in
   let module_ = key.module_ in
-  let state = Walk.create lookups key in
-  let container_key = lookups.find_container key in
+  let state = Walk.create inputs in
   let container =
     Option.map
-      (fun (container : Names.key) -> (container.path, lookups.read_definition container))
-      container_key
+      (fun (container : container) -> (container.path, container.definition))
+      inputs.container
   in
   let is_walked =
     (not (is_broken Header))
-    &&
-    match container_key with
-    | Some container -> not (Names.is_broken lookups container Header)
-    | None -> true
+    && match inputs.container with Some container -> not container.is_header_broken | None -> true
   in
   if is_walked then Walk.resolve_definition state ~path:key.path ?container definition;
   (match key.path with
@@ -139,8 +173,7 @@ let resolve (lookups : Names.lookups) (key : Names.key) =
           Walk.report state (Prelude_definition { name = Written declared.id; written = name })
       | _ -> ())
   | _ -> ());
-  if key.ordinal > 0 && Path.is_resolved key.path then begin
-    let first = lookups.read_file_order { key with ordinal = 0 } in
+  if key.ordinal > 0 && Path.is_resolved key.path then
     Walk.report state
       (Redefined
          {
@@ -149,14 +182,12 @@ let resolve (lookups : Names.lookups) (key : Names.key) =
                (fun (name : Syntax.name) -> Core.Written name.id)
                (find_declared_name definition);
            path = key.path;
-           first =
-             (if first.file <> (lookups.read_file_order key).file then Some first.file else None);
-         })
-  end;
+           first = Lazy.force inputs.first_file;
+         });
   (match find_value_name definition with
   | Some name when key.ordinal = 0 ->
       let submodule : Path.module_ = { module_ with modules = module_.modules @ [ name.text ] } in
-      if lookups.module_exists submodule then
+      if inputs.module_exists submodule then
         Walk.report state
           (Module_name_clash { name = Written name.id; written = name.text; submodule; module_ })
   | Some _ | None -> ());

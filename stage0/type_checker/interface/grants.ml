@@ -1,25 +1,33 @@
-let resolve_capability (names : Resolve.Names.lookups) ~package (capability : Grant.capability) :
-    Path.t option =
-  let find_visible_capability (module_ : Path.module_) name =
-    if not (Resolve.Names.is_visible_module names ~from:{ package; modules = [] } module_) then None
-    else
-      match names.find module_ name with
-      | Some { kind = Capability; visibility; _ }
-        when Resolve.Names.is_visible_to_package ~package module_ visibility ->
-          Some (Path.Top { module_; name })
-      | _ -> None
-  in
-  match capability with
-  | Prelude name -> find_visible_capability Grant.prelude_capability_module name
-  | Full_path { module_names; name } ->
-      Option.bind (names.split_module module_names) (fun module_ ->
-          find_visible_capability module_ name)
+type checked_capability = {
+  capability : Grant.capability;
+  module_ : Path.module_ option;
+  module_exists : bool;
+  entry : Resolve.Names.entry option;
+}
 
-let resolve_grant names ~package capabilities : Environment.grant =
+let resolve_capability ~package ~dependencies
+    ({ capability; module_; module_exists; entry } : checked_capability) : Path.t option =
+  match module_ with
+  | None -> None
+  | Some module_ ->
+      let name = match capability with Prelude name | Full_path { name; _ } -> name in
+      if
+        not
+          (Resolve.Names.is_package_visible ~from:{ package; modules = [] } ~dependencies
+             module_.package
+          && module_exists)
+      then None
+      else
+        begin match entry with
+        | Some { kind = Capability; visibility; _ }
+          when Resolve.Names.is_visible_to_package ~package module_ visibility ->
+            Some (Path.Top { module_; name })
+        | _ -> None
+        end
+
+let resolve_grant ~package ~dependencies checked : Environment.grant =
   let resolved =
-    List.map
-      (fun capability -> (capability, resolve_capability names ~package capability))
-      capabilities
+    List.map (fun item -> (item.capability, resolve_capability ~package ~dependencies item)) checked
   in
   {
     capabilities = List.filter_map snd resolved;

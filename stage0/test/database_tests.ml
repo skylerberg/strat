@@ -3281,4 +3281,242 @@ let () =
       let expected_unused = List.filteri (fun index _ -> index mod 2 = 1) dependency_names in
       if List.sort String.compare unused <> List.sort String.compare expected_unused then
         Harness.fail "unused dependencies %s differed from expected %s" (String.concat ", " unused)
-          (String.concat ", " expected_unused))
+          (String.concat ", " expected_unused));
+  let measure_unchanged database stage ids =
+    Database.For_testing.mark_stale database stage ids;
+    let observed, statements =
+      Database.count_statements (fun () ->
+          snd
+            (Database.For_testing.observe (fun () ->
+                 Database.For_testing.drain_stage database stage)))
+    in
+    let computed =
+      List.filter
+        (fun (unit : Database.For_testing.computed) -> unit.stage = stage)
+        observed.recomputed
+    in
+    if List.length computed <> List.length ids then
+      Harness.fail "expected %d computed units, observed %d" (List.length ids)
+        (List.length computed);
+    count_runs statements
+  in
+  Harness.test "draining Parse executes a constant number of SQL statements" (fun () ->
+      let measure count =
+        let files =
+          List.init count (fun index ->
+              ( Printf.sprintf "app.parse%d" index,
+                Printf.sprintf "public fn item%d(x: Int64) -> Int64 { x + %d }\n" index index ))
+        in
+        let packages = Support.setup files in
+        let database = Support.make_database packages in
+        let ids =
+          List.map
+            (fun (name, _) -> Database.For_testing.identify_file (Support.parse_file name))
+            files
+        in
+        let runs = measure_unchanged database Parse ids in
+        expect_equal_to_cold database packages;
+        runs
+      in
+      let for_four = measure 4 and for_forty = measure 40 in
+      if for_four <> for_forty then
+        Harness.fail "ran %d statements for 4 files and %d for 40" for_four for_forty);
+  Harness.test "draining Declare executes a constant number of SQL statements" (fun () ->
+      let measure count =
+        let shared =
+          [
+            ("lib.util", "public trait Showable {\n  fn show_value(self) -> Int64\n}\n");
+            ("app.base", "public type Tag(value: Int64)\n");
+          ]
+        in
+        let files =
+          List.init count (fun index ->
+              ( Printf.sprintf "app.decl%d" index,
+                Printf.sprintf
+                  "use lib.util\n\
+                   use app.base\n\
+                   type Item%d(value: Int64) derives Equal\n\
+                   impl util.Showable for Item%d {\n\
+                  \  fn show_value(self) -> Int64 { self.value }\n\
+                   }\n\
+                   fn Item%d.get(self) -> Int64 { self.value }\n"
+                  index index index ))
+        in
+        let packages = Support.setup ~dependencies:[ ("app", "lib") ] (shared @ files) in
+        let database = Support.make_database packages in
+        let ids =
+          List.map
+            (fun (name, _) -> Database.For_testing.identify_module (Support.parse_module name))
+            files
+        in
+        let runs = measure_unchanged database Declare ids in
+        expect_equal_to_cold database packages;
+        runs
+      in
+      let for_four = measure 4 and for_forty = measure 40 in
+      if for_four <> for_forty then
+        Harness.fail "ran %d statements for 4 modules and %d for 40" for_four for_forty);
+  Harness.test "draining Resolve_grant executes a constant number of SQL statements" (fun () ->
+      let measure count =
+        let dependency_names = List.init count (fun index -> Printf.sprintf "grantdep%d" index) in
+        let dep_files =
+          List.map
+            (fun name -> (name ^ ".cap", "public capability Sensor {\n  fn read() -> Int64\n}\n"))
+            dependency_names
+        in
+        let packages =
+          Support.with_dependencies
+            (Support.setup (("app.main", "fn main() -> Int64 { 0 }\n") :: dep_files))
+            app
+            (List.map
+               (fun name : Manifest.dependency ->
+                 {
+                   package = { owner = None; name };
+                   capabilities = [ Full_path { module_names = [ name; "cap" ]; name = "Sensor" } ];
+                 })
+               dependency_names)
+        in
+        let database = Support.make_database packages in
+        let ids =
+          List.map
+            (fun name -> Database.For_testing.identify_dependency app { owner = None; name })
+            dependency_names
+        in
+        let runs = measure_unchanged database Resolve_grant ids in
+        expect_equal_to_cold database packages;
+        runs
+      in
+      let for_four = measure 4 and for_forty = measure 40 in
+      if for_four <> for_forty then
+        Harness.fail "ran %d statements for 4 grants and %d for 40" for_four for_forty);
+  Harness.test "draining Synthesize executes a constant number of SQL statements" (fun () ->
+      let measure count =
+        let shared =
+          [
+            ( "lib.shape",
+              "public trait Shape {\n\
+              \  fn side(self) -> Int64\n\
+              \  fn doubled(self) -> Int64 { self.side() + self.side() }\n\
+               }\n" );
+          ]
+        in
+        let body =
+          "use lib.shape\n"
+          ^ String.concat ""
+              (List.init count (fun index ->
+                   Printf.sprintf
+                     "type Box%d(side: Int64)\n\
+                      impl shape.Shape for Box%d {\n\
+                     \  fn side(self) -> Int64 { self.side }\n\
+                      }\n"
+                     index index))
+        in
+        let packages =
+          Support.setup ~dependencies:[ ("app", "lib") ] (shared @ [ ("app.main", body) ])
+        in
+        let database = Support.make_database packages in
+        let declarations =
+          (Database.make_name_lookups database).list_declarations (Support.parse_module "app.main")
+        in
+        let impl_ids =
+          List.filter_map
+            (fun (declaration : Resolve.Names.declaration) ->
+              if declaration.kind = Impl then
+                Some (Database.For_testing.identify_key declaration.key)
+              else None)
+            declarations
+        in
+        let runs = measure_unchanged database Synthesize impl_ids in
+        expect_equal_to_cold database packages;
+        runs
+      in
+      let for_four = measure 4 and for_forty = measure 40 in
+      if for_four <> for_forty then
+        Harness.fail "ran %d statements for 4 impls and %d for 40" for_four for_forty);
+  Harness.test "draining Resolve executes a constant number of SQL statements" (fun () ->
+      let measure count =
+        let shared =
+          [
+            ( "lib.util",
+              "public fn helper() -> Int64 { 1 }\n\
+               public trait Identity {\n\
+              \  fn identify(self) -> Int64\n\
+              \  law same(x: Self) {\n\
+              \    assert x.identify() == x.identify()\n\
+              \  }\n\
+               }\n" );
+          ]
+        in
+        let body =
+          "use lib.util\n\
+           type Counter(value: Int64)\n\
+           impl util.Identity for Counter {\n\
+          \  fn identify(self) -> Int64 { self.value }\n\
+           }\n\
+           proof util.Identity.same for Counter {\n\
+          \  assert x.identify() == x.identify()\n\
+           }\n"
+          ^ String.concat ""
+              (List.init count (fun index ->
+                   Printf.sprintf
+                     "fn caller%d(item: Option[Int64]) -> Int64 {\n\
+                     \  match item {\n\
+                     \    Some(value) -> value + util.helper()\n\
+                     \    None -> %d\n\
+                     \  }\n\
+                      }\n"
+                     index index))
+        in
+        let packages =
+          Support.setup ~dependencies:[ ("app", "lib") ] (shared @ [ ("app.main", body) ])
+        in
+        let database = Support.make_database packages in
+        let declarations =
+          (Database.make_name_lookups database).list_declarations (Support.parse_module "app.main")
+        in
+        let ids =
+          List.map
+            (fun (declaration : Resolve.Names.declaration) ->
+              Database.For_testing.identify_key declaration.key)
+            declarations
+        in
+        let runs = measure_unchanged database Resolve ids in
+        expect_equal_to_cold database packages;
+        runs
+      in
+      let for_four = measure 4 and for_forty = measure 40 in
+      if for_four <> for_forty then
+        Harness.fail "ran %d statements for 4 definitions and %d for 40" for_four for_forty);
+  Harness.test "a compiler bug in Resolve isolates only the failing definition" (fun () ->
+      let packages =
+        Support.setup
+          [
+            ( "app.main",
+              "fn first() -> Int64 { 1 }\nfn second() -> Int64 { 2 }\nfn third() -> Int64 { 3 }\n"
+            );
+          ]
+      in
+      let database = Support.make_database packages in
+      let first_key = make_main_key "first"
+      and second_key = make_main_key "second"
+      and third_key = make_main_key "third" in
+      let first_id = Database.For_testing.identify_key first_key
+      and second_id = Database.For_testing.identify_key second_key
+      and third_id = Database.For_testing.identify_key third_key in
+      Database.For_testing.mark_stale database Resolve [ first_id; second_id; third_id ];
+      let bugs = ref 0 in
+      let _, observed =
+        Database.For_testing.observe (fun () ->
+            Database.For_testing.with_failing_unit Resolve second_id (fun () ->
+                Database.For_testing.drain_stage ~on_bug:(fun _ -> incr bugs) database Resolve))
+      in
+      if !bugs <> 1 then Harness.fail "expected 1 bug, got %d" !bugs;
+      expect_same_units observed.recomputed
+        ~as_:
+          (List.sort_uniq compare
+             [ locate (Resolved (first_key, Interface)); locate (Resolved (third_key, Interface)) ]);
+      let _, retried =
+        Database.For_testing.observe (fun () -> Database.For_testing.drain_stage database Resolve)
+      in
+      expect_same_units retried.recomputed ~as_:[ locate (Resolved (second_key, Interface)) ];
+      expect_equal_to_cold database packages)

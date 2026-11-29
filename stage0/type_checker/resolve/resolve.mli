@@ -79,8 +79,45 @@ type head = {
 
 val find_head : resolved -> Syntax.expression -> head option
 
-val resolve :
-  Names.lookups -> Names.key -> (section * (resolution, Catalog.diagnostic list) result option) list
+type container = Walk.container = {
+  path : Path.t;
+  definition : Syntax.definition;
+  is_header_broken : bool;
+}
+
+type inputs = Walk.inputs = {
+  key : Names.key;
+  definition : Syntax.definition;
+  node_count : int;
+  broken_parts : Parts.part list;
+  container : container option;
+  first_file : Path.file option Lazy.t;
+  imports : (string * Path.module_) list Lazy.t;
+  visible_packages : Path.package list Lazy.t;
+  find : Path.module_ -> string -> Names.entry option;
+  module_exists : Path.module_ -> bool;
+  find_law_parameters : Path.t -> string -> string list option;
+  list_entries : Path.module_ -> Names.entry list;
+  list_types_with_variant : string -> string list;
+}
+
+type needed_lookups = Walk.needed_lookups = {
+  modules : Path.module_ list;
+  entries : (Path.module_ * string) list;
+  law_traits : (Path.module_ * string) list;
+}
+
+val extract_law_parameters : Syntax.definition -> string -> string list option
+
+val list_needed_lookups :
+  from:Path.module_ ->
+  visible_packages:Path.package list ->
+  imports:(string * Path.module_) list ->
+  is_first:bool ->
+  Syntax.definition ->
+  needed_lookups
+
+val resolve : inputs -> (section * (resolution, Catalog.diagnostic list) result option) list
 
 type checked_import = {
   import : Namespace.import;

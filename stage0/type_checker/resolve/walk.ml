@@ -80,12 +80,32 @@ type section_names = {
   mutable used_imports : string list;
 }
 
-type state = {
-  lookups : Names.lookups;
+type container = { path : Path.t; definition : Syntax.definition; is_header_broken : bool }
+
+type inputs = {
   key : Names.key;
+  definition : Syntax.definition;
+  node_count : int;
   broken_parts : Parts.part list;
+  container : container option;
+  first_file : Path.file option Lazy.t;
   imports : (string * Path.module_) list Lazy.t;
   visible_packages : Path.package list Lazy.t;
+  find : Path.module_ -> string -> Names.entry option;
+  module_exists : Path.module_ -> bool;
+  find_law_parameters : Path.t -> string -> string list option;
+  list_entries : Path.module_ -> Names.entry list;
+  list_types_with_variant : string -> string list;
+}
+
+type needed_lookups = {
+  modules : Path.module_ list;
+  entries : (Path.module_ * string) list;
+  law_traits : (Path.module_ * string) list;
+}
+
+type state = {
+  inputs : inputs;
   interface : section_names;
   contract : section_names;
   body : section_names;
@@ -101,14 +121,10 @@ let make_section_names size =
     used_imports = [];
   }
 
-let create (lookups : Names.lookups) key =
-  let size = Source.Node_order.count (lookups.read_order key) in
+let create (inputs : inputs) =
+  let size = inputs.node_count in
   {
-    lookups;
-    key;
-    broken_parts = lookups.list_broken_parts key;
-    imports = lazy (lookups.list_imports key);
-    visible_packages = lazy (Names.list_visible_packages lookups key.module_.package);
+    inputs;
     interface = make_section_names size;
     contract = make_section_names size;
     body = make_section_names size;
@@ -145,16 +161,19 @@ let report_unknown state (name : Syntax.name) ~expected candidates =
        (add_diagnostic state
           (Unknown { name = Written name.id; written = name.text; expected; candidates })))
 
-let find_module_item state text = state.lookups.find state.key.module_ text
+let find_module_item state text = state.inputs.find state.inputs.key.module_ text
 
 let note_import_use state text =
   let names = lookup_current_names state in
-  if List.mem_assoc text (Lazy.force state.imports) && not (List.mem text names.used_imports) then
-    names.used_imports <- text :: names.used_imports
+  if List.mem_assoc text (Lazy.force state.inputs.imports) && not (List.mem text names.used_imports)
+  then names.used_imports <- text :: names.used_imports
 
 let find_in_module state module_ (name : Syntax.name) ~types =
   let is_kind = if types then Names.Scope.is_type_kind else Names.Scope.is_value_kind in
-  match Names.Scope.lookup_in state.lookups ~from:state.key.module_ module_ name.text ~is_kind with
+  match
+    Names.Scope.lookup_in ~find:state.inputs.find ~from:state.inputs.key.module_ module_ name.text
+      ~is_kind
+  with
   | Visible (item, path) ->
       set_target state name (Definition (item.kind, path));
       Some (path, item)
@@ -169,17 +188,17 @@ let find_in_module state module_ (name : Syntax.name) ~types =
             if
               (if types then Names.Scope.is_type_kind item.kind
                else Names.Scope.is_value_kind item.kind)
-              && Names.Scope.is_visible ~from:state.key.module_ module_ item.visibility
+              && Names.Scope.is_visible ~from:state.inputs.key.module_ module_ item.visibility
             then Some item.name
             else None)
-          (state.lookups.list_entries module_)
+          (state.inputs.list_entries module_)
       in
       report_unknown state name ~expected:(In_module module_) candidates;
       None
 
 let report_unresolved_path_start state scope (first : Syntax.name) ~written ~may_start_with_value =
   let name = Core.Written first.id in
-  let module_ = state.key.module_ in
+  let module_ = state.inputs.key.module_ in
   function
   | Names.Scope.Found_module _ ->
       Compiler_bug.raise_bug ~stage:"Resolve" "`%s` starts a path to a module and is reported"
@@ -189,7 +208,7 @@ let report_unresolved_path_start state scope (first : Syntax.name) ~written ~may
       add_diagnostic state (Import_or_package { name; written = first.text; imported; package })
   | No_module -> add_diagnostic state (No_module { name; written; path_start = None })
   | No_package ->
-      if state.lookups.module_exists { package = module_.package; modules = [ first.text ] } then
+      if state.inputs.module_exists { package = module_.package; modules = [ first.text ] } then
         add_diagnostic state (No_module { name; written; path_start = Some module_ })
       else if may_start_with_value then
         let candidates =
@@ -197,9 +216,9 @@ let report_unresolved_path_start state scope (first : Syntax.name) ~written ~may
           @ List.filter_map
               (fun (item : Names.entry) ->
                 if Names.Scope.is_value_kind item.kind then Some item.name else None)
-              (state.lookups.list_entries module_)
-          @ List.map fst (Lazy.force state.imports)
-          @ Names.list_package_roots (Lazy.force state.visible_packages)
+              (state.inputs.list_entries module_)
+          @ List.map fst (Lazy.force state.inputs.imports)
+          @ Names.list_package_roots (Lazy.force state.inputs.visible_packages)
         in
         add_diagnostic state (Unknown_value_or_module { name; written = first.text; candidates })
       else add_diagnostic state (No_module { name; written; path_start = None })
@@ -208,9 +227,9 @@ let resolve_path state scope (first : Syntax.name) (rest : Syntax.name list) ~mo
     ~may_start_with_value =
   note_import_use state first.text;
   let lookup length =
-    Names.Scope.lookup_module state.lookups
-      ~visible_packages:(Lazy.force state.visible_packages)
-      ~from:state.key.module_ ~imports:(Lazy.force state.imports) first.text
+    Names.Scope.lookup_module ~module_exists:state.inputs.module_exists
+      ~visible_packages:(Lazy.force state.inputs.visible_packages)
+      ~from:state.inputs.key.module_ ~imports:(Lazy.force state.inputs.imports) first.text
       (List.map (fun (name : Syntax.name) -> name.text) (List.take length rest))
   in
   let rec search ~longest_failure = function
@@ -245,25 +264,8 @@ let list_type_candidates state scope =
   @ List.filter_map
       (fun (item : Names.entry) ->
         if Names.Scope.is_type_kind item.kind then Some item.name else None)
-      (state.lookups.list_entries state.key.module_)
+      (state.inputs.list_entries state.inputs.key.module_)
   @ List.map fst Prelude.types
-
-let list_types_with_variant state text =
-  let declared_types =
-    List.filter_map
-      (fun (declaration : Names.declaration) ->
-        match declaration.kind with
-        | Type -> (
-            match (state.lookups.read_definition declaration.key).kind with
-            | Type_definition { name; body = Variants variants; _ }
-              when List.exists (fun (variant : Syntax.variant) -> variant.name.text = text) variants
-              ->
-                Some (state.lookups.read_file_order declaration.key, name.text)
-            | _ -> None)
-        | _ -> None)
-      (state.lookups.list_declarations state.key.module_)
-  in
-  List.map snd (List.sort (fun (first, _) (second, _) -> compare first second) declared_types)
 
 let report_bare_variant state (name : Syntax.name) owners =
   match owners with
@@ -288,17 +290,24 @@ let resolve_type_name state scope ?(variants = false) (path : Syntax.path) =
       match String_map.find_opt text scope.types with
       | Some parameter -> set_target state path.last parameter
       | None -> (
-          match Names.Scope.find_bare_type state.lookups ~from:state.key.module_ text with
-          | Some (item, found) -> set_target state path.last (Definition (item.kind, found))
+          match
+            Names.Scope.find_bare_type ~find:state.inputs.find ~from:state.inputs.key.module_ text
+          with
+          | Some (item, target_path) ->
+              set_target state path.last (Definition (item.kind, target_path))
           | None -> (
               match if variants then Prelude.find_variant text else None with
               | Some (type_, variant) -> set_target state path.last (Variant (type_, variant))
-              | None when variants && list_types_with_variant state text <> [] ->
-                  report_bare_variant state path.last (list_types_with_variant state text)
               | None ->
-                  report_unknown state path.last ~expected:Type_here
-                    (list_type_candidates state scope
-                    @ if variants then List.map Well_known.show_variant Prelude.variants else []))))
+                  let variant_owners =
+                    if variants then state.inputs.list_types_with_variant text else []
+                  in
+                  if variant_owners <> [] then report_bare_variant state path.last variant_owners
+                  else
+                    report_unknown state path.last ~expected:Type_here
+                      (list_type_candidates state scope
+                      @ if variants then List.map Well_known.show_variant Prelude.variants else []))
+          ))
 
 let find_target state (name : Syntax.name) = (lookup_current_names state).names.(name.id)
 
@@ -373,7 +382,7 @@ and count_name state scope (name : Syntax.name) =
       match find_module_item state name.text with
       | Some item when item.kind = Constant && shadowing = None ->
           set_target state name
-            (Definition (Constant, Top { module_ = state.key.module_; name = name.text }))
+            (Definition (Constant, Top { module_ = state.inputs.key.module_; name = name.text }))
       | _ ->
           set_target state name
             (Unknown
@@ -443,7 +452,7 @@ and resolve_local_value state scope (name : Syntax.name) =
           match (find_module_item state text, word) with
           | Some item, _ when Names.Scope.is_value_kind item.kind ->
               set_target state name
-                (Definition (item.kind, Top { module_ = state.key.module_; name = text }))
+                (Definition (item.kind, Top { module_ = state.inputs.key.module_; name = text }))
           | _, Some (Meaning_unless_defined target) -> set_target state name target
           | _ ->
               if text = "null" || text = "nil" then begin
@@ -456,7 +465,7 @@ and resolve_local_value state scope (name : Syntax.name) =
                   @ List.filter_map
                       (fun (item : Names.entry) ->
                         if Names.Scope.is_value_kind item.kind then Some item.name else None)
-                      (state.lookups.list_entries state.key.module_))))
+                      (state.inputs.list_entries state.inputs.key.module_))))
 
 and resolve_name_expression state scope (name : Syntax.name) =
   match name.case with
@@ -472,11 +481,11 @@ and classify_path_head state scope text =
     | Some (Meaning_unless_defined _) | None -> false
   in
   if is_local then `Value
-  else if List.mem_assoc text (Lazy.force state.imports) then `Module
+  else if List.mem_assoc text (Lazy.force state.inputs.imports) then `Module
   else
     match find_module_item state text with
     | Some item when Names.Scope.is_value_kind item.kind ->
-        if List.mem text (Names.list_package_roots (Lazy.force state.visible_packages)) then
+        if List.mem text (Names.list_package_roots (Lazy.force state.inputs.visible_packages)) then
           `Ambiguous
         else `Value
     | Some _ | None -> `Module
@@ -498,7 +507,7 @@ and resolve_member_chain state scope (value : Syntax.expression) =
                  {
                    name = Written first.id;
                    written = first.text;
-                   module_ = state.key.module_;
+                   module_ = state.inputs.key.module_;
                    member = member.text;
                  })
           in
@@ -534,7 +543,7 @@ and resolve_bracket state scope (value : Syntax.expression) base items =
             Type_arguments
         | Some (Definition ((Function | Theorem), Top { module_; name })) ->
             let generic =
-              match state.lookups.find module_ name with Some item -> item.generic | None -> false
+              match state.inputs.find module_ name with Some item -> item.generic | None -> false
             in
             if not generic then
               report state (Not_generic { value = Written value.id; function_ = name });
@@ -1075,9 +1084,9 @@ let list_field_names (fields_ : Syntax.field list) =
       match field.kind with Field_declaration { name; _ } -> Some name.text | Field_error -> None)
     fields_
 
-let find_law_parameters lookups (trait : Path.t) law =
-  match Names.find_definition lookups trait with
-  | Some (_, { kind = Trait { members; _ }; _ }) ->
+let extract_law_parameters (definition : Syntax.definition) law =
+  match definition.kind with
+  | Trait { members; _ } ->
       List.find_map
         (fun (member : Syntax.trait_member Syntax.node) ->
           match member.kind with
@@ -1115,7 +1124,7 @@ let resolve_inherited scope ~(owner : Path.t) (generics : Syntax.generic_paramet
 
 let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.definition) option)
     (definition_ : Syntax.definition) =
-  let is_broken part = List.mem part state.broken_parts in
+  let is_broken part = List.mem part state.inputs.broken_parts in
   let header_broken = is_broken Header and body_broken = is_broken Body in
   let scope =
     match container with
@@ -1237,7 +1246,7 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
         let law_parameters =
           match (lookup_current_names state).names.(trait_.path.last.id) with
           | Some (Definition (Trait, trait)) ->
-              Option.value ~default:[] (find_law_parameters state.lookups trait law.text)
+              Option.value ~default:[] (state.inputs.find_law_parameters trait law.text)
           | _ -> []
         in
         let values =
@@ -1252,3 +1261,353 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
               resolve_block state { (enter_specification scope) with values } body)
       end
   | Definition_error _ -> ()
+
+let list_needed_lookups ~(from : Path.module_) ~visible_packages ~imports
+    (definition : Syntax.definition) : needed_lookups =
+  let modules = ref [] in
+  let entries = ref [] in
+  let law_traits = ref [] in
+  let add_module module_ = modules := module_ :: !modules in
+  let add_entry module_ name = entries := (module_, name) :: !entries in
+  let add_law_trait module_ name = law_traits := (module_, name) :: !law_traits in
+  let add_prelude name =
+    Option.iter (fun module_ -> add_entry module_ name) (Prelude.find_type name)
+  in
+  let collect_qualified first prefix item =
+    add_module ({ package = from.package; modules = [ first ] } : Path.module_);
+    List.iter
+      (fun candidate ->
+        add_module candidate;
+        add_entry candidate item)
+      (Names.Scope.list_candidate_modules ~visible_packages ~imports first prefix)
+  in
+  let collect_path (path : Syntax.path) =
+    match path.modules with
+    | [] -> add_prelude path.last.text
+    | first :: rest ->
+        collect_qualified first.text
+          (List.map (fun (name : Syntax.name) -> name.text) rest)
+          path.last.text
+  in
+  let rec flatten_member (written : Syntax.expression) members =
+    match written.kind with
+    | Member (base, member) -> flatten_member base (member :: members)
+    | _ -> (written, members)
+  in
+  let rec count_lower : Syntax.name list -> int = function
+    | { case = Lower; _ } :: rest -> 1 + count_lower rest
+    | _ -> 0
+  in
+  let rec collect_type (type_ : Syntax.type_expression) =
+    match type_.kind with
+    | Path_type path -> collect_path_type path
+    | Self_type _ | Associated _ | Type_error -> ()
+    | Function_type { inputs; output; clauses } ->
+        List.iter (fun (input : Syntax.function_input) -> collect_type input.type_) inputs;
+        Option.iter collect_type output;
+        List.iter collect_clause clauses
+    | View_type viewed -> collect_type viewed
+  and collect_path_type (path : Syntax.path_type) =
+    collect_path path.path;
+    List.iter collect_type_argument path.arguments
+  and collect_type_argument = function
+    | Syntax.Type_argument type_ | Constraint (_, type_) -> collect_type type_
+    | Count _ | Count_name _ -> ()
+  and collect_capability_reference (reference : Syntax.capability_reference) =
+    match reference.kind with
+    | Capability_path path -> collect_path_type path
+    | Self_capabilities _ | Associated_capabilities _ | Generic_capability _ -> ()
+  and collect_condition (condition : Syntax.condition) =
+    List.iter
+      (fun (bound : Syntax.bound_condition) ->
+        collect_type bound.subject;
+        List.iter collect_path_type bound.bounds)
+      condition
+  and collect_capability_use (use : Syntax.capability_use) =
+    collect_capability_reference use.capability;
+    Option.iter collect_condition use.unless;
+    List.iter collect_expression use.unless_values
+  and collect_cost (cost : Syntax.cost) =
+    (match cost.resource with
+    | Calls (Call_capability path) | Calls (Call_method (path, _)) -> collect_path_type path
+    | Calls (Call_parameter _) | Metric _ -> ());
+    match cost.bound with Big_o value | At_most value | Exactly value -> collect_expression value
+  and collect_clause (clause : Syntax.clause) =
+    Option.iter collect_condition clause.condition;
+    match clause.kind with
+    | Uses uses -> List.iter collect_capability_use uses
+    | Requires value | Ensures value -> collect_expression value
+    | Decreases values | Modifies values -> List.iter collect_expression values
+    | Cost cost -> collect_cost cost
+    | Clause_error -> ()
+  and collect_loop_clause (clause : Syntax.loop_clause) =
+    Option.iter collect_condition clause.condition;
+    match clause.kind with
+    | Invariant value -> collect_expression value
+    | Loop_decreases values -> List.iter collect_expression values
+    | Loop_cost cost -> collect_cost cost
+  and collect_string_literal (literal : Syntax.string_literal) =
+    Option.iter collect_path literal.tag;
+    List.iter (fun (value, _) -> collect_expression value) literal.rest
+  and collect_literal = function
+    | Syntax.Literal_string literal -> collect_string_literal literal
+    | Literal_integer _ | Literal_true | Literal_false -> ()
+  and collect_qualified_constant = function
+    | Syntax.Module_constant path -> collect_path path
+    | Type_constant (path, _) -> collect_path path
+  and collect_range_end (end_ : Syntax.range_end) =
+    match end_.kind with
+    | End_literal literal -> collect_literal literal
+    | End_constant constant -> collect_qualified_constant constant
+  and collect_pattern (pattern : Syntax.pattern) =
+    match pattern.kind with
+    | Wildcard | Binding _ | Pattern_error -> ()
+    | Qualified_constant constant -> collect_qualified_constant constant
+    | Literal literal -> collect_literal literal
+    | Pattern_range { start; stop; _ } ->
+        collect_range_end start;
+        collect_range_end stop
+    | Variant { fields; _ } -> Option.iter (List.iter collect_pattern_field) fields
+    | Record fields -> List.iter collect_pattern_field fields
+    | Tuple patterns | Alternatives patterns -> List.iter collect_pattern patterns
+  and collect_pattern_field (field : Syntax.pattern_field) =
+    match field.kind with
+    | Named_field (_, inner) | Field inner -> collect_pattern inner
+    | Rest -> ()
+  and collect_expression (value : Syntax.expression) =
+    match value.kind with
+    | Integer _ | Float _ | True | False | Todo | Unreachable | Break | Continue | Self_value
+    | Self_type_value | Expression_error ->
+        ()
+    | String literal -> collect_string_literal literal
+    | Name { text; case = Upper; _ } -> add_prelude text
+    | Name { case = Lower; _ } -> ()
+    | Member _ -> (
+        match flatten_member value [] with
+        | { kind = Name ({ case = Lower; _ } as first); _ }, (_ :: _ as members) ->
+            let longest = min (count_lower members) (List.length members - 1) in
+            for length = 0 to longest do
+              let prefix =
+                List.map (fun (name : Syntax.name) -> name.text) (List.take length members)
+              in
+              let item = List.nth members length in
+              collect_qualified first.text prefix item.text
+            done
+        | head, _ -> collect_expression head)
+    | Bracket (base, items) ->
+        collect_expression base;
+        List.iter
+          (function
+            | Syntax.Item item -> collect_expression item
+            | Item_constraint (_, type_) | Item_type type_ -> collect_type type_)
+          items
+    | Call (callee, arguments) ->
+        collect_expression callee;
+        List.iter (fun (argument : Syntax.argument) -> collect_expression argument.value) arguments
+    | Try inner | Prefix (_, inner) | Mode (_, inner) | Echo inner | Parenthesized inner ->
+        collect_expression inner
+    | With (base, updates) ->
+        collect_expression base;
+        List.iter
+          (fun (update : Syntax.update) ->
+            match update.kind with
+            | Update { value; _ } -> collect_expression value
+            | Update_error -> ())
+          updates
+    | Binary { left; right; _ } ->
+        collect_expression left;
+        collect_expression right
+    | Is { value = tested; pattern; _ } ->
+        collect_expression tested;
+        collect_pattern pattern
+    | Range { start; stop; _ } ->
+        Option.iter collect_expression start;
+        Option.iter collect_expression stop
+    | Quantified { binder; body; _ } ->
+        (match binder with
+        | Binder_in (pattern, collection) ->
+            collect_expression collection;
+            collect_pattern pattern
+        | Binder_type (_, type_) -> collect_type type_);
+        collect_expression body
+    | Return inner -> Option.iter collect_expression inner
+    | List items -> List.iter collect_expression items
+    | Map entries ->
+        List.iter
+          (fun (key, item) ->
+            collect_expression key;
+            collect_expression item)
+          entries
+    | Lambda { parameters; body } ->
+        List.iter
+          (fun ({ pattern; annotation } : Syntax.lambda_parameter) ->
+            Option.iter
+              (fun (annotation : Syntax.parameter_annotation) -> collect_type annotation.type_)
+              annotation;
+            collect_pattern pattern)
+          parameters;
+        collect_block body
+    | If { condition; then_; else_ } ->
+        collect_expression condition;
+        collect_block then_;
+        Option.iter
+          (function
+            | Syntax.Else block -> collect_block block | Else_if branch -> collect_expression branch)
+          else_
+    | Match { scrutinees; arms } ->
+        List.iter collect_expression scrutinees;
+        List.iter
+          (fun (arm : Syntax.arm) ->
+            List.iter collect_pattern arm.patterns;
+            Option.iter collect_expression arm.guard;
+            collect_statement arm.body)
+          arms
+    | Provide { implementations; body } ->
+        List.iter collect_expression implementations;
+        collect_block body
+    | Block body -> collect_block body
+  and collect_block (block : Syntax.block) = List.iter collect_statement block.statements
+  and collect_statement (statement : Syntax.statement) =
+    match statement.kind with
+    | Let { pattern; annotation; value; else_; _ } ->
+        Option.iter collect_type annotation;
+        collect_expression value;
+        Option.iter collect_block else_;
+        collect_pattern pattern
+    | Expression value -> collect_expression value
+    | Assignment { target; value; _ } ->
+        collect_expression target;
+        collect_expression value
+    | For { pattern; annotation; iterable; clauses; body; _ } ->
+        Option.iter collect_type annotation;
+        collect_expression iterable;
+        collect_pattern pattern;
+        List.iter collect_loop_clause clauses;
+        collect_block body
+    | While { condition; clauses; body } ->
+        collect_expression condition;
+        List.iter collect_loop_clause clauses;
+        collect_block body
+    | Parallel body | Concurrent body | Proof body -> collect_block body
+    | Assert { value; _ } -> collect_expression value
+    | Statement_error -> ()
+  in
+  let collect_generics (generics : Syntax.generic_parameter list) =
+    List.iter
+      (fun (generic : Syntax.generic_parameter) ->
+        match generic.kind with
+        | Type_parameter (_, bounds) -> List.iter collect_path_type bounds
+        | Value_parameter (_, type_) -> collect_type type_
+        | Generic_error -> ())
+      generics
+  in
+  let collect_parameters (parameters : Syntax.parameter list) =
+    List.iter
+      (fun (parameter : Syntax.parameter) ->
+        match parameter.kind with
+        | Named_parameter { type_; default; _ } ->
+            collect_type type_;
+            Option.iter collect_expression default
+        | Self_parameter _ | Parameter_error -> ())
+      parameters
+  in
+  let collect_head = function
+    | Syntax.Plain_name _ -> ()
+    | Member_name (head, _) ->
+        collect_path head.path;
+        collect_generics head.generics
+  in
+  let collect_signature (signature : Syntax.signature) =
+    collect_head signature.name;
+    collect_generics signature.generics;
+    collect_parameters signature.parameters;
+    Option.iter
+      (function Syntax.Returns type_ | Lends (_, type_) -> collect_type type_)
+      signature.result;
+    List.iter collect_clause signature.clauses
+  in
+  let collect_fields (fields : Syntax.field list) =
+    List.iter
+      (fun (field : Syntax.field) ->
+        match field.kind with
+        | Field_declaration { type_; default; _ } ->
+            collect_type type_;
+            Option.iter collect_expression default
+        | Field_error -> ())
+      fields
+  in
+  (match definition.kind with
+  | Function { signature; body } ->
+      collect_signature signature;
+      collect_block body
+  | Method_declaration signature -> collect_signature signature
+  | Type_definition { generics; body; clauses; _ } ->
+      collect_generics generics;
+      (match body with
+      | Fields fields -> collect_fields fields
+      | Variants variants ->
+          List.iter
+            (fun (variant : Syntax.variant) -> Option.iter collect_fields variant.fields)
+            variants
+      | Type_todo -> ());
+      List.iter
+        (fun (clause : Syntax.type_clause) ->
+          match clause.kind with
+          | Type_invariant value | Potential value -> collect_expression value
+          | Derives traits -> List.iter collect_path_type traits)
+        clauses
+  | Trait { generics; requires; members; _ } ->
+      collect_generics generics;
+      List.iter collect_path_type requires;
+      List.iter
+        (fun (member : Syntax.trait_member Syntax.node) ->
+          match member.kind with
+          | Associated_type (_, bounds) -> List.iter collect_path_type bounds
+          | Law { parameters; requires; body; _ } ->
+              collect_parameters parameters;
+              List.iter collect_expression requires;
+              collect_block body
+          | Associated_capability _ | Trait_member_error -> ())
+        members
+  | Impl { trait_; type_; uses; members } ->
+      collect_path type_.path;
+      collect_generics type_.generics;
+      collect_path_type trait_;
+      List.iter collect_capability_reference uses;
+      List.iter
+        (fun (member : Syntax.impl_member Syntax.node) ->
+          match member.kind with
+          | Associated_definition (_, type_) -> collect_type type_
+          | Capability_definition (_, capabilities) -> List.iter collect_capability_use capabilities
+          | Impl_member_error -> ())
+        members
+  | Capability _ | Definition_error _ -> ()
+  | Constant { name; type_; value } ->
+      collect_head name;
+      collect_type type_;
+      collect_expression value
+  | Test { uses; body; _ } ->
+      List.iter collect_capability_reference uses;
+      collect_block body
+  | Theorem { generics; parameters; clauses; body; _ } ->
+      collect_generics generics;
+      collect_parameters parameters;
+      List.iter collect_clause clauses;
+      collect_block body
+  | Law_proof { trait_; type_; body; _ } ->
+      collect_path type_.path;
+      collect_generics type_.generics;
+      collect_path_type trait_;
+      (match trait_.path.modules with
+      | [] ->
+          add_law_trait from trait_.path.last.text;
+          Option.iter
+            (fun module_ -> add_law_trait module_ trait_.path.last.text)
+            (Prelude.find_type trait_.path.last.text)
+      | first :: rest ->
+          List.iter
+            (fun module_ -> add_law_trait module_ trait_.path.last.text)
+            (Names.Scope.list_candidate_modules ~visible_packages ~imports first.text
+               (List.map (fun (name : Syntax.name) -> name.text) rest)));
+      collect_block body);
+  { modules = !modules; entries = !entries; law_traits = !law_traits }

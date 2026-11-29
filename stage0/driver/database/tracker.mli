@@ -32,6 +32,15 @@ val record_observed :
 val record_group :
   t -> Kind.stage -> int list -> own:Kind.fact list -> (recorder -> 'result) -> 'result
 
+val run_batch_observed :
+  t ->
+  ?on_bug:(Compiler_bug.t -> unit) ->
+  Kind.stage ->
+  int list ->
+  compute:(int -> recorder -> 'result) ->
+  commit:((int * 'result * Store.edge_change list) list -> unit) ->
+  unit
+
 val run_batch :
   t ->
   ?on_bug:(Compiler_bug.t -> unit) ->
@@ -107,13 +116,14 @@ val read_value : t -> recorder -> 'value view -> Path.package -> id:int -> 'valu
 val find_value : t -> recorder -> 'value view -> Path.package -> id:int -> 'value option
 val write : t -> 'value fact -> id:int -> 'value outcome option -> state option
 val write_observed : t -> 'value fact -> id:int -> 'value outcome option -> state option * bool
+
+val write_batch :
+  t -> 'value fact -> (int * 'value outcome option) list -> (int * state option) list
+
 val report : Kind.stage -> int -> is_changed:bool -> unit
 val report_computed : Kind.stage -> int list -> unit
 val list_facts : Kind.stage -> any_fact list
 val forget : t -> Kind.stage -> int -> unit
-
-val replace_file_diagnostics :
-  t -> Kind.stage -> package:Path.package -> file:int -> Renderer.file_diagnostic list -> bool
 
 val replace_file_diagnostics_batch :
   t -> Kind.stage -> (Path.package * int * Renderer.file_diagnostic list) list -> (int * bool) list
@@ -123,3 +133,6 @@ val replace_placed_diagnostics :
 
 val replace_definition_diagnostics :
   t -> Kind.stage -> package:Path.package -> definition:int -> Catalog.diagnostic list -> unit
+
+val replace_definition_diagnostics_batch :
+  t -> Kind.stage -> (Path.package * int * Catalog.diagnostic list) list -> unit
