@@ -14,15 +14,17 @@ val oblige :
   Logic.term ->
   unit
 
-val make_closed_obligation :
+type deferred
+
+val make_deferred :
   ?holds_when:Types.condition ->
   State.frame ->
   Obligation.location ->
   Catalog.Prover.obligation ->
   Logic.term ->
-  Obligation.t option
+  deferred option
 
-val emit : Query.t -> Obligation.t -> unit
+val emit_deferred : Query.t -> deferred -> unit
 
 val oblige_isolated :
   ?cited:Resolve.Names.key * Core.origin ->

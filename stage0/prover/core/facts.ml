@@ -146,6 +146,8 @@ let enter_top_level ?(bound = []) (frame : State.frame) =
     bound;
     binders = [];
     makes_obligations = false;
+    aliases = Locals.empty;
+    lends = Locals.empty;
     costs = empty_costs;
     capabilities = empty_capabilities;
     reading = empty_reading;
