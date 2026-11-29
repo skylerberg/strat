@@ -19,10 +19,9 @@ type context = {
   lookups : Lookups.t;
   package : Path.package;
   list_bounds : Interface.Impls.bounds;
-  mode_keywords : (Syntax.id, Core.mode_keyword) Hashtbl.t;
-  bare_names : (Syntax.id, string) Hashtbl.t Lazy.t;
-  parameter_types : (Syntax.id, Syntax.id) Hashtbl.t Lazy.t;
-  places_without_keyword : (Syntax.id, Language.Mode.t) Hashtbl.t;
+  mode_keywords : (Source.node_id, Source.node_id) Hashtbl.t;
+  bare_names : (Core.id, string) Hashtbl.t Lazy.t;
+  places_without_keyword : (Core.id, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
   origins : Core.origin Local_table.t;
   binding_modes : Language.Mode.t Local_table.t;
@@ -37,9 +36,6 @@ type context = {
   mutable diagnostics : Catalog.diagnostic list;
   mutable must_be_disjoint : (Core.id list * Core.id list) list;
 }
-
-let is_copyable context type_ =
-  Interface.Impls.is_copyable context.lookups.interface ~list_bounds:context.list_bounds type_
 
 let decide context (type_ : Types.ty) =
   match Type_table.find_opt context.decided_types type_ with
@@ -63,17 +59,13 @@ let is_view context type_ = Lazy.force (decide context type_).view
 let holds_function context type_ = Lazy.force (decide context type_).holds_function
 let lends_nothing context type_ = is_plain context type_ && not (holds_array context type_)
 
-let list_callee_signatures context (callee : Mir.callee) : Types.signature list =
-  let list_signatures path =
-    Option.to_list (Interface.Impls.read_signature context.lookups.interface path)
-  in
+let find_callee_signature context (callee : Mir.callee) : Types.signature option =
+  let read_signature path = Interface.Impls.read_signature context.lookups.interface path in
   match callee.target with
-  | Function { path; _ } -> list_signatures path
-  | Trait_method { trait; name; receiver; _ } ->
-      list_signatures (Method { owner = trait.trait; name; receiver })
-  | Capability_method { capability; name } ->
-      list_signatures (Path.make_capability_method capability name)
-  | Intrinsic _ | Indirect _ -> []
+  | Function { path; _ } -> read_signature path
+  | Trait_method { trait; name; _ } -> read_signature (Method { owner = trait.trait; name })
+  | Capability_method { capability; name } -> read_signature (Method { owner = capability; name })
+  | Intrinsic _ | Indirect _ -> None
 
 let stores_function context (callee : Mir.callee) position =
   let is_declared (signature : Types.signature) =
@@ -89,7 +81,7 @@ let stores_function context (callee : Mir.callee) position =
   in
   match callee.target with
   | Indirect _ -> true
-  | _ -> List.exists is_declared (list_callee_signatures context callee)
+  | _ -> Option.fold ~none:false ~some:is_declared (find_callee_signature context callee)
 
 let list_modified_parts context (callee : Mir.callee) position (argument_type : Types.ty)
     (place : Place.t) =
@@ -127,10 +119,10 @@ let list_modified_parts context (callee : Mir.callee) position (argument_type : 
         resolve_parts [] parts
 
 let find_mode_keyword context (place : Core.origin) =
-  Hashtbl.find_opt context.mode_keywords (Core_walk.locate_origin place)
+  Hashtbl.find_opt context.mode_keywords (Source.locate_origin place)
 
 let find_place_without_keyword context (place : Core.origin) =
-  Hashtbl.find_opt context.places_without_keyword (Core_walk.locate_origin place)
+  Hashtbl.find_opt context.places_without_keyword (Source.locate_origin place)
 
 let report context diagnostic =
   let description = Catalog.Ownership_description.describe diagnostic in
@@ -195,11 +187,11 @@ let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.p
   | _ -> ()
 
 let is_written_as context (written : Core.origin) (root : Catalog.Ownership.root) =
-  let written = Core_walk.locate_origin written in
+  let written = Source.locate_origin written in
   match root with
   | Self -> Hashtbl.find_opt (Lazy.force context.bare_names) written = Some "self"
   | Named name -> Hashtbl.find_opt (Lazy.force context.bare_names) written = Some name
-  | Unnamed origin -> Core_walk.locate_origin origin = written
+  | Unnamed origin -> Source.locate_origin origin = written
   | Temporary | Constant _ | Environment -> false
 
 let find_owned_scrutinee context (root : Place.root) : Catalog.Ownership.scrutinee option =
@@ -209,15 +201,14 @@ let find_owned_scrutinee context (root : Place.root) : Catalog.Ownership.scrutin
       | Some owned ->
           let scrutinee = find_root context (Local owned.scrutinee) in
           if is_written_as context owned.written scrutinee then
-            Some { scrutinee; written = owned.written; is_part = owned.is_part }
+            Some { scrutinee; is_part = owned.is_part }
           else None
       | None -> None)
   | Temporary _ | Constant _ | Environment -> None
 
 let collect context (mir : Mir.Graph.t) ~mode_keywords =
   List.iter
-    (fun (keyword : Core.mode_keyword) ->
-      Hashtbl.replace context.mode_keywords keyword.place keyword)
+    (fun (place, written) -> Hashtbl.replace context.mode_keywords place written)
     mode_keywords;
   let visit_body (body : Mir.Graph.body) =
     Array.iteri
@@ -272,33 +263,7 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
            | Temporary | Lent _ -> None)
          mir.body.parameters)
 
-let find_copy context type_ (moved : Core.origin) : Catalog.Ownership.copy option =
-  if is_copyable context type_ then
-    Some
-      {
-        moved;
-        own_keyword =
-          (match find_mode_keyword context moved with
-          | Some { mode = Own; written; operand; _ } -> Some (Written written, Written operand)
-          | Some { mode = Read | Mut; _ } | None -> None);
-      }
-  else None
-
 let cover_with_mode_keyword context (place : Core.origin) : Core.origin Catalog.range =
   match find_mode_keyword context place with
-  | Some { written; _ } -> { covering = [ Written written; place ] }
+  | Some written -> { covering = [ Written written; place ] }
   | None -> { covering = [ place ] }
-
-let find_view_declaration context (root : Place.root) : Catalog.Ownership.view_declaration option =
-  match root with
-  | Local local when classify_binding_mode context root = Read -> (
-      match
-        (Local_table.find_opt context.origins local, Local_table.find_opt context.types local)
-      with
-      | Some (Written name), Some type_ when Types.is_viewable type_ ->
-          Option.map
-            (fun type_node : Catalog.Ownership.view_declaration ->
-              { type_node = Written type_node; view_type = Types.make_view type_ })
-            (Hashtbl.find_opt (Lazy.force context.parameter_types) name)
-      | _ -> None)
-  | Local _ | Temporary _ | Constant _ | Environment -> None

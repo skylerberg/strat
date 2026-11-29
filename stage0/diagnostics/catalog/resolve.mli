@@ -14,59 +14,54 @@ type associated = Associated_type | Associated_capability_set
 type branching_block = Parallel_block | Concurrent_block
 
 type t =
-  | Unknown of {
-      name : Core.origin;
-      written : string;
-      expected : expected;
-      candidates : string list;
-    }
-  | Unknown_value_or_module of { name : Core.origin; written : string; candidates : string list }
+  | Unknown of { name : Source.origin; written : string; expected : expected }
+  | Unknown_value_or_module of { name : Source.origin; written : string }
   | Bare_variant of {
-      name : Core.origin;
+      name : Source.origin;
       written : string;
       owner : string;
       other_owners : string list;
     }
-  | Capability_parameter_without_generic of { name : Core.origin; written : string }
-  | Unknown_generic_capability of { reference : Core.origin; written : string }
-  | Loop_element of { name : Core.origin; written : string }
-  | Not_visible of { name : Core.origin; path : Path.t; visibility : Language.Visibility.t }
-  | Intrinsic_import of { name : Core.origin }
+  | Capability_parameter_without_generic of { name : Source.origin; written : string }
+  | Unknown_generic_capability of { reference : Source.origin; written : string }
+  | Loop_element of { name : Source.origin; written : string }
+  | Not_visible of { name : Source.origin; path : Path.t; visibility : Language.Visibility.t }
+  | Intrinsic_import of { name : Source.origin }
   | Import_or_package of {
-      name : Core.origin;
+      name : Source.origin;
       written : string;
       imported : Path.module_;
       package : Path.module_;
     }
   | Definition_or_package of {
-      name : Core.origin;
+      name : Source.origin;
       written : string;
       module_ : Path.module_;
       member : string;
     }
   | No_module of {
-      name : Core.origin;
-      written : Core.origin Description.range;
+      name : Source.origin;
+      written : Source.origin Description.range;
       path_start : Path.module_ option;
     }
   | Not_a_generic_parameter of {
-      base : Core.origin;
+      base : Source.origin;
       written : string;
       member : string;
       associated : associated;
     }
-  | Not_a_constant of { name : Core.origin; written : string }
-  | Null of { name : Core.origin; written : string }
-  | Not_generic of { value : Core.origin; function_ : string }
-  | Not_a_place of { written : Core.origin; inner : Core.origin }
-  | Shadowed of { name : Core.origin; written : string; existing : binding }
-  | Shadowed_in_branch of { branch : Core.origin; block : branching_block; written : string }
-  | Prelude_definition of { name : Core.origin; written : string }
-  | Alternative_bindings of { alternative : Core.origin; first : string list; this : string list }
-  | Unconstrained_capability_parameter of { name : Core.origin; written : string }
-  | Redefined of { name : Core.origin option; path : Path.t; first : Path.file option }
+  | Not_a_constant of { name : Source.origin; written : string }
+  | Null of { name : Source.origin; written : string }
+  | Not_generic of { value : Source.origin; function_ : string }
+  | Not_a_place of { written : Source.origin }
+  | Shadowed of { name : Source.origin; written : string; existing : binding }
+  | Shadowed_in_branch of { branch : Source.origin; block : branching_block; written : string }
+  | Prelude_definition of { name : Source.origin; written : string }
+  | Alternative_bindings of { alternative : Source.origin; first : string list; this : string list }
+  | Unconstrained_capability_parameter of { name : Source.origin; written : string }
+  | Redefined of { name : Source.origin option; path : Path.t; first : Path.file option }
   | Module_name_clash of {
-      name : Core.origin;
+      name : Source.origin;
       written : string;
       submodule : Path.module_;
       module_ : Path.module_;

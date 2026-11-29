@@ -4,7 +4,9 @@ module Lookups = Lookups
 module Elaborator : sig
   type t = Elaborator.t
 
-  val create : Lookups.t -> Resolve.resolved -> Environment.known_bounds Environment.scope -> t
+  val create :
+    Lookups.elaboration -> Resolve.resolved -> Environment.known_bounds Environment.scope -> t
+
   val list_known_bounds : t -> Properties.Bounds.t
   val find_self_type : t -> Types.ty option
   val list_diagnostics : t -> Catalog.diagnostic list
@@ -22,11 +24,9 @@ module Elaborator : sig
     self_type : Types.ty;
     trait : Types.trait_reference;
     name : string;
-    receiver : Path.receiver;
   }
 
   val list_bound_methods : t -> Types.ty -> string -> bound_method list
-  val find_operand_method : bound_method list -> bound_method option
 
   type operand_callee = Elaborator.operand_callee =
     | Function_parameter of Syntax.name
@@ -43,9 +43,10 @@ module Elaborator : sig
   val list_cost_operands : t -> Syntax.expression -> cost_operand list
 
   val elaborate_header :
-    Lookups.t -> Resolve.Names.key -> (Environment.header, Catalog.diagnostic list) result
+    Lookups.elaboration -> Resolve.Names.key -> (Environment.header, Catalog.diagnostic list) result
 
-  val elaborate_definition : Lookups.t -> Resolve.Names.key -> Environment.elaborated_interface
+  val elaborate_definition :
+    Lookups.elaboration -> Resolve.Names.key -> Environment.elaborated_interface
 end
 
 module Constants = Constants
@@ -99,10 +100,6 @@ with module Conformance := Impls.Conformance
 module Grants = Grants
 module Check = Check
 
-type form_origin =
-  | Written of Resolve.Names.key
-  | Derived of Resolve.Names.key
-  | Inherited of Resolve.Names.key
+type form_origin = Written of Resolve.Names.key | Inherited of Resolve.Names.key
 
-val find_form_origin :
-  Lookups.t -> is_derived:(Path.t -> bool) -> Path.t -> (form_origin * Types.substitution) option
+val find_form_origin : Lookups.t -> Path.t -> (form_origin * Types.substitution) option

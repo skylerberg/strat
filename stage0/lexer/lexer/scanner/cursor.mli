@@ -39,7 +39,6 @@ val satisfies : t -> int -> (char -> bool) -> bool
 val report :
   t ->
   ?notes:(Source.span * Syntax_catalog.Lexing.note) list ->
-  ?fixes:Syntax_catalog.Lexing.fix list ->
   Source.span ->
   Syntax_catalog.Lexing.problem ->
   unit
@@ -52,13 +51,9 @@ val is_hexadecimal_digit : char -> bool
 val is_ascii_letter : char -> bool
 val is_ascii_name_byte : char -> bool
 val is_ascii : char -> bool
-val list_code_fixes : t -> Source.span -> string list -> Syntax_catalog.Lexing.fix list
 val decode : t -> int -> Uchar.utf_decode
 val run_length : t -> int -> char -> int
 val skip_spaces : t -> int -> int
 val compute_end_of_line : t -> int -> int
 val measure_line_break : t -> int -> int
-val extract_indentation : t -> int -> string
-val count_spaces_before : t -> int -> int
-val has_only_spaces_before : t -> int -> bool
 val decode_character : t -> int -> Syntax_catalog.Lexing.character

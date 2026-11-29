@@ -22,7 +22,7 @@ type checked = Body.checked = {
   tables : tables;
   used_packages : Path.package list;
   places_without_keyword : (Syntax.id * Language.Mode.t) list;
-  mode_keywords : Core.mode_keyword list;
+  mode_keywords : (Source.node_id * Source.node_id) list;
   capability_uses : Types.capability_set;
 }
 
@@ -39,14 +39,12 @@ let check lookups (key : Resolve.Names.key) ~checks_body =
 
 let check_contract (lookups : Lookups.t) key =
   check lookups key
-    ~checks_body:(Resolve.Names.is_constant (lookups.interface.names.read_declaration key).kind)
+    ~checks_body:(Resolve.Names.is_constant (lookups.names.read_declaration key).kind)
 
 let check_body (lookups : Lookups.t) key =
   ignore (lookups.read_contract key);
   check lookups key ~checks_body:true
 
-let derive_form = Derived.derive_form
-let is_derived_method = Derived.is_derived_method
 let show_resolution = Tables.show_resolution
 
 let statement_diverges (tables : tables) =

@@ -4,7 +4,6 @@ type character =
   | Unicode of { text : string; code_point : int }
 
 type radix = Hexadecimal | Binary | Octal
-type reading = Octal_reading | Decimal_reading
 type bracket_end = End_of_file | End_of_interpolation | Next_definition
 type forbidden_context = In_code | In_ordinary_string | In_raw_string
 type forbidden_kind = Bidirectional_control | Control_character | Invisible_character
@@ -96,51 +95,4 @@ type note =
   | Meant_to_end of { delimiter : string }
   | Empty_raw_string
 
-type action =
-  | Write of string
-  | Write_reading of { code : string; reading : reading }
-  | Write_escape of int
-  | Write_apostrophe
-  | Replace_with_line_feed
-  | Remove_empty_interpolation
-  | Close_string
-  | Close_string_with_quotes of int
-  | Move_closing_delimiter
-  | Indent_like_delimiter
-  | Replace_semicolon
-  | Remove_semicolon
-  | Delete_characters of { is_plural : bool }
-  | Delete_comment
-  | Replace_with_escapes of int list
-  | Write_interpolation
-  | Write_ordinary_string
-  | Write_raw_string
-  | Remove_prefix
-  | Write_between_quotes
-  | Insert_closers of Token.bracket list
-
-type code =
-  | Removed
-  | Space
-  | Line_feed
-  | Line_break_indented of string
-  | Quote_marks of int
-  | Apostrophe_mark
-  | Backslash
-  | Dollar
-  | Interpolation_opening
-  | Interpolation_closing
-  | Single_brace of { is_opening : bool }
-  | Escapes of int list
-  | Closer of { bracket : Token.bracket; indentation : string option }
-  | Spelled of string
-
-type edit = { replaced : Source.span; code : code }
-type fix = { action : action; edits : edit list }
-
-type t = {
-  at : Source.span;
-  problem : problem;
-  notes : (Source.span * note) list;
-  fixes : fix list;
-}
+type t = { at : Source.span; problem : problem; notes : (Source.span * note) list }

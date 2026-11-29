@@ -18,17 +18,12 @@ val list_file_names : file -> string list
 val show_package_directory : package -> string
 val show_file : file -> string
 
-type receiver = Static | Instance of Language.Mode.t
-
-val show_receiver : receiver -> string
-
 type t =
   | Top of { module_ : module_; name : string }
-  | Method of { owner : t; name : string; receiver : receiver }
+  | Method of { owner : t; name : string }
   | Member_constant of { owner : t; name : string }
   | Default of { owner : t; variant : string option; name : string }
-  | Impl of { module_ : module_; trait : reference; for_type : t }
-  | Derived of { type_ : t; trait : t }
+  | Impl of { module_ : module_; trait : reference; for_type : t; is_derived : bool }
   | Test of { module_ : module_; name : string }
   | Law_proof of { module_ : module_; trait : reference; law : string; for_type : t }
   | Unresolved of { file : file; names : string list }
@@ -39,8 +34,9 @@ and argument = Named of reference | Parameter of string | Count of Z.t | Constan
 val standard_package : package
 val make_standard_module : string list -> module_
 val make_standard_path : string list -> string -> t
-val make_capability_method : t -> string -> t
 val is_entry_point : t -> bool
+val is_derived_impl : t -> bool
+val is_derived_method : t -> bool
 val locate_package : t -> package
 val is_resolved : t -> bool
 val show : t -> string
@@ -52,3 +48,7 @@ val hash : t -> int
 module Map : Map.S with type key = t
 
 type key = { module_ : module_; path : t; ordinal : int }
+
+val show_key : key -> string
+
+type parameter = { owner : t; name : string }

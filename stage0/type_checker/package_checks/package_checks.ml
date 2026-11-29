@@ -20,7 +20,7 @@ type placed = { key : Resolve.Names.key; diagnostic : Catalog.diagnostic }
 let place (key : Resolve.Names.key) diagnostic = { key; diagnostic = Catalog.Package diagnostic }
 
 let read_definition (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
-  lookups.interface.names.read_definition declaration.key
+  lookups.names.read_definition declaration.key
 
 let find_header (definition : Syntax.definition) : Core.origin =
   match definition.kind with
@@ -54,8 +54,7 @@ let check_sealed (lookups : Lookups.t) (declaration : Resolve.Names.declaration)
     | _ -> false
   in
   match
-    if is_sealed then Resolve.Namespace.find_impl_heads lookups.interface.names declaration.key.path
-    else None
+    if is_sealed then Resolve.Namespace.find_impl_heads lookups.names declaration.key.path else None
   with
   | Some (trait, type_) -> (
       match (Types.find_sealed_implementors trait, Well_known.find_builtin_type type_) with
@@ -130,58 +129,53 @@ let check_method_names (lookups : Lookups.t) (declaration : Resolve.Names.declar
   with
   | Types.Named { path; _ }, Some trait when not trait.is_capability ->
       let list_of_array = Types.find_list_of_array impl.for_type in
-      let list_counted_members owner =
-        Resolve.Names.list_members_visible_to_package lookups.interface.names
-          ~package:declaration.key.module_.package owner
+      let find_visible_member (member : Path.t) =
+        match lookups.names.find_key member with
+        | Some key ->
+            let member_declaration = lookups.names.read_declaration key in
+            if
+              Resolve.Names.is_visible_to_package ~package:declaration.key.module_.package
+                member_declaration.key.module_ member_declaration.visibility
+            then Some key
+            else None
+        | None -> None
+      in
+      let is_forwarded_list_method (key : Resolve.Names.key) =
+        match lookups.names.read_definition key with
+        | { kind = Function { signature; _ }; _ } -> (
+            match Resolve.Names.classify_receiver signature.parameters with
+            | Some (Read | Mut) -> true
+            | Some Own | None -> false)
+        | _ -> false
       in
       List.filter_map
         (fun (method_ : Types.trait_method) ->
-          let own = list_counted_members path method_.method_name
-          and of_list =
+          let name = method_.method_name in
+          let has_own =
+            Option.is_some (find_visible_member (Method { owner = path; name }))
+            || Option.is_some (find_visible_member (Member_constant { owner = path; name }))
+          and has_of_list =
             match list_of_array with
             | Some (Types.Named list) ->
-                List.filter
-                  (fun (key : Resolve.Names.key) ->
-                    match key.path with Method { receiver; _ } -> receiver <> Static | _ -> false)
-                  (list_counted_members list.path method_.method_name)
-            | _ -> []
+                Option.fold ~none:false ~some:is_forwarded_list_method
+                  (find_visible_member (Method { owner = list.path; name }))
+            | _ -> false
           in
-          let find_holder ~is_own : Catalog.Package.holder =
-            match list_of_array with Some list when not is_own -> Of_list list | _ -> Own
-          in
-          let is_same_version (key : Resolve.Names.key) =
-            match key.path with
-            | Method { receiver; _ } -> receiver = method_.method_receiver
-            | _ -> true
-          in
-          let written =
-            List.exists
-              (fun (name, receiver) ->
-                name = method_.method_name && receiver = method_.method_receiver)
-              impl.impl_methods
-          in
-          let make_clash ~is_own clash =
+          if (not has_own) && not has_of_list then None
+          else
             Some
               (place declaration.key
                  (Method_name_clash
                     {
                       header = find_header definition;
                       for_type = impl.for_type;
-                      method_name = method_.method_name;
-                      holder = find_holder ~is_own;
-                      clash;
-                    }))
-          in
-          let is_own_version = List.exists is_same_version own in
-          if is_own_version || List.exists is_same_version of_list then
-            make_clash ~is_own:is_own_version
-              (Same_receiver { receiver = method_.method_receiver; trait = impl.implements })
-          else if own = [] && of_list = [] then None
-          else if declaration.key.module_.package <> Path.locate_package path then
-            make_clash ~is_own:(own <> []) Other_package
-          else if not written then
-            make_clash ~is_own:(own <> []) (Unwritten { trait = impl.implements })
-          else None)
+                      method_name = name;
+                      holder =
+                        (match list_of_array with
+                        | Some list when not has_own -> Of_list list
+                        | _ -> Own);
+                      trait = impl.implements;
+                    })))
         trait.methods
   | _ -> []
 
@@ -545,7 +539,7 @@ let check_overlaps (lookups : Lookups.t) (declaration : Resolve.Names.declaratio
             List.filter_map
               (Interface.Definition.find_impl_interface lookups.interface)
               (Interface.Impls.list_impls_of_trait_for_type lookups.interface ~trait ~type_ name))
-          (Resolve.Names.list_transitive_dependencies lookups.interface.names package)
+          (Resolve.Names.list_transitive_dependencies lookups.names package)
       in
       List.filter_map
         (fun (other : Types.impl_interface) ->
@@ -580,7 +574,7 @@ let check_type lookups ~list_contained (declaration : Resolve.Names.declaration)
 let must_be_used (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
   (match declaration.visibility with Private | Internal -> true | Public | Public_opaque -> false)
   && declaration.key.ordinal = 0
-  && Option.is_none (lookups.interface.names.find_container declaration.key)
+  && Option.is_none (lookups.names.find_container declaration.key)
   && Option.is_none (Well_known.of_path declaration.key.path)
   && (not (Path.is_entry_point declaration.key.path))
   &&
@@ -775,7 +769,7 @@ type check =
   | Unexported of Resolve.Names.key * use
 
 let check_definition (lookups : Lookups.t) key check_declaration =
-  let names = lookups.interface.names in
+  let names = lookups.names in
   try check_declaration (names.read_declaration key)
   with Interface.Properties.Recursion_limit diagnostic ->
     [ { key; diagnostic = Catalog.Typing diagnostic } ]

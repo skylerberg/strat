@@ -598,8 +598,6 @@ module Code = struct
     | Too_many_diagnostics -> "too_many_diagnostics"
 end
 
-type 'span edit = { span : 'span; replacement : string }
-type 'span fix = { title : string; edits : 'span edit list }
 type severity = Error | Warning
 
 type 'span diagnostic = {
@@ -608,7 +606,6 @@ type 'span diagnostic = {
   message : string;
   span : 'span;
   notes : ('span * string) list;
-  fixes : 'span fix list;
 }
 
 type t = Source.span diagnostic
@@ -619,103 +616,9 @@ let show_severity : severity -> string = function Error -> "error" | Warning -> 
 type reported = Reported
 
 let reported_elsewhere = Reported
-let replace span replacement = { span; replacement }
-let insert at replacement = { span = at; replacement }
-let delete span = { span; replacement = "" }
-
-let find_closest text candidates =
-  let limit = max 1 (String.length text / 3) in
-  let enumerate_candidates select =
-    List.iter
-      (fun candidate -> if candidate <> text then select candidate)
-      (List.sort_uniq compare candidates)
-  in
-  match String.spellcheck ~max_dist:(fun _ -> limit) enumerate_candidates text with
-  | closest :: _ -> Some closest
-  | [] -> None
 
 let show_count count singular plural =
   Printf.sprintf "%d %s" count (if count = 1 then singular else plural)
-
-let map_spans convert (diagnostic : _ diagnostic) : _ diagnostic =
-  {
-    diagnostic with
-    span = convert diagnostic.span;
-    notes = List.map (fun (span, note) -> (convert span, note)) diagnostic.notes;
-    fixes =
-      List.map
-        (fun fix ->
-          {
-            fix with
-            edits =
-              List.map
-                (fun (edit : _ edit) ->
-                  { span = convert edit.span; replacement = edit.replacement })
-                fix.edits;
-          })
-        diagnostic.fixes;
-  }
-
-let apply_edits text (edits : Source.span edit list) =
-  let edits =
-    List.stable_sort
-      (fun (left : Source.span edit) (right : Source.span edit) ->
-        compare left.span.start right.span.start)
-      edits
-  in
-  let buffer = Buffer.create (String.length text) in
-  let position =
-    List.fold_left
-      (fun position (edit : Source.span edit) ->
-        if edit.span.start < position then invalid_arg "Diagnostic.apply_edits: overlapping edits";
-        Buffer.add_substring buffer text position (edit.span.start - position);
-        Buffer.add_string buffer edit.replacement;
-        edit.span.stop)
-      0 edits
-  in
-  Buffer.add_substring buffer text position (String.length text - position);
-  Buffer.contents buffer
-
-module Starts = Map.Make (Int)
-
-type accepted = { stop : int; has_insertion : bool }
-
-let list_machine_applicable (diagnostics : t list) =
-  let accepted = ref Starts.empty in
-  let overlaps (edit : Source.span edit) =
-    let start = edit.span.start and stop = edit.span.stop in
-    let is_insertion = start = stop in
-    (match Starts.find_last_opt (fun other -> other <= start) !accepted with
-      | Some (other_start, other) ->
-          start < other.stop || (other_start = start && (is_insertion || other.has_insertion))
-      | None -> false)
-    ||
-    match Starts.find_first_opt (fun other -> other > start) !accepted with
-    | Some (other_start, _) -> other_start < stop
-    | None -> false
-  in
-  let accept (edit : Source.span edit) =
-    let start = edit.span.start and stop = edit.span.stop in
-    accepted :=
-      Starts.update start
-        (fun previous ->
-          let is_insertion = start = stop in
-          Some
-            (match previous with
-            | Some other ->
-                { stop = max stop other.stop; has_insertion = is_insertion || other.has_insertion }
-            | None -> { stop; has_insertion = is_insertion }))
-        !accepted
-  in
-  List.filter
-    (fun (diagnostic : t) ->
-      match diagnostic.fixes with
-      | [ fix ] ->
-          let clear = not (List.exists overlaps fix.edits) in
-          if clear then List.iter accept fix.edits;
-          clear
-      | _ -> false)
-    diagnostics
 
 let show_location source offset =
   let line, column = Source.compute_position source offset in
@@ -813,19 +716,6 @@ let render ~is_colored source (diagnostic : t) =
       Printf.bprintf buffer "  %s %s: %s\n" (paint Bold "note:") (show_location source span.start)
         note)
     diagnostic.notes;
-  List.iter
-    (fun fix ->
-      Printf.bprintf buffer "  %s %s\n" (paint Bold "fix:") fix.title;
-      List.iter
-        (fun (edit : Source.span edit) ->
-          let original = String.sub text edit.span.start (edit.span.stop - edit.span.start) in
-          Printf.bprintf buffer "    %s at %s\n"
-            (if edit.span.start = edit.span.stop then "insert " ^ quote edit.replacement
-             else if edit.replacement = "" then "delete " ^ quote original
-             else Printf.sprintf "replace %s with %s" (quote original) (quote edit.replacement))
-            (show_location source edit.span.start))
-        fix.edits)
-    diagnostic.fixes;
   Buffer.add_char buffer '\n';
   Buffer.contents buffer
 
@@ -864,32 +754,14 @@ let to_json_object source diagnostic =
           (encode_json_string message))
       diagnostic.notes
   in
-  let fixes =
-    List.map
-      (fun fix ->
-        let edits =
-          List.map
-            (fun (edit : Source.span edit) ->
-              Printf.sprintf {|{"start":%d,"stop":%d,"replacement":%s}|} edit.span.start
-                edit.span.stop
-                (encode_json_string edit.replacement))
-            fix.edits
-        in
-        Printf.sprintf {|{"title":%s,"edits":[%s]}|} (encode_json_string fix.title)
-          (String.concat "," edits))
-      diagnostic.fixes
-  in
-  Printf.sprintf
-    {|{"path":%s,"code":%s,"severity":%s,"message":%s,"span":%s,"notes":[%s],"fixes":[%s]}|} path
+  Printf.sprintf {|{"path":%s,"code":%s,"severity":%s,"message":%s,"span":%s,"notes":[%s]}|} path
     (encode_json_string (Code.name diagnostic.code))
     (encode_json_string (show_severity diagnostic.severity))
     (encode_json_string diagnostic.message)
     (encode_json_span source diagnostic.span)
-    (String.concat "," notes) (String.concat "," fixes)
+    (String.concat "," notes)
 
 module For_rendering = struct
-  let make ?(severity : severity = Error) ?(notes = []) ?(fixes = []) ~code span message =
-    { code; severity; message; span; notes; fixes }
-
-  let fix title edits = { title; edits }
+  let make ?(severity : severity = Error) ?(notes = []) ~code span message =
+    { code; severity; message; span; notes }
 end

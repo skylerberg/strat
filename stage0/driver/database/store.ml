@@ -1287,12 +1287,6 @@ let list_entries_by_module_and_name store schema ~pairs =
         ]
         read_entry
 
-let list_module_entries store schema ~module_ =
-  Sql.list_rows store.sql
-    (Printf.sprintf "SELECT %s FROM %s.entry WHERE module = ?1 ORDER BY file_name, position"
-       entry_columns (name_schema schema))
-    [ Integer module_ ] read_entry
-
 type definition = {
   id : int;
   key : string;
@@ -1301,7 +1295,6 @@ type definition = {
   path : int;
   ordinal : int;
   name : string;
-  owner : int option;
   member : string option;
   kind : int;
   visibility : int;
@@ -1332,7 +1325,6 @@ let definition_column_names =
     "path";
     "ordinal";
     "name";
-    "owner";
     "member";
     "kind";
     "visibility";
@@ -1363,19 +1355,18 @@ let read_definition row =
     path = Sql.read_integer row 4;
     ordinal = Sql.read_integer row 5;
     name = Sql.read_text row 6;
-    owner = read_optional_integer row 7;
-    member = (if Sql.is_null row 8 then None else Some (Sql.read_text row 8));
-    kind = Sql.read_integer row 9;
-    visibility = Sql.read_integer row 10;
-    is_generic = Sql.read_integer row 11 <> 0;
-    origin = Sql.read_integer row 12;
-    synthesized_from = read_optional_integer row 13;
-    container = read_optional_integer row 14;
-    file = read_optional_integer row 15;
-    position = read_optional_integer row 16;
-    base = read_optional_integer row 17;
-    stop = read_optional_integer row 18;
-    text_hash = read_optional_integer row 19;
+    member = (if Sql.is_null row 7 then None else Some (Sql.read_text row 7));
+    kind = Sql.read_integer row 8;
+    visibility = Sql.read_integer row 9;
+    is_generic = Sql.read_integer row 10 <> 0;
+    origin = Sql.read_integer row 11;
+    synthesized_from = read_optional_integer row 12;
+    container = read_optional_integer row 13;
+    file = read_optional_integer row 14;
+    position = read_optional_integer row 15;
+    base = read_optional_integer row 16;
+    stop = read_optional_integer row 17;
+    text_hash = read_optional_integer row 18;
   }
 
 let find_definition store schema ~id =
@@ -1426,7 +1417,7 @@ let list_target_definitions store ~(source : endpoint) ~target_kind ~markers ~or
         0 AND d.origin = ?5 AND d.ordinal = 0 ORDER BY e.target"
        qualified_definition_columns)
     [ Integer source.kind; Integer source.id; Integer target_kind; Integer markers; Integer origin ]
-    (fun row -> (read_definition row, Sql.read_integer row 20))
+    (fun row -> (read_definition row, Sql.read_integer row (List.length definition_column_names)))
 
 let list_package_member_keys store schema ~package ~member ~kind ~origin =
   Sql.list_rows store.sql
@@ -1441,7 +1432,7 @@ let replace_definition store (definition : definition) =
   Sql.run store.sql
     (Printf.sprintf
        "INSERT OR REPLACE INTO main.definition (%s) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
-        ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
+        ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
        definition_columns)
     [
       Integer definition.id;
@@ -1451,7 +1442,6 @@ let replace_definition store (definition : definition) =
       Integer definition.path;
       Integer definition.ordinal;
       Text definition.name;
-      bind_optional_integer definition.owner;
       (match definition.member with Some member -> Text member | None -> Null);
       Integer definition.kind;
       Integer definition.visibility;
@@ -1877,13 +1867,11 @@ let find_definition_key store schema ~id =
     [ Integer id ]
     (fun row -> Sql.read_blob row 0)
 
-let list_member_keys store schema ~owner ~member ~origin =
+let list_path_keys store schema ~path ~origin =
   Sql.list_rows store.sql
-    (Printf.sprintf
-       "SELECT key FROM %s.definition WHERE owner = ?1 AND member = ?2 AND origin = ?3 AND ordinal \
-        = 0"
+    (Printf.sprintf "SELECT key FROM %s.definition WHERE path = ?1 AND origin = ?2 AND ordinal = 0"
        (name_schema schema))
-    [ Integer owner; Text member; Integer origin ]
+    [ Integer path; Integer origin ]
     (fun row -> Sql.read_blob row 0)
 
 type declared = { kind : int; visibility : int; is_generic : bool }

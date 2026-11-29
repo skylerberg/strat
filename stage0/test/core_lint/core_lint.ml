@@ -9,8 +9,8 @@ let show_target : Core.operand Core.target -> string = function
   | Intrinsic { operation; _ } -> "intrinsic." ^ Intrinsic.show_operation operation
   | Indirect _ -> "a function value"
 
-let find_method_signature interface owner name receiver =
-  Interface.Definition.find_declared_signature interface (Method { owner; name; receiver })
+let find_method_signature interface owner name =
+  Interface.Definition.find_declared_signature interface (Method { owner; name })
 
 let find_declared_fields interface path arguments =
   Option.bind (Interface.Definition.find_type_interface interface path) (fun type_interface ->
@@ -106,9 +106,9 @@ let instantiate context (target : Core.operand Core.target) =
   | Intrinsic { operation; type_arguments } ->
       let signature = Intrinsic_signatures.make_signature operation in
       of_signature (make_substitution context signature.generics type_arguments ~subject) signature
-  | Trait_method { trait = reference; name; receiver; self_type; instantiation; _ } -> (
+  | Trait_method { trait = reference; name; self_type; instantiation; _ } -> (
       match
-        ( find_method_signature context.interface reference.trait name receiver,
+        ( find_method_signature context.interface reference.trait name,
           Interface.Definition.find_trait_interface context.interface reference.trait )
       with
       | Some signature, Some interface ->
@@ -123,7 +123,7 @@ let instantiate context (target : Core.operand Core.target) =
             signature
       | _ -> None)
   | Capability_method { capability; name } -> (
-      match find_method_signature context.interface capability name Static with
+      match find_method_signature context.interface capability name with
       | Some signature -> of_signature ~has_receiver:false Types.no_substitution signature
       | None -> None)
   | Indirect function_value -> (
@@ -337,13 +337,13 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
     ~(path : Path.t) ~(key : Resolve.Names.key option) (form : Core.t) =
   let list_bounds =
     let of_key key =
-      Interface.Properties.Bounds.of_known (interface.read_elaborated_interface key).scope.bounds
+      Interface.Properties.Bounds.of_known (Interface.Impls.read_scope interface key).bounds
     in
     match key with
     | Some key ->
         Interface.Properties.Bounds.append (of_key key)
           (Option.fold ~none:Interface.Properties.Bounds.none ~some:of_key
-             (interface.names.find_container key))
+             (interface.find_container key))
     | None -> Interface.Properties.Bounds.none
   in
   let normalize = Interface.Impls.normalize interface ~list_bounds in
@@ -355,9 +355,8 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
   let quote () =
     match (!at, Lazy.force source) with
     | Some origin, Some (spans, text)
-      when Core_walk.locate_origin origin >= 0
-           && Core_walk.locate_origin origin < Array.length spans ->
-        let span : Source.Definition_span.t = spans.(Core_walk.locate_origin origin) in
+      when Source.locate_origin origin >= 0 && Source.locate_origin origin < Array.length spans ->
+        let span : Source.Definition_span.t = spans.(Source.locate_origin origin) in
         Printf.sprintf ", in `%s`" (excerpt (String.sub text span.start (span.stop - span.start)))
     | _ -> ""
   in
@@ -382,7 +381,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
       | Some signature -> of_generics signature.generics
       | None -> [])
     @
-    match Option.bind key interface.names.find_container with
+    match Option.bind key interface.find_container with
     | Some container -> list_declared container.path
     | None -> []
   in
@@ -493,13 +492,13 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
     match target with
     | Function { path; _ } ->
         Option.map (of_signature ~has_receiver:true) (Interface.Impls.read_signature interface path)
-    | Trait_method { trait = reference; name; receiver; _ } ->
+    | Trait_method { trait = reference; name; _ } ->
         Option.map (of_signature ~has_receiver:true)
-          (find_method_signature interface reference.trait name receiver)
+          (find_method_signature interface reference.trait name)
     | Capability_method { capability; name } ->
         Option.map
           (of_signature ~has_receiver:false)
-          (find_method_signature interface capability name Static)
+          (find_method_signature interface capability name)
     | Intrinsic { operation; _ } ->
         Some (of_signature ~has_receiver:true (Intrinsic_signatures.make_signature operation))
     | Indirect function_value -> (
@@ -785,47 +784,20 @@ type written_node =
 
 let index_written_nodes (definition : Syntax.definition) =
   let nodes = Hashtbl.create 64 in
-  let rec visit_pattern (pattern : Syntax.pattern) =
-    Hashtbl.replace nodes pattern.id Written_pattern;
-    match pattern.kind with
-    | Variant { fields = Some fields; _ } | Record fields -> List.iter visit_field fields
-    | Tuple patterns | Alternatives patterns -> List.iter visit_pattern patterns
-    | Wildcard | Binding _ | Qualified_constant _ | Literal _ | Pattern_range _
-    | Variant { fields = None; _ }
-    | Pattern_error ->
-        ()
-  and visit_field (field : Syntax.pattern_field) =
-    match field.kind with
-    | Named_field (_, pattern) | Field pattern -> visit_pattern pattern
-    | Rest -> ()
-  in
-  let rec visit_expression (value : Syntax.expression) =
-    Hashtbl.replace nodes value.id (Written_expression value);
-    (match value.kind with
-    | Match { arms; _ } ->
-        List.iter (fun (arm : Syntax.arm) -> List.iter visit_pattern arm.patterns) arms
-    | Lambda { parameters; _ } ->
-        List.iter
-          (fun (parameter : Syntax.lambda_parameter) -> visit_pattern parameter.pattern)
-          parameters
-    | Is { pattern; _ } | Quantified { binder = Binder_in (pattern, _); _ } -> visit_pattern pattern
-    | _ -> ());
-    Syntax_walk.visit_expression_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      value
-  and visit_statement (statement : Syntax.statement) =
-    Hashtbl.replace nodes statement.id (Written_statement statement);
-    (match statement.kind with
-    | Let { pattern; _ } | For { pattern; _ } -> visit_pattern pattern
-    | _ -> ());
-    Syntax_walk.visit_statement_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      statement
-  in
-  Syntax_walk.visit_definition ~on_statement:visit_statement visit_expression definition;
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      expression = (fun value -> Hashtbl.replace nodes value.id (Written_expression value));
+      statement =
+        (fun statement -> Hashtbl.replace nodes statement.id (Written_statement statement));
+      pattern = (fun pattern -> Hashtbl.replace nodes pattern.id Written_pattern);
+    }
+    definition;
   nodes
 
-let check_written_origins (interface : Interface.Lookups.t) (key : Resolve.Names.key)
-    (form : Core.t) =
-  let nodes = index_written_nodes (interface.names.read_definition key) in
+let check_written_origins (names : Resolve.Names.lookups) (key : Resolve.Names.key) (form : Core.t)
+    =
+  let nodes = index_written_nodes (names.read_definition key) in
   let fail subject node =
     Harness.fail "%s: %s has the written origin %d, which is not the construct written there"
       (Resolve.Names.show_key key) subject node
@@ -863,86 +835,21 @@ let check_written_origins (interface : Interface.Lookups.t) (key : Resolve.Names
     }
     form.definition
 
-let check interface source_lookups (key : Resolve.Names.key) form =
+let check interface ~names source_lookups (key : Resolve.Names.key) form =
   check_form interface source_lookups ~path:key.path ~key:(Some key) form;
-  check_written_origins interface key form
-
-let check_derived_origins path (form : Core.t) =
-  let check subject (origin : Core.origin) =
-    match origin with
-    | Desugared { desugaring = Derived; _ } -> ()
-    | Written _ | Desugared _ ->
-        Harness.fail "%s: %s has an origin other than its `derives` entry" (Path.show path) subject
-  in
-  check "the definition" form.origin;
-  Core_walk.walk_definition
-    {
-      Core_walk.ignore_all with
-      expression = (fun (node : Core.expression) -> check "an expression" node.origin);
-      statement = (fun (node : Core.statement) -> check "a statement" node.origin);
-      pattern = (fun (node : Core.pattern) -> check "a pattern" node.origin);
-    }
-    form.definition
-
-let check_derived interface source_lookups path form =
-  check_form interface source_lookups ~path ~key:None form;
-  check_derived_origins path form
-
-let list_provided_methods interface (impl : Types.impl_interface) =
-  match Interface.Definition.find_trait_interface interface impl.implements.trait with
-  | Some trait ->
-      List.filter_map
-        (fun (method_ : Types.trait_method) ->
-          if method_.provided then Some method_.method_name else None)
-        trait.methods
-  | None -> []
-
-let check_derived_impls database interface (type_ : Path.t) =
-  let is_todo =
-    match Interface.Definition.find_type_interface interface type_ with
-    | Some { shape = Todo_type; _ } -> true
-    | Some _ | None -> false
-  in
-  let check_impl count (impl : Path.t) =
-    match Interface.Definition.find_impl_interface interface impl with
-    | None -> Harness.fail "`%s` has no interface" (Path.show impl)
-    | Some impl_interface ->
-        let provided = list_provided_methods interface impl_interface in
-        List.fold_left
-          (fun count (name, receiver) ->
-            let path : Path.t = Method { owner = impl; name; receiver } in
-            match Database.For_testing.read_derived_form database path with
-            | Some form ->
-                check_derived interface (Database.make_source_lookups database) path form;
-                count + 1
-            | None when List.mem name provided -> count
-            | None -> Harness.fail "`%s` has no core form for `%s`" (Path.show impl) name
-            | exception Compiler_bug.Bug bug ->
-                Harness.fail "`%s`, `%s`: %s" (Path.show impl) name (Compiler_bug.to_string bug))
-          count impl_interface.impl_methods
-  in
-  if is_todo then 0
-  else
-    List.fold_left
-      (fun count (_, (impl : Path.t)) ->
-        match impl with
-        | Derived { type_ = derived; _ } when Path.equal derived type_ -> check_impl count impl
-        | _ -> count)
-      0
-      (interface.names.list_impls_of_type (Path.locate_package type_) type_)
+  check_written_origins names key form
 
 let check_file database (file : Path.file) =
   let interface = Database.make_interface_lookups database in
+  let names = Database.make_name_lookups database in
   List.fold_left
     (fun count (declaration : Resolve.Names.declaration) ->
       let key = declaration.key in
-      let written =
+      if Path.is_derived_impl key.path then count
+      else
         match Database.read_checked_body database key with
         | Some checked ->
-            check interface (Database.make_source_lookups database) key checked.form;
-            1
-        | None -> 0
-      in
-      count + written + check_derived_impls database interface key.path)
-    0
-    (interface.names.list_declarations_in file)
+            check interface ~names (Database.make_source_lookups database) key checked.form;
+            count + 1
+        | None -> count)
+    0 (names.list_declarations_in file)

@@ -71,49 +71,19 @@ let list_indexes state site ~parameter_names entries =
     | Some index -> Ok index
     | None ->
         reject
-          (Unknown_label
-             {
-               label = Written label.id;
-               written = label.text;
-               owner = find_owner site;
-               candidates = parameter_names;
-             })
+          (Unknown_label { label = Written label.id; written = label.text; owner = find_owner site })
   in
   let find_punned_index entry = Option.bind entry.punned (find_index parameter_names) in
   let list_positional_indexes ~tuple_owner =
-    let labeled_indexes =
-      List.filter_map
-        (fun entry ->
-          Option.bind entry.label (fun (label : Syntax.name) ->
-              find_index parameter_names label.text))
-        entries
-    in
-    let rec list_from position ~follows_label ~is_aligned = function
+    let rec list_from position ~follows_label = function
       | [] -> []
       | entry :: rest -> (
           match entry.label with
           | Some label ->
-              let index = find_labeled_index label in
-              let is_at_position =
-                match index with Ok index -> index = position | Error _ -> false
-              in
-              index
-              :: list_from (position + 1) ~follows_label:true
-                   ~is_aligned:(is_aligned && is_at_position) rest
+              find_labeled_index label :: list_from (position + 1) ~follows_label:true rest
           | None when follows_label ->
-              let label =
-                match List.nth_opt parameter_names position with
-                | Some name
-                  when is_aligned
-                       && (not (List.mem position labeled_indexes))
-                       && Option.fold ~none:true ~some:(Int.equal position)
-                            (find_punned_index entry) ->
-                    Some name
-                | _ -> None
-              in
-              let index = reject (Positional_after_labeled { argument = entry.origin; label }) in
-              index
-              :: list_from (position + 1) ~follows_label ~is_aligned:(Option.is_some label) rest
+              reject (Positional_after_labeled { argument = entry.origin })
+              :: list_from (position + 1) ~follows_label rest
           | None -> (
               match (tuple_owner, find_punned_index entry) with
               | Some owner, Some named when named <> position ->
@@ -128,10 +98,10 @@ let list_indexes state site ~parameter_names entries =
                            field;
                          })
                   in
-                  index :: list_from (position + 1) ~follows_label ~is_aligned:false rest
-              | _ -> Ok position :: list_from (position + 1) ~follows_label ~is_aligned rest))
+                  index :: list_from (position + 1) ~follows_label rest
+              | _ -> Ok position :: list_from (position + 1) ~follows_label rest))
     in
-    list_from 0 ~follows_label:false ~is_aligned:true entries
+    list_from 0 ~follows_label:false entries
   in
   let list_named_indexes () =
     let bare_owner : Catalog.Inference.bare_owner =
@@ -142,22 +112,15 @@ let list_indexes state site ~parameter_names entries =
           State.raise_bug "arguments matched by position were matched by name"
     in
     let claims = list_claims ~parameter_names entries in
-    let fix_labels = list_fix_labels ~parameter_names entries claims in
     List.map2
-      (fun (entry, claim) fix_label ->
+      (fun entry claim ->
         match (entry.label, claim) with
         | _, Some index -> Ok index
         | Some label, None -> find_labeled_index label
         | None, None ->
             reject
-              (Bare_value
-                 {
-                   argument = entry.origin;
-                   owner = bare_owner;
-                   fields = parameter_names;
-                   label = fix_label;
-                 }))
-      (List.combine entries claims) fix_labels
+              (Bare_value { argument = entry.origin; owner = bare_owner; fields = parameter_names }))
+      entries claims
   in
   let indexes =
     match site with

@@ -34,20 +34,15 @@ let havoc_mut (frame : State.frame) (values : State.passed list) ~list_modified 
       let frame = havoc.after in
       match (passed.mode, passed.passed_place) with
       | Language.Mode.Mut, Some place ->
-          let arrive ty = Encoding.arrive frame "changed" ty in
           let changed =
-            Option.bind (list_modified passed.position) (fun parts ->
-                List.fold_left
-                  (fun whole (part : Types.modified) ->
-                    Option.bind whole (fun whole ->
-                        Encoding.replace_part frame.environment passed.type_ whole part.field_path
-                          (fun part_type before ->
-                            if part.is_elements then
-                              Intrinsics.replace_elements frame part_type before
-                            else arrive part_type)))
-                  (Some passed.term) parts)
+            Option.bind (list_modified passed.position)
+              (Intrinsics.havoc_modified_parts frame passed.type_ passed.term)
           in
-          let term = match changed with Some term -> term | None -> arrive passed.type_ in
+          let term =
+            match changed with
+            | Some term -> term
+            | None -> Encoding.arrive frame "changed" passed.type_
+          in
           let after, end_write = place.write frame term in
           {
             after;
@@ -72,8 +67,7 @@ let find_lacked_capability (frame : State.frame) (callee : Callee.t) substitutio
              (Types.make_capability_set [ conditional.capability ]))))
 
 let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : State.contract)
-    (values : State.passed list) ~location ~origin ~path ~substitution_of ~recursive_callee
-    ~read_entry_frame =
+    ~location ~origin ~path ~substitution_of ~recursive_callee ~read_entry_frame =
   Option.iter
     (fun recursive ->
       Termination.check_recursive_call frame location ~origin ~path contract.callee_clauses
@@ -85,11 +79,7 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
       (fun (requirement : Mir.requirement) ->
         let clause = requirement.clause in
         let _, term = Validity.read_specification entry clause in
-        let fixes =
-          Fixes.list_required_fixes frame clauses requirement term values
-            ~type_names:(Fixes.list_type_names (substitution_of clauses))
-        in
-        make_obligation clause ~fixes
+        make_obligation clause
           ~cited:(clauses.callee.key, clause.origin)
           ~quoted:(Facts.quote clauses.callee clause.origin)
           term;
@@ -115,8 +105,8 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
                 };
             })
            precondition_clauses.requires
-           ~make_obligation:(fun (clause : Mir.formula) ~fixes ~cited ~quoted term ->
-             Obligations.oblige ~cited ~fixes ~holds_when:clause.holds_when frame location
+           ~make_obligation:(fun (clause : Mir.formula) ~cited ~quoted term ->
+             Obligations.oblige ~cited ~holds_when:clause.holds_when frame location
                (Precondition_may_fail { clause = quoted; call })
                term))
   in
@@ -128,8 +118,8 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
       | Some capability ->
           ignore
             (oblige_each contract.callee_clauses (read_entry_frame frame contract.callee_clauses)
-               conditional.unless ~make_obligation:(fun _ ~fixes ~cited ~quoted term ->
-                 Obligations.oblige ~cited ~fixes frame location
+               conditional.unless ~make_obligation:(fun _ ~cited ~quoted term ->
+                 Obligations.oblige ~cited frame location
                    (Precondition_may_use { capability; clause = quoted; call })
                    term))
       | None -> ())
@@ -182,9 +172,9 @@ let apply_logic_function (after : State.frame) (call : call) =
         ~result_type:call.result_type
     in
     (match (path, parameters) with
-    | Method { owner = Impl { trait; _ } as impl; name; receiver }, [ self ]
+    | Method { owner = Impl { trait; _ } as impl; name }, [ self ]
       when self.local = Self
-           && Well_known.is_method Model_model (Method { owner = trait.path; name; receiver }) ->
+           && Well_known.is_method Model_model (Method { owner = trait.path; name }) ->
         Models.rank_model after.environment after.query
           (Types.erase_views
              ((Interface.Impls.normalize after.environment.lookups.interface
@@ -368,7 +358,7 @@ let call_contract (frame : State.frame) (site : Invocation.site) (callee : Calle
     else values
   in
   let required =
-    oblige_preconditions frame callee contract values ~location:(Facts.locate frame site.origin)
+    oblige_preconditions frame callee contract ~location:(Facts.locate frame site.origin)
       ~origin:site.origin ~path:definition.path ~substitution_of:definition.substitution_of
       ~recursive_callee
       ~read_entry_frame:(read_entry_frame definition values)
@@ -493,10 +483,10 @@ let call_definition_without_a_contract (frame : State.frame) location (callee : 
       Without_contract (Some (frame, Encoding.arrive frame "result" result_type))
 
 let find_compiler_given_result (frame : State.frame) (callee : Callee.t)
-    ({ trait; self_type; evidence; name; receiver } : Callee.trait_method)
-    (values : State.passed list) ~declared_result_type =
+    ({ trait; self_type; evidence; name } : Callee.trait_method) (values : State.passed list)
+    ~declared_result_type =
   let operands = List.map (fun (passed : State.passed) -> passed.term) values in
-  let method_ = Well_known.find_method (Path.Method { owner = trait.trait; name; receiver }) in
+  let method_ = Well_known.find_method (Path.Method { owner = trait.trait; name }) in
   match (method_, evidence, operands) with
   | ( Some
         ( Fixed_width_integer_minimum_value | Fixed_width_integer_maximum_value
@@ -519,7 +509,8 @@ let find_compiler_given_result (frame : State.frame) (callee : Callee.t)
     when Encoding.is_equality_identity frame.environment self_type ->
       Some (Without_contract (Some (frame, Logic.equal left right)))
   | ( Some Equal_equal,
-      (Impl { impl = Derived _; _ } | Derived_for_view { viewed = Derived _; _ }),
+      ( Impl { impl = Path.Impl { is_derived = true; _ }; _ }
+      | Derived_for_view { viewed = Path.Impl { is_derived = true; _ }; _ } ),
       [ left; right ] ) ->
       let spent =
         Amounts.spend_derived_equality frame callee values ~result_type:declared_result_type
@@ -539,7 +530,9 @@ let call_function_value (frame : State.frame) (site : Invocation.site) ~through
   let entries = List.map (fun (passed : State.passed) -> passed.term) values in
   let is_defined = Callbacks.oblige_requires frame site called entries in
   let before = frame in
-  let havoc = havoc_whole_arguments frame values in
+  let havoc =
+    havoc_mut frame values ~list_modified:(Types.list_function_modified_parts function_type)
+  in
   let frame = havoc.after in
   let result =
     if Callbacks.is_in_the_logic function_type then begin

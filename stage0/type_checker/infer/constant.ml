@@ -49,7 +49,7 @@ let rec find_offending_expression (state : State.state) ~bound (value : Syntax.e
       | Some _ as offending -> offending
       | None -> find_offending_expression state ~bound:(list_bound_locals pattern @ bound) body)
   | Quantified { binder = Binder_type _; _ } -> None
-  | Name _ | Member _ | Bracket _ -> find_in_resolved ()
+  | Name _ | Member _ | Bracket _ | Resolved _ -> find_in_resolved ()
   | Call (_, arguments) -> (
       match Tables.find_call state.tables value.id with
       | Some { callee = Constructor _; _ } ->
@@ -89,18 +89,20 @@ let rec find_use_of_a_type_parameter (state : State.state) (value : Syntax.expre
         instantiates_with_one instantiation || mentions_type_parameter state self_type
     | Some _ | None -> false
   in
-  let found = ref None in
-  Syntax_walk.visit_children
-    (fun part -> if Option.is_none !found then found := find_use_of_a_type_parameter state part)
+  let parameter_use = ref None in
+  Syntax_walk.walk_expression_children
+    (Syntax_walk.make_expression_visitor (fun part ->
+         if Option.is_none !parameter_use then
+           parameter_use := find_use_of_a_type_parameter state part))
     value;
-  match !found with Some _ as part -> part | None -> if uses_one then Some value else None
+  match !parameter_use with Some _ as part -> part | None -> if uses_one then Some value else None
 
 let rec check_arithmetic (state : State.state) (value : Syntax.expression) =
   (match (value.kind, read_final_type state value) with
   | Prefix (Negate, { kind = Integer _; _ }), _ -> ()
   | (Prefix _ | Binary _), Some type_ -> (
       let evaluate part =
-        Interface.Constants.evaluate_expression state.lookups.interface state.resolved
+        Interface.Constants.evaluate_expression state.lookups.elaboration state.resolved
           ~integer:
             (Option.map
                (fun (bits, is_signed) : Interface.Constants.integer -> { bits; is_signed })
@@ -119,7 +121,8 @@ let rec check_arithmetic (state : State.state) (value : Syntax.expression) =
           State.report state (Division_by_zero { at = Written right.id })
       | _ -> ())
   | _ -> ());
-  Syntax_walk.visit_expression_parts ~on_expression:(check_arithmetic state) ~on_statement:ignore
+  Syntax_walk.walk_expression_children
+    { Syntax_walk.ignore_all with expression = check_arithmetic state }
     value
 
 let rec find_part_that_is_not_data (state : State.state) ~visited ~allows_parameters

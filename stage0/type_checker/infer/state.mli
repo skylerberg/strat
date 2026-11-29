@@ -25,7 +25,7 @@ type requirement = Implements of Types.trait_reference | Within of Language.Buil
 
 type cause =
   | Bound of { at : Core.origin; of_type : Types.ty option }
-  | Operator of { at : Core.origin; operands : (Core.origin * Core.origin) option }
+  | Operator of { at : Core.origin; right_operand : Core.origin option }
   | Method_call of Core.origin
   | Loop of Core.origin
   | Quantifier of Core.origin
@@ -98,7 +98,7 @@ type state = {
   mutable locals_read : Syntax.id list;
   mutable keyword_modes : (Syntax.id * Language.Mode.t) list;
   mutable places_without_keyword : (Syntax.id * Language.Mode.t) list;
-  mutable mode_keywords : Core.mode_keyword list;
+  mutable mode_keywords : (Source.node_id * Source.node_id) list;
   yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
   mutable lambdas : Syntax.id list;
@@ -196,6 +196,6 @@ val declare_compiled :
 val find_target : state -> Syntax.name -> Resolve.target option
 val find_head : state -> Syntax.expression -> Resolve.head option
 val make_shown : state -> Types.ty -> Catalog.Inference.shown
-val note_mode_keyword : state -> Syntax.expression -> Syntax.mode -> Syntax.expression -> unit
+val note_mode_keyword : state -> Syntax.expression -> Syntax.expression -> unit
 val find_local_type : state -> Syntax.name -> Types.ty option
 val find_local : state -> Syntax.name -> local option

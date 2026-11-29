@@ -306,9 +306,9 @@ let find_checker (stage : Kind.stage) : checker option =
   | Check_ownership -> Some Ownership
   | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
   | Check_unexported -> Some Unexported
-  | Declare | Synthesize | Resolve_grant | Evaluate_constant | Derive_interface | Compute_type_facts
-  | Generate_mir | List_calls | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate
-  | Run_test | Render _ | Decide ->
+  | Declare | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
+  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _
+  | Decide ->
       None
 
 let has_unchecked_body (database : t) (package : Path.package) =
@@ -812,12 +812,24 @@ let find_lowered_lookups (database : t) packages : (Lowering.lowered_lookups, st
   | Error message -> Error message
   | Ok system ->
       drain_lowering database packages;
+      let names = Lookups.make_names database Tracker.untracked in
+      let source = Lookups.make_source database Tracker.untracked in
       Ok
         {
           system;
           read_source = read_source database;
-          source = Lookups.make_source database Tracker.untracked;
+          source;
           interface = make_interface_lookups database;
+          find_type_name_offset =
+            (fun path ->
+              match
+                Option.map
+                  (fun key -> (names.read_definition key, source.read_spans key))
+                  (names.find_key path)
+              with
+              | Some ({ kind = Type_definition { name; _ }; _ }, spans) ->
+                  Some spans.(name.id).start
+              | Some _ | None -> None);
           find_evaluation =
             (fun item ->
               match
@@ -1083,28 +1095,15 @@ let list_differences (database : t) (other : t) =
         (fun () -> Store.count_differing_rows database.store ~other:schema))
 
 let list_definitions_naming (database : t) (path : Path.t) =
-  let paths =
-    match path with
-    | Method { owner; name; _ } | Member_constant { owner; name } ->
-        List.sort_uniq Path.compare
-          (path
-          :: List.map
-               (fun (key : Resolve.Names.key) -> key.path)
-               ((make_name_lookups database).list_members owner name))
-    | Top _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _ | Unresolved _ -> [ path ]
-  in
+  let id = Ids.of_path path in
   List.sort_uniq compare
-    (List.concat_map
-       (fun path ->
-         let id = Ids.of_path path in
-         List.map Declarations.decode_key
-           (List.map
-              (fun (row : Store.definition) -> row.key)
-              (Store.list_definitions database.store Main (Of_path id))
-           @ Store.list_definitions_naming database.store
-               ~target:(Tracker.locate (Entity Definition) id "")
-               ~markers:(Kind.encode_markers [ References ])))
-       paths)
+    (List.map Declarations.decode_key
+       (List.map
+          (fun (row : Store.definition) -> row.key)
+          (Store.list_definitions database.store Main (Of_path id))
+       @ Store.list_definitions_naming database.store
+           ~target:(Tracker.locate (Entity Definition) id "")
+           ~markers:(Kind.encode_markers [ References ])))
 
 let list_readers_of_module (database : t) (module_ : Path.module_) =
   let edges =
@@ -1154,10 +1153,6 @@ module For_testing = struct
 
   let make_mir_lookups database = Lookups.make_mir database Tracker.untracked
 
-  let read_derived_form database path =
-    try Infer.derive_form (Lookups.make_infer database Tracker.untracked) path
-    with Tracker.Reads_failed_fact -> None
-
   let read_core database path =
     Option.bind ((make_mir_lookups database).find_form_origin path)
       (fun ((origin : Interface.form_origin), substitution) ->
@@ -1167,8 +1162,7 @@ module For_testing = struct
           | Written key | Inherited key ->
               Option.map
                 (fun (checked : Infer.checked) -> checked.form)
-                (read_checked_body database key)
-          | Derived _ -> read_derived_form database path))
+                (read_checked_body database key)))
 
   let read_ownership (database : t) (key : Resolve.Names.key) =
     Tracker.read database Tracker.untracked Facts.ownership.whole key.module_.package

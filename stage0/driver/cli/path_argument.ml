@@ -26,7 +26,8 @@ let is_visible packages (module_ : Path.module_) visibility =
        packages
 
 let is_shown packages (declaration : Resolve.Names.declaration) =
-  is_visible packages declaration.key.module_ declaration.visibility
+  (not (Path.is_derived_impl declaration.key.path || Path.is_derived_method declaration.key.path))
+  && is_visible packages declaration.key.module_ declaration.visibility
 
 let list_shown_packages (names : Resolve.Names.lookups) packages =
   List.sort_uniq Path.compare_package
@@ -79,7 +80,7 @@ let is_top_named written : Path.t -> bool = function
   | _ -> false
 
 let find_member : Path.t -> (Path.t * string) option = function
-  | Method { owner; name; _ } | Member_constant { owner; name } -> Some (owner, name)
+  | Method { owner; name } | Member_constant { owner; name } -> Some (owner, name)
   | _ -> None
 
 let resolve_by_suffix declarations written =
@@ -100,23 +101,31 @@ let is_member_of type_ (declaration : Resolve.Names.declaration) =
   | Some (Impl { for_type = owner; _ }, _) | Some (owner, _) -> Path.equal owner type_
   | None -> false
 
-let list_array_methods_of_list declarations type_ =
+let list_array_methods_of_list (names : Resolve.Names.lookups) declarations type_ =
   if Well_known.find_builtin_type type_ <> Some Array then []
   else
     let list = Well_known.make_path List in
-    let own_overloads =
+    let own_names =
       List.filter_map
         (fun (declaration : Resolve.Names.declaration) ->
           match declaration.key.path with
-          | Method { name; receiver; _ } when is_member_of type_ declaration -> Some (name, receiver)
+          | Method { name; _ } when is_member_of type_ declaration -> Some name
           | _ -> None)
         declarations
+    in
+    let is_forwarded (declaration : Resolve.Names.declaration) =
+      match names.read_definition declaration.key with
+      | { kind = Function { signature; _ }; _ } -> (
+          match Resolve.Names.classify_receiver signature.parameters with
+          | Some (Read | Mut) -> true
+          | Some Own | None -> false)
+      | _ -> false
     in
     List.filter
       (fun (declaration : Resolve.Names.declaration) ->
         match declaration.key.path with
-        | Method { owner; name; receiver = Instance (Read | Mut) as receiver } ->
-            Path.equal owner list && not (List.mem (name, receiver) own_overloads)
+        | Method { owner; name } ->
+            Path.equal owner list && (not (List.mem name own_names)) && is_forwarded declaration
         | _ -> false)
       declarations
 
@@ -157,7 +166,7 @@ let list_type_members names packages candidates type_ =
   in
   List.map
     (fun (declaration : Resolve.Names.declaration) -> Definition declaration.key.path)
-    (List.filter (is_member_of type_) candidates @ list_array_methods_of_list candidates type_)
+    (List.filter (is_member_of type_) candidates @ list_array_methods_of_list names candidates type_)
   @ List.concat_map list_trait_members (list_implemented_traits names packages type_)
 
 let list_owners (names : Resolve.Names.lookups) packages argument declarations =

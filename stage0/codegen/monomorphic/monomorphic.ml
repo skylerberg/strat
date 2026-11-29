@@ -75,6 +75,7 @@ let rec convert_ty : Ground.ty -> Types.ty = function
           output = convert_ty function_type.result;
           uses = Types.make_capability_set (List.map Types.make_capability function_type.uses);
           costs = [];
+          modifies = [];
         }
 
 and convert_argument : Ground.argument -> Types.argument = function

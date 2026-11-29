@@ -540,13 +540,14 @@ let () =
         Support.setup [ ("app.main", Fixtures.Mir.impls_inheriting_a_default_method) ]
       in
       let module_ = Support.parse_module "app.main" in
-      let make_method_path owner name : Path.t = Method { owner; name; receiver = Instance Read } in
+      let make_method_path owner name : Path.t = Method { owner; name } in
       let make_impl_path type_name : Path.t =
         Impl
           {
             module_;
             trait = { path = Top { module_; name = "Shape" }; arguments = []; associated = [] };
             for_type = Top { module_; name = type_name };
+            is_derived = false;
           }
       in
       let parts = make_mir_parts packages in
@@ -594,15 +595,11 @@ let () =
             | _ -> None)
           (list_terminators default.body)
       in
-      let add : Path.t =
-        Method { owner = make_top_path "Tally"; name = "add"; receiver = Static }
-      in
+      let add : Path.t = Method { owner = make_top_path "Tally"; name = "add" } in
       if Mir.read_code parts add <> None then Harness.fail "`Tally.add` has a body's MIR";
       if find_returned (read_default add "amount") <> Some 5 then
         Harness.fail "the default of `amount` is not 5";
-      let advance : Path.t =
-        Method { owner = make_top_path "Counter"; name = "advance"; receiver = Instance Mut }
-      in
+      let advance : Path.t = Method { owner = make_top_path "Counter"; name = "advance" } in
       if find_returned (read_default advance "times") <> Some 3 then
         Harness.fail "the default of `times` is not 3";
       if find_returned (read_default (make_top_path "Counter") "step") <> Some 2 then
@@ -932,7 +929,13 @@ let make_call_edge_lookups text : Mir.Call_edges.lookups =
   }
 
 let make_derived_impl type_name trait : Path.t =
-  Derived { type_ = Support.make_top_path "app.main" type_name; trait = Well_known.make_path trait }
+  Impl
+    {
+      module_ = Support.parse_module "app.main";
+      trait = { path = Well_known.make_path trait; arguments = []; associated = [] };
+      for_type = Support.make_top_path "app.main" type_name;
+      is_derived = true;
+    }
 
 let expect_paths ~expected paths =
   let actual = List.sort compare (List.map Path.show paths) in
@@ -959,7 +962,7 @@ let () =
     (fun () ->
       expect_edges (equal_of "Shape") ~expected:[ meters_equal ];
       expect_edges
-        (Method { owner = make_derived_impl "Shape" Hash; name = "hash"; receiver = Instance Read })
+        (Method { owner = make_derived_impl "Shape" Hash; name = "hash" })
         ~expected:
           [
             "app.main.impl standard.core.Hash for app.main.Meters.hash";
@@ -1148,13 +1151,13 @@ let () =
              standard.intrinsic.Int64.compare";
             "derived standard.core.Equal for standard.core.Ordering.equal";
           ]
-        (list_edges (find_edge ~ending:"Int64.max(own self)" (list_edges (raised_of_shelf ())))));
+        (list_edges (find_edge ~ending:"Int64.max" (list_edges (raised_of_shelf ())))));
   Harness.test "the body of a provided method calls its trait's method where it calls through Self"
     (fun () ->
       expect_paths ~expected:[ "app.main.Level.height" ]
         (List.filter
            (fun edge -> Path.locate_package edge <> Path.standard_package)
-           (list_edges (Method { owner = level; name = "raised"; receiver = Instance Read }))));
+           (list_edges (Method { owner = level; name = "raised" }))));
   Harness.test "a call of a generic impl's method has edges to the impl of the type argument"
     (fun () ->
       expect_paths
@@ -1188,13 +1191,13 @@ let () =
             "app.main.Level.raised";
             "app.main.Level.picked";
           ]
-        (list_edges (Method { owner = level; name = "picked"; receiver = Instance Read })));
+        (list_edges (Method { owner = level; name = "picked" })));
   Harness.test
     "an inherited method that gives its receiver to a bound has edges to its own impl's methods"
     (fun () ->
       let picked_of_shelf : Path.t =
         match raised_of_shelf () with
-        | Method { owner; receiver; _ } -> Method { owner; name = "picked"; receiver }
+        | Method { owner; _ } -> Method { owner; name = "picked" }
         | path -> path
       in
       expect_paths
@@ -1265,7 +1268,7 @@ let () =
           ]);
   Harness.test "a loop over a cursor is a call edge to the cursor's `next`" (fun () ->
       expect_paths
-        ~expected:[ "app.main.impl standard.core.Cursor for app.main.Countdown.next(mut self)" ]
+        ~expected:[ "app.main.impl standard.core.Cursor for app.main.Countdown.next" ]
         (List.filter
            (fun (path : Path.t) ->
              match path with Method { name = "next"; _ } -> true | _ -> false)

@@ -26,10 +26,10 @@ and check_lent_part state env (value : Syntax.expression) : Types.ty =
   | Some (Lends (mode, part)) ->
       let inner =
         match value.kind with
-        | Mode (mode, inner)
+        | Mode (_, inner)
           when Option.is_none
                  (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-            State.note_mode_keyword state value mode inner;
+            State.note_mode_keyword state value inner;
             inner
         | _ -> value
       in
@@ -92,21 +92,21 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       | Some self -> self
       | None -> State.make_error_type state (Self_outside_method { at = Written value.id }))
   | Self_type_value -> State.make_error_type state (Self_type_as_value { at = Written value.id })
-  | Name name -> (
+  | Name name | Resolved { name; _ } -> (
       match State.find_head state value with
       | Some resolution -> Name_lookup.check_name state env value resolution
       | None -> State.raise_bug "the name `%s` is not resolved" name.text)
   | Member (base, member) -> (
       match State.find_head state value with
       | Some resolution -> Name_lookup.check_name state env value resolution
-      | None -> check_member_value state env ?expected value base member)
+      | None -> check_member_value state env value base member)
   | Bracket (base, items) -> check_bracket state env ?expected value base items
   | Call (callee, arguments) -> Methods.check_call state env ?expected value callee arguments
   | Try inner -> Operators.try_ state env value inner
   | With (base, updates) -> Calls.check_record_update state env value base updates
   | Prefix (operator, inner) -> Operators.check_prefix state env ?expected value operator inner
   | Mode (mode, inner) ->
-      State.note_mode_keyword state value mode inner;
+      State.note_mode_keyword state value inner;
       (match Places.find_keyword_operation state.State.resolved state.State.tables inner with
       | Some (call_id, _) ->
           state.keyword_modes <-
@@ -206,14 +206,30 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
         implementations;
       Statements.check_block_value state env ?expected body
   | Block body -> Values.check_block state env ?expected body
+  | Method_cost_of { metric; trait; method_; self_type } ->
+      let self_type = Interface.Elaborator.elaborate_type (State.read_context state) self_type in
+      State.elaborate state value.id
+        (Specification_call
+           (Method_cost
+              {
+                metric;
+                trait = { trait; trait_arguments = []; associated = [] };
+                name = method_;
+                self_type;
+              }));
+      Types.Integer
+  | Holds_invariant { value = tested; self_type; _ } ->
+      let self_type = Interface.Elaborator.elaborate_type (State.read_context state) self_type in
+      check state env tested self_type;
+      Types.bool
   | Expression_error -> Types.Error Catalog.reported_elsewhere
 
-and check_member_value state env ?expected (value : Syntax.expression) (base : Syntax.expression)
+and check_member_value state env (value : Syntax.expression) (base : Syntax.expression)
     (member : Syntax.name) =
   match Instantiation.find_static state base with
-  | Some (Static_type type_) -> Name_lookup.check_static_member state ?expected value type_ member
+  | Some (Static_type type_) -> Name_lookup.check_static_member state value type_ member
   | Some (Static_trait (trait, trait_arguments)) ->
-      Name_lookup.check_trait_value_in_full state ?expected value trait ~trait_arguments member
+      Name_lookup.check_trait_value_in_full state value trait ~trait_arguments member
   | Some (Static_capability _) ->
       State.make_error_type state
         (Static_method_as_value { at = Written value.id; name = member.text })

@@ -21,19 +21,6 @@ let convert_named : named -> kind = function
   | Constant -> Constant
   | Theorem -> Theorem
 
-let show_kind : kind -> string = function
-  | Function -> "a function"
-  | Type -> "a type"
-  | Trait -> "a trait"
-  | Capability -> "a capability"
-  | Constant -> "a constant"
-  | Theorem -> "a theorem"
-  | Method -> "a method"
-  | Member_constant -> "a constant"
-  | Impl -> "an `impl`"
-  | Test -> "a test"
-  | Law_proof -> "a law's proof"
-
 let is_constant : kind -> bool = function
   | Constant | Member_constant -> true
   | Function | Type | Trait | Capability | Theorem | Method | Impl | Test | Law_proof -> false
@@ -44,19 +31,22 @@ type declaration = { key : key; kind : kind; visibility : visibility; generic : 
 type place = { file : Path.file; base : int }
 type file_order = { file : Path.file; index : int }
 
-let show_key key =
-  if key.ordinal = 0 then Path.show key.path
-  else Printf.sprintf "%s#%d" (Path.show key.path) key.ordinal
+let show_key = Path.show_key
+
+let cover_names names : Source.origin Catalog.range =
+  { covering = List.map (fun (name : Syntax.name) : Source.origin -> Written name.id) names }
+
+let cover_path (path : Syntax.path) = cover_names (path.modules @ [ path.last ])
 
 let extract_signature_name (signature : Syntax.signature) =
   match signature.name with Plain_name name | Member_name (_, name) -> name
 
-let classify_receiver (parameters : Syntax.parameter list) : Path.receiver =
+let classify_receiver (parameters : Syntax.parameter list) : Language.Mode.t option =
   match parameters with
-  | { kind = Self_parameter None; _ } :: _ -> Instance Read
-  | { kind = Self_parameter (Some Mut); _ } :: _ -> Instance Mut
-  | { kind = Self_parameter (Some Own); _ } :: _ -> Instance Own
-  | _ -> Static
+  | { kind = Self_parameter None; _ } :: _ -> Some Read
+  | { kind = Self_parameter (Some Mut); _ } :: _ -> Some Mut
+  | { kind = Self_parameter (Some Own); _ } :: _ -> Some Own
+  | _ -> None
 
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
 
@@ -69,7 +59,6 @@ type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
 
 type lookups = {
   find : Path.module_ -> string -> entry option;
-  list_entries : Path.module_ -> entry list;
   list_imports : key -> (string * Path.module_) list;
   module_exists : Path.module_ -> bool;
   split_module : string list -> Path.module_ option;
@@ -85,7 +74,6 @@ type lookups = {
   read_file_order : key -> file_order;
   find_container : key -> key option;
   list_contained : key -> key list;
-  list_members : Path.t -> string -> key list;
   list_traits_declaring : Path.package -> string -> Path.t list;
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
@@ -266,50 +254,10 @@ let lookup_member lookups ~(from : Path.module_) member =
       else Hidden (member, declaration.visibility)
   | None -> Absent
 
-let list_member_lookups lookups ~(from : Path.module_) owner name =
-  List.fold_left
-    (fun members (key : key) ->
-      if
-        List.exists
-          (function
-            | Visible member | Hidden (member, _) -> Path.equal member key.path | Absent -> false)
-          members
-      then members
-      else
-        let declaration = lookups.read_declaration key in
-        members
-        @ [
-            (if Scope.is_visible ~from declaration.key.module_ declaration.visibility then
-               Visible key.path
-             else Hidden (key.path, declaration.visibility));
-          ])
-    [] (lookups.list_members owner name)
-
-let choose_member members (member : Path.t) =
-  Option.value ~default:Absent
-    (List.find_opt
-       (function Visible path | Hidden (path, _) -> Path.equal path member | Absent -> false)
-       members)
-
 let map_visible convert = function
   | Visible visible -> Visible (convert visible)
   | Hidden hidden -> Hidden hidden
   | Absent -> Absent
-
-let find_hidden lookups =
-  List.find_map (function Hidden hidden -> Some hidden | Visible _ | Absent -> None) lookups
-
-let choose_visible lookups =
-  match List.find_opt (function Visible _ -> true | Hidden _ | Absent -> false) lookups with
-  | Some visible -> visible
-  | None -> ( match find_hidden lookups with Some hidden -> Hidden hidden | None -> Absent)
-
-let collect_visible lookups =
-  match
-    List.filter_map (function Visible visible -> Some visible | Hidden _ | Absent -> None) lookups
-  with
-  | _ :: _ as visible -> Visible visible
-  | [] -> ( match find_hidden lookups with Some hidden -> Hidden hidden | None -> Absent)
 
 let list_declaring_trait_lookups lookups ~visible_packages ~(from : Path.module_) name =
   List.concat_map
@@ -326,13 +274,6 @@ let list_declaring_trait_lookups lookups ~visible_packages ~(from : Path.module_
                 (Path.show trait))
         (lookups.list_traits_declaring package name))
     visible_packages
-
-let list_members_visible_to_package lookups ~(package : Path.package) owner name =
-  List.filter
-    (fun key ->
-      let declaration = lookups.read_declaration key in
-      is_visible_to_package ~package declaration.key.module_ declaration.visibility)
-    (lookups.list_members owner name)
 
 let derived_methods : Well_known.method_ list =
   [

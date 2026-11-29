@@ -13,8 +13,7 @@ let read_actual_head state (value : Syntax.expression) type_ =
 let read_checked_head state env (value : Syntax.expression) =
   read_actual_head state value (Hooks.check_expression state env value)
 
-let find_view_copy (state : State.state) (written : Syntax.expression) ~view ~owner :
-    Catalog.Inference.view_copy option =
+let holds_view_for_owner (state : State.state) ~view ~owner =
   let is_copyable =
     State.decide_property state Interface.Properties.Copyable owner = Interface.Properties.Holds
   in
@@ -23,22 +22,10 @@ let find_view_copy (state : State.state) (written : Syntax.expression) ~view ~ow
     | Some viewed -> State.unify ~modulo_views:true state viewed owner
     | None -> false
   in
-  if not (is_copyable && is_view_of_owner) then
-    let found = State.zonk state view and wanted = State.zonk state owner in
-    if (not (Types.equal found wanted)) && Types.equal (Types.erase_views found) wanted then
-      Some Copy_where_given
-    else None
+  if is_copyable && is_view_of_owner then false
   else
-    let is_postfix (value : Syntax.expression) =
-      match value.kind with
-      | Name _ | Member _ | Call _ | Bracket _ | Parenthesized _ | Self_value -> true
-      | _ -> false
-    in
-    Some
-      (match written.kind with
-      | Mode (_, inner) when is_postfix inner -> Append_copy (Written inner.id)
-      | _ when is_postfix written -> Append_copy (Written written.id)
-      | _ -> Wrap_copy (Written written.id))
+    let found = State.zonk state view and wanted = State.zonk state owner in
+    (not (Types.equal found wanted)) && Types.equal (Types.erase_views found) wanted
 
 let convert_scalar_or_function (state : State.state) (env : State.env)
     ?(expression : Syntax.expression option) at ~is_argument ~is_read ~refuse ~actual ~expected
@@ -66,11 +53,18 @@ let convert_scalar_or_function (state : State.state) (env : State.env)
       in
       let proven =
         Types.costs_imply ~provided:actual_function.costs ~required:wanted_function.costs
+        && Types.modifies_imply ~provided:actual_function.modifies
+             ~required:wanted_function.modifies
       in
       if
         Unify.unify state.unifier wanted
           (Types.Function
-             { actual_function with uses = wanted_function.uses; costs = wanted_function.costs })
+             {
+               actual_function with
+               uses = wanted_function.uses;
+               costs = wanted_function.costs;
+               modifies = wanted_function.modifies;
+             })
         && (unlisted = Types.no_capabilities || unknown)
         && proven
       then begin
@@ -113,9 +107,8 @@ let convert (state : State.state) (env : State.env) ?argument
       State.report state (View_passed_mut { at })
     else
       Failures.report_mismatch
-        ?copy:
-          (Option.bind expression (fun written ->
-               find_view_copy state written ~view:actual_type ~owner:wanted))
+        ~holds_view:
+          (Option.is_some expression && holds_view_for_owner state ~view:actual_type ~owner:wanted)
         state at ~expected ~actual;
     None
   in

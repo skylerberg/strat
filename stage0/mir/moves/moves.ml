@@ -27,7 +27,7 @@ let overlaps first second = is_inside ~outer:first second || is_inside ~outer:se
 
 type use = {
   place : Mir.place;
-  origin : Core.origin;
+  origin : Source.origin;
   moves : bool;
   operand : Mir.operand option;
   passed : Language.Mode.t option;
@@ -173,7 +173,7 @@ type t = {
 and state = {
   maybe_holds : bool array;
   maybe_empty : bool array;
-  moved_at : Core.origin list array;
+  moved_at : Source.origin list array;
 }
 
 type status = Holds | Empty | Maybe

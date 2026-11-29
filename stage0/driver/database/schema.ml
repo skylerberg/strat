@@ -51,14 +51,13 @@ let tables =
       [ ("entry_name", "module, name, file_name, position") ];
     keyed_by_id "definition"
       "id INTEGER PRIMARY KEY, key BLOB NOT NULL, package TEXT NOT NULL, module INTEGER NOT NULL, \
-       path INTEGER NOT NULL, ordinal INTEGER NOT NULL, name TEXT NOT NULL, owner INTEGER, member \
-       TEXT, kind INTEGER NOT NULL, visibility INTEGER NOT NULL, is_generic INTEGER NOT NULL, \
-       origin INTEGER NOT NULL, synthesized_from INTEGER, container INTEGER, file INTEGER, \
-       position INTEGER, base INTEGER, stop INTEGER, text_hash INTEGER"
+       path INTEGER NOT NULL, ordinal INTEGER NOT NULL, name TEXT NOT NULL, member TEXT, kind \
+       INTEGER NOT NULL, visibility INTEGER NOT NULL, is_generic INTEGER NOT NULL, origin INTEGER \
+       NOT NULL, synthesized_from INTEGER, container INTEGER, file INTEGER, position INTEGER, base \
+       INTEGER, stop INTEGER, text_hash INTEGER"
       [
         ("definition_module", "module");
         ("definition_file", "file, position");
-        ("definition_member", "owner, member");
         ("definition_path", "path");
         ("definition_container", "container, position");
         ("definition_package", "package, member");
@@ -94,13 +93,9 @@ let tables =
      ^ ", generics BLOB, copyable BLOB, plain BLOB, view BLOB, holds_function BLOB, contains BLOB")
       [];
     keyed_by_id "constant_value" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
-    keyed_by_id "derived_interface" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
     fact_of_definition "contract" (state ^ ", mir BLOB, form BLOB");
     fact_of_definition ~has_index_without_value:true "body"
       (state ^ ", mir BLOB, form BLOB, tables BLOB, places_without_keyword BLOB, mode_keywords BLOB");
-    keyed_by_id "generated_mir"
-      ("path INTEGER PRIMARY KEY, " ^ state ^ ", body BLOB, contract BLOB")
-      [];
     keyed_by_id "call_node"
       ("path INTEGER PRIMARY KEY, " ^ state ^ ", callees BLOB, size_changes BLOB")
       [];

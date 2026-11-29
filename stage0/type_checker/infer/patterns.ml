@@ -103,7 +103,7 @@ and evaluate_pattern_constant context (value : Core.pattern_constant) : space =
         ~default:(Constructed (Opaque_constant path, []))
 
 and evaluate_named_constant context path : space option =
-  match context.lookups.interface.find_constant_value path with
+  match context.lookups.find_constant_value path with
   | Known value -> Some (build_value_space value)
   | Calls_function | Depends_on_itself | Unevaluated -> None
 
@@ -372,8 +372,8 @@ let list_shadowings context (patterns : Core.pattern list) =
       | (first : Core.pattern) :: _ as named ->
           Option.map
             (fun constant -> { name; constant; bindings = named })
-            (Interface.Definition.find_shadowed_constant context.lookups.interface context.module_
-               ~name ~type_:first.type_)
+            (Interface.Definition.find_shadowed_constant context.lookups.interface
+               ~names:context.lookups.names context.module_ ~name ~type_:first.type_)
       | [] -> None)
     names
 
@@ -415,7 +415,7 @@ let witness_limit = 8
 
 let rec names_unevaluated_constant context (written : Core.pattern) =
   let is_unevaluated path =
-    match context.lookups.interface.find_constant_value path with
+    match context.lookups.find_constant_value path with
     | Unevaluated | Depends_on_itself -> true
     | Known _ | Calls_function -> false
   in
@@ -452,13 +452,7 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
             | Some shadowing ->
                 report context
                   (Shadowing_arm
-                     {
-                       arm = arm.origin;
-                       name = shadowing.name;
-                       constant = shadowing.constant;
-                       bindings =
-                         List.map (fun (bound : Core.pattern) -> bound.origin) shadowing.bindings;
-                     })
+                     { arm = arm.origin; name = shadowing.name; constant = shadowing.constant })
             | None -> report context (Unreachable_arm { arm = arm.origin })
             end
           else
@@ -472,17 +466,10 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
                     let before = List.take index alternatives in
                     let prior = if before = [] then !rows else !rows @ [ build_row_with before ] in
                     if not (is_useful context types prior (build_row_with [ alternative ])) then
-                      let origin_of (pattern : Core.pattern) = pattern.origin in
                       report context
                         (Unreachable_alternative
                            {
                              alternative = alternative.origin;
-                             previous =
-                               Option.map origin_of
-                                 (if index > 0 then List.nth_opt alternatives (index - 1) else None);
-                             next =
-                               (if index > 0 then None
-                                else Option.map origin_of (List.nth_opt alternatives 1));
                              is_after_alternatives = before <> [];
                            }))
                   alternatives)
@@ -507,10 +494,8 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
           (Not_covered
              {
                match_ = node.origin;
-               last_arm =
-                 Option.map (fun (last : Core.arm) -> last.origin) (List.nth_opt (List.rev arms) 0);
                witness = build_row context types first;
-               other_witnesses = List.map (build_row context types) others;
+               other_count = List.length others;
                may_have_more = List.length all >= witness_limit;
              })
   end

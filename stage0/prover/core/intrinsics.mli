@@ -1,6 +1,9 @@
 val keeps_potential : Intrinsic.operation -> bool
 val make_buffer_slack : Types.ty -> Logic.term -> Logic.term
-val replace_elements : State.frame -> Types.ty -> Logic.term -> Logic.term
+
+val havoc_modified_parts :
+  State.frame -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option
+
 val find_sequence_element : State.frame -> Types.ty -> Types.ty
 
 val read_sequence_element :

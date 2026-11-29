@@ -1,3 +1,9 @@
+type node_id = int
+type desugaring = Rewrite | For_loop | Quantifier | Try
+type origin = Written of node_id | Desugared of { construct : node_id; desugaring : desugaring }
+
+val locate_origin : origin -> node_id
+
 type span = private { start : int; stop : int }
 
 val make_span : int -> int -> span
@@ -35,7 +41,6 @@ type units = Bytes | Scalar_values | Utf_16_code_units
 val compute_location : units -> t -> int -> int * int
 val compute_offset : units -> t -> line:int -> column:int -> int
 val compute_line_start : t -> int -> int
-val compute_fragment_line_start : string -> int -> int
 val compute_line_end : t -> int -> int
 val starts_line : t -> int -> bool
 

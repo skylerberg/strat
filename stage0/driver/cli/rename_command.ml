@@ -1,11 +1,30 @@
+type edit = { span : Source.span; replacement : string }
+
+let apply_edits text (edits : edit list) =
+  let edits =
+    List.stable_sort
+      (fun (left : edit) (right : edit) -> compare left.span.start right.span.start)
+      edits
+  in
+  let buffer = Buffer.create (String.length text) in
+  let position =
+    List.fold_left
+      (fun position (edit : edit) ->
+        if edit.span.start < position then
+          invalid_arg "Rename_command.apply_edits: overlapping edits";
+        Buffer.add_substring buffer text position (edit.span.start - position);
+        Buffer.add_string buffer edit.replacement;
+        edit.span.stop)
+      0 edits
+  in
+  Buffer.add_substring buffer text position (String.length text - position);
+  Buffer.contents buffer
+
 type target =
   | Definition of { path : Path.t; module_ : Path.module_; owner : string option }
   | Module of Path.module_
 
-type plan = {
-  edits : (Path.file * Source.span Diagnostic.edit list) list;
-  moved : (Path.module_ * Path.module_) option;
-}
+type plan = { edits : (Path.file * edit list) list; moved : (Path.module_ * Path.module_) option }
 
 let has_module snapshot packages (module_ : Path.module_) =
   List.mem module_ (Command_packages.list_modules snapshot packages)
@@ -86,21 +105,23 @@ let parse_module_path package text =
   | { member = Some _; _ } | (exception Outcome.Cannot_run _) -> None
 
 let list_definition_occurrences database (names : Resolve.Names.lookups) (key : Resolve.Names.key) =
-  let source_lookups = Database.make_source_lookups database in
-  match Database.read_resolved database key with
-  | Some resolved ->
-      let ({ file; base } : Resolve.Names.place) = source_lookups.read_place key in
-      let tables =
-        Option.map
-          (fun (checked : Infer.checked) -> checked.tables)
-          (Database.read_checked_body database key)
-      in
-      List.map
-        (fun ({ span; target } : Inspect.References.occurrence) ->
-          (file, Source.Definition_span.to_file ~base span, target))
-        (Inspect.References.list_occurrences ~path:key.path (source_lookups.read_spans key)
-           (names.read_definition key) resolved tables)
-  | None -> []
+  if Path.is_derived_impl key.path || Path.is_derived_method key.path then []
+  else
+    let source_lookups = Database.make_source_lookups database in
+    match Database.read_resolved database key with
+    | Some resolved ->
+        let ({ file; base } : Resolve.Names.place) = source_lookups.read_place key in
+        let tables =
+          Option.map
+            (fun (checked : Infer.checked) -> checked.tables)
+            (Database.read_checked_body database key)
+        in
+        List.map
+          (fun ({ span; target } : Inspect.References.occurrence) ->
+            (file, Source.Definition_span.to_file ~base span, target))
+          (Inspect.References.list_occurrences ~path:key.path (source_lookups.read_spans key)
+             (names.read_definition key) resolved tables)
+    | None -> []
 
 let list_module_occurrences database snapshot packages (module_ : Path.module_) =
   let names = Database.make_name_lookups database in
@@ -124,7 +145,7 @@ let plan_definition database packages path name =
   let edits =
     List.filter_map
       (fun (file, span, target) ->
-        if Inspect.References.is_named_by path target then Some (file, Diagnostic.replace span name)
+        if Inspect.References.is_named_by path target then Some (file, { span; replacement = name })
         else None)
       (List.concat_map
          (list_definition_occurrences database names)
@@ -186,7 +207,7 @@ let plan_module database snapshot packages (old_module : Path.module_) to_ =
         match target with
         | Module { module_ = written; imported } ->
             Option.map
-              (fun replacement -> (file, Diagnostic.replace span replacement))
+              (fun replacement -> (file, { span; replacement }))
               (find_module_replacement ~old_module ~new_module written imported)
         | Definition _ -> None)
       occurrences
@@ -194,7 +215,7 @@ let plan_module database snapshot packages (old_module : Path.module_) to_ =
         (fun (file : Path.file) ->
           List.filter_map
             (fun (module_, span) ->
-              if module_ = old_module then Some (file, Diagnostic.replace span full) else None)
+              if module_ = old_module then Some (file, { span; replacement = full }) else None)
             (Inspect.References.list_uses
                ~resolve_module:
                  (Resolve.Names.resolve_used_module
@@ -211,7 +232,7 @@ let apply_plan database snapshot packages plan =
       let text = Source.text (Database.read_source database file) in
       let text =
         match List.assoc_opt file plan.edits with
-        | Some edits -> Diagnostic.apply_edits text edits
+        | Some edits -> apply_edits text edits
         | None -> text
       in
       (file, compute_moved_file plan file, text))
@@ -244,7 +265,7 @@ let encode_edits snapshot plan =
     (fun (file, edits) ->
       let path = Workspace.locate_file snapshot file in
       List.map
-        (fun (edit : Source.span Diagnostic.edit) ->
+        (fun (edit : edit) ->
           Json.Object
             [
               ("file", Json.String path);

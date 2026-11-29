@@ -47,9 +47,7 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
           (fun (argument : Syntax.argument) ->
             Option.map
               (fun (label : Syntax.name) ->
-                State.make_error_type state
-                  (Label_in_indirect_call
-                     { label = Written label.id; value = Written argument.value.id }))
+                State.make_error_type state (Label_in_indirect_call { label = Written label.id }))
               argument.label)
           arguments
       in
@@ -91,10 +89,10 @@ and check_argument state env value (parameter : Types.parameter_info) =
 and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Language.Mode.t) type_ =
   let inner =
     match value.kind with
-    | Mode (mode, inner)
+    | Mode (_, inner)
       when Option.is_none
              (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-        State.note_mode_keyword state value mode inner;
+        State.note_mode_keyword state value inner;
         inner
     | _ -> value
   in
@@ -357,12 +355,7 @@ and construct state env ?expected ?type_arguments (value : Syntax.expression) ty
     Error
       (State.make_error_type state
          (Unknown_variant
-            {
-              at = Written value.id;
-              type_ = State.normalize_known state type_;
-              variant;
-              candidates = [];
-            }))
+            { at = Written value.id; type_ = State.normalize_known state type_; variant }))
   in
   let fields =
     match variant with

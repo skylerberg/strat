@@ -1,5 +1,7 @@
 val check :
   Interface.Lookups.t ->
+  elaboration:Interface.Lookups.elaboration ->
+  names:Resolve.Names.lookups ->
   Resolve.Names.key ->
   definition:Syntax.definition ->
   resolved:Resolve.resolved ->

@@ -58,7 +58,7 @@ let list_ambiguous_declarations lookups ~base bounds name (kind : Types.associat
 let list_application_diagnostics lookups ~package ~list_bounds applications =
   List.concat_map
     (fun (id, (application : Types.application)) ->
-      let at : Core.origin = Written id in
+      let at : Source.origin = Written id in
       let list_bound_diagnostics = list_bound_diagnostics lookups ~package ~list_bounds ~at in
       match application with
       | Type_application (Named { path; arguments }) ->
@@ -78,7 +78,36 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
               [
                 Catalog.Typing (Ambiguous_associated { at; base; name; associated = kind; traits });
               ]
-          | [] | [ _ ] -> []))
+          | [] | [ _ ] -> [])
+      | Modified_part_application { parameter; root_type; fields = named_fields; is_elements } -> (
+          let fields = List.map snd named_fields in
+          match Definition.find_field_path_type lookups ~package root_type fields with
+          | Ok type_
+            when is_elements
+                 && not
+                      (Types.is_error type_
+                      || Option.is_some (Types.find_sequence_element type_)
+                      || Types.is_builtin Storage type_) ->
+              [ Catalog.Typing (Part_without_elements { at; parameter; fields; type_ }) ]
+          | Ok _ | Error Broken_type -> []
+          | Error (No_fields { type_; prefix }) ->
+              [
+                Catalog.Typing
+                  (Fieldless_part { at; parameter; prefix; fields; type_; has_variants = false });
+              ]
+          | Error (Variant_fields { type_; prefix }) ->
+              [
+                Catalog.Typing
+                  (Fieldless_part { at; parameter; prefix; fields; type_; has_variants = true });
+              ]
+          | Error (Hidden_fields type_) -> [ Catalog.Typing (Opaque_part { at; type_ }) ]
+          | Error (Unknown_field { type_; field }) ->
+              let at : Source.origin =
+                match List.find_opt (fun (_, text) -> text = field) named_fields with
+                | Some (field_id, _) -> Written field_id
+                | None -> at
+              in
+              [ Catalog.Typing (Unknown_part_field { at; type_; field }) ]))
     applications
 
 let check_bounds (state : Checking.state) =
@@ -105,12 +134,12 @@ let list_trait_paths (trait : Types.trait_reference) =
 let find_visibility (state : Checking.state) (path : Path.t) =
   match path with
   | Top { module_; name } -> (
-      match state.lookups.names.find module_ name with
+      match state.elaboration.names.find module_ name with
       | Some entry -> Some entry.visibility
       | None -> None)
   | _ -> None
 
-let check_private_in_public state ~visibility paths (span : Core.origin) =
+let check_private_in_public state ~visibility paths (span : Source.origin) =
   if Resolve.Names.is_public visibility then
     List.iter
       (fun path ->
@@ -127,7 +156,7 @@ let check_method_location (state : Checking.state) (head : Syntax.type_head) =
   in
   match owner with
   | Some (Top { module_ = owner_module; name } as owner) -> (
-      match state.lookups.names.find owner_module name with
+      match state.elaboration.names.find owner_module name with
       | Some { kind = Type; visibility; _ } ->
           if owner_module.package <> state.key.module_.package then
             Checking.report state
@@ -167,7 +196,7 @@ let check_real_implementations (state : Checking.state) (resolved : Resolve.reso
                     (No_real_implementation
                        {
                          at = Written capability.id;
-                         written = Catalog.cover_path written.path;
+                         written = Resolve.Names.cover_path written.path;
                          recipient;
                        })
               | None -> ())
@@ -176,7 +205,7 @@ let check_real_implementations (state : Checking.state) (resolved : Resolve.reso
     uses
 
 let check_main state resolved (clauses : Syntax.clause list) (signature : Types.signature)
-    (span : Core.origin) =
+    (span : Source.origin) =
   let list_of_strings =
     match signature.parameters with
     | [
@@ -204,19 +233,6 @@ let check_main state resolved (clauses : Syntax.clause list) (signature : Types.
          | Uses uses -> List.map (fun (use : Syntax.capability_use) -> use.capability) uses
          | _ -> [])
        clauses)
-
-let find_siblings ~(clause : Syntax.type_clause) (elements : Syntax.id list) (removed : Syntax.id) :
-    Core.origin Catalog.siblings =
-  let rec find_neighbors previous = function
-    | element :: next :: _ when element = removed -> (previous, Some next)
-    | [ element ] when element = removed -> (previous, None)
-    | element :: rest -> find_neighbors (Some element) rest
-    | [] -> Compiler_bug.raise_bug ~stage:"Interface" "the removed element is not in its list"
-  in
-  match find_neighbors None elements with
-  | _, Some next -> Next { covering = [ Written next ] }
-  | Some previous, None -> Previous { covering = [ Written previous ] }
-  | None, None -> Alone { clause = Written clause.id; is_only_clause = false }
 
 let check_duplicates state member_kind (names : Syntax.name list) =
   ignore
@@ -257,25 +273,15 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
   in
   let entries = Definition.list_derives_entries resolved clauses in
   List.iteri
-    (fun index ((clause : Syntax.type_clause), (written : Syntax.path_type), trait) ->
-      let shown = Catalog.cover_path written.path in
-      let entry : Core.origin Catalog.range = { covering = [ Written written.id ] } in
-      let siblings () =
-        find_siblings ~clause
-          (match clause.kind with
-          | Derives traits -> List.map (fun (trait : Syntax.path_type) -> trait.id) traits
-          | Type_invariant _ | Potential _ -> [])
-          written.id
-      in
+    (fun index (_, (written : Syntax.path_type), trait) ->
+      let shown = Resolve.Names.cover_path written.path in
       let is_repeated =
         List.exists
           (fun (_, _, earlier) -> Path.equal earlier trait)
           (List.filteri (fun earlier _ -> earlier < index) entries)
       in
       if is_repeated then
-        Checking.report state
-          (Repeated_derive
-             { at = Written written.id; written = shown; entry; siblings = siblings () })
+        Checking.report state (Repeated_derive { at = Written written.id; written = shown })
       else if
         not
           (Resolve.Names.is_derivable trait || Well_known.is Copyable trait
@@ -283,9 +289,7 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
       then Checking.report state (Not_derivable { at = Written written.id; written = shown })
       else if Well_known.is Copyable trait || Well_known.is Plain trait then
         begin if not interface.opaque then
-          Checking.report state
-            (Derives_inferred
-               { at = Written written.id; written = shown; entry; siblings = siblings () })
+          Checking.report state (Derives_inferred { at = Written written.id; written = shown })
         else
           let self : Types.ty =
             Named
@@ -338,9 +342,10 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
 
 let check_trait_cycle (state : Checking.state) (requires : Syntax.path_type list) =
   let is_required_by required =
-    List.exists (Path.equal state.key.path) (Elaborator.list_trait_closure state.lookups required)
+    List.exists (Path.equal state.key.path)
+      (Elaborator.list_trait_closure state.elaboration required)
   in
-  match state.lookups.find_trait_header state.key.path with
+  match state.elaboration.find_trait_header state.key.path with
   | Some header when List.exists is_required_by header.required -> (
       match requires with
       | first :: _ -> Checking.report state (Trait_cycle { at = Written first.id })
@@ -403,19 +408,16 @@ let name_signature_declaring_traits lookups (signature : Types.signature) =
 let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_body
     (written : Types.signature) ~(trait_path : Path.t) (trait : Types.trait_interface) =
   let name = Resolve.Names.extract_signature_name signature in
-  let receiver = Resolve.Names.classify_receiver signature.parameters in
   match
     List.find_opt
-      (fun (restated : Types.restated_method) ->
-        restated.restated_name = name.text && restated.restated_receiver = receiver)
+      (fun (restated : Types.restated_method) -> restated.restated_name = name.text)
       trait.restated
   with
   | None -> ()
   | Some restated ->
       let declared_by = restated.declared_by in
       let original =
-        Definition.read_method_signature state.lookups ~owner:restated.declared_by
-          { method_name = name.text; method_receiver = receiver; provided = false }
+        Definition.read_method_signature state.lookups ~owner:restated.declared_by ~name:name.text
       in
       let is_added (clause : Syntax.clause) =
         match clause.kind with Ensures _ | Cost _ -> true | _ -> false
@@ -442,7 +444,7 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
           (Restated_body { at = Written name.id; name = name.text; declared_by })
       else if not (List.exists is_added signature.clauses) then
         Checking.report state
-          (Redeclared_method { at = Written name.id; declared_by; name = name.text; receiver })
+          (Redeclared_method { at = Written name.id; declared_by; name = name.text })
       else
         let self = Types.Parameter (Types.make_self_parameter trait_path) in
         let substitution =
@@ -484,15 +486,8 @@ let check_defaults_without_body (state : Checking.state) (signature : Syntax.sig
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { type_; default = Some default; _ } ->
-          Checking.report state
-            (Default_without_body
-               {
-                 at = Written default.id;
-                 type_ = Written type_.id;
-                 default = Written default.id;
-                 name = name.text;
-               })
+      | Named_parameter { default = Some default; _ } ->
+          Checking.report state (Default_without_body { at = Written default.id; name = name.text })
       | Named_parameter { default = None; _ } | Self_parameter _ | Parameter_error -> ())
     signature.parameters
 
@@ -517,7 +512,7 @@ let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)
                        (Types.Parameter of_impl.generic)
                        (Types.substitute_trait renaming bound))
                 then
-                  let span : Core.origin =
+                  let span : Source.origin =
                     match List.nth_opt written.generics index with
                     | Some (generic : Syntax.generic_parameter) -> Written generic.id
                     | None -> Written written.id
@@ -529,97 +524,26 @@ let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)
       (List.combine generics impl.impl_generics)
   end
 
-let check_modifies (state : Checking.state) (written : Syntax.signature)
-    (signature : Types.signature) =
-  let package = Path.locate_package state.key.path in
-  let check_entry (value : Syntax.expression) =
-    match Elaborator.split_part value with
-    | None -> ()
-    | Some (parameter, names, is_elements) -> (
-        let fields = List.map (fun (name : Syntax.name) -> name.text) names in
-        match Types.find_parameter_position signature parameter with
-        | Some position
-          when List.mem { Types.position; field_path = fields; is_elements } signature.modifies -> (
-            match
-              Definition.find_field_path_type state.lookups ~package
-                (Types.read_parameter_at signature position).type_ fields
-            with
-            | Ok type_
-              when is_elements
-                   && not
-                        (Types.is_error type_
-                        || Option.is_some (Types.find_sequence_element type_)
-                        || Types.is_builtin Storage type_) ->
-                Checking.report state
-                  (Part_without_elements { at = Written value.id; parameter; fields; type_ })
-            | Ok _ | Error Broken_type -> ()
-            | Error (No_fields { type_; prefix }) ->
-                Checking.report state
-                  (Fieldless_part
-                     {
-                       at = Written value.id;
-                       parameter;
-                       prefix;
-                       fields;
-                       type_;
-                       has_variants = false;
-                     })
-            | Error (Variant_fields { type_; prefix }) ->
-                Checking.report state
-                  (Fieldless_part
-                     {
-                       at = Written value.id;
-                       parameter;
-                       prefix;
-                       fields;
-                       type_;
-                       has_variants = true;
-                     })
-            | Error (Hidden_fields type_) ->
-                Checking.report state (Opaque_part { at = Written value.id; type_ })
-            | Error (Unknown_field { type_; field; candidates }) ->
-                let at : Core.origin =
-                  match List.find_opt (fun (name : Syntax.name) -> name.text = field) names with
-                  | Some name -> Written name.id
-                  | None -> Written value.id
-                in
-                Checking.report state (Unknown_part_field { at; type_; field; candidates }))
-        | Some _ | None -> ())
-  in
-  List.iter
-    (fun (clause : Syntax.clause) ->
-      match clause.kind with
-      | Modifies entries -> List.iter check_entry entries
-      | Uses _ | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error -> ())
-    written.clauses
-
 let check (state : Checking.state) =
   let lookups = state.lookups in
+  let elaboration = state.elaboration in
   let definition = state.definition in
-  let visibility = (lookups.names.read_declaration state.key).visibility in
-  let is_broken part = Resolve.Names.is_broken lookups.names state.key part in
+  let visibility = (elaboration.names.read_declaration state.key).visibility in
+  let is_broken part = Resolve.Names.is_broken elaboration.names state.key part in
   check_bounds state;
-  let resolved = lookups.read_resolved Interface state.key in
-  (match (definition.kind, state.elaborated.interface) with
-  | (Function { signature; _ } | Method_declaration signature), Function_interface written
-    when not (is_broken Header) ->
-      check_modifies state signature written
-  | _ -> ());
+  let resolved = elaboration.read_resolved Interface state.key in
   if not (is_broken Header) then
-    match (lookups.names.find_container state.key, definition.kind, state.elaborated.interface) with
+    match (lookups.find_container state.key, definition.kind, state.elaborated.interface) with
     | ( Some container,
         (Function { signature; _ } | Method_declaration signature),
         Function_interface written ) -> (
         let name = Resolve.Names.extract_signature_name signature in
-        match (lookups.names.read_definition container, lookups.read_interface container) with
+        match (elaboration.names.read_definition container, lookups.read_interface container) with
         | { kind = Trait _; _ }, Trait_interface trait ->
             let has_body = match definition.kind with Function _ -> true | _ -> false in
             let is_restated =
               List.exists
-                (fun (restated : Types.restated_method) ->
-                  restated.restated_name = name.text
-                  && restated.restated_receiver
-                     = Resolve.Names.classify_receiver signature.parameters)
+                (fun (restated : Types.restated_method) -> restated.restated_name = name.text)
                 trait.restated
             in
             if not (has_body || is_restated) then check_defaults_without_body state signature;
@@ -627,9 +551,7 @@ let check (state : Checking.state) =
             check_private_in_public state ~visibility (list_signature_paths written)
               (Written name.id)
         | { kind = Impl _; _ }, Impl_interface impl ->
-            Impl_checks.check_impl_method state name
-              (Resolve.Names.classify_receiver signature.parameters)
-              written impl
+            Impl_checks.check_impl_method state name written impl
         | _ -> ())
     | Some _, _, _ -> ()
     | None, Function { signature; _ }, Function_interface elaborated ->
@@ -638,19 +560,19 @@ let check (state : Checking.state) =
         | Plain_name name ->
             if Path.is_entry_point state.key.path then
               check_main state resolved signature.clauses elaborated (Written name.id));
-        let span : Core.origin =
+        let span : Source.origin =
           match signature.name with Plain_name name | Member_name (_, name) -> Written name.id
         in
         check_private_in_public state ~visibility (list_signature_paths elaborated) span
     | None, Law_proof { law; type_; _ }, Law_proof_interface { generics; trait; for_type; _ } -> (
-        (match lookups.find_trait_header trait.trait with
+        (match elaboration.find_trait_header trait.trait with
         | Some header when not (List.mem law.text header.laws) ->
             Checking.report state (Unknown_law { at = Written law.id; trait; law = law.text })
         | _ -> ());
         let arity_matches =
           match for_type with
           | Types.Named { path; _ } -> (
-              match Resolve.Names.find_generics lookups.names path with
+              match Resolve.Names.find_generics elaboration.names path with
               | Some expected -> List.length expected = List.length generics
               | None -> true)
           | _ -> true
@@ -701,13 +623,14 @@ let check (state : Checking.state) =
         check_real_implementations state resolved ~recipient:Catalog.Typing.Test uses
     | None, _, _ -> ()
 
-let list_diagnostics (lookups : Lookups.t) key =
+let list_diagnostics (elaboration : Lookups.elaboration) key =
   let state =
     {
-      Checking.lookups;
+      Checking.lookups = elaboration.interface;
+      elaboration;
       key;
-      definition = lookups.names.read_definition key;
-      elaborated = lookups.read_elaborated_interface key;
+      definition = elaboration.names.read_definition key;
+      elaborated = elaboration.read_elaborated_interface key;
       diagnostics = ref [];
     }
   in

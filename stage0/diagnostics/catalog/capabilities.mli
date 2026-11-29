@@ -1,5 +1,5 @@
 type subject =
-  | Call of Core.origin
+  | Call of Source.origin
   | Unmeasured_loop
   | Conditionally_measured_loop of Types.condition
   | Failing_operation
@@ -38,43 +38,43 @@ type granted =
 
 type t =
   | Not_granted of {
-      at : Core.origin;
+      at : Source.origin;
       granted : granted;
       package : Path.package;
       capability : Path.t;
     }
   | Lambda_uses of {
-      lambda : Core.origin;
+      lambda : Source.origin;
       capability : Types.capability;
-      use : (Core.origin * subject) option;
+      use : (Source.origin * subject) option;
     }
   | Must_terminate of {
-      at : Core.origin;
+      at : Source.origin;
       subject : subject;
       restriction : restriction;
       alternative : alternative option;
     }
   | Not_in_restriction of {
-      at : Core.origin;
+      at : Source.origin;
       subject : subject;
       capability : Types.capability;
       restriction : restriction;
       allowed : Types.capability list;
     }
   | Not_available of {
-      at : Core.origin;
+      at : Source.origin;
       subject : subject;
       capability : Types.capability;
       declaration : declaration option;
       can_provide : bool;
       alternative : alternative option;
     }
-  | Not_an_implementation of { implementation : Core.origin; type_ : Types.ty }
-  | Provide_missing_mut of { implementation : Core.origin }
-  | Provide_needless_mut of { implementation : Core.origin; place : Core.origin }
-  | Monitor_needs_tasks of { implementation : Core.origin; type_ : Types.ty }
+  | Not_an_implementation of { implementation : Source.origin; type_ : Types.ty }
+  | Provide_missing_mut of { implementation : Source.origin }
+  | Provide_needless_mut of { implementation : Source.origin }
+  | Monitor_needs_tasks of { implementation : Source.origin; type_ : Types.ty }
   | Callback_may_deadlock of {
-      implementation : Core.origin;
+      implementation : Source.origin;
       capability : Path.t;
       method_name : string;
       parameter : string;

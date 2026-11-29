@@ -38,18 +38,15 @@ let rec find_immutable state (env : State.env) (value : Syntax.expression) : imm
       | None -> Some Not_a_place)
   | _ -> Some Not_a_place
 
-let is_mutable state env value = Option.is_none (find_immutable state env value)
-
 let use_mutable_index (state : State.state) ~(report_with : mutation option)
     (value : Syntax.expression) =
   match Tables.find_call state.tables value.id with
   | Some
-      ({ callee = Trait_method ({ trait; name; receiver; self_type; _ } as method_); arguments; _ }
-       as call)
-    when Well_known.is_method Index_at (Method { owner = trait.trait; name; receiver }) -> (
-      let index_mut_at = Well_known.locate_method Index_mut_at in
+      ({ callee = Trait_method ({ trait; name; self_type; _ } as method_); arguments; _ } as call)
+    when Well_known.is_method Index_at (Method { owner = trait.trait; name }) -> (
+      let index_mut_at_mut = Well_known.locate_method Index_mut_at_mut in
       let index_mut =
-        Types.make_trait_reference ~arguments:[] (Well_known.make_path index_mut_at.owner)
+        Types.make_trait_reference ~arguments:[] (Well_known.make_path index_mut_at_mut.owner)
       in
       match State.find_evidence state self_type index_mut with
       | Some _ ->
@@ -58,13 +55,7 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
                {
                  call with
                  callee =
-                   Trait_method
-                     {
-                       method_ with
-                       trait = index_mut;
-                       name = index_mut_at.name;
-                       receiver = index_mut_at.receiver;
-                     };
+                   Trait_method { method_ with trait = index_mut; name = index_mut_at_mut.name };
                  arguments =
                    List.map
                      (fun (argument : Tables.argument) ->
@@ -188,9 +179,8 @@ let find_lent_field_mode (state : State.state) (value : Syntax.expression) type_
 let check_mode state env (value : Syntax.expression) ~recipient (mode : Language.Mode.t) type_ =
   match (mode, classify_argument state value) with
   | Read, (Place | Temporary | Lent _) -> ()
-  | Read, With_mode (_, inner) ->
-      State.report state
-        (Mode_on_read_argument { at = Written value.id; inner = Written inner.id; recipient })
+  | Read, With_mode _ ->
+      State.report state (Mode_on_read_argument { at = Written value.id; recipient })
   | Mut, With_mode (Mut, inner) -> mutate state env ~by:Passed_mut inner
   | Mut, Place -> State.report state (Missing_mut_argument { at = Written value.id; recipient })
   | Mut, Lent Mut -> mutate state env ~by:Passed_mut value
@@ -198,15 +188,14 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
       State.report state (Lent_read_only_argument { at = Written value.id; recipient })
   | Mut, (Temporary | With_mode (Own, _)) ->
       State.report state (Temporary_passed_mut { at = Written value.id; recipient })
-  | Own, With_mode (Own, inner) ->
-      State.check_when_final state (fun () ->
-          let final_type = State.finalize_type state type_ in
-          if
-            State.decide_property state Interface.Properties.Plain final_type
-            = Interface.Properties.Holds
-          then
-            State.report state
-              (Redundant_own { at = Written value.id; inner = Written inner.id; type_ = final_type }))
+  | Own, With_mode (Own, _) ->
+      if not (Path.is_derived_method state.key.path) then
+        State.check_when_final state (fun () ->
+            let final_type = State.finalize_type state type_ in
+            if
+              State.decide_property state Interface.Properties.Plain final_type
+              = Interface.Properties.Holds
+            then State.report state (Redundant_own { at = Written value.id; type_ = final_type }))
   | Own, (Temporary | Lent _) -> ()
   | Own, Place when Hashtbl.find_opt state.yielded value.id = Some Mut ->
       note_place_without_keyword state env value ~needs:Mut

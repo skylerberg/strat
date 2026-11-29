@@ -72,9 +72,12 @@ and parse_constant_end cursor start : Syntax.range_end =
     | Lower _ when modules = [] -> Cursor.fail cursor range_bound
     | Lower _ ->
         Syntax.End_constant
-          (Module_constant { modules; last = Atoms.make_name cursor (Cursor.take cursor) })
+          (Module_constant
+             { modules; last = Atoms.make_name cursor (Cursor.take cursor); resolved = None })
     | Upper _ ->
-        let path = { Syntax.modules; last = Atoms.make_name cursor (Cursor.take cursor) } in
+        let path =
+          { Syntax.modules; last = Atoms.make_name cursor (Cursor.take cursor); resolved = None }
+        in
         Cursor.expect_punctuation cursor Dot;
         End_constant (Type_constant (path, Atoms.lower_name cursor Constant_name))
     | _ -> Cursor.fail cursor Constant
@@ -104,11 +107,14 @@ and parse_name_pattern cursor start =
       make_pattern_node cursor start (Binding (Atoms.make_name cursor (Cursor.take cursor)))
   | Lower _, _ ->
       let constant =
-        Syntax.Module_constant { modules; last = Atoms.make_name cursor (Cursor.take cursor) }
+        Syntax.Module_constant
+          { modules; last = Atoms.make_name cursor (Cursor.take cursor); resolved = None }
       in
       parse_range_or_single cursor start (End_constant constant) (Qualified_constant constant)
   | Upper _, _ ->
-      let path = { Syntax.modules; last = Atoms.make_name cursor (Cursor.take cursor) } in
+      let path =
+        { Syntax.modules; last = Atoms.make_name cursor (Cursor.take cursor); resolved = None }
+      in
       parse_variant_or_constant cursor start (parse_unqualified_variant cursor start path)
   | String ({ tag = Some _; _ } as literal), _ ->
       let literal = Syntax.Literal_string (parse_string_literal cursor ~start ~modules literal) in
@@ -129,7 +135,7 @@ and parse_unqualified_variant cursor start (path : Syntax.path) =
   | Some ({ kind = Upper _; _ } as variant) ->
       let variant = Atoms.make_name cursor variant in
       Habits.report_qualified_variant cursor ~qualifier_start ~variant;
-      { modules = []; last = variant }
+      { modules = []; last = variant; resolved = None }
   | _ when path.modules <> [] && not (Cursor.is_punctuation cursor Dot) ->
       Habits.report_qualified_variant cursor ~qualifier_start ~variant:path.last;
       { path with modules = [] }

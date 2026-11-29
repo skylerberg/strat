@@ -56,7 +56,7 @@ type candidate = {
 let list_runnable database =
   let mir = Database.For_testing.make_mir_lookups database in
   let interface = Database.make_interface_lookups database in
-  let lookups = Database.For_testing.make_proof_lookups database in
+  let names = Database.make_name_lookups database in
   List.filter_map
     (fun (declaration : Resolve.Names.declaration) ->
       let key = declaration.key in
@@ -84,7 +84,7 @@ let list_runnable database =
                     ((Database.make_source_lookups database).read_text key)
                     (Source.Definition_span.locate
                        ((Database.make_source_lookups database).read_spans key)
-                       (Core_walk.locate_origin requirement.clause.origin))
+                       (Source.locate_origin requirement.clause.origin))
                 ^ ")")
               requires
           in
@@ -103,7 +103,7 @@ let list_runnable database =
                 }
           | _ -> None)
       | _ -> None)
-    (lookups.interface.names.list_declarations example)
+    (names.list_declarations example)
 
 let is_proven (source : Resolve.Names.source) key states =
   let base = (source.read_place key).base and text = source.read_text key in

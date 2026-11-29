@@ -1,6 +1,6 @@
 type t =
   | Code of { path : Path.t; instantiation : Ground.instantiation; assumed : Path.t list }
-  | Constant of { path : Path.t; arguments : (Types.parameter * Ground.argument) list }
+  | Constant of { path : Path.t; arguments : (Path.parameter * Ground.argument) list }
   | Drop of Ground.ty
   | Copy of Ground.ty
   | Debug of Ground.ty
@@ -26,12 +26,7 @@ and table =
   | Impl_table of { impl : Path.t; type_arguments : Ground.argument list }
   | Locked_table of Path.t
 
-and impl_method = {
-  impl : Path.t;
-  name : string;
-  receiver : Path.receiver;
-  type_arguments : Ground.argument list;
-}
+and impl_method = { impl : Path.t; name : string; type_arguments : Ground.argument list }
 
 val make_method_path : impl_method -> Path.t
 val find_definition : t -> Path.t option

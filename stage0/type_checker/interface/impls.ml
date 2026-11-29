@@ -17,7 +17,7 @@ let read_declaring_capability_trait lookups ~base (trait : Types.trait_reference
 let find_head = function Types.Named { path; _ } -> Some path | _ -> None
 
 let list_impls_for_type (lookups : Lookups.t) (type_ : Path.t) package =
-  lookups.names.list_impls_of_type package type_
+  lookups.list_impls_of_type package type_
 
 let list_impls_of_trait_for_type lookups ~trait ~type_ package =
   List.filter_map
@@ -25,7 +25,7 @@ let list_impls_of_trait_for_type lookups ~trait ~type_ package =
     (list_impls_for_type lookups type_ package)
 
 let list_impls_of_trait (lookups : Lookups.t) ~trait package =
-  List.sort_uniq Path.compare (lookups.names.list_impls_of_trait package trait)
+  List.sort_uniq Path.compare (lookups.list_impls_of_trait package trait)
 
 let derived_generics (generics : Types.generic list) (trait_reference : Types.trait_reference) =
   List.map
@@ -34,33 +34,6 @@ let derived_generics (generics : Types.generic list) (trait_reference : Types.tr
       | Type_generic bounds -> { generic with kind = Type_generic (bounds @ [ trait_reference ]) }
       | Value_generic -> generic)
     generics
-
-let derive_interface lookups ~type_ ~trait =
-  match
-    (Definition.find_type_interface lookups type_, Definition.find_trait_interface lookups trait)
-  with
-  | Some type_interface, Some trait_interface ->
-      let trait_reference : Types.trait_reference =
-        { trait; trait_arguments = []; associated = [] }
-      in
-      let impl_generics = derived_generics type_interface.type_generics trait_reference in
-      let for_type =
-        Types.Named
-          { path = type_; arguments = Types.list_generic_arguments type_interface.type_generics }
-      in
-      Some
-        {
-          Types.impl_generics;
-          implements = trait_reference;
-          for_type;
-          impl_uses = Types.no_capabilities;
-          capability_sets = [];
-          impl_methods =
-            List.map
-              (fun (method_ : Types.trait_method) -> (method_.method_name, method_.method_receiver))
-              trait_interface.methods;
-        }
-  | _ -> None
 
 type implementation = {
   impl : Types.impl_interface;
@@ -88,28 +61,23 @@ type implemented_method = {
   declaration : Path.t;
 }
 
-let find_method_implemented_by (implementation : implementation) ~name ~receiver =
+let find_method_implemented_by (implementation : implementation) ~name =
   Option.map
     (fun (declared : Types.trait_method) ->
       {
         implementation;
         declared;
         declaration =
-          Method
-            {
-              owner = implementation.impl.implements.trait;
-              name = declared.method_name;
-              receiver = declared.method_receiver;
-            };
+          Method { owner = implementation.impl.implements.trait; name = declared.method_name };
       })
-    (Definition.find_method_of_trait implementation.trait ~name ~receiver)
+    (Definition.find_method_of_trait implementation.trait ~name)
 
 let find_implemented_method lookups (path : Path.t) =
   match path with
-  | Method { owner = (Impl _ | Derived _) as owner; name; receiver } ->
-      Option.bind (find_implementation lookups owner) (find_method_implemented_by ~name ~receiver)
-  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
+  | Method { owner = Impl _ as owner; name } ->
+      Option.bind (find_implementation lookups owner) (find_method_implemented_by ~name)
+  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
+    ->
       None
 
 let is_open_value = function
@@ -176,7 +144,7 @@ type added_clauses = {
 
 let list_added_clauses lookups (path : Path.t) =
   match path with
-  | Method { owner = Impl { module_; for_type = head; _ } as owner; name; receiver } -> (
+  | Method { owner = Impl { module_; for_type = head; _ } as owner; name } -> (
       match Definition.find_impl_interface lookups owner with
       | None -> []
       | Some implementing ->
@@ -184,7 +152,6 @@ let list_added_clauses lookups (path : Path.t) =
             List.exists
               (fun (restated : Types.restated_method) ->
                 restated.restated_name = name
-                && restated.restated_receiver = receiver
                 &&
                 match
                   find_trait_restated_by lookups ~self:implementing.for_type reference restated
@@ -214,7 +181,7 @@ let list_added_clauses lookups (path : Path.t) =
                       if adds_to_this_method trait reference then
                         Some
                           {
-                            restating_method = Method { owner = restating_trait; name; receiver };
+                            restating_method = Method { owner = restating_trait; name };
                             substitution =
                               Types.make_trait_substitution trait.trait_generics
                                 ~self:implementing.for_type reference;
@@ -237,8 +204,8 @@ let list_added_clauses lookups (path : Path.t) =
                       else None)
               | _ -> None)
             (list_impls_for_type lookups head module_.package))
-  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
+  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
+    ->
       []
 
 type solution = Evidence of Types.evidence | Built_in | Accepted of Types.ty
@@ -306,7 +273,7 @@ let list_impl_bounds lookups (impl : Types.impl_interface) ~(list_bounds : bound
 
 let read_trait_signature lookups (implemented : implemented_method) =
   Definition.read_method_signature lookups ~owner:implemented.implementation.impl.implements.trait
-    implemented.declared
+    ~name:implemented.declared.method_name
 
 let rename_as_written (declared : Types.signature) (written : Types.signature) =
   let capability_renaming =
@@ -392,22 +359,21 @@ let check_recursion_depth ~depth type_ trait =
          (Recursion_limit
             { limit = Properties.recursion_limit; recursion = Evidence { type_; trait } }))
 
-let inherits_method (trait : Types.trait_interface) (impl : Types.impl_interface)
-    (declared : Types.trait_method) =
-  declared.provided && Option.is_none (Types.find_implementing_receiver trait impl declared)
+let inherits_method (impl : Types.impl_interface) (declared : Types.trait_method) =
+  declared.provided && not (List.mem declared.method_name impl.impl_methods)
 
 type method_code =
   | Method_of_impl of { impl : Path.t; substitution : Types.substitution }
   | Declaration_for_view
 
-let locate_method lookups (evidence : Types.evidence) ~name ~receiver =
+let locate_method lookups (evidence : Types.evidence) ~name =
   match evidence with
   | Impl { impl; substitution } -> Some (Method_of_impl { impl; substitution })
   | Derived_for_view { viewed; substitution } -> (
       let viewed_impl = Definition.read_impl_interface lookups viewed in
       let trait = Definition.read_trait_interface lookups viewed_impl.implements.trait in
-      match Definition.find_method_of_trait trait ~name ~receiver with
-      | Some declared when inherits_method trait viewed_impl declared -> Some Declaration_for_view
+      match Definition.find_method_of_trait trait ~name with
+      | Some declared when inherits_method viewed_impl declared -> Some Declaration_for_view
       | Some _ -> Some (Method_of_impl { impl = viewed; substitution })
       | None ->
           raise_bug "`%s` declares no method `%s`" (Path.show viewed_impl.implements.trait) name)
@@ -525,7 +491,7 @@ and derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~(view 
           List.for_all
             (function
               | Provides declared ->
-                  inherits_method trait viewed_impl declared
+                  inherits_method viewed_impl declared
                   || forwards_to_viewed_method lookups trait viewed_impl declared
               | Bounds_associated_type { chosen; bound; _ } -> implements chosen bound
               | Requires required -> implements view required)
@@ -536,7 +502,8 @@ and derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~(view 
 and forwards_to_viewed_method lookups (trait : Types.trait_interface)
     (viewed_impl : Types.impl_interface) (declared : Types.trait_method) =
   let declared_signature =
-    Definition.read_method_signature lookups ~owner:viewed_impl.implements.trait declared
+    Definition.read_method_signature lookups ~owner:viewed_impl.implements.trait
+      ~name:declared.method_name
   in
   let list_bounds =
     Properties.Bounds.close lookups
@@ -892,15 +859,13 @@ and combine_modifies ~(declared : Types.signature option) ~(stated : Types.signa
 and read_signature lookups (path : Path.t) =
   let ( let* ) = Option.bind in
   match path with
-  | Method { owner = (Impl _ | Derived _) as owner; name; receiver } ->
+  | Method { owner = Impl _ as owner; name } ->
       let* impl = Definition.find_impl_interface lookups owner in
       let written = Definition.find_declared_signature lookups path in
       let declared =
         Option.map
           (make_expected_signature lookups ?written)
-          (Option.bind
-             (find_implementation_of lookups impl)
-             (find_method_implemented_by ~name ~receiver))
+          (Option.bind (find_implementation_of lookups impl) (find_method_implemented_by ~name))
       in
       let* stated = if Option.is_some written then written else declared in
       let signature =
@@ -926,8 +891,8 @@ and read_signature lookups (path : Path.t) =
             | Some declared -> List.sort_uniq compare (signature.costs @ declared.costs)
             | None -> signature.costs);
         }
-  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
+  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
+    ->
       Definition.find_declared_signature lookups path
 
 module Conformance = struct
@@ -954,9 +919,9 @@ let resolve_evidence lookups substitution ~self_type ~trait (evidence : Types.ev
 
 let read_scope (lookups : Lookups.t) (key : Resolve.Names.key) :
     Environment.known_bounds Environment.scope =
-  let scope = (lookups.read_elaborated_interface key).scope in
+  let scope = lookups.read_scope key in
   match key.path with
-  | Method { owner = Impl _ | Derived _; _ } -> (
+  | Method { owner = Impl _; _ } -> (
       match read_signature lookups key.path with
       | None -> scope
       | Some signature ->
@@ -978,8 +943,8 @@ let read_scope (lookups : Lookups.t) (key : Resolve.Names.key) :
                     | Some { kind = Value_generic; _ } | None -> known ))
                 scope.bounds;
           })
-  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
+  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
+    ->
       scope
 
 type declaring_clause = Catalog.Capabilities.declaring_clause =
@@ -1015,7 +980,7 @@ let names_capability_set (impl : Types.impl_interface) name (own : Types.signatu
 let find_capability_declaration lookups (path : Path.t) (capability : Types.capability) =
   let ( let* ) = Option.bind in
   match path with
-  | Method { owner = Impl _ | Derived _; name; _ } ->
+  | Method { owner = Impl _; name } ->
       let* implemented = find_implemented_method lookups path in
       let impl = implemented.implementation.impl in
       if implemented.implementation.trait.is_capability then Some (Declared_by Impl_uses)
@@ -1045,7 +1010,7 @@ let find_capability_declaration lookups (path : Path.t) (capability : Types.capa
                    })
           | None -> Fixed_by_trait { trait = impl.implements; method_name = name })
   | Top _ | Method _ | Test _ -> Some (Declared_by Own_uses)
-  | Member_constant _ | Default _ | Impl _ | Derived _ | Law_proof _ | Unresolved _ ->
+  | Member_constant _ | Default _ | Impl _ | Law_proof _ | Unresolved _ ->
       raise_bug "%s declares no capabilities" (Path.show path)
 
 let decide_property property lookups ~list_bounds type_ =

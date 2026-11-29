@@ -29,6 +29,7 @@ type lowered_lookups = {
   read_source : Path.file -> Source.t;
   source : Resolve.Names.source;
   interface : Interface.Lookups.t;
+  find_type_name_offset : Path.t -> int option;
   find_lowered : Lowered.Item.t -> (lowered, unbuildable) result option;
   find_evaluation : Lowered.Item.t -> evaluation option;
   record_evaluation : Lowered.Item.t -> evaluation -> unit;

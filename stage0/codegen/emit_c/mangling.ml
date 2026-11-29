@@ -17,27 +17,20 @@ let mangle_text value =
          | character -> Printf.sprintf "_C%02X_" (Char.code character))
        (List.of_seq (String.to_seq value)))
 
-let mangle_receiver : Path.receiver -> string = function
-  | Static -> render_marker "Static"
-  | Instance Read -> ""
-  | Instance Mut -> render_marker "Mut"
-  | Instance Own -> render_marker "Own"
-
 let rec mangle_path : Path.t -> string = function
   | Top { module_; name } -> mangle_module_path module_ ^ "__" ^ name
-  | Method { owner; name; receiver = method_receiver } ->
-      mangle_path owner ^ "_" ^ name ^ mangle_receiver method_receiver
+  | Method { owner; name } -> mangle_path owner ^ "_" ^ name
   | Member_constant { owner; name } -> mangle_path owner ^ render_marker "Member" ^ name
   | Default { owner; variant; name } ->
       mangle_path owner
       ^ (match variant with Some variant -> render_marker "Variant" ^ variant | None -> "")
       ^ render_marker "Default" ^ name
-  | Impl { module_; trait; for_type } ->
+  | Impl { trait; for_type; is_derived = true; _ } ->
+      render_marker "Derived" ^ mangle_reference trait ^ render_marker "For" ^ mangle_path for_type
+      ^ render_marker "End"
+  | Impl { module_; trait; for_type; is_derived = false } ->
       mangle_module_path module_ ^ render_marker "Impl" ^ mangle_reference trait
       ^ render_marker "For" ^ mangle_path for_type ^ render_marker "End"
-  | Derived { type_; trait } ->
-      render_marker "Derived" ^ mangle_path trait ^ render_marker "For" ^ mangle_path type_
-      ^ render_marker "End"
   | Test { module_; name } ->
       mangle_module_path module_ ^ render_marker "Test" ^ mangle_text name ^ render_marker "End"
   | Law_proof { module_; trait; law; for_type } ->

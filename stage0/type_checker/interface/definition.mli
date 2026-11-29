@@ -9,7 +9,7 @@ type field_path_error =
   | No_fields of { type_ : Types.ty; prefix : string list }
   | Variant_fields of { type_ : Types.ty; prefix : string list }
   | Hidden_fields of Types.ty
-  | Unknown_field of { type_ : Types.ty; field : string; candidates : string list }
+  | Unknown_field of { type_ : Types.ty; field : string }
 
 val find_field_path_type :
   Lookups.t ->
@@ -18,7 +18,7 @@ val find_field_path_type :
   string list ->
   (Types.ty, field_path_error) result
 
-val read_method_signature : Lookups.t -> owner:Path.t -> Types.trait_method -> Types.signature
+val read_method_signature : Lookups.t -> owner:Path.t -> name:string -> Types.signature
 val find_trait_interface : Lookups.t -> Path.t -> Types.trait_interface option
 val read_trait_interface : Lookups.t -> Path.t -> Types.trait_interface
 val find_impl_interface : Lookups.t -> Path.t -> Types.impl_interface option
@@ -27,16 +27,17 @@ val find_constant_type : Lookups.t -> Path.t -> Types.ty option
 val read_constant_type : Lookups.t -> Path.t -> Types.ty
 
 val find_shadowed_constant :
-  Lookups.t -> Path.module_ -> name:string -> type_:Types.ty -> Path.t option
+  Lookups.t ->
+  names:Resolve.Names.lookups ->
+  Path.module_ ->
+  name:string ->
+  type_:Types.ty ->
+  Path.t option
 
 val is_external_test : Lookups.t -> Path.t -> bool
 val find_real_implementation : Lookups.t -> Path.t -> Path.t option
-
-val find_method_of_trait :
-  Types.trait_interface -> name:string -> receiver:Path.receiver -> Types.trait_method option
-
-val find_trait_method :
-  Lookups.t -> Path.t -> name:string -> receiver:Path.receiver -> Types.trait_method option
+val find_method_of_trait : Types.trait_interface -> name:string -> Types.trait_method option
+val find_trait_method : Lookups.t -> Path.t -> name:string -> Types.trait_method option
 
 val list_derives_entries :
   Resolve.resolved ->

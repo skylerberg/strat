@@ -8,24 +8,13 @@ type witness =
 and field_witness = { field : string; witness : witness }
 
 type t =
-  | Shadowing_arm of {
-      arm : Core.origin;
-      name : string;
-      constant : Path.t;
-      bindings : Core.origin list;
-    }
-  | Unreachable_arm of { arm : Core.origin }
-  | Unreachable_alternative of {
-      alternative : Core.origin;
-      previous : Core.origin option;
-      next : Core.origin option;
-      is_after_alternatives : bool;
-    }
+  | Shadowing_arm of { arm : Source.origin; name : string; constant : Path.t }
+  | Unreachable_arm of { arm : Source.origin }
+  | Unreachable_alternative of { alternative : Source.origin; is_after_alternatives : bool }
   | Not_covered of {
-      match_ : Core.origin;
-      last_arm : Core.origin option;
+      match_ : Source.origin;
       witness : witness list;
-      other_witnesses : witness list list;
+      other_count : int;
       may_have_more : bool;
     }
-  | Refutable of { pattern : Core.origin; witness : witness }
+  | Refutable of { pattern : Source.origin; witness : witness }

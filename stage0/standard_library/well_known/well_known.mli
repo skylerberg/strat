@@ -59,6 +59,7 @@ type t =
   | Deserialize
   | Serializer
   | Deserializer
+  | Serialization_error
   | Deserialize_required
   | Deserialize_optional
   | Unknown_variant
@@ -91,11 +92,11 @@ type method_ =
   | From_from
   | Model_model
   | Index_at
-  | Index_mut_at
+  | Index_mut_at_mut
   | Index_assign_assign
   | Iterable_count
   | Iterable_element
-  | Iterable_mut_element
+  | Iterable_mut_element_mut
   | Cursor_next
   | Finite_cursor_remaining
   | Into_cursor_cursor
@@ -173,7 +174,7 @@ type field =
   | Result_ok_value
   | Result_err_error
 
-type method_location = { owner : t; name : string; receiver : Path.receiver }
+type method_location = { owner : t; name : string }
 
 val make_path : t -> Path.t
 val of_path : Path.t -> t option

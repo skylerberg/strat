@@ -93,7 +93,7 @@ let make_definition_form text (path : Path.t) =
   | Some (key, core) ->
       Core_lint.check
         (Database.make_interface_lookups (Support.make_database packages))
-        (Support.make_source packages) key core;
+        ~names:(Support.make_names packages) (Support.make_source packages) key core;
       core
   | None -> failwith (Printf.sprintf "`%s` has no core form" (Path.show path))
 
@@ -267,7 +267,7 @@ let () =
                     (fun (node : Core.statement) ->
                       match node.kind with
                       | Compound_assign _ ->
-                          let span = spans.(Core_walk.locate_origin node.origin) in
+                          let span = spans.(Source.locate_origin node.origin) in
                           actual :=
                             String.sub written span.start (span.stop - span.start) :: !actual
                       | _ -> ());
@@ -376,26 +376,30 @@ let () =
           | ( Some { definition = Function { contract = { costs = [ cost ]; _ }; _ }; _ },
               spans,
               written ) ->
-              let span = spans.(Core_walk.locate_origin cost.clause.origin) in
+              let span = spans.(Source.locate_origin cost.clause.origin) in
               let quoted = String.sub written span.start (span.stop - span.start) in
               if quoted <> "cost time O(items.length())" then Harness.fail "found `%s`" quoted
           | _ -> Harness.fail "no core form with exactly one cost")
         (Support.list_declarations packages (Support.parse_module "app.main")))
 
 let () =
-  Harness.test "a `todo` type has no derived core form" (fun () ->
+  Harness.test "a `todo` type has no derived core body" (fun () ->
       let packages = Support.setup [ ("app.main", "type Later = todo\n  derives Equal\n") ] in
+      let module_ = Support.parse_module "app.main" in
       let path =
         Well_known.make_impl_method_path Equal_equal
           ~impl:
-            (Derived
+            (Impl
                {
-                 type_ = Top { module_ = Support.parse_module "app.main"; name = "Later" };
-                 trait = Well_known.make_path Equal;
+                 module_;
+                 trait = { path = Well_known.make_path Equal; arguments = []; associated = [] };
+                 for_type = Top { module_; name = "Later" };
+                 is_derived = true;
                })
       in
-      if Database.For_testing.read_derived_form (Support.make_database packages) path <> None then
-        Harness.fail "it has a core form");
+      match Database.For_testing.read_core (Support.make_database packages) path with
+      | Some ({ definition = Function { body = None; _ }; _ }, _) | None -> ()
+      | Some _ -> Harness.fail "it has a core body");
   Harness.test "every derived method of a record and of a sum type satisfies the invariants"
     (fun () ->
       let packages = Support.setup [ ("app.main", Fixtures.Core.types_deriving_every_trait) ] in
@@ -432,8 +436,7 @@ let () =
       | _ -> failwith "no impl"
     in
     match
-      Database.For_testing.read_core (Support.make_database packages)
-        (Method { owner; name; receiver = Instance Read })
+      Database.For_testing.read_core (Support.make_database packages) (Method { owner; name })
     with
     | Some (form, substitution) ->
         ( form,
@@ -460,12 +463,20 @@ let () =
         (list_observed "twice"));
   Harness.test "a method of a derived impl has the generated core form" (fun () ->
       let packages = Support.setup [ ("app.main", text) ] in
-      let owner : Path.t = Derived { type_ = both; trait = Well_known.make_path Equal } in
+      let owner : Path.t =
+        Impl
+          {
+            module_ = Support.parse_module "app.main";
+            trait = { path = Well_known.make_path Equal; arguments = []; associated = [] };
+            for_type = both;
+            is_derived = true;
+          }
+      in
       match
         ( Database.For_testing.read_core (Support.make_database packages)
-            (Method { owner; name = "equal"; receiver = Instance Read }),
+            (Method { owner; name = "equal" }),
           Database.For_testing.read_core (Support.make_database packages)
-            (Method { owner; name = "not_equal"; receiver = Instance Read }) )
+            (Method { owner; name = "not_equal" }) )
       with
       | Some (_, derived), Some (_, inherited)
         when Types.list_arguments derived = [] && List.length (Types.list_arguments inherited) = 1
@@ -586,6 +597,7 @@ let () =
       | Some { form; _ } ->
           Core_lint.check
             (Database.make_interface_lookups database)
+            ~names:(Database.make_name_lookups database)
             (Database.make_source_lookups database)
             key form;
           expect_observed

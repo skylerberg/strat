@@ -1,10 +1,7 @@
-let raise_bug format = Compiler_bug.raise_bug ~stage:"Catalog" format
-
-let make ?(fixes = []) ?(notes = []) code location message =
-  { Description.code = Types code; severity = Error; location; message; notes; fixes }
+let make ?(notes = []) code location message =
+  { Description.code = Types code; severity = Error; location; message; notes }
 
 let say text : _ Description.piece list = [ Text text ]
-let fix title edits = { Description.title = say title; edits }
 let show_count = Diagnostic.show_count
 
 let show_owner = function
@@ -30,7 +27,7 @@ let show_trait_name (trait : Path.t) =
   match trait with Top { name; _ } -> name | path -> Path.show path
 
 let show_declaration : Path.t -> string = function
-  | Method { owner; name; _ } -> Path.show_name owner ^ "." ^ name
+  | Method { owner; name } -> Path.show_name owner ^ "." ^ name
   | path -> Path.show_name path
 
 let write_bracket_remedy declared_on ~is_type =
@@ -41,16 +38,6 @@ let write_impl_need = function
   | Some { Inference.needing; condition } ->
       Printf.sprintf " Its impl needs `%s: %s`." (Types.show needing) (Types.show_trait condition)
   | None -> ""
-
-let label_fix field argument =
-  fix
-    (Printf.sprintf "Label it `%s`." field)
-    [ Build.insert_before argument [ Text (field ^ ": ") ] ]
-
-let insert_mut_fix at = fix "Pass it `mut`." [ Build.insert_before at [ Text "mut " ] ]
-
-let remove_keyword_fix at inner =
-  fix "Remove the keyword." [ Build.delete (Start at) (Start inner) ]
 
 let show_cost_callee = function
   | Inference.Function_parameter name -> name
@@ -90,56 +77,30 @@ let explain_decision (site : Inference.decision_site) ~name ~decided =
         @ [ Text (Printf.sprintf " takes its default type `%s`." decided) ] )
   | Method_call -> (took "at an earlier method call", needs "Method lookup")
 
-let describe_mismatch :
-    Inference.mismatch -> Diagnostic.Code.types * string * Nodes.node Description.fix list =
-  function
-  | Expected { expected; actual; copy } ->
-      let copy_the_view edit = [ fix "Copy the view with `copy()`." [ edit ] ] in
-      let advice, fixes =
-        match copy with
-        | Some (Append_copy written) ->
-            ("", copy_the_view (Build.insert_after written [ Text ".copy()" ]))
-        | Some (Wrap_copy written) ->
-            ( "",
-              copy_the_view
-                (Build.replace written [ Text "("; Build.quote written; Text ").copy()" ]) )
-        | Some Copy_where_given ->
-            ( " The value holds a view where an owned value is expected, and a view converts to no \
-               owned value. Where the viewed place is given, copy it with `copy()`.",
-              [] )
-        | None -> ("", [])
+let describe_mismatch : Inference.mismatch -> Diagnostic.Code.types * string = function
+  | Expected { expected; actual; holds_view } ->
+      let advice =
+        if holds_view then
+          " The value holds a view where an owned value is expected, and a view converts to no \
+           owned value. Where the viewed place is given, copy it with `copy()`."
+        else ""
       in
       ( Mismatch,
-        Printf.sprintf "Expected %s, found %s.%s" (show_shown expected) (show_shown actual) advice,
-        fixes )
+        Printf.sprintf "Expected %s, found %s.%s" (show_shown expected) (show_shown actual) advice
+      )
   | Loop_element { element; annotated } ->
       ( Mismatch,
         Printf.sprintf "Each element of this loop is %s, not %s." (show_shown element)
-          (show_shown annotated),
-        [] )
+          (show_shown annotated) )
   | Lambda_parameter_type { passed; annotated } ->
       ( Mismatch,
         Printf.sprintf "This lambda's function type gives this parameter %s, not %s."
-          (show_shown passed) (show_shown annotated),
-        [] )
-  | Mismatched_integers { left; right; widening } ->
+          (show_shown passed) (show_shown annotated) )
+  | Mismatched_integers { left; right } ->
       ( Mismatched_integers,
         Printf.sprintf
           "Integer types never convert implicitly: this compares or combines `%s` with `%s`."
-          (Types.show left) (Types.show right),
-        match widening with
-        | Some { side; operand; target } ->
-            [
-              fix
-                (Printf.sprintf "Convert the %s side to `%s`."
-                   (match side with Left -> "left" | Right -> "right")
-                   (Types.show target))
-                [
-                  Build.replace operand
-                    [ Text (Types.show target ^ ".from_integer("); Build.quote operand; Text ")" ];
-                ];
-            ]
-        | None -> [] )
+          (Types.show left) (Types.show right) )
   | Unsatisfied_bound { of_type; subject; bound; unmet; impl_need } ->
       let needs =
         Printf.sprintf "%s needs `%s: %s`"
@@ -159,8 +120,7 @@ let describe_mismatch :
           | Does_not_hold -> needs ^ ", which does not hold."
           | Associated_differs { name; found } ->
               Printf.sprintf "%s, and its `%s` is `%s`." needs name (Types.show found))
-        ^ write_impl_need impl_need,
-        [] )
+        ^ write_impl_need impl_need )
 
 let describe_undetermined at = function
   | Inference.Binding_type ->
@@ -239,9 +199,9 @@ let write_labeled_form form =
 
 let describe : Inference.t -> Nodes.description = function
   | Mismatch { at = origin; mismatch; decision } -> (
-      let code, message, fixes = describe_mismatch mismatch in
+      let code, message = describe_mismatch mismatch in
       match decision with
-      | None -> make ~fixes code (Build.at origin) (say message)
+      | None -> make code (Build.at origin) (say message)
       | Some { name; decided; site; decided_at; declares } ->
           let explanation, note =
             explain_decision site
@@ -249,8 +209,6 @@ let describe : Inference.t -> Nodes.description = function
               ~decided:(Types.show decided)
           in
           make
-            ~fixes:
-              (match site with Use -> fixes | Statement_end | Actual_head | Method_call -> [])
             ~notes:[ (Build.at decided_at, note) ]
             code (Build.at origin)
             ((Description.Text (message ^ " ") :: explanation)
@@ -350,9 +308,8 @@ let describe : Inference.t -> Nodes.description = function
                Printf.sprintf "This function takes %s, and %s given."
                  (show_count expected "argument" "arguments")
                  given_text))
-  | Label_in_indirect_call { label; value } ->
+  | Label_in_indirect_call { label } ->
       make Unknown_label (Build.at label)
-        ~fixes:[ fix "Remove the label." [ Build.delete (Start label) (Start value) ] ]
         (say "A call through a function value passes its arguments by position, without labels.")
   | Not_callable { at = origin; callee } ->
       make Not_callable (Build.at origin)
@@ -362,9 +319,8 @@ let describe : Inference.t -> Nodes.description = function
   | Missing_parameter { at = origin; parameter } ->
       make Missing_argument (Build.at origin)
         (say (Printf.sprintf "`%s` is not given, and has no default." parameter))
-  | Unknown_variant { at = origin; type_; variant; candidates } ->
+  | Unknown_variant { at = origin; type_; variant } ->
       make Unknown_variant (Build.at origin)
-        ~fixes:(Build.list_spelling_fixes origin ~written:variant candidates)
         (say (Printf.sprintf "`%s` has no variant `%s`." (Types.show type_) variant))
   | Variant_without_fields { at = origin; variant } ->
       make Too_many_arguments (Build.at origin) (say (Printf.sprintf "`%s` has no fields." variant))
@@ -381,22 +337,19 @@ let describe : Inference.t -> Nodes.description = function
   | Mut_base_of_with { at = origin } ->
       make Wrong_mode (Build.at origin)
         (say "`with` takes ownership of its base, so the base is passed `own`, not `mut`.")
-  | Unknown_label { label; written; owner; candidates } ->
+  | Unknown_label { label; written; owner } ->
       make Unknown_label (Build.at label)
-        ~fixes:(Build.list_spelling_fixes label ~written candidates)
         (say
            (match owner with
            | None -> Printf.sprintf "No parameter is named `%s`." written
            | Some owner -> Printf.sprintf "`%s` has no field `%s`." (show_owner owner) written))
-  | Positional_after_labeled { argument; label } ->
+  | Positional_after_labeled { argument } ->
       make Positional_after_labeled (Build.at argument)
-        ~fixes:(Option.to_list (Option.map (fun field -> label_fix field argument) label))
         (say
            "A positional argument cannot follow a labeled argument. Label it, or move it before \
             the labeled arguments.")
   | Tuple_argument_out_of_order { argument; owner; filled; field } ->
       make Out_of_order (Build.at argument)
-        ~fixes:[ label_fix field argument ]
         [
           Text (Printf.sprintf "`%s` is a tuple type, built by position, so `" (show_owner owner));
           Build.quote argument;
@@ -405,9 +358,8 @@ let describe : Inference.t -> Nodes.description = function
                "` here fills the field `%s`. Label it, or move it to the position of `%s`." filled
                field);
         ]
-  | Bare_value { argument; owner; fields; label } ->
+  | Bare_value { argument; owner; fields } ->
       make Missing_label (Build.at argument)
-        ~fixes:(Option.to_list (Option.map (fun field -> label_fix field argument) label))
         (say
            (match owner with
            | Pattern_owner { owner; is_tuple_type } ->
@@ -434,9 +386,8 @@ let describe : Inference.t -> Nodes.description = function
         (say
            (Printf.sprintf "%s is an integer, not %s." (show_integer_subject subject)
               (show_shown excluded)))
-  | No_method { at = origin; owner; name; candidates } ->
+  | No_method { at = origin; owner; name } ->
       make Unknown_member (Build.at origin)
-        ~fixes:(Build.list_spelling_fixes origin ~written:name candidates)
         (say
            (match owner with
            | Type_owner { type_; list = Some list } ->
@@ -461,15 +412,9 @@ let describe : Inference.t -> Nodes.description = function
               "`calls` counts the calls of a capability or through a function parameter, and `%s` \
                is neither."
               name))
-  | Cost_of_other_metric { at = origin; operand; cost_function_name; bounded } ->
+  | Cost_of_other_metric { at = origin; operand; bounded } ->
       let bounded = Language.Metric.show bounded in
       make Cost_of_other_resource (Build.at origin)
-        ~fixes:
-          [
-            fix
-              (Printf.sprintf "Write `%s`." bounded)
-              [ Build.replace cost_function_name [ Text bounded ] ];
-          ]
         (say
            (Printf.sprintf
               "`%s` bounds the `%s` of one call, not its `%s`, which this clause bounds. Write \
@@ -491,16 +436,9 @@ let describe : Inference.t -> Nodes.description = function
               "`%s` is an upper bound on one call, and a call may spend less, so an exact amount \
                that names it would be false for that call. State this bound with `<=` or `O(...)`."
               (show_cost_operand operand)))
-  | Unbounded_time { clause; condition; has_condition } ->
+  | Unbounded_time { clause; condition } ->
       let shown = Types.show_condition condition in
-      let added = (if has_condition then "&& " else "when ") ^ shown in
       make Unbounded_time (Build.at clause)
-        ~fixes:
-          [
-            fix
-              (Printf.sprintf "Add `%s`." added)
-              [ Build.insert_after clause [ Text (" " ^ added) ] ];
-          ]
         (say
            (Printf.sprintf
               "This function uses `RunForever unless %s`, so it may run forever where the \
@@ -615,13 +553,6 @@ let describe : Inference.t -> Nodes.description = function
       make Not_a_type (Build.at origin) (say "A type argument is a type, or a `UInt64` value.")
   | Hidden_member { at = origin; hidden; visibility } ->
       make Member_not_visible (Build.at origin) (say (Build.write_hidden hidden visibility))
-  | No_receiver_overload { at = origin; name } ->
-      make Wrong_receiver (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` has no overload for this receiver's mode; pass the receiver `mut` or `own` as \
-               its overloads take."
-              name))
   | Old_arity { at = origin; given } ->
       make
         (if given = 0 then Missing_argument else Too_many_arguments)
@@ -707,18 +638,11 @@ let describe : Inference.t -> Nodes.description = function
       make Ambiguous_method (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` has more than one method `%s`, and none of them is the only one that takes \
-               `self` read-only, so `%s` cannot tell which one is meant."
+              "`%s` has more than one trait declaring `%s`, so `%s` cannot tell which one is meant."
               (Types.show type_) name (Language.Metric.show metric)))
-  | New_on_literal_type { at = origin; type_; literal; call } ->
+  | New_on_literal_type { at = origin; type_; literal } ->
       let literal = match literal with Empty_list -> "[]" | Empty_map -> "[:]" in
       make Unknown_member (Build.at origin)
-        ~fixes:
-          (Option.to_list
-             (Option.map
-                (fun call ->
-                  fix (Printf.sprintf "Write `%s`." literal) [ Build.replace call [ Text literal ] ])
-                call))
         (say
            (Printf.sprintf "`%s` has no method `new`. The literal `%s` is an empty `%s`."
               (Types.show type_) literal (Types.show type_)))
@@ -740,36 +664,18 @@ let describe : Inference.t -> Nodes.description = function
   | Receiver_missing_in_full_call { at = origin } ->
       make Missing_argument (Build.at origin)
         (say "A method written in full takes its receiver as its first argument, without a label.")
-  | Wrong_receiver_overload { at = origin; name; wanted; overloads } ->
+  | Wrong_receiver { at = origin; name; wanted; expected } ->
+      let show_mode mode = "`" ^ Language.Mode.show_prefix mode ^ "self`" in
+      let show_expected = function None -> "no `self`" | Some mode -> show_mode mode in
       make Wrong_receiver (Build.at origin)
         (say
-           (Printf.sprintf "`%s` has no overload that takes %s here; it has %s." name
-              (Path.show_receiver wanted)
-              (String.concat ", " (List.map Path.show_receiver overloads))))
+           (Printf.sprintf "`%s` takes %s, not %s." name (show_expected expected) (show_mode wanted)))
   | Missing_receiver_mode { receiver; name } ->
       make Missing_mode (Build.at receiver)
-        ~fixes:[ insert_mut_fix receiver ]
         (say
            (Printf.sprintf "`%s` takes `mut self`, so the call site passes its receiver `mut`." name))
-  | Ambiguous_method_call { at = origin; call; type_; name; receiver; arguments; traits } ->
+  | Ambiguous_method_call { at = origin; type_; name } ->
       make Ambiguous_method (Build.at origin)
-        ~fixes:
-          (List.map
-             (fun ((trait : Types.trait_reference), mode) ->
-               let trait_name = show_trait_name trait.trait in
-               fix
-                 (Printf.sprintf "Call `%s`'s `%s`." trait_name name)
-                 [
-                   Build.replace call
-                     (Description.Text
-                        (Printf.sprintf "%s.%s(%s" trait_name name (Language.Mode.show_prefix mode))
-                      :: Build.quote receiver
-                      :: List.concat_map
-                           (fun argument -> [ Description.Text ", "; Build.quote_over argument ])
-                           arguments
-                     @ [ Text ")" ]);
-                 ])
-             traits)
         (say
            (Printf.sprintf
               "More than one trait gives `%s` a method `%s`. Write the call in full to say which."
@@ -811,13 +717,11 @@ let describe : Inference.t -> Nodes.description = function
               name (show_mutation by)))
   | Lent_read_only_assigned { at = origin } ->
       make Not_assignable (Build.at origin)
-        ~fixes:[ insert_mut_fix origin ]
         (say
-           "This part is lent read-only, so it cannot be mutated. Pass the place it is lent from \
-            `mut`, so that it is lent `mut`.")
+           "This part is lent read-only, so it cannot be mutated. Call a method that lends `mut` \
+            instead.")
   | Mode_on_assignment_target { at = origin; inner; keyword } ->
       make Redundant_mode (Build.at origin)
-        ~fixes:[ remove_keyword_fix origin inner ]
         [
           Text "An assignment writes its target, so `";
           Build.quote inner;
@@ -826,15 +730,13 @@ let describe : Inference.t -> Nodes.description = function
   | Not_assignable_place { at = origin } ->
       make Not_assignable (Build.at origin)
         (say "Only a place, such as a variable, a field, or an element, can be assigned.")
-  | Mode_on_read_argument { at = origin; inner; recipient } ->
+  | Mode_on_read_argument { at = origin; recipient } ->
       make Redundant_mode (Build.at origin)
-        ~fixes:[ remove_keyword_fix origin inner ]
         (say
            (Printf.sprintf "%s only reads its argument, so it takes no mode keyword."
               (name_recipient recipient)))
   | Missing_mut_argument { at = origin; recipient } ->
       make Missing_mode (Build.at origin)
-        ~fixes:[ insert_mut_fix origin ]
         (say
            (Printf.sprintf "%s may mutate its argument, so the call site passes it `mut`."
               (name_recipient recipient)))
@@ -842,42 +744,29 @@ let describe : Inference.t -> Nodes.description = function
       make Wrong_mode (Build.at origin)
         (say
            (Printf.sprintf
-              "%s may mutate its argument, and this part is lent read-only. Pass the place it is \
-               lent from `mut`, so that it is lent `mut`."
+              "%s may mutate its argument, and this part is lent read-only. Call a method that \
+               lends `mut` instead."
               (name_recipient recipient)))
   | Temporary_passed_mut { at = origin; recipient } ->
       make Wrong_mode (Build.at origin)
         (say
            (Printf.sprintf "%s mutates its argument in place, so it must be a place passed `mut`."
               (name_recipient recipient)))
-  | Redundant_own { at = origin; inner; type_ } ->
+  | Redundant_own { at = origin; type_ } ->
       make Redundant_mode (Build.at origin)
-        ~fixes:[ remove_keyword_fix origin inner ]
         (say (Printf.sprintf "`%s` copies implicitly, so it needs no `own`." (Types.show type_)))
   | Mut_for_own { at = origin; recipient } ->
       make Wrong_mode (Build.at origin)
         (say
            (Printf.sprintf "%s takes ownership of its argument, so it is passed `own`, not `mut`."
               (name_recipient recipient)))
-  | Lambda_parameter_mode { at = origin; type_expression; passed; annotated } ->
+  | Lambda_parameter_mode { at = origin; passed; annotated } ->
       let show_passing : Language.Mode.t -> string = function
         | Read -> "read-only"
         | Mut -> "`mut`"
         | Own -> "`own`"
       in
       make Wrong_mode (Build.at origin)
-        ~fixes:
-          [
-            fix
-              (match passed with
-              | Read -> "Remove the mode."
-              | Mut -> "Annotate it `mut`."
-              | Own -> "Annotate it `own`.")
-              [
-                Build.replace origin
-                  [ Text (Language.Mode.show_prefix passed); Build.quote type_expression ];
-              ];
-          ]
         (say
            (Printf.sprintf "This lambda's function type passes this parameter %s, not %s."
               (show_passing passed) (show_passing annotated)))
@@ -908,9 +797,8 @@ let describe : Inference.t -> Nodes.description = function
   | No_variants { at = origin; type_ } ->
       make Unknown_variant (Build.at origin)
         (say (Printf.sprintf "`%s` has no variants." (Types.show type_)))
-  | Unknown_field { at = origin; base; name; candidates } ->
+  | Unknown_field { at = origin; base; name } ->
       make Unknown_member (Build.at origin)
-        ~fixes:(Build.list_spelling_fixes origin ~written:name candidates)
         (say (Printf.sprintf "%s has no field `%s`." (show_shown_capitalized base) name))
   | Opaque_field_read { at = origin; type_ } ->
       make Private_field (Build.at origin)
@@ -934,14 +822,14 @@ let describe : Inference.t -> Nodes.description = function
         (say
            "This is a view, and a view is read-only, so it cannot be passed `mut`. Pass the place \
             that it views.")
-  | View_receiver { at = origin; name; receivers } ->
+  | View_receiver { at = origin; name; receiver } ->
       make Wrong_receiver (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` takes %s, and its receiver here is a view, which is read-only. Copy the view \
-               with `copy()` to own a value."
+              "`%s` takes `%sself`, and its receiver here is a view, which is read-only. Copy the \
+               view with `copy()` to own a value."
               name
-              (String.concat " or " (List.map Path.show_receiver receivers))))
+              (Language.Mode.show_prefix receiver)))
   | No_member { at = origin; type_; name; list } ->
       make Unknown_member (Build.at origin)
         (say
@@ -1005,23 +893,8 @@ let describe : Inference.t -> Nodes.description = function
         (say
            "`?` works on a `Result` in a function that returns a `Result`, and on an `Option` in a \
             function that returns an `Option`. Convert between them with `ok_or` or `ok`.")
-  | String_addition { at = origin; join } ->
-      let write_piece = function
-        | Inference.Fragment fragment -> [ Build.quote fragment ]
-        | Interpolated side -> [ Text "${"; Build.quote side; Text "}" ]
-      in
+  | String_addition { at = origin } ->
       make String_addition (Build.at origin)
-        ~fixes:
-          (match join with
-          | Some pieces ->
-              [
-                fix "Join them with interpolation."
-                  [
-                    Build.replace origin
-                      ((Description.Text "\"" :: List.concat_map write_piece pieces) @ [ Text "\"" ]);
-                  ];
-              ]
-          | None -> [])
         (say "Strings have no `+`. Join them with interpolation, or with methods such as `push`.")
   | Alternative_type_mismatch { at = origin; name; first; here } ->
       make Mismatch (Build.at origin)
@@ -1037,21 +910,10 @@ let describe : Inference.t -> Nodes.description = function
               (show_shown excluded)))
   | Variant_pattern_without_fields { at = origin; variant } ->
       make Missing_argument (Build.at origin)
-        ~fixes:[ fix "Match its fields with `..`." [ Build.insert_after origin [ Text "(..)" ] ] ]
         (say
            (Printf.sprintf "`%s` has fields, so its pattern names them, or writes `(..)`." variant))
   | Parenthesized_tuple_pattern { at = origin; patterns; type_ } ->
-      let first, last =
-        match (patterns.covering, List.rev patterns.covering) with
-        | first :: _, last :: _ -> (first, last)
-        | _ -> raise_bug "a parenthesized tuple pattern has no patterns"
-      in
       make Missing_label (Build.at origin)
-        ~fixes:
-          [
-            fix "Remove the parentheses."
-              [ Build.delete (Start origin) (Start first); Build.delete (Stop last) (Stop origin) ];
-          ]
         [
           Text
             (Printf.sprintf
@@ -1080,11 +942,6 @@ let describe : Inference.t -> Nodes.description = function
       match form with
       | Some form ->
           make Not_a_tuple_type (Build.at origin)
-            ~fixes:
-              [
-                fix "Match its fields by name, in parentheses."
-                  [ Build.replace origin (write_labeled_form form) ];
-              ]
             (Description.Text
                (Printf.sprintf
                   "`%s` is not a tuple type, so its fields match by name, in parentheses, as in `"
@@ -1102,15 +959,8 @@ let describe : Inference.t -> Nodes.description = function
         (say
            (Printf.sprintf "`%s` is opaque, so only its own package can match on it."
               (Types.show type_)))
-  | Tuple_pattern_out_of_order { at = origin; type_; name; bound_field; reorder } ->
+  | Tuple_pattern_out_of_order { at = origin; type_; name; bound_field } ->
       make Out_of_order (Build.at origin)
-        ~fixes:
-          (Option.to_list
-             (Option.map
-                (fun fields ->
-                  fix "Put the patterns in the order of the fields."
-                    [ Build.replace origin [ Text (String.concat ", " fields) ] ])
-                reorder))
         (say
            (Printf.sprintf
               "The patterns name the fields of `%s` out of order. A tuple pattern matches each \
@@ -1193,7 +1043,6 @@ let describe : Inference.t -> Nodes.description = function
               (Types.show element)))
   | Unused_value { at = origin; type_ } ->
       make Unused_value (Build.at origin)
-        ~fixes:[ fix "Discard it on purpose." [ Build.insert_before origin [ Text "let _ = " ] ] ]
         (say
            (Printf.sprintf
               "This value of type `%s` is not used. Use it, or discard it with `let _ =`."

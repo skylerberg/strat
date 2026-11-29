@@ -178,13 +178,12 @@ let read_evidence form self_type trait : Types.evidence =
         (Types.show_trait trait)
 
 let make_method_target form (method_ : Well_known.method_) ~self_type : Core.operand Core.target =
-  let { Well_known.owner; name; receiver } = Well_known.locate_method method_ in
+  let { Well_known.owner; name } = Well_known.locate_method method_ in
   let trait = Types.make_trait_reference ~arguments:[] (Well_known.make_path owner) in
   Trait_method
     {
       trait;
       name;
-      receiver;
       self_type;
       instantiation = Types.no_instantiation;
       evidence = read_evidence form self_type trait;
@@ -193,9 +192,9 @@ let make_method_target form (method_ : Well_known.method_) ~self_type : Core.ope
 let convert_callee form (callee : Tables.callee) : Core.operand Core.target =
   match callee with
   | Function { path; instantiation } -> Function { path; instantiation }
-  | Trait_method { trait; name; receiver; self_type; instantiation } ->
+  | Trait_method { trait; name; self_type; instantiation } ->
       let evidence = read_evidence form self_type trait in
-      Trait_method { trait; name; receiver; self_type; instantiation; evidence }
+      Trait_method { trait; name; self_type; instantiation; evidence }
   | Capability_method { capability; name } -> Capability_method { capability; name }
   | Intrinsic { operation; type_arguments } -> Intrinsic { operation; type_arguments }
   | Constructor _ | Indirect -> raise_bug "this callee has no core callee"
@@ -215,13 +214,13 @@ let is_number type_ = Types.is_integer_type type_ || Types.is_float_type type_
 let is_built_in_scalar type_ =
   is_number type_ || Types.is_builtin Bool type_ || Types.is_builtin Character type_
 
-let find_built_in_operation (trait : Types.trait_reference) name receiver self_type =
+let find_built_in_operation (trait : Types.trait_reference) name self_type =
   if
     is_number self_type
     && List.for_all (fun argument -> argument = Types.Type self_type) trait.trait_arguments
   then
     Option.bind
-      (Well_known.find_method (Method { owner = trait.trait; name; receiver }))
+      (Well_known.find_method (Method { owner = trait.trait; name }))
       (fun method_ -> List.assoc_opt method_ arithmetic_methods)
   else None
 
@@ -265,12 +264,12 @@ type built_in_call = Copy_value | Scalar_operation of Intrinsic.scalar | Scalar_
 let classify_built_in_call (callee : Tables.callee) =
   match callee with
   | Trait_method { trait; _ } when Well_known.is Copyable trait.trait -> Some Copy_value
-  | Trait_method { trait; name; receiver; self_type; _ } -> (
-      match find_built_in_operation trait name receiver self_type with
+  | Trait_method { trait; name; self_type; _ } -> (
+      match find_built_in_operation trait name self_type with
       | Some operation -> Some (Scalar_operation operation)
       | None
         when is_built_in_scalar self_type
-             && Well_known.is_method Equal_equal (Method { owner = trait.trait; name; receiver }) ->
+             && Well_known.is_method Equal_equal (Method { owner = trait.trait; name }) ->
           Some Scalar_equal
       | None -> None)
   | Function _ | Capability_method _ | Constructor _ | Indirect | Intrinsic _ -> None
@@ -395,7 +394,7 @@ let list_capability_impls (lookups : Lookups.t) ~list_bounds ~package (type_ : T
   | Types.Named { path; _ } ->
       List.filter_map
         (fun (trait, _) ->
-          if Resolve.Names.find_kind lookups.interface.names trait = Some Capability then
+          if Resolve.Names.find_kind lookups.names trait = Some Capability then
             match
               Interface.Impls.find_evidence lookups.interface ~list_bounds type_
                 (Types.make_trait_reference ~arguments:[] trait)
@@ -501,13 +500,13 @@ let is_executable form (condition : Core.expression) =
         match Instantiation.find_function_signature form.signatures form.lookups path with
         | Some signature -> signature.specification_only
         | _ -> false)
-    | Trait_method { trait; name; receiver; _ } ->
-        List.exists
-          (fun (method_ : Types.trait_method) ->
-            method_.method_receiver = receiver
-            && (Members.read_method_signature form.signatures form.lookups trait.trait method_)
-                 .specification_only)
-          (Members.list_trait_methods form.lookups trait.trait name)
+    | Trait_method { trait; name; _ } -> (
+        match
+          Signatures.read form.signatures form.lookups.interface
+            (Method { owner = trait.trait; name })
+        with
+        | Some signature -> signature.specification_only
+        | None -> false)
     | Capability_method _ | Intrinsic _ | Indirect _ -> false
   in
   Core_walk.walk_expression
@@ -627,8 +626,12 @@ let rec list_operands form (value : Syntax.expression) : Syntax.expression list 
       List.concat_map list_checked (base :: (Option.to_list start @ Option.to_list stop))
   | _ ->
       let checked_parts = ref [] in
-      Syntax_walk.visit_expression_parts ~on_statement:ignore value ~on_expression:(fun part ->
-          checked_parts := list_checked part :: !checked_parts);
+      Syntax_walk.walk_expression_children
+        {
+          Syntax_walk.ignore_all with
+          expression = (fun part -> checked_parts := list_checked part :: !checked_parts);
+        }
+        value;
       List.concat (List.rev !checked_parts)
 
 let rec build_expression form env (value : Syntax.expression) : Core.expression =
@@ -696,7 +699,7 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
   | Break -> Break
   | Continue -> Continue
   | Self_value -> Use (build_self_local env ~origin:(Written value.id))
-  | Name _ -> build_name form env value
+  | Name _ | Resolved _ -> build_name form env value
   | Member _ when Option.is_some (Resolve.find_head form.resolved value) ->
       build_name form env value
   | Member (base, member) -> build_member form env value base member
@@ -897,6 +900,39 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
         }
   | Provide { implementations; body } -> build_provide form env implementations body
   | Block body -> Block (build_block form env body)
+  | Method_cost_of _ -> (
+      match form.tables.elaborations.(value.id) with
+      | Some (Specification_call (Method_cost { metric; trait; name; self_type })) ->
+          Method_cost
+            {
+              metric;
+              method_ =
+                Trait_method
+                  {
+                    trait;
+                    name;
+                    self_type;
+                    instantiation = Types.no_instantiation;
+                    evidence = Bound;
+                  };
+            }
+      | _ -> raise_bug "a method cost has no elaboration")
+  | Holds_invariant { value = tested; self_type; index } ->
+      let self_type = Interface.Elaborator.elaborate_type form.context self_type in
+      let tested_expr = build_expression form env tested in
+      let origin = Core.Written value.id in
+      let index_expr =
+        make_synthetic_expression form ~origin (Types.make_builtin UInt64)
+          (Integer (Z.of_int index))
+      in
+      Call
+        (make_call form
+           ~callee:
+             (Intrinsic
+                { operation = Runtime Holds_invariant; type_arguments = [ Types.Type self_type ] })
+           ~arguments:
+             [ Operands.build_argument Read tested_expr; Operands.build_argument Read index_expr ]
+           ~lends:None)
   | Parenthesized _ | Mode _ -> raise_bug "a wrapper has no node of its own"
   | Self_type_value | Expression_error ->
       raise_bug "%s is not a value and has no core node" (show_node value.id)
@@ -1000,20 +1036,13 @@ and build_specification_call form env (value : Syntax.expression) (arguments : S
                 (fun (argument : Syntax.argument) -> build_expression form env argument.value)
                 arguments;
         }
-  | Method_cost { metric; trait; name; receiver; self_type } ->
+  | Method_cost { metric; trait; name; self_type } ->
       Method_cost
         {
           metric;
           method_ =
             Trait_method
-              {
-                trait;
-                name;
-                receiver;
-                self_type;
-                instantiation = Types.no_instantiation;
-                evidence = Bound;
-              };
+              { trait; name; self_type; instantiation = Types.no_instantiation; evidence = Bound };
         }
   | Old -> (
       match arguments with
@@ -1342,12 +1371,8 @@ and build_tagged_string form env (value : Syntax.expression) (literal : Syntax.s
               :: List.filter_map
                    (function Types.Type type_ -> Some type_ | Value _ -> None)
                    trait.trait_arguments)) ->
-      let { Well_known.name; receiver; _ } =
-        Well_known.locate_method From_template_is_valid_template
-      in
-      let is_valid =
-        call_tag (Trait_method { tag with name; receiver }) Types.bool (make_literals ())
-      in
+      let { Well_known.name; _ } = Well_known.locate_method From_template_is_valid_template in
+      let is_valid = call_tag (Trait_method { tag with name }) Types.bool (make_literals ()) in
       Block
         {
           statements =
@@ -1681,8 +1706,8 @@ and build_compound_assign form env (written : Syntax.statement) (target : Syntax
   in
   let kind, right_operand =
     match Tables.find_call form.tables written.id with
-    | Some ({ callee = Trait_method { trait; name; receiver; self_type; _ }; _ } as recorded) -> (
-        match find_built_in_operation trait name receiver self_type with
+    | Some ({ callee = Trait_method { trait; name; self_type; _ }; _ } as recorded) -> (
+        match find_built_in_operation trait name self_type with
         | Some operation -> make_built_in operation
         | None ->
             let read_argument_mode index =

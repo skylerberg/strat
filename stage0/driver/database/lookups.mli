@@ -1,6 +1,10 @@
 val sort_in_dependency_order : Tracker.t -> Path.package list -> Path.package list
 val make_names : Tracker.t -> Tracker.recorder -> Resolve.Names.lookups
 val make_interface : Tracker.t -> Tracker.recorder -> is_checked:bool -> Interface.Lookups.t
+
+val make_elaboration :
+  Tracker.t -> Tracker.recorder -> is_checked:bool -> Interface.Lookups.elaboration
+
 val make_source : Tracker.t -> Tracker.recorder -> Resolve.Names.source
 val make_infer : Tracker.t -> Tracker.recorder -> Infer.Lookups.t
 val make_mir : Tracker.t -> Tracker.recorder -> Mir.lookups

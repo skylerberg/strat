@@ -15,7 +15,7 @@ designed to make each of those cheap ([GOALS.md](GOALS.md)).
 - [Values and ownership](#values-and-ownership): [Parameter modes](#parameter-modes), [Copying](#copying), [Views](#views), [Lending methods](#lending-methods), [Loops](#loops), [Cursors](#cursors), [Lambdas](#lambdas), [Handles](#handles)
 - [Constants](#constants)
 - [Functions](#functions): [Calls and arguments](#calls-and-arguments), [Explicit type arguments](#explicit-type-arguments), [Conditions](#conditions), [Termination](#termination), [Cost clauses](#cost-clauses), [Function types](#function-types), [Callback contracts](#callback-contracts)
-- [Methods](#methods): [Overloads by receiver mode](#overloads-by-receiver-mode)
+- [Methods](#methods): [No overloading](#no-overloading)
 - [Statements and blocks](#statements-and-blocks): [Patterns](#patterns), [`match`](#match), [`is` and `let ... else`](#is-and-let--else), [Errors](#errors), [Ranges and collection literals](#ranges-and-collection-literals)
 - [Expressions](#expressions): [Operators](#operators), [Integers](#integers), [Floats](#floats)
 - [Failure](#failure)
@@ -237,7 +237,7 @@ Rules: [Type definitions](SPECIFICATION.md#type-definitions).
 
 | Rule | Reason |
 |---|---|
-| A type keeps its fields in declared order. | Diagnostics, fixes, derived `Ordered`, and derived `Serialize` all read one canonical field order. |
+| A type keeps its fields in declared order. | Diagnostics, derived `Ordered`, and derived `Serialize` all read one canonical field order. |
 | Record memory layout is unspecified. | Reordering fields reduces padding without breaking programs, as in Rust and Zig. C interop would need an explicit layout declaration such as Rust's `repr(C)`. |
 
 ### Tuple types
@@ -615,7 +615,7 @@ for [tuple types](#tuple-types)).
 
 | Rule | Reason |
 |---|---|
-| Arguments are positional, with optional labels. | Most languages pass arguments positionally (*LLM habits*), and requiring labels does not prevent swaps when automated fixes label by position. |
+| Arguments are positional, with optional labels. | Most languages pass arguments positionally (*LLM habits*), and optional labels let callers name arguments where clarity matters. |
 | Labeled arguments follow positional ones, in any order. | Labels exist so callers need not recall order; Python, Kotlin, and C# allow any order, whereas Swift requires parameter order. |
 | A positional argument cannot follow a labeled one. | Its target parameter would depend on preceding labels. |
 | Arguments are evaluated in written order. | Readers follow left-to-right order, matching record construction. |
@@ -828,22 +828,13 @@ Rules: [Methods](SPECIFICATION.md#methods).
 | A method is defined in the package of its type. | A method is easy to find, and two packages can never add conflicting methods to one type. |
 | Every call uses parentheses. | *Nothing hidden.* A reviewer can tell that `names.length()` runs code and that `point.x` reads a field. |
 
-### Overloads by receiver mode
+### No overloading
 
-Rules: [Overloads by receiver mode](SPECIFICATION.md#overloads-by-receiver-mode),
+Rules: [Methods](SPECIFICATION.md#methods),
 [Method lookup](SPECIFICATION.md#method-lookup).
 
-A method can be overloaded on the mode of `self`, and on nothing else. One
-`enumerate` serves read-only, `mut`, and `own` loops, where Rust needs
-`iter`, `iter_mut`, and `into_iter`.
-
-**An overload set cannot span independent packages.** Candidate overloads
-come only from a single coherent source: the type's package (inherent
-methods, `impl`s in that package, and `List` methods forwarded to `Array`)
-or a trait and its supertraits. Collecting overloads from all visible
-`impl`s would let an unrelated dependency hijack an existing call.
-
-**There is no overloading by parameter type.** It would cost three things:
+**Truss has no overloading, neither by parameter type nor by receiver mode.**
+Overloading by parameter type would cost three things:
 
 1. Type checking would stop being local and fast. Swift's "expression too
    complex to type-check" errors come from overloads combined with literals
@@ -851,7 +842,16 @@ or a trait and its supertraits. Collecting overloads from all visible
 2. An overload added anywhere could change an existing call.
 3. A reader could not tell which `process` runs in `process(item)`.
 
-A trait with type parameters covers most uses of overloading:
+Overloading by receiver mode avoids parameter-type search, yet still makes
+method names ambiguous wherever there is no receiver expression (function
+values such as `String.to_bytes`, and cost terms such as
+`time(String.to_bytes)`), lets a temporary receiver silently switch to a
+different implementation and cost, and complicates method identity and
+trait-conflict rules. Giving each operation its own name (`to_bytes` vs.
+`into_bytes`, `at` vs. `at_mut`, `element` vs. `element_mut`) keeps every
+callee unambiguous at call sites, in function values, and in cost clauses.
+
+A trait with type parameters covers most uses of parameter-type overloading:
 `BigInteger.from(count)` selects an `impl` of `From[Source]` by the type of
 `count`. It avoids all three costs, because the argument types are inferred
 first, nothing is selected by the expected result type, and the candidate
@@ -1362,10 +1362,10 @@ Rules: [Method lookup](SPECIFICATION.md#method-lookup).
 |---|---|
 | A trait method needs no import. | A forgotten import is a common error in the languages that need one. |
 | A method call finds only traits from the standard library, the calling package, and its manifest dependencies. | An edit deep in the dependency graph cannot break a distant call. |
-| Inaccessible methods are filtered out before overload selection. | Adding or renaming a private or `internal` method cannot break callers outside its scope, though one call can resolve differently inside and outside that scope. |
+| Inaccessible methods are filtered out before candidate selection. | Adding or renaming a private or `internal` method cannot break callers outside its scope, though one call can resolve differently inside and outside that scope. |
 | Two candidates for one name are an error, never a silent choice. | Unlike Rust, where inherent methods shadow traits, adding a method never silently changes an existing call; it either succeeds or reports both candidates. |
-| An `Array` has the methods of `List` for its element type. | `Array` converts to a range of its elements, avoiding duplicated forwarding methods and re-proven contracts. |
-| An `Array`'s own method hides the `List` method of the same name and mode. | `Array` can specialize for a constant length, and both types live in one package. |
+| An `Array` has the read-only and `mut` methods of `List` for its element type. | `Array` converts to a range of its elements, avoiding duplicated forwarding methods and re-proven contracts. |
+| An `Array`'s own method hides the `List` method of the same name. | `Array` can specialize for a constant length, and both types live in one package. |
 | Naming a trait method as a value produces the lambda that calls it. | It inherits the method's dispatch, capabilities, contracts, and costs uniformly. |
 
 ### Dispatch
@@ -1753,7 +1753,7 @@ ARM64 program targets ARMv8.0 on Linux and Apple silicon on macOS.
 | Destructors | [Handles](#handles) |
 | Generators and coroutines | [Lending methods](#lending-methods) and [Loops](#loops) |
 | Closures that mutate captured variables, trailing lambdas, short lambda forms, and implicit lambda parameters | [Lambdas](#lambdas) |
-| Overloading by parameter type | [Overloads by receiver mode](#overloads-by-receiver-mode) |
+| Overloading (by parameter type or receiver mode) | [No overloading](#no-overloading) |
 | `into()` | Rust infers the target of `into()` from context, which is a common source of inference failures. A conversion names its target, as in `Int64.from_integer(count)`. |
 | `++`, `--`, and chained comparisons | [Operators](#operators) |
 | A string concatenation operator | [Strings](#strings) |

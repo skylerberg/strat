@@ -3,7 +3,7 @@ type checked = {
   tables : Tables.published;
   used_packages : Path.package list;
   places_without_keyword : (Syntax.id * Language.Mode.t) list;
-  mode_keywords : Core.mode_keyword list;
+  mode_keywords : (Source.node_id * Source.node_id) list;
   capability_uses : Types.capability_set;
 }
 
@@ -391,15 +391,15 @@ let check (lookups : Lookups.t) (key : Resolve.Names.key) ~checks_body =
   let resolved =
     Resolve.merge
       (List.map
-         (fun section -> lookups.interface.read_resolved section key)
+         (fun section -> lookups.read_resolved section key)
          (if checks_body then Resolve.sections else [ Interface; Contract ]))
   in
-  let elaborated = lookups.interface.read_elaborated_interface key in
+  let elaborated = lookups.read_elaborated_interface key in
   let module_ = key.module_ in
-  let definition = lookups.interface.names.read_definition key in
-  let has_syntax_error part = Resolve.Names.is_broken lookups.interface.names key part in
+  let definition = lookups.names.read_definition key in
+  let has_syntax_error part = Resolve.Names.is_broken lookups.names key part in
   let context =
-    Interface.Elaborator.create lookups.interface resolved
+    Interface.Elaborator.create lookups.elaboration resolved
       (Interface.Impls.read_scope lookups.interface key)
   in
   let state : State.state =
@@ -409,10 +409,9 @@ let check (lookups : Lookups.t) (key : Resolve.Names.key) ~checks_body =
       package = module_.package;
       definition;
       resolved;
-      order = lookups.interface.names.read_order key;
+      order = lookups.names.read_order key;
       signatures = Signatures.create ();
-      visible_packages =
-        lazy (Resolve.Names.list_visible_packages lookups.interface.names module_.package);
+      visible_packages = lazy (Resolve.Names.list_visible_packages lookups.names module_.package);
       tables = Tables.create (definition.id + 1);
       diagnostics = [];
       unifier =

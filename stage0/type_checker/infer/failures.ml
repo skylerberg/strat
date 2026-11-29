@@ -123,40 +123,29 @@ let add_mismatch_diagnostic (state : State.state) at ~(sides : (Types.ty * Types
       | Some report -> report
       | None -> State.add_diagnostic state (Mismatch { at; mismatch; decision = None }))
 
-let add_mismatch ?copy (state : State.state) at ~expected ~actual =
+let add_mismatch ?(holds_view = false) (state : State.state) at ~expected ~actual =
   add_mismatch_diagnostic state at
     ~sides:[ (actual, expected); (expected, actual) ]
     (Expected
-       { expected = State.make_shown state expected; actual = State.make_shown state actual; copy })
+       {
+         expected = State.make_shown state expected;
+         actual = State.make_shown state actual;
+         holds_view;
+       })
 
-let add_operand_mismatch (state : State.state) ~at ~left:(left_origin, left)
-    ~right:(right_origin, right) =
+let add_operand_mismatch (state : State.state) ~at ~left ~right:(right_origin, right) =
   let left_type = State.normalize state left and right_type = State.normalize state right in
   if
     State.is_within state left_type Types.integer_types
     && State.is_within state right_type Types.integer_types
-  then begin
-    let is_range_within narrower wider =
-      match (Types.find_integer_range narrower, Types.find_integer_range wider) with
-      | Some (low, high), Some (wider_low, wider_high) ->
-          Z.geq low wider_low && Z.leq high wider_high
-      | _ -> false
-    in
-    let widening : Catalog.Inference.widening option =
-      if is_range_within right_type left_type then
-        Some { side = Right; operand = right_origin; target = left_type }
-      else if is_range_within left_type right_type then
-        Some { side = Left; operand = left_origin; target = right_type }
-      else None
-    in
+  then
     add_mismatch_diagnostic state at
       ~sides:[ (left, right); (right, left) ]
-      (Mismatched_integers { left = left_type; right = right_type; widening })
-  end
+      (Mismatched_integers { left = left_type; right = right_type })
   else add_mismatch state right_origin ~expected:left ~actual:right
 
-let report_mismatch ?copy (state : State.state) at ~expected ~actual =
-  ignore (add_mismatch ?copy state at ~expected ~actual)
+let report_mismatch ?holds_view (state : State.state) at ~expected ~actual =
+  ignore (add_mismatch ?holds_view state at ~expected ~actual)
 
 let report_unmet_bound (state : State.state) ~at ~of_type ~sides ~impl_need subject
     (bound : Types.trait_reference) ~associated =
@@ -209,12 +198,12 @@ let report_requirement (state : State.state) (goal : State.goal) ?associated ~im
         | _ -> []
       in
       report_unmet_bound state ~at ~of_type ~sides ~impl_need shown bound ~associated
-  | ( Operator { at; operands = Some (left, right) },
+  | ( Operator { at; right_operand = Some right },
       Implements { trait_arguments = [ Types.Type argument ]; _ } )
     when Option.is_none associated && Option.is_none impl_need
          && State.is_within state goal.subject Types.number_types
          && State.is_within state argument Types.number_types ->
-      add_operand_mismatch state ~at ~left:(left, goal.subject) ~right:(right, argument)
+      add_operand_mismatch state ~at ~left:goal.subject ~right:(right, argument)
   | Operator { at; _ }, Implements trait ->
       State.add_diagnostic state
         (match associated with

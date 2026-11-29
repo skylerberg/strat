@@ -59,6 +59,7 @@ type t =
   | Deserialize
   | Serializer
   | Deserializer
+  | Serialization_error
   | Deserialize_required
   | Deserialize_optional
   | Unknown_variant
@@ -91,11 +92,11 @@ type method_ =
   | From_from
   | Model_model
   | Index_at
-  | Index_mut_at
+  | Index_mut_at_mut
   | Index_assign_assign
   | Iterable_count
   | Iterable_element
-  | Iterable_mut_element
+  | Iterable_mut_element_mut
   | Cursor_next
   | Finite_cursor_remaining
   | Into_cursor_cursor
@@ -174,7 +175,7 @@ type field =
   | Result_err_error
 
 type field_owner = Record of t | Variant of variant
-type method_location = { owner : t; name : string; receiver : Path.receiver }
+type method_location = { owner : t; name : string }
 
 let items =
   [
@@ -238,6 +239,7 @@ let items =
     (Deserialize, [ "serialization" ], "Deserialize");
     (Serializer, [ "serialization" ], "Serializer");
     (Deserializer, [ "serialization" ], "Deserializer");
+    (Serialization_error, [ "serialization" ], "Error");
     (Deserialize_required, [ "serialization" ], "required");
     (Deserialize_optional, [ "serialization" ], "optional");
     (Unknown_variant, [ "serialization" ], "unknown_variant");
@@ -256,64 +258,64 @@ let items =
 
 let methods =
   [
-    (Add_add, Add, "add", Path.Instance Read);
-    (Subtract_subtract, Subtract, "subtract", Instance Read);
-    (Multiply_multiply, Multiply, "multiply", Instance Read);
-    (Divide_divide, Divide, "divide", Instance Read);
-    (Remainder_remainder, Remainder, "remainder", Instance Read);
-    (Negate_negate, Negate, "negate", Instance Read);
-    (Equal_equal, Equal, "equal", Instance Read);
-    (Ordered_compare, Ordered, "compare", Instance Read);
-    (Hash_hash, Hash, "hash", Instance Read);
-    (Hasher_write, Hasher, "write", Instance Read);
-    (Default_default, Default, "default", Static);
-    (Display_display, Display, "display", Instance Read);
-    (Copyable_copy, Copyable, "copy", Instance Read);
-    (From_from, From, "from", Static);
-    (Model_model, Model, "model", Instance Read);
-    (Index_at, Index, "at", Instance Read);
-    (Index_mut_at, Index_mut, "at", Instance Mut);
-    (Index_assign_assign, Index_assign, "assign", Instance Mut);
-    (Iterable_count, Iterable, "count", Instance Read);
-    (Iterable_element, Iterable, "element", Instance Read);
-    (Iterable_mut_element, Iterable_mut, "element", Instance Mut);
-    (Cursor_next, Cursor, "next", Instance Mut);
-    (Finite_cursor_remaining, Finite_cursor, "remaining", Instance Read);
-    (Into_cursor_cursor, Into_cursor, "cursor", Instance Own);
-    (Fixed_width_integer_minimum_value, Fixed_width_integer, "minimum_value", Static);
-    (Fixed_width_integer_maximum_value, Fixed_width_integer, "maximum_value", Static);
-    (Fixed_width_integer_bit_width, Fixed_width_integer, "bit_width", Static);
-    (List_from_storage, List, "from_storage", Static);
-    (String_push, String, "push", Instance Mut);
-    (From_template_from_template, From_template, "from_template", Static);
-    (From_template_is_valid_template, From_template, "is_valid_template", Static);
-    (From_elements_from_elements, From_elements, "from_elements", Static);
-    (From_entries_from_entries, From_entries, "from_entries", Static);
-    (Sequence_length, Sequence, "length", Instance Read);
-    (Sequence_sum, Sequence, "sum", Instance Read);
-    (Finite_set_contains, Finite_set, "contains", Instance Read);
-    (Finite_set_size, Finite_set, "size", Instance Read);
-    (Finite_map_contains_key, Finite_map, "contains_key", Instance Read);
-    (Finite_map_get, Finite_map, "get", Instance Read);
-    (Finite_map_size, Finite_map, "size", Instance Read);
-    (Serialize_serialize, Serialize, "serialize", Instance Read);
-    (Deserialize_deserialize, Deserialize, "deserialize", Static);
-    (Serializer_field, Serializer, "field", Instance Mut);
-    (Serializer_begin_record, Serializer, "begin_record", Instance Mut);
-    (Serializer_end_record, Serializer, "end_record", Instance Mut);
-    (Serializer_begin_variant, Serializer, "begin_variant", Instance Mut);
-    (Serializer_end_variant, Serializer, "end_variant", Instance Mut);
-    (Deserializer_begin_record, Deserializer, "begin_record", Instance Mut);
-    (Deserializer_end_record, Deserializer, "end_record", Instance Mut);
-    (Deserializer_variant, Deserializer, "variant", Instance Mut);
-    (Deserializer_end_variant, Deserializer, "end_variant", Instance Mut);
-    (Deserializer_error, Deserializer, "error", Instance Read);
-    (Tasks_open, Tasks, "open", Static);
-    (Tasks_spawn, Tasks, "spawn", Static);
-    (Tasks_join, Tasks, "join", Static);
-    (Tasks_cancel, Tasks, "cancel", Static);
-    (Tasks_lock, Tasks, "lock", Static);
-    (Tasks_unlock, Tasks, "unlock", Static);
+    (Add_add, Add, "add");
+    (Subtract_subtract, Subtract, "subtract");
+    (Multiply_multiply, Multiply, "multiply");
+    (Divide_divide, Divide, "divide");
+    (Remainder_remainder, Remainder, "remainder");
+    (Negate_negate, Negate, "negate");
+    (Equal_equal, Equal, "equal");
+    (Ordered_compare, Ordered, "compare");
+    (Hash_hash, Hash, "hash");
+    (Hasher_write, Hasher, "write");
+    (Default_default, Default, "default");
+    (Display_display, Display, "display");
+    (Copyable_copy, Copyable, "copy");
+    (From_from, From, "from");
+    (Model_model, Model, "model");
+    (Index_at, Index, "at");
+    (Index_mut_at_mut, Index_mut, "at_mut");
+    (Index_assign_assign, Index_assign, "assign");
+    (Iterable_count, Iterable, "count");
+    (Iterable_element, Iterable, "element");
+    (Iterable_mut_element_mut, Iterable_mut, "element_mut");
+    (Cursor_next, Cursor, "next");
+    (Finite_cursor_remaining, Finite_cursor, "remaining");
+    (Into_cursor_cursor, Into_cursor, "cursor");
+    (Fixed_width_integer_minimum_value, Fixed_width_integer, "minimum_value");
+    (Fixed_width_integer_maximum_value, Fixed_width_integer, "maximum_value");
+    (Fixed_width_integer_bit_width, Fixed_width_integer, "bit_width");
+    (List_from_storage, List, "from_storage");
+    (String_push, String, "push");
+    (From_template_from_template, From_template, "from_template");
+    (From_template_is_valid_template, From_template, "is_valid_template");
+    (From_elements_from_elements, From_elements, "from_elements");
+    (From_entries_from_entries, From_entries, "from_entries");
+    (Sequence_length, Sequence, "length");
+    (Sequence_sum, Sequence, "sum");
+    (Finite_set_contains, Finite_set, "contains");
+    (Finite_set_size, Finite_set, "size");
+    (Finite_map_contains_key, Finite_map, "contains_key");
+    (Finite_map_get, Finite_map, "get");
+    (Finite_map_size, Finite_map, "size");
+    (Serialize_serialize, Serialize, "serialize");
+    (Deserialize_deserialize, Deserialize, "deserialize");
+    (Serializer_field, Serializer, "field");
+    (Serializer_begin_record, Serializer, "begin_record");
+    (Serializer_end_record, Serializer, "end_record");
+    (Serializer_begin_variant, Serializer, "begin_variant");
+    (Serializer_end_variant, Serializer, "end_variant");
+    (Deserializer_begin_record, Deserializer, "begin_record");
+    (Deserializer_end_record, Deserializer, "end_record");
+    (Deserializer_variant, Deserializer, "variant");
+    (Deserializer_end_variant, Deserializer, "end_variant");
+    (Deserializer_error, Deserializer, "error");
+    (Tasks_open, Tasks, "open");
+    (Tasks_spawn, Tasks, "spawn");
+    (Tasks_join, Tasks, "join");
+    (Tasks_cancel, Tasks, "cancel");
+    (Tasks_lock, Tasks, "lock");
+    (Tasks_unlock, Tasks, "unlock");
   ]
 
 let associated_types =
@@ -380,22 +382,19 @@ let of_path path = Path.Map.find_opt path by_path
 let is known path = of_path path = Some known
 
 let locate_method =
-  index_rows "method"
-    (List.map
-       (fun (method_, owner, name, receiver) -> (method_, { owner; name; receiver }))
-       methods)
+  index_rows "method" (List.map (fun (method_, owner, name) -> (method_, { owner; name })) methods)
 
 let make_method_path method_ =
-  let { owner; name; receiver } = locate_method method_ in
-  Path.Method { owner = make_path owner; name; receiver }
+  let { owner; name } = locate_method method_ in
+  Path.Method { owner = make_path owner; name }
 
 let make_impl_method_path method_ ~impl =
-  let { name; receiver; _ } = locate_method method_ in
-  Path.Method { owner = impl; name; receiver }
+  let { name; _ } = locate_method method_ in
+  Path.Method { owner = impl; name }
 
 let methods_by_path =
   Path.Map.of_seq
-    (List.to_seq (List.map (fun (method_, _, _, _) -> (make_method_path method_, method_)) methods))
+    (List.to_seq (List.map (fun (method_, _, _) -> (make_method_path method_, method_)) methods))
 
 let find_method path = Path.Map.find_opt path methods_by_path
 let is_method method_ path = find_method path = Some method_
@@ -454,7 +453,7 @@ module For_testing = struct
   type nonrec field_owner = field_owner = Record of t | Variant of variant
 
   let all = List.map (fun (known, _, _) -> known) items
-  let all_methods = List.map (fun (method_, _, _, _) -> method_) methods
+  let all_methods = List.map (fun (method_, _, _) -> method_) methods
 
   let all_associated_types =
     List.map (fun (associated, owner, _) -> (associated, owner)) associated_types

@@ -1,5 +1,5 @@
-let make ?(notes = []) ?(fixes = []) code location message : Nodes.description =
-  { code = Ownership code; severity = Error; location; message; notes; fixes }
+let make ?(notes = []) code location message : Nodes.description =
+  { code = Ownership code; severity = Error; location; message; notes }
 
 let show_root = function
   | Ownership.Self -> [ Description.Text "self" ]
@@ -52,20 +52,6 @@ let describe_loan loan =
       :: show_lender loan.lender
     @ through @ [ Text "." ]
 
-let copy_fix title = function
-  | Some { Ownership.moved; own_keyword } ->
-      [
-        {
-          Description.title = [ Text title ];
-          edits =
-            (match own_keyword with
-              | Some (written, operand) -> [ Build.delete (Start written) (Start operand) ]
-              | None -> [])
-            @ [ Build.insert_after moved [ Text ".copy()" ] ];
-        };
-      ]
-  | None -> []
-
 let show_schedule : Language.Loop_mode.t -> string = function
   | Parallel -> "parallel"
   | Concurrent -> "concurrent"
@@ -84,14 +70,6 @@ let describe_act = function
         "A `mut` parameter stores only views that the function receives." )
   | Lends -> ([ Text "lends" ], "A method lends a view only of its parameters.")
 
-let scrutinee_fix scrutinee =
-  {
-    Description.title =
-      (Description.Text "Move " :: code_of (show_root scrutinee.Ownership.scrutinee))
-      @ [ Text " with `own`." ];
-    edits = [ Build.insert_before scrutinee.written [ Text "own " ] ];
-  }
-
 let show_scrutinee_view scrutinee =
   (if scrutinee.Ownership.is_part then [ Description.Text "part of " ] else [])
   @ code_of (show_root scrutinee.scrutinee)
@@ -105,8 +83,8 @@ let describe : Ownership.t -> Nodes.description = function
         @ Description.Text (Printf.sprintf " cannot %s while " (show_verb verb))
           :: code_of (show_root holder)
         @ [ Text ", which views it, is still live." ])
-  | Moved_out_of_lent { at = origin; copy } ->
-      make Not_owned (Build.at origin) ~fixes:(copy_fix "Copy it." copy)
+  | Moved_out_of_lent { at = origin } ->
+      make Not_owned (Build.at origin)
         [
           Text
             "This part is lent, so it cannot be moved: the loan ends when the statement ends. Copy \
@@ -151,9 +129,8 @@ let describe : Ownership.t -> Nodes.description = function
                   would dangle."
                  (show_holder holder));
           ])
-  | Lent_part_bound { at = origin; copy } ->
+  | Lent_part_bound { at = origin } ->
       make Lent_part_escapes (Build.at origin)
-        ~fixes:(copy_fix "Copy the scrutinee." copy)
         [
           Text
             "This part is lent only until the statement ends, so it cannot be bound to a name. Use \
@@ -229,34 +206,27 @@ let describe : Ownership.t -> Nodes.description = function
               " itself, which makes it self-referential. The caller does not know about the view, \
                so it could mutate that part and invalidate the view.";
           ])
-  | Stored_view_of_borrowed { at = origin; parameter; holder; declaration } ->
+  | Stored_view_of_borrowed { at = origin; parameter; holder; view_type } ->
       let shown_parameter = code_of (show_root parameter) in
-      let fixes, advice =
-        match declaration with
-        | Some { type_node; view_type } ->
-            ( [
-                {
-                  Description.title = [ Text "Declare it `view`." ];
-                  edits = [ Build.insert_before type_node [ Text "view " ] ];
-                };
-              ],
-              (Description.Text "Declare " :: shown_parameter)
-              @ (Description.Text " as a view, as in `" :: show_root parameter)
-              @ [
-                  Text
-                    (Printf.sprintf ": %s`, so that each caller keeps its argument borrowed."
-                       (Types.show view_type));
-                ] )
+      let advice =
+        match view_type with
+        | Some view_type ->
+            (Description.Text "Declare " :: shown_parameter)
+            @ (Description.Text " as a view, as in `" :: show_root parameter)
+            @ [
+                Text
+                  (Printf.sprintf ": %s`, so that each caller keeps its argument borrowed."
+                     (Types.show view_type));
+              ]
         | None ->
-            ( [],
-              (Description.Text "Take the stored part of " :: shown_parameter)
-              @ [
-                  Text
-                    " as a view, such as a `view List` or a `view String`, so that each caller \
-                     keeps its argument borrowed.";
-                ] )
+            (Description.Text "Take the stored part of " :: shown_parameter)
+            @ [
+                Text
+                  " as a view, such as a `view List` or a `view String`, so that each caller keeps \
+                   its argument borrowed.";
+              ]
       in
-      make View_escapes (Build.at origin) ~fixes
+      make View_escapes (Build.at origin)
         ((Description.Text "This stores a view of " :: shown_parameter)
         @ (Description.Text " in " :: code_of (show_root holder))
         @ (Description.Text ", which outlives this function, but " :: shown_parameter)
@@ -345,38 +315,31 @@ let describe : Ownership.t -> Nodes.description = function
                 give the caller another method that says whether the place is there."
                variant);
         ]
-  | Needs_lent_mut { at = origin; place; copy } ->
+  | Needs_lent_mut { at = origin; place } ->
       make Needs_lent_mut (Build.at origin)
-        ~fixes:
-          ({
-             title = [ Text "Lend it `mut`." ];
-             edits = [ Build.insert_before origin [ Text "mut " ] ];
-           }
-          :: copy_fix "Pass a copy." copy)
         (code_of (show_place place)
         @ [
             Text
               " is a place in a value that is lent `mut`, so the place is lent `mut` too. Pass it \
                `mut`, or pass a copy.";
           ])
-  | Returned_view_of_scrutinee { at = origin; place; scrutinee; copy } ->
+  | Returned_view_of_scrutinee { at = origin; place; scrutinee } ->
       make Needs_owned (Build.at origin)
-        ~fixes:(scrutinee_fix scrutinee :: copy_fix "Return a copy." copy)
         ((Description.Text "A returned value must be owned, and " :: code_of (show_place place))
         @ (Description.Text " views " :: show_scrutinee_view scrutinee)
         @ (Description.Text ". Move " :: code_of (show_root scrutinee.scrutinee))
         @ (Description.Text " with `own` where " :: code_of (show_root place.root))
         @ [ Text " is bound, or return a copy." ])
-  | Returned_unowned { at = origin; place; views_literal; copy } ->
-      make Needs_owned (Build.at origin) ~fixes:(copy_fix "Return a copy." copy)
+  | Returned_unowned { at = origin; place; views_literal } ->
+      make Needs_owned (Build.at origin)
         ((Description.Text "A returned value must be owned, and " :: code_of (show_place place))
         @ [
             Text
               (Printf.sprintf " %s. Return a copy."
                  (if views_literal then "views a string literal" else "is not owned here"));
           ])
-  | Moved_element { at = origin; place; copy } ->
-      make Not_owned (Build.at origin) ~fixes:(copy_fix "Copy it." copy)
+  | Moved_element { at = origin; place } ->
+      make Not_owned (Build.at origin)
         (code_of (show_place place)
         @ [
             Text
@@ -387,8 +350,8 @@ let describe : Ownership.t -> Nodes.description = function
                  | Indexed :: _ -> "an element"
                  | Field _ :: _ | [] -> "part of an element"));
           ])
-  | Moved_range { at = origin; place; copy; view_type } ->
-      make Not_owned (Build.at origin) ~fixes:(copy_fix "Copy it." copy)
+  | Moved_range { at = origin; place; view_type } ->
+      make Not_owned (Build.at origin)
         (code_of (show_place place)
         @ [
             Text
@@ -397,25 +360,24 @@ let describe : Ownership.t -> Nodes.description = function
                   collection. Copy it, or keep a view of it in a place of type `%s`."
                  (Types.show view_type));
           ])
-  | Moved_constant { at = origin; place; copy } ->
-      make Not_owned (Build.at origin) ~fixes:(copy_fix "Copy it." copy)
+  | Moved_constant { at = origin; place } ->
+      make Not_owned (Build.at origin)
         (code_of (show_place place)
         @ [
             Text
               (Printf.sprintf " is %s, so it cannot be moved. Copy it instead."
                  (if place.steps = [] then "a constant" else "part of a constant"));
           ])
-  | Moved_literal_view { at = origin; place; copy } ->
-      make Not_owned (Build.at origin) ~fixes:(copy_fix "Copy it." copy)
+  | Moved_literal_view { at = origin; place } ->
+      make Not_owned (Build.at origin)
         (code_of (show_place place)
         @ [
             Text
               " views a string literal, so it cannot be moved: its new owner would free the \
                literal's static buffer. Copy it instead.";
           ])
-  | Moved_view_of_scrutinee { at = origin; place; scrutinee; copy } ->
+  | Moved_view_of_scrutinee { at = origin; place; scrutinee } ->
       make Not_owned (Build.at origin)
-        ~fixes:(scrutinee_fix scrutinee :: copy_fix "Copy it." copy)
         (code_of (show_place place)
         @ (Description.Text " views " :: show_scrutinee_view scrutinee)
         @ Description.Text ", so it cannot be moved. Move "
@@ -423,28 +385,21 @@ let describe : Ownership.t -> Nodes.description = function
         @ (Description.Text " with `own` where " :: code_of (show_root place.root))
         @ (Description.Text " is bound, or copy " :: code_of (show_place place))
         @ [ Text "." ])
-  | Moved_view { at = origin; place; copy } ->
-      make Not_owned (Build.at origin) ~fixes:(copy_fix "Copy it." copy)
+  | Moved_view { at = origin; place } ->
+      make Not_owned (Build.at origin)
         (code_of (show_place place)
         @ [
             Text
               (Printf.sprintf " is %s, so it cannot be moved. Copy it instead."
                  (if place.steps = [] then "a view" else "part of a view"));
           ])
-  | Needs_own_keyword { at = origin; place; copy } ->
+  | Needs_own_keyword { at = origin; place } ->
       make Needs_owned (Build.at origin)
-        ~fixes:
-          ({
-             title = [ Text "Move it with `own`." ];
-             edits = [ Build.insert_before origin [ Text "own " ] ];
-           }
-          :: copy_fix "Copy it." copy)
         ((Description.Text "An owned value is needed here, and " :: code_of (show_place place))
         @ [ Text " is a place. Pass it `own` to move it, or copy it." ])
-  | Use_after_move { at = origin; place; moved; copy } ->
+  | Use_after_move { at = origin; place; moved } ->
       make Use_after_move (Build.at origin)
         ~notes:[ (Build.at moved, code_of (show_place place) @ [ Text " is moved here." ]) ]
-        ~fixes:(copy_fix "Pass a copy at the move instead." copy)
         (code_of (show_place place) @ [ Text " is used after it was moved." ])
   | Not_reinitialized_at_return { at = origin; moved; place } ->
       make Not_reinitialized (Build.at origin)
@@ -483,45 +438,26 @@ let describe : Ownership.t -> Nodes.description = function
                the whole list, or declare that the function changes only elements, with `modifies` \
                and `[..]`.";
           ])
-  | Undeclared_change
-      { at = origin; function_; parameter; part; last_entry; replaced_entry; removed_entries } ->
+  | Undeclared_change { at = origin; function_; parameter; part } ->
       let shown = Types.show_modified_part ~root:parameter part in
       let is_whole = part.field_path = [] && not part.is_elements in
       make Undeclared_change (Build.at origin)
-        ~fixes:
-          (match (replaced_entry, last_entry) with
-          | _ when is_whole -> []
-          | Some replaced, _ ->
-              [
-                {
-                  title =
-                    [
-                      Text
-                        (Printf.sprintf "Name `%s` in the `modifies` clause, in place of its parts."
-                           shown);
-                    ];
-                  edits =
-                    Build.replace replaced [ Text shown ]
-                    :: List.map
-                         (fun (entry, siblings) ->
-                           Build.remove_entry { covering = [ entry ] } siblings)
-                         removed_entries;
-                };
-              ]
-          | None, Some last ->
-              [
-                {
-                  title = [ Text (Printf.sprintf "Add `%s` to the `modifies` clause." shown) ];
-                  edits = [ Build.insert_after last [ Text (", " ^ shown) ] ];
-                };
-              ]
-          | None, None -> [])
         [
           Text
-            (Printf.sprintf
-               "%s changes here, and the `modifies` clause of `%s` does not name it. The proofs of \
-                its callers take every part of `%s` that the clause does not name to keep its \
-                value."
-               (if is_whole then Printf.sprintf "All of `%s`" shown else Printf.sprintf "`%s`" shown)
-               (Build.show_callee function_) parameter);
+            (let subject =
+               if is_whole then Printf.sprintf "All of `%s`" shown else Printf.sprintf "`%s`" shown
+             in
+             match function_ with
+             | Some function_ ->
+                 Printf.sprintf
+                   "%s changes here, and the `modifies` clause of `%s` does not name it. The \
+                    proofs of its callers take every part of `%s` that the clause does not name to \
+                    keep its value."
+                   subject (Build.show_callee function_) parameter
+             | None ->
+                 Printf.sprintf
+                   "%s changes here, and the function type's `modifies` clause does not name it. \
+                    Callers through that function type take every part of `%s` that the clause \
+                    does not name to keep its value."
+                   subject parameter);
         ]

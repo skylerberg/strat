@@ -28,8 +28,7 @@ let overlaps (tokens : Token.t array) piece (span : Source.span) =
   if span.start = span.stop then start <= span.start && span.start <= stop
   else span.start < stop && start < span.stop
 
-let attach_lexer_errors tokens ~lexer_diagnostics ~nested piece
-    ((item : _ Syntax.item), (diagnostics : Syntax_catalog.Parsing.t list)) =
+let attach_lexer_errors tokens ~lexer_diagnostics ~nested piece (item : _ Syntax.item) =
   let errors =
     List.filter
       (fun (span : Source.span) ->
@@ -38,7 +37,7 @@ let attach_lexer_errors tokens ~lexer_diagnostics ~nested piece
       (List.map (fun (diagnostic : Syntax_catalog.Lexing.t) -> diagnostic.at) lexer_diagnostics)
   in
   match errors with
-  | [] -> (item, diagnostics)
+  | [] -> item
   | _ ->
       let syntax_errors =
         List.map
@@ -47,18 +46,14 @@ let attach_lexer_errors tokens ~lexer_diagnostics ~nested piece
               (Source.make_span (max span.start item.base) (min span.stop item.stop)))
           errors
       in
-      ( {
-          item with
-          positions =
-            {
-              item.positions with
-              syntax_errors = List.sort_uniq compare (syntax_errors @ item.positions.syntax_errors);
-            };
-        },
-        List.map
-          (fun (diagnostic : Syntax_catalog.Parsing.t) ->
-            { diagnostic with has_lexer_errors = true })
-          diagnostics )
+      {
+        item with
+        positions =
+          {
+            item.positions with
+            syntax_errors = List.sort_uniq compare (syntax_errors @ item.positions.syntax_errors);
+          };
+      }
 
 let check_definition cursor (definition : Syntax.definition) =
   Precedence.check_definition cursor definition;
@@ -77,9 +72,11 @@ let parse_methods tokens ~lexer_diagnostics (container : Syntax.definition) piec
   | Some kind ->
       List.map
         (fun piece ->
-          attach_lexer_errors tokens ~lexer_diagnostics ~nested:[] piece
-            (parse_piece tokens piece (fun cursor ->
-                 check_definition cursor (Parse_definition.parse_method cursor ~container:kind))))
+          let item, diagnostics =
+            parse_piece tokens piece (fun cursor ->
+                check_definition cursor (Parse_definition.parse_method cursor ~container:kind))
+          in
+          (attach_lexer_errors tokens ~lexer_diagnostics ~nested:[] piece item, diagnostics))
         pieces
   | None -> []
 
@@ -91,9 +88,9 @@ let parse_definition tokens ~lexer_diagnostics piece :
         (check_definition cursor definition, methods))
   in
   let definition, method_pieces = parsed.value in
-  let definition, diagnostics =
+  let definition =
     attach_lexer_errors tokens ~lexer_diagnostics ~nested:method_pieces piece
-      ({ parsed with value = definition }, diagnostics)
+      { parsed with value = definition }
   in
   let methods = parse_methods tokens ~lexer_diagnostics definition.value method_pieces in
   ({ definition; methods = List.map fst methods }, diagnostics @ List.concat_map snd methods)
@@ -109,61 +106,40 @@ let use_path cursor : Syntax.path option =
     if not (Cursor.is_at_end cursor) then Cursor.fail cursor Line_break_after_module_path;
     names
   with
-  | last :: modules -> Some { modules = List.rev modules; last }
+  | last :: modules -> Some { modules = List.rev modules; last; resolved = None }
   | [] -> None
   | exception Cursor.Failed -> None
 
 let parse_use_line tokens piece = parse_piece tokens piece use_path
 
-let compute_line_stop (tokens : Token.t array) piece =
-  match tokens.(piece.stop).kind with
-  | Newline -> tokens.(piece.stop).span.stop
-  | _ -> tokens.(piece.stop - 1).span.stop
-
-let use_after_definition (tokens : Token.t array) piece (line : _ Syntax.item) ~destination =
-  {
-    Syntax_catalog.Parsing.at = Source.make_span line.base line.stop;
-    problem =
-      Use_after_definition
-        {
-          moved = Source.make_span line.base (compute_line_stop tokens piece);
-          destination = Source.make_zero_width destination;
-        };
-    has_lexer_errors = false;
-  }
-
 let parse tokens ~lexer_diagnostics =
-  let rec gather pieces ~uses ~definitions ~diagnostics ~destination =
+  let rec gather pieces ~uses ~definitions ~diagnostics =
     match pieces with
     | [] -> (List.rev uses, List.rev definitions, List.concat (List.rev diagnostics))
     | piece :: rest when is_use tokens piece ->
         let line, line_diagnostics = parse_use_line tokens piece in
-        let moved, destination =
-          match (definitions, destination) with
-          | [], _ -> ([], Some (compute_line_stop tokens piece))
-          | _ :: _, Some destination ->
-              ([ use_after_definition tokens piece line ~destination ], Some destination)
-          | _ :: _, None -> ([], None)
+        let misplaced =
+          match definitions with
+          | [] -> []
+          | _ :: _ ->
+              [
+                {
+                  Syntax_catalog.Parsing.at = Source.make_span line.base line.stop;
+                  problem = Use_after_definition;
+                };
+              ]
         in
         let uses =
           match line.value with Some path -> { line with value = path } :: uses | None -> uses
         in
-        gather rest ~uses ~definitions
-          ~diagnostics:((line_diagnostics @ moved) :: diagnostics)
-          ~destination
+        gather rest ~uses ~definitions ~diagnostics:((line_diagnostics @ misplaced) :: diagnostics)
     | piece :: rest ->
         let top_level, definition_diagnostics = parse_definition tokens ~lexer_diagnostics piece in
-        let destination =
-          match (definitions, destination) with
-          | [], None -> Some top_level.definition.base
-          | _ -> destination
-        in
         gather rest ~uses ~definitions:(top_level :: definitions)
           ~diagnostics:(definition_diagnostics :: diagnostics)
-          ~destination
   in
   let uses, definitions, diagnostics =
-    gather (split tokens) ~uses:[] ~definitions:[] ~diagnostics:[] ~destination:None
+    gather (split tokens) ~uses:[] ~definitions:[] ~diagnostics:[]
   in
   ({ Syntax.uses; definitions }, sort_by_start diagnostics)
 
@@ -194,8 +170,8 @@ module For_testing = struct
           | Whole (definition, methods) ->
               (Example_definition, Some (check_definition cursor definition, methods))
           | Signature_alone (_, signature) ->
-              Syntax_walk.visit_signature
-                (fun value -> Precedence.check_expression cursor value)
+              Syntax_walk.walk_signature
+                { Syntax_walk.ignore_all with expression = Precedence.check_expression cursor }
                 signature;
               Check.check_signature cursor signature;
               (Example_signature, None))
@@ -218,8 +194,8 @@ module For_testing = struct
             statement
           with
           | statement ->
-              Syntax_walk.visit_statement
-                (fun value -> Precedence.check_expression cursor value)
+              Syntax_walk.walk_statement_children
+                (Syntax_walk.make_expression_visitor (Precedence.check_expression cursor))
                 statement
           | exception Cursor.Failed -> ())
     in

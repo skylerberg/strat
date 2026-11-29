@@ -1,5 +1,6 @@
 type context = {
   interface : Interface.Lookups.t;
+  names : Resolve.Names.lookups;
   module_ : Path.module_;
   resolved : Resolve.resolved;
   tables : Infer.tables;
@@ -31,8 +32,7 @@ let collect_bindings (definition : Syntax.definition) =
       | [] -> ()
       | (field : Syntax.pattern_field) :: following ->
           (match (field.kind, following) with
-          | Field { kind = Binding name; _ }, next :: _ when has_rest ->
-              bind ~site name (Field_deletion { field = Written field.id; next = Written next.id })
+          | Field { kind = Binding name; _ }, _ :: _ when has_rest -> bind ~site name Field_deletion
           | Field { kind = Binding name; _ }, _ when has_rest || has_several_fields ->
               bind ~site name Field_wildcard
           | (Named_field (_, inner) | Field inner), _ -> visit_pattern ~site inner
@@ -43,46 +43,53 @@ let collect_bindings (definition : Syntax.definition) =
   in
   let refutable = { is_var = false; is_refutable_position = true }
   and irrefutable = { is_var = false; is_refutable_position = false } in
-  let rec visit_expression (value : Syntax.expression) =
-    (match value.kind with
-    | Is { pattern = written; _ } -> visit_pattern ~site:refutable written
-    | Lambda { parameters; _ } ->
-        List.iter
-          (fun (parameter : Syntax.lambda_parameter) ->
-            visit_pattern ~site:irrefutable parameter.pattern)
-          parameters
-    | Match { arms; _ } ->
-        List.iter
-          (fun (arm : Syntax.arm) -> List.iter (visit_pattern ~site:refutable) arm.patterns)
-          arms
-    | Quantified { binder = Binder_in (written, _); _ } -> visit_pattern ~site:irrefutable written
-    | _ -> ());
-    Syntax_walk.visit_expression_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      value
-  and visit_statement (written : Syntax.statement) =
-    (match written.kind with
-    | Let { pattern = written_pattern; is_var; else_; _ } ->
-        visit_pattern ~site:{ is_var; is_refutable_position = Option.is_some else_ } written_pattern
-    | For { pattern = written_pattern; _ } -> visit_pattern ~site:irrefutable written_pattern
-    | Assignment { target = { kind = Name last; _ }; operator = Assign; _ } ->
-        assigned := last.id :: !assigned
-    | _ -> ());
-    Syntax_walk.visit_statement_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      written
-  in
-  Syntax_walk.visit_definition ~on_statement:visit_statement visit_expression definition;
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun value ->
+          match value.kind with
+          | Is { pattern = written; _ } -> visit_pattern ~site:refutable written
+          | Lambda { parameters; _ } ->
+              List.iter
+                (fun (parameter : Syntax.lambda_parameter) ->
+                  visit_pattern ~site:irrefutable parameter.pattern)
+                parameters
+          | Match { arms; _ } ->
+              List.iter
+                (fun (arm : Syntax.arm) -> List.iter (visit_pattern ~site:refutable) arm.patterns)
+                arms
+          | Quantified { binder = Binder_in (written, _); _ } ->
+              visit_pattern ~site:irrefutable written
+          | _ -> ());
+      statement =
+        (fun written ->
+          match written.kind with
+          | Let { pattern = written_pattern; is_var; else_; _ } ->
+              visit_pattern
+                ~site:{ is_var; is_refutable_position = Option.is_some else_ }
+                written_pattern
+          | For { pattern = written_pattern; _ } -> visit_pattern ~site:irrefutable written_pattern
+          | Assignment { target = { kind = Name last; _ }; operator = Assign; _ } ->
+              assigned := last.id :: !assigned
+          | _ -> ());
+    }
+    definition;
   (List.rev !bindings, !assigned)
 
 let find_shadowed_constant context (occurrences : binding list) =
   let may_be_constant (occurrence : binding) =
     occurrence.site.is_refutable_position
-    && match occurrence.removal with Wildcard -> true | Field_wildcard | Field_deletion _ -> false
+    &&
+    match occurrence.removal with
+    | Wildcard -> true
+    | Field_wildcard | Field_deletion | Every_alternative -> false
   in
   match occurrences with
   | first :: _ when List.for_all may_be_constant occurrences ->
       Option.bind context.tables.local_types.(first.name.id) (fun type_ ->
-          Interface.Definition.find_shadowed_constant context.interface context.module_
-            ~name:first.name.text ~type_)
+          Interface.Definition.find_shadowed_constant context.interface ~names:context.names
+            context.module_ ~name:first.name.text ~type_)
   | _ -> None
 
 let check_unused context (definition : Syntax.definition) =
@@ -131,15 +138,15 @@ let check_unused context (definition : Syntax.definition) =
           report context (Unread_variable { binding = Written name.id; name = name.text })
         else
           let alternatives = List.rev (Hashtbl.find_all later_alternatives name.id) in
-          let occurrence (binding : binding) : Catalog.Usage.occurrence =
-            { binding = Written binding.name.id; removal = binding.removal }
+          let removal : Catalog.Usage.removal =
+            if alternatives <> [] then Every_alternative else binding.removal
           in
           report context
             (Unused_variable
                {
                  name = name.text;
-                 binding = occurrence binding;
-                 alternatives = List.map occurrence alternatives;
+                 binding = Written name.id;
+                 removal;
                  constant = find_shadowed_constant context (binding :: alternatives);
                }))
     bindings
@@ -147,35 +154,14 @@ let check_unused context (definition : Syntax.definition) =
 let check_block context (written : Syntax.block) =
   let rec check_statements = function
     | first :: (next :: _ as rest) ->
-        if Infer.statement_diverges context.tables first then begin
-          let last = List.nth rest (List.length rest - 1) in
-          report context (Unreachable_code { first = Written next.id; last = Written last.id })
-        end
+        if Infer.statement_diverges context.tables first then
+          report context (Unreachable_code { first = Written next.id })
         else check_statements rest
     | _ -> ()
   in
   check_statements written.statements
 
 let check_unreachable context (definition : Syntax.definition) =
-  let rec visit_expression (value : Syntax.expression) =
-    (match value.kind with
-    | Block block | Lambda { body = block; _ } | Provide { body = block; _ } ->
-        check_block context block
-    | If { then_; else_; _ } -> (
-        check_block context then_;
-        match else_ with Some (Else block) -> check_block context block | _ -> ())
-    | _ -> ());
-    Syntax_walk.visit_expression_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      value
-  and visit_statement (written : Syntax.statement) =
-    (match written.kind with
-    | For { body; _ } | While { body; _ } | Proof body -> check_block context body
-    | Parallel _ | Concurrent _ -> ()
-    | Let { else_ = Some block; _ } -> check_block context block
-    | _ -> ());
-    Syntax_walk.visit_statement_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      written
-  in
   let bodies =
     match definition.kind with
     | Function { body; _ } | Test { body; _ } | Theorem { body; _ } | Law_proof { body; _ } ->
@@ -188,7 +174,27 @@ let check_unreachable context (definition : Syntax.definition) =
     | _ -> []
   in
   List.iter (check_block context) bodies;
-  Syntax_walk.visit_definition ~on_statement:visit_statement visit_expression definition
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun value ->
+          match value.kind with
+          | Block block | Lambda { body = block; _ } | Provide { body = block; _ } ->
+              check_block context block
+          | If { then_; else_; _ } -> (
+              check_block context then_;
+              match else_ with Some (Else block) -> check_block context block | _ -> ())
+          | _ -> ());
+      statement =
+        (fun written ->
+          match written.kind with
+          | For { body; _ } | While { body; _ } | Proof body -> check_block context body
+          | Parallel _ | Concurrent _ -> ()
+          | Let { else_ = Some block; _ } -> check_block context block
+          | _ -> ());
+    }
+    definition
 
 type place =
   | Self_place
@@ -265,32 +271,36 @@ let check_comparison context (value : Syntax.expression) comparison (left : Synt
   | _ -> ()
 
 let check_self_comparisons context (definition : Syntax.definition) =
-  let rec visit_expression (value : Syntax.expression) =
-    (match value.kind with
-    | Binary { operator = Comparison comparison; left; right; _ } ->
-        check_comparison context value comparison left right
-    | _ -> ());
-    Syntax_walk.visit_expression_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      value
-  and visit_statement (written : Syntax.statement) =
-    match written.kind with
-    | For { iterable; body; _ } ->
-        visit_expression iterable;
-        visit_block body
-    | While { condition; body; _ } ->
-        visit_expression condition;
-        visit_block body
-    | Proof _ -> ()
-    | _ ->
-        Syntax_walk.visit_statement_parts ~on_expression:visit_expression
-          ~on_statement:visit_statement written
-  and visit_block (block : Syntax.block) = List.iter visit_statement block.statements in
+  let rec visit =
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun value ->
+          (match value.kind with
+          | Binary { operator = Comparison comparison; left; right; _ } ->
+              check_comparison context value comparison left right
+          | _ -> ());
+          Syntax_walk.walk_expression_children visit value);
+      statement =
+        (fun written ->
+          match written.kind with
+          | For { iterable; body; _ } ->
+              visit.expression iterable;
+              visit_block body
+          | While { condition; body; _ } ->
+              visit.expression condition;
+              visit_block body
+          | Proof _ -> ()
+          | _ -> Syntax_walk.walk_statement_children visit written);
+    }
+  and visit_block (block : Syntax.block) = List.iter visit.statement block.statements in
   match definition.kind with Function { body; _ } | Test { body; _ } -> visit_block body | _ -> ()
 
-let check interface (key : Resolve.Names.key) ~definition ~resolved ~tables ~capability_uses =
-  let context = { interface; module_ = key.module_; resolved; tables; diagnostics = [] } in
+let check interface ~elaboration ~names (key : Resolve.Names.key) ~definition ~resolved ~tables
+    ~capability_uses =
+  let context = { interface; names; module_ = key.module_; resolved; tables; diagnostics = [] } in
   check_unused context definition;
   check_unreachable context definition;
   check_self_comparisons context definition;
-  Unused_capability.find interface key ~definition ~resolved ~capability_uses
+  Unused_capability.find interface ~elaboration key ~definition ~resolved ~capability_uses
   @ List.rev context.diagnostics

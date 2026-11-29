@@ -6,7 +6,6 @@ val list_impls_of_trait_for_type :
 
 val list_impls_of_trait : Lookups.t -> trait:Path.t -> Path.package -> Path.t list
 val derived_generics : Types.generic list -> Types.trait_reference -> Types.generic list
-val derive_interface : Lookups.t -> type_:Path.t -> trait:Path.t -> Types.impl_interface option
 
 type implementation = {
   impl : Types.impl_interface;
@@ -48,13 +47,6 @@ val match_type :
   Types.ty ->
   Types.substitution option
 
-val match_arguments :
-  variables:Types.parameter list ->
-  Types.substitution ->
-  Types.argument list ->
-  Types.argument list ->
-  Types.substitution option
-
 type solution = Evidence of Types.evidence | Built_in | Accepted of Types.ty
 type bounds = Properties.Bounds.t
 
@@ -79,8 +71,7 @@ type method_code =
   | Method_of_impl of { impl : Path.t; substitution : Types.substitution }
   | Declaration_for_view
 
-val locate_method :
-  Lookups.t -> Types.evidence -> name:string -> receiver:Path.receiver -> method_code option
+val locate_method : Lookups.t -> Types.evidence -> name:string -> method_code option
 
 type obligation =
   | Provides of Types.trait_method

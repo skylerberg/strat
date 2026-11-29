@@ -40,17 +40,20 @@ let locate_expression text written occurrence =
               span.stop - span.start
             in
             let is_exact value = measure value = String.length written in
-            let rec visit (value : Syntax.expression) =
-              (if base + spans.(value.id).start = offset then
-                 match !best with
-                 | Some (other : Syntax.expression)
-                   when is_exact other || ((not (is_exact value)) && measure other <= measure value)
-                   ->
-                     ()
-                 | _ -> best := Some value);
-              Syntax_walk.visit_children visit value
-            in
-            Syntax_walk.visit_definition visit definition;
+            Syntax_walk.walk_definition
+              {
+                Syntax_walk.ignore_all with
+                expression =
+                  (fun value ->
+                    if base + spans.(value.id).start = offset then
+                      match !best with
+                      | Some (other : Syntax.expression)
+                        when is_exact other
+                             || ((not (is_exact value)) && measure other <= measure value) ->
+                          ()
+                      | _ -> best := Some value);
+              }
+              definition;
             Option.map (fun value -> (value, result)) !best
         | _ -> None)
       ((Support.make_names packages).list_declarations_in file)
@@ -74,7 +77,7 @@ let list_core_at text written occurrence =
       Core_walk.ignore_all with
       expression =
         (fun (node : Core.expression) ->
-          if Core_walk.locate_origin node.origin = value.id then nodes := node :: !nodes);
+          if Source.locate_origin node.origin = value.id then nodes := node :: !nodes);
     }
     form.definition;
   List.rev !nodes
@@ -104,19 +107,6 @@ let expect_type text written ?(occurrence = 1) expected =
       if Types.show type_ <> expected then
         Harness.fail "`%s` has type %s, not %s" written (Types.show type_) expected
   | None -> Harness.fail "`%s` has no type" written
-
-let expect_fix_titles text expected =
-  let packages = Support.setup [ ("app.main", text) ] in
-  let titles =
-    List.concat_map
-      (fun (diagnostic : Diagnostic.t) ->
-        List.map (fun (fix : Source.span Diagnostic.fix) -> fix.title) diagnostic.fixes)
-      (Support.run_check ~check packages "app.main")
-  in
-  if titles <> expected then
-    Harness.fail "expected the fixes [%s], got [%s]"
-      (String.concat "; " (List.map (Printf.sprintf "%S") expected))
-      (String.concat "; " (List.map (Printf.sprintf "%S") titles))
 
 let () =
   Harness.test "a part with a syntax error is not checked, and the other definitions are" (fun () ->
@@ -173,14 +163,10 @@ let () =
         "types.negated_unsigned");
   Harness.test "a negated literal is checked after the negation" (fun () ->
       expect_fine Fixtures.Infer.int8_let_of_minus_128);
-  Harness.test
-    "an integer literal where a float is expected is an error that says to write it as a float, \
-     with no fix" (fun () ->
-      let text = Fixtures.Infer.integer_literal_as_a_float in
-      expect_one_diagnostic text "types.integer_for_float"
+  Harness.test "an integer literal where a float is expected says to write it as a float" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.integer_literal_as_a_float "types.integer_for_float"
         ~says:
-          "An integer literal is never a float, and `Float64` is expected here. Write `1` as `1.0`.";
-      expect_fix_titles text []);
+          "An integer literal is never a float, and `Float64` is expected here. Write `1` as `1.0`.");
   Harness.test "a literal shift amount is a UInt64" (fun () ->
       expect_type Fixtures.Infer.shift_by_a_literal "3" ~occurrence:3 "UInt64");
   Harness.test "a loop variable's literal type is decided by the loop's body" (fun () ->
@@ -227,14 +213,13 @@ let () =
       expect_fine text;
       expect_type text "index" ~occurrence:2 "UInt8");
   Harness.test
-    "a loop variable given its default type by a method call is an error that says to declare the \
-     variable with a type, with no fix" (fun () ->
-      let text = Fixtures.Infer.range_loop_absolute_difference_then_bound_to_a_uint8 in
-      expect_one_diagnostic text "types.mismatch"
+    "a loop variable given its default type by a method call says to declare the variable with a \
+     type" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.range_loop_absolute_difference_then_bound_to_a_uint8
+        "types.mismatch"
         ~says:
           "`index` took its default type, `Int64`, at an earlier method call. Declare `index` with \
-           a type.";
-      expect_fix_titles text []);
+           a type.");
   Harness.test "a local used as two types is one error, at the second use" (fun () ->
       expect_one_diagnostic Fixtures.Infer.local_bound_to_two_types "types.mismatch"
         ~says:"An earlier statement decided that the type of `base` is `UInt8`.");
@@ -523,9 +508,9 @@ let () =
       expect_type text "second" ~occurrence:2 "Int64");
   Harness.test
     "a literal local given its default type by a member read is one error, with a note, that says \
-     to declare the local with a type, with no fix" (fun () ->
-      let text = Fixtures.Infer.field_of_a_product_then_literal_local_bound_to_a_uint8 in
-      expect_one_diagnostic text "types.mismatch"
+     to declare the local with a type" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.field_of_a_product_then_literal_local_bound_to_a_uint8
+        "types.mismatch"
         ~says:
           "Expected `UInt8`, found `Int64`. `count` took its default type, `Int64`, where the type \
            of an earlier value was needed. Declare `count` with a type."
@@ -533,8 +518,7 @@ let () =
           [
             ( "The type of this value is needed here, so `count` takes its default type `Int64`.",
               ("(span * count)", 1) );
-          ];
-      expect_fix_titles text []);
+          ]);
   Harness.test "literal arguments whose parameter type is a type parameter wait for a later use"
     (fun () ->
       let text = Fixtures.Infer.literals_passed_to_generic_parameters_then_bound_to_a_uint8 in
@@ -545,12 +529,10 @@ let () =
       expect_fine Fixtures.Infer.generic_result_passed_as_a_view)
 
 let () =
-  Harness.test
-    "a later statement does not change the structured type of an earlier local, and the mismatch \
-     with its default offers no conversion" (fun () ->
-      let text = Fixtures.Infer.later_statement_keeps_an_earlier_structured_type in
-      expect_one_diagnostic text "types.mismatched_integers" ~at:("small == count", 1);
-      expect_fix_titles text []);
+  Harness.test "a later statement does not change the structured type of an earlier local"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.later_statement_keeps_an_earlier_structured_type
+        "types.mismatched_integers" ~at:("small == count", 1));
   Harness.test "a local of literals for a bound's trait argument takes its default at the statement"
     (fun () ->
       let text = Fixtures.Infer.local_of_literals_for_a_trait_argument_of_a_bound in
@@ -561,17 +543,13 @@ let () =
       expect_fine text;
       expect_type text "3" "UInt8");
   Harness.test
-    "a local of an integer literal compared with a float is an error that says to write the \
-     literal as a float, with no fix" (fun () ->
-      let text = Fixtures.Infer.float_compared_with_an_integer_local in
-      expect_one_diagnostic text "types.integer_for_float" ~says:"Write `3` as `3.0`.";
-      expect_fix_titles text []);
-  Harness.test
-    "an integer literal added to a float literal is an error that says to write it as a float, \
-     with no fix" (fun () ->
-      let text = Fixtures.Infer.integer_literal_plus_a_float_literal in
-      expect_one_diagnostic text "types.integer_for_float" ~says:"Write `3` as `3.0`.";
-      expect_fix_titles text []);
+    "a local of an integer literal compared with a float says to write the literal as a float"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.float_compared_with_an_integer_local
+        "types.integer_for_float" ~says:"Write `3` as `3.0`.");
+  Harness.test "an integer literal added to a float literal says to write it as a float" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.integer_literal_plus_a_float_literal
+        "types.integer_for_float" ~says:"Write `3` as `3.0`.");
   Harness.test
     "a sum of integer literals compared with a float is an error that says to write each literal \
      as a float" (fun () ->
@@ -605,9 +583,8 @@ let () =
   Harness.test
     "a literal local given its default type by a member read and then expected as a float is an \
      error that says to write the literal as a float" (fun () ->
-      let text = Fixtures.Infer.field_of_a_product_then_literal_local_bound_to_a_float64 in
-      expect_one_diagnostic text "types.integer_for_float" ~says:"Write `2` as `2.0`.";
-      expect_fix_titles text []);
+      expect_one_diagnostic Fixtures.Infer.field_of_a_product_then_literal_local_bound_to_a_float64
+        "types.integer_for_float" ~says:"Write `2` as `2.0`.");
   Harness.test
     "a local given its default type by a method call and expected as a type that is no number is \
      not told to declare a type" (fun () ->
@@ -620,14 +597,12 @@ let () =
           ]
         (List.map
            (fun (diagnostic : Diagnostic.t) -> diagnostic.message)
-           (check (Support.setup [ ("app.main", text) ]) (Support.parse_file "app.main")));
-      expect_fix_titles text []);
+           (check (Support.setup [ ("app.main", text) ]) (Support.parse_file "app.main"))));
   Harness.test
     "a hexadecimal integer literal compared with a float is an error that spells it as a decimal \
      float" (fun () ->
-      let text = Fixtures.Infer.float_compared_with_a_hexadecimal_local in
-      expect_one_diagnostic text "types.integer_for_float" ~says:"Write `0x10` as `16.0`.";
-      expect_fix_titles text []);
+      expect_one_diagnostic Fixtures.Infer.float_compared_with_a_hexadecimal_local
+        "types.integer_for_float" ~says:"Write `0x10` as `16.0`.");
   Harness.test "a default inside a type argument is explained at the mismatch" (fun () ->
       expect_one_diagnostic Fixtures.Infer.vector_of_a_literal_added_then_bound_to_a_vector_of_uint8
         "types.mismatch" ~says:"`1` took its default type, `Int64`, at an earlier statement."
@@ -650,13 +625,13 @@ let () =
 let () =
   Harness.test
     "a bound that a literal local's default type fails is one error that says to declare the local \
-     with a type, with no fix" (fun () ->
-      let text = Fixtures.Infer.literal_local_passed_to_a_parameter_bounded_by_add_of_uint8 in
-      expect_one_diagnostic text "types.unsatisfied_bound"
+     with a type" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Infer.literal_local_passed_to_a_parameter_bounded_by_add_of_uint8
+        "types.unsatisfied_bound"
         ~says:
           "This needs `Int64: Add[UInt8]`, which does not hold. `first` took its default type, \
-           `Int64`, where the type of an earlier value was needed. Declare `first` with a type.";
-      expect_fix_titles text []);
+           `Int64`, where the type of an earlier value was needed. Declare `first` with a type.");
   Harness.test
     "a bound that a literal local's default type fails and several of its types meet is one error \
      that says to declare the local with a type" (fun () ->
@@ -768,21 +743,18 @@ let () =
   Harness.test
     "a local's method that two sealed traits declare gives the local its default type at the call, \
      and the error says to declare the local with a type" (fun () ->
-      let text = Fixtures.Infer.local_absolute_difference_then_bound_to_a_uint8 in
-      expect_one_diagnostic text "types.mismatch"
+      expect_one_diagnostic Fixtures.Infer.local_absolute_difference_then_bound_to_a_uint8
+        "types.mismatch"
         ~says:
           "`first` took its default type, `Int64`, at an earlier method call. Declare `first` with \
-           a type.";
-      expect_fix_titles text []);
+           a type.");
   Harness.test
     "a local's method of a trait that is not sealed gives the local its default type at the call, \
      and the error says to declare the local with a type" (fun () ->
-      let text = Fixtures.Infer.local_halved_then_bound_to_a_uint64 in
-      expect_one_diagnostic text "types.mismatch"
+      expect_one_diagnostic Fixtures.Infer.local_halved_then_bound_to_a_uint64 "types.mismatch"
         ~says:
           "`value` took its default type, `Int64`, at an earlier method call. Declare `value` with \
-           a type.";
-      expect_fix_titles text []);
+           a type.");
   Harness.test
     "a local's method that only UInt8 declares gives the local its default type at the call"
     (fun () ->
@@ -809,20 +781,18 @@ let () =
   Harness.test
     "a statement whose types depend on a literal local gives the local its default type, and the \
      error says to declare the local with a type" (fun () ->
-      let text = Fixtures.Infer.local_converted_to_bytes_then_bound_to_a_uint32 in
-      expect_one_diagnostic text "types.mismatch"
+      expect_one_diagnostic Fixtures.Infer.local_converted_to_bytes_then_bound_to_a_uint32
+        "types.mismatch"
         ~says:
           "`value` took its default type, `Int64`, at an earlier statement. Declare `value` with a \
-           type.";
-      expect_fix_titles text []);
+           type.");
   Harness.test "the result of a literal local's method passes to a read-only list parameter"
     (fun () -> expect_fine Fixtures.Infer.bytes_of_a_literal_local_passed_as_a_range);
   Harness.test
     "a literal local whose method gives an associated type takes its default type at that statement"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.local_unsigned_absolute_then_compared_with_a_uint8
-        "types.mismatched_integers"
-        ~fixed:("small == magnitude", "UInt64.from_integer(small) == magnitude"));
+        "types.mismatched_integers");
   Harness.test
     "a literal local joined with an associated type of another literal local takes the type the \
      other's default gives" (fun () ->
@@ -832,10 +802,9 @@ let () =
       expect_type text "chosen" ~occurrence:2 "UInt64")
 
 let () =
-  Harness.test "comparing integer types that differ is an error with a fix that converts" (fun () ->
+  Harness.test "comparing integer types that differ is an error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.comparison_of_uint64_and_uint32
-        "types.mismatched_integers"
-        ~fixed:("length == count", "length == UInt64.from_integer(count)"));
+        "types.mismatched_integers");
   Harness.test "a comparison views a list, an array, or a string that meets its view" (fun () ->
       expect_fine Fixtures.Infer.comparisons_of_owners_and_views);
   Harness.test "a comparison of a list with a range of another element type is a mismatch"
@@ -847,23 +816,20 @@ let () =
      the list or the string it stands for" (fun () ->
       expect_fine Fixtures.Infer.views_passed_as_owners_to_generic_parameters);
   Harness.test "a view is not passed to an `own` parameter of its viewed type" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.view_passed_as_an_own_key "types.mismatch"
-        ~fixed:("mut counts.insert(word, value: 1)", "mut counts.insert(word.copy(), value: 1)"));
+      expect_one_diagnostic Fixtures.Infer.view_passed_as_an_own_key "types.mismatch");
   Harness.test "a list is not passed as an array" (fun () ->
       expect_one_diagnostic Fixtures.Infer.range_passed_as_an_array_key "types.mismatch");
   Harness.test "a list of bytes is not passed as a string" (fun () ->
       expect_one_diagnostic Fixtures.Infer.byte_list_passed_as_a_string_key "types.mismatch");
   Harness.test "a map literal passed to a read-only map owns its keys" (fun () ->
       expect_fine Fixtures.Infer.map_literal_passed_to_a_read_only_map);
-  Harness.test "a view where its viewed type is owned is a mismatch with a fix to `copy()`"
-    (fun () ->
+  Harness.test "a view where its viewed type is owned is a mismatch" (fun () ->
       expect_one_diagnostic "fn f(name: view String) -> List[String] {\n  [name]\n}\n"
-        "types.mismatch" ~at:("name]", 1) ~fixed:("[name]", "[name.copy()]"));
+        "types.mismatch" ~at:("name]", 1));
   Harness.test "`copy()` of a view makes an owned value" (fun () ->
       expect_fine "fn f(items: view List[Int64]) -> List[Int64] {\n  items.copy()\n}\n");
-  Harness.test
-    "a view passed `own` where its owning type is expected is copied, and the redundant `own` \
-     removed" (fun () ->
+  Harness.test "a view passed `own` where its owning type is expected is a mismatch and redundant"
+    (fun () ->
       let text =
         "fn keep(name: own String) {}\n\nfn f(name: view String) {\n  keep(own name)\n}\n"
       in
@@ -871,41 +837,24 @@ let () =
         Support.run_check ~check (Support.setup [ ("app.main", text) ]) "app.main"
       in
       if Support.list_codes diagnostics <> [ "types.mismatch"; "types.redundant_mode" ] then
-        Harness.fail "found [%s]" (String.concat "; " (Support.list_codes diagnostics));
-      let fixed =
-        Diagnostic.apply_edits text
-          (List.concat_map
-             (fun (diagnostic : Diagnostic.t) ->
-               List.concat_map
-                 (fun (fix : Source.span Diagnostic.fix) -> fix.edits)
-                 diagnostic.fixes)
-             diagnostics)
-      in
-      if
-        fixed
-        <> "fn keep(name: own String) {}\n\nfn f(name: view String) {\n  keep(name.copy())\n}\n"
-      then Harness.fail "fixed to %S" fixed);
-  Harness.test "a view of elements that do not copy, where a list is owned, has no fix" (fun () ->
+        Harness.fail "found [%s]" (String.concat "; " (Support.list_codes diagnostics)));
+  Harness.test "a view of elements that do not copy, where a list is owned, is a mismatch"
+    (fun () ->
       let text =
         "public opaque type Token(code: Int64)\n\n\
          fn f(tokens: view List[Token]) -> List[Token] {\n\
         \  tokens\n\
          }\n"
       in
-      expect_one_diagnostic text "types.mismatch";
-      expect_fix_titles text []);
-  Harness.test "a view of another element type than the list's has no fix" (fun () ->
+      expect_one_diagnostic text "types.mismatch");
+  Harness.test "a view of another element type than the list's is a mismatch" (fun () ->
       let text = "fn f(items: view List[Int64]) -> List[String] {\n  items\n}\n" in
-      expect_one_diagnostic text "types.mismatch";
-      expect_fix_titles text []);
-  Harness.test "+ on strings is an error with a fix to interpolation" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.string_plus_a_string "types.string_addition"
-        ~fixed:("name + \"!\"", "\"${name}!\""));
-  Harness.test "+ on an empty string and a string is fixed to the interpolation of the string"
-    (fun () ->
-      expect_one_diagnostic
-        (Support.apply_edit Fixtures.Infer.string_plus_a_string ("name + \"!\"", "\"\" + name"))
-        "types.string_addition" ~fixed:("\"\" + name", "\"${name}\""));
+      expect_one_diagnostic text "types.mismatch");
+  Harness.test "+ on strings is an error" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.string_plus_a_string "types.string_addition");
+  Harness.test "+ on an empty string and a string is an error" (fun () ->
+      expect_one_diagnostic "fn f(name: String) -> String {\n  \"\" + name\n}\n"
+        "types.string_addition");
   Harness.test "an operator chooses the impl by both operands" (fun () ->
       let text = Fixtures.Infer.additions_of_meters_and_integers in
       match locate_core_call text "length + extra" 1 with
@@ -969,26 +918,15 @@ let () =
       | { evaluation_order; _ }, _ ->
           Harness.fail "the call evaluates [%s]"
             (String.concat ", " (List.map string_of_int evaluation_order)));
-  Harness.test
-    "a positional argument after labels at their own positions is an error with a fix that labels \
-     it" (fun () ->
+  Harness.test "a positional argument after labels at their own positions is an error" (fun () ->
       expect_one_diagnostic
         (functions ^ Fixtures.Infer.copy_file_with_a_positional_argument_after_a_label)
-        "types.positional_after_labeled"
-        ~fixed:
-          ("copy_file(source: original, backup)", "copy_file(source: original, destination: backup)"));
+        "types.positional_after_labeled");
   Harness.test
-    "a positional argument gets no fix after a label away from its position, or when it is named \
-     like another parameter" (fun () ->
+    "a positional argument after a label away from its position, or named like another parameter, \
+     is an error" (fun () ->
       List.iter
-        (fun text ->
-          let packages = Support.setup [ ("app.main", text) ] in
-          match check packages (Support.parse_file "app.main") with
-          | [ ({ fixes = []; _ } as diagnostic) ]
-            when Diagnostic.Code.name diagnostic.code = "types.positional_after_labeled" ->
-              ()
-          | reported ->
-              Harness.fail "reported [%s]" (String.concat "; " (Support.list_codes reported)))
+        (fun text -> expect_one_diagnostic text "types.positional_after_labeled")
         [
           functions ^ Fixtures.Infer.copy_file_with_a_destination_label_and_a_positional_source;
           Fixtures.Infer.place_with_a_variable_named_like_a_later_parameter;
@@ -1013,8 +951,7 @@ let () =
         "types.missing_argument" ~says:"its receiver as its first argument, without a label");
   Harness.test "the first argument of a record with several fields needs a label too" (fun () ->
       expect_one_diagnostic Fixtures.Infer.point_with_an_unlabeled_first_argument
-        "types.missing_label" ~says:"`Point` has 2 fields"
-        ~fixed:("Point(0, y: 1)", "Point(x: 0, y: 1)"));
+        "types.missing_label" ~says:"`Point` has 2 fields");
   Harness.test "a variant with one field given two arguments is one error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.circle_built_with_two_arguments
         "types.too_many_arguments" ~says:"`Circle` has 1 field, and 2 arguments are given.");
@@ -1028,9 +965,7 @@ let () =
   Harness.test "a call with an argument without a parameter has the error type" (fun () ->
       expect_one_diagnostic
         Fixtures.Infer.distance_with_a_positional_argument_after_a_label_returned_as_a_string
-        "types.positional_after_labeled"
-        ~fixed:("distance(from: start, finish)", "distance(from: start, to: finish)")
-        ~left_after_fix:[ "types.mismatch" ]);
+        "types.positional_after_labeled");
   Harness.test "a repeated argument has no parameter, so no other parameter is missing" (fun () ->
       expect_one_diagnostic
         (functions ^ Fixtures.Infer.copy_file_with_a_repeated_source)
@@ -1040,8 +975,7 @@ let () =
         "types.too_many_arguments");
   Harness.test "an empty list after a label, with no parameter to type it, is one error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.sum_of_with_an_empty_list_after_a_label
-        "types.positional_after_labeled"
-        ~fixed:("sum_of(first: items, [])", "sum_of(first: items, second: [])"));
+        "types.positional_after_labeled");
   Harness.test "a constant built by a rejected call is one error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.wrapper_constant_with_an_extra_argument
         "types.too_many_arguments");
@@ -1104,34 +1038,28 @@ let () =
   Harness.test
     "a type argument of a `List` method is counted after the list's parameters, not the array's"
     (fun () -> expect_fine Fixtures.Infer.zip_of_an_array_with_a_type_argument);
-  Harness.test
-    "a call of a method that takes `mut self` needs the mode keyword, with a fix that adds it"
+  Harness.test "a call of a method that takes `mut self` needs the mode keyword" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.sort_of_a_list_without_mut "types.missing_mode");
+  Harness.test "a `String` has `to_bytes` taking `self` and `into_bytes` taking `own self`"
     (fun () ->
-      expect_one_diagnostic Fixtures.Infer.sort_of_a_list_without_mut "types.missing_mode"
-        ~fixed:("items.sort()", "mut items.sort()"));
-  Harness.test
-    "the receiver's mode chooses between a `String`'s read-only overload and its `own` overload"
-    (fun () ->
-      let text = Fixtures.Infer.to_bytes_of_a_string_read_and_owned in
-      let find_owner occurrence =
-        match locate_core_call text "name.to_bytes()" occurrence with
-        | { callee = { target = Function { path = Method { owner; receiver; _ }; _ }; _ }; _ }, _ ->
-            (Well_known.of_path owner, receiver)
+      let text = Fixtures.Infer.to_bytes_and_into_bytes_of_a_string in
+      let find_callee snippet =
+        match locate_core_call text snippet 1 with
+        | { callee = { target = Function { path = Method { owner; name }; _ }; _ }; _ }, _ ->
+            (Well_known.of_path owner, name)
         | _ -> failwith "the callee is not a method"
       in
-      if find_owner 1 <> (Some String, Instance Read) then
-        Harness.fail "a read-only receiver does not call the read-only overload";
-      if find_owner 2 <> (Some String, Instance Own) then
-        Harness.fail "an `own` receiver does not call the `String`'s own overload");
+      if find_callee "name.to_bytes()" <> (Some String, "to_bytes") then
+        Harness.fail "a read-only receiver does not call `String.to_bytes`";
+      if find_callee "name.into_bytes()" <> (Some String, "into_bytes") then
+        Harness.fail "an `own` receiver does not call `String.into_bytes`");
   Harness.test "a method of a view takes no `mut` receiver" (fun () ->
       expect_one_diagnostic Fixtures.Infer.push_onto_a_view "types.wrong_receiver");
   Harness.test "an unknown method of a `String` is reported" (fun () ->
       expect_one_diagnostic Fixtures.Infer.unknown_method_of_a_string "types.unknown_member"
         ~says:"`String` has no method `width`.");
-  Harness.test "an unknown label is an error with a fix to the closest" (fun () ->
-      expect_one_diagnostic
-        (functions ^ Fixtures.Infer.misspelled_label)
-        "types.unknown_label" ~fixed:("destinaton", "destination"));
+  Harness.test "an unknown label is an error" (fun () ->
+      expect_one_diagnostic (functions ^ Fixtures.Infer.misspelled_label) "types.unknown_label");
   Harness.test "a record is built with labels in any order" (fun () ->
       expect_fine Fixtures.Infer.point_built_with_labels_reversed);
   Harness.test "a record with one field takes a bare value" (fun () ->
@@ -1140,36 +1068,30 @@ let () =
       expect_type Fixtures.Infer.wrap_of_an_integer "wrap(5)" "Option[Int64]")
 
 let () =
-  Harness.test "a mut parameter needs mut at the call, with a fix that adds it" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.bump_without_mut "types.missing_mode"
-        ~fixed:("bump(count)", "bump(mut count)"));
+  Harness.test "a mut parameter needs mut at the call" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.bump_without_mut "types.missing_mode");
   Harness.test "a function value's mut input needs mut at the call" (fun () ->
       expect_one_diagnostic Fixtures.Infer.function_value_called_without_mut "types.missing_mode"
-        ~fixed:("bump(count)", "bump(mut count)")
         ~says:"The function value may mutate its argument, so the call site passes it `mut`.");
   Harness.test "own on a place that copies implicitly is redundant" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.own_before_an_integer "types.redundant_mode"
-        ~fixed:("own count", "count"));
+      expect_one_diagnostic Fixtures.Infer.own_before_an_integer "types.redundant_mode");
   Harness.test "own on a place of the error type is not reported again as redundant" (fun () ->
       expect_one_diagnostic Fixtures.Infer.own_before_a_local_bound_to_a_misspelled_field
-        "types.unknown_member" ~fixed:("itemz", "items"));
+        "types.unknown_member");
   Harness.test "own on a place of an option of the error type is not reported again as redundant"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.own_before_an_option_of_a_misspelled_field
-        "types.unknown_member" ~fixed:("itemz", "items"));
+        "types.unknown_member");
   Harness.test "own on a place of a hole's type is not redundant" (fun () ->
       expect_fine Fixtures.Infer.own_before_a_local_bound_to_todo);
   Harness.test "a redundant own is reported once a later element of the statement solves the type"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.own_before_a_lambda_parameter_solved_later_as_an_integer
-        "types.redundant_mode" ~fixed:("own value", "value"));
-  Harness.test "a mut receiver chooses the method's mut overload" (fun () ->
+        "types.redundant_mode");
+  Harness.test "a mut receiver satisfies a mut self method" (fun () ->
       expect_fine Fixtures.Infer.mut_push_onto_a_var_list);
-  Harness.test
-    "a place calling a method that takes mut self needs the mode keyword, with a fix that adds it"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Infer.push_without_mut "types.missing_mode"
-        ~fixed:("items.push(1)", "mut items.push(1)"))
+  Harness.test "a place calling a method that takes mut self needs the mode keyword" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.push_without_mut "types.missing_mode")
 
 let () =
   let shapes = Fixtures.Infer.others_shape_with_private_members in
@@ -1283,13 +1205,12 @@ let () =
       | [ Trait_method { name = "part"; _ } ] -> ()
       | _ -> Harness.fail "the call in `app` does not reach `Parted.part`");
       match list_callees "tools.kits" "measure" with
-      | [ Function { path = Method { name = "part"; receiver = Instance Read; _ }; _ } ] -> ()
+      | [ Function { path = Method { name = "part"; _ }; _ } ] -> ()
       | _ -> Harness.fail "the call in `tools` does not reach `Kit.part`")
 
 let () =
-  Harness.test "a statement's value must be used, with a fix that discards it" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.unused_length "types.unused_value"
-        ~fixed:("items.length()", "let _ = items.length()"));
+  Harness.test "a statement's value must be used" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.unused_length "types.unused_value");
   Harness.test "the default of a parameter of a view type can be an owned value" (fun () ->
       expect_fine Fixtures.Ownership.view_parameters_with_owned_defaults);
   Harness.test "`time` of a method that no bound of the type parameter declares is an error"
@@ -1306,37 +1227,29 @@ let () =
         ~says:"Only a place, such as a variable, a field, or an element, can be assigned.");
   Harness.test "a mode keyword before a call that is assigned is reported once, as not a place"
     (fun () ->
-      expect_one_diagnostic Fixtures.Infer.mut_before_an_assigned_call "resolve.not_a_place"
-        ~fixed:("mut five", "five") ~left_after_fix:[ "types.not_assignable" ]);
+      expect_one_diagnostic Fixtures.Infer.mut_before_an_assigned_call "resolve.not_a_place");
   List.iter
-    (fun (written, text, fixed, says) ->
-      Harness.test
-        ("a mode keyword before an assigned place is redundant, with a fix that deletes it: "
-       ^ written) (fun () -> expect_one_diagnostic text "types.redundant_mode" ~fixed ~says))
+    (fun (written, text, says) ->
+      Harness.test ("a mode keyword before an assigned place is redundant: " ^ written) (fun () ->
+          expect_one_diagnostic text "types.redundant_mode" ~says))
     [
       ( "an element",
         Fixtures.Infer.mut_before_an_assigned_element,
-        ("mut waits", "waits"),
         "An assignment writes its target, so `waits[1]` takes no `mut`." );
       ( "a variable",
         Fixtures.Infer.mut_before_an_assigned_variable,
-        ("mut count", "count"),
         "An assignment writes its target, so `count` takes no `mut`." );
       ( "a variable after `own`",
         Fixtures.Infer.own_before_an_assigned_variable,
-        ("own count", "count"),
         "An assignment writes its target, so `count` takes no `own`." );
       ( "a field of `self`",
         Fixtures.Infer.mut_before_an_assigned_field,
-        ("mut self.count = 0", "self.count = 0"),
         "An assignment writes its target, so `self.count` takes no `mut`." );
       ( "the target of a compound assignment",
         Fixtures.Infer.mut_before_a_compound_assignment,
-        ("mut total", "total"),
         "An assignment writes its target, so `total` takes no `mut`." );
       ( "an entry of a map",
         Fixtures.Infer.mut_before_an_assigned_map_entry,
-        ("mut group_of", "group_of"),
         "An assignment writes its target, so `group_of[own key]` takes no `mut`." );
     ];
   List.iter
@@ -1497,9 +1410,8 @@ let () =
       expect_type Fixtures.Infer.let_of_an_if_without_else "if ready { }" "Unit")
 
 let () =
-  Harness.test "an unknown field is an error with a fix to the closest" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.misspelled_field "types.unknown_member"
-        ~fixed:("point.z", "point.x"));
+  Harness.test "an unknown field is an error" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.misspelled_field "types.unknown_member");
   Harness.test "a method from a trait needs no import" (fun () ->
       expect_fine Fixtures.Infer.copy_of_a_list);
   Harness.test "a law's proof names the law's parameters, which have the proof's type for Self"
@@ -1530,16 +1442,13 @@ let () =
       expect_fine Fixtures.Infer.big_integer_from_an_int64)
 
 let () =
-  Harness.test "an unknown variant in a pattern is fixed to the closest variant with as many fields"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Infer.misspelled_variant_arm "types.unknown_variant"
-        ~fixed:("Sone", "Some"));
+  Harness.test "an unknown variant in a pattern is an error" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.misspelled_variant_arm "types.unknown_variant");
   Harness.test "a bare name in a record pattern binds the field it names" (fun () ->
       expect_fine Fixtures.Infer.let_binding_both_fields_of_a_pair);
   Harness.test "a bare name that names no field of a record with several is an error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.record_pattern_with_a_name_of_no_field
-        "types.missing_label"
-        ~fixed:("let (a, second) = pair", "let (first: a, second) = pair"))
+        "types.missing_label")
 
 let () =
   Harness.test "a tuple pattern binds the fields of a tuple type by position" (fun () ->
@@ -1551,95 +1460,52 @@ let () =
       expect_type text "byte" ~occurrence:4 "UInt8");
   Harness.test "a tuple pattern names the fields in their order" (fun () ->
       expect_one_diagnostic Fixtures.Infer.tuple_pattern_names_fields_out_of_order
-        "types.out_of_order" ~says:"`value` here would bind the field `key`"
-        ~fixed:("value, key", "key, value"));
+        "types.out_of_order" ~says:"`value` here would bind the field `key`");
   Harness.test "a tuple pattern has one pattern for each field" (fun () ->
       expect_one_diagnostic Fixtures.Infer.tuple_pattern_with_a_pattern_too_many "types.arity");
   Harness.test "a tuple pattern matches only a tuple type" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.tuple_pattern_on_a_record "types.not_a_tuple_type"
-        ~fixed:("let x, y = point", "let (x, y) = point"));
+      expect_one_diagnostic Fixtures.Infer.tuple_pattern_on_a_record "types.not_a_tuple_type");
   Harness.test "parentheses match the fields of a tuple type by name" (fun () ->
       expect_fine Fixtures.Infer.record_pattern_on_a_tuple_type_by_name;
       expect_one_diagnostic Fixtures.Infer.record_pattern_on_map_entries_with_a_wildcard
         "types.missing_label"
-        ~says:"a list of patterns without parentheses matches its fields by position"
-        ~fixed:("(_, group)", "_, group"));
-  Harness.test "a bare pattern that names no field is labeled with the one field left open"
-    (fun () ->
+        ~says:"a list of patterns without parentheses matches its fields by position");
+  Harness.test "a bare pattern that names no field is a missing label" (fun () ->
       expect_one_diagnostic Fixtures.Infer.record_pattern_on_map_entries_in_a_lambda
-        "types.missing_label"
-        ~fixed:
-          ( "counts.count_where(fn((key, count)) { count > key.length() })",
-            "counts.count_where(fn((key, value: count)) { count > key.length() })" );
+        "types.missing_label";
       expect_one_diagnostic Fixtures.Infer.variant_pattern_with_a_wildcard_for_a_field
-        "types.missing_label" ~says:"`Link` has 2 fields: `value`, `rest`."
-        ~fixed:("Link(_, rest) => rest is Link(..)", "Link(value: _, rest) => rest is Link(..)"))
+        "types.missing_label" ~says:"`Link` has 2 fields: `value`, `rest`.")
 
 let () =
   let report text = check (Support.setup [ ("app.main", text) ]) (Support.parse_file "app.main") in
-  let expect_codes code ~count diagnostics =
-    let codes = Support.list_codes diagnostics in
+  let expect_codes text code ~count =
+    let codes = Support.list_codes (report text) in
     if codes <> List.init count (fun _ -> code) then
       Harness.fail "expected %d %s, got [%s]" count code (String.concat "; " codes)
   in
-  let expect_every_fix text code ~count ~fixed =
-    let diagnostics = report text in
-    expect_codes code ~count diagnostics;
-    match
-      List.concat_map
-        (fun (diagnostic : Diagnostic.t) ->
-          match diagnostic.fixes with [ fix ] -> fix.edits | _ -> [])
-        diagnostics
-    with
-    | edits when List.length edits <> count -> Harness.fail "not every diagnostic has one fix"
-    | edits -> (
-        let after = Diagnostic.apply_edits text edits in
-        if after <> Support.apply_edit text fixed then Harness.fail "fixed to %S" after
-        else
-          match report after with
-          | [] -> ()
-          | left ->
-              Harness.fail "after the fixes: [%s]" (String.concat "; " (Support.list_codes left)))
-  in
-  let expect_no_fix text code ~count =
-    let diagnostics = report text in
-    expect_codes code ~count diagnostics;
-    if List.exists (fun (diagnostic : Diagnostic.t) -> diagnostic.fixes <> []) diagnostics then
-      Harness.fail "offered a fix"
-  in
-  Harness.test "a complete positional list is labeled in the declared order of the fields"
-    (fun () ->
-      expect_every_fix Fixtures.Infer.color_built_with_three_positional_arguments
-        "types.missing_label" ~count:3
-        ~fixed:("Color(1, 2, 3)", "Color(red: 1, green: 2, blue: 3)");
-      expect_every_fix Fixtures.Infer.link_matched_with_two_names_of_no_field "types.missing_label"
-        ~count:2
-        ~fixed:("Link(head, tail)", "Link(value: head, rest: tail)"));
-  Harness.test "a partial positional list gets no fix, since which field each means is not known"
-    (fun () ->
-      expect_no_fix Fixtures.Infer.color_built_with_two_positional_arguments_and_a_label
+  Harness.test "a complete positional list reports missing labels" (fun () ->
+      expect_codes Fixtures.Infer.color_built_with_three_positional_arguments "types.missing_label"
+        ~count:3;
+      expect_codes Fixtures.Infer.link_matched_with_two_names_of_no_field "types.missing_label"
+        ~count:2);
+  Harness.test "a partial positional list reports missing labels" (fun () ->
+      expect_codes Fixtures.Infer.color_built_with_two_positional_arguments_and_a_label
         "types.missing_label" ~count:2;
-      expect_no_fix Fixtures.Infer.triple_matched_with_two_names_of_no_field_and_a_rest
+      expect_codes Fixtures.Infer.triple_matched_with_two_names_of_no_field_and_a_rest
         "types.missing_label" ~count:2);
   Harness.test "a label in a pattern that names no field is an unknown label" (fun () ->
       expect_one_diagnostic Fixtures.Infer.link_matched_with_a_misspelled_label
-        "types.unknown_label" ~says:"`Link` has no field `valu`."
-        ~fixed:("Link(valu: head, ..) => head", "Link(value: head, ..) => head"));
+        "types.unknown_label" ~says:"`Link` has no field `valu`.");
   Harness.test "a field matched twice in a pattern is a repeated argument" (fun () ->
       expect_one_diagnostic Fixtures.Infer.link_matched_with_a_field_twice "types.repeated_argument"
         ~says:"`value` is matched more than once.");
-  Harness.test "a tuple pattern on a record is fixed to its labeled form" (fun () ->
+  Harness.test "a tuple pattern on a record names its labeled form" (fun () ->
       expect_one_diagnostic Fixtures.Infer.tuple_pattern_of_other_names_on_a_record
-        "types.not_a_tuple_type" ~says:"as in `(start: low, stop: high)`"
-        ~fixed:("low, high", "(start: low, stop: high)"));
+        "types.not_a_tuple_type" ~says:"as in `(start: low, stop: high)`");
   Harness.test "a tuple type is built by position, then by label" (fun () ->
       expect_fine Fixtures.Infer.span_built_by_position_and_by_label);
-  Harness.test
-    "a variable named like another field of a tuple type is an error, with a fix that labels it"
-    (fun () ->
-      expect_every_fix Fixtures.Infer.span_built_with_its_fields_swapped "types.out_of_order"
-        ~count:2
-        ~fixed:("Span(end, start)", "Span(end: end, start: start)"));
+  Harness.test "a variable named like another field of a tuple type is an error" (fun () ->
+      expect_codes Fixtures.Infer.span_built_with_its_fields_swapped "types.out_of_order" ~count:2);
   Harness.test "a tuple type takes no positional argument after a label" (fun () ->
       expect_one_diagnostic Fixtures.Infer.span_built_with_a_positional_argument_after_a_label
         "types.positional_after_labeled")
@@ -1666,12 +1532,10 @@ let () =
         ~says:"This lambda's function type gives this parameter `Int64`, not `UInt8`.");
   Harness.test "an annotation of another mode than the function type's is a wrong mode" (fun () ->
       expect_one_diagnostic Fixtures.Infer.lambda_parameter_annotated_without_mut "types.wrong_mode"
-        ~says:"This lambda's function type passes this parameter `mut`, not read-only."
-        ~fixed:("score: Int64", "score: mut Int64");
+        ~says:"This lambda's function type passes this parameter `mut`, not read-only.";
       expect_one_diagnostic Fixtures.Infer.lambda_parameter_annotated_mut_where_passed_read_only
         "types.wrong_mode"
-        ~says:"This lambda's function type passes this parameter read-only, not `mut`."
-        ~fixed:("item: mut Int64", "item: Int64"));
+        ~says:"This lambda's function type passes this parameter read-only, not `mut`.");
   Harness.test "a lambda takes its parameter types from the function type it is passed as"
     (fun () -> expect_type Fixtures.Infer.lambda_incrementing_items "item + 1" "Int64");
   Harness.test "concurrent code needs `Tasks`, in a block and in a loop" (fun () ->
@@ -1856,21 +1720,13 @@ let () =
       expect_one_diagnostic Fixtures.Infer.list_literal_as_a_heap "types.mismatch");
   Harness.test "new on a type that takes a list literal names the literal" (fun () ->
       expect_one_diagnostic Fixtures.Infer.new_on_a_list "types.unknown_member"
-        ~says:"The literal `[]` is an empty `List[_]`." ~fixed:("List.new()", "[]"));
+        ~says:"The literal `[]` is an empty `List[_]`.");
   Harness.test "new on a type that takes a map literal names the literal" (fun () ->
       expect_one_diagnostic Fixtures.Infer.new_on_a_sorted_map "types.unknown_member"
-        ~says:"The literal `[:]` is an empty"
-        ~fixed:("collections.SortedMap.new()", "[:]"));
-  Harness.test "new where nothing expects the collection names the literal and offers no fix"
-    (fun () ->
-      let text = Fixtures.Infer.new_on_a_list_with_type_arguments in
-      expect_one_diagnostic text "types.unknown_member"
-        ~says:"The literal `[]` is an empty `List[String]`.";
-      List.iter
-        (fun (diagnostic : Diagnostic.t) ->
-          if diagnostic.fixes <> [] then
-            Harness.fail "`[]` alone would not say which collection it is, and a fix is offered")
-        (check (Support.setup [ ("app.main", text) ]) (Support.parse_file "app.main")))
+        ~says:"The literal `[:]` is an empty");
+  Harness.test "new where nothing expects the collection names the literal" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.new_on_a_list_with_type_arguments "types.unknown_member"
+        ~says:"The literal `[]` is an empty `List[String]`.")
 
 let () =
   Harness.test "deriving Deserialize needs every invariant clause to run" (fun () ->
@@ -1965,32 +1821,30 @@ let () =
   Harness.test "a bitwise compound assignment works on integers only" (fun () ->
       expect_one_diagnostic Fixtures.Infer.bitwise_assignment_to_a_string "types.no_impl");
   Harness.test "a method written in full takes its receiver's mode" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.push_written_in_full "types.wrong_receiver");
+      expect_one_diagnostic Fixtures.Infer.push_written_in_full "types.missing_mode");
   Harness.test
-    "a for loop reads through `Iterable`'s `element` and mutates through `IterableMut`'s overload"
-    (fun () -> expect_fine Fixtures.Infer.loop_over_a_bag_with_an_element_overload);
-  Harness.test "a call picks an overload among a type's own and its family of traits'" (fun () ->
-      expect_fine Fixtures.Infer.overloads_of_label_across_traits);
-  Harness.test "two traits that give one overload of a name are ambiguous at the call" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.traits_giving_one_label "types.ambiguous_method"
-        ~alternatives:[ ("counter.label()", "Second.label(counter)") ]
-        ~fixed:("counter.label()", "First.label(counter)"));
+    "a for loop reads through `Iterable`'s `element` and mutates through `IterableMut`'s \
+     `element_mut`" (fun () ->
+      expect_fine Fixtures.Infer.loop_over_a_bag_with_element_and_element_mut);
+  Harness.test "two inherent methods on one type cannot share a name by receiver mode" (fun () ->
+      expect_one_diagnostic
+        "type Counter(count: Int64)\n\n\
+         fn Counter.label(self) -> Int64 { self.count }\n\n\
+         fn Counter.label(mut self) -> Int64 { self.count }\n"
+        "resolve.duplicate_definition");
+  Harness.test "two traits that declare a method of the same name are ambiguous at the call"
+    (fun () ->
+      expect_one_diagnostic Fixtures.Infer.traits_giving_one_label "types.ambiguous_method");
   Harness.test "two unrelated traits that share a name are ambiguous however each takes self"
     (fun () ->
-      expect_one_diagnostic Fixtures.Infer.unrelated_traits_sharing_label "types.ambiguous_method"
-        ~fixed:("Counter(count: 3).label()", "First.label(Counter(count: 3))")
-        ~alternatives:[ ("Counter(count: 3).label()", "Second.label(Counter(count: 3))") ]);
-  Harness.test "two bounds that give one overload of a name are ambiguous through the type"
+      expect_one_diagnostic Fixtures.Infer.unrelated_traits_sharing_label "types.ambiguous_method");
+  Harness.test "two bounds that declare a method of the same name are ambiguous through the type"
     (fun () -> expect_one_diagnostic Fixtures.Infer.bounds_giving_one_make "types.ambiguous_method");
   Harness.test "a method that two traits a bound requires declare is ambiguous" (fun () ->
       expect_one_diagnostic Fixtures.Infer.name_of_a_value_whose_trait_requires_two_namers
-        "types.ambiguous_method"
-        ~alternatives:[ ("value.name()", "Second.name(value)") ]
-        ~fixed:("value.name()", "First.name(value)"));
+        "types.ambiguous_method");
   Harness.test "a method that two traits provide is ambiguous at the call" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.name_that_two_traits_provide "types.ambiguous_method"
-        ~alternatives:[ ("value.name()", "Second.name(value)") ]
-        ~fixed:("value.name()", "First.name(value)"));
+      expect_one_diagnostic Fixtures.Infer.name_that_two_traits_provide "types.ambiguous_method");
   Harness.test "a static method that two traits give a type is ambiguous" (fun () ->
       expect_one_diagnostic Fixtures.Infer.point_made_by_two_traits "types.ambiguous_method"
         ~says:"`First`, `Second`");
@@ -2008,7 +1862,7 @@ let () =
          fn f(point: Point) -> Point {\n\
         \  point.make()\n\
          }\n"
-        "types.wrong_receiver" ~says:"it has no `self`";
+        "types.wrong_receiver" ~says:"takes no `self`";
       expect_one_diagnostic
         "trait Make {\n\
         \  fn make() -> Self\n\
@@ -2016,7 +1870,7 @@ let () =
          fn f[Value: Make](value: Value) -> Value {\n\
         \  value.make()\n\
          }\n"
-        "types.wrong_receiver" ~says:"it has no `self`");
+        "types.wrong_receiver" ~says:"takes no `self`");
   Harness.test "a trait's static method written in full takes `Self` from the expected type"
     (fun () ->
       expect_fine
@@ -2042,15 +1896,13 @@ let () =
         "types.unsatisfied_bound" ~says:"`Opaque: Equal`");
   Harness.test "two unrelated bounds that share a name are ambiguous however each takes self"
     (fun () ->
-      expect_one_diagnostic Fixtures.Infer.unrelated_bounds_sharing_label "types.ambiguous_method"
-        ~fixed:("value.label()", "First.label(value)"));
-  Harness.test "a bound's method is picked from its family by how the call takes self" (fun () ->
-      expect_fine Fixtures.Infer.bound_with_overloads_by_receiver);
+      expect_one_diagnostic Fixtures.Infer.unrelated_bounds_sharing_label "types.ambiguous_method");
   Harness.test "a trait's method written in full takes a temporary or a `Plain` place as `own self`"
     (fun () -> expect_fine Fixtures.Infer.consumed_written_in_full_on_a_temporary_and_a_plain_place);
-  Harness.test "a trait's method written in full has no overload for a mode it lacks" (fun () ->
+  Harness.test "a trait's method written in full rejects a `mut` keyword for a read-only `self`"
+    (fun () ->
       expect_one_diagnostic Fixtures.Infer.label_written_in_full_with_mut_self
-        "types.wrong_receiver");
+        "types.redundant_mode");
   Harness.test "an associated type of an argument is normalized" (fun () ->
       expect_fine Fixtures.Infer.has_key_of_a_list);
   Harness.test "a literal receiver's method of a sealed trait takes the type its use decides"
@@ -2188,9 +2040,8 @@ let () =
   Harness.test "an associated type of a generic supertrait takes the supertrait's arguments"
     (fun () ->
       expect_no_diagnostics [ ("app.main", Fixtures.Infer.output_of_a_generic_supertrait) ]);
-  Harness.test "the string + fix keeps escapes" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.escaped_string_plus_a_string "types.string_addition"
-        ~fixed:("\"a\\\"b\" + name", "\"a\\\"b${name}\""));
+  Harness.test "string + with escapes is an error" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.escaped_string_plus_a_string "types.string_addition");
   Harness.test "a lambda cannot mutate a captured variable" (fun () ->
       expect_one_diagnostic Fixtures.Infer.lambda_assigning_a_captured_var "types.not_assignable")
 
@@ -2369,9 +2220,7 @@ let () =
       expect_one_diagnostic Fixtures.Infer.negation_of_an_unsigned_parameter
         "types.negated_unsigned");
   Harness.test "a sum of strings is one error, and its value is not a string" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.string_addition_bound_to_a_let "types.string_addition"
-        ~fixed:("let count = \"a\" + text", "let count = \"a${text}\"")
-        ~left_after_fix:[ "types.mismatch" ]);
+      expect_one_diagnostic Fixtures.Infer.string_addition_bound_to_a_let "types.string_addition");
   Harness.test "a variant that its type does not have is one error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.unknown_variant_of_an_option "types.unknown_variant");
   Harness.test "a variant constructor of a record is an error" (fun () ->
@@ -2383,8 +2232,7 @@ let () =
       expect_one_diagnostic Fixtures.Infer.function_value_called_with_no_arguments
         "types.missing_argument" ~says:"This function takes 1 argument, and 0 are given.");
   Harness.test "a labeled call through a function value has the error type" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.function_value_called_with_a_label "types.unknown_label"
-        ~fixed:("value: 1", "1") ~left_after_fix:[ "types.mismatch" ]);
+      expect_one_diagnostic Fixtures.Infer.function_value_called_with_a_label "types.unknown_label");
   Harness.test "`identical` given one value has the error type" (fun () ->
       expect_one_diagnostic Fixtures.Infer.identical_of_one_value_compared_with_an_integer
         "types.missing_argument");
@@ -2444,8 +2292,6 @@ let () =
         "types.unsatisfied_bound");
   Harness.test "a trait's method is a value through a type, a bound, or the trait" (fun () ->
       expect_fine Fixtures.Infer.sizes_of_points_named_as_values);
-  Harness.test "a method named as a value is the overload whose `self` the expected type takes"
-    (fun () -> expect_fine Fixtures.Infer.labels_of_a_point_by_receiver);
   Harness.test "a method that two traits give a type is an ambiguous value" (fun () ->
       expect_one_diagnostic
         "trait First {\n\
@@ -2864,19 +2710,20 @@ let () =
          }\n"
         "types.unknown_member"
         ~says:"`Inner` has no method `tock`: no trait that bounds it declares one.");
-  Harness.test "the time of a method with two overloads that mutate or take `self` is ambiguous"
-    (fun () ->
+  Harness.test "the time of a method declared by two bounds is ambiguous" (fun () ->
       expect_one_diagnostic
-        "trait Opened {\n\
-        \  fn open(mut self) -> UInt64\n\n\
+        "trait First {\n\
+        \  fn open(mut self) -> UInt64\n\
+         }\n\n\
+         trait Second {\n\
         \  fn open(own self) -> UInt64\n\
          }\n\n\
-         fn f[Door: Opened](door: mut Door) -> UInt64\n\
+         fn f[Door: First + Second](door: mut Door) -> UInt64\n\
         \  cost time O(time(Door.open))\n\
          {\n\
-        \  mut door.open()\n\
+        \  First.open(mut door)\n\
          }\n"
-        "types.ambiguous_method" ~says:"`Door` has more than one method `open`")
+        "types.ambiguous_method" ~says:"`Door` has more than one trait declaring `open`")
 
 let () =
   let make_each_source ?(loop_clause = "") clause =
@@ -2891,11 +2738,8 @@ let () =
        }\n"
       clause loop_clause
   in
-  let expect_rejected ?fixed ?loop_clause clause code ~says =
-    expect_one_diagnostic
-      ?fixed:(Option.map (fun fixed -> (clause, fixed)) fixed)
-      (make_each_source ?loop_clause clause)
-      code ~says
+  let expect_rejected ?loop_clause clause code ~says =
+    expect_one_diagnostic (make_each_source ?loop_clause clause) code ~says
   in
   Harness.test "a bound names the allocations of a callee in `O(...)` and in `<=`" (fun () ->
       expect_fine Fixtures.Infer.bounds_naming_the_allocations_of_a_callee);
@@ -2920,17 +2764,14 @@ let () =
         ~says:"`allocations(visit)` is an upper bound on one call");
   Harness.test "an allocation bound does not name the time of a callback" (fun () ->
       expect_rejected "cost allocations <= time(visit)" "types.cost_of_other_resource"
-        ~fixed:"cost allocations <= allocations(visit)"
         ~says:
           "`time(visit)` bounds the `time` of one call, not its `allocations`, which this clause \
            bounds. Write `allocations(visit)`.");
   Harness.test "a time bound does not name the allocations of a callback" (fun () ->
       expect_rejected "cost time O(allocations(visit))" "types.cost_of_other_resource"
-        ~fixed:"cost time O(time(visit))"
         ~says:"`allocations(visit)` bounds the `allocations` of one call, not its `time`");
   Harness.test "an allocation bound does not name the allocated bytes of a callback" (fun () ->
       expect_rejected "cost allocations <= allocated_bytes(visit)" "types.cost_of_other_resource"
-        ~fixed:"cost allocations <= allocations(visit)"
         ~says:"`allocated_bytes(visit)` bounds the `allocated_bytes` of one call");
   Harness.test "a bound on calls does not name the allocations of a callback" (fun () ->
       expect_rejected "cost calls(visit) <= allocations(visit)" "types.cost_of_other_resource"
@@ -2959,9 +2800,8 @@ let () =
       expect_one_diagnostic Fixtures.Infer.cost_naming_allocations_of_an_undeclared_method
         "types.unknown_member"
         ~says:"`Element` has no method `compare`: no trait that bounds it declares one.");
-  Harness.test "the allocations of a method with two overloads that take `self` are ambiguous"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Infer.cost_naming_allocations_of_an_overloaded_method
+  Harness.test "the allocations of a method declared by two bounds are ambiguous" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.cost_naming_allocations_of_an_ambiguous_method
         "types.ambiguous_method" ~says:"so `allocations` cannot tell which one is meant.");
   Harness.test "the time of a method that a bound restates names the one method" (fun () ->
       expect_fine Fixtures.Infer.cost_naming_time_of_a_restated_method)
@@ -3031,7 +2871,7 @@ let () =
         "types.mismatch");
   Harness.test "with names fields as a construction does" (fun () ->
       expect_one_diagnostic Fixtures.Infer.record_update_of_an_unknown_field "types.unknown_label"
-        ~fixed:("nme", "name") ~says:"`Config` has no field `nme`.");
+        ~says:"`Config` has no field `nme`.");
   Harness.test "with updates a field once" (fun () ->
       expect_one_diagnostic Fixtures.Infer.record_update_of_a_field_twice "types.repeated_argument";
       expect_one_diagnostic Fixtures.Infer.record_update_of_a_field_and_its_part
@@ -3167,4 +3007,60 @@ let () =
       expect_fine map_program;
       expect_type map_program "first" ~occurrence:2 "Map[view String, view String]";
       expect_type map_program "second" ~occurrence:2 "Map[view String, view String]";
-      expect_type map_program "owned" ~occurrence:2 "Map[String, Int64]")
+      expect_type map_program "owned" ~occurrence:2 "Map[String, Int64]");
+  Harness.test "function type modifies widens from subsets and rejects wider functions" (fun () ->
+      let base =
+        "type Inner(x: Int64, y: Int64)\n\
+         type State(a: Inner, b: Int64, items: List[Int64])\n\n\
+         fn touch_ax(s: mut State) modifies s.a.x { s.a.x += 1 }\n\
+         fn touch_a(s: mut State) modifies s.a { s.a.x += 1 }\n\
+         fn touch_ab(s: mut State) modifies s.a, s.b { s.a.x += 1\n\
+        \  s.b += 1 }\n\
+         fn touch_elems(s: mut State) modifies s.items[..] {\n\
+        \  if s.items.length() > 0 { s.items[0] = 1 }\n\
+         }\n\
+         fn touch_all(s: mut State) { s.b += 1 }\n\n\
+         fn take_a(s: mut State, f: (fn(s: mut State) modifies s.a)) { f(mut s) }\n\
+         fn take_ab(s: mut State, f: (fn(s: mut State) modifies s.a, s.b)) { f(mut s) }\n\
+         fn take_ba(s: mut State, f: (fn(s: mut State) modifies s.b, s.a)) { f(mut s) }\n\
+         fn take_elems(s: mut State, f: (fn(s: mut State) modifies s.items[..])) { f(mut s) }\n\
+         fn take_items(s: mut State, f: (fn(s: mut State) modifies s.items)) { f(mut s) }\n\
+         fn take_any(s: mut State, f: fn(mut State)) { f(mut s) }\n"
+      in
+      expect_fine
+        (base
+       ^ "fn ok(s: mut State, cb: (fn(s: mut State) modifies s.a)) {\n\
+         \  take_a(mut s, touch_a)\n\
+         \  take_a(mut s, touch_ax)\n\
+         \  take_ab(mut s, touch_a)\n\
+         \  take_ba(mut s, touch_ab)\n\
+         \  take_ab(mut s, cb)\n\
+         \  take_any(mut s, touch_a)\n\
+         \  take_any(mut s, cb)\n\
+         \  take_elems(mut s, touch_elems)\n\
+         \  take_items(mut s, touch_elems)\n\
+         \  let stored: (fn(s: mut State) modifies s.a) = touch_ax\n\
+         \  take_ab(mut s, stored)\n\
+          }\n");
+      expect_one_diagnostic
+        (base ^ "fn bad(s: mut State) {\n  take_a(mut s, touch_ab)\n}\n")
+        "types.mismatch";
+      expect_one_diagnostic
+        (base ^ "fn bad(s: mut State) {\n  take_a(mut s, touch_all)\n}\n")
+        "types.mismatch";
+      expect_one_diagnostic
+        (base ^ "fn bad(s: mut State) {\n  take_elems(mut s, touch_all)\n}\n")
+        "types.mismatch";
+      expect_one_diagnostic
+        (base
+       ^ "fn bad(s: mut State, cb: (fn(s: mut State) modifies s.items)) {\n\
+         \  take_elems(mut s, cb)\n\
+          }\n")
+        "types.mismatch";
+      expect_one_diagnostic
+        (base
+       ^ "fn bad(s: mut State) {\n\
+         \  let f: (fn(s: mut State) modifies s.missing) = fn(_) {}\n\
+         \  f(mut s)\n\
+          }\n")
+        "types.unknown_member")

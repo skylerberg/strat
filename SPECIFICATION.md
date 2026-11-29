@@ -15,7 +15,7 @@ packages.
 - [Values and ownership](#values-and-ownership): [Parameter modes](#parameter-modes), [Copying](#copying), [Views](#views)
 - [Constants](#constants)
 - [Functions](#functions): [Calls and arguments](#calls-and-arguments), [Explicit type arguments](#explicit-type-arguments), [Clauses](#clauses), [Conditions](#conditions), [Changed parts](#changed-parts), [Termination](#termination), [Cost clauses](#cost-clauses), [Function types](#function-types), [Capability parameters](#capability-parameters), [Callback contracts](#callback-contracts)
-- [Methods](#methods): [Overloads by receiver mode](#overloads-by-receiver-mode), [Lending methods](#lending-methods), [Cursors](#cursors)
+- [Methods](#methods): [Lending methods](#lending-methods), [Cursors](#cursors)
 - [Statements and blocks](#statements-and-blocks): [Patterns](#patterns), [`match`](#match), [`is`](#is), [`let ... else`](#let--else), [Updating records](#updating-records), [Lambdas](#lambdas), [Errors](#errors), [Loops](#loops), [Ranges](#ranges), [Collection literals](#collection-literals), [Indexing](#indexing)
 - [Expressions](#expressions): [Operators](#operators), [Integers](#integers), [Floats](#floats)
 - [Failure](#failure)
@@ -1118,8 +1118,14 @@ fn Reader.start_word(mut self) -> UInt64
   parameter as modified.
 - **An `impl` method may modify only a subset of its trait method's
   `modifies` parts** (inheriting the trait's clause if omitted).
-- Function types carry no `modifies`, so calling a function value may modify
-  any part of its `mut` arguments.
+- **Function types may declare `modifies`**, naming their inputs as with
+  `requires` and `ensures`. Calling a function value preserves unnamed
+  parts of `mut` arguments and permits passing a range `mut` when the
+  function type declares `modifies items[..]`. A function or function value
+  widens to a function type when its `modifies` parts are a subset of the
+  target's (or when the target omits `modifies` for that parameter); a
+  lambda checked against a function type with `modifies` may mutate only
+  the listed parts.
 
 ### Termination
 
@@ -1314,8 +1320,7 @@ argument-independent upper bound.
   function parameter.
 - Operators count as their underlying trait methods (`==` spends
   `time(Element.equal)` and `allocations(Element.equal)`; `<` spends
-  `time(Element.compare)`). Overloaded method names refer to the read-only
-  overload.
+  `time(Element.compare)`).
 - At a call site, callback cost terms resolve from the passed function
   ([Callback contracts](#callback-contracts)), and bound-method cost terms
   resolve from the concrete `impl`'s bound whenever that bound mentions no
@@ -1388,12 +1393,14 @@ fn List[Element].push(mut self, item: own Element)
 ```ebnf
 function_type        = "fn" "(" list([ LOWER_NAME ":" ] [ mode ] type) ")" [ "->" type ] ;
 function_type_clause = "uses" capability_list | "cost" cost
+                     | "modifies" modifies_target { "," modifies_target }
                      | "requires" expression | "ensures" expression ;
 ```
 
 ```truss
 fn sort_by(items: mut List[Item], compare: fn(Item, Item) -> Ordering)
 fn serve(handle: (fn(Request) -> Response uses Database, Log))
+fn transform_slice(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies items[..]))
 ```
 
 - A function type without `uses` is pure; its `uses` cannot reference
@@ -1404,6 +1411,10 @@ fn serve(handle: (fn(Request) -> Response uses Database, Log))
 - **A function type accepts only functions whose capabilities are a subset
   of its `uses`** (so omitting `RunForever` accepts only terminating
   functions).
+- **A function type with `modifies` names every input and accepts only
+  functions whose modified parts for each constrained `mut` parameter are a
+  subset of its `modifies` clause.** A function type omitting `modifies`
+  for a `mut` parameter accepts any function for that parameter.
 - Function-type cost bounds match only bounds of the same kind (plain with
   plain, amortized with amortized).
 - Clauses written after a definition's return type belong to the definition,
@@ -1580,9 +1591,7 @@ fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
   (`Point.size` has type `fn(Point) -> Int64`). A trait method may be named
   via an implementing type (`Point.size`), a bounded type parameter
   (`Value.size`), or the trait itself (`Measure.size`, resolving `Self` from
-  the expected type). Among receiver-mode overloads, selection matches the
-  expected type's first parameter mode, or defaults to the first available
-  of no `self`, `self`, `mut self`, and `own self`.
+  the expected type).
 - `self` has the type named before `.`, written `self`, `mut self`, or
   `own self`.
 - The type's generic parameters (with any additional bounds needed by the
@@ -1591,20 +1600,8 @@ fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
 - A method must be defined in its type's package, where the type is visible.
   From another module in the package, qualify the type with its module:
   `fn hourly.Forecast.summary(self) -> String`.
-
-### Overloads by receiver mode
-
-```truss
-fn List[Element: Copyable].filter(self, keep: fn(Element) -> Bool) -> List[Element]
-fn List[Element].filter(own self, keep: fn(Element) -> Bool) -> List[Element]
-```
-
-A method may have up to three overloads differing only in the mode of
-`self`. The call-site mode keyword selects the overload; no keyword selects
-read-only, and a temporary receiver selects `own` if present. Overloads may
-come from inherent methods, traits implemented in the type's package, or
-`List` methods on `Array` ([Method lookup](#method-lookup)). Truss has no
-other overloading.
+- **Truss has no overloading.** Every method on a type or trait has a unique
+  name.
 
 ### Lending methods
 
@@ -1651,8 +1648,8 @@ mut grid.cell(position).visit()
   `names[..].first()` borrows `names`). Disjoint elements or ranges of the
   same `List` or `Array` may be lent simultaneously when the prover verifies
   non-overlap.
-- Writing `mut` on the receiver selects the `lends mut` overload; the lent
-  part is then mutated without repeating `mut`.
+- A `lends mut` method takes `mut self`; its lent part is then mutated
+  without repeating `mut`.
 - **A lent part cannot be kept:** it cannot be moved, returned, stored, or
   bound with `let` except by copying it.
 - **A lending method cannot be named as a function value.**
@@ -1687,7 +1684,7 @@ fn List[Element].get(self, index: UInt64) lends Option[Element] {
 
 ```truss
 impl IterableMut for List[Element] {
-  fn element(mut self, position: UInt64) lends mut Element
+  fn element_mut(mut self, position: UInt64) lends mut Element
     requires position < self.count()
     ensures identical(result, old(self.model())[position])
     ensures identical(self.model(), old(self.model()).update(position, value: final(result)))
@@ -2042,20 +2039,21 @@ fn load_config(file: Path) -> Result[Config, ConfigError]
   | Loop | Required trait | Each iteration |
   |---|---|---|
   | `for item in items` | `Iterable` | Lent `items.element(position)` |
-  | `for item in mut items` | `IterableMut` | Lent `mut items.element(position)` |
+  | `for item in mut items` | `IterableMut` | Lent `mut items.element_mut(position)` |
   | `for item in own items` | `IntoCursor` | Owns the next value from `items.cursor()` |
   | `for item in cursor` | `Cursor` | Owns the next value from `cursor.next()` |
 
   If an iterable does not implement the loop's trait, it falls back to
   `Cursor`; implementing neither is an error.
 - **Positional `for` loops** evaluate `items.count()` once and lend
-  `items.element(position)` for each `position` in `0..count` (`List` and
-  `Array` lend element places `items[position]` directly without calling
-  `element`, and also implement `Iterable`/`IterableMut` for generic code).
+  `items.element(position)` (or `mut items.element_mut(position)`) for each
+  `position` in `0..count` (`List` and `Array` lend element places
+  `items[position]` directly without calling `element` or `element_mut`, and
+  also implement `Iterable`/`IterableMut` for generic code).
   `for item in mut items[1..]` lends mutable range elements; views cannot be
   iterated `mut` ([Views](#views)).
 - A `mut` loop mutates elements in place without changing `count` (as
-  ensured by `IterableMut.element`).
+  ensured by `IterableMut.element_mut`).
 - `Iterable` and `IterableMut` methods are pure, so positional loops use no
   capabilities and always terminate. Effectful streams use `Cursor` with its
   `Uses` capability set.
@@ -2355,8 +2353,6 @@ public trait Add[Right] {
 - `a += b` and the other compound assignments are statements whose left side
   is a place. `a += b` means `a = a + b` with the place evaluated and
   checked once.
-- The old value of `a` is passed to the operator as owned, so an overload
-  of the trait's method that takes `own self` can update in place.
 
 #### Evaluation order
 
@@ -2742,8 +2738,7 @@ trait Ordered: Equal {
   `Index`'s `self.contains_key(key)`), provided each implies the other.
 - An `impl` method without a `cost time` clause inherits its trait's.
 - **Supertraits:** A type must implement all required supertraits before
-  implementing a subtrait, and bounds include supertraits. A subtrait may
-  add a receiver-mode overload of a supertrait method. Supertrait
+  implementing a subtrait, and bounds include supertraits. Supertrait
   dependencies cannot form a cycle.
 - **Restating a supertrait method:** A subtrait may restate a supertrait's
   method (same signature, no body) to add `ensures` and `cost` clauses
@@ -2909,8 +2904,8 @@ type Priority =
 - Lookup considers only methods and traits visible in the calling module
   ([Visibility](#visibility)), skipping inaccessible candidates.
 - A view inherits its viewed type's read-only methods. An `Array` inherits
-  `List`'s methods in any receiver mode not defined by `Array` itself or its
-  traits, passing the full range `values[..]` as receiver (so
+  `List`'s `self` and `mut self` methods for any name not defined by `Array`
+  itself or its traits, passing the full range `values[..]` as receiver (so
   `values.contains(1)` is `List.contains(values[..], item: 1)`). In the
   conflict rules below, these `List` methods count as `Array`'s inherent
   methods.
@@ -2920,10 +2915,7 @@ type Priority =
   qualified syntax (`Ordered.compare(first, second)`). A subtrait and its
   supertrait do not conflict.
 - No module may see both an inherent method and a trait method on the same
-  type with the same name and receiver mode. An `impl` in the type's own
-  package may add a different receiver-mode overload by writing the method
-  explicitly; inherited default methods and `impl`s in other packages cannot
-  share a name with any inherent method visible to the `impl`'s package.
+  type with the same name.
 
 ## Tests
 

@@ -98,20 +98,18 @@ let quote (source : State.source) origin : Catalog.Prover.quoted = { key = sourc
 let empty_costs : State.cost_state = { spent = []; conditional_counters = [] }
 
 let empty_capabilities : State.capability_state =
-  { available = Types.no_capabilities; declared_uses = None; provided = [] }
+  { available = Types.no_capabilities; provided = [] }
 
 let empty_guards : State.recursion_guards =
   { validating = []; instantiating = []; callees_whose_requires_are_read = [] }
 
-let empty_reading : State.reading_state =
-  { obligation_condition = []; requires_being_read = None; is_reading_callback = false }
+let empty_reading : State.reading_state = { obligation_condition = []; is_reading_callback = false }
 
 let make_empty_frame (environment : State.environment) (query : Query.t) source =
   {
     State.environment;
     query;
     source;
-    entry = [];
     locals = Locals.empty;
     types = Locals.empty;
     old_locals = Locals.empty;

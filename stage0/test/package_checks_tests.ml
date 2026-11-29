@@ -94,19 +94,27 @@ let () =
   Harness.test "a type's own method cannot share a name with a trait's" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.own_method_named_like_a_trait_method
         "package.method_name_clash");
-  Harness.test "a type's own method may be another overload of a trait's" (fun () ->
-      expect_fine Fixtures.Package_checks.own_method_overloading_a_trait_method);
-  Harness.test "an impl that writes a method may make it another overload of the type's own"
-    (fun () -> expect_fine Fixtures.Package_checks.impl_writing_a_label_overload);
-  Harness.test "a method an impl leaves to its trait cannot be an overload of the type's own"
+  Harness.test "a type's own method cannot overload a trait's by receiver mode" (fun () ->
+      let packages =
+        Support.setup
+          [ ("app.main", Fixtures.Package_checks.own_method_overloading_a_trait_method) ]
+      in
+      match Support.list_codes (check packages (Support.parse_file "app.main")) with
+      | [ "package.method_name_clash"; "package.method_name_clash" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
+  Harness.test "an impl that writes a method cannot overload the type's own by receiver mode"
     (fun () ->
+      expect_one_diagnostic Fixtures.Package_checks.impl_writing_a_label_overload
+        "package.method_name_clash");
+  Harness.test "a method an impl leaves to its trait cannot clash with the type's own" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.impl_inheriting_a_label_overload
         "package.method_name_clash");
-  Harness.test "an impl in another package cannot give a `String` another overload of its method"
+  Harness.test "an impl in another package cannot give a `String` a method named like its own"
     (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.impl_giving_a_string_an_overload_of_its_method
-        "package.method_name_clash" ~says:"only an `impl` in its own package");
-  Harness.test "an impl cannot give an `Array` a method that `List` has in the same mode" (fun () ->
+        "package.method_name_clash"
+        ~says:"`String` has a `byte` of its own, so it cannot also get one from `Consumed`.");
+  Harness.test "an impl cannot give an `Array` a method that `List` already forwards" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.impl_giving_an_array_a_method_of_list
         "package.method_name_clash"
         ~says:"the `contains` of `List[Element]`, whose methods an `Array` has");
@@ -118,10 +126,9 @@ let () =
   Harness.test "a type's constant cannot share a name with a trait's method" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.constant_named_like_a_trait_method
         "package.method_name_clash");
-  Harness.test "a type that contains itself in place needs indirect, with a fix that adds it"
-    (fun () ->
+  Harness.test "a type that contains itself in place needs indirect" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.tree_with_direct_children
-        "package.needs_indirect" ~fixed:("Node", "indirect Node"));
+        "package.needs_indirect");
   Harness.test "a type that contains itself through a collection needs no indirect" (fun () ->
       expect_fine Fixtures.Package_checks.expression_with_a_list_of_arguments);
   Harness.test "a record cannot contain itself through an Option" (fun () ->
@@ -219,8 +226,7 @@ let () =
       in
       expect_fine text);
   Harness.test "a type held in place through a generic type's argument needs indirect" (fun () ->
-      expect_one_diagnostic Fixtures.Package_checks.tree_in_a_couple "package.needs_indirect"
-        ~fixed:("Node", "indirect Node"));
+      expect_one_diagnostic Fixtures.Package_checks.tree_in_a_couple "package.needs_indirect");
   Harness.test "a type held in place through an associated type needs indirect" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.tree_through_an_associated_type
         "package.needs_indirect");

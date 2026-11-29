@@ -185,8 +185,7 @@ let () =
       expect_fine Fixtures.Capabilities.test_declaring_run_forever);
   Harness.test "a place whose implementation mutates state is provided mut" (fun () ->
       expect_one_diagnostic Fixtures.Capabilities.counter_provided_as_tally
-        "capabilities.provide_mode"
-        ~fixed:("provide counter {", "provide mut counter {"))
+        "capabilities.provide_mode")
 
 let first_or_crash = Fixtures.Capabilities.first_or_crash
 let run = first_or_crash ^ Fixtures.Capabilities.run
@@ -842,8 +841,7 @@ let () =
         ]);
   Harness.test "a function that uses RunForever unless C states its time clause when C" (fun () ->
       expect_one_diagnostic Fixtures.Capabilities.time_of_a_function_that_runs_forever_unless_finite
-        "types.unbounded_time" ~says:"`when` a condition that implies `Source: FiniteCursor`"
-        ~fixed:("cost time O(1)", "cost time O(1) when Source: FiniteCursor");
+        "types.unbounded_time" ~says:"`when` a condition that implies `Source: FiniteCursor`";
       expect_fine Fixtures.Capabilities.time_when_a_function_terminates);
   Harness.test "a loop over a cursor that may not end uses RunForever unless it is finite"
     (fun () ->
@@ -891,8 +889,7 @@ let () =
   Harness.test "a time clause's condition implies RunForever's through a supertrait" (fun () ->
       expect_fine Fixtures.Capabilities.time_when_a_subtrait;
       expect_one_diagnostic Fixtures.Capabilities.time_when_an_unrelated_condition
-        "types.unbounded_time" ~says:"`when` a condition that implies `Source: FiniteCursor`"
-        ~fixed:("Display", "Display && Source: FiniteCursor");
+        "types.unbounded_time" ~says:"`when` a condition that implies `Source: FiniteCursor`";
       expect_fine Fixtures.Capabilities.time_when_an_unrelated_condition_fixed);
   Harness.test "a call of a function that panics unless a condition on values needs no `Panic`"
     (fun () ->

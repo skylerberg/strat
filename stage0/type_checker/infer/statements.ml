@@ -129,7 +129,7 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
         | Mode (mode, inner)
           when Option.is_none
                  (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-            State.note_mode_keyword state iterable mode inner;
+            State.note_mode_keyword state iterable inner;
             ((match mode with Mut -> Language.Mode.Mut | Own -> Language.Mode.Own), inner)
         | _ -> (Language.Mode.Read, iterable)
       in
@@ -204,12 +204,11 @@ and assigns_through_index state env (written : Syntax.statement) (target : Synta
   | Bracket (_, [ Item { kind = Range _; _ } ]), _ -> false
   | Bracket (base, [ Item key ]), (Some Index | None) -> (
       let base_type = Conversions.read_checked_head state env base in
-      let { Well_known.owner; name; receiver } = Well_known.locate_method Index_assign_assign in
+      let { Well_known.owner; name } = Well_known.locate_method Index_assign_assign in
       let trait = make_trait owner in
       match
         ( State.find_evidence state base_type trait,
-          Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name ~receiver
-        )
+          Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name )
       with
       | Some (Interface.Impls.Evidence (Impl _ | Derived_for_view _ | Bound)), Some _ ->
           let index = make_trait Index in
@@ -325,7 +324,7 @@ and find_elements_loop state ~cause ~at type_ (lends : Language.Mode.t) =
     match (Types.find_sequence_element type_, lends) with
     | Some _, (Read | Own) -> None
     | Some _, Mut when not (Types.is_view type_) -> None
-    | _, Mut -> Some (make_trait Iterable_mut, Well_known.Iterable_mut_element)
+    | _, Mut -> Some (make_trait Iterable_mut, Well_known.Iterable_mut_element_mut)
     | None, (Read | Own) -> Some (iterable, Iterable_element)
   in
   let required = match lending_method with Some (trait, _) -> trait | None -> iterable in

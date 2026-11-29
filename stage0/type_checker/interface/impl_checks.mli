@@ -9,4 +9,4 @@ val check_impl :
   unit
 
 val check_impl_method :
-  Checking.state -> Syntax.name -> Path.receiver -> Types.signature -> Types.impl_interface -> unit
+  Checking.state -> Syntax.name -> Types.signature -> Types.impl_interface -> unit

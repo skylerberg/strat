@@ -46,12 +46,7 @@ let read_message text =
 
 let () =
   Harness.test "an addition that can overflow" (fun () ->
-      expect_not_proven Fixtures.Prover.addition_that_can_overflow "prover.overflow"
-        ~fixed:
-          ( "fn f(count: UInt8) -> UInt8 {",
-            "fn f(count: UInt8) -> UInt8\n  requires count <= UInt8.maximum - 1\n{" )
-        ~alternatives:
-          [ ("fn f(count: UInt8) -> UInt8 {", "fn f(count: UInt8) -> UInt8\n  uses Panic\n{") ]);
+      expect_not_proven Fixtures.Prover.addition_that_can_overflow "prover.overflow");
   Harness.test "an obligation that the solver runs out of steps on says so" (fun () ->
       let actual = read_message Fixtures.Prover.sum_of_two_cubes in
       if not (String.includes ~affix:"reached its step limit" actual) then
@@ -80,24 +75,9 @@ let () =
   Harness.test "a check in an if rules out the overflow" (fun () ->
       expect_proven Fixtures.Prover.increment_checked_by_an_if);
   Harness.test "a division by a value that may be zero" (fun () ->
-      expect_not_proven Fixtures.Prover.division_by_a_value_that_may_be_zero "prover.division"
-        ~fixed:
-          ( "fn f(value: UInt32, divisor: UInt32) -> UInt32 {",
-            "fn f(value: UInt32, divisor: UInt32) -> UInt32\n  requires divisor != 0\n{" )
-        ~alternatives:
-          [
-            ( "fn f(value: UInt32, divisor: UInt32) -> UInt32 {",
-              "fn f(value: UInt32, divisor: UInt32) -> UInt32\n  uses Panic\n{" );
-          ]);
+      expect_not_proven Fixtures.Prover.division_by_a_value_that_may_be_zero "prover.division");
   Harness.test "a signed division by -1 can overflow" (fun () ->
-      expect_not_proven Fixtures.Prover.signed_division_by_an_unchecked_divisor "prover.overflow"
-        ~fixed:
-          ( "requires divisor != 0\n{\n  value / divisor",
-            "requires divisor != 0\n\
-            \  requires value != Int64.minimum || divisor != -1\n\
-             {\n\
-            \  value / divisor" )
-        ~alternatives:[ ("requires divisor != 0", "uses Panic\n  requires divisor != 0") ]);
+      expect_not_proven Fixtures.Prover.signed_division_by_an_unchecked_divisor "prover.overflow");
   Harness.test "a signed division rounds toward zero" (fun () ->
       expect_proven Fixtures.Prover.quotient_ensured_rounded_toward_zero;
       expect_not_proven Fixtures.Prover.quotient_ensured_rounded_down "prover.ensures");
@@ -107,28 +87,14 @@ let () =
       expect_proven Fixtures.Prover.specification_division_toward_zero;
       expect_not_proven Fixtures.Prover.specification_division_rounded_down "prover.ensures");
   Harness.test "a shift amount must be less than the width" (fun () ->
-      expect_not_proven Fixtures.Prover.shift_by_an_unbounded_amount "prover.shift"
-        ~fixed:
-          ( "fn f(value: UInt32, amount: UInt32) -> UInt32 {",
-            "fn f(value: UInt32, amount: UInt32) -> UInt32\n  requires amount < 32\n{" )
-        ~alternatives:
-          [
-            ( "fn f(value: UInt32, amount: UInt32) -> UInt32 {",
-              "fn f(value: UInt32, amount: UInt32) -> UInt32\n  uses Panic\n{" );
-          ]);
+      expect_not_proven Fixtures.Prover.shift_by_an_unbounded_amount "prover.shift");
   Harness.test "negating the least signed value overflows" (fun () ->
-      expect_not_proven Fixtures.Prover.negation_of_an_int8 "prover.overflow"
-        ~fixed:
-          ( "fn f(value: Int8) -> Int8 {",
-            "fn f(value: Int8) -> Int8\n  requires value != Int8.minimum\n{" )
-        ~alternatives:
-          [ ("fn f(value: Int8) -> Int8 {", "fn f(value: Int8) -> Int8\n  uses Panic\n{") ]);
+      expect_not_proven Fixtures.Prover.negation_of_an_int8 "prover.overflow");
   Harness.test "an unreachable that can be reached" (fun () ->
       expect_not_proven Fixtures.Prover.unreachable_that_can_be_reached "prover.unreachable");
   Harness.test "an unreachable after a check" (fun () ->
       expect_proven Fixtures.Prover.unreachable_after_a_check);
-  Harness.test "an overflow offers a guard, the checked operation, `requires`, or `uses Panic`"
-    (fun () ->
+  Harness.test "an overflow suggests a guard or the checked operation" (fun () ->
       let actual = read_message Fixtures.Prover.addition_that_can_overflow in
       if
         not
@@ -137,17 +103,7 @@ let () =
              actual)
       then Harness.fail "message %S" actual;
       Support.expect_one_diagnostic ~check Fixtures.Prover.addition_that_can_overflow
-        "prover.overflow" ~at:("count + 1", 1)
-        ~fixed:
-          ( "fn f(count: UInt8) -> UInt8 {",
-            "fn f(count: UInt8) -> UInt8\n  requires count <= UInt8.maximum - 1\n{" )
-        ~alternatives:
-          [ ("fn f(count: UInt8) -> UInt8 {", "fn f(count: UInt8) -> UInt8\n  uses Panic\n{") ]);
-  Harness.test "the `uses Panic` fix joins the function's `uses` clause" (fun () ->
-      Support.expect_one_diagnostic ~check Fixtures.Prover.overflow_in_a_function_with_other_clauses
-        "prover.overflow" ~at:("value + 1", 1)
-        ~fixed:("ensures true\n{", "ensures true\n  requires value <= UInt8.maximum - 1\n{")
-        ~alternatives:[ ("uses Clock", "uses Clock, Panic") ]);
+        "prover.overflow" ~at:("count + 1", 1));
   Harness.test "a function that declares `uses Panic` lets its integer operations panic" (fun () ->
       expect_codes Fixtures.Prover.failing_operations_of_a_function_that_may_panic
         ([
@@ -160,18 +116,10 @@ let () =
         @ List.init 5 (fun _ -> "usage.unused_capability")));
   Harness.test "a function that uses `Panic unless` a bound proves its operations where it holds"
     (fun () ->
-      expect_not_proven Fixtures.Prover.operation_that_panics_unless_a_bound_holds "prover.overflow"
-        ~fixed:
-          ( "uses Panic unless Tag: Checked\n{\n  value + 1",
-            "uses Panic unless Tag: Checked\n\
-            \  requires value <= UInt8.maximum - 1 when Tag: Checked\n\
-             {\n\
-            \  value + 1" );
+      expect_not_proven Fixtures.Prover.operation_that_panics_unless_a_bound_holds "prover.overflow";
       expect_proven Fixtures.Prover.operation_proven_where_a_bound_holds);
   Harness.test "expect returns the payload of an Option or a Result" (fun () ->
       expect_proven Fixtures.Prover.payloads_through_expect);
-  Harness.test "expect lends the payload of an Option it is lent" (fun () ->
-      expect_proven Fixtures.Prover.elements_lent_through_expect);
   Harness.test "a test that declares `Panic` lets its integer operations panic, as a function does"
     (fun () ->
       expect_codes Fixtures.Prover.test_indexing_by_a_sum_from_a_loop [ "prover.out_of_bounds" ]);
@@ -188,12 +136,8 @@ let () =
              (Support.parse_file "app.main"))
       with
       | [ _ ], [ diagnostic ] ->
-          if
-            (not (String.includes ~affix:"may overflow `UInt8`" diagnostic.message))
-            || List.exists
-                 (fun (fix : Source.span Diagnostic.fix) -> fix.title = "Add `uses Panic`")
-                 diagnostic.fixes
-          then Harness.fail "message %S" diagnostic.message
+          if not (String.includes ~affix:"may overflow `UInt8`" diagnostic.message) then
+            Harness.fail "message %S" diagnostic.message
       | unused, others ->
           Harness.fail "%s" (String.concat ", " (Support.list_codes (unused @ others))));
   Harness.test "a lambda whose capabilities are inferred takes `Panic` for an operation that fails"
@@ -220,10 +164,7 @@ let () =
   Harness.test "an ensures that does not hold" (fun () ->
       expect_not_proven Fixtures.Prover.identity_ensured_larger "prover.ensures");
   Harness.test "an ensures holds at an early return" (fun () ->
-      expect_not_proven Fixtures.Prover.early_return_of_a_negative "prover.ensures"
-        ~fixed:
-          ( "ensures result >= 0\n{\n  if value < 0 { return value }",
-            "ensures result >= 0\n  requires value >= 0\n{\n  if value < 0 { return value }" ));
+      expect_not_proven Fixtures.Prover.early_return_of_a_negative "prover.ensures");
   Harness.test "a callee's ensures is a fact after the call" (fun () ->
       expect_proven Fixtures.Prover.bump_ensures_after_the_call);
   Harness.test "a mut argument is mutated only through the callee's ensures" (fun () ->
@@ -641,9 +582,7 @@ let () =
         "prover.termination");
   Harness.test "a loop invariant must hold on entry to the loop" (fun () ->
       expect_not_proven ~says:"may not hold on entry to the loop"
-        Fixtures.Prover.invariant_broken_on_entry "prover.invariant"
-        ~fixed:
-          ("fn f(limit: Int64) -> Int64 {", "fn f(limit: Int64) -> Int64\n  requires 0 <= limit\n{");
+        Fixtures.Prover.invariant_broken_on_entry "prover.invariant";
       expect_not_proven ~says:"may not hold on entry to the loop"
         Fixtures.Prover.range_loop_invariant_broken_on_entry "prover.invariant";
       expect_not_proven ~says:"may not hold on entry to the loop"
@@ -768,12 +707,6 @@ let () =
   Harness.test "a requires that a call leaves undecided is proven with its condition" (fun () ->
       Support.expect_one_diagnostic ~check
         Fixtures.Prover.conditional_requires_left_undecided_at_a_call "prover.requires"
-        ~fixed:
-          ( "uses Items.Uses\n{\n  first(mut items)",
-            "uses Items.Uses\n\
-            \  requires items.remaining() > 0 when Items: FiniteCursor\n\
-             {\n\
-            \  first(mut items)" )
         ~says:"`source.remaining() > 0` may not hold for this call to `first`.");
   Harness.test "a recursion measured under a condition ends where the condition holds" (fun () ->
       expect_proven Fixtures.Prover.recursion_measured_under_a_condition;
@@ -788,23 +721,13 @@ let () =
   Harness.test "a caller without `Panic` proves a callee's condition on values" (fun () ->
       expect_proven Fixtures.Prover.scaled_under_a_condition_on_its_argument;
       Support.expect_one_diagnostic ~check Fixtures.Prover.scaled_without_a_proof_of_its_condition
-        "prover.capability_condition" ~at:("scaled(value)", 1)
-        ~fixed:
-          ( "requires value >= 0\n{\n  scaled(value)",
-            "requires value >= 0\n  requires value * 1000 <= Int64.maximum\n{\n  scaled(value)" )
-        ~alternatives:[ ("requires value >= 0", "uses Panic\n  requires value >= 0") ]);
+        "prover.capability_condition" ~at:("scaled(value)", 1));
   Harness.test "a function rules out every panic where its condition on values holds" (fun () ->
       expect_not_proven Fixtures.Prover.crash_where_the_condition_holds
         "prover.capability_condition";
       expect_proven Fixtures.Prover.crash_where_the_condition_fails;
       expect_not_proven Fixtures.Prover.operation_that_fails_where_the_condition_holds
-        "prover.overflow"
-        ~fixed:
-          ( "uses Panic unless count < 200\n{\n  count + 100",
-            "uses Panic unless count < 200\n\
-            \  requires count <= UInt8.maximum - 100\n\
-             {\n\
-            \  count + 100" ));
+        "prover.overflow");
   Harness.test "a caller that panics unless a condition proves its callee's where it holds"
     (fun () ->
       match list_codes Fixtures.Prover.condition_passed_on_to_a_callee with
@@ -814,20 +737,11 @@ let () =
       expect_proven Fixtures.Prover.function_with_a_condition_on_values_in_a_specification;
       expect_not_proven
         Fixtures.Prover.function_with_a_condition_on_values_in_a_specification_outside_it
-        "prover.capability_condition"
-        ~fixed:
-          ( "ensures text.byte(0) == 48 ==> result\n{\n  text.byte(0) == 48",
-            "ensures text.byte(0) == 48 ==> result\n\
-            \  requires 0 < text.length()\n\
-             {\n\
-            \  text.byte(0) == 48" ));
+        "prover.capability_condition");
   Harness.test "expect needs no `Panic` where its value is proven present" (fun () ->
       expect_proven Fixtures.Prover.expect_of_a_value_proven_present;
       expect_not_proven Fixtures.Prover.expect_of_a_value_that_may_be_absent
-        "prover.capability_condition"
-        ~fixed:
-          ( "fn first(values: List[Int64]) -> Int64 {",
-            "fn first(values: List[Int64]) -> Int64\n  uses Panic\n{" ));
+        "prover.capability_condition");
   Harness.test "an impl's condition on values follows from its trait's" (fun () ->
       Support.expect_one_diagnostic ~check Fixtures.Prover.impl_condition_beyond_its_trait
         "prover.requires" ~says:"may not follow from the trait's condition after `Panic unless`";
@@ -837,9 +751,6 @@ let () =
       Support.expect_one_diagnostic ~check
         Fixtures.Prover.call_through_a_bound_beyond_the_trait_condition
         "prover.capability_condition"
-        ~fixed:
-          ( "fn large[Shape: Sized](shape: Shape) -> Int64 {",
-            "fn large[Shape: Sized](shape: Shape) -> Int64\n  uses Panic\n{" )
         ~says:"may not hold for this call to `Sized.size`, so the call may use `Panic`");
   Harness.test "a loop that counts up to its bound ends" (fun () ->
       expect_proven Fixtures.Prover.while_loop_counting_up);
@@ -861,9 +772,6 @@ let () =
       expect_proven Fixtures.Prover.recursion_and_loop_on_a_measure_kept_at_zero;
       expect_codes Fixtures.Prover.recursion_on_a_measure_below_zero [ "prover.termination" ];
       expect_not_proven Fixtures.Prover.loop_measure_below_zero "prover.termination");
-  Harness.test "a requires fix leaves out a comparison that holds for every value" (fun () ->
-      expect_not_proven Fixtures.Prover.recursion_on_a_measure_below_zero "prover.termination"
-        ~fixed:("  decreases steps\n{", "  decreases steps\n  requires 0 <= steps\n{"));
   Harness.test "a recursive call in a quantifier's body decreases within the quantifier's range"
     (fun () ->
       expect_proven Fixtures.Prover.recursion_in_a_quantifier_over_smaller_values;
@@ -875,10 +783,7 @@ let () =
       expect_not_proven Fixtures.Prover.counter_refilled_through_mut_self "prover.termination");
   Harness.test "a function's measure must be well defined" (fun () ->
       expect_proven Fixtures.Prover.measure_dividing_by_a_required_divisor;
-      expect_not_proven Fixtures.Prover.measure_dividing_by_a_parameter "prover.division"
-        ~fixed:
-          ( "  decreases count, 100 / divisor\n{",
-            "  decreases count, 100 / divisor\n  requires divisor != 0\n{" ));
+      expect_not_proven Fixtures.Prover.measure_dividing_by_a_parameter "prover.division");
   Harness.test "a contract that calls its own function applies the function's limited copy"
     (fun () ->
       let packages =
@@ -1156,28 +1061,7 @@ let () =
   Harness.test "match binds a variant's fields" (fun () ->
       expect_proven (shape ^ Fixtures.Prover.match_on_a_shape));
   Harness.test "a variant's field is in its type's range, and no further" (fun () ->
-      expect_not_proven
-        (shape ^ Fixtures.Prover.circle_radius_squared)
-        "prover.overflow"
-        ~fixed:("fn f(shape: Shape) -> Int64 {", "fn f(shape: Shape) -> Int64\n  uses Panic\n{"));
-  Harness.test "a requires fix states a negated comparison as the opposite comparison" (fun () ->
-      expect_not_proven
-        (point ^ Fixtures.Prover.point_kept_off_a_corner)
-        "prover.ensures"
-        ~fixed:
-          ( "  ensures point.x != 5 || point.y != 6\n{",
-            "  ensures point.x != 5 || point.y != 6\n  requires point.x != 5 || point.y != 6\n{" );
-      expect_not_proven Fixtures.Prover.increment_unless_a_flag "prover.overflow"
-        ~fixed:
-          ( "fn f(flag: Bool, count: UInt8) -> UInt8 {",
-            "fn f(flag: Bool, count: UInt8) -> UInt8\n\
-            \  requires (!flag) ==> (count <= UInt8.maximum - 1)\n\
-             {" )
-        ~alternatives:
-          [
-            ( "fn f(flag: Bool, count: UInt8) -> UInt8 {",
-              "fn f(flag: Bool, count: UInt8) -> UInt8\n  uses Panic\n{" );
-          ]);
+      expect_not_proven (shape ^ Fixtures.Prover.circle_radius_squared) "prover.overflow");
   Harness.test "a requires can match on a parameter" (fun () ->
       expect_proven (shape ^ Fixtures.Prover.requires_matching_a_shape));
   Harness.test "with replaces one field and keeps the others" (fun () ->
@@ -1187,10 +1071,7 @@ let () =
   Harness.test "is binds the parts it matches, where it is true" (fun () ->
       expect_proven Fixtures.Prover.is_some_positive);
   Harness.test "? continues with the value inside" (fun () ->
-      expect_not_proven Fixtures.Prover.question_mark_on_an_option "prover.overflow"
-        ~fixed:
-          ( "fn f(value: Option[UInt8]) -> Option[UInt8] {",
-            "fn f(value: Option[UInt8]) -> Option[UInt8]\n  uses Panic\n{" ));
+      expect_not_proven Fixtures.Prover.question_mark_on_an_option "prover.overflow");
   Harness.test "? returns an error unchanged" (fun () ->
       expect_proven Fixtures.Prover.question_mark_on_a_result)
 
@@ -1355,13 +1236,7 @@ let () =
         "prover.ensures"
         ~says:"`self.count() > final(result)` may not hold when the method ends here");
   Harness.test "a lending method that lends a part it does not promise" (fun () ->
-      expect_not_proven Fixtures.Prover.couple_larger_lending_first "prover.ensures"
-        ~fixed:
-          ( "ensures result >= self.first && result >= self.second\n{\n  self.first",
-            "ensures result >= self.first && result >= self.second\n\
-            \  requires self.first >= self.second\n\
-             {\n\
-            \  self.first" ));
+      expect_not_proven Fixtures.Prover.couple_larger_lending_first "prover.ensures");
   Harness.test "a loop over a user's collection gets the facts of its `count` and its `element`"
     (fun () -> expect_proven (couple ^ Fixtures.Prover.couple_loop_counted));
   Harness.test
@@ -1374,7 +1249,7 @@ let () =
       expect_not_proven
         (couple ^ Fixtures.Prover.couple_loop_with_one_known_element)
         "prover.invariant");
-  Harness.test "an `IterableMut` impl's `element` must keep the collection's count" (fun () ->
+  Harness.test "an `IterableMut` impl's `element_mut` must keep the collection's count" (fun () ->
       expect_not_proven Fixtures.Prover.row_loop_changing_counts "prover.ensures");
   Harness.test "a loop over a range has visited its indexes" (fun () ->
       expect_proven Fixtures.Prover.range_loop_counted_by_visited);
@@ -1456,12 +1331,7 @@ let () =
    Harness.test "an assignment through an index to a key the collection does not accept" (fun () ->
        expect_not_proven
          (samples ^ Fixtures.Prover.samples_stored_without_a_bound)
-         "prover.requires"
-         ~fixed:
-           ( "fn store(samples: mut Samples, position: UInt64) {",
-             "fn store(samples: mut Samples, position: UInt64)\n\
-             \  requires position < samples.values.length()\n\
-              {" )));
+         "prover.requires"));
   Harness.test "a later arm sees an earlier arm's guard's mutations" (fun () ->
       expect_proven Fixtures.Prover.match_guard_bumping_a_count);
   Harness.test "assigning an element mutates only that element" (fun () ->
@@ -1553,19 +1423,13 @@ let () =
    Harness.test "another module does not know an invariant clause that names a private definition"
      (fun () ->
        Support.expect_one_diagnostic ~check ~others:[ counter ]
-         Fixtures.Prover.counter_read_by_another_module "prover.ensures"
-         ~fixed:
-           ( "ensures result <= 10\n{\n  value.count",
-             "ensures result <= 10\n  requires value.count <= 10\n{\n  value.count" ));
+         Fixtures.Prover.counter_read_by_another_module "prover.ensures");
    Harness.test "another module cannot prove an invariant clause that names a private definition"
      (fun () ->
        Support.expect_one_diagnostic ~check ~others:[ counter ]
          Fixtures.Prover.counter_built_by_another_module "prover.invariant"));
   Harness.test "building a value must meet its invariant" (fun () ->
-      expect_not_proven
-        (span ^ Fixtures.Prover.span_built_without_its_invariant)
-        "prover.invariant"
-        ~fixed:("fn f(low: Int64) -> Span {", "fn f(low: Int64) -> Span\n  requires low <= 0\n{"));
+      expect_not_proven (span ^ Fixtures.Prover.span_built_without_its_invariant) "prover.invariant");
   Harness.test "building a value that meets its invariant" (fun () ->
       expect_proven (span ^ Fixtures.Prover.span_built_within_its_invariant));
   Harness.test "a derived Default must meet the invariant" (fun () ->
@@ -1596,19 +1460,12 @@ let () =
         (span ^ Fixtures.Prover.span_var_in_a_loop_body_past_its_invariant)
         "prover.invariant");
   Harness.test "a with must meet the invariant" (fun () ->
-      expect_not_proven
-        (span ^ Fixtures.Prover.span_updated_past_its_invariant)
-        "prover.invariant"
-        ~fixed:
-          ("fn f(span: Span) -> Int64 {", "fn f(span: Span) -> Int64\n  requires 10 <= span.high\n{");
+      expect_not_proven (span ^ Fixtures.Prover.span_updated_past_its_invariant) "prover.invariant";
       expect_proven (span ^ Fixtures.Prover.span_updated_within_its_invariant));
   Harness.test "a with through a path must meet the invariant of the record it rebuilds" (fun () ->
       expect_not_proven
         (span ^ Fixtures.Prover.interval_updated_past_its_span_invariant)
-        "prover.invariant"
-        ~fixed:
-          ( "fn f(interval: Interval) -> Int64 {",
-            "fn f(interval: Interval) -> Int64\n  requires 10 <= interval.span.high\n{" ));
+        "prover.invariant");
   Harness.test "a var may break its invariant before its scope ends" (fun () ->
       expect_proven (span ^ Fixtures.Prover.span_var_restored_before_its_scope_ends));
   Harness.test "a var changed through a field passed mut must meet its invariant" (fun () ->
@@ -1723,10 +1580,7 @@ let () =
   Harness.test "a string's length plus one, a sum of two, and the room below the maximum fit"
     (fun () -> expect_proven Fixtures.Prover.sums_of_lengths_that_fit);
   Harness.test "a sum of three string lengths may overflow" (fun () ->
-      expect_not_proven Fixtures.Prover.sum_of_three_lengths "prover.overflow"
-        ~fixed:
-          ( "fn f(first: String, second: String, third: String) -> UInt64 {",
-            "fn f(first: String, second: String, third: String) -> UInt64\n  uses Panic\n{" ));
+      expect_not_proven Fixtures.Prover.sum_of_three_lengths "prover.overflow");
   Harness.test "pushing text onto a string adds its length" (fun () ->
       expect_proven Fixtures.Prover.string_push);
   Harness.test "a string pattern matches text with its bytes" (fun () ->
@@ -1740,12 +1594,7 @@ let () =
   Harness.test "a tagged template meets its tag's requires" (fun () ->
       expect_proven (shout ^ Fixtures.Prover.shout_of_a_literal));
   Harness.test "a call of from_template through a bound must meet the tag's check" (fun () ->
-      expect_not_proven Fixtures.Prover.from_template_through_a_bound "prover.requires"
-        ~fixed:
-          ( "fn make[Made: FromTemplate](template: Template[Made.Interpolation]) -> Made {",
-            "fn make[Made: FromTemplate](template: Template[Made.Interpolation]) -> Made\n\
-            \  requires Made.is_valid_template(template.literals)\n\
-             {" ));
+      expect_not_proven Fixtures.Prover.from_template_through_a_bound "prover.requires");
   Harness.test "a call of from_template through a bound meets the check its caller requires"
     (fun () -> expect_proven Fixtures.Prover.from_template_through_a_bound_that_requires_the_check);
   Harness.test "a tagged template whose check gives false fails every time it is reached" (fun () ->
@@ -2114,17 +1963,7 @@ let swap = Fixtures.Prover.exchange
 
 let () =
   Harness.test "two elements lent together must be different elements" (fun () ->
-      expect_not_proven
-        (swap ^ Fixtures.Prover.exchange_of_two_elements)
-        "prover.disjoint"
-        ~fixed:
-          ( "requires first < items.length() && second < items.length()\n\
-             {\n\
-            \  exchange(mut items[first], second: mut items[second])",
-            "requires first < items.length() && second < items.length()\n\
-            \  requires first != second\n\
-             {\n\
-            \  exchange(mut items[first], second: mut items[second])" ));
+      expect_not_proven (swap ^ Fixtures.Prover.exchange_of_two_elements) "prover.disjoint");
   Harness.test "two different elements can be lent together" (fun () ->
       expect_proven (swap ^ Fixtures.Prover.exchange_of_distinct_elements));
   Harness.test "elements of two ranges lent together must be in ranges that do not overlap"
@@ -2154,25 +1993,13 @@ let () =
     (fun () ->
       expect_not_proven Fixtures.Prover.element_of_a_range_pushed_onto_itself "prover.disjoint");
   Harness.test "parallel branches that mutate elements must mutate different ones" (fun () ->
-      expect_not_proven Fixtures.Prover.parallel_branches_assigning_two_elements "prover.disjoint"
-        ~fixed:
-          ( "requires first < items.length() && second < items.length()\n{\n  parallel {",
-            "requires first < items.length() && second < items.length()\n\
-            \  requires first != second\n\
-             {\n\
-            \  parallel {" ))
+      expect_not_proven Fixtures.Prover.parallel_branches_assigning_two_elements "prover.disjoint")
 
 let () =
   Harness.test "self mutated on one path is joined with the other" (fun () ->
       expect_not_proven Fixtures.Prover.box_set_on_one_path "prover.ensures");
   Harness.test "a lending method's `ensures` holds for the part lent on each path" (fun () ->
-      expect_not_proven Fixtures.Prover.maybe_part_lent_on_each_path "prover.ensures"
-        ~fixed:
-          ( "ensures result == self.value\n{\n  if self.present {",
-            "ensures result == self.value\n\
-            \  requires (!self.present) ==> (self.other == self.value)\n\
-             {\n\
-            \  if self.present {" ))
+      expect_not_proven Fixtures.Prover.maybe_part_lent_on_each_path "prover.ensures")
 
 let () =
   Harness.test "a loop forgets a list it mutates through a method" (fun () ->
@@ -2479,11 +2306,7 @@ let () =
     (fun () ->
       expect_not_proven (meter ^ Fixtures.Prover.meter_built_in_constant_time) "prover.cost");
   Harness.test "a type that declares a potential is not `Plain`" (fun () ->
-      expect_not_proven
-        (meter ^ Fixtures.Prover.meter_copied_implicitly)
-        "ownership.not_owned"
-        ~fixed:("var copy = meter", "var copy = meter.copy()")
-        ~left_after_fix:[ "prover.cost" ];
+      expect_not_proven (meter ^ Fixtures.Prover.meter_copied_implicitly) "ownership.not_owned";
       expect_not_proven Fixtures.Prover.plain_credit_declared "types.cannot_derive");
   Harness.test "a type parameter bounded by `Plain` holds no potential" (fun () ->
       expect_proven Fixtures.Prover.plain_values_read_twice);
@@ -2559,8 +2382,7 @@ let () =
   Harness.test "a constant, a field default, or a parameter default left todo is read" (fun () ->
       expect_proven Fixtures.Prover.values_left_todo);
   Harness.test "a constant left todo has an unknown value" (fun () ->
-      expect_not_proven Fixtures.Prover.increment_of_a_todo_constant "prover.overflow"
-        ~fixed:("fn above_limit() -> Int64 {", "fn above_limit() -> Int64\n  uses Panic\n{"));
+      expect_not_proven Fixtures.Prover.increment_of_a_todo_constant "prover.overflow");
   Harness.test "an impl's laws wait while one of its methods is not written" (fun () ->
       expect_proven Fixtures.Prover.meters_equal_left_todo);
   Harness.test "a type that contains itself through a map's values is read" (fun () ->
@@ -2571,31 +2393,16 @@ let () =
       expect_not_proven Fixtures.Prover.same_lambda_in_range "prover.ensures");
   Harness.test "a lambda's result is in range only for arguments whose fields are in range"
     (fun () ->
-      expect_not_proven Fixtures.Prover.lambda_reading_a_field_passed_to_a_function "prover.ensures"
-        ~fixed:
-          ( "ensures result <= 0\n{\n  let _ = ignore(fn(e) { e.value })",
-            "ensures result <= 0\n  requires x <= 0\n{\n  let _ = ignore(fn(e) { e.value })" ));
+      expect_not_proven Fixtures.Prover.lambda_reading_a_field_passed_to_a_function "prover.ensures");
   Harness.test "an uncalled lambda's calls show nothing of the path" (fun () ->
-      expect_not_proven Fixtures.Prover.lambda_calling_a_hang_uncalled "prover.ensures"
-        ~fixed:
-          ( "ensures result <= 0\n{\n  if x > 0 {",
-            "ensures result <= 0\n  requires x <= 0\n{\n  if x > 0 {" ));
+      expect_not_proven Fixtures.Prover.lambda_calling_a_hang_uncalled "prover.ensures");
   Harness.test "a lambda whose arguments cannot meet its requires shows nothing of the path"
     (fun () ->
-      expect_not_proven Fixtures.Prover.each_index_with_an_unreachable_lambda "prover.ensures"
-        ~fixed:
-          ( "ensures result <= 0\n{\n  if x > 0 {",
-            "ensures result <= 0\n  requires x <= 0\n{\n  if x > 0 {" ));
+      expect_not_proven Fixtures.Prover.each_index_with_an_unreachable_lambda "prover.ensures");
   Harness.test "a quantifier over an empty range shows nothing of the path" (fun () ->
-      expect_not_proven Fixtures.Prover.quantifier_over_an_empty_range_after_a_hang "prover.ensures"
-        ~fixed:
-          ( "ensures result <= 0\n{\n  if x > 0 {",
-            "ensures result <= 0\n  requires x <= 0\n{\n  if x > 0 {" ));
+      expect_not_proven Fixtures.Prover.quantifier_over_an_empty_range_after_a_hang "prover.ensures");
   Harness.test "a lambda over a type no value has shows nothing of the path" (fun () ->
-      expect_not_proven Fixtures.Prover.lambda_over_an_empty_type "prover.ensures"
-        ~fixed:
-          ( "ensures result <= 0\n{\n  if x > 0 {",
-            "ensures result <= 0\n  requires x <= 0\n{\n  if x > 0 {" ));
+      expect_not_proven Fixtures.Prover.lambda_over_an_empty_type "prover.ensures");
   Harness.test "a todo in a law's proof is a hole that stands for the law" (fun () ->
       let text =
         monoid ^ make_flag_impl_source "true"
@@ -2645,9 +2452,7 @@ let () =
   Harness.test "a loop keeps the validity of each value it mutates" (fun () ->
       expect_proven Fixtures.Prover.positive_reassigned_in_a_loop);
   Harness.test "an iteration must keep the validity of each value the loop mutates" (fun () ->
-      expect_not_proven Fixtures.Prover.positive_zeroed_in_a_loop "prover.invariant");
-  Harness.test "no fix requires the premise of a goal to be false" (fun () ->
-      expect_not_proven Fixtures.Prover.parameter_zeroed_in_a_loop "prover.invariant")
+      expect_not_proven Fixtures.Prover.positive_zeroed_in_a_loop "prover.invariant")
 
 let () =
   Harness.test "a mut range's bounds are evaluated once" (fun () ->
@@ -2949,17 +2754,7 @@ let () =
 
 let () =
   Harness.test "generic negation without `Panic` proves the trait method's condition" (fun () ->
-      expect_not_proven Fixtures.Prover.generic_negation "prover.capability_condition"
-        ~fixed:
-          ( "fn negate[Number: Negate](value: Number) -> Number.Output {",
-            "fn negate[Number: Negate](value: Number) -> Number.Output\n\
-            \  requires value.negate_is_defined()\n\
-             {" )
-        ~alternatives:
-          [
-            ( "fn negate[Number: Negate](value: Number) -> Number.Output {",
-              "fn negate[Number: Negate](value: Number) -> Number.Output\n  uses Panic\n{" );
-          ]);
+      expect_not_proven Fixtures.Prover.generic_negation "prover.capability_condition");
   Harness.test "generic negation proves where the trait method's condition holds" (fun () ->
       expect_proven Fixtures.Prover.generic_negation_with_its_precondition);
   Harness.test
@@ -3245,34 +3040,6 @@ let () =
       expect_proven Fixtures.Prover.zeros_filled)
 
 let () =
-  Harness.test "a requires fix reads a negated negation as the value it negates" (fun () ->
-      let text = Fixtures.Prover.negation_of_a_negated_parameter in
-      let packages = Support.setup [ ("app.main", text) ] in
-      match check packages (Support.parse_file "app.main") with
-      | [ { fixes = [ fix; { title = "Add `uses Panic`"; _ } ]; _ } ] ->
-          if fix.title <> "Add `requires value <= Int64.maximum - 1`" then
-            Harness.fail "%s" fix.title;
-          expect_proven (Diagnostic.apply_edits text fix.edits)
-      | actual -> Harness.fail "%d diagnostics" (List.length actual))
-
-let () =
-  Harness.test "a callee's requires about the caller's parameters is offered as the caller's"
-    (fun () ->
-      let packages =
-        Support.setup [ ("app.main", Fixtures.Prover.halve_of_an_unbounded_parameter) ]
-      in
-      match check packages (Support.parse_file "app.main") with
-      | [ { fixes = [ { title; _ } ]; _ } ] when title = "Add `requires count < 100`" -> ()
-      | actual ->
-          Harness.fail "%s"
-            (String.concat "; "
-               (List.map
-                  (fun (diagnostic : Diagnostic.t) ->
-                    String.concat ", "
-                      (List.map (fun (fix : _ Diagnostic.fix) -> fix.title) diagnostic.fixes))
-                  actual)))
-
-let () =
   Harness.test "a fact made in a quantifier's body is a hypothesis of the goal" (fun () ->
       expect_proven Fixtures.Prover.count_ones_at_most_32_for_each);
   Harness.test "a bitwise operation under a quantifier is defined for each bound value" (fun () ->
@@ -3311,220 +3078,19 @@ let () =
       expect_proven Fixtures.Prover.concurrent_block_under_an_allocation_bound)
 
 let () =
-  Harness.test "an impl's method offers no requires, since the trait's would have to imply it"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.increment_in_a_describe_impl "prover.overflow";
-      expect_not_proven Fixtures.Prover.increment_in_a_greeter_impl "prover.overflow";
-      expect_not_proven Fixtures.Prover.decrement_in_a_countdown_cursor "prover.overflow");
-  Harness.test "a narrowing conversion names its callee and offers each bound at the target"
-    (fun () ->
+  Harness.test "a narrowing conversion names its callee" (fun () ->
       let packages =
         Support.setup [ ("app.main", Fixtures.Prover.integer_narrowed_without_a_check) ]
       in
-      let describe (diagnostic : Diagnostic.t) =
-        ( String.includes ~affix:"for this call to `Int8.from_integer`" diagnostic.message,
-          List.map (fun (fix : _ Diagnostic.fix) -> fix.title) diagnostic.fixes )
+      let names_callee (diagnostic : Diagnostic.t) =
+        String.includes ~affix:"for this call to `Int8.from_integer`" diagnostic.message
       in
       match check packages (Support.parse_file "app.main") with
-      | actual
-        when List.sort compare (List.map describe actual)
-             = [
-                 (true, [ "Add `requires Int8.minimum_value() <= value`"; "Add `uses Panic`" ]);
-                 (true, [ "Add `requires value <= Int8.maximum_value()`"; "Add `uses Panic`" ]);
-               ] ->
-          ()
+      | [ first; second ] when names_callee first && names_callee second -> ()
       | actual ->
           Harness.fail "%s"
             (String.concat "; "
-               (List.map
-                  (fun (diagnostic : Diagnostic.t) ->
-                    String.concat ", "
-                      (diagnostic.message
-                      :: List.map (fun (fix : _ Diagnostic.fix) -> fix.title) diagnostic.fixes))
-                  actual)));
-  Harness.test "a divisor that may be zero offers a requires that it is not" (fun () ->
-      expect_not_proven Fixtures.Prover.halves_of_an_unchecked_divisor "prover.division"
-        ~fixed:
-          ( "fn halves(total: UInt32, parts: UInt32) -> UInt32 {",
-            "fn halves(total: UInt32, parts: UInt32) -> UInt32\n  requires parts != 0\n{" )
-        ~alternatives:
-          [
-            ( "fn halves(total: UInt32, parts: UInt32) -> UInt32 {",
-              "fn halves(total: UInt32, parts: UInt32) -> UInt32\n  uses Panic\n{" );
-          ]);
-  Harness.test "a shift amount that may be too large offers a requires below the width" (fun () ->
-      expect_not_proven Fixtures.Prover.shifted_by_an_unbounded_amount "prover.shift"
-        ~fixed:
-          ( "fn shifted(value: UInt64, by: UInt64) -> UInt64 {",
-            "fn shifted(value: UInt64, by: UInt64) -> UInt64\n  requires by < 64\n{" )
-        ~alternatives:
-          [
-            ( "fn shifted(value: UInt64, by: UInt64) -> UInt64 {",
-              "fn shifted(value: UInt64, by: UInt64) -> UInt64\n  uses Panic\n{" );
-          ]);
-  Harness.test "an overflow with a literal offers the bound as a requires" (fun () ->
-      expect_not_proven Fixtures.Prover.next_count "prover.overflow"
-        ~fixed:
-          ( "fn next(count: UInt8) -> UInt8 {",
-            "fn next(count: UInt8) -> UInt8\n  requires count <= UInt8.maximum - 1\n{" )
-        ~alternatives:
-          [
-            ("fn next(count: UInt8) -> UInt8 {", "fn next(count: UInt8) -> UInt8\n  uses Panic\n{");
-          ]);
-  Harness.test "a failed assert about the parameters offers it as a requires" (fun () ->
-      expect_not_proven Fixtures.Prover.assert_on_ordered_parameters "prover.assertion"
-        ~fixed:
-          ( "fn ordered(low: Int64, high: Int64) -> Int64 {",
-            "fn ordered(low: Int64, high: Int64) -> Int64\n  requires low < high\n{" ));
-  Harness.test "a failed assert under an if offers the if's condition as a premise" (fun () ->
-      expect_not_proven Fixtures.Prover.assert_under_an_if "prover.assertion"
-        ~fixed:
-          ( "fn guarded(flag: Bool, count: Int64) -> Int64 {",
-            "fn guarded(flag: Bool, count: Int64) -> Int64\n  requires (flag) ==> (count > 0)\n{" ));
-  Harness.test "a failed assert with arithmetic offers it as a requires" (fun () ->
-      expect_not_proven Fixtures.Prover.assert_on_spaced_parameters "prover.assertion"
-        ~fixed:
-          ( "fn spaced(low: Int64, high: Int64) -> Int64 {",
-            "fn spaced(low: Int64, high: Int64) -> Int64\n\
-            \  requires low + 2 * high <= 100 - (high - low)\n\
-             {" ));
-  Harness.test "an overflow of a local offers the bound on the parameter it holds" (fun () ->
-      expect_not_proven Fixtures.Prover.bumped_local "prover.overflow"
-        ~fixed:
-          ( "fn bumped(start: Int64) -> Int64 {",
-            "fn bumped(start: Int64) -> Int64\n  requires start <= Int64.maximum - 1\n{" )
-        ~alternatives:
-          [
-            ( "fn bumped(start: Int64) -> Int64 {",
-              "fn bumped(start: Int64) -> Int64\n  uses Panic\n{" );
-          ]);
-  Harness.test "a callee's requires through a local names the caller's parameter" (fun () ->
-      expect_not_proven Fixtures.Prover.halve_of_a_local "prover.requires"
-        ~fixed:
-          ( "fn quarter(total: UInt32) -> UInt32 {",
-            "fn quarter(total: UInt32) -> UInt32\n  requires total < 100\n{" ));
-  Harness.test "an unsigned sum that may overflow offers only its upper bound" (fun () ->
-      expect_not_proven Fixtures.Prover.total_of_two_bytes "prover.overflow"
-        ~fixed:
-          ( "fn total(count: UInt8, other: UInt8) -> UInt8 {",
-            "fn total(count: UInt8, other: UInt8) -> UInt8\n\
-            \  requires count + other <= UInt8.maximum\n\
-             {" )
-        ~alternatives:
-          [
-            ( "fn total(count: UInt8, other: UInt8) -> UInt8 {",
-              "fn total(count: UInt8, other: UInt8) -> UInt8\n  uses Panic\n{" );
-          ]);
-  Harness.test "an unsigned difference that may overflow offers only its lower bound" (fun () ->
-      expect_not_proven Fixtures.Prover.gap "prover.overflow"
-        ~fixed:
-          ( "fn gap(low: UInt8, high: UInt8) -> UInt8 {",
-            "fn gap(low: UInt8, high: UInt8) -> UInt8\n  requires 0 <= high - low\n{" )
-        ~alternatives:
-          [
-            ( "fn gap(low: UInt8, high: UInt8) -> UInt8 {",
-              "fn gap(low: UInt8, high: UInt8) -> UInt8\n  uses Panic\n{" );
-          ]);
-  Harness.test "a signed product that may overflow offers both limits by name" (fun () ->
-      expect_not_proven Fixtures.Prover.scaled_count "prover.overflow"
-        ~fixed:
-          ( "fn scaled(count: Int64) -> Int64 {",
-            "fn scaled(count: Int64) -> Int64\n\
-            \  requires Int64.minimum <= count * 1000 && count * 1000 <= Int64.maximum\n\
-             {" )
-        ~alternatives:
-          [
-            ( "fn scaled(count: Int64) -> Int64 {",
-              "fn scaled(count: Int64) -> Int64\n  uses Panic\n{" );
-          ]);
-  Harness.test "an overflow under an if offers the if's condition as a premise" (fun () ->
-      expect_not_proven Fixtures.Prover.product_under_an_if "prover.overflow"
-        ~fixed:
-          ( "fn product(flag: Bool, left: Int64, right: Int64) -> Int64 {",
-            "fn product(flag: Bool, left: Int64, right: Int64) -> Int64\n\
-            \  requires (flag) ==> (Int64.minimum <= left * right && left * right <= Int64.maximum)\n\
-             {" )
-        ~alternatives:
-          [
-            ( "fn product(flag: Bool, left: Int64, right: Int64) -> Int64 {",
-              "fn product(flag: Bool, left: Int64, right: Int64) -> Int64\n  uses Panic\n{" );
-          ]);
-  Harness.test "a negation that may overflow offers to exclude the least value" (fun () ->
-      expect_not_proven Fixtures.Prover.negated_value "prover.overflow"
-        ~fixed:
-          ( "fn negated(value: Int64) -> Int64 {",
-            "fn negated(value: Int64) -> Int64\n  requires value != Int64.minimum\n{" )
-        ~alternatives:
-          [
-            ( "fn negated(value: Int64) -> Int64 {",
-              "fn negated(value: Int64) -> Int64\n  uses Panic\n{" );
-          ]);
-  Harness.test "a signed quotient that may overflow offers to exclude the least value over -1"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.signed_quotient "prover.overflow"
-        ~fixed:
-          ( "requires divisor != 0\n{\n  dividend / divisor",
-            "requires divisor != 0\n\
-            \  requires dividend != Int64.minimum || divisor != -1\n\
-             {\n\
-            \  dividend / divisor" )
-        ~alternatives:[ ("requires divisor != 0", "uses Panic\n  requires divisor != 0") ]);
-  Harness.test "an overflow with a literal under an if offers the if's condition as a premise"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.next_count_under_an_if "prover.overflow"
-        ~fixed:
-          ( "fn next(flag: Bool, count: UInt8) -> UInt8 {",
-            "fn next(flag: Bool, count: UInt8) -> UInt8\n\
-            \  requires (flag) ==> (count <= UInt8.maximum - 1)\n\
-             {" )
-        ~alternatives:
-          [
-            ( "fn next(flag: Bool, count: UInt8) -> UInt8 {",
-              "fn next(flag: Bool, count: UInt8) -> UInt8\n  uses Panic\n{" );
-          ]);
-  Harness.test "a divisor under an if offers the if's condition as a premise" (fun () ->
-      expect_not_proven Fixtures.Prover.divisor_under_an_if "prover.division"
-        ~fixed:
-          ( "fn halves(flag: Bool, total: UInt32, parts: UInt32) -> UInt32 {",
-            "fn halves(flag: Bool, total: UInt32, parts: UInt32) -> UInt32\n\
-            \  requires (flag) ==> (parts != 0)\n\
-             {" )
-        ~alternatives:
-          [
-            ( "fn halves(flag: Bool, total: UInt32, parts: UInt32) -> UInt32 {",
-              "fn halves(flag: Bool, total: UInt32, parts: UInt32) -> UInt32\n  uses Panic\n{" );
-          ]);
-  Harness.test "a shift amount under an if offers the if's condition as a premise" (fun () ->
-      expect_not_proven Fixtures.Prover.shift_under_an_if "prover.shift"
-        ~fixed:
-          ( "fn shifted(flag: Bool, value: UInt64, by: UInt64) -> UInt64 {",
-            "fn shifted(flag: Bool, value: UInt64, by: UInt64) -> UInt64\n\
-            \  requires (flag) ==> (by < 64)\n\
-             {" )
-        ~alternatives:
-          [
-            ( "fn shifted(flag: Bool, value: UInt64, by: UInt64) -> UInt64 {",
-              "fn shifted(flag: Bool, value: UInt64, by: UInt64) -> UInt64\n  uses Panic\n{" );
-          ]);
-  Harness.test "a callee's requires under an if offers the if's condition as a premise" (fun () ->
-      expect_not_proven Fixtures.Prover.call_under_an_if "prover.requires"
-        ~fixed:
-          ( "fn quarter(flag: Bool, count: UInt32) -> UInt32 {",
-            "fn quarter(flag: Bool, count: UInt32) -> UInt32\n\
-            \  requires (flag) ==> (count < 100)\n\
-             {" ));
-  Harness.test "a condition with no spelling in the parameters leaves the requires unconditional"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.next_count_under_a_quotient "prover.overflow"
-        ~fixed:
-          ( "fn next(count: UInt8) -> UInt8 {",
-            "fn next(count: UInt8) -> UInt8\n  requires count <= UInt8.maximum - 1\n{" )
-        ~alternatives:
-          [
-            ("fn next(count: UInt8) -> UInt8 {", "fn next(count: UInt8) -> UInt8\n  uses Panic\n{");
-          ]);
-  Harness.test "a failed assert about a call's result offers no requires" (fun () ->
-      expect_not_proven Fixtures.Prover.assert_on_a_list_length "prover.assertion");
+               (List.map (fun (diagnostic : Diagnostic.t) -> diagnostic.message) actual)));
   Harness.test "an overflow names the fixes that change the code's semantics" (fun () ->
       let actual = read_message Fixtures.Prover.next_count in
       if not (String.includes ~affix:"checked operation" actual) then
@@ -3775,20 +3341,14 @@ let () =
       expect_proven Fixtures.Prover.ratio_invariants);
   Harness.test "a requires is well defined given the requires before it, not those after" (fun () ->
       expect_proven Fixtures.Prover.requires_dividing_after_its_guard;
-      expect_not_proven Fixtures.Prover.requires_dividing_before_its_guard "prover.division"
-        ~fixed:
-          ( "  requires 100 / divisor > 1\n  requires divisor != 0",
-            "  requires divisor != 0\n  requires 100 / divisor > 1\n  requires divisor != 0" ));
+      expect_not_proven Fixtures.Prover.requires_dividing_before_its_guard "prover.division");
   Harness.test "the right operand of `&&`, `||`, and `==>` in a requires relies on the left"
     (fun () ->
       expect_proven Fixtures.Prover.requires_reading_left_to_right;
       expect_not_proven Fixtures.Prover.requires_reading_an_element_before_its_bound
         "prover.out_of_bounds");
   Harness.test "an ensures must be well defined where the function returns" (fun () ->
-      expect_not_proven Fixtures.Prover.ensures_dividing_by_a_parameter "prover.division"
-        ~fixed:
-          ( "  ensures result == 100 / divisor\n{",
-            "  ensures result == 100 / divisor\n  requires divisor != 0\n{" ));
+      expect_not_proven Fixtures.Prover.ensures_dividing_by_a_parameter "prover.division");
   Harness.test "a cost clause's bound must be well defined" (fun () ->
       let actual = list_codes Fixtures.Prover.cost_bound_reading_an_element in
       if not (List.mem "prover.out_of_bounds" actual) then
@@ -3907,17 +3467,6 @@ let () =
         || Logic.multiply unknown (Logic.int 1) <> unknown
         || Logic.add (Logic.int 2) (Logic.multiply (Logic.int 3) (Logic.int 4)) <> Logic.int 14
       then Harness.fail "a constructor kept an operation on a constant");
-  Harness.test "a comparison is decided where its sides differ by a constant inside an application"
-    (fun () ->
-      let unknown = Logic.Symbol (Logic.Symbol.Variable { label = "unknown"; numbers = [] }) in
-      let apply argument =
-        Logic.Apply (Logic.Symbol.Variable { label = "function"; numbers = [] }, [ argument ])
-      in
-      let with_a_zero = apply (Logic.Operation (Add, [ unknown; Logic.int 0 ])) in
-      if not (Logic.is_refuted (Logic.less with_a_zero (apply unknown))) then
-        Harness.fail "a term below itself is not refuted";
-      if not (Logic.is_valid (Logic.less_equal with_a_zero (apply unknown))) then
-        Harness.fail "a term at most itself is not valid");
   Harness.test "two facts that differ only deep inside hash differently" (fun () ->
       let make_symbol label = Logic.Symbol (Logic.Symbol.Variable { label; numbers = [] }) in
       let nest last =
@@ -4651,23 +4200,10 @@ let () =
   Harness.test "an intrinsic operation has its operator's facts" (fun () ->
       expect_proven_in_standard Fixtures.Prover.intrinsic_mask);
   Harness.test "an intrinsic shift has its operator's obligation on the amount" (fun () ->
-      expect_not_proven_in_standard Fixtures.Prover.intrinsic_shift_left "prover.shift"
-        ~fixed:
-          ( "fn shifted(value: UInt64, amount: UInt64) -> UInt64 {",
-            "fn shifted(value: UInt64, amount: UInt64) -> UInt64\n  requires amount < 64\n{" )
-        ~alternatives:
-          [
-            ( "fn shifted(value: UInt64, amount: UInt64) -> UInt64 {",
-              "fn shifted(value: UInt64, amount: UInt64) -> UInt64\n  uses Panic\n{" );
-          ]);
+      expect_not_proven_in_standard Fixtures.Prover.intrinsic_shift_left "prover.shift");
   Harness.test "a character made from an integer must be a Unicode scalar value" (fun () ->
       expect_not_proven_in_standard Fixtures.Prover.character_converted_from_a_code
-        "prover.requires"
-        ~fixed:
-          ( "fn character(code: UInt32) -> Character {",
-            "fn character(code: UInt32) -> Character\n\
-            \  requires (0 <= code && code <= 55295) || (57344 <= code && code <= 1114111)\n\
-             {" ))
+        "prover.requires")
 
 let () =
   Harness.test "a float converted to a type parameter is unsupported, not unchecked" (fun () ->
@@ -4689,12 +4225,7 @@ let () =
         "prover.ensures");
   Harness.test "a storage is popped only when it holds an element" (fun () ->
       expect_not_proven_in_standard Fixtures.Prover.storage_popped_without_a_length
-        "prover.requires" ~says:"for this call to `storage_pop`"
-        ~fixed:
-          ( "fn last(storage: mut intrinsic.Storage[UInt8]) -> UInt8 {",
-            "fn last(storage: mut intrinsic.Storage[UInt8]) -> UInt8\n\
-            \  requires intrinsic.storage_length(storage) > 0\n\
-             {" ));
+        "prover.requires" ~says:"for this call to `storage_pop`");
   Harness.test "a view is ranged only within its length" (fun () ->
       expect_not_proven_in_standard Fixtures.Prover.view_ranged_past_its_end "prover.requires")
 
@@ -4904,9 +4435,7 @@ let () =
     (fun () ->
       expect_proven Fixtures.Prover.console_unless_quiet;
       expect_not_proven Fixtures.Prover.console_unless_quiet_called_aloud
-        "prover.capability_condition" ~says:"so the call may use `Console`"
-        ~fixed:
-          ("fn count_aloud(count: UInt64) {", "fn count_aloud(count: UInt64)\n  uses Console\n{"));
+        "prover.capability_condition" ~says:"so the call may use `Console`");
   Harness.test "a body does not use a capability where the capability's condition holds" (fun () ->
       expect_not_proven Fixtures.Prover.console_used_where_its_condition_holds
         "prover.capability_condition" ~says:"may use `Console` where `quiet` holds");
@@ -5058,4 +4587,54 @@ let () =
           fn show_viewed_lambda_list(arguments: view List[Expression]) -> UInt64 {\n\
          \  let parts = arguments.map(fn(child) { show_expression_lambda(child) })\n\
          \  parts.length()\n\
-          }\n"))
+          }\n"));
+  Harness.test "indirect calls preserve fields and lengths outside a function type's modifies"
+    (fun () ->
+      expect_proven
+        "type Counter(count: UInt64, limit: UInt64)\n\n\
+         fn step_twice(counter: mut Counter, step: (fn(counter: mut Counter) modifies \
+         counter.count))\n\
+        \  ensures counter.limit == old(counter.limit)\n\
+         {\n\
+        \  step(mut counter)\n\
+        \  step(mut counter)\n\
+         }\n\n\
+         fn step_loop(\n\
+        \  counter: mut Counter,\n\
+        \  steps: UInt64,\n\
+        \  step: (fn(counter: mut Counter) modifies counter.count),\n\
+         )\n\
+        \  ensures counter.limit == old(counter.limit)\n\
+         {\n\
+        \  for _ in 0..steps {\n\
+        \    step(mut counter)\n\
+        \  }\n\
+         }\n\n\
+         fn transform_tail(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies \
+         items[..]))\n\
+        \  requires items.length() >= 2\n\
+        \  ensures items.length() == old(items.length())\n\
+        \  ensures items[0] == old(items[0])\n\
+         {\n\
+        \  f(mut items[1..])\n\
+         }\n\n\
+         fn bump(counter: mut Counter)\n\
+        \  modifies counter.count\n\
+         {\n\
+        \  if counter.count < 100 {\n\
+        \    counter.count += 1\n\
+        \  }\n\
+         }\n\n\
+         fn require_limit_kept(\n\
+        \  counter: mut Counter,\n\
+        \  step: (fn(c: mut Counter) modifies c.count ensures c.limit == old(c.limit)),\n\
+         )\n\
+        \  ensures counter.limit == old(counter.limit)\n\
+         {\n\
+        \  step(mut counter)\n\
+         }\n\n\
+         fn pass_named(counter: mut Counter)\n\
+        \  ensures counter.limit == old(counter.limit)\n\
+         {\n\
+        \  require_limit_kept(mut counter, bump)\n\
+         }\n")

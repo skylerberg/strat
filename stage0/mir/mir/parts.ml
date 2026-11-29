@@ -10,12 +10,11 @@ type contract_part = {
 
 type lookups = {
   find_form_origin : Path.t -> (Interface.form_origin * Types.substitution) option;
-  read_body_part : Resolve.Names.key -> body_part;
-  read_contract_part : Resolve.Names.key -> contract_part;
-  read_generated_parts : Path.t -> body_part * contract_part;
+  read_body_part : Path.key -> body_part;
+  read_contract_part : Path.key -> contract_part;
 }
 
-type 'form sourced = { source : Resolve.Names.key; form : 'form }
+type 'form sourced = { source : Path.key; form : 'form }
 
 let find_code = function Body code -> Some code.tree | Initializer _ | No_code -> None
 let find_graph = function Body code -> Some code.graph | Initializer _ | No_code -> None
@@ -24,16 +23,14 @@ let read_body_part lookups path =
   Option.map
     (fun ((origin : Interface.form_origin), _) ->
       match origin with
-      | Written key | Inherited key -> { source = key; form = lookups.read_body_part key }
-      | Derived type_key -> { source = type_key; form = fst (lookups.read_generated_parts path) })
+      | Written key | Inherited key -> { source = key; form = lookups.read_body_part key })
     (lookups.find_form_origin path)
 
 let read_contract_part lookups path =
   Option.map
     (fun ((origin : Interface.form_origin), _) ->
       match origin with
-      | Written key | Inherited key -> { source = key; form = lookups.read_contract_part key }
-      | Derived type_key -> { source = type_key; form = snd (lookups.read_generated_parts path) })
+      | Written key | Inherited key -> { source = key; form = lookups.read_contract_part key })
     (lookups.find_form_origin path)
 
 let select read sourced = Option.map (fun form -> { sourced with form }) (read sourced.form)

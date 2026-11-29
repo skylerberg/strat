@@ -5,9 +5,9 @@ let ground_instantiation (state : Lowering.state) instantiation =
 let resolve_item state (callee : Mir.callee) : Path.t * Ground.instantiation =
   match callee.target with
   | Function { path; instantiation } -> (path, ground_instantiation state instantiation)
-  | Trait_method { trait; name; receiver; self_type; instantiation; evidence } ->
+  | Trait_method { trait; name; self_type; instantiation; evidence } ->
       Targets.resolve_trait_method state.context state.frame.code.substitution ~trait ~name
-        ~receiver ~self_type ~instantiation ~evidence
+        ~self_type ~instantiation ~evidence
   | Capability_method _ | Intrinsic _ | Indirect _ ->
       Definitions.raise_bug "a callee that is not a function or a method"
 

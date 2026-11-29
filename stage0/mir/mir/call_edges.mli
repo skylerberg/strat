@@ -71,7 +71,7 @@ val list_law_proofs :
   Path.package ->
   Types.trait_reference ->
   Types.ty ->
-  (string * Resolve.Names.key * Types.substitution) list
+  (string * Path.key * Types.substitution) list
 
 type assumed_laws = {
   impl : Path.t;

@@ -94,13 +94,11 @@ let substitute_value_term (value : Types.value) =
   | Value_error _ -> Facts.raise_bug "a value with an error, which no proof reaches"
 
 let is_model_built_from_contents : Path.t -> bool = function
-  | Impl { module_; trait; for_type } ->
+  | Impl { module_; trait; for_type; _ } ->
       module_.package = Path.standard_package
       && Path.equal trait.path (Well_known.make_path Model)
       && Well_known.is_built_from_elements for_type
-  | Top _ | Method _ | Member_constant _ | Default _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
-      false
+  | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ -> false
 
 let rank_model (environment : State.environment) query (ty : Types.ty) ~(model : Types.ty) ~impl
     symbol =

@@ -55,15 +55,12 @@ let () =
           \  scanner.region.stop = 1\n" ^ body ^ "\n}\n"
       in
       expect_one_diagnostic (step "  scanner.count = 1") "ownership.undeclared_change"
-        ~says:"`scanner.count` changes here, and the `modifies` clause of `step` does not name it."
-        ~fixed:("modifies scanner.region.stop", "modifies scanner.region.stop, scanner.count");
+        ~says:"`scanner.count` changes here, and the `modifies` clause of `step` does not name it.";
       expect_one_diagnostic (step "  advance(mut scanner)") "ownership.undeclared_change"
-        ~says:"`scanner.position` changes here"
-        ~fixed:("modifies scanner.region.stop", "modifies scanner.region.stop, scanner.position");
+        ~says:"`scanner.position` changes here";
       expect_one_diagnostic
         (step "  scanner.region = Region(first: 0, stop: 0)")
-        "ownership.undeclared_change" ~says:"`scanner.region` changes here"
-        ~fixed:("modifies scanner.region.stop", "modifies scanner.region");
+        "ownership.undeclared_change" ~says:"`scanner.region` changes here";
       expect_one_diagnostic
         (scanner
        ^ "public fn replace(scanner: mut Scanner, other: own Scanner)\n\
@@ -81,8 +78,7 @@ let () =
       expect_one_diagnostic
         (changing ~parts:"scanner.position, scanner.count" ~body:"  scanner.position = 0")
         "usage.unmodified_part"
-        ~says:"`f` never changes `scanner.count`, so the proofs of its callers do not learn"
-        ~fixed:("modifies scanner.position, scanner.count", "modifies scanner.position");
+        ~says:"`f` never changes `scanner.count`, so the proofs of its callers do not learn";
       expect_one_diagnostic
         (changing ~parts:"scanner.count" ~body:"  let _ = scanner.position")
         "usage.unmodified_part" ~says:"`scanner` need not be `mut`";
@@ -248,21 +244,16 @@ let () =
         (make_lending_source "numbered" "(mut self, index: UInt64) lends mut Numbered"
            "  Numbered(index: index, title: mut self.books[index])\n"
         ^ Fixtures.Ownership.title_cleared_through_numbered));
-  Harness.test
-    "a place in a constructor lent `mut` needs the `mut` keyword, with a fix that adds it"
-    (fun () ->
+  Harness.test "a place in a constructor lent `mut` needs the `mut` keyword" (fun () ->
       expect_one_diagnostic
         (make_lending_source "numbered" "(mut self) lends mut Numbered"
            "  Numbered(index: 0, title: self.books[0])\n")
-        "ownership.needs_lent_mut"
-        ~fixed:("title: self.books[0]", "title: mut self.books[0]")
-        ~alternatives:[ ("title: self.books[0]", "title: self.books[0].copy()") ]);
+        "ownership.needs_lent_mut");
   Harness.test "a place in a constructor lent read-only takes no `mut` keyword" (fun () ->
       expect_one_diagnostic
         (make_lending_source "numbered" "(self) lends Numbered"
            "  Numbered(index: 0, title: mut self.books[0])\n")
-        "types.redundant_mode"
-        ~fixed:("mut self.books[0]", "self.books[0]"));
+        "types.redundant_mode");
   Harness.test "a lending method cannot lend a part of a local it owns" (fun () ->
       expect_one_diagnostic ~says:"a part of `sorted`"
         (make_lending_source "first_sorted" "(self) lends String"
@@ -279,9 +270,7 @@ let () =
            "  let both = Tagged(tag: \"new\".copy(), book: \"old\".copy())\n\
            \  Tagged(tag: both.tag, book: self.books[0])\n")
         "ownership.view_escapes");
-  Harness.test
-    "a view of a borrowed parameter stored in a `mut` parameter escapes, with a fix that declares \
-     it `view`" (fun () ->
+  Harness.test "a view of a borrowed parameter stored in a `mut` parameter escapes" (fun () ->
       let keep parameter =
         "type Held(viewed: view List[Int64])\nfn keep(held: mut Held, " ^ parameter
         ^ ") {\n  held.viewed = items\n}\n"
@@ -289,8 +278,7 @@ let () =
       expect_one_diagnostic (keep "items: List[Int64]") "ownership.view_escapes"
         ~says:
           "Declare `items` as a view, as in `items: view List[Int64]`, so that each caller keeps \
-           its argument borrowed."
-        ~fixed:("items: List[Int64]", "items: view List[Int64]"));
+           its argument borrowed.");
   List.iter
     (fun (subject, parameter, stored) ->
       Harness.test
@@ -386,8 +374,7 @@ let () =
        expect_one_diagnostic
          (make_lending_source "first_length" "(self, shelf: String) -> UInt64"
             "  let first = self.titles[shelf][0]\n  first.length()\n")
-         "ownership.lent_part_escapes"
-         ~fixed:("self.titles[shelf][0]", "self.titles[shelf][0].copy()")));
+         "ownership.lent_part_escapes"));
   Harness.test "a lent constructor is not lent one place `mut` twice" (fun () ->
       expect_one_diagnostic
         (make_lending_source "both" "(mut self) lends mut Both"
@@ -645,34 +632,25 @@ let () =
   let names = "let names: List[Int64] = [1, 2]\n\n" in
   let config = Fixtures.Ownership.config in
   List.iter
-    (fun (construct, text, fixed) ->
-      Harness.test (construct ^ " is an error, with a fix that copies it") (fun () ->
-          expect_one_diagnostic text "ownership.not_owned" ~fixed))
+    (fun (construct, text) ->
+      Harness.test (construct ^ " is an error") (fun () ->
+          expect_one_diagnostic text "ownership.not_owned"))
     [
-      ( "moving a constant with `own`",
-        keep ^ names ^ Fixtures.Ownership.moving_a_constant_with_own,
-        ("own names", "names.copy()") );
+      ("moving a constant with `own`", keep ^ names ^ Fixtures.Ownership.moving_a_constant_with_own);
       ( "moving a field of a constant with `own`",
-        keep ^ config ^ Fixtures.Ownership.moving_a_field_of_a_constant_with_own,
-        ("own config.items", "config.items.copy()") );
+        keep ^ config ^ Fixtures.Ownership.moving_a_field_of_a_constant_with_own );
       ( "passing a constant to an `own` parameter",
-        keep ^ names ^ Fixtures.Ownership.passing_a_constant_to_an_own_parameter,
-        ("keep(names)", "keep(names.copy())") );
+        keep ^ names ^ Fixtures.Ownership.passing_a_constant_to_an_own_parameter );
       ( "passing a type's constant to an `own` parameter",
-        keep ^ config ^ Fixtures.Ownership.passing_a_types_constant_to_an_own_parameter,
-        ("keep(Config.ports)", "keep(Config.ports.copy())") );
-      ( "binding a constant with `var`",
-        names ^ Fixtures.Ownership.binding_a_constant_with_var,
-        ("var mine = names", "var mine = names.copy()") );
+        keep ^ config ^ Fixtures.Ownership.passing_a_types_constant_to_an_own_parameter );
+      ("binding a constant with `var`", names ^ Fixtures.Ownership.binding_a_constant_with_var);
       ( "binding a type's constant with `var`",
-        config ^ Fixtures.Ownership.binding_a_types_constant_with_var,
-        ("var mine = Config.ports", "var mine = Config.ports.copy()") );
+        config ^ Fixtures.Ownership.binding_a_types_constant_with_var );
     ];
-  Harness.test "an owned value from a constant is a copy, with a fix" (fun () ->
+  Harness.test "an owned value from a constant must be copied" (fun () ->
       expect_one_diagnostic
         (names ^ Fixtures.Ownership.constant_list_returned)
-        "ownership.needs_owned"
-        ~fixed:("{\n  names", "{\n  names.copy()"));
+        "ownership.needs_owned");
   Harness.test "a constant can be read, viewed, copied, and returned as a view" (fun () ->
       expect_fine (keep ^ names ^ Fixtures.Ownership.constant_read_viewed_copied_and_returned));
   let bag = Fixtures.Ownership.bag in
@@ -692,27 +670,19 @@ let () =
 let () =
   Harness.test "the default of a parameter of a view type views a value that lasts for the call"
     (fun () -> expect_fine Fixtures.Ownership.view_parameters_with_owned_defaults);
-  Harness.test "a moved place cannot be used, with a fix that copies at the move" (fun () ->
+  Harness.test "a moved place cannot be used" (fun () ->
       expect_one_diagnostic
         (keep ^ Fixtures.Ownership.list_moved_then_read)
-        "ownership.use_after_move" ~fixed:("own items", "items.copy()"));
-  Harness.test "a moved place whose type is not `Copyable` gets no fix that copies it" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.token_moved_then_read "ownership.use_after_move";
-      let packages = Support.setup [ ("app.main", Fixtures.Ownership.token_moved_then_read) ] in
-      List.iter
-        (fun (diagnostic : Diagnostic.t) ->
-          if diagnostic.fixes <> [] then Harness.fail "offered a fix that copies the token")
-        (check packages (Support.parse_file "app.main")));
+        "ownership.use_after_move");
+  Harness.test "a moved place whose type is not `Copyable` cannot be used" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.token_moved_then_read "ownership.use_after_move");
   Harness.test "a `let` that reads a moved place is reported at the place" (fun () ->
       expect_one_diagnostic
         (keep ^ Fixtures.Ownership.list_moved_then_bound)
-        "ownership.use_after_move" ~fixed:("own items", "items.copy()") ~at:("items\n  look", 1));
+        "ownership.use_after_move" ~at:("items\n  look", 1));
   Harness.test "a tagged string moves its interpolations, and a plain string reads them" (fun () ->
       let shout = Fixtures.Ownership.shout in
-      expect_one_diagnostic
-        (shout ^ Fixtures.Ownership.shout_of_a_name)
-        "ownership.not_owned"
-        ~fixed:("Shout\"hey ${names[0]}\"", "Shout\"hey ${names[0].copy()}\"");
+      expect_one_diagnostic (shout ^ Fixtures.Ownership.shout_of_a_name) "ownership.not_owned";
       expect_fine (shout ^ Fixtures.Ownership.shout_of_a_copied_name);
       expect_fine (shout ^ Fixtures.Ownership.shout_of_an_own_name);
       expect_fine Fixtures.Ownership.plain_string_of_a_name);
@@ -729,32 +699,30 @@ let () =
   Harness.test "a place moved by an argument cannot be read by a later argument of the same call"
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.call_moving_then_reading_a_list
-        "ownership.use_after_move" ~fixed:("own items", "items.copy()"));
+        "ownership.use_after_move");
   Harness.test "labeled arguments move and read places in the order written" (fun () ->
       expect_fine Fixtures.Ownership.list_read_by_a_label_before_another_moves_it;
       expect_one_diagnostic Fixtures.Ownership.list_moved_by_a_label_before_another_reads_it
-        "ownership.use_after_move" ~fixed:("own items", "items.copy()"));
+        "ownership.use_after_move");
   Harness.test "a place moved on one path cannot be used after the paths join" (fun () ->
       expect_one_diagnostic
         (keep ^ Fixtures.Ownership.list_moved_on_one_path)
-        "ownership.use_after_move" ~fixed:("own items", "items.copy()"));
+        "ownership.use_after_move");
   Harness.test "a place moved in a loop is moved in the loop's next iteration" (fun () ->
       expect_one_diagnostic
         (keep ^ Fixtures.Ownership.list_moved_in_a_loop)
-        "ownership.use_after_move" ~fixed:("own items", "items.copy()"));
+        "ownership.use_after_move");
   Harness.test "a place is usable again once it is assigned" (fun () ->
       expect_fine (keep ^ Fixtures.Ownership.moved_var_reassigned));
   Harness.test
     "a field of a place moved out whole cannot be assigned, which prevents a double free of its \
      other fields" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.field_assigned_after_its_pair_moved
-        "ownership.use_after_move" ~fixed:("own pair", "pair.copy()"));
+        "ownership.use_after_move");
   Harness.test "a field can be moved out by itself" (fun () ->
       expect_fine Fixtures.Ownership.field_of_a_config_moved_out);
   Harness.test "a read-only parameter cannot be moved" (fun () ->
-      expect_one_diagnostic
-        (keep ^ Fixtures.Ownership.read_only_pile_moved)
-        "ownership.not_owned" ~fixed:("own pile", "pile.copy()"));
+      expect_one_diagnostic (keep ^ Fixtures.Ownership.read_only_pile_moved) "ownership.not_owned");
   Harness.test "a field moved out of a `mut` parameter must be reinitialized" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.field_moved_out_of_a_mut_config
         "ownership.not_reinitialized");
@@ -780,7 +748,7 @@ let () =
    Harness.test "a place lent `mut` cannot be used while it is moved out" (fun () ->
        expect_one_diagnostic
          (holder ^ Fixtures.Ownership.mut_holder_read_while_moved_out)
-         "ownership.use_after_move" ~fixed:("own holder", "holder.copy()"));
+         "ownership.use_after_move");
    expect_accepted "a `mut` loop variable can be moved out and reinitialized in the iteration"
      Fixtures.Ownership.mut_loop_variable_moved_out_and_reinitialized;
    expect_rejected "a `mut` loop variable that is moved out must be reinitialized in the iteration"
@@ -811,46 +779,26 @@ let () =
   Harness.test "a view-typed local that views nothing can be returned" (fun () ->
       expect_fine Fixtures.Ownership.view_local_of_a_string_literal_returned);
   List.iter
-    (fun (position, text, fixed, copied) ->
-      Harness.test
-        (position ^ " that is a place needs `own`, with fixes that add it or copy the place")
-        (fun () ->
-          expect_one_diagnostic text "ownership.needs_owned" ~fixed ~alternatives:[ copied ]))
+    (fun (position, text) ->
+      Harness.test (position ^ " that is a place needs `own`") (fun () ->
+          expect_one_diagnostic text "ownership.needs_owned"))
     [
-      ( "a `var`'s value",
-        Fixtures.Ownership.var_initialized_from_an_own_parameter,
-        ("var copy = items", "var copy = own items"),
-        ("var copy = items", "var copy = items.copy()") );
-      ( "an assigned value",
-        Fixtures.Ownership.assignment_of_an_own_parameter_to_a_var,
-        ("held = items", "held = own items"),
-        ("held = items", "held = items.copy()") );
-      ( "an argument to an `own` parameter",
-        Fixtures.Ownership.own_list_passed_without_own,
-        ("keep(items)", "keep(own items)"),
-        ("keep(items)", "keep(items.copy())") );
-      ( "the base of a record update",
-        Fixtures.Ownership.record_update_of_an_own_parameter,
-        ("settings with (name: \"renamed\")", "own settings with (name: \"renamed\")"),
-        ("settings with (name: \"renamed\")", "settings.copy() with (name: \"renamed\")") );
+      ("a `var`'s value", Fixtures.Ownership.var_initialized_from_an_own_parameter);
+      ("an assigned value", Fixtures.Ownership.assignment_of_an_own_parameter_to_a_var);
+      ("an argument to an `own` parameter", Fixtures.Ownership.own_list_passed_without_own);
+      ("the base of a record update", Fixtures.Ownership.record_update_of_an_own_parameter);
       ( "the receiver of a method that takes `own self`",
-        Fixtures.Ownership.own_receiver_moved_without_own,
-        ("bag.into_items()", "own bag.into_items()"),
-        ("bag.into_items()", "bag.copy().into_items()") );
+        Fixtures.Ownership.own_receiver_moved_without_own );
     ];
   Harness.test
     "a receiver that owns data, passed to a trait's `own self` method written in full, needs `own`"
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.consumed_written_in_full_on_a_place_that_owns_data
-        "ownership.needs_owned"
-        ~fixed:("Consumed.take(names)", "Consumed.take(own names)")
-        ~alternatives:[ ("Consumed.take(names)", "Consumed.take(names.copy())") ]);
+        "ownership.needs_owned");
   Harness.test "the base of a record update that copies implicitly takes no `own`" (fun () ->
       expect_fine Fixtures.Ownership.record_update_of_a_copied_point);
   Harness.test "a map literal's keys and values must be owned" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.map_literal_of_an_own_name "ownership.needs_owned"
-        ~fixed:("[name: 1]", "[own name: 1]")
-        ~alternatives:[ ("[name: 1]", "[name.copy(): 1]") ]);
+      expect_one_diagnostic Fixtures.Ownership.map_literal_of_an_own_name "ownership.needs_owned");
   Harness.test "a constant's value and a default may hold a constant without a copy" (fun () ->
       expect_fine Fixtures.Ownership.constants_and_defaults_holding_a_constant);
   Harness.test "a constant's value cannot be a view of a temporary" (fun () ->
@@ -860,78 +808,54 @@ let () =
     (fun () -> expect_fine Fixtures.Ownership.constants_viewing_constants);
   Harness.test "a constant's value cannot pass a constant to an `own` parameter" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.constant_passing_a_constant_to_an_own_parameter
-        "ownership.not_owned"
-        ~fixed:("let kept: Wrapper = keep(first)", "let kept: Wrapper = keep(first.copy())"));
+        "ownership.not_owned");
   Harness.test "the condition of an assertion by evaluation cannot move a constant" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.assertion_by_evaluation_moving_a_constant
-        "ownership.not_owned"
-        ~fixed:
-          ( "assert keep(first).items.length() == 2 by evaluation",
-            "assert keep(first.copy()).items.length() == 2 by evaluation" ));
+        "ownership.not_owned");
   List.iter
-    (fun (place, text, fixed) ->
+    (fun (place, text) ->
       Harness.test
-        ("an owned value from " ^ place ^ " is a copy, with a fix")
-        (fun () -> expect_one_diagnostic text "ownership.not_owned" ~fixed))
+        ("an owned value from " ^ place ^ " must be copied")
+        (fun () -> expect_one_diagnostic text "ownership.not_owned"))
     [
-      ( "a read-only parameter in a list literal",
-        Fixtures.Ownership.list_of_a_name_parameter,
-        ("[name]", "[name.copy()]") );
+      ("a read-only parameter in a list literal", Fixtures.Ownership.list_of_a_name_parameter);
       ( "a read-only parameter passed to an `own` parameter",
-        keep ^ Fixtures.Ownership.read_only_pile_passed_without_own,
-        ("keep_pile(pile)", "keep_pile(pile.copy())") );
+        keep ^ Fixtures.Ownership.read_only_pile_passed_without_own );
       ( "a read-only parameter used as a map key",
-        Fixtures.Ownership.map_assignment_with_a_viewed_host,
-        ("ports[host] = 8080", "ports[host.copy()] = 8080") );
+        Fixtures.Ownership.map_assignment_with_a_viewed_host );
       ( "a read-only receiver of a method that takes `own self`",
-        Fixtures.Ownership.read_only_receiver_moved,
-        ("bag.into_items()", "bag.copy().into_items()") );
+        Fixtures.Ownership.read_only_receiver_moved );
       ( "a `let` bound to a string literal",
-        Fixtures.Ownership.var_initialized_from_a_string_literal_let,
-        ("var held = text", "var held = text.copy()") );
-      ( "an element of an `own` list",
-        Fixtures.Ownership.var_initialized_from_an_element,
-        ("var first = names[0]", "var first = names[0].copy()") );
-      ( "a lambda's capture",
-        Fixtures.Ownership.list_of_a_capture,
-        ("apply(fn() { [name] })", "apply(fn() { [name.copy()] })") );
+        Fixtures.Ownership.var_initialized_from_a_string_literal_let );
+      ("an element of an `own` list", Fixtures.Ownership.var_initialized_from_an_element);
+      ("a lambda's capture", Fixtures.Ownership.list_of_a_capture);
     ];
   List.iter
-    (fun (place, text, code, fixed) ->
-      Harness.test
-        ("a copy of " ^ place ^ " removes the `own` before it, with a fix")
-        (fun () -> expect_one_diagnostic text code ~fixed))
+    (fun (place, text, code) ->
+      Harness.test ("moving " ^ place ^ " is rejected") (fun () -> expect_one_diagnostic text code))
     [
       ( "a read-only parameter passed `own`",
         keep ^ Fixtures.Ownership.read_only_pile_moved,
-        "ownership.not_owned",
-        ("own pile", "pile.copy()") );
+        "ownership.not_owned" );
       ( "a `let` bound to a string literal and moved into a `var`",
         Fixtures.Ownership.string_literal_let_moved_into_a_var,
-        "ownership.not_owned",
-        ("own text", "text.copy()") );
+        "ownership.not_owned" );
       ( "an element moved into a `var`",
         Fixtures.Ownership.element_moved_into_a_var,
-        "ownership.not_owned",
-        ("own names[0]", "names[0].copy()") );
+        "ownership.not_owned" );
       ( "a read-only parameter moved into a list literal",
         Fixtures.Ownership.list_of_a_moved_name_parameter,
-        "ownership.not_owned",
-        ("own name", "name.copy()") );
+        "ownership.not_owned" );
       ( "a place moved into a `var` and used afterward",
         Fixtures.Ownership.list_moved_into_a_var_then_read,
-        "ownership.use_after_move",
-        ("own items", "items.copy()") );
+        "ownership.use_after_move" );
       ( "a receiver moved with `own` and used afterward",
         Fixtures.Ownership.bag_moved_by_its_receiver_then_read,
-        "ownership.use_after_move",
-        ("own bag", "bag.copy()") );
+        "ownership.use_after_move" );
     ];
-  Harness.test "a field of an element is part of an element, which cannot be moved, with a fix"
-    (fun () ->
+  Harness.test "a field of an element is part of an element, which cannot be moved" (fun () ->
       expect_one_diagnostic ~says:"`rows[...].label` is part of an element"
-        Fixtures.Ownership.field_of_an_element_moved_into_a_var "ownership.not_owned"
-        ~fixed:("own rows[0].label", "rows[0].label.copy()"));
+        Fixtures.Ownership.field_of_an_element_moved_into_a_var "ownership.not_owned");
   Harness.test "an associated type that grows a type reaches the recursion limit" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.associated_type_that_grows_its_type
         "types.recursion_limit" ~says:"needs more than 64 nested types");
@@ -948,15 +872,13 @@ let () =
   Harness.test "an impl method cannot move a read-only parameter" (fun () ->
       expect_one_diagnostic
         (keep ^ bag ^ Fixtures.Ownership.impl_method_moving_a_read_only_parameter)
-        "ownership.not_owned"
-        ~fixed:("own other.items", "other.items.copy()"));
+        "ownership.not_owned");
   Harness.test "an impl method may move a field of an owned self" (fun () ->
       expect_fine (bag ^ Fixtures.Ownership.impl_method_moving_a_field_of_own_self));
   Harness.test "a trait's method with a body is checked too" (fun () ->
       expect_one_diagnostic
         (keep ^ Fixtures.Ownership.trait_method_body_moving_a_read_only_parameter)
-        "ownership.not_owned"
-        ~fixed:("own pile.items", "pile.items.copy()"))
+        "ownership.not_owned")
 
 let () =
   Harness.test
@@ -994,13 +916,13 @@ let () =
         "ownership.mutated_while_viewed");
   Harness.test "an element given where the binding declares an owner is not moved" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.element_given_where_an_owner_is_declared
-        "ownership.not_owned" ~fixed:("names[0]", "names[0].copy()"));
+        "ownership.not_owned");
   Harness.test "an element given to a type parameter that no view meets is not moved" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.element_given_to_a_parameter_that_is_stored
-        "ownership.not_owned" ~fixed:("names[0]", "names[0].copy()"));
+        "ownership.not_owned");
   Harness.test "an element given after an owned argument decided the type is not moved" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.element_given_after_an_owned_argument
-        "ownership.not_owned" ~fixed:("names[0]", "names[0].copy()"));
+        "ownership.not_owned");
   Harness.test "a temporary given after a place decided the type is kept by `let`" (fun () ->
       expect_fine Fixtures.Ownership.temporary_given_after_a_borrowed_argument);
   Harness.test "a temporary given after a place decided the type is dropped for `var`" (fun () ->
@@ -1044,15 +966,13 @@ let () =
     "a borrowed string in a tagged template is moved where the interpolation type converts only \
      from an owned string" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.template_interpolation_that_needs_an_owned_string
-        "ownership.not_owned"
-        ~fixed:("Sentence\"hello ${name}\"", "Sentence\"hello ${name.copy()}\""));
+        "ownership.not_owned");
   Harness.test "a `let` can bind a range of a temporary list" (fun () ->
       expect_fine Fixtures.Ownership.let_of_a_range_of_a_temporary);
   Harness.test "a `let` can bind an element of a temporary list" (fun () ->
       expect_fine Fixtures.Ownership.let_of_an_element_of_a_temporary);
   Harness.test "a `var` cannot bind a range of a list, which stays in the list" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.var_of_a_range "ownership.not_owned"
-        ~fixed:("var part = items[1..]", "var part = items[1..].copy()")
         ~says:"keep a view of it in a place of type `view List[Int64]`");
   Harness.test "a range of a name bound to a parameter views the parameter" (fun () ->
       expect_fine Fixtures.Ownership.range_of_a_name_bound_to_a_parameter_returned);
@@ -1072,17 +992,14 @@ let () =
   Harness.test "a returned `let` bound to a string literal is reported as a view of the literal"
     (fun () ->
       expect_one_diagnostic ~says:"`text` views a string literal. Return a copy."
-        Fixtures.Ownership.string_literal_let_returned "ownership.needs_owned"
-        ~fixed:("  text", "  text.copy()"));
+        Fixtures.Ownership.string_literal_let_returned "ownership.needs_owned");
   Harness.test "a moved `let` bound to a string literal is reported as a view of the literal"
     (fun () ->
       expect_one_diagnostic ~says:"`text` views a string literal, so it cannot be moved"
-        Fixtures.Ownership.string_literal_let_moved_into_a_var "ownership.not_owned"
-        ~fixed:("own text", "text.copy()"));
+        Fixtures.Ownership.string_literal_let_moved_into_a_var "ownership.not_owned");
   Harness.test "a moved `let` bound to a place is reported as a view" (fun () ->
       expect_one_diagnostic ~says:"`other` is a view, so it cannot be moved"
-        Fixtures.Ownership.let_of_a_place_moved_into_a_var "ownership.not_owned"
-        ~fixed:("own other", "other.copy()"))
+        Fixtures.Ownership.let_of_a_place_moved_into_a_var "ownership.not_owned")
 
 let () =
   Harness.test "a view of a local cannot outlive the local's block" (fun () ->
@@ -1114,39 +1031,26 @@ let () =
   Harness.test "a let of the result of a call with a mode keyword binds it owned" (fun () ->
       expect_fine Fixtures.Ownership.let_of_a_mut_pop_kept);
   Harness.test "is on a place binds views of its parts" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.is_on_a_parameter_kept "ownership.not_owned"
-        ~fixed:("own text", "text.copy()"))
+      expect_one_diagnostic Fixtures.Ownership.is_on_a_parameter_kept "ownership.not_owned")
 
 let () =
-  Harness.test "a part moved out of a match on an owned parameter is fixed with `match own`"
-    (fun () ->
+  Harness.test "a part moved out of a match on an owned parameter is reported" (fun () ->
       expect_one_diagnostic ~says:"`name` views part of `entry`, so it cannot be moved"
-        Fixtures.Ownership.match_on_an_own_parameter_moved_out "ownership.not_owned"
-        ~alternatives:[ ("own name", "name.copy()") ]
-        ~fixed:("match entry {", "match own entry {"));
-  Harness.test "a part moved out of an is on an owned parameter is fixed with `own`" (fun () ->
+        Fixtures.Ownership.match_on_an_own_parameter_moved_out "ownership.not_owned");
+  Harness.test "a part moved out of an is on an owned parameter is reported" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.is_on_an_own_parameter_moved_out
-        "ownership.not_owned"
-        ~alternatives:[ ("own text", "text.copy()") ]
-        ~fixed:("if present is Some(text) {", "if own present is Some(text) {"));
-  Harness.test "a part returned from a match on an owned parameter is fixed with `match own`"
-    (fun () ->
+        "ownership.not_owned");
+  Harness.test "a part returned from a match on an owned parameter is reported" (fun () ->
       expect_one_diagnostic ~says:"`text` views part of `present`"
-        Fixtures.Ownership.match_binding_of_an_own_parameter_returned "ownership.needs_owned"
-        ~alternatives:[ ("own text", "text.copy()") ]
-        ~fixed:("match present {", "match own present {"));
-  Harness.test "a `let` of an owned parameter that is moved on is fixed with `own`" (fun () ->
+        Fixtures.Ownership.match_binding_of_an_own_parameter_returned "ownership.needs_owned");
+  Harness.test "a `let` of an owned parameter that is moved on is reported" (fun () ->
       expect_one_diagnostic ~says:"`other` views `name`, so it cannot be moved"
-        Fixtures.Ownership.let_of_an_own_parameter_moved_out "ownership.not_owned"
-        ~alternatives:[ ("own other", "other.copy()") ]
-        ~fixed:("let other = name", "let other = own name"));
-  Harness.test "a part moved out of a match on a read-only parameter is fixed with a copy"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.is_on_a_parameter_kept "ownership.not_owned"
-        ~fixed:("own text", "text.copy()"));
-  Harness.test "a part of a scrutinee that a lambda captures is fixed with a copy" (fun () ->
+        Fixtures.Ownership.let_of_an_own_parameter_moved_out "ownership.not_owned");
+  Harness.test "a part moved out of a match on a read-only parameter is reported" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.is_on_a_parameter_kept "ownership.not_owned");
+  Harness.test "a part of a scrutinee that a lambda captures is reported" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.match_on_a_captured_own_parameter_returned
-        "ownership.needs_owned" ~fixed:("own name", "name.copy()"))
+        "ownership.needs_owned")
 
 let () =
   Harness.test "a `String` cannot be mutated while a view that its view's method returned is live"
@@ -1382,50 +1286,30 @@ let () =
   Harness.test "a part lent read-only is not assigned to" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.grid_cell_name_assigned)
-        "types.not_assignable"
-        ~fixed:("grid.cell(0).name = \"new\"", "mut grid.cell(0).name = \"new\""));
+        "types.not_assignable");
   Harness.test "a part lent read-only is not passed `mut`" (fun () ->
       expect_one_diagnostic (grid ^ Fixtures.Ownership.grid_cell_passed_as_mut) "types.wrong_mode");
   Harness.test "a lent part cannot be moved" (fun () ->
-      expect_one_diagnostic
-        (grid ^ Fixtures.Ownership.grid_cell_moved)
-        "ownership.not_owned"
-        ~fixed:("take(grid.cell(0))", "take(grid.cell(0).copy())"));
-  Harness.test "a lent part cannot be the receiver of a method that takes `own self`, with a fix"
-    (fun () ->
-      expect_one_diagnostic
-        (grid ^ Fixtures.Ownership.lent_receiver_moved)
-        "ownership.not_owned"
-        ~fixed:("grid.cell(0).into_name()", "grid.cell(0).copy().into_name()"));
+      expect_one_diagnostic (grid ^ Fixtures.Ownership.grid_cell_moved) "ownership.not_owned");
+  Harness.test "a lent part cannot be the receiver of a method that takes `own self`" (fun () ->
+      expect_one_diagnostic (grid ^ Fixtures.Ownership.lent_receiver_moved) "ownership.not_owned");
   Harness.test "a lent part cannot be returned" (fun () ->
-      expect_one_diagnostic
-        (grid ^ Fixtures.Ownership.grid_cell_returned)
-        "ownership.not_owned"
-        ~fixed:("grid.cell(0)", "grid.cell(0).copy()"));
-  Harness.test "a `let` cannot bind a lent part, with a fix that copies the scrutinee" (fun () ->
+      expect_one_diagnostic (grid ^ Fixtures.Ownership.grid_cell_returned) "ownership.not_owned");
+  Harness.test "a `let` cannot bind a lent part" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.let_of_a_grid_cell)
-        "ownership.lent_part_escapes" ~at:("held", 1)
-        ~fixed:("let held = grid.cell(0)", "let held = grid.cell(0).copy()"));
-  Harness.test "a `let` cannot bind a field of a lent part, with a fix that copies the scrutinee"
-    (fun () ->
+        "ownership.lent_part_escapes" ~at:("held", 1));
+  Harness.test "a `let` cannot bind a field of a lent part" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.let_of_a_grid_cell_name)
-        "ownership.lent_part_escapes" ~at:("name = grid", 1)
-        ~fixed:("let name = grid.cell(0).name", "let name = grid.cell(0).name.copy()"));
-  Harness.test
-    "a `let` pattern cannot bind a part of a lent part, with a fix that copies the scrutinee"
-    (fun () ->
+        "ownership.lent_part_escapes" ~at:("name = grid", 1));
+  Harness.test "a `let` pattern cannot bind a part of a lent part" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.let_else_of_a_lent_option
-        "ownership.lent_part_escapes" ~at:("title) =", 1)
-        ~fixed:
-          ("let Some(title) = shelf.title() else {", "let Some(title) = shelf.title().copy() else {"));
+        "ownership.lent_part_escapes" ~at:("title) =", 1));
   Harness.test "a `let` copies a `Plain` lent part" (fun () ->
       expect_fine (counter ^ Fixtures.Ownership.let_of_a_lent_count));
   Harness.test "a `match` on a lent part binds views of it, which cannot be moved" (fun () ->
-      expect_one_diagnostic
-        (grid ^ Fixtures.Ownership.match_on_a_grid_cell)
-        "ownership.not_owned" ~fixed:("own name", "name.copy()"));
+      expect_one_diagnostic (grid ^ Fixtures.Ownership.match_on_a_grid_cell) "ownership.not_owned");
   Harness.test
     "a lending call keeps its whole receiver lent, so two parts cannot be lent `mut` in one \
      statement" (fun () ->
@@ -1488,14 +1372,10 @@ let () =
         "ownership.view_escapes");
   Harness.test "a view argument can be stored in a `mut` parameter" (fun () ->
       expect_fine Fixtures.Ownership.view_parameter_pushed_onto_a_mut_list);
-  Harness.test
-    "a view of a read-only list parameter cannot be stored in a `mut` parameter, with a fix that \
-     declares the parameter a view" (fun () ->
+  Harness.test "a view of a read-only list parameter cannot be stored in a `mut` parameter"
+    (fun () ->
       expect_one_diagnostic Fixtures.Ownership.list_parameter_pushed_onto_a_mut_list
-        "ownership.view_escapes" ~says:"as in `source: view List[Int64]`"
-        ~fixed:
-          ( "fn f(held: mut List[view List[Int64]], source: List[Int64]) {",
-            "fn f(held: mut List[view List[Int64]], source: view List[Int64]) {" ));
+        "ownership.view_escapes" ~says:"as in `source: view List[Int64]`");
   Harness.test
     "a view of a read-only parameter that is not a view cannot be stored in a `mut` parameter"
     (fun () ->
@@ -1550,8 +1430,7 @@ let () =
     in
     Harness.test (operator ^ " may have evaluated its right operand") (fun () ->
         let moving = Printf.sprintf condition "own box" in
-        expect_one_diagnostic (program moving) "ownership.use_after_move"
-          ~fixed:("let first = " ^ moving, "let first = " ^ Printf.sprintf condition "box.copy()"))
+        expect_one_diagnostic (program moving) "ownership.use_after_move")
   in
   expect_moved_twice "`&&`" "flag && take(%s)";
   expect_moved_twice "`||`" "flag || take(%s)";
@@ -1561,14 +1440,10 @@ let () =
     (fun () ->
       expect_one_diagnostic
         (take ^ Fixtures.Ownership.two_moves_in_an_and)
-        "ownership.use_after_move"
-        ~fixed:
-          ("flag && take(own box) && take(own box)", "flag && take(box.copy()) && take(own box)");
+        "ownership.use_after_move";
       expect_one_diagnostic
         (take ^ Fixtures.Ownership.moves_in_an_or_and_an_and)
-        "ownership.use_after_move"
-        ~fixed:
-          ("(flag || take(own box)) && take(own box)", "(flag || take(box.copy())) && take(own box)"));
+        "ownership.use_after_move");
   Harness.test "a move in the right operand is the only move of the place" (fun () ->
       expect_fine (take ^ Fixtures.Ownership.move_in_the_right_operand_of_and);
       expect_fine (take ^ Fixtures.Ownership.move_in_the_right_operand_of_or))
@@ -1578,9 +1453,7 @@ let () =
       expect_fine Fixtures.Ownership.record_update_shorthand_captured_by_a_lambda);
   Harness.test "a value of with that is not Plain is passed own, as to a construction" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.record_update_moving_a_value_without_own
-        "ownership.needs_owned"
-        ~fixed:("own config with (name: name)", "own config with (name: own name)")
-        ~alternatives:[ ("own config with (name: name)", "own config with (name: name.copy())") ];
+        "ownership.needs_owned";
       expect_fine Fixtures.Ownership.record_update_shorthand_passed_own);
   Harness.test "a lending call on the left of ==> ends its loan after the implication" (fun () ->
       expect_fine
@@ -2022,8 +1895,7 @@ let () =
          \  report(mut scanner, message: \"bad\")\n\
          \  scanner.source = own saved\n\
           }\n")
-        "ownership.use_after_move"
-        ~fixed:("let saved = own scanner.source", "let saved = scanner.source.copy()"));
+        "ownership.use_after_move");
   Harness.test "sibling mut arguments still conflict when a callee may read the whole parameter"
     (fun () ->
       expect_one_diagnostic
@@ -2216,3 +2088,73 @@ let () =
         \  title.length()\n\
          }\n"
         [])
+
+let () =
+  Harness.test "function type modifies checks ranges, indirect calls, and lambdas" (fun () ->
+      expect_fine
+        "type State(a: Int64, b: Int64)\n\n\
+         fn run_on_slice(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies \
+         items[..])) {\n\
+        \  if items.length() > 1 {\n\
+        \    f(mut items[1..])\n\
+        \  }\n\
+         }\n\n\
+         fn outer(s: mut State, cb: (fn(s: mut State) modifies s.a))\n\
+        \  modifies s.a\n\
+         {\n\
+        \  cb(mut s)\n\
+         }\n\n\
+         fn use_lambdas(items: mut List[Int64], s: mut State) {\n\
+        \  run_on_slice(mut items, fn(slice) {\n\
+        \    if slice.length() > 0 {\n\
+        \      slice[0] = 1\n\
+        \    }\n\
+        \  })\n\
+        \  outer(mut s, fn(state) { state.a += 1 })\n\
+        \  outer(mut s, fn(_) {})\n\
+        \  let step: (fn(state: mut State) modifies state.a) = fn(state) { state.a += 1 }\n\
+        \  step(mut s)\n\
+         }\n";
+      expect_one_diagnostic
+        "fn run_on_slice(items: mut List[Int64], f: fn(mut List[Int64])) {\n\
+        \  if items.length() > 1 {\n\
+        \    f(mut items[1..])\n\
+        \  }\n\
+         }\n"
+        "ownership.resized_range";
+      expect_one_diagnostic
+        "type State(a: Int64, b: Int64)\n\n\
+         fn outer(s: mut State, cb: (fn(s: mut State) modifies s.b))\n\
+        \  modifies s.a\n\
+         {\n\
+        \  s.a += 1\n\
+        \  cb(mut s)\n\
+         }\n"
+        "ownership.undeclared_change";
+      expect_one_diagnostic
+        "type State(a: Int64, b: Int64)\n\n\
+         fn take_a(s: mut State, f: (fn(s: mut State) modifies s.a)) {\n\
+        \  f(mut s)\n\
+         }\n\n\
+         fn caller(s: mut State) {\n\
+        \  take_a(mut s, fn(state) { state.b += 1 })\n\
+         }\n"
+        "ownership.undeclared_change";
+      expect_one_diagnostic
+        "fn run_on_slice(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies \
+         items[..])) {\n\
+        \  if items.length() > 1 {\n\
+        \    f(mut items[1..])\n\
+        \  }\n\
+         }\n\n\
+         fn caller(items: mut List[Int64]) {\n\
+        \  run_on_slice(mut items, fn(slice) { mut slice.push(1) })\n\
+         }\n"
+        "ownership.undeclared_change";
+      expect_one_diagnostic
+        "type State(a: Int64, b: Int64)\n\n\
+         fn caller(s: mut State) {\n\
+        \  let bad: (fn(state: mut State) modifies state.a) = fn(state) { state.b += 1 }\n\
+        \  bad(mut s)\n\
+         }\n"
+        "ownership.undeclared_change")

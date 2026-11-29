@@ -35,7 +35,7 @@ type field_path_error =
   | No_fields of { type_ : Types.ty; prefix : string list }
   | Variant_fields of { type_ : Types.ty; prefix : string list }
   | Hidden_fields of Types.ty
-  | Unknown_field of { type_ : Types.ty; field : string; candidates : string list }
+  | Unknown_field of { type_ : Types.ty; field : string }
 
 let find_field_path_type lookups ~package (parameter_type : Types.ty) field_path =
   let rec walk (ty : Types.ty) prefix = function
@@ -58,17 +58,7 @@ let find_field_path_type lookups ~package (parameter_type : Types.ty) field_path
                       fields_of_type
                   with
                   | Some written -> walk written.field_type (prefix @ [ field ]) fields
-                  | None ->
-                      Error
-                        (Unknown_field
-                           {
-                             type_ = ty;
-                             field;
-                             candidates =
-                               List.map
-                                 (fun (written : Types.field) -> written.field_name)
-                                 fields_of_type;
-                           }))
+                  | None -> Error (Unknown_field { type_ = ty; field }))
             | Some { shape = Sum _; _ } -> Error (Variant_fields { type_ = ty; prefix })
             | Some { shape = Todo_type | Builtin_type _; _ } | None ->
                 Error (No_fields { type_ = ty; prefix }))
@@ -86,10 +76,7 @@ let find_trait_interface lookups (path : Path.t) =
   match find_interface lookups path with Some (Trait_interface trait) -> Some trait | _ -> None
 
 let find_impl_interface (lookups : Lookups.t) (path : Path.t) =
-  match path with
-  | Derived { type_; trait } -> lookups.find_derived_interface ~type_ ~trait
-  | _ -> (
-      match find_interface lookups path with Some (Impl_interface impl) -> Some impl | _ -> None)
+  match find_interface lookups path with Some (Impl_interface impl) -> Some impl | _ -> None
 
 let read_type_interface lookups path =
   match find_type_interface lookups path with
@@ -125,7 +112,7 @@ let find_real_implementation (lookups : Lookups.t) capability =
   match
     List.filter
       (function Path.Impl { module_; _ } -> Well_known.is_system_module module_ | _ -> false)
-      (lookups.names.list_impls_of_trait Path.standard_package capability)
+      (lookups.list_impls_of_trait Path.standard_package capability)
   with
   | [] -> None
   | [ impl ] -> Some impl
@@ -169,8 +156,9 @@ let read_constant_type lookups path =
   | Some ty -> ty
   | None -> Compiler_bug.raise_bug ~stage:"Interface" "%s is not a constant" (Path.show path)
 
-let find_shadowed_constant (lookups : Lookups.t) module_ ~name ~type_ =
-  match lookups.names.find module_ name with
+let find_shadowed_constant (lookups : Lookups.t) ~(names : Resolve.Names.lookups) module_ ~name
+    ~type_ =
+  match names.find module_ name with
   | Some ({ kind = Constant; _ } : Resolve.Names.entry) -> (
       let path : Path.t = Top { module_; name } in
       match find_constant_type lookups path with
@@ -178,22 +166,20 @@ let find_shadowed_constant (lookups : Lookups.t) module_ ~name ~type_ =
       | _ -> None)
   | _ -> None
 
-let read_method_signature lookups ~owner (method_ : Types.trait_method) =
-  let path =
-    Path.Method { owner; name = method_.method_name; receiver = method_.method_receiver }
-  in
+let read_method_signature lookups ~owner ~name =
+  let path = Path.Method { owner; name } in
   match find_declared_signature lookups path with
   | Some signature -> signature
   | None ->
       Compiler_bug.raise_bug ~stage:"Interface" "the method `%s` has no signature" (Path.show path)
 
-let find_method_of_trait (interface : Types.trait_interface) ~name ~receiver =
+let find_method_of_trait (interface : Types.trait_interface) ~name =
   List.find_opt
-    (fun declared -> Types.is_implemented_by interface declared ~name ~receiver)
+    (fun (declared : Types.trait_method) -> declared.method_name = name)
     interface.methods
 
-let find_trait_method lookups trait ~name ~receiver =
-  Option.bind (find_trait_interface lookups trait) (find_method_of_trait ~name ~receiver)
+let find_trait_method lookups trait ~name =
+  Option.bind (find_trait_interface lookups trait) (find_method_of_trait ~name)
 
 let is_specification = function
   | Environment.Function_interface signature

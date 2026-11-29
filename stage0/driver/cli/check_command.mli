@@ -1,1 +1,1 @@
-val run : fix:bool -> int
+val run : unit -> int

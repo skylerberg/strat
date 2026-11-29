@@ -9,9 +9,6 @@ type visit = {
 let ignore_all =
   { expression = ignore; statement = ignore; pattern = ignore; callee = ignore; place = ignore }
 
-let locate_origin : Core.origin -> Syntax.id = function
-  | Written node | Desugared { construct = node; _ } -> node
-
 let compute_place_type : Core.place -> Types.ty = function
   | Local { type_; _ }
   | Constant { type_; _ }
@@ -344,8 +341,8 @@ let can_use_tasks (body : Core.block) : bool = compute_tasks_use body <> No_task
 let traverse_indirect (change : 'a -> 'b option) : 'a Core.target -> 'b Core.target option =
   function
   | Function { path; instantiation } -> Some (Function { path; instantiation })
-  | Trait_method { trait; name; receiver; self_type; instantiation; evidence } ->
-      Some (Trait_method { trait; name; receiver; self_type; instantiation; evidence })
+  | Trait_method { trait; name; self_type; instantiation; evidence } ->
+      Some (Trait_method { trait; name; self_type; instantiation; evidence })
   | Capability_method { capability; name } -> Some (Capability_method { capability; name })
   | Intrinsic { operation; type_arguments } -> Some (Intrinsic { operation; type_arguments })
   | Indirect value -> Option.map (fun value -> Core.Indirect value) (change value)

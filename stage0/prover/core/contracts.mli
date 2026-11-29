@@ -44,16 +44,10 @@ val list_restated_clauses :
   self_type:Types.ty ->
   Types.trait_reference ->
   string ->
-  Path.receiver ->
   (Types.trait_reference * State.clauses) list
 
 val find_method_contract :
-  State.environment ->
-  Types.trait_reference ->
-  string ->
-  Path.receiver ->
-  Types.evidence ->
-  State.contract option
+  State.environment -> Types.trait_reference -> string -> Types.evidence -> State.contract option
 
 val find_integer_literal : Mir.formula -> Z.t option
 val mentions_specification : Mir.formula -> (Mir.specification -> bool) -> bool

@@ -13,7 +13,10 @@ val explain_missing : Resolve.Names.lookups -> Path.package list -> string -> st
 val is_shown : Path.package list -> Resolve.Names.declaration -> bool
 
 val list_array_methods_of_list :
-  Resolve.Names.declaration list -> Path.t -> Resolve.Names.declaration list
+  Resolve.Names.lookups ->
+  Resolve.Names.declaration list ->
+  Path.t ->
+  Resolve.Names.declaration list
 
 val list_shown_declarations :
   Resolve.Names.lookups -> Path.package list -> Resolve.Names.declaration list

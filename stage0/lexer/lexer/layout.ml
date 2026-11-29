@@ -4,7 +4,6 @@ type input =
       span : Source.span;
       first_line_break : Source.span option;
       blank_line : bool;
-      unterminated_string : bool;
     }
   | End of {
       position : int;
@@ -83,85 +82,25 @@ let compute_closer_position first_line_break position =
   | Some (line_break : Source.span) -> line_break.start
   | None -> position
 
-type opener = { bracket : Token.bracket; span : Source.span; index : int }
-
-let find_closing_position source tokens ~closers ~is_unterminated_string (opener : opener) =
-  let opener_line = Source.compute_line_start source opener.span.start in
-  let indentation = String.length (extract_indentation source opener.span.start) in
-  let last_on_opener_line = ref (Some opener.span.stop) and last_indented = ref None in
-  let note_element ~start ~stop ~contains_closer =
-    let place = if contains_closer then None else Some stop in
-    let line = Source.compute_line_start source start in
-    if line = opener_line then last_on_opener_line := place
-    else if String.length (extract_indentation source start) > indentation then
-      last_indented := Some place
-  in
-  let rec scan index =
-    if index < Dynarray.length tokens then
-      let (token : Token.t) = Dynarray.get tokens index in
-      match token.kind with
-      | Newline -> scan (index + 1)
-      | Punctuation (Open _) -> (
-          match Dynarray.get closers index with
-          | Some closer ->
-              note_element ~start:token.span.start ~stop:(Dynarray.get tokens closer).span.stop
-                ~contains_closer:false;
-              scan (closer + 1)
-          | None -> ())
-      | _ ->
-          note_element ~start:token.span.start ~stop:token.span.stop
-            ~contains_closer:(is_unterminated_string token.span);
-          scan (index + 1)
-  in
-  scan (opener.index + 1);
-  match !last_indented with
-  | Some place -> Option.map (fun stop -> (stop, true)) place
-  | None -> Option.map (fun stop -> (stop, false)) !last_on_opener_line
-
-let find_closing_edits source tokens ~closers ~is_unterminated_string openers =
-  let rec find_edits earliest reversed = function
-    | [] -> Some (List.rev reversed)
-    | (opener : opener) :: outer -> (
-        match find_closing_position source tokens ~closers ~is_unterminated_string opener with
-        | None -> None
-        | Some (position, starts_line) ->
-            let position = max position earliest in
-            let indentation =
-              if starts_line && opener.bracket = Curly then
-                Some (extract_indentation source opener.span.start)
-              else None
-            in
-            find_edits position
-              ({
-                 Syntax_catalog.Lexing.replaced = Source.make_zero_width position;
-                 code = Closer { bracket = opener.bracket; indentation };
-               }
-              :: reversed)
-              outer)
-  in
-  find_edits 0 [] openers
+type opener = { bracket : Token.bracket; span : Source.span }
 
 let index_bracket = function Token.Paren -> 0 | Square -> 1 | Curly -> 2
 
 let run ~source ~diagnostics ~mode read_next_input =
   let output = Dynarray.create () in
-  let closers = Dynarray.create () in
   let stack : opener list ref = ref [] in
   let open_count = Array.make 3 0 in
   let previous = ref None in
   let open_at_end = ref false in
-  let unterminated_strings = Hashtbl.create 4 in
-  let is_unterminated_string (span : Source.span) = Hashtbl.mem unterminated_strings span.start in
   let emit (token : Token.t) =
     Dynarray.add_last output token;
-    Dynarray.add_last closers None;
     previous := Some token.kind
   in
-  let report ?(notes = []) ?(fixes = []) at problem =
-    Dynarray.add_last diagnostics { Syntax_catalog.Lexing.at; problem; notes; fixes }
+  let report ?(notes = []) at problem =
+    Dynarray.add_last diagnostics { Syntax_catalog.Lexing.at; problem; notes }
   in
   let push bracket span =
-    stack := { bracket; span; index = Dynarray.length output } :: !stack;
+    stack := { bracket; span } :: !stack;
     open_count.(index_bracket bracket) <- open_count.(index_bracket bracket) + 1
   in
   let pop closer =
@@ -169,7 +108,6 @@ let run ~source ~diagnostics ~mode read_next_input =
     | opener :: rest ->
         stack := rest;
         open_count.(index_bracket opener.bracket) <- open_count.(index_bracket opener.bracket) - 1;
-        Dynarray.set closers opener.index (Some (Dynarray.length output));
         emit closer
     | [] -> ()
   in
@@ -184,12 +122,6 @@ let run ~source ~diagnostics ~mode read_next_input =
       insert_closer position
     done
   in
-  let list_closing_fixes openers : Syntax_catalog.Lexing.fix list =
-    match find_closing_edits source output ~closers ~is_unterminated_string openers with
-    | Some edits ->
-        [ { action = Insert_closers (List.map (fun opener -> opener.bracket) openers); edits } ]
-    | None -> []
-  in
   let close_all ~position ~before =
     match !stack with
     | [] -> ()
@@ -201,7 +133,7 @@ let run ~source ~diagnostics ~mode read_next_input =
                 Syntax_catalog.Lexing.Also_unclosed { opener = spell_opener opener.bracket } ))
             outer
         in
-        report ~notes ~fixes:(list_closing_fixes !stack) innermost.span
+        report ~notes innermost.span
           (Unclosed_bracket { opener = spell_opener innermost.bracket; before = Some before });
         close_silently position
   in
@@ -221,7 +153,7 @@ let run ~source ~diagnostics ~mode read_next_input =
                     Closes_earlier { closer = spell_closer bracket; opener = spell_opener bracket }
                   );
                 ]
-              ~fixes:(list_closing_fixes [ opener ]) opener.span
+              opener.span
               (Unclosed_bracket { opener = spell_opener opener.bracket; before = None });
             insert_closer span.start;
             close_unclosed ()
@@ -262,7 +194,7 @@ let run ~source ~diagnostics ~mode read_next_input =
     match read_next_input () with
     | End { position; first_line_break; blank_line; ends_unterminated } ->
         finish ~position ~first_line_break ~blank_line ~ends_unterminated
-    | Next { kind; span; first_line_break; blank_line; unterminated_string } ->
+    | Next { kind; span; first_line_break; blank_line } ->
         (match mode with
         | File { recovery = true }
           when !stack <> [] && token_starts_definition source ~first_line_break kind span.start ->
@@ -278,7 +210,6 @@ let run ~source ~diagnostics ~mode read_next_input =
           when (not ignores_line_breaks) && Token.can_end previous_kind && Token.can_begin kind ->
             emit (make_token Newline line_break)
         | _ -> ());
-        if unterminated_string then Hashtbl.replace unterminated_strings span.start ();
         let current =
           {
             Token.kind;

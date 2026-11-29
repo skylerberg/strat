@@ -103,7 +103,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
       | None -> ()
       | Some { implementation; list_impl_bounds; missing_associated } ->
           let trait = implementation.trait in
-          let at : Core.origin = Written trait_path.id in
+          let at : Source.origin = Written trait_path.id in
           let check_evidence_grants evidence =
             state.diagnostics :=
               List.map
@@ -130,20 +130,13 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
           let written_methods =
             List.filter_map
               (fun (member : Resolve.Names.key) ->
-                match member.path with
-                | Method { name; receiver; _ } -> Some (name, receiver)
-                | _ -> None)
-              (lookups.names.list_contained state.key)
+                match member.path with Method { name; _ } -> Some name | _ -> None)
+              (state.elaboration.names.list_contained state.key)
           in
           List.iter
             (function
               | Impls.Provides method_ ->
-                  let is_written =
-                    List.exists
-                      (fun (name, receiver) ->
-                        Types.is_implemented_by trait method_ ~name ~receiver)
-                      written_methods
-                  in
+                  let is_written = List.mem method_.method_name written_methods in
                   if (not is_written) && not method_.provided then
                     Checking.report state
                       (Missing_method
@@ -154,7 +147,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
                              Impls.Conformance.normalize_signature_in_impl lookups
                                ~list_bounds:(Checking.list_bounds state) implementation
                                (Definition.read_method_signature lookups
-                                  ~owner:impl.implements.trait method_);
+                                  ~owner:impl.implements.trait ~name:method_.method_name);
                            trait = impl.implements.trait;
                          })
               | Bounds_associated_type { name; chosen; bound } -> (
@@ -197,7 +190,10 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
                       (Impls.find_evidence lookups ~list_bounds:list_impl_bounds impl.for_type
                          declared))
               with
-              | Some (_, Evidence (Types.Impl { impl = Path.Impl { module_; _ }; _ }))
+              | Some
+                  ( _,
+                    Evidence (Types.Impl { impl = Path.Impl { module_; is_derived = false; _ }; _ })
+                  )
                 when module_.package = state.key.module_.package ->
                   ()
               | Some (declared, (Evidence _ | Built_in | Accepted _)) ->
@@ -269,25 +265,32 @@ let list_callback_contracts (definition : Syntax.definition) =
 
 let list_named_definitions (resolved : Resolve.resolved) clauses =
   let targets = ref [] in
-  let rec visit (expression : Syntax.expression) =
-    (match expression.kind with
-    | Name name | Member (_, name) -> (
-        match resolved.names.(name.id) with
-        | Some ((Definition _ | Variant _ | Module _) as target) -> targets := target :: !targets
-        | _ -> ())
-    | _ -> ());
-    Syntax_walk.visit_children visit expression
+  let visit =
+    Syntax_walk.make_deep_visitor
+      {
+        Syntax_walk.ignore_all with
+        expression =
+          (fun expression ->
+            match expression.kind with
+            | Name name | Member (_, name) -> (
+                match resolved.names.(name.id) with
+                | Some ((Definition _ | Variant _ | Module _) as target) ->
+                    targets := target :: !targets
+                | _ -> ())
+            | _ -> ());
+      }
   in
-  List.iter (Syntax_walk.visit_clause visit) clauses;
+  List.iter (Syntax_walk.walk_clause visit) clauses;
   List.rev !targets
 
 let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trait declaration =
-  match state.lookups.names.find_key declaration with
+  let elaboration = state.elaboration in
+  match state.lookups.find_key declaration with
   | None -> ()
   | Some key ->
       let written = list_callback_contracts state.definition in
-      let declared_resolution = state.lookups.read_resolved Interface key
-      and written_resolution = state.lookups.read_resolved Interface state.key in
+      let declared_resolution = elaboration.read_resolved Interface key
+      and written_resolution = elaboration.read_resolved Interface state.key in
       List.iter
         (fun (parameter, (clauses : Syntax.clause list)) ->
           let written_clauses = Option.value ~default:[] (List.assoc_opt parameter written) in
@@ -307,13 +310,13 @@ let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trai
                    declaration = key;
                    clauses =
                      List.map
-                       (fun (clause : Syntax.clause) : Core.origin -> Written clause.id)
+                       (fun (clause : Syntax.clause) : Source.origin -> Written clause.id)
                        clauses;
                  }))
-        (list_callback_contracts (state.lookups.names.read_definition key))
+        (list_callback_contracts (elaboration.names.read_definition key))
 
-let check_impl_method (state : Checking.state) (name : Syntax.name) (receiver : Path.receiver)
-    (written : Types.signature) (impl : Types.impl_interface) =
+let check_impl_method (state : Checking.state) (name : Syntax.name) (written : Types.signature)
+    (impl : Types.impl_interface) =
   let list_bounds = Checking.list_bounds state in
   match find_conformance state.lookups ~list_bounds impl with
   | None -> ()
@@ -323,8 +326,7 @@ let check_impl_method (state : Checking.state) (name : Syntax.name) (receiver : 
       | None -> (
           match
             List.find_opt
-              (fun (restated : Types.restated_method) ->
-                restated.restated_name = name.text && restated.restated_receiver = receiver)
+              (fun (restated : Types.restated_method) -> restated.restated_name = name.text)
               trait.restated
           with
           | Some restated ->
@@ -342,13 +344,18 @@ let check_impl_method (state : Checking.state) (name : Syntax.name) (receiver : 
                 (Undeclared_method
                    { at = Written name.id; trait = impl.implements.trait; name = name.text }))
       | Some implemented -> (
-          if trait.is_capability && not (receiver = Instance Read || receiver = Instance Mut) then
+          let has_capability_receiver =
+            match written.receiver with
+            | Some ((Read | Mut), _) -> true
+            | Some (Own, _) | None -> false
+          in
+          if trait.is_capability && not has_capability_receiver then
             Checking.report state (Capability_method_receiver { at = Written name.id })
           else if
             (not trait.is_capability) && implemented.declared.provided
             && has_default
                  (Definition.read_method_signature state.lookups ~owner:impl.implements.trait
-                    implemented.declared)
+                    ~name:implemented.declared.method_name)
           then
             Checking.report state
               (Overridden_default

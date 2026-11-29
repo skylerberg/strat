@@ -14,7 +14,6 @@ type kind = Language.Definition_kind.t =
 type named = Function | Type | Trait | Capability | Constant | Theorem
 
 val convert_named : named -> kind
-val show_kind : kind -> string
 val is_constant : kind -> bool
 
 type visibility = Language.Visibility.t = Private | Internal | Public | Public_opaque
@@ -24,8 +23,10 @@ type place = { file : Path.file; base : int }
 type file_order = { file : Path.file; index : int }
 
 val show_key : key -> string
+val cover_names : Syntax.name list -> Source.origin Catalog.range
+val cover_path : Syntax.path -> Source.origin Catalog.range
 val extract_signature_name : Syntax.signature -> Syntax.name
-val classify_receiver : Syntax.parameter list -> Path.receiver
+val classify_receiver : Syntax.parameter list -> Language.Mode.t option
 
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
 
@@ -34,12 +35,10 @@ val is_visible_to_package : package:Path.package -> Path.module_ -> visibility -
 
 type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
 
-val derived_methods : Well_known.method_ list
 val is_derivable : Path.t -> bool
 
 type lookups = {
   find : Path.module_ -> string -> entry option;
-  list_entries : Path.module_ -> entry list;
   list_imports : key -> (string * Path.module_) list;
   module_exists : Path.module_ -> bool;
   split_module : string list -> Path.module_ option;
@@ -55,7 +54,6 @@ type lookups = {
   read_file_order : key -> file_order;
   find_container : key -> key option;
   list_contained : key -> key list;
-  list_members : Path.t -> string -> key list;
   list_traits_declaring : Path.package -> string -> Path.t list;
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
@@ -89,7 +87,6 @@ module Scope : sig
   val extract_last_name : Path.module_ -> string
   val is_type_kind : named -> bool
   val is_value_kind : named -> bool
-  val is_visible : from:Path.module_ -> Path.module_ -> visibility -> bool
   val is_restricted_module : from:Path.module_ -> Path.module_ -> bool
 
   type module_lookup =
@@ -122,16 +119,9 @@ module Scope : sig
 end
 
 val lookup_member : lookups -> from:Path.module_ -> Path.t -> Path.t lookup
-val list_member_lookups : lookups -> from:Path.module_ -> Path.t -> string -> Path.t lookup list
-val choose_member : Path.t lookup list -> Path.t -> Path.t lookup
 val map_visible : ('visible -> 'converted) -> 'visible lookup -> 'converted lookup
-val choose_visible : 'visible lookup list -> 'visible lookup
-val collect_visible : 'visible lookup list -> 'visible list lookup
 
 val list_declaring_trait_lookups :
   lookups -> visible_packages:Path.package list -> from:Path.module_ -> string -> Path.t lookup list
-
-val list_members_visible_to_package :
-  lookups -> package:Path.package -> Path.t -> string -> key list
 
 val find_kind : lookups -> Path.t -> named option

@@ -225,7 +225,6 @@ let make_obligation query ~find_signature ~list_axioms ~list_constructors ~condi
     instance = { builtins = []; condition = [] };
     location;
     cited = None;
-    fixes = [];
     query = pruned;
     has_untriggered_written_fact =
       Logic.has_untriggered_fact pruned

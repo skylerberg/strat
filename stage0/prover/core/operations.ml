@@ -53,9 +53,7 @@ let check_widened location ~is_written actual expected =
 
 let convert_from_integer frame (site : Invocation.site) term =
   let ty = Encoding.substitute_type frame site.type_ in
-  Obligations.oblige
-    ~fixes:(Fixes.make_range_fix frame ty term)
-    frame (Facts.locate frame site.origin)
+  Obligations.oblige frame (Facts.locate frame site.origin)
     (Out_of_range { at = Facts.quote frame.source site.origin; type_ = ty })
     (Encoding.make_in_range ty term);
   term
@@ -71,9 +69,9 @@ let find_written_equal (environment : State.environment) (query : Query.t) ty le
     { trait = Well_known.make_path equal.owner; trait_arguments = []; associated = [] }
   in
   match Encoding.find_impl environment trait ty with
-  | Some (((Impl _ : Path.t) as impl), substitution) -> (
+  | Some (((Impl { is_derived = false; _ } : Path.t) as impl), substitution) -> (
       let evidence : Types.evidence = Impl { impl; substitution } in
-      match Contracts.find_method_contract environment trait equal.name equal.receiver evidence with
+      match Contracts.find_method_contract environment trait equal.name evidence with
       | Some contract when contract.is_logic_function ->
           let symbol =
             Logic.Symbol.Function
@@ -174,29 +172,18 @@ let translate_arithmetic (frame : State.frame) (site : Invocation.site) ty
     | _ -> Facts.raise_bug "`%s` is not arithmetic" (Intrinsic.show_operation (Scalar operation))
   in
   if is_division then
-    Obligations.oblige
-      ~fixes:
-        (match Fixes.find_parameter_code frame right with
-        | Some divisor ->
-            Fixes.add_requires frame
-              [ Clause (Fixes.make_comparison divisor Not_equal (Integer Z.zero)) ]
-        | None -> [])
-      frame location
+    Obligations.oblige frame location
       (Divisor_may_be_zero { at = Facts.quote source site.origin })
       (Logic.not_ (Logic.equal right (Logic.int 0)));
   (match Encoding.find_bounds ty with
   | Some (low, _) when is_division ->
       if Z.sign low < 0 then
-        Obligations.oblige
-          ~fixes:(Fixes.make_division_overflow_fix frame ty left right)
-          frame location
+        Obligations.oblige frame location
           (Division_overflow { at = Facts.quote source site.origin; type_ = ty })
           (Logic.not_ Logic.(equal left (Integer low) &&& equal right (int (-1))))
   | Some (low, high) ->
       let unsigned = Z.sign low = 0 && not (Types.is_builtin Character ty) in
-      Obligations.oblige
-        ~fixes:(Fixes.make_overflow_fix frame ty operation left right exact)
-        frame location
+      Obligations.oblige frame location
         (Overflow { at = Facts.quote source site.origin; type_ = ty })
         (match operation with
         | (Add | Multiply) when unsigned -> Logic.less_equal exact (Integer high)
@@ -290,19 +277,12 @@ let translate_shift (frame : State.frame) ~(site : Invocation.site) ~amount_orig
   let source = frame.source and location = Facts.locate frame site.origin in
   (match find_width ty with
   | Some bits ->
-      let at_amount, (amount, is_operand), fixes =
+      let at_amount, (amount, is_operand) =
         match amount_origin with
-        | Some amount ->
-            ( Facts.locate frame amount,
-              (Facts.quote source amount, true),
-              match Fixes.find_parameter_code frame right with
-              | Some amount ->
-                  Fixes.add_requires frame
-                    [ Clause (Fixes.make_comparison amount Less (Integer (Z.of_int bits))) ]
-              | None -> [] )
-        | None -> (location, (Facts.quote source site.origin, false), [])
+        | Some amount -> (Facts.locate frame amount, (Facts.quote source amount, true))
+        | None -> (location, (Facts.quote source site.origin, false))
       in
-      Obligations.oblige ~fixes frame at_amount
+      Obligations.oblige frame at_amount
         (Shift_amount { amount; is_operand; bits })
         Logic.(less right (int bits))
   | None -> Facts.raise_unsupported location (Shift_of ty));
@@ -536,9 +516,7 @@ let translate_primitive_operation (frame : State.frame) ~(site : Invocation.site
   | Negate, ty :: _, [ inner ] when not is_float ->
       let negated = Logic.negate inner in
       if Encoding.find_bounds ty <> None then
-        Obligations.oblige
-          ~fixes:(Fixes.make_negation_fix frame ty inner)
-          frame location
+        Obligations.oblige frame location
           (Overflow { at = Facts.quote source site.origin; type_ = ty })
           (Encoding.make_in_range ty negated)
       else if ty <> Types.Integer then Facts.raise_unsupported location (Negation_of ty);

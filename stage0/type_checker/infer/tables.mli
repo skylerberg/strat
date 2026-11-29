@@ -3,7 +3,6 @@ type local = Syntax.id
 type trait_method = {
   trait : Types.trait_reference;
   name : string;
-  receiver : Path.receiver;
   self_type : Types.ty;
   instantiation : Types.instantiation;
 }
@@ -90,7 +89,6 @@ type specification_call =
       metric : Language.Metric.t;
       trait : Types.trait_reference;
       name : string;
-      receiver : Path.receiver;
       self_type : Types.ty;
     }
 

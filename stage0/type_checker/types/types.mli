@@ -1,4 +1,4 @@
-type parameter = { owner : Path.t; name : string }
+type parameter = Path.parameter = { owner : Path.t; name : string }
 
 type ty =
   | Named of { path : Path.t; arguments : argument list }
@@ -30,6 +30,7 @@ and function_type = {
   output : ty;
   uses : capability_set;
   costs : cost list;
+  modifies : modified list;
 }
 
 and result = Returns of ty | Lends of Language.Mode.t * ty
@@ -48,6 +49,7 @@ and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = private capability list
 and cost = { amortized : bool; resource : resource; bound : cost_bound }
+and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
   | Metric of Language.Metric.t
@@ -66,6 +68,12 @@ type application =
       name : string;
       kind : associated_kind;
     }
+  | Modified_part_application of {
+      parameter : string;
+      root_type : ty;
+      fields : (int * string) list;
+      is_elements : bool;
+    }
 
 val unit : ty
 val bool : ty
@@ -82,8 +90,6 @@ val is_view : ty -> bool
 val make_view : ty -> ty
 val is_viewable : ty -> bool
 val erase_views : ty -> ty
-val erase_argument_views : argument -> argument
-val erase_trait_views : trait_reference -> trait_reference
 val find_integer_bits : ty -> (int * bool) option
 val find_integer_range : ty -> (Z.t * Z.t) option
 val list_value_ranges : ty -> (Z.t * Z.t) list
@@ -141,7 +147,6 @@ val combine_substitutions : substitution -> substitution -> substitution
 val bind_argument : parameter -> argument -> substitution -> substitution
 val find_argument : parameter -> substitution -> argument option
 val list_arguments : substitution -> (parameter * argument) list
-val list_type_arguments : substitution -> (parameter * ty) list
 val substitute : substitution -> ty -> ty
 val substitute_argument : substitution -> argument -> argument
 val substitute_trait : substitution -> trait_reference -> trait_reference
@@ -181,9 +186,10 @@ val equal : ty -> ty -> bool
 val is_error : ty -> bool
 val is_open_type : ty -> bool
 val contains_unsolved : ty -> bool
-val is_unsolved_argument : argument -> bool
 val has_same_clauses : function_type -> function_type -> bool
 val costs_imply : provided:cost list -> required:cost list -> bool
+val modifies_imply : provided:modified list -> required:modified list -> bool
+val list_function_modified_parts : function_type -> int -> modified list option
 val show : ty -> string
 val show_capability : capability -> string
 val show_condition : condition -> string
@@ -205,8 +211,6 @@ type parameter_info = { name : string; mode : Language.Mode.t; type_ : ty; has_d
 
 val list_capture_free_parameters : parameter_info list -> string list
 val mentions_specification_only_type : parameter_info list -> result -> bool
-
-type modified = { position : int; field_path : string list; is_elements : bool }
 
 type signature = {
   generics : generic list;
@@ -270,13 +274,14 @@ val instantiate_variants : type_interface -> argument list -> variant list optio
 val list_field_types : type_interface -> ty list
 
 type associated_type = { associated_name : string; associated_bounds : trait_reference list }
-type trait_method = { method_name : string; method_receiver : Path.receiver; provided : bool }
 
-type restated_method = {
-  restated_name : string;
-  restated_receiver : Path.receiver;
-  declared_by : Path.t;
+type trait_method = {
+  method_name : string;
+  method_receiver : Language.Mode.t option;
+  provided : bool;
 }
+
+type restated_method = { restated_name : string; declared_by : Path.t }
 
 type trait_interface = {
   trait_generics : generic list;
@@ -296,14 +301,8 @@ type impl_interface = {
   for_type : ty;
   impl_uses : capability_set;
   capability_sets : (string * capability_set) list;
-  impl_methods : (string * Path.receiver) list;
+  impl_methods : string list;
 }
-
-val is_implemented_by :
-  trait_interface -> trait_method -> name:string -> receiver:Path.receiver -> bool
-
-val find_implementing_receiver :
-  trait_interface -> impl_interface -> trait_method -> Path.receiver option
 
 type constant_interface = { constant_type : ty }
 

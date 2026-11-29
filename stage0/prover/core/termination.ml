@@ -183,8 +183,10 @@ let check_size_change (frame : State.frame) location ~origin ~callee =
     | None -> ()
 
 let is_rejected_at_its_call (environment : State.environment) (call : Mir.Size_change.call) =
+  Path.is_derived_method call.callee
+  ||
   match environment.lookups.mir.find_form_origin call.callee with
-  | Some ((Derived _ | Inherited _), _) -> true
+  | Some (Inherited _, _) -> true
   | Some (Written _, _) | None -> false
 
 let reject_unreached_calls_without_decrease (frame : State.frame) =
@@ -310,10 +312,11 @@ let find_recursive_callee (frame : State.frame) location group_member =
   in
   match group_member with
   | Some target when frame.makes_obligations -> (
-      match frame.environment.lookups.mir.find_form_origin target with
-      | Some (Derived _, _) when frame.terminates -> reject target Derives
-      | Some (Inherited _, _) when frame.terminates -> reject target Inherits
-      | Some ((Written _ | Derived _ | Inherited _), _) | None -> Some target)
+      if Path.is_derived_method target && frame.terminates then reject target Derives
+      else
+        match frame.environment.lookups.mir.find_form_origin target with
+        | Some (Inherited _, _) when frame.terminates -> reject target Inherits
+        | Some ((Written _ | Inherited _), _) | None -> Some target)
   | Some _ | None -> None
 
 let reject_uncompared_recursion (frame : State.frame) location recursive_callee =

@@ -63,11 +63,7 @@ and cost_state = {
   conditional_counters : Costs.counter list;
 }
 
-and capability_state = {
-  available : Types.capability_set;
-  declared_uses : Types.capability_set option;
-  provided : Mir.provided list list;
-}
+and capability_state = { available : Types.capability_set; provided : Mir.provided list list }
 
 and recursion_guards = {
   validating : Types.ty list;
@@ -75,17 +71,12 @@ and recursion_guards = {
   callees_whose_requires_are_read : Path.t list;
 }
 
-and reading_state = {
-  obligation_condition : Types.condition;
-  requires_being_read : Core.origin option;
-  is_reading_callback : bool;
-}
+and reading_state = { obligation_condition : Types.condition; is_reading_callback : bool }
 
 and frame = {
   environment : environment;
   query : Query.t;
   source : source;
-  entry : (Logic.symbol * string option) list;
   locals : Logic.term Locals.t;
   types : Types.ty Locals.t;
   old_locals : Logic.term Locals.t;

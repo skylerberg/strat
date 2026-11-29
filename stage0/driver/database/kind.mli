@@ -8,12 +8,10 @@ type stage =
   | Evaluate_constant
   | Elaborate_header
   | Elaborate
-  | Derive_interface
   | Compute_type_facts
   | Check_signature
   | Check_contract
   | Check_body
-  | Generate_mir
   | List_calls
   | Group_recursion
   | Find_aborts
@@ -42,7 +40,6 @@ type fact =
   | Header
   | Interface
   | Elaboration
-  | Derived_interface
   | Type_facts
   | Signature_check
   | Checked_interface
@@ -51,7 +48,6 @@ type fact =
   | Ownership_modes
   | Body_mir
   | Contract_mir
-  | Generated_mir
   | Callees
   | Size_changes
   | Recursion_group
@@ -74,7 +70,6 @@ type lookup =
   | Dependencies
   | Module
   | Entry
-  | Entries
   | Imports
   | Declaration
   | Tree

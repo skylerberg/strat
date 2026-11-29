@@ -1,5 +1,5 @@
-let make ?(notes = []) ?(fixes = []) code location message : Nodes.description =
-  { code = Capabilities code; severity = Error; location; message; notes; fixes }
+let make ?(notes = []) code location message : Nodes.description =
+  { code = Capabilities code; severity = Error; location; message; notes }
 
 let capitalize = function
   | Description.Text text :: rest -> Description.Text (String.capitalize_ascii text) :: rest
@@ -168,23 +168,9 @@ let describe : Capabilities.t -> Nodes.description = function
         ]
   | Provide_missing_mut { implementation } ->
       make Provide_mode (Build.at implementation)
-        ~fixes:
-          [
-            {
-              title = [ Text "Provide it `mut`." ];
-              edits = [ Build.insert_before implementation [ Text "mut " ] ];
-            };
-          ]
         [ Text "This implementation mutates its own state, so the place is provided `mut`." ]
-  | Provide_needless_mut { implementation; place } ->
+  | Provide_needless_mut { implementation } ->
       make Provide_mode (Build.at implementation)
-        ~fixes:
-          [
-            {
-              title = [ Text "Remove the `mut`." ];
-              edits = [ Build.delete (Start implementation) (Start place) ];
-            };
-          ]
         [
           Text
             "This implementation never mutates its own state, so the place is provided without \

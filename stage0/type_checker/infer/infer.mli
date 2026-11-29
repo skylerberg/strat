@@ -26,7 +26,7 @@ type checked = Body.checked = {
   tables : tables;
   used_packages : Path.package list;
   places_without_keyword : (Syntax.id * Language.Mode.t) list;
-  mode_keywords : Core.mode_keyword list;
+  mode_keywords : (Source.node_id * Source.node_id) list;
   capability_uses : Types.capability_set;
 }
 
@@ -39,9 +39,6 @@ val check_body :
   Lookups.t ->
   Resolve.Names.key ->
   (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
-
-val derive_form : Lookups.t -> Path.t -> Core.t option
-val is_derived_method : Path.t -> bool
 
 module For_testing : sig
   val is_written_expression : Syntax.expression -> Core.kind -> bool

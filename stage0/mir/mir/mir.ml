@@ -15,20 +15,22 @@ let list_callee_modified_parts ~read_signature (lookups : Interface.Lookups.t) s
   in
   match callee.target with
   | Function { path; _ } -> list_parts_of path
-  | Trait_method { trait; name; receiver; evidence; self_type; _ } -> (
+  | Trait_method { trait; name; evidence; self_type; _ } -> (
       match
         Interface.Impls.locate_method lookups
           (Interface.Impls.resolve_evidence lookups substitution ~self_type ~trait evidence)
-          ~name ~receiver
+          ~name
       with
-      | Some (Method_of_impl { impl; _ }) -> list_parts_of (Method { owner = impl; name; receiver })
-      | Some Declaration_for_view | None ->
-          list_parts_of (Method { owner = trait.trait; name; receiver }))
-  | Capability_method { capability; name } ->
-      list_parts_of (Path.make_capability_method capability name)
+      | Some (Method_of_impl { impl; _ }) -> list_parts_of (Method { owner = impl; name })
+      | Some Declaration_for_view | None -> list_parts_of (Method { owner = trait.trait; name }))
+  | Capability_method { capability; name } -> list_parts_of (Method { owner = capability; name })
   | Intrinsic { operation = Buffer Storage_swap | Lend Storage_at; _ } when position = 0 ->
       Some [ { position; field_path = []; is_elements = true } ]
-  | Intrinsic _ | Indirect _ -> None
+  | Intrinsic _ -> None
+  | Indirect function_value -> (
+      match Types.strip_view (Walk.extract_operand_type function_value) with
+      | Types.Function function_type -> Types.list_function_modified_parts function_type position
+      | _ -> None)
 
 let make_code tree : Parts.code = { tree; graph = Expansion.expand tree }
 
@@ -84,11 +86,7 @@ let find_contract (definition : Core.definition) =
                   unless =
                     List.map
                       (fun value ->
-                        {
-                          clause = Builder.of_clause ~parameters value;
-                          is_executable = false;
-                          names = Builder.list_names value;
-                        })
+                        { clause = Builder.of_clause ~parameters value; is_executable = false })
                       unless;
                 })
               contract.conditional_uses;
@@ -103,7 +101,6 @@ let find_contract (definition : Core.definition) =
                       holds_when;
                     };
                   is_executable = written.executable;
-                  names = Builder.list_names written.value;
                 })
               contract.requires;
           ensures = List.map (of_conditional_clause ~parameters) contract.ensures;
@@ -201,7 +198,6 @@ let find_type_clauses ~type_interface path (definition : Core.definition) =
                       Builder.of_clause ~is_executable:invariant.executable ~parameters:[ self ]
                         invariant.value;
                     is_executable = invariant.executable;
-                    names = Builder.list_names invariant.value;
                   })
                 invariants;
             potential = Option.map (Builder.of_specification ~entry_locals:[]) potential;

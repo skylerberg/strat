@@ -54,11 +54,6 @@ let make_quantifier_scope ~enclosing =
     ~allowed:(Types.make_capability_set [ Built_in Run_forever ])
     Quantifier_body
 
-let find_value_origin (implementation : Core.implementation) =
-  match implementation.value with
-  | Place place -> Core_walk.compute_place_origin place
-  | Value value -> value.origin
-
 let find_enclosing_restriction scope =
   match scope.kind with
   | Restricted { enclosing = Some enclosing; _ } -> Some (enclosing, scope.allowed)
@@ -82,24 +77,19 @@ let check_callee_grants checking (origin : Core.origin) (callee : Core.operand C
           (fun (signature : Types.signature) ->
             check_grant checking origin (Function path) (Path.locate_package path) signature.uses)
           (Signatures.read state.signatures state.lookups.interface path)
-  | Trait_method { trait; name; receiver; evidence; _ } -> (
-      (if needs_grant trait.trait then
-         match
-           Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name
-             ~receiver
-         with
-         | Some method_ ->
-             check_grant checking origin
-               (Trait_method { trait = trait.trait; name })
-               (Path.locate_package trait.trait)
-               (Signatures.read_of_method state.signatures state.lookups.interface
-                  ~owner:trait.trait method_)
-                 .uses
-         | None -> ());
+  | Trait_method { trait; name; evidence; _ } -> (
+      if needs_grant trait.trait then
+        Option.iter
+          (fun (signature : Types.signature) ->
+            check_grant checking origin
+              (Trait_method { trait = trait.trait; name })
+              (Path.locate_package trait.trait) signature.uses)
+          (Signatures.read state.signatures state.lookups.interface
+             (Method { owner = trait.trait; name }));
       match evidence with
       | (Impl { impl; _ } | Derived_for_view { viewed = impl; _ }) when needs_grant impl -> (
           match Interface.Definition.find_impl_interface state.lookups.interface impl with
-          | Some interface when List.mem (name, receiver) interface.impl_methods ->
+          | Some interface when List.mem name interface.impl_methods ->
               Option.iter
                 (fun (signature : Types.signature) ->
                   check_grant checking origin
@@ -107,7 +97,7 @@ let check_callee_grants checking (origin : Core.origin) (callee : Core.operand C
                        { implements = interface.implements; for_type = interface.for_type })
                     (Path.locate_package impl) signature.uses)
                 (Signatures.read state.signatures state.lookups.interface
-                   (Method { owner = impl; name; receiver }))
+                   (Method { owner = impl; name }))
           | Some _ | None -> ())
       | Impl _ | Derived_for_view _ | Bound -> ())
   | Capability_method _ | Intrinsic _ | Indirect _ -> ()
@@ -408,8 +398,16 @@ and check_provide checking scope implementations body =
              { implementation = implementation.origin; type_ = implementation.type_ });
       let mutates =
         List.exists
-          (fun (_, (interface : Types.impl_interface)) ->
-            List.exists (fun (_, receiver) -> receiver = Path.Instance Mut) interface.impl_methods)
+          (fun ((provided : Core.provided), (interface : Types.impl_interface)) ->
+            List.exists
+              (fun name ->
+                match
+                  Signatures.read state.signatures state.lookups.interface
+                    (Method { owner = provided.impl; name })
+                with
+                | Some { receiver = Some (Mut, _); _ } -> true
+                | Some _ | None -> false)
+              interface.impl_methods)
           impls
       in
       let provided_mut = implementation.mode = Mut in
@@ -417,9 +415,7 @@ and check_provide checking scope implementations body =
       if is_place && mutates && not provided_mut then
         report checking (Provide_missing_mut { implementation = implementation.origin })
       else if provided_mut && not mutates then
-        report checking
-          (Provide_needless_mut
-             { implementation = implementation.origin; place = find_value_origin implementation });
+        report checking (Provide_needless_mut { implementation = implementation.origin });
       List.iter
         (fun ((provided : Core.provided), (interface : Types.impl_interface)) ->
           check_grant checking implementation.origin
@@ -522,7 +518,7 @@ let rec can_call_capability_code (state : State.state) ~list_bounds ?(seen = [])
           (fun (method_ : Types.trait_method) ->
             Types.exists_capability can_hold_a_capability
               (Signatures.read_of_method state.signatures state.lookups.interface ~owner:bound.trait
-                 method_)
+                 ~name:method_.method_name)
                 .uses)
           interface.methods
     | None -> false
@@ -609,7 +605,7 @@ let check_monitor_callbacks checking implementations =
                   (fun (method_ : Types.trait_method) ->
                     let signature =
                       Signatures.read_of_method state.signatures state.lookups.interface
-                        ~owner:provided.capability method_
+                        ~owner:provided.capability ~name:method_.method_name
                     in
                     let list_bounds =
                       Interface.Properties.Bounds.close state.lookups.interface
@@ -668,7 +664,7 @@ let check (state : State.state) (elaborated : Interface.Environment.elaborated_i
            path;
            implementation =
              (match path with
-             | Method { owner = (Impl _ | Derived _) as owner; _ } ->
+             | Method { owner = Impl _ as owner; _ } ->
                  Interface.Impls.find_implementation state.lookups.interface owner
              | _ -> None);
          })

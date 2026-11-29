@@ -1,6 +1,5 @@
 type problem = { problem : Syntax_catalog.Lexing.number_problem; start : int; stop : int }
-type fix = { replacement : string; reading : Syntax_catalog.Lexing.reading option }
-type checked = { value : Token.kind; problem : problem option; fixes : fix list }
+type checked = { value : Token.kind; problem : problem option }
 
 let is_digit character = character >= '0' && character <= '9'
 
@@ -54,58 +53,43 @@ let scan_end text start =
   then compute_name_end text (stop + 1)
   else stop
 
-let clean_underscores group =
-  let parts = List.filter (fun part -> part <> "") (String.split_on_char '_' group) in
-  let cleaned = String.concat "_" parts in
-  if cleaned = group then (cleaned, None)
-  else
-    let length = String.length group in
-    let rec find_first_bad index =
-      if index >= length then None
-      else if group.[index] = '_' && (index = 0 || index = length - 1 || group.[index + 1] = '_')
-      then Some index
-      else find_first_bad (index + 1)
-    in
-    (cleaned, find_first_bad 0)
+let find_bad_underscore group =
+  let length = String.length group in
+  let rec find_first_bad index =
+    if index >= length then None
+    else if group.[index] = '_' && (index = 0 || index = length - 1 || group.[index + 1] = '_') then
+      Some index
+    else find_first_bad (index + 1)
+  in
+  find_first_bad 0
 
 let remove_underscores group = String.replace_all ~sub:"_" ~by:"" group
-
-type issue = { problem : problem; fixable : bool }
-
-let make_issue ?(fixable = true) problem start stop =
-  { problem = { problem; start; stop }; fixable }
-
-let make_underscore_issue offset = make_issue Misplaced_underscore offset (offset + 1)
+let make_problem problem start stop = { problem; start; stop }
+let make_underscore_problem offset = make_problem Misplaced_underscore offset (offset + 1)
 
 let measure_character text offset =
   let decoded = String.get_utf_8_uchar text offset in
   if Uchar.utf_decode_is_valid decoded then Uchar.utf_decode_length decoded else 1
 
-let choose_problem value issues ~fixed =
-  let find_leftmost issues =
+let choose_problem value problems =
+  let find_leftmost problems =
     List.fold_left
-      (fun best (candidate : issue) ->
+      (fun best (candidate : problem) ->
         match best with
-        | Some (best : issue) when best.problem.start <= candidate.problem.start -> Some best
+        | Some (best : problem) when best.start <= candidate.start -> Some best
         | _ -> Some candidate)
-      None issues
+      None problems
   in
-  match List.filter (fun issue -> not issue.fixable) issues with
-  | _ :: _ as unfixable ->
-      {
-        value;
-        problem = Option.map (fun (issue : issue) -> issue.problem) (find_leftmost unfixable);
-        fixes = [];
-      }
-  | [] -> (
-      match find_leftmost issues with
-      | None -> { value; problem = None; fixes = [] }
-      | Some first ->
-          {
-            value;
-            problem = Some first.problem;
-            fixes = [ { replacement = fixed; reading = None } ];
-          })
+  let primary =
+    List.filter
+      (fun (item : problem) ->
+        match item.problem with Syntax_catalog.Lexing.Misplaced_underscore -> false | _ -> true)
+      problems
+  in
+  let chosen =
+    match primary with _ :: _ -> find_leftmost primary | [] -> find_leftmost problems
+  in
+  { value; problem = chosen }
 
 let check_radix text =
   let length = String.length text in
@@ -125,24 +109,20 @@ let check_radix text =
   in
   let stop = locate_digits_end 2 in
   let group = String.sub text 2 (stop - 2) in
-  let cleaned, bad_underscore = clean_underscores group in
+  let bad_underscore = find_bad_underscore group in
   let digits = remove_underscores group in
-  let issues =
+  let problems =
     List.concat
       [
         (if digits = "" && stop = length then
-           [
-             make_issue ~fixable:false
-               (Radix_without_digits { prefix = String.sub text 0 2; radix })
-               0 stop;
-           ]
+           [ make_problem (Radix_without_digits { prefix = String.sub text 0 2; radix }) 0 stop ]
          else []);
         (match bad_underscore with
-        | Some offset when digits <> "" -> [ make_underscore_issue (2 + offset) ]
+        | Some offset when digits <> "" -> [ make_underscore_problem (2 + offset) ]
         | _ -> []);
         (if stop < length then
            [
-             make_issue ~fixable:false
+             make_problem
                (Invalid_radix_digit
                   { digit = String.sub text stop (measure_character text stop); radix })
                stop
@@ -152,7 +132,7 @@ let check_radix text =
       ]
   in
   let value = Token.Integer (if digits = "" then Z.zero else Z.of_string_base base digits) in
-  choose_problem value issues ~fixed:(String.sub text 0 2 ^ cleaned)
+  choose_problem value problems
 
 let check_decimal text =
   let length = String.length text in
@@ -186,37 +166,31 @@ let check_decimal text =
     else None
   in
   let rest = match exponent with Some (_, _, digits) -> compute_end digits | None -> position in
-  let list_underscore_issues (offset, group) =
-    match snd (clean_underscores group) with
-    | Some bad -> [ make_underscore_issue (offset + bad) ]
+  let list_underscore_problems (offset, group) =
+    match find_bad_underscore group with
+    | Some bad -> [ make_underscore_problem (offset + bad) ]
     | None -> []
   in
-  let clean_group (_, group) = fst (clean_underscores group) in
-  let issues =
+  let problems =
     List.concat
       [
-        list_underscore_issues whole;
-        Option.fold ~none:[] ~some:list_underscore_issues fraction;
+        list_underscore_problems whole;
+        Option.fold ~none:[] ~some:list_underscore_problems fraction;
         (match exponent with
         | Some (marker, _, digits) ->
             if remove_underscores (snd digits) = "" then
-              [ make_issue ~fixable:false Exponent_without_digits marker (fst digits) ]
-            else list_underscore_issues digits
+              [ make_problem Exponent_without_digits marker (fst digits) ]
+            else list_underscore_problems digits
         | None -> []);
         (if rest < length then
            [
-             make_issue ~fixable:false
+             make_problem
                (Followed_by_name (String.sub text rest (measure_character text rest)))
                rest
                (rest + measure_character text rest);
            ]
          else []);
       ]
-  in
-  let fixed =
-    clean_group whole
-    ^ Option.fold ~none:"" ~some:(fun fraction -> "." ^ clean_group fraction) fraction
-    ^ Option.fold ~none:"" ~some:(fun (_, sign, digits) -> "e" ^ sign ^ clean_group digits) exponent
   in
   let whole_digits = remove_underscores (snd whole) in
   let value =
@@ -237,6 +211,6 @@ let check_decimal text =
            ~significand:(Z.of_string (whole_digits ^ fraction_digits))
            ~exponent:(Z.sub exponent_value (Z.of_int (String.length fraction_digits))))
   in
-  choose_problem value issues ~fixed
+  choose_problem value problems
 
 let check text = if is_radix_prefix text 0 then check_radix text else check_decimal text

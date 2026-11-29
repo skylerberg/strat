@@ -1,8 +1,3 @@
-let report_unmatched_receiver_mode state env arguments (member : Syntax.name) =
-  Calls.check_arguments_alone state env arguments
-    (State.make_error_type state
-       (No_receiver_overload { at = Written member.id; name = member.text }))
-
 let rec check_call state env ?expected (value : Syntax.expression) (callee : Syntax.expression)
     (arguments : Syntax.argument list) : Types.ty =
   match (callee.kind, State.find_head state callee) with
@@ -189,19 +184,16 @@ and check_callee_cost state env (value : Syntax.expression) (metric : Language.M
 
 and check_method_cost state (value : Syntax.expression) (metric : Language.Metric.t)
     (type_ : Types.ty) (member : Syntax.name) =
-  let overloads =
-    Interface.Elaborator.list_bound_methods (State.read_context state) type_ member.text
-  in
-  match (Interface.Elaborator.find_operand_method overloads, overloads) with
-  | Some { self_type; trait; name; receiver }, _ ->
+  match Interface.Elaborator.list_bound_methods (State.read_context state) type_ member.text with
+  | [ { self_type; trait; name } ] ->
       State.elaborate state value.id
-        (Specification_call (Method_cost { metric; trait; name; receiver; self_type }));
+        (Specification_call (Method_cost { metric; trait; name; self_type }));
       Types.Integer
-  | None, [] ->
+  | [] ->
       State.make_error_type state
         (No_bound_method
            { at = Written member.id; type_ = State.normalize_known state type_; name = member.text })
-  | None, _ ->
+  | _ :: _ :: _ ->
       State.make_error_type state
         (Ambiguous_cost_method
            {
@@ -211,8 +203,8 @@ and check_method_cost state (value : Syntax.expression) (metric : Language.Metri
              metric;
            })
 
-and report_unknown_static_method state ?expected (value : Syntax.expression) type_
-    (member : Syntax.name) (arguments : Syntax.argument list) =
+and report_unknown_static_method state type_ (member : Syntax.name)
+    (arguments : Syntax.argument list) =
   let implements known =
     Option.is_some
       (State.find_evidence state type_
@@ -224,22 +216,12 @@ and report_unknown_static_method state ?expected (value : Syntax.expression) typ
     else if implements From_entries then Some Empty_map
     else None
   in
-  let is_expected =
-    match (Option.map (Conversions.read_expected_head state) expected, type_) with
-    | Some (Types.Named { path = expected; _ }), Types.Named { path; _ } -> Path.equal expected path
-    | _ -> false
-  in
   let error =
     match empty_literal with
     | Some literal ->
         State.make_error_type state
           (New_on_literal_type
-             {
-               at = Written member.id;
-               type_ = State.normalize_known state type_;
-               literal;
-               call = (if is_expected then Some (Written value.id) else None);
-             })
+             { at = Written member.id; type_ = State.normalize_known state type_; literal })
     | None ->
         State.make_error_type state
           (No_method
@@ -247,7 +229,6 @@ and report_unknown_static_method state ?expected (value : Syntax.expression) typ
                at = Written member.id;
                owner = Name_lookup.make_method_owner state type_;
                name = member.text;
-               candidates = [];
              })
   in
   ignore (State.unify state type_ error);
@@ -266,13 +247,11 @@ and check_static_call state env ?expected (value : Syntax.expression) type_ (mem
               traits;
             }))
   in
-  let wanted_mode = Name_lookup.classify_receiver_mode arguments in
-  let wanted = Path.Instance wanted_mode in
   match type_ with
   | Types.Named { path; arguments = type_arguments } when member.case = Upper ->
       Calls.construct state env ?expected ~type_arguments value path (Some member.text) arguments
   | Types.Named _ | Types.Parameter _ -> (
-      match Name_lookup.resolve_member_overloads state type_ member.text with
+      match Name_lookup.resolve_method state type_ member.text with
       | Error traits -> report_ambiguous traits
       | Ok (Hidden hidden) ->
           Calls.check_arguments_alone state env arguments
@@ -286,78 +265,69 @@ and check_static_call state env ?expected (value : Syntax.expression) type_ (mem
                      at = Written member.id;
                      owner = Named_owner parameter.name;
                      name = member.text;
-                     candidates = [];
                    })
           | _ ->
               Calls.check_arguments_alone state env arguments
-                (report_unknown_static_method state ?expected value type_ member arguments))
-      | Ok (Visible overloads) -> (
+                (report_unknown_static_method state type_ member arguments))
+      | Ok (Visible (Trait_method (trait, method_))) ->
+          check_trait_method_through_type state env value type_ trait method_ arguments
+      | Ok (Visible (Type_method method_path | List_method method_path)) -> (
           match
-            (List.assoc_opt Path.Static overloads, arguments, List.assoc_opt wanted overloads)
+            Instantiation.find_function_signature state.signatures state.lookups method_path
           with
-          | Some (Type_overload method_path | List_overload method_path), _, _ -> (
+          | None -> State.raise_bug "the method `%s` has no signature" (Path.show method_path)
+          | Some ({ receiver = None; _ } as signature) -> (
+              let instance =
+                Instantiation.instantiate state ~written:value.id ~declared_on:method_path signature
+              in
+              let type_arguments =
+                match type_ with Types.Named { arguments; _ } -> arguments | _ -> []
+              in
+              ignore
+                (Unify.unify_arguments state.unifier
+                   (List.take (List.length type_arguments) instance.instantiation.type_arguments)
+                   type_arguments);
+              (match (expected, instance.signature.output) with
+              | Some expected, Returns output -> State.unify_as_hint state output expected
+              | _ -> ());
               match
-                Instantiation.find_function_signature state.signatures state.lookups method_path
+                Calls.check_arguments state env Argument_matching.Call value
+                  instance.signature.parameters ~declared:instance.declared.parameters
+                  ~flatten:instance.flatten arguments ~has_receiver:false
               with
-              | Some signature -> (
-                  let instance =
-                    Instantiation.instantiate state ~written:value.id ~declared_on:method_path
-                      signature
+              | Error error -> error
+              | Ok (checked, left_out) ->
+                  Name_lookup.finish_call state env value method_path
+                    (Tables.Function { path = method_path; instantiation = instance.instantiation })
+                    instance checked left_out)
+          | Some { receiver = Some (expected_mode, _); _ } -> (
+              match arguments with
+              | [] | { Syntax.label = Some _; _ } :: _ ->
+                  report_missing_receiver state env value arguments
+              | receiver :: rest ->
+                  let inner =
+                    match receiver.value.kind with
+                    | Mode (_, inner) ->
+                        State.note_mode_keyword state receiver.value inner;
+                        inner
+                    | _ -> receiver.value
                   in
-                  let type_arguments =
-                    match type_ with Types.Named { arguments; _ } -> arguments | _ -> []
+                  let receiver_type = Hooks.check_expression state env inner in
+                  let receiver_head = Conversions.read_actual_head state inner receiver_type in
+                  if inner != receiver.value then State.record state receiver.value receiver_type;
+                  let receiver_as_self =
+                    match Types.find_list_of_array receiver_head with
+                    | Some list when Types.is_well_known List type_ -> list
+                    | _ -> receiver_type
                   in
-                  ignore
-                    (Unify.unify_arguments state.unifier
-                       (List.take (List.length type_arguments) instance.instantiation.type_arguments)
-                       type_arguments);
-                  (match (expected, instance.signature.output) with
-                  | Some expected, Returns output -> State.unify_as_hint state output expected
-                  | _ -> ());
-                  match
-                    Calls.check_arguments state env Argument_matching.Call value
-                      instance.signature.parameters ~declared:instance.declared.parameters
-                      ~flatten:instance.flatten arguments ~has_receiver:false
-                  with
-                  | Error error -> error
-                  | Ok (checked, left_out) ->
-                      Name_lookup.finish_call state env value method_path
-                        (Tables.Function
-                           { path = method_path; instantiation = instance.instantiation })
-                        instance checked left_out)
-              | None -> State.raise_bug "the method `%s` has no signature" (Path.show method_path))
-          | Some (Trait_overload (trait, method_)), _, _
-          | None, _ :: _, Some (Trait_overload (trait, method_)) ->
-              check_trait_method_through_type state env ?expected value type_ trait method_
-                arguments
-          | None, ([] | { Syntax.label = Some _; _ } :: _), _ ->
-              report_missing_receiver state env value arguments
-          | None, receiver :: rest, Some (Type_overload method_path | List_overload method_path) ->
-              let inner =
-                match receiver.value.kind with
-                | Mode (mode, inner) ->
-                    State.note_mode_keyword state receiver.value mode inner;
-                    inner
-                | _ -> receiver.value
-              in
-              let receiver_type = Hooks.check_expression state env inner in
-              let receiver_head = Conversions.read_actual_head state inner receiver_type in
-              if inner != receiver.value then begin
-                State.record state receiver.value receiver_type
-              end;
-              let receiver_as_self =
-                match Types.find_list_of_array receiver_head with
-                | Some list when Types.is_well_known List type_ -> list
-                | _ -> receiver_type
-              in
-              if not (State.unify ~modulo_views:true state receiver_as_self type_) then
-                Failures.report_mismatch state (Written inner.id) ~expected:type_
-                  ~actual:receiver_type;
-              Modes.check_mode state env receiver.value
-                ~recipient:(Catalog.Inference.Named_parameter "self") wanted_mode receiver_type;
-              check_method_with_receiver state env ?expected value ~receiver:receiver.value
-                ~receiver_type method_path rest
-          | None, _ :: _, None -> report_unmatched_receiver_mode state env arguments member))
+                  if not (State.unify ~modulo_views:true state receiver_as_self type_) then
+                    Failures.report_mismatch state (Written inner.id) ~expected:type_
+                      ~actual:receiver_type;
+                  Modes.check_mode state env receiver.value
+                    ~recipient:(Catalog.Inference.Named_parameter "self") expected_mode
+                    receiver_type;
+                  check_method_with_receiver state env ?expected value ~receiver:receiver.value
+                    ~receiver_type method_path rest)))
   | Types.Error _ | Types.Hole -> Calls.check_arguments_alone state env arguments type_
   | _ ->
       Calls.check_arguments_alone state env arguments
@@ -367,12 +337,10 @@ and check_static_call state env ?expected (value : Syntax.expression) type_ (mem
                 at = Written member.id;
                 owner = Type_owner { type_ = State.normalize_known state type_; list = None };
                 name = member.text;
-                candidates = [];
               }))
 
-and check_trait_method_through_type state env ?expected:_ ?trait_arguments
-    (value : Syntax.expression) self_type (trait : Types.trait_reference)
-    (method_ : Types.trait_method) arguments =
+and check_trait_method_through_type state env ?trait_arguments (value : Syntax.expression) self_type
+    (trait : Types.trait_reference) (method_ : Types.trait_method) arguments =
   let trait_generics = Members.list_trait_generics state.lookups trait.trait in
   match trait_arguments with
   | Some written when List.length written <> List.length trait_generics ->
@@ -439,35 +407,18 @@ and report_missing_receiver state env (value : Syntax.expression) arguments =
 
 and check_trait_call_in_full state env (value : Syntax.expression) trait ~trait_arguments
     (member : Syntax.name) arguments =
-  let find_overload receiver =
-    Interface.Definition.find_trait_method state.lookups.interface trait ~name:member.text ~receiver
-  in
-  let wanted : Path.receiver =
-    match (Name_lookup.classify_receiver_mode arguments, arguments) with
-    | Read, { value = receiver; label = None } :: _
-      when Option.is_some (find_overload (Instance Own))
-           && ((not (Places.is_place state.resolved state.tables receiver))
-              || Option.is_none (find_overload (Instance Read))) ->
-        Instance Own
-    | mode, _ -> Instance mode
-  in
-  match
-    match find_overload Static with None -> find_overload wanted | trait_method -> trait_method
-  with
+  match Interface.Definition.find_trait_method state.lookups.interface trait ~name:member.text with
   | Some method_ ->
       check_trait_method_through_type state env ?trait_arguments value
         (Unify.make_fresh_type state.unifier)
         (Instantiation.make_fresh_trait_reference state trait)
         method_ arguments
-  | None when Members.list_trait_methods state.lookups trait member.text <> [] ->
-      report_unmatched_receiver_mode state env arguments member
   | None -> (
       let restated =
         match Interface.Definition.find_trait_interface state.lookups.interface trait with
         | Some interface ->
             List.find_opt
-              (fun (restated : Types.restated_method) ->
-                restated.restated_name = member.text && restated.restated_receiver = wanted)
+              (fun (restated : Types.restated_method) -> restated.restated_name = member.text)
               interface.restated
         | None -> None
       in
@@ -476,7 +427,7 @@ and check_trait_call_in_full state env (value : Syntax.expression) trait ~trait_
             Option.map
               (fun method_ -> (restated.declared_by, method_))
               (Interface.Definition.find_trait_method state.lookups.interface restated.declared_by
-                 ~name:member.text ~receiver:wanted))
+                 ~name:member.text))
       with
       | Some (declared_by, method_) ->
           let self_type = Unify.make_fresh_type state.unifier in
@@ -487,25 +438,18 @@ and check_trait_call_in_full state env (value : Syntax.expression) trait ~trait_
             method_ arguments
       | None ->
           State.make_error_type state
-            (No_method
-               {
-                 at = Written member.id;
-                 owner = Path_owner trait;
-                 name = member.text;
-                 candidates = [];
-               }))
+            (No_method { at = Written member.id; owner = Path_owner trait; name = member.text }))
 
 and check_capability_call state env (value : Syntax.expression) capability (member : Syntax.name)
     arguments =
   match
     Interface.Definition.find_trait_method state.lookups.interface capability ~name:member.text
-      ~receiver:Static
   with
-  | Some method_ -> (
+  | Some _ -> (
       let instance =
         Instantiation.instantiate state ~written:value.id
-          ~declared_on:(Method { owner = capability; name = member.text; receiver = Static })
-          (Members.read_method_signature state.signatures state.lookups capability method_)
+          ~declared_on:(Method { owner = capability; name = member.text })
+          (Members.read_method_signature state.signatures state.lookups capability member.text)
       in
       match
         Calls.check_arguments state env Argument_matching.Call value instance.signature.parameters
@@ -528,13 +472,7 @@ and check_capability_call state env (value : Syntax.expression) capability (memb
   | None ->
       Calls.check_arguments_alone state env arguments
         (State.make_error_type state
-           (No_method
-              {
-                at = Written member.id;
-                owner = Path_owner capability;
-                name = member.text;
-                candidates = [];
-              }))
+           (No_method { at = Written member.id; owner = Path_owner capability; name = member.text }))
 
 and check_method_call state env ?expected (value : Syntax.expression) (base : Syntax.expression)
     (member : Syntax.name) ~type_arguments arguments =
@@ -554,64 +492,35 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
     | Some (Evidence (Derived_for_view _)) -> true
     | Some (Evidence (Impl _ | Bound) | Built_in | Accepted _) | None -> false
   in
-  let has_mode_keyword = List.mem_assoc value.id state.keyword_modes in
+  let keyword_mode = List.assoc_opt value.id state.keyword_modes in
   let lent_mode =
-    if has_mode_keyword then None
+    if Option.is_some keyword_mode then None
     else Places.find_lent_mode state.State.resolved state.State.tables base
-  in
-  let wanted : Path.receiver =
-    match (List.assoc_opt value.id state.keyword_modes, lent_mode) with
-    | Some Mut, _ | None, Some Mut -> Instance Mut
-    | Some Own, _ -> Instance Own
-    | _ -> Instance Read
   in
   let place =
     Places.is_place state.State.resolved state.State.tables base || Option.is_some lent_mode
   in
-  let choose overloads =
-    match List.assoc_opt wanted overloads with
-    | Some method_path -> Some (wanted, method_path)
-    | None when lent_mode = Some Language.Mode.Mut && List.mem_assoc (Path.Instance Read) overloads
-      ->
-        Some (Path.Instance Read, List.assoc (Path.Instance Read) overloads)
-    | None
-      when (not has_mode_keyword)
-           && ((not place)
-              || State.decide_property state Interface.Properties.Plain written_receiver_type
-                 <> Interface.Properties.Fails
-              || not (List.mem_assoc (Path.Instance Mut) overloads)) -> (
-        match List.assoc_opt (Path.Instance Own) overloads with
-        | Some method_path ->
-            if Places.is_place state.State.resolved state.State.tables base then
-              Modes.note_place_without_keyword state env base ~needs:Own;
-            Some (Path.Instance Own, method_path)
-        | None -> None)
-    | None -> None
+  let find_method_receiver : Name_lookup.resolved_method -> Language.Mode.t option = function
+    | Type_method method_path | List_method method_path -> (
+        match Instantiation.find_function_signature state.signatures state.lookups method_path with
+        | Some signature -> Option.map fst signature.receiver
+        | None -> State.raise_bug "the method `%s` has no signature" (Path.show method_path))
+    | Trait_method (_, method_) -> method_.method_receiver
   in
-  let choose_temporary overloads =
-    let chosen =
-      if (not has_mode_keyword) && not place then
-        match List.assoc_opt (Path.Instance Own) overloads with
-        | Some method_path -> Some (Path.Instance Own, method_path)
-        | None -> choose overloads
-      else choose overloads
-    in
-    (match chosen with
-    | Some (Path.Instance Mut, _) -> Modes.mutate state env ~by:Passed_mut base
-    | _ -> ());
-    chosen
-  in
-  let report_wrong_receiver overloads =
+  let report_wrong_receiver ~wanted ~expected =
     State.make_error_type state
-      (Wrong_receiver_overload
-         { at = Written member.id; name = member.text; wanted; overloads = List.map fst overloads })
+      (Wrong_receiver { at = Written member.id; name = member.text; wanted; expected })
   in
-  let report_missing_receiver_mode : 'a. (Path.receiver * 'a) list -> Types.ty =
-   fun overloads ->
-    if (not has_mode_keyword) && place && List.mem_assoc (Path.Instance Mut) overloads then
-      State.make_error_type state
-        (Missing_receiver_mode { receiver = Written base.id; name = member.text })
-    else report_wrong_receiver (List.map (fun (receiver, _) -> (receiver, ())) overloads)
+  let invoke resolved =
+    match resolved with
+    | Name_lookup.Type_method method_path | List_method method_path ->
+        check_method_with_receiver state env ?expected ~type_arguments value ~receiver:base
+          ~receiver_type:written_receiver_type method_path arguments
+    | Trait_method (trait, method_) ->
+        check_trait_method_with_receiver state env value ~receiver:base
+          ~receiver_type:
+            (if is_implemented_by_the_view trait then written_receiver_type else receiver_type)
+          trait method_ ~type_arguments arguments
   in
   match receiver_type with
   | Types.Error _ | Types.Hole ->
@@ -621,27 +530,16 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
         arguments;
       receiver_type
   | _ -> (
-      match Name_lookup.resolve_overloads state receiver_type member.text with
+      match Name_lookup.resolve_method ~dot:true state receiver_type member.text with
       | Ok (Hidden hidden) ->
           Calls.check_arguments_alone state env arguments
             (Members.make_hidden_error state (Written member.id) hidden)
       | Ok Absent -> (
-          match Name_lookup.find_method_of_an_unmet_impl state receiver_type member.text wanted with
+          match Name_lookup.find_method_of_an_unmet_impl state receiver_type member.text with
           | Some (trait, method_) ->
               check_trait_method_with_receiver state env value ~receiver:base ~receiver_type trait
                 method_ ~type_arguments arguments
-          | None when Name_lookup.has_method_without_self state receiver_type member.text ->
-              Calls.check_arguments_alone state env arguments
-                (report_wrong_receiver [ (Path.Static, ()) ])
           | None ->
-              let candidates =
-                match receiver_type with
-                | Types.Named { path; arguments } -> (
-                    match Members.find_fields state.lookups path arguments with
-                    | Some fields -> List.map (fun (field : Types.field) -> field.field_name) fields
-                    | None -> [])
-                | _ -> []
-              in
               Calls.check_arguments_alone state env arguments
                 (State.make_error_type state
                    (No_method
@@ -649,82 +547,53 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
                         at = Written member.id;
                         owner = Name_lookup.make_method_owner state receiver_type;
                         name = member.text;
-                        candidates;
                       })))
-      | Ok (Visible overloads) -> (
-          match
-            choose_temporary
-              (if is_view_receiver then
-                 List.filter
-                   (fun (receiver, overload) ->
-                     match overload with
-                     | Name_lookup.Trait_overload (trait, _) when is_implemented_by_the_view trait
-                       ->
-                         true
-                     | _ -> receiver = Path.Instance Read)
-                   overloads
-               else overloads)
-          with
-          | None when is_view_receiver ->
-              State.make_error_type state
-                (View_receiver
-                   {
-                     at = Written member.id;
-                     name = member.text;
-                     receivers = List.map fst overloads;
-                   })
-          | None -> report_missing_receiver_mode overloads
-          | Some (_, (Type_overload method_path | List_overload method_path)) ->
-              check_method_with_receiver state env ?expected ~type_arguments value ~receiver:base
-                ~receiver_type:written_receiver_type method_path arguments
-          | Some (_, Trait_overload (trait, method_)) ->
-              check_trait_method_with_receiver state env value ~receiver:base
-                ~receiver_type:
-                  (if is_implemented_by_the_view trait then written_receiver_type else receiver_type)
-                trait method_ ~type_arguments arguments)
-      | Error traits ->
-          let find_receiver_mode (trait : Types.trait_reference) : Language.Mode.t option =
-            let modes =
-              List.filter_map
-                (fun (method_ : Types.trait_method) ->
-                  match method_.method_receiver with Instance mode -> Some mode | Static -> None)
-                (Members.list_trait_methods state.lookups trait.trait member.text)
-            in
-            if List.mem Language.Mode.Read modes then Some Read
-            else if List.mem Language.Mode.Own modes then
-              if
-                (not place)
-                || State.decide_property state Interface.Properties.Plain receiver_type
-                   <> Interface.Properties.Fails
-              then Some Read
-              else Some Own
-            else if List.mem Language.Mode.Mut modes && place && Modes.is_mutable state env base
-            then Some Mut
-            else None
+      | Ok (Visible resolved) -> (
+          let method_receiver = find_method_receiver resolved in
+          let view_implements =
+            match resolved with
+            | Trait_method (trait, _) -> is_implemented_by_the_view trait
+            | Type_method _ | List_method _ -> false
           in
+          match method_receiver with
+          | None ->
+              Calls.check_arguments_alone state env arguments
+                (report_wrong_receiver
+                   ~wanted:(Option.value ~default:Language.Mode.Read keyword_mode)
+                   ~expected:None)
+          | Some ((Mut | Own) as receiver) when is_view_receiver && not view_implements ->
+              State.make_error_type state
+                (View_receiver { at = Written member.id; name = member.text; receiver })
+          | Some Read -> (
+              match keyword_mode with
+              | None -> invoke resolved
+              | Some mode -> report_wrong_receiver ~wanted:mode ~expected:(Some Read))
+          | Some Mut -> (
+              match (keyword_mode, lent_mode) with
+              | Some Mut, _ | None, Some Mut ->
+                  Modes.mutate state env ~by:Passed_mut base;
+                  invoke resolved
+              | None, (None | Some (Read | Own)) ->
+                  if place then
+                    State.make_error_type state
+                      (Missing_receiver_mode { receiver = Written base.id; name = member.text })
+                  else report_wrong_receiver ~wanted:Read ~expected:(Some Mut)
+              | Some mode, _ -> report_wrong_receiver ~wanted:mode ~expected:(Some Mut))
+          | Some Own -> (
+              match keyword_mode with
+              | Some Own -> invoke resolved
+              | None ->
+                  if Places.is_place state.State.resolved state.State.tables base then
+                    Modes.note_place_without_keyword state env base ~needs:Own;
+                  invoke resolved
+              | Some mode -> report_wrong_receiver ~wanted:mode ~expected:(Some Own)))
+      | Error _ ->
           State.make_error_type state
             (Ambiguous_method_call
                {
                  at = Written member.id;
-                 call = Written value.id;
                  type_ = State.normalize_known state receiver_type;
                  name = member.text;
-                 receiver = Written base.id;
-                 arguments =
-                   List.map
-                     (fun (argument : Syntax.argument) : Core.origin Catalog.range ->
-                       {
-                         covering =
-                           (match argument.label with
-                           | Some label -> [ Written label.id; Written argument.value.id ]
-                           | None -> [ Written argument.value.id ]);
-                       })
-                     arguments;
-                 traits =
-                   List.filter_map
-                     (fun trait ->
-                       Option.map (fun mode -> (trait, mode)) (find_receiver_mode trait))
-                     traits;
                }))
 
 and check_method_with_receiver state env ?expected ?(type_arguments = [])
@@ -795,7 +664,7 @@ and check_trait_method_with_receiver state env (value : Syntax.expression)
             {
               Tables.expression = receiver;
               core_argument_index = 0;
-              mode = (match method_.method_receiver with Instance mode -> mode | Static -> Read);
+              mode = Option.value ~default:Language.Mode.Read method_.method_receiver;
             }
           in
           State.elaborate state value.id

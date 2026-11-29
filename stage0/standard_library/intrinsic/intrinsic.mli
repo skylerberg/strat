@@ -99,3 +99,9 @@ val may_abort : operation -> bool
 val make_contract_path : operation -> Path.t
 val find_operation : Path.t -> operation option
 val find_contract_operation : Path.t -> operation option
+
+type time = Constant_time | Linear_in of int | Unbounded_time
+type allocations = No_allocations | Unknown_allocations
+type cost = { time : time; allocations : allocations }
+
+val classify_cost : operation -> cost

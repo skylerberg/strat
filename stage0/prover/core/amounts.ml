@@ -263,7 +263,7 @@ let compute_callee_amount ?(method_cost : (Language.Metric.t -> Logic.term) opti
 
 let compute_intrinsic_amount (frame : State.frame) operation (values : State.passed list)
     (counter : Costs.counter) =
-  let cost = Intrinsic_signatures.classify_cost operation in
+  let cost = Intrinsic.classify_cost operation in
   let count amount = { Costs.amount; counted = No_potential } in
   let unknown () =
     Costs.make_counted_charge counter (Counters.declare_unknown_amount frame counter)
@@ -473,7 +473,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
   let holds ty = may_hold_potential frame.environment frame.query ty in
   let includes_created_potential = metric = Time in
   match method_ with
-  | Method { owner = trait; name; receiver } -> (
+  | Method { owner = trait; name } -> (
       if Well_known.is Copyable trait then
         if is_plain frame.environment self_type && not (holds self_type) then
           Some (Costs.least_amount (Metric metric))
@@ -482,7 +482,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
         let reference : Types.trait_reference = { trait; trait_arguments; associated = [] } in
         match Encoding.find_impl frame.environment reference self_type with
         | Some (impl, substitution) -> (
-            let path = Path.Method { owner = impl; name; receiver } in
+            let path = Path.Method { owner = impl; name } in
             match Contracts.read_signature frame.environment path with
             | Some (signature : Types.signature) -> (
                 let impl_generics =
@@ -526,7 +526,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                   if includes_created_potential && not creates_no_potential then None
                   else
                     Option.bind
-                      (Contracts.find_method_contract frame.environment reference name receiver
+                      (Contracts.find_method_contract frame.environment reference name
                          (Impl { impl; substitution }))
                       (fun contract ->
                         List.find_map
@@ -542,7 +542,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                 in
                 match (stated_bound, impl) with
                 | Some bound, _ -> Some bound
-                | None, Derived _
+                | None, Impl { is_derived = true; _ }
                   when signature.receiver = None && signature.parameters = []
                        && not has_own_generics ->
                     find_body_cost frame metric path ~substitution ~self_type
@@ -567,9 +567,9 @@ let make_method_cost (frame : State.frame) (metric : Language.Metric.t) (method_
 
 let compute_method_cost (frame : State.frame) (metric : Language.Metric.t) (callee : Callee.t) =
   match callee.target with
-  | Definition { trait_method = Some { trait; name; receiver; self_type; _ }; _ } ->
+  | Definition { trait_method = Some { trait; name; self_type; _ }; _ } ->
       make_method_cost frame metric
-        (Path.Method { owner = trait.trait; name; receiver })
+        (Path.Method { owner = trait.trait; name })
         ~trait_arguments:trait.trait_arguments self_type
   | Definition _ | Function_value | Intrinsic _ ->
       Facts.raise_unsupported Whole_definition (Metric_of_non_trait_method metric)

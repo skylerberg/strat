@@ -26,35 +26,17 @@ let substitute_trait interface instance (trait : Types.trait_reference) =
 let list_trait_methods interface trait =
   List.map
     (fun (declared : Types.trait_method) ->
-      Path.Method
-        { owner = trait; name = declared.method_name; receiver = declared.method_receiver })
+      Path.Method { owner = trait; name = declared.method_name })
     (Interface.Definition.read_trait_interface interface trait).methods
-
-let make_impl_method trait_interface impl_interface impl (declared : Types.trait_method) =
-  Path.Method
-    {
-      owner = impl;
-      name = declared.method_name;
-      receiver =
-        Option.value
-          (Types.find_implementing_receiver trait_interface impl_interface declared)
-          ~default:declared.method_receiver;
-    }
 
 let find_method_of_evidence (interface : Interface.Lookups.t) ~trait (evidence : Types.evidence)
     (declared : Types.trait_method) =
   Option.map
     (function
       | Interface.Impls.Declaration_for_view ->
-          Path.Method
-            { owner = trait; name = declared.method_name; receiver = declared.method_receiver }
-      | Method_of_impl { impl; _ } ->
-          make_impl_method
-            (Interface.Definition.read_trait_interface interface trait)
-            (Interface.Definition.read_impl_interface interface impl)
-            impl declared)
-    (Interface.Impls.locate_method interface evidence ~name:declared.method_name
-       ~receiver:declared.method_receiver)
+          Path.Method { owner = trait; name = declared.method_name }
+      | Method_of_impl { impl; _ } -> Path.Method { owner = impl; name = declared.method_name })
+    (Interface.Impls.locate_method interface evidence ~name:declared.method_name)
 
 let list_methods_of_evidence (interface : Interface.Lookups.t) ~trait (evidence : Types.evidence) =
   List.filter_map
@@ -254,13 +236,13 @@ let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Core.t
             (list_dictionaries_of_callee interface instance path
                ~bound_by_owner:Types.no_substitution instantiation.type_arguments);
       }
-  | Trait_method { trait; name; receiver; self_type; evidence; instantiation } -> (
+  | Trait_method { trait; name; self_type; evidence; instantiation } -> (
       let evidence =
         Interface.Impls.resolve_evidence interface instance ~self_type ~trait evidence
       in
       let self_type = substitute_type interface instance self_type in
       let trait = substitute_trait interface instance trait in
-      let declaration = Path.Method { owner = trait.trait; name; receiver } in
+      let declaration = Path.Method { owner = trait.trait; name } in
       let type_arguments =
         List.map (substitute_argument interface instance) instantiation.type_arguments
       in
@@ -280,10 +262,10 @@ let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Core.t
                   ~self:self_type trait);
         }
       in
-      match Interface.Impls.locate_method interface evidence ~name ~receiver with
+      match Interface.Impls.locate_method interface evidence ~name with
       | Some Declaration_for_view -> declared (Some declaration)
       | Some (Method_of_impl { impl; substitution }) ->
-          let method_ = Path.Method { owner = impl; name; receiver } in
+          let method_ = Path.Method { owner = impl; name } in
           {
             target = Some method_;
             callee = Some method_;
@@ -300,7 +282,7 @@ let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Core.t
       { target = None; callee = None; dictionaries = lazy [] }
 
 let resolve_node (lookups : lookups) (declaration : Path.t) instance =
-  let find_inheriting_method owner name receiver =
+  let find_inheriting_method owner name =
     let ( let* ) = Option.bind in
     let* trait_interface = Interface.Definition.find_trait_interface lookups.interface owner in
     let* self =
@@ -323,16 +305,15 @@ let resolve_node (lookups : lookups) (declaration : Path.t) instance =
         Interface.Impls.resolve_evidence lookups.interface Types.no_substitution ~self_type:self
           ~trait Bound
       with
-      | Impl { impl; _ } -> Some (Path.Method { owner = impl; name; receiver })
+      | Impl { impl; _ } -> Some (Path.Method { owner = impl; name })
       | Derived_for_view _ | Bound -> None
     in
     match lookups.mir.find_form_origin method_ with
     | Some (Inherited key, _) when Path.equal key.path declaration -> Some method_
-    | Some ((Inherited _ | Written _ | Derived _), _) | None -> None
+    | Some ((Inherited _ | Written _), _) | None -> None
   in
   match declaration with
-  | Method { owner; name; receiver } ->
-      Option.value (find_inheriting_method owner name receiver) ~default:declaration
+  | Method { owner; name } -> Option.value (find_inheriting_method owner name) ~default:declaration
   | _ -> declaration
 
 type higher_order_argument = Dictionary | Function_value of Path.t | Handler
@@ -400,7 +381,9 @@ type assumed_laws = {
 }
 
 let states_laws (interface : Interface.Lookups.t) trait =
-  match interface.find_trait_header trait with Some header -> header.laws <> [] | None -> false
+  match Interface.Definition.find_trait_interface interface trait with
+  | Some trait -> trait.laws <> []
+  | None -> false
 
 let find_assumed_laws (interface : Interface.Lookups.t) ~is_assumed_by_the_callee
     { satisfied; of_type; evidence; is_assumed_by_an_impl } =
@@ -409,8 +392,8 @@ let find_assumed_laws (interface : Interface.Lookups.t) ~is_assumed_by_the_calle
       { impl; trait = satisfied; type_ = of_type; origin = None; is_assumed_by_the_callee })
     (match evidence with
     | Bound -> None
-    | Impl { impl = Derived _ as derived; _ }
-    | Derived_for_view { viewed = Derived _ as derived; _ } ->
+    | Impl { impl = Path.Impl { is_derived = true; _ } as derived; _ }
+    | Derived_for_view { viewed = Path.Impl { is_derived = true; _ } as derived; _ } ->
         Some (derived, true)
     | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } ->
         if states_laws interface satisfied.trait then
@@ -455,13 +438,13 @@ let list_laws_of_generics (interface : Interface.Lookups.t) instance path
 
 let list_laws_assumed_at (interface : Interface.Lookups.t) instance (statement : Tree.statement) =
   (match Walk.find_callee statement with
-    | Some { target = Trait_method { trait; self_type; name; receiver; instantiation; _ }; _ } ->
+    | Some { target = Trait_method { trait; self_type; name; instantiation; _ }; _ } ->
         list_laws_of_bound interface
           ~self_type:(substitute_type interface instance self_type)
           ~is_assumed_by_the_callee:false
           (substitute_trait interface instance trait)
         @ list_laws_of_generics interface instance
-            (Path.Method { owner = trait.trait; name; receiver })
+            (Path.Method { owner = trait.trait; name })
             instantiation
     | Some { target = Function { path; instantiation }; _ } ->
         list_laws_of_generics interface instance path instantiation
@@ -615,8 +598,8 @@ let is_abort_site (lookups : lookups) instance (statement : Tree.statement) =
           | called_type ->
               Compiler_bug.raise_bug ~stage:"MIR" "a call through a value of type `%s`"
                 (Types.show called_type))
-      | Some { target = Trait_method { trait; name; receiver; _ } as target; _ } -> (
-          let declaration = Path.Method { owner = trait.trait; name; receiver } in
+      | Some { target = Trait_method { trait; name; _ } as target; _ } -> (
+          let declaration = Path.Method { owner = trait.trait; name } in
           match (resolve_callee lookups.interface instance target).target with
           | Some resolved when not (Path.equal resolved declaration) -> false
           | Some _ | None -> not (states_no_allocation declaration))
@@ -856,16 +839,19 @@ let list_law_proofs (lookups : lookups) package (trait : Types.trait_reference)
     match (left, right) with Type left, Type right -> Types.equal left right | _ -> left = right
   in
   let named_laws =
-    match (Interface.Impls.find_head for_type, lookups.interface.find_trait_header trait.trait) with
-    | Some type_head, Some header ->
+    match
+      ( Interface.Impls.find_head for_type,
+        Interface.Definition.find_trait_interface lookups.interface trait.trait )
+    with
+    | Some type_head, Some declared ->
         List.concat_map
-          (fun law ->
-            lookups.interface.names.list_law_proofs package { trait = trait.trait; law; type_head })
-          header.laws
+          (fun (law, _) ->
+            lookups.interface.list_law_proofs package { trait = trait.trait; law; type_head })
+          declared.laws
     | _ -> []
   in
   List.filter_map
-    (fun (key : Resolve.Names.key) ->
+    (fun (key : Path.key) ->
       match Interface.Definition.find_interface lookups.interface key.path with
       | Some (Interface.Environment.Law_proof_interface proven) -> (
           let variables =
@@ -902,7 +888,7 @@ let find_proven_impl (lookups : lookups) path =
         (Interface.Definition.find_impl_interface lookups.interface path)
 
 let list_trait_laws (lookups : lookups) trait =
-  match lookups.interface.names.find_key trait with
+  match lookups.interface.find_key trait with
   | Some key -> (lookups.mir.read_contract_part key).laws
   | None -> []
 
@@ -920,7 +906,7 @@ let find_proven_law_formulas (lookups : lookups) path =
 
 let list_law_dependencies (lookups : lookups) (path : Path.t) =
   match (path, find_proven_law_formulas lookups path) with
-  | Derived _, _ | _, None -> []
+  | Path.Impl { is_derived = true; _ }, _ | _, None -> []
   | _, Some (substitution, formulas) ->
       List.concat_map (list_formula_dependencies lookups substitution) formulas
 
@@ -964,14 +950,14 @@ let list_laws_assumed_by_proof (lookups : lookups) path =
 
 let list_assumed_laws (lookups : lookups) path =
   match path with
-  | Path.Derived _ -> list_laws_of_fields lookups.interface path
+  | Path.Impl { is_derived = true; _ } -> list_laws_of_fields lookups.interface path
   | _ -> list_laws_assumed_by_proof lookups path
 
 let list_own_law_proofs (lookups : lookups) path =
   match Interface.Definition.find_impl_interface lookups.interface path with
   | Some impl ->
       List.map
-        (fun (_, (key : Resolve.Names.key), _) -> key.path)
+        (fun (_, (key : Path.key), _) -> key.path)
         (list_law_proofs lookups (Path.locate_package path) impl.implements impl.for_type)
   | None -> []
 

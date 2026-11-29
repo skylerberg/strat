@@ -1,5 +1,6 @@
 val find :
   Interface.Lookups.t ->
+  elaboration:Interface.Lookups.elaboration ->
   Resolve.Names.key ->
   definition:Syntax.definition ->
   resolved:Resolve.resolved ->

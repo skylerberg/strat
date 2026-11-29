@@ -183,7 +183,6 @@ type selection = {
   missing : (Path.package * Registry.Version.t * string) list;
   failed : string list;
   lock_problems : problem list;
-  lock_fix : string option;
 }
 
 let select_packages (files : files) (project_layout : layout) =
@@ -232,7 +231,6 @@ let select_packages (files : files) (project_layout : layout) =
   in
   let missing = List.sort_uniq compare !missing in
   let is_build_fetched = missing = [] in
-  let lock_fix = ref None in
   if is_build_fetched then begin
     List.iter (fun problem -> lock_problem (Selection problem)) selection_problems;
     List.iter
@@ -259,19 +257,11 @@ let select_packages (files : files) (project_layout : layout) =
         in
         let text = Registry.Lock.print current in
         if current = [] && written_text = None then ()
-        else if written_text <> Some text then begin
-          lock_fix := Some text;
+        else if written_text <> Some text then
           lock_problem (Stale_lock (Registry.Selection.list_differences ~written ~current))
-        end
     | _ -> ()
   end;
-  {
-    selected;
-    missing;
-    failed = List.sort_uniq compare !failed;
-    lock_problems = List.rev !problems;
-    lock_fix = !lock_fix;
-  }
+  { selected; missing; failed = List.sort_uniq compare !failed; lock_problems = List.rev !problems }
 
 type place = { root : root; directory : string; manifest : Manifest.package }
 

@@ -8,5 +8,3 @@ val of_specification : entry_locals:Core.local list -> Core.expression -> Tree.f
 
 val of_law_statement :
   entry_locals:Core.local list -> origin:Core.origin -> Core.block -> Tree.formula
-
-val list_names : Core.expression -> (Core.local * Core.origin) list

@@ -1,12 +1,11 @@
 let resolve_trait_method (context : Definitions.context) substitution
-    ~(trait : Types.trait_reference) ~name ~receiver ~self_type
-    ~(instantiation : Types.instantiation) ~(evidence : Types.evidence) :
-    Path.t * Ground.instantiation =
+    ~(trait : Types.trait_reference) ~name ~self_type ~(instantiation : Types.instantiation)
+    ~(evidence : Types.evidence) : Path.t * Ground.instantiation =
   match
     Interface.Impls.locate_method context.lookups.interface
       (Interface.Impls.resolve_evidence context.lookups.interface substitution ~self_type ~trait
          evidence)
-      ~name ~receiver
+      ~name
   with
   | Some Declaration_for_view ->
       let own = Monomorphic.ground_instantiation context.monomorphic substitution instantiation in
@@ -16,7 +15,7 @@ let resolve_trait_method (context : Definitions.context) substitution
              (Monomorphic.ground_argument context.monomorphic substitution)
              trait.trait_arguments
       in
-      ( Path.Method { owner = trait.trait; name; receiver },
+      ( Path.Method { owner = trait.trait; name },
         { own with type_arguments = of_trait @ own.type_arguments } )
   | Some (Method_of_impl { impl; substitution = arguments }) ->
       let impl_arguments =
@@ -30,7 +29,7 @@ let resolve_trait_method (context : Definitions.context) substitution
           (Definitions.read_impl_interface context impl).impl_generics
       in
       let own = Monomorphic.ground_instantiation context.monomorphic substitution instantiation in
-      ( Path.Method { owner = impl; name; receiver },
+      ( Path.Method { owner = impl; name },
         { own with type_arguments = impl_arguments @ own.type_arguments } )
   | None ->
       Definitions.raise_bug "no impl of %s for %s" (Types.show_trait trait)
@@ -63,8 +62,7 @@ let lookup_capability_method (context : Definitions.context) capability name =
   | None -> Definitions.raise_bug "%s has no method %s" (Path.show capability) name
   | Some slot -> (
       let signature =
-        Interface.Definition.read_method_signature context.lookups.interface ~owner:capability
-          (List.nth methods slot)
+        Interface.Definition.read_method_signature context.lookups.interface ~owner:capability ~name
       in
       match signature.output with
       | Returns _ -> (slot, signature)

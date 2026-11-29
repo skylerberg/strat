@@ -167,10 +167,10 @@ let describe : Problem.t -> string = function
   | Manifest problem -> describe_manifest_problem problem
   | Lock problem -> describe_lock_problem problem
   | Selection problem -> describe_selection_problem problem
+  | Stale_lock [] -> "This is not the lock file the manifests give."
   | Stale_lock differences ->
-      Printf.sprintf "This is not the lock file the manifests give. %sRun `truss check --fix`."
-        (String.concat ""
-           (List.map (fun difference -> describe_difference difference ^ " ") differences))
+      "This is not the lock file the manifests give. "
+      ^ String.concat " " (List.map describe_difference differences)
   | Registry_toolchain { name; version; truss; toolchain } ->
       Printf.sprintf "`%s` %s is written for Truss %s, and this toolchain is Truss %s." (show name)
         (show_version version) truss toolchain

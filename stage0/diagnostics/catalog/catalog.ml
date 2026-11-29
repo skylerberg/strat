@@ -1,10 +1,5 @@
 type 'node range = 'node Description.range = { covering : 'node list }
 
-type 'node siblings = 'node Description.siblings =
-  | Next of 'node range
-  | Previous of 'node range
-  | Alone of { clause : 'node; is_only_clause : bool }
-
 type 'node location = 'node Description.location =
   | At of 'node
   | Over of 'node range
@@ -15,25 +10,6 @@ type 'node piece = 'node Description.piece =
   | Text of string
   | Quote of 'node
   | Quote_over of 'node range
-  | Substituted of {
-      clause : 'node;
-      replacements : ('node * string) list;
-      type_names : (string * string) list;
-    }
-
-type 'node boundary = 'node Description.boundary = Start of 'node | Stop of 'node
-
-type 'node edit = 'node Description.edit =
-  | Replace of 'node * 'node piece list
-  | Insert_before of 'node * 'node piece list
-  | Insert_after of 'node * 'node piece list
-  | Delete of 'node boundary * 'node boundary
-  | Remove_entry of { entry : 'node range; siblings : 'node siblings }
-  | Remove_lines of 'node range
-  | Add_lines_after of 'node * 'node piece list list
-  | Add_line_before of 'node * 'node piece list
-
-type 'node fix = 'node Description.fix = { title : 'node piece list; edits : 'node edit list }
 
 type 'node t = 'node Description.t = {
   code : Diagnostic.Code.t;
@@ -41,27 +17,14 @@ type 'node t = 'node Description.t = {
   location : 'node location;
   message : 'node piece list;
   notes : ('node location * 'node piece list) list;
-  fixes : 'node fix list;
 }
 
 type node = Nodes.node =
-  | Node of Core.origin
+  | Node of Source.origin
   | Definition
-  | In_definition of Path.key * Core.origin
+  | In_definition of Path.key * Source.origin
 
 type description = node t
-
-let read_entry_siblings (entries : Core.origin range list) index : Core.origin siblings =
-  match (index, entries) with
-  | 0, _ :: next :: _ -> Next next
-  | 0, ([] | [ _ ]) ->
-      Compiler_bug.raise_bug ~stage:"Catalog" "the siblings of the only entry of a list"
-  | _, _ -> Previous (List.nth entries (index - 1))
-
-let cover_names names =
-  { covering = List.map (fun (name : Syntax.name) : Core.origin -> Written name.id) names }
-
-let cover_path (path : Syntax.path) = cover_names (path.modules @ [ path.last ])
 
 type diagnostic =
   | Usage of Usage.t
@@ -92,7 +55,6 @@ type reported = Diagnostic.reported
 let make_reported (_ : diagnostic) = Diagnostic.reported_elsewhere
 let reported_elsewhere = Diagnostic.reported_elsewhere
 
-module Code = Code
 module Codegen = Codegen
 module Codegen_description = Codegen_description
 module Usage = Usage

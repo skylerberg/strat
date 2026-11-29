@@ -316,16 +316,6 @@ let find_dependencies_table text =
 let find_dependency_entry (table : table) package =
   List.find_opt (fun (entry : entry) -> parse_name entry.key = Some package) table.entries
 
-let remove_dependency text package =
-  match
-    Option.bind (find_dependencies_table text) (fun table -> find_dependency_entry table package)
-  with
-  | None -> text
-  | Some entry ->
-      String.split_on_char '\n' text
-      |> List.filteri (fun index _ -> index + 1 < entry.line || index + 1 > entry.last_line)
-      |> String.concat "\n"
-
 let add_dependency text (package : Path.package) =
   let name = Path.show_package package in
   let entry =

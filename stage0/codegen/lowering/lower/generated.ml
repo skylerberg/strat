@@ -35,7 +35,7 @@ let read_impl_capability context impl =
 
 let build_entry context (item : Lowered.Item.t) (impl_method : Lowered.Item.impl_method) :
     Emit_c.fragment =
-  let { Lowered.Item.impl; name; receiver; type_arguments } = impl_method in
+  let { Lowered.Item.impl; name; type_arguments } = impl_method in
   let path = Lowered.Item.make_method_path impl_method in
   let interface, capability, captured = read_impl_capability context impl in
   let _, capability_signature = Targets.lookup_capability_method context capability name in
@@ -64,7 +64,9 @@ let build_entry context (item : Lowered.Item.t) (impl_method : Lowered.Item.impl
     List.mapi
       (fun position capability -> (capability, load_outer_evidence builder ~evidence position))
       captured;
-  let self_mode : Language.Mode.t = match receiver with Instance mode -> mode | Static -> Read in
+  let self_mode : Language.Mode.t =
+    match method_signature.receiver with Some (mode, _) -> mode | None -> Read
+  in
   let result_ty =
     Monomorphic.ground context.monomorphic Types.no_substitution
       (Types.extract_result_type capability_signature.output)
@@ -114,7 +116,7 @@ let build_locked_entry context (item : Lowered.Item.t) ~capability ~name : Emit_
   Emit_c.Ir_builder.emit builder
     (Assign (mutex, Convert (Copy (Lowered.make_local_place address), Integer UInt64)));
   let call_tasks method_ =
-    let { Well_known.owner; name; _ } = Well_known.locate_method method_ in
+    let { Well_known.owner; name } = Well_known.locate_method method_ in
     let tasks_capability = Well_known.make_path owner in
     let slot, signature = Targets.lookup_capability_method context tasks_capability name in
     Emit_c.Ir_builder.emit builder
@@ -169,7 +171,7 @@ let build_locked_table (context : Definitions.context) (item : Lowered.Item.t) ~
             fst
               (Targets.make_entry_signature context
                  (Interface.Definition.read_method_signature context.lookups.interface
-                    ~owner:capability trait_method)) ))
+                    ~owner:capability ~name:trait_method.method_name)) ))
         interface.methods;
   }
 
@@ -179,18 +181,13 @@ let build_impl_table context (item : Lowered.Item.t) ~impl ~type_arguments : Low
   let entries =
     List.map
       (fun (trait_method : Types.trait_method) ->
-        let receiver =
-          match Types.find_implementing_receiver capability_interface interface trait_method with
-          | Some receiver -> receiver
-          | None ->
-              Definitions.raise_bug "%s does not write %s" (Path.show impl) trait_method.method_name
-        in
-        ( Lowered.Item.Generated
-            (Entry { impl; name = trait_method.method_name; receiver; type_arguments }),
+        if not (List.mem trait_method.method_name interface.impl_methods) then
+          Definitions.raise_bug "%s does not write %s" (Path.show impl) trait_method.method_name;
+        ( Lowered.Item.Generated (Entry { impl; name = trait_method.method_name; type_arguments }),
           fst
             (Targets.make_entry_signature context
                (Interface.Definition.read_method_signature context.lookups.interface
-                  ~owner:capability trait_method)) ))
+                  ~owner:capability ~name:trait_method.method_name)) ))
       capability_interface.methods
   in
   { table_item = item; capability; entries }
