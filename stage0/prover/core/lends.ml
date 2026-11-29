@@ -32,12 +32,13 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
       in
       (store, read_ev.term)
   | Definition ({ contract = Some contract; _ } as definition), _ when mode = Language.Mode.Mut ->
+      if not ctx.is_ghost then Capabilities.check_ruled_out_call vc env location callee;
       Calls.register_trait_laws vc definition;
       let store = Calls.check_argument_invariants vc runner store ~location values in
       let entries = Calls.entries_of values in
       Calls.eval_contract_requirements vc runner ~location ~callee_path:definition.path
         ~evaluating_requires:[] ~spec_binders:[]
-        ~filter_capability:(fun _ -> false)
+        ~filter_capability:(Capabilities.requires_conditional_check env ~is_spec:false callee.uses)
         definition contract entries;
       let store, pending_lend, written =
         Calls.havoc_mut vc ctx store values
@@ -132,7 +133,7 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
                ~predicate:Spec.holds_at_lend_end ());
           let store = Places.finalize_write vc store pending_end in
           Calls.spend_contract_call vc ctx store callee passed_args ~origin ~definition ~contract
-            ~entries ~exits ~changed:exits ~result:lent_term ~result_type:declared_part_type
+            ~entries ~changed:exits ~result:lent_term ~result_type:declared_part_type
             ~final:(Some final_val) ~is_recursive)
 
 let finish_lends vc (ctx : Places.context) (store : Store.t) (lends : Store.active_lend list) =

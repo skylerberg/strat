@@ -77,7 +77,6 @@ val spend_contract_call :
   definition:Callee.definition ->
   contract:Contracts.contract ->
   entries:(int * Logic.term) list ->
-  exits:(int * Logic.term) list ->
   changed:(int * Logic.term) list ->
   result:Logic.term ->
   result_type:Types.ty ->

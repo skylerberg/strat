@@ -52,7 +52,6 @@ val make_callback_base :
 val assume_formulas : Vc.builder -> Spec.context -> Mir.formula list -> unit
 
 val assert_formulas :
-  ?assume:bool ->
   Vc.builder ->
   Spec.context ->
   make_check:(Mir.formula -> Logic.term -> Vc.check) ->
@@ -107,3 +106,39 @@ val check_callback_param_subtyping :
 
 val check_escaping_callback :
   Vc.builder -> Places.context -> Store.t -> term:Logic.term -> fn_ty:Types.ty -> unit
+
+val verify_function_ref :
+  Vc.builder ->
+  Places.context ->
+  path:Path.t ->
+  instantiation:Types.instantiation ->
+  fn_ty:Types.ty ->
+  fn_val:Logic.term ->
+  cb_opt:expected option ->
+  check_escaping:bool ->
+  origin:Core.origin ->
+  unit
+
+val lower_function_value_assign :
+  Vc.builder ->
+  Places.context ->
+  Store.t ->
+  target:Mir.place ->
+  path:Path.t ->
+  instantiation:Types.instantiation ->
+  is_argument:bool ->
+  rvalue:Mir.rvalue ->
+  origin:Core.origin ->
+  Places.outcome
+
+val apply_indirect :
+  Vc.builder ->
+  Places.context ->
+  Store.t ->
+  callee_term:Logic.term ->
+  fn_ty:Types.ty ->
+  values:Store.passed_arg list ->
+  origin:Core.origin ->
+  result_type:Types.ty ->
+  declared_result_type:Types.ty ->
+  Store.t * Logic.term

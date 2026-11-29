@@ -193,14 +193,14 @@ let find_compiler_given_result (callee_trait : Callee.trait_method) operands =
   | _ -> None
 
 let spend_contract_call vc (ctx : Places.context) store callee values ~origin ~definition ~contract
-    ~entries ~exits ~changed ~result ~result_type ~final ~is_recursive =
+    ~entries ~changed ~result ~result_type ~final ~is_recursive =
   match ctx.charges with
   | Some tracker when not ctx.is_ghost ->
       let eval_clause clauses formula =
         let spec_ctx =
           Spec.bind_clauses ctx.runner clauses
             ~substitution:(definition.Callee.substitution_of clauses)
-            ~entries ~exits ~result:(Some result) ?final_result:final ()
+            ~entries ~exits:entries ~result:(Some result) ?final_result:final ()
         in
         let ev = Spec.eval spec_ctx formula in
         Vc.emit_notes vc ev.notes;
@@ -392,7 +392,7 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         let after_store = Places.finalize_write vc after_store pending_havoc in
         let after_store =
           spend_contract_call vc ctx after_store callee values ~origin ~definition ~contract
-            ~entries ~exits ~changed:written ~result:result_term ~result_type:declared_result_type
+            ~entries ~changed:written ~result:result_term ~result_type:declared_result_type
             ~final:None ~is_recursive
         in
         (after_store, returned)

@@ -191,7 +191,7 @@ let generalize_spec_lambda ~lower_statements vc (ctx : Places.context) (enclosin
             is_ghost = true;
             bound_vars = param_syms @ ctx.bound_vars;
             charges = None;
-            termination = None;
+            termination = ctx.termination;
             infos = lambda_body.locals;
             provided_mut = [];
             path = [];
@@ -358,7 +358,7 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
         is_ghost = false;
         spec = None;
         charges = Some lam_tracker;
-        termination = None;
+        termination = ctx.termination;
         infos = lambda_body.locals;
         provided_mut = [];
         path = [];
@@ -452,8 +452,8 @@ let verify_callback_arguments ~lower_statements vc (ctx : Places.context) (store
           verify_lambda ~lower_statements vc ctx store ~body_index:body ~captures ~lam_ty:type_
             ~lam_term:arg.term ~cb_opt ~lam_origin:origin
       | Some (Named_function { path; instantiation; type_ }) ->
-          Function_values.verify_function_ref vc ctx ~path ~instantiation ~fn_ty:type_
-            ~fn_val:arg.term ~cb_opt ~check_escaping:true ~origin
+          Callbacks.verify_function_ref vc ctx ~path ~instantiation ~fn_ty:type_ ~fn_val:arg.term
+            ~cb_opt ~check_escaping:true ~origin
       | Some (Callback_parameter { name = arg_name; contract = arg_cb; inherited })
         when Option.is_some cb_opt || arg_cb.requires <> [] -> (
           match arg.type_ with

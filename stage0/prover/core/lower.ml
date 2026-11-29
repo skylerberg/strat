@@ -296,8 +296,8 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
         ~is_argument ~origin:statement.origin
   | Basic (Assign { target; value = Function_value { path; instantiation; is_argument } as rvalue })
     ->
-      Function_values.lower_assign vc ctx store ~target ~path ~instantiation ~is_argument ~rvalue
-        ~origin:statement.origin
+      Callbacks.lower_function_value_assign vc ctx store ~target ~path ~instantiation ~is_argument
+        ~rvalue ~origin:statement.origin
   | Basic (Assign { target; value }) ->
       let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
       let store, term = Rvalues.lower vc ctx store value ~origin:statement.origin ~result_type in
@@ -339,7 +339,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
             let fn_ty =
               Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type callee_op)
             in
-            Function_values.lower_indirect_call vc ctx store ~callee_term ~fn_ty ~values:passed_args
+            Callbacks.apply_indirect vc ctx store ~callee_term ~fn_ty ~values:passed_args
               ~origin:statement.origin ~result_type ~declared_result_type
         | _ ->
             Calls.apply vc ctx ~is_recursive ~arg_origins store ~origin:statement.origin
