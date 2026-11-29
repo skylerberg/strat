@@ -1615,16 +1615,16 @@ let remove_file store ~id = Sql.run store.sql "DELETE FROM main.file WHERE id = 
 
 type import_check_file = { id : int; key : string; hides_unused : bool }
 
-let list_import_check_files store ~parse_stage ~files =
+let list_import_check_files store ~files =
   match List.sort_uniq Int.compare files with
   | [] -> []
   | files ->
       Sql.list_rows store.sql
         "SELECT f.id, f.key, EXISTS (SELECT 1 FROM main.definition d CROSS JOIN main.resolved r ON \
          r.definition = d.id WHERE d.file = f.id AND r.state != 0) OR EXISTS (SELECT 1 FROM \
-         main.diagnostic d WHERE d.stage = ?2 AND d.unit = f.id) FROM json_each(?1) ids CROSS JOIN \
-         main.file f ON f.id = ids.value"
-        [ Text (encode_integers files); Integer parse_stage ]
+         main.has_syntax_error s WHERE s.file = f.id AND s.value != 0) FROM json_each(?1) ids \
+         CROSS JOIN main.file f ON f.id = ids.value"
+        [ Text (encode_integers files) ]
         (fun row ->
           {
             id = Sql.read_integer row 0;

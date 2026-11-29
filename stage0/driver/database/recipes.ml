@@ -48,15 +48,16 @@ let replace_builtin_entries database =
 
 let run_parse (database : Tracker.t) id =
   let file, text = read_file database id in
-  let tree, is_diagnosed_otherwise =
+  let (tree, has_syntax_error), is_diagnosed_otherwise =
     Tracker.record_reported database Parse id (fun recorder ->
         recorder.note Reads (Lookup Source) id "";
         let tree, diagnostics = parse file text in
         List.iter
           (fun diagnostic -> recorder.report (On_file (file, Renderer.Syntax diagnostic)))
           diagnostics;
-        tree)
+        (tree, diagnostics <> []))
   in
+  ignore (Tracker.write database Facts.has_syntax_error ~id (Some (Value has_syntax_error)));
   let is_named_otherwise =
     replace_entries database ~source:id file.module_ ~file_name:file.name
       (Resolve.Namespace.list_entries tree)
@@ -169,7 +170,7 @@ let drain_check_imports (database : Tracker.t) ?on_bug ids =
     List.iter
       (fun (row : Store.import_check_file) ->
         Hashtbl.replace file_rows row.id (Declarations.decode_file row.key, row.hides_unused))
-      (Store.list_import_check_files database.store ~parse_stage:(Kind.rank_stage Parse) ~files:ids);
+      (Store.list_import_check_files database.store ~files:ids);
     let imports_by_file = Hashtbl.create (List.length ids) in
     List.iter
       (fun (file_id, import) ->
@@ -251,6 +252,7 @@ let drain_check_imports (database : Tracker.t) ?on_bug ids =
              | Some row -> row
              | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
            in
+           recorder.note Reads (Fact Has_syntax_error) id "";
            recorder.note Reads (Selection Unresolved) id "";
            recorder.note Reads (Selection Import_references) id "";
            let used = if hides_unused then None else Some (Hashtbl.find_all used_by_file id) in

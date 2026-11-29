@@ -151,9 +151,10 @@ of the groups whose columns changed.
 | `verdict` | The editor's proof states, and an agent that asks which obligations are not proven |
 | `solver_run` | The definition's own Decide unit when it runs again |
 
-### Facts of a dependency and an item
+### Facts of a file, a dependency, and an item
 
 ```sql
+has_syntax_error (file, state, value)
 grant          (dependency, state, capabilities, unknown)
 item           (id, definition, key)
 lowered        (item, state, code, is_evaluated, sites)
@@ -163,6 +164,10 @@ test_run       (item, state, compiler_fingerprint, microseconds)
 unit           (item, profile, state, text_hash)
 unit_text      (item, profile, state, text)
 ```
+
+`has_syntax_error` holds when Parse reports a syntax error in the file. Check
+imports reads it, because a syntax error can drop the code that uses an
+import, and so reports no unused import in such a file.
 
 A build lists its linked items by `lowered.is_evaluated` and `lowered.sites`,
 and reads the `code` of none of them. `unit.text_hash` is the hash of the text
@@ -245,12 +250,12 @@ The orchestrator runs the stages in this order. Each row is one recipe.
 
 | Stage | Unit | Pass | Input | Rows written |
 |---|---|---|---|---|
-| Parse | File | `Parser.parse_source` | The file's text | `entry`, parse diagnostics |
+| Parse | File | `Parser.parse_source` | The file's text | `entry`, `has_syntax_error`, parse diagnostics |
 | Declare | Module | `Resolve.Namespace.declare`; then `Derive.expand`, which expands each `derives` entry into an impl or rejects it; then `Resolve.Namespace.add_definitions`, which declares the derived impls | The parsed files of the module; lookups of entries, modules, and dependencies | `definition`, `syntax`, `import`, `impl`, with a row for each derived impl; a diagnostic on the type for each rejected `derives` entry; `roots` edges to the items that run its tests and its package's `main` |
 | Synthesize | Impl | The trait's methods that the impl does not write | Name lookups | A `definition` row for each method the impl inherits |
 | Resolve | Definition | `Resolve.resolve`, `Resolve.make_trait_header` | The definition's tree; name lookups | A `resolved` row for each section, `trait_header` for traits, `references` edges |
 | Resolve grants | Dependency | `Interface.Grants.resolve_grant` | The capabilities the manifest grants; name lookups | `grant` |
-| Check imports | File | `Resolve.list_file_diagnostics` | The file's `import` rows; the imports that a `references` edge names; whether a `resolved` row of the file holds no value, or Parse reported a syntax error in the file, either of which hides unused imports; lookups of the imported modules and of the entries of the file's module | Diagnostics |
+| Check imports | File | `Resolve.list_file_diagnostics` | The file's `import` rows; the imports that a `references` edge names; whether a `resolved` row of the file holds no value, or the file's `has_syntax_error` holds, either of which hides unused imports; lookups of the imported modules and of the entries of the file's module | Diagnostics |
 | Evaluate constants | Constant | `Interface.Constants.evaluate_constant`, which evaluates a value that calls no function from its tree | The trees and resolved names of the constants it names and of the types it builds, whose field defaults it reads | `constant_value`: the value, or that it calls a function or has no value |
 | Elaborate headers | Trait, impl, or capability | `Interface.Elaborator.elaborate_header` | The tree and resolved names; trait headers, constant values, grants | `header` |
 | Elaborate | Definition | `Interface.Elaborator.elaborate_definition` | The tree and resolved names; headers | `interface` |

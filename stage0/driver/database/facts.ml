@@ -125,6 +125,12 @@ let decode_boolean : Store.cell -> bool = function
   | Blob _ | Text _ | Null ->
       Compiler_bug.raise_bug ~stage:"Database" "a column that holds a boolean holds none"
 
+let has_syntax_error : bool Tracker.fact =
+  Tracker.make_fact ~stage:Parse ~table:"has_syntax_error" ~id_column:"file" ~fixed:[]
+    ~groups:[ (Has_syntax_error, [ "value" ]) ]
+    ~encode:(fun value -> [ Integer (Bool.to_int value) ])
+    ~decode:(fun cells -> decode_boolean cells.(0))
+
 type checked_body = { checked : Infer.checked; mir : Mir.body_part }
 
 let decode_checked_body offset cells : Infer.checked =

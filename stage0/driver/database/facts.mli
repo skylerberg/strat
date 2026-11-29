@@ -1,3 +1,4 @@
+val has_syntax_error : bool Tracker.fact
 val resolved : Resolve.section -> Resolve.resolved Tracker.fact
 val grant : Interface.Environment.grant Tracker.fact
 val trait_header : Resolve.trait_header Tracker.fact

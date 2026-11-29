@@ -85,6 +85,7 @@ let make_ranker values =
 let rank_stage = make_ranker stages
 
 type fact =
+  | Has_syntax_error
   | Resolved of Resolve.section
   | Grant
   | Trait_header
@@ -117,6 +118,7 @@ type fact =
 
 let facts =
   [
+    Has_syntax_error;
     Resolved Interface;
     Resolved Contract;
     Resolved Body;
@@ -261,6 +263,7 @@ let show_stage = function
   | Decide -> "verdicts"
 
 let show_fact = function
+  | Has_syntax_error -> "syntax errors of the file"
   | Resolved Interface -> "resolved names of the interface"
   | Resolved Contract -> "resolved names of the contract"
   | Resolved Body -> "resolved names of the body"
@@ -316,18 +319,19 @@ let is_signature = function
   | Header | Trait_header | Constant_value | Interface | Elaboration | Type_facts | Signature_check
   | Checked_interface | Contract | Contract_mir ->
       true
-  | Resolved _ | Grant | Body_form | Ownership_modes | Body_mir | Callees | Size_changes
-  | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort | Ownership
-  | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ->
+  | Has_syntax_error | Resolved _ | Grant | Body_form | Ownership_modes | Body_mir | Callees
+  | Size_changes | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort
+  | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ->
       false
 
 let list_read_targets = function
   | Interface -> [ Interface; Checked_interface ]
   | Signature_check -> [ Checked_interface ]
-  | ( Resolved _ | Grant | Trait_header | Constant_value | Header | Elaboration | Type_facts
-    | Checked_interface | Contract | Body_form | Ownership_modes | Body_mir | Contract_mir | Callees
-    | Size_changes | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort
-    | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ) as fact ->
+  | ( Has_syntax_error | Resolved _ | Grant | Trait_header | Constant_value | Header | Elaboration
+    | Type_facts | Checked_interface | Contract | Body_form | Ownership_modes | Body_mir
+    | Contract_mir | Callees | Size_changes | Recursion_group | Proof_group | Termination
+    | Aborts_outside_group | May_abort | Ownership | Proof | Lowered | Test_key | Evaluation
+    | Test_run | Unit _ ) as fact ->
       [ fact ]
 
 let lookups_of_definition = [ Imports; Declaration; Tree; Text; Place; Container; Contained ]

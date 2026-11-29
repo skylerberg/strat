@@ -294,7 +294,7 @@ val remove_file : t -> id:int -> unit
 
 type import_check_file = { id : int; key : string; hides_unused : bool }
 
-val list_import_check_files : t -> parse_stage:int -> files:int list -> import_check_file list
+val list_import_check_files : t -> files:int list -> import_check_file list
 
 type import = { name : string; module_ : string; base : int; stop : int }
 

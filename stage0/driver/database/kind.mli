@@ -34,6 +34,7 @@ val rank_stage : stage -> int
 val may_report : stage -> bool
 
 type fact =
+  | Has_syntax_error
   | Resolved of Resolve.section
   | Grant
   | Trait_header

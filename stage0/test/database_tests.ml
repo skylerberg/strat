@@ -112,7 +112,8 @@ let list_targets : read -> (Database.Kind.target * int * string) list = function
       | Lowered _ -> of_facts [ Lowered ]
       | Test_key _ -> of_facts [ Test_key ]
       | Unit (profile, _) -> of_facts [ Unit profile ]
-      | Parsed _ | Declared _ | Import_check _ | Type_check _ | Verdicts _ -> [])
+      | Parsed _ -> of_facts [ Has_syntax_error ]
+      | Declared _ | Import_check _ | Type_check _ | Verdicts _ -> [])
 
 let show_computed ({ stage; id } : Database.For_testing.computed) =
   Printf.sprintf "%s of %d" (Database.Kind.show_stage stage) id
@@ -739,6 +740,15 @@ let () =
              ("app.main", "use app.tools\npublic fn caller() -> Int64 { tools.helper() }\n");
            ])
         (Import_check file) ~includes:[] ~excludes:[ Name (Source file) ]);
+  Harness.test "an import check reads whether Parse found a syntax error in its file" (fun () ->
+      let file = Support.parse_file "app.main" in
+      expect_reads
+        (build
+           [
+             ("app.tools", "public fn helper() -> Int64 { 1 }\n");
+             ("app.main", "use app.tools\npublic fn caller() -> Int64 { tools.helper() }\n");
+           ])
+        (Import_check file) ~includes:[ Stored (Parsed file) ] ~excludes:[]);
   Harness.test "a package check reads no place" (fun () ->
       expect_reads
         (check_text "type Inner(value: Int64)\ntype Outer(inner: Inner)\n")
@@ -2460,6 +2470,16 @@ let () =
       ([ importer; tools ], [ ("app.main", 0) ]);
       ([ importer ], [ ("app.main", 1) ]);
       ([ importer; tools ], [ ("app.main", 0) ]);
+    ];
+  let importer_with_a_syntax_error =
+    ("app.main", "use app.tools\npublic fn caller() -> Int64 { 1 }\n)\n")
+  in
+  expect_reports_after_edits "an unused import is reported while its file has no syntax error"
+    ~code:"resolve.unused_import"
+    [
+      ([ importer; tools ], [ ("app.main", 1) ]);
+      ([ importer_with_a_syntax_error; tools ], [ ("app.main", 0) ]);
+      ([ importer; tools ], [ ("app.main", 1) ]);
     ];
   let make_match arms =
     ("app.main", "public fn classify(n: Int64) -> Int64 {\n  match n {\n" ^ arms ^ "  }\n}\n")

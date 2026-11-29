@@ -1583,8 +1583,11 @@ let () =
       let root = make_package [ ("main.truss", Fixtures.Cli.doubling) ] in
       Unix.putenv "TRUSS_DATABASE_COUNTS" "1";
       let _, output = run_truss [ "check"; "-C"; root ] in
-      if find_counts output "parsed file" <> Some [ "1"; "0"; "1"; "1"; "1" ] then
-        fail "no row counts one parsed file, computed, written, and read once: %s" output;
+      if find_counts output "parsed file" <> Some [ "1"; "0"; "2"; "1"; "1" ] then
+        fail
+          "no row counts one parsed file, computed and read once, with its syntax-error fact and \
+           its entries written: %s"
+          output;
       let writes_the_file line =
         String.includes ~affix:"INSERT OR REPLACE INTO main.file" line
         && String.starts_with ~prefix:"1  " (String.trim line)
