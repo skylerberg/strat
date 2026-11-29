@@ -5,6 +5,8 @@ type generated = {
   undecided : Types.condition list;
 }
 
+type check_outcome = Emitted of Obligation.t | Skipped | Inapplicable
+
 let is_written_quantifier = function
   | Logic.Forall ((Logic.Symbol.Variable { label = "written.quant"; _ }, _) :: _, _, _) -> true
   | _ -> false
@@ -17,7 +19,7 @@ let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
   | _, Termination -> Some (Types.Built_in Run_forever)
   | _ -> None
 
-let rec sanitize_definition_triggers ~drop_untriggered symbols (term : Logic.term) : Logic.term =
+let sanitize_definition_triggers ~drop_untriggered symbols (term : Logic.term) : Logic.term =
   let has_defined =
     Logic.exists_subterm (function
       | Logic.Apply (sym, _) -> Symbols.is_defined symbols sym
@@ -37,37 +39,46 @@ let rec sanitize_definition_triggers ~drop_untriggered symbols (term : Logic.ter
           if Logic.exists_subterm (fun sub -> sub = can_call) body then Some can_call else None
       | _ -> None
   in
-  match term with
-  | Logic.Forall (vars, triggers, body) ->
-      let body = sanitize_definition_triggers ~drop_untriggered:false symbols body in
-      if triggers <> [] && List.exists has_defined triggers then
-        match List.filter_map (rewrite_trigger body) triggers with
-        | [] when drop_untriggered -> Logic.Boolean true
-        | sanitized -> Logic.Forall (vars, sanitized, body)
-      else if
-        drop_untriggered && triggers = [] && has_defined body && not (has_non_defined_apply body)
-      then Logic.Boolean true
-      else Logic.Forall (vars, triggers, body)
-  | Logic.Exists (vars, body) ->
-      Logic.Exists (vars, sanitize_definition_triggers ~drop_untriggered:false symbols body)
-  | Logic.Operation (op, args) ->
-      Logic.Operation
-        (op, List.map (sanitize_definition_triggers ~drop_untriggered:false symbols) args)
-  | Logic.Apply (sym, args) ->
-      Logic.Apply (sym, List.map (sanitize_definition_triggers ~drop_untriggered:false symbols) args)
-  | Logic.Is (sym, arg) ->
-      Logic.Is (sym, sanitize_definition_triggers ~drop_untriggered:false symbols arg)
-  | (Logic.Integer _ | Boolean _ | Bits _ | Symbol _) as atom -> atom
+  let covers_all vars triggers =
+    triggers <> []
+    && List.for_all (fun (var, _) -> List.exists (Logic.mentions [ var ]) triggers) vars
+  in
+  let rec walk ~drop_untriggered = function
+    | Logic.Forall (vars, triggers, body) ->
+        let body = walk ~drop_untriggered:false body in
+        if triggers <> [] && List.exists has_defined triggers then
+          let sanitized = List.filter_map (rewrite_trigger body) triggers in
+          if covers_all vars sanitized then Logic.Forall (vars, sanitized, body)
+          else if drop_untriggered then Logic.Boolean true
+          else Logic.Forall (vars, [], body)
+        else if
+          drop_untriggered && triggers = [] && has_defined body && not (has_non_defined_apply body)
+        then Logic.Boolean true
+        else Logic.Forall (vars, triggers, body)
+    | term -> Logic.map_children (walk ~drop_untriggered:false) term
+  in
+  walk ~drop_untriggered term
 
 let is_trivially_valid = function
-  | Logic.Boolean true -> true
+  | Logic.Boolean true
   | Logic.Operation (Implies, [ Logic.Boolean false; _ ])
   | Logic.Operation (Implies, [ _; Logic.Boolean true ]) ->
       true
   | _ -> false
 
+let conjoin left right = if left = right then left else Logic.( &&& ) left right
+
+let imply premise conclusion =
+  match (premise, conclusion) with
+  | Logic.Boolean true, _ -> conclusion
+  | Logic.Boolean false, _ | _, Logic.Boolean true -> Logic.Boolean true
+  | _, Logic.Operation (Implies, [ inner; _ ]) when inner = premise -> conclusion
+  | _ -> Logic.( ==> ) premise conclusion
+
+let add_fact fact facts = match fact with Logic.Boolean true -> facts | _ -> fact :: facts
+
 let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_conditional
-    ~path ~facts (check : Vc.check) : Obligation.t option =
+    ~path_condition ~facts (check : Vc.check) : check_outcome =
   let env = runner.env in
   let code = Catalog.Prover_description.find_code check.obligation in
   let guarded = find_guarded_capability check.obligation code in
@@ -82,78 +93,78 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
     | _ -> false
   in
   let obligation_condition =
-    if is_skipped_by_ruled_out then None
-    else if check.holds_when <> [] then
+    if check.holds_when <> [] then
       match Conditions.decide env ~substitution check.holds_when with
-      | Always -> if only_conditional then None else Some []
-      | In_run condition -> Some condition
-      | Elsewhere _ -> None
-    else if only_conditional && not is_new_in_conditional then None
-    else Some env.condition
+      | Elsewhere _ -> `Inapplicable
+      | Always when is_skipped_by_ruled_out || only_conditional -> `Skipped
+      | Always -> `Active []
+      | In_run _ when is_skipped_by_ruled_out -> `Skipped
+      | In_run condition -> `Active condition
+    else if is_skipped_by_ruled_out || (only_conditional && not is_new_in_conditional) then `Skipped
+    else `Active env.condition
   in
   match obligation_condition with
-  | None -> None
-  | Some instance_condition ->
+  | `Inapplicable -> Inapplicable
+  | `Skipped -> Skipped
+  | `Active instance_condition ->
       let condition, local_facts =
         match check.isolated with
         | Some iso_facts -> (Logic.Boolean true, iso_facts)
-        | None -> (Logic.conjunction (List.rev path), List.rev facts)
+        | None -> (path_condition, List.rev facts)
       in
       let has_evaluated_assertion =
         List.exists
           (function Logic.Constant (Logic.Symbol.Evaluated (Assertion _), _) -> true | _ -> false)
           (Symbols.list_declarations runner.symbols)
       in
-      let enriched_goal = Axioms.add_quantifier_facts axioms check.goal in
-      let initial_goal = Logic.( ==> ) condition enriched_goal in
-      if
+      let can_skip_trivial =
         code <> Diagnostic.Code.Ensures
         && (not check.is_proven_by_evaluation)
-        && (not has_evaluated_assertion)
-        && Option.is_none check.cost_comparison
-        && is_trivially_valid initial_goal
-      then None
+        && not has_evaluated_assertion
+      in
+      let enriched_goal = Axioms.add_quantifier_facts axioms check.goal in
+      let initial_goal = Logic.( ==> ) condition enriched_goal in
+      if can_skip_trivial && Option.is_none check.cost_comparison && is_trivially_valid initial_goal
+      then Skipped
       else
         let closed_axioms = Axioms.close axioms ~facts:local_facts ~goal:initial_goal in
         let obligation, effective_check_goal =
           match check.cost_comparison with
+          | None -> (check.obligation, enriched_goal)
           | Some (spent, amount) ->
+              let amount_unbounded = Axioms.list_unbounded_method_costs axioms amount in
               let unstated =
                 List.filter
-                  (fun unbounded ->
-                    not (List.mem unbounded (Axioms.list_unbounded_method_costs axioms amount)))
+                  (fun unbounded -> not (List.mem unbounded amount_unbounded))
                   (Axioms.list_unbounded_method_costs axioms spent)
               in
               if unstated = [] then (check.obligation, enriched_goal)
               else
-                let updated_obligation : Catalog.Prover.obligation =
+                let updated : Catalog.Prover.obligation =
                   match check.obligation with
                   | Cost_promise { promise; _ } -> Cost_promise { unstated; promise }
                   | other -> other
                 in
-                (updated_obligation, Logic.Boolean false)
-          | None -> (check.obligation, enriched_goal)
+                (updated, Logic.Boolean false)
         in
         let goal = Logic.( ==> ) condition effective_check_goal in
-        if
-          code <> Diagnostic.Code.Ensures
-          && (not check.is_proven_by_evaluation)
-          && (not has_evaluated_assertion) && is_trivially_valid goal
-        then None
+        if can_skip_trivial && is_trivially_valid goal then Skipped
         else
+          let sanitize ~drop_untriggered =
+            sanitize_definition_triggers ~drop_untriggered runner.symbols
+          in
           let raw_query : Logic.query =
             {
               declarations = Symbols.list_declarations runner.symbols;
               facts =
-                List.filter
-                  (function Logic.Boolean true -> false | _ -> true)
-                  (List.map
-                     (sanitize_definition_triggers ~drop_untriggered:true runner.symbols)
-                     closed_axioms)
-                @ List.map
-                    (sanitize_definition_triggers ~drop_untriggered:false runner.symbols)
-                    local_facts;
-              goal = sanitize_definition_triggers ~drop_untriggered:false runner.symbols goal;
+                List.filter_map
+                  (fun axiom ->
+                    match sanitize ~drop_untriggered:true axiom with
+                    | Logic.Boolean true -> None
+                    | sanitized -> Some sanitized)
+                  closed_axioms
+                @ List.map (sanitize ~drop_untriggered:false) local_facts;
+              goal = sanitize ~drop_untriggered:false goal;
             }
           in
           let prepared =
@@ -165,7 +176,7 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
               (Logic.prune ~find_signature:Signatures.find_signature
                  ~list_axioms:Signatures.list_axioms prepared)
           in
-          Some
+          Emitted
             {
               obligation;
               instance = { builtins = []; condition = instance_condition };
@@ -185,76 +196,91 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
                 (match effective_check_goal with
                 | Logic.Boolean false -> None
                 | _ ->
-                    let refuted = Logic.( ==> ) condition (Logic.not_ effective_check_goal) in
+                    let refuted =
+                      sanitize ~drop_untriggered:false
+                        (Logic.( ==> ) condition (Logic.not_ effective_check_goal))
+                    in
                     Some (if check.is_bit_vector then Bit_vector.expand_term refuted else refuted));
             }
 
-let rec walk (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_conditional ~path ~facts
-    ~obligations (block : Vc.block) : Logic.term list * Obligation.t list =
-  let qualify_local local_path fact =
-    match local_path with
-    | [] -> fact
-    | conditions -> Logic.( ==> ) (Logic.conjunction (List.rev conditions)) fact
-  in
-  let rec step path local_path facts exported obligations = function
+let rec walk (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_conditional
+    ~path_condition ~facts ~obligations (block : Vc.block) : Logic.term list * Obligation.t list =
+  let rec step path_condition local_condition facts exported obligations = function
     | [] -> (List.rev exported, obligations)
     | Vc.Note note :: rest ->
         Axioms.register_note axioms note;
-        step path local_path facts exported obligations rest
-    | Vc.Assume (Logic.Boolean true) :: rest -> step path local_path facts exported obligations rest
+        step path_condition local_condition facts exported obligations rest
     | Vc.Assume fact :: rest ->
-        step path local_path (fact :: facts)
-          (qualify_local local_path fact :: exported)
+        step path_condition local_condition (add_fact fact facts)
+          (add_fact (imply local_condition fact) exported)
           obligations rest
-    | Vc.Guard (Logic.Boolean true) :: rest -> step path local_path facts exported obligations rest
     | Vc.Guard condition :: rest ->
-        step (condition :: path) (condition :: local_path) facts exported obligations rest
+        step
+          (conjoin path_condition condition)
+          (conjoin local_condition condition)
+          facts exported obligations rest
     | Vc.Assert check :: rest ->
-        let emitted =
-          build_obligation runner axioms ~substitution ~only_conditional ~path ~facts check
+        let outcome =
+          build_obligation runner axioms ~substitution ~only_conditional ~path_condition ~facts
+            check
         in
         let obligations =
-          match emitted with Some obligation -> obligation :: obligations | None -> obligations
+          match outcome with Emitted obligation -> obligation :: obligations | _ -> obligations
+        in
+        let assume_goal =
+          Option.is_none check.isolated && check.goal <> Logic.Boolean true
+          &&
+          match outcome with
+          | Emitted _ -> true
+          | Skipped -> check.goal <> Logic.Boolean false
+          | Inapplicable -> false
         in
         let facts, exported =
-          if Option.is_some check.isolated then (facts, exported)
-          else
-            match (emitted, check.goal) with
-            | _, Logic.Boolean true -> (facts, exported)
-            | Some _, goal -> (goal :: facts, qualify_local local_path goal :: exported)
-            | None, goal when goal <> Logic.Boolean false ->
-                (goal :: facts, qualify_local local_path goal :: exported)
-            | None, _ -> (facts, exported)
+          if not assume_goal then (facts, exported)
+          else (check.goal :: facts, add_fact (imply local_condition check.goal) exported)
         in
-        step path local_path facts exported obligations rest
+        step path_condition local_condition facts exported obligations rest
     | Vc.Scope inner :: rest ->
         let _, obligations =
-          walk runner axioms ~substitution ~only_conditional ~path ~facts ~obligations inner
+          walk runner axioms ~substitution ~only_conditional ~path_condition ~facts ~obligations
+            inner
         in
-        step path local_path facts exported obligations rest
+        step path_condition local_condition facts exported obligations rest
     | Vc.Branch arms :: rest ->
         let incoming_facts = facts in
+        let seen_guarded = Tables.Term_table.create 16 in
         let facts, exported, obligations =
           List.fold_left
             (fun (facts, exported, obligations) ({ guard; body } : Vc.arm) ->
               let arm_assumes, obligations =
-                walk runner axioms ~substitution ~only_conditional ~path:(guard :: path)
-                  ~facts:incoming_facts ~obligations body
+                walk runner axioms ~substitution ~only_conditional
+                  ~path_condition:(conjoin path_condition guard) ~facts:incoming_facts ~obligations
+                  body
               in
-              let guarded = List.map (fun fact -> Logic.( ==> ) guard fact) arm_assumes in
-              let exported_guarded = List.map (qualify_local local_path) guarded in
-              (List.rev_append guarded facts, List.rev_append exported_guarded exported, obligations))
+              let facts, exported =
+                List.fold_left
+                  (fun (facts, exported) fact ->
+                    let guarded = imply guard fact in
+                    if guarded = Logic.Boolean true || Tables.Term_table.mem seen_guarded guarded
+                    then (facts, exported)
+                    else (
+                      Tables.Term_table.add seen_guarded guarded ();
+                      (guarded :: facts, add_fact (imply local_condition guarded) exported)))
+                  (facts, exported) arm_assumes
+              in
+              (facts, exported, obligations))
             (facts, exported, obligations) arms
         in
-        step path local_path facts exported obligations rest
+        step path_condition local_condition facts exported obligations rest
   in
-  step path [] facts [] obligations block
+  step path_condition (Logic.Boolean true) facts [] obligations block
 
 let generate ?(substitution = Types.no_substitution) ?(only_conditional = false)
     (runner : Spec.runner) ~lambda_costs (block : Vc.block) =
   let axioms = Axioms.create runner ~lambda_costs in
   let _, obligations =
-    walk runner axioms ~substitution ~only_conditional ~path:[] ~facts:[] ~obligations:[] block
+    walk runner axioms ~substitution ~only_conditional ~path_condition:(Logic.Boolean true)
+      ~facts:[] ~obligations:[] block
   in
   {
     obligations = List.rev obligations;
