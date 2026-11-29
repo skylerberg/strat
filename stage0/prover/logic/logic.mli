@@ -151,6 +151,7 @@ val less_equal : term -> term -> term
 val greater : term -> term -> term
 val greater_equal : term -> term -> term
 val conjunction : term list -> term
+val list_conjuncts : term -> term list
 val nest_under_conditions : term list -> term
 val is_matchable : term -> bool
 val disjunction : term list -> term

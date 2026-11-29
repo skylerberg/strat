@@ -122,11 +122,6 @@ let apply (frame : State.frame) ~path ~type_arguments ~sorts ~result_type ~argum
                  (Logic.Apply (symbol, List.map (fun (name, _) -> Logic.Symbol name) parameters)) )));
   { symbol; sorts; term; is_limited }
 
-let rec split_conjuncts = function
-  | Logic.Operation (And, parts) -> List.concat_map split_conjuncts parts
-  | Logic.Boolean true -> []
-  | term -> [ term ]
-
 let assume_can_call (frame : State.frame) (application : application) ~arguments =
   if Tables.Symbol_table.mem (read_state frame.query).needs_can_call application.symbol then
     let can_call = apply_can_call frame.query application arguments in
@@ -135,7 +130,7 @@ let assume_can_call (frame : State.frame) (application : application) ~arguments
     | _ ->
         let binder_names = List.map (fun (name, _, _) -> name) frame.binders in
         let inner_conditions, outer_conditions =
-          List.partition (Logic.mentions binder_names) (split_conjuncts frame.condition)
+          List.partition (Logic.mentions binder_names) (Logic.list_conjuncts frame.condition)
         in
         let outside = { frame with condition = Logic.conjunction outer_conditions } in
         let required_binders =

@@ -1,6 +1,6 @@
 exception Blocks_credited_potential of string list
 
-type lambda_bound = Logic.term * Obligation.t list
+type lambda_bound
 
 val count_recursive_costs_assumed : Query.t -> int
 val note_recursive_cost_assumed : Query.t -> unit
