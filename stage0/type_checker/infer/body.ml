@@ -182,27 +182,25 @@ let check_function state ~broken_body (written : Syntax.signature)
 let check_bit_vector_names state (form : Core.t) =
   let check_names (value : Core.expression) =
     Core_walk.walk_expression
-      (Core_walk.make_deep_visitor
-         {
-           Core_walk.ignore_all with
-           place =
-             (function
-             | Local { type_; origin; _ }
-               when not (Types.is_builtin Bool type_ || Types.find_integer_range type_ <> None) ->
-                 State.report state (Not_bit_vector { at = origin; type_ })
-             | _ -> ());
-         })
+      {
+        Core_walk.ignore_all with
+        place =
+          (function
+          | Local { type_; origin; _ }
+            when not (Types.is_builtin Bool type_ || Types.find_integer_range type_ <> None) ->
+              State.report state (Not_bit_vector { at = origin; type_ })
+          | _ -> ());
+      }
       value
   in
   Core_walk.walk_definition
-    (Core_walk.make_deep_visitor
-       {
-         Core_walk.ignore_all with
-         statement =
-           (function
-           | { kind = Assert { condition; by = Some Bit_vector }; _ } -> check_names condition.value
-           | _ -> ());
-       })
+    {
+      Core_walk.ignore_all with
+      statement =
+        (function
+        | { kind = Assert { condition; by = Some Bit_vector }; _ } -> check_names condition.value
+        | _ -> ());
+    }
     form.definition
 
 let check_definition (state : State.state) (elaborated : Interface.Environment.elaborated_interface)

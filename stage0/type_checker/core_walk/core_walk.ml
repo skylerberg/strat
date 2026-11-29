@@ -42,18 +42,18 @@ let rec walk_place visit core_place =
   | Lent call -> visit.expression call
   | Temporary value -> visit.expression value
 
-let walk_operand visit = function
+let walk_operand_children visit = function
   | Core.Place core_place -> walk_place visit core_place
   | Value value -> visit.expression value
 
-let walk_block visit (body : Core.block) =
+let walk_block_children visit (body : Core.block) =
   List.iter visit.statement body.statements;
   Option.iter visit.expression body.value
 
 let walk_cost visit (cost : Core.cost) =
   match cost.bound with Order_of value | At_most value | Exactly value -> visit.expression value
 
-let walk_loop_clause visit (written : Core.loop_clause Core.conditional) =
+let walk_loop_clause_children visit (written : Core.loop_clause Core.conditional) =
   match written.clause with
   | Core.Invariant value -> visit.expression value
   | Decreases measures -> List.iter visit.expression measures
@@ -66,11 +66,12 @@ let walk_expression_children visit (node : Core.expression) =
     ->
       ()
   | Use core_place -> walk_place visit core_place
-  | Copy value -> walk_operand visit value
+  | Copy value -> walk_operand_children visit value
   | Lambda { parameters; body; _ } ->
       List.iter visit.pattern parameters;
-      walk_block visit body
-  | Construct { fields; _ } -> List.iter (fun (_, value) -> walk_operand visit value) fields
+      walk_block_children visit body
+  | Construct { fields; _ } ->
+      List.iter (fun (_, value) -> walk_operand_children visit value) fields
   | Collection_literal { elements; _ } -> List.iter visit.expression elements
   | Map_literal { entries } ->
       List.iter
@@ -83,10 +84,10 @@ let walk_expression_children visit (node : Core.expression) =
       List.iter (fun (_, value) -> visit.expression value) updates
   | Call call ->
       (match call.callee.target with
-      | Indirect function_value -> walk_operand visit function_value
+      | Indirect function_value -> walk_operand_children visit function_value
       | Function _ | Trait_method _ | Capability_method _ | Intrinsic _ -> ());
       List.iter
-        (fun index -> walk_operand visit (List.nth call.arguments index).value)
+        (fun index -> walk_operand_children visit (List.nth call.arguments index).value)
         call.evaluation_order;
       visit.callee call.callee
   | Operator { arguments; _ } | Specification_function { arguments; _ } ->
@@ -96,27 +97,28 @@ let walk_expression_children visit (node : Core.expression) =
       visit.expression right
   | Not inner | Echo inner | Old inner -> visit.expression inner
   | Matches { value; pattern } ->
-      walk_operand visit value;
+      walk_operand_children visit value;
       visit.pattern pattern
   | Convert { value; _ } -> visit.expression value
   | If { condition; then_; else_; _ } ->
       visit.expression condition;
-      walk_block visit then_;
-      Option.iter (walk_block visit) else_
+      walk_block_children visit then_;
+      Option.iter (walk_block_children visit) else_
   | Match { scrutinees; arms; _ } ->
-      List.iter (walk_operand visit) scrutinees;
+      List.iter (walk_operand_children visit) scrutinees;
       List.iter
         (fun (arm : Core.arm) ->
           List.iter visit.pattern arm.patterns;
           Option.iter visit.expression arm.guard;
-          walk_block visit arm.body)
+          walk_block_children visit arm.body)
         arms
-  | Block body -> walk_block visit body
+  | Block body -> walk_block_children visit body
   | Provide { implementations; body } ->
       List.iter
-        (fun (implementation : Core.implementation) -> walk_operand visit implementation.value)
+        (fun (implementation : Core.implementation) ->
+          walk_operand_children visit implementation.value)
         implementations;
-      walk_block visit body
+      walk_block_children visit body
   | Return value -> Option.iter visit.expression value
   | Quantified { binder; body; _ } ->
       (match binder with
@@ -132,7 +134,7 @@ let walk_expression_children visit (node : Core.expression) =
           visit.pattern pattern);
       visit.expression body
 
-let walk_iteration visit : Core.iteration -> unit = function
+let walk_iteration_children visit : Core.iteration -> unit = function
   | Integer_range { start; stop; _ } ->
       visit.expression start;
       visit.expression stop
@@ -147,30 +149,30 @@ let walk_iteration visit : Core.iteration -> unit = function
 let walk_statement_children visit (node : Core.statement) =
   match node.kind with
   | Let { pattern; value; else_ } ->
-      walk_operand visit value;
+      walk_operand_children visit value;
       visit.pattern pattern;
-      Option.iter (walk_block visit) else_
+      Option.iter (walk_block_children visit) else_
   | Evaluate value -> visit.expression value
   | Assign { target; value } ->
       walk_place visit target;
       visit.expression value
   | Compound_assign { target; operand = right; value; _ } ->
-      walk_operand visit right;
+      walk_operand_children visit right;
       walk_place visit target;
       visit.expression value
   | For { pattern; iteration; clauses; body; _ } ->
-      walk_iteration visit iteration;
+      walk_iteration_children visit iteration;
       visit.pattern pattern;
-      List.iter (walk_loop_clause visit) clauses;
-      walk_block visit body
+      List.iter (walk_loop_clause_children visit) clauses;
+      walk_block_children visit body
   | While { condition; clauses; body; _ } ->
       visit.expression condition;
-      List.iter (walk_loop_clause visit) clauses;
-      walk_block visit body
+      List.iter (walk_loop_clause_children visit) clauses;
+      walk_block_children visit body
   | Parallel branches | Concurrent branches -> List.iter visit.statement branches
-  | Proof body -> walk_block visit body
+  | Proof body -> walk_block_children visit body
   | Assert { condition = { value; _ }; _ } -> visit.expression value
-  | Yield { part; _ } -> walk_operand visit part
+  | Yield { part; _ } -> walk_operand_children visit part
 
 let walk_pattern_children visit (node : Core.pattern) =
   match node.kind with
@@ -180,25 +182,29 @@ let walk_pattern_children visit (node : Core.pattern) =
   | Equal_to { equal; _ } -> visit.callee equal
   | Alternatives alternatives -> List.iter visit.pattern alternatives
 
-let rec make_deep_visitor visit =
-  {
-    expression =
-      (fun node ->
-        visit.expression node;
-        walk_expression_children (make_deep_visitor visit) node);
-    statement =
-      (fun node ->
-        visit.statement node;
-        walk_statement_children (make_deep_visitor visit) node);
-    pattern =
-      (fun node ->
-        visit.pattern node;
-        walk_pattern_children (make_deep_visitor visit) node);
-    callee = visit.callee;
-    place = visit.place;
-  }
+let make_deep_visitor visit =
+  let rec deep =
+    {
+      expression =
+        (fun node ->
+          visit.expression node;
+          walk_expression_children deep node);
+      statement =
+        (fun node ->
+          visit.statement node;
+          walk_statement_children deep node);
+      pattern =
+        (fun node ->
+          visit.pattern node;
+          walk_pattern_children deep node);
+      callee = visit.callee;
+      place = visit.place;
+    }
+  in
+  deep
 
 let walk_expression visit node = (make_deep_visitor visit).expression node
+let walk_block visit body = walk_block_children (make_deep_visitor visit) body
 
 let walk_parameter visit (parameter : Core.parameter) =
   Option.iter visit.expression parameter.default;
@@ -225,7 +231,7 @@ let walk_definition_children visit : Core.definition -> unit = function
       List.iter
         (fun (cost : Core.cost Core.conditional) -> walk_cost visit cost.clause)
         contract.costs;
-      Option.iter (walk_block visit) body
+      Option.iter (walk_block_children visit) body
   | Type { defaults; invariants; potential } ->
       List.iter (fun (_, _, value) -> visit.expression value) defaults;
       List.iter (fun (invariant : Core.condition) -> visit.expression invariant.value) invariants;
@@ -235,59 +241,55 @@ let walk_definition_children visit : Core.definition -> unit = function
         (fun (law : Core.law) ->
           List.iter (walk_parameter visit) law.parameters;
           List.iter visit.expression law.requires;
-          walk_block visit law.body)
+          walk_block_children visit law.body)
         laws
   | Constant value -> Option.iter visit.expression value
-  | Test body | Law_proof { body; _ } -> Option.iter (walk_block visit) body
+  | Test body | Law_proof { body; _ } -> Option.iter (walk_block_children visit) body
   | Empty -> ()
 
 let walk_definition visit core_definition =
   walk_definition_children (make_deep_visitor visit) core_definition
 
-let is_functional walk =
-  let fine = ref true in
-  let rec visit =
-    {
-      ignore_all with
-      expression =
-        (fun (node : Core.expression) ->
-          match node.kind with
-          | Return _ | Break | Continue | Todo | Echo _ | Provide _ | Unreachable -> fine := false
-          | _ when node.type_ = Types.Never -> fine := false
-          | Call { arguments; _ } ->
-              if
-                List.exists
-                  (fun (argument : Core.argument) -> argument.mode = Language.Mode.Mut)
-                  arguments
-              then fine := false;
-              walk_expression_children visit node
-          | _ -> walk_expression_children visit node);
-      statement =
-        (fun (node : Core.statement) ->
-          match node.kind with
-          | Let { pattern; else_ = None; _ } when not (binds_variable pattern) ->
-              walk_statement_children visit node
-          | Evaluate _ -> walk_statement_children visit node
-          | _ -> fine := false);
-      pattern = (fun node -> walk_pattern_children visit node);
-    }
-  and binds_variable (pattern : Core.pattern) =
-    let child_binds = ref false in
-    walk_pattern_children
-      { ignore_all with pattern = (fun inner -> if binds_variable inner then child_binds := true) }
-      pattern;
-    !child_binds || match pattern.kind with Bind { is_var; _ } -> is_var | _ -> false
-  in
-  walk visit;
-  !fine
+let rec binds_variable (pattern : Core.pattern) =
+  match pattern.kind with
+  | Bind { is_var; _ } -> is_var
+  | Variant { fields; _ } | Record fields ->
+      List.exists (fun (_, inner) -> binds_variable inner) fields
+  | Alternatives alternatives -> List.exists binds_variable alternatives
+  | Wildcard | Literal _ | Range _ | Equal_to _ -> false
 
-let find_measure_condition (clauses : Core.loop_clause Core.conditional list) =
-  List.find_map
-    (fun (written : Core.loop_clause Core.conditional) ->
-      match written.clause with
-      | Core.Decreases _ -> Some written.holds_when
-      | Core.Invariant _ | Core.Cost _ -> None)
-    clauses
+let make_functional_check (is_functional : bool ref) =
+  let reject () = is_functional := false in
+  {
+    ignore_all with
+    expression =
+      (fun (node : Core.expression) ->
+        match node.kind with
+        | Return _ | Break | Continue | Todo | Echo _ | Provide _ | Unreachable -> reject ()
+        | _ when node.type_ = Types.Never -> reject ()
+        | Call { arguments; _ }
+          when List.exists
+                 (fun (argument : Core.argument) -> argument.mode = Language.Mode.Mut)
+                 arguments ->
+            reject ()
+        | _ -> ());
+    statement =
+      (fun (node : Core.statement) ->
+        match node.kind with
+        | Let { pattern; else_ = None; _ } when not (binds_variable pattern) -> ()
+        | Evaluate _ -> ()
+        | _ -> reject ());
+  }
+
+let is_functional (body : Core.block) =
+  let is_functional = ref true in
+  walk_block (make_functional_check is_functional) body;
+  !is_functional
+
+let is_functional_expression (value : Core.expression) =
+  let is_functional = ref true in
+  walk_expression (make_functional_check is_functional) value;
+  !is_functional
 
 let has_integer_distance (type_ : Types.ty) =
   type_ = Types.Integer || Types.is_integer_type type_ || Types.is_builtin Character type_
@@ -296,8 +298,7 @@ let rec has_implicit_measure (condition : Core.expression) =
   match condition.kind with
   | Compare { comparison = Less | Less_equal | Greater | Greater_equal; left; right } ->
       has_integer_distance left.type_ && has_integer_distance right.type_
-      && is_functional (fun visit -> walk_expression visit left)
-      && is_functional (fun visit -> walk_expression visit right)
+      && is_functional_expression left && is_functional_expression right
   | Connective { connective = And; left; _ } -> has_implicit_measure left
   | _ -> false
 
@@ -320,19 +321,18 @@ let compute_tasks_use ?(read_solved = fun (_ : int) : Types.capability_set -> Ty
         mark_used capability
   in
   walk_block
-    (make_deep_visitor
-       {
-         ignore_all with
-         callee = (fun callee -> List.iter mark_used (Types.list_capabilities callee.uses));
-         statement =
-           (fun node ->
-             match node.kind with
-             | Concurrent _ | For { mode = Concurrent; _ } -> usage := Uses_tasks
-             | For { mode = Sequential | Parallel; _ }
-             | Let _ | Evaluate _ | Assign _ | Compound_assign _ | While _ | Parallel _ | Proof _
-             | Assert _ | Yield _ ->
-                 ());
-       })
+    {
+      ignore_all with
+      callee = (fun callee -> List.iter mark_used (Types.list_capabilities callee.uses));
+      statement =
+        (fun node ->
+          match node.kind with
+          | Concurrent _ | For { mode = Concurrent; _ } -> usage := Uses_tasks
+          | For { mode = Sequential | Parallel; _ }
+          | Let _ | Evaluate _ | Assign _ | Compound_assign _ | While _ | Parallel _ | Proof _
+          | Assert _ | Yield _ ->
+              ());
+    }
     body;
   !usage
 

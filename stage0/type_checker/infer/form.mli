@@ -13,6 +13,8 @@ val build :
   has_syntax_error:(Names.Parts.part -> bool) ->
   Core.t
 
+val find_measure_condition : Core.loop_clause Core.conditional list -> Types.condition option
+
 val list_capability_impls :
   Lookups.t ->
   list_bounds:Interface.Properties.Bounds.t ->
