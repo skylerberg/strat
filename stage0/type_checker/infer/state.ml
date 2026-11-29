@@ -99,7 +99,7 @@ type state = {
   mutable locals_read : Syntax.id list;
   mutable keyword_modes : (Syntax.id * Language.Mode.t) list;
   mutable places_without_keyword : (Syntax.id * Language.Mode.t) list;
-  mutable mode_keywords : Core.mode_keyword list;
+  mutable mode_keywords : (Source.node_id * Source.node_id) list;
   yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
   mutable lambdas : Syntax.id list;
@@ -428,8 +428,7 @@ let make_shown state type_ : Catalog.Inference.shown =
   | Some domain -> if is_float_domain domain then Some_float else Some_integer
   | None -> Exactly (normalize_known state type_)
 
-let note_mode_keyword state (written : Syntax.expression) (mode : Syntax.mode)
-    (operand : Syntax.expression) =
+let note_mode_keyword state (written : Syntax.expression) (operand : Syntax.expression) =
   let rec strip_parentheses (value : Syntax.expression) =
     match value.kind with Parenthesized inner -> strip_parentheses inner | _ -> value
   in
@@ -438,14 +437,7 @@ let note_mode_keyword state (written : Syntax.expression) (mode : Syntax.mode)
     | Some (_, receiver) -> receiver
     | None -> operand
   in
-  state.mode_keywords <-
-    {
-      mode = (match mode with Mut -> Mut | Own -> Own);
-      written = written.id;
-      operand = operand.id;
-      place = (strip_parentheses place).id;
-    }
-    :: state.mode_keywords
+  state.mode_keywords <- ((strip_parentheses place).id, written.id) :: state.mode_keywords
 
 let find_local state (name : Syntax.name) =
   match find_target state name with

@@ -172,7 +172,8 @@ let checked_body : Infer.checked Tracker.view =
 let body_mir : Mir.body_part Tracker.view =
   make_body_view Body_mir [ "mir" ] (fun cells -> Tracker.unmarshal cells.(0))
 
-let ownership_modes : ((Syntax.id * Language.Mode.t) list * Core.mode_keyword list) Tracker.view =
+let ownership_modes :
+    ((Syntax.id * Language.Mode.t) list * (Source.node_id * Source.node_id) list) Tracker.view =
   make_body_view Ownership_modes [ "places_without_keyword"; "mode_keywords" ] (fun cells ->
       (Tracker.unmarshal cells.(0), Tracker.unmarshal cells.(1)))
 

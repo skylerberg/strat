@@ -294,7 +294,6 @@ module Code : sig
   val name : t -> string
 end
 
-type 'span edit = { span : 'span; replacement : string }
 type severity = Error | Warning
 
 type 'span diagnostic = private {
@@ -308,13 +307,11 @@ type 'span diagnostic = private {
 type t = Source.span diagnostic
 
 val is_error : _ diagnostic -> bool
-val replace : 'span -> string -> 'span edit
 val show_count : int -> string -> string -> string
 
 type reported
 
 val reported_elsewhere : reported
-val apply_edits : string -> Source.span edit list -> string
 val paint_severity : is_colored:bool -> severity -> string -> string
 val render : is_colored:bool -> Source.t -> t -> string
 val to_json_object : Source.t -> t -> string

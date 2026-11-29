@@ -26,10 +26,10 @@ and check_lent_part state env (value : Syntax.expression) : Types.ty =
   | Some (Lends (mode, part)) ->
       let inner =
         match value.kind with
-        | Mode (mode, inner)
+        | Mode (_, inner)
           when Option.is_none
                  (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-            State.note_mode_keyword state value mode inner;
+            State.note_mode_keyword state value inner;
             inner
         | _ -> value
       in
@@ -106,7 +106,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | With (base, updates) -> Calls.check_record_update state env value base updates
   | Prefix (operator, inner) -> Operators.check_prefix state env ?expected value operator inner
   | Mode (mode, inner) ->
-      State.note_mode_keyword state value mode inner;
+      State.note_mode_keyword state value inner;
       (match Places.find_keyword_operation state.State.resolved state.State.tables inner with
       | Some (call_id, _) ->
           state.keyword_modes <-

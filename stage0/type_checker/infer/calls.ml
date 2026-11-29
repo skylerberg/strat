@@ -89,10 +89,10 @@ and check_argument state env value (parameter : Types.parameter_info) =
 and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Language.Mode.t) type_ =
   let inner =
     match value.kind with
-    | Mode (mode, inner)
+    | Mode (_, inner)
       when Option.is_none
              (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-        State.note_mode_keyword state value mode inner;
+        State.note_mode_keyword state value inner;
         inner
     | _ -> value
   in

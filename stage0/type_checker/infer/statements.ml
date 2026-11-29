@@ -129,7 +129,7 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
         | Mode (mode, inner)
           when Option.is_none
                  (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-            State.note_mode_keyword state iterable mode inner;
+            State.note_mode_keyword state iterable inner;
             ((match mode with Mut -> Language.Mode.Mut | Own -> Language.Mode.Own), inner)
         | _ -> (Language.Mode.Read, iterable)
       in

@@ -10,7 +10,7 @@ type context = {
   lookups : Lookups.t;
   package : Path.package;
   list_bounds : Interface.Impls.bounds;
-  mode_keywords : (Core.id, Core.mode_keyword) Hashtbl.t;
+  mode_keywords : (Source.node_id, Source.node_id) Hashtbl.t;
   bare_names : (Core.id, string) Hashtbl.t Lazy.t;
   places_without_keyword : (Core.id, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
@@ -44,5 +44,5 @@ val views_literal : context -> Place.root -> bool
 val find_root : context -> Place.root -> Catalog.Ownership.root
 val find_owned_scrutinee : context -> Place.root -> Catalog.Ownership.scrutinee option
 val find_place : context -> Place.t -> Catalog.Ownership.place
-val collect : context -> Mir.Graph.t -> mode_keywords:Core.mode_keyword list -> unit
+val collect : context -> Mir.Graph.t -> mode_keywords:(Source.node_id * Source.node_id) list -> unit
 val cover_with_mode_keyword : context -> Core.origin -> Core.origin Catalog.range

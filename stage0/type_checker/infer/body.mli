@@ -3,7 +3,7 @@ type checked = {
   tables : Tables.published;
   used_packages : Path.package list;
   places_without_keyword : (Syntax.id * Language.Mode.t) list;
-  mode_keywords : Core.mode_keyword list;
+  mode_keywords : (Source.node_id * Source.node_id) list;
   capability_uses : Types.capability_set;
 }
 
