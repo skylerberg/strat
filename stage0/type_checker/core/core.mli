@@ -1,19 +1,19 @@
 type id = int
-type desugaring = Rewrite | For_loop | Quantifier | Try | Derived
+type desugaring = Source.desugaring = Rewrite | For_loop | Quantifier | Try | Derived
 
-type origin =
-  | Written of Syntax.id
-  | Desugared of { construct : Syntax.id; desugaring : desugaring }
+type origin = Source.origin =
+  | Written of Source.node_id
+  | Desugared of { construct : Source.node_id; desugaring : desugaring }
 
 type mode_keyword = {
   mode : Language.Mode.t;
-  written : Syntax.id;
-  operand : Syntax.id;
-  place : Syntax.id;
+  written : Source.node_id;
+  operand : Source.node_id;
+  place : Source.node_id;
 }
 
 type local =
-  | Declared of { origin : Syntax.id; name : string }
+  | Declared of { origin : Source.node_id; name : string }
   | Trait_parameter of { index : int; name : string }
   | Self
   | Synthetic of int

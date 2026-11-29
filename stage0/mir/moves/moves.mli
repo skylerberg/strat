@@ -17,7 +17,7 @@ val is_lent_mut : t -> Mir.local -> bool
 
 type use = {
   place : Mir.place;
-  origin : Core.origin;
+  origin : Source.origin;
   moves : bool;
   operand : Mir.operand option;
   passed : Language.Mode.t option;
@@ -35,8 +35,8 @@ val apply : t -> state -> Mir.Graph.statement -> unit
 val apply_moves : t -> state -> Mir.Graph.statement -> unit
 val apply_terminator_moves : t -> state -> Mir.Graph.basic_block -> unit
 val copy : state -> state
-val move_out : t -> state -> Mir.place -> origin:Core.origin -> unit
-val list_moved_at : t -> state -> path -> Core.origin list
+val move_out : t -> state -> Mir.place -> origin:Source.origin -> unit
+val list_moved_at : t -> state -> path -> Source.origin list
 
 type status = Holds | Empty | Maybe
 

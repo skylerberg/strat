@@ -1,4 +1,4 @@
-type parameter = { owner : Path.t; name : string }
+type parameter = Path.parameter = { owner : Path.t; name : string }
 
 type ty =
   | Named of { path : Path.t; arguments : argument list }

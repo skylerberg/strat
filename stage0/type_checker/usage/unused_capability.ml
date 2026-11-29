@@ -1,17 +1,17 @@
 type written_entry = {
   capability : Syntax.capability_reference;
-  entry : Core.origin Catalog.range;
-  siblings : Core.origin Catalog.siblings;
+  entry : Source.origin Catalog.range;
+  siblings : Source.origin Catalog.siblings;
 }
 
-let cover_use (use : Syntax.capability_use) : Core.origin Catalog.range =
+let cover_use (use : Syntax.capability_use) : Source.origin Catalog.range =
   {
     covering =
-      Core.Written use.capability.id
+      Source.Written use.capability.id
       :: List.map
-           (fun (bound : Syntax.bound_condition) -> Core.Written bound.id)
+           (fun (bound : Syntax.bound_condition) -> Source.Written bound.id)
            (Option.value use.unless ~default:[])
-      @ List.map (fun (value : Syntax.expression) -> Core.Written value.id) use.unless_values;
+      @ List.map (fun (value : Syntax.expression) -> Source.Written value.id) use.unless_values;
   }
 
 let list_signature_entries (signature : Syntax.signature) =
@@ -43,7 +43,7 @@ let list_test_entries (name : Syntax.string_literal)
     (capabilities : Syntax.capability_reference list) =
   let entries =
     List.map
-      (fun (capability : Syntax.capability_reference) : Core.origin Catalog.range ->
+      (fun (capability : Syntax.capability_reference) : Source.origin Catalog.range ->
         { covering = [ Written capability.id ] })
       capabilities
   in

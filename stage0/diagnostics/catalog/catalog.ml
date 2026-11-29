@@ -45,23 +45,18 @@ type 'node t = 'node Description.t = {
 }
 
 type node = Nodes.node =
-  | Node of Core.origin
+  | Node of Source.origin
   | Definition
-  | In_definition of Path.key * Core.origin
+  | In_definition of Path.key * Source.origin
 
 type description = node t
 
-let read_entry_siblings (entries : Core.origin range list) index : Core.origin siblings =
+let read_entry_siblings (entries : Source.origin range list) index : Source.origin siblings =
   match (index, entries) with
   | 0, _ :: next :: _ -> Next next
   | 0, ([] | [ _ ]) ->
       Compiler_bug.raise_bug ~stage:"Catalog" "the siblings of the only entry of a list"
   | _, _ -> Previous (List.nth entries (index - 1))
-
-let cover_names names =
-  { covering = List.map (fun (name : Syntax.name) : Core.origin -> Written name.id) names }
-
-let cover_path (path : Syntax.path) = cover_names (path.modules @ [ path.last ])
 
 type diagnostic =
   | Usage of Usage.t

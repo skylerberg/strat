@@ -355,9 +355,8 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
   let quote () =
     match (!at, Lazy.force source) with
     | Some origin, Some (spans, text)
-      when Core_walk.locate_origin origin >= 0
-           && Core_walk.locate_origin origin < Array.length spans ->
-        let span : Source.Definition_span.t = spans.(Core_walk.locate_origin origin) in
+      when Source.locate_origin origin >= 0 && Source.locate_origin origin < Array.length spans ->
+        let span : Source.Definition_span.t = spans.(Source.locate_origin origin) in
         Printf.sprintf ", in `%s`" (excerpt (String.sub text span.start (span.stop - span.start)))
     | _ -> ""
   in

@@ -7,7 +7,7 @@ type result = {
 
 let implements_capability (lookups : Lookups.t) key =
   match lookups.interface.names.find_container key with
-  | Some (container : Resolve.Names.key) -> (
+  | Some (container : Path.key) -> (
       match Interface.Definition.find_impl_interface lookups.interface container.path with
       | Some impl ->
           (Interface.Definition.read_trait_interface lookups.interface impl.implements.trait)
@@ -44,7 +44,7 @@ let collect_parameter_types (definition : Syntax.definition) =
   | _ -> ());
   types
 
-let check_definition (lookups : Lookups.t) (key : Resolve.Names.key) : result =
+let check_definition (lookups : Lookups.t) (key : Path.key) : result =
   let elaborated = lookups.interface.read_elaborated_interface key in
   let scope = Interface.Impls.read_scope lookups.interface key in
   let context : Context.context =

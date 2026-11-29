@@ -74,7 +74,7 @@ let list_core_at text written occurrence =
       Core_walk.ignore_all with
       expression =
         (fun (node : Core.expression) ->
-          if Core_walk.locate_origin node.origin = value.id then nodes := node :: !nodes);
+          if Source.locate_origin node.origin = value.id then nodes := node :: !nodes);
     }
     form.definition;
   List.rev !nodes

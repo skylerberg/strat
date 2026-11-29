@@ -3,13 +3,13 @@ type file_diagnostic =
   | Import of Catalog.Resolve.import
 
 type placed = { file : Path.file; base : int; stop : int; spans : Source.Definition_span.t array }
-type lookups = { read_placed : Resolve.Names.key -> placed; read_file_text : Path.file -> string }
+type lookups = { read_placed : Path.key -> placed; read_file_text : Path.file -> string }
 
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Renderer" format
 
 let locate_in (placed : placed) origin =
   let (span : Source.Definition_span.t) =
-    Source.Definition_span.locate placed.spans (Core_walk.locate_origin origin)
+    Source.Definition_span.locate placed.spans (Source.locate_origin origin)
   in
   (placed.base + span.start, placed.base + span.stop)
 
@@ -23,8 +23,8 @@ let render_description lookups key (description : Catalog.description) =
     | In_definition (other, origin) ->
         let placed = lookups.read_placed other in
         if placed.file <> home.file then
-          raise_bug "a location in %s, outside the file of %s" (Resolve.Names.show_key other)
-            (Resolve.Names.show_key key)
+          raise_bug "a location in %s, outside the file of %s" (Path.show_key other)
+            (Path.show_key key)
         else locate_in placed origin
   in
   let read_quoted : Catalog.node -> Description.quoted = function

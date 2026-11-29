@@ -162,3 +162,8 @@ end
 module Map = Map.Make (Ordered)
 
 type key = { module_ : module_; path : t; ordinal : int }
+
+let show_key key =
+  if key.ordinal = 0 then show key.path else Printf.sprintf "%s#%d" (show key.path) key.ordinal
+
+type parameter = { owner : t; name : string }

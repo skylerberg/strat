@@ -387,12 +387,10 @@ let () =
             make_package { Path.owner = Some "truss"; name = "tls" } [];
           ]
       in
-      if List.assoc { Path.owner = Some "truss"; name = "tls" } held <> [ Prelude "NetworkClient" ]
-      then
+      let tls : Path.package = { owner = Some "truss"; name = "tls" } in
+      if List.assoc tls held <> [ Prelude "NetworkClient" ] then
         Harness.fail "holds [%s]"
-          (String.concat "; "
-             (List.map Grant.show_capability
-                (List.assoc { Path.owner = Some "truss"; name = "tls" } held))));
+          (String.concat "; " (List.map Grant.show_capability (List.assoc tls held))));
   Harness.test "a package holds every capability any of its users grants it" (fun () ->
       let held =
         Registry.Selection.For_testing.list_holds
@@ -408,10 +406,9 @@ let () =
             make_package { Path.owner = Some "truss"; name = "tls" } [];
           ]
       in
-      if
-        List.assoc { Path.owner = Some "truss"; name = "tls" } held
-        <> [ Prelude "NetworkClient"; Prelude "Random" ]
-      then Harness.fail "holds another");
+      let tls : Path.package = { owner = Some "truss"; name = "tls" } in
+      if List.assoc tls held <> [ Prelude "NetworkClient"; Prelude "Random" ] then
+        Harness.fail "holds another");
   Harness.test
     "a package holds a capability that its user holds, whether each manifest writes it by its name \
      or by its full path" (fun () ->
@@ -420,8 +417,8 @@ let () =
         | { package = Some package; _ } -> package.dependencies
         | { package = None; _ } -> failwith "the manifest has no package"
       in
-      let http = { Path.owner = Some "truss"; name = "http" }
-      and tls = { Path.owner = Some "truss"; name = "tls" } in
+      let http : Path.package = { owner = Some "truss"; name = "http" }
+      and tls : Path.package = { owner = Some "truss"; name = "tls" } in
       let http_package = make_package http [] in
       let lock =
         Registry.Lock.print
