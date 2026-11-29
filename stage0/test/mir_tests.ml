@@ -547,7 +547,6 @@ let () =
             module_;
             trait = { path = Top { module_; name = "Shape" }; arguments = []; associated = [] };
             for_type = Top { module_; name = type_name };
-            is_derived = false;
           }
       in
       let parts = make_mir_parts packages in
@@ -934,7 +933,6 @@ let make_derived_impl type_name trait : Path.t =
       module_ = Support.parse_module "app.main";
       trait = { path = Well_known.make_path trait; arguments = []; associated = [] };
       for_type = Support.make_top_path "app.main" type_name;
-      is_derived = true;
     }
 
 let expect_paths ~expected paths =
@@ -970,7 +968,7 @@ let () =
           ]);
   Harness.test "a derived method of a type that holds itself calls itself" (fun () ->
       expect_edges (equal_of "Tree")
-        ~expected:[ "derived standard.core.Equal for app.main.Tree.equal"; meters_equal ]);
+        ~expected:[ "app.main.impl standard.core.Equal for app.main.Tree.equal"; meters_equal ]);
   Harness.test
     "a derived method of a type that holds a list of itself calls the list's method and gives it \
      the type's impl" (fun () ->
@@ -978,43 +976,69 @@ let () =
         ~expected:
           [
             "standard.list.impl standard.core.Equal for standard.list.List.equal";
-            "derived standard.core.Equal for app.main.Forest.equal";
-            "derived standard.core.Equal for app.main.Forest.not_equal";
+            "app.main.impl standard.core.Equal for app.main.Forest.equal";
+            "app.main.impl standard.core.Equal for app.main.Forest.not_equal";
           ]);
   Harness.test "a derived method has no call edge for a field of a type parameter's type" (fun () ->
       expect_edges (equal_of "Pair") ~expected:[ meters_equal ]);
   Harness.test "a derived method calls the derived method of a field whose type derives the trait"
     (fun () ->
       expect_edges (equal_of "Outer")
-        ~expected:[ "derived standard.core.Equal for app.main.Span.equal" ]);
+        ~expected:[ "app.main.impl standard.core.Equal for app.main.Span.equal" ]);
   Harness.test "a derived default calls the default of each field that has no written default"
     (fun () ->
       expect_edges (default_of "Limits") ~expected:[];
       expect_edges (default_of "Config")
-        ~expected:[ "derived standard.core.Default for app.main.Limits.default" ]);
+        ~expected:[ "app.main.impl standard.core.Default for app.main.Limits.default" ]);
   Harness.test "a call resolved to a derived method is a call edge to that method" (fun () ->
       expect_edges
         (Support.make_top_path "app.main" "make")
-        ~expected:[ "derived standard.core.Default for app.main.Config.default" ]);
+        ~expected:[ "app.main.impl standard.core.Default for app.main.Config.default" ]);
   let expect_assumed path ~expected =
     expect_paths ~expected (Mir.Call_edges.list_assumed_paths (Lazy.force lookups) path)
   in
   let meters_impl = "app.main.impl standard.core.Equal for app.main.Meters" in
-  Harness.test "a derived impl assumes the impl of each field's type, and not its own" (fun () ->
-      expect_assumed (make_derived_impl "Span" Equal) ~expected:[ meters_impl ];
-      expect_assumed (make_derived_impl "Tree" Equal) ~expected:[ meters_impl ];
-      expect_assumed (make_derived_impl "Pair" Equal) ~expected:[ meters_impl ];
-      expect_assumed
-        (make_derived_impl "Forest" Equal)
-        ~expected:[ "standard.list.impl standard.core.Equal for standard.list.List" ]);
-  Harness.test
-    "a derived impl and a comparison assume the derived impl of a field's type and not the impls \
-     of its fields" (fun () ->
-      expect_assumed (make_derived_impl "Outer" Equal)
-        ~expected:[ "derived standard.core.Equal for app.main.Span" ];
+  Harness.test "a derived impl assumes its own method, and its method assumes the fields' impls"
+    (fun () ->
+      expect_assumed (make_derived_impl "Span" Equal)
+        ~expected:[ "app.main.impl standard.core.Equal for app.main.Span.equal" ];
+      expect_assumed (equal_of "Span")
+        ~expected:[ "app.main.Meters"; "app.main.Span"; meters_impl; meters_equal ];
+      expect_assumed (equal_of "Tree")
+        ~expected:
+          [
+            "app.main.Meters";
+            "app.main.Tree";
+            meters_impl;
+            meters_equal;
+            "app.main.impl standard.core.Equal for app.main.Tree";
+            "app.main.impl standard.core.Equal for app.main.Tree.equal";
+          ];
+      expect_assumed (equal_of "Pair")
+        ~expected:[ "app.main.Meters"; "app.main.Pair"; meters_impl; meters_equal ];
+      expect_assumed (equal_of "Forest")
+        ~expected:
+          [
+            "app.main.Forest";
+            "app.main.impl standard.core.Equal for app.main.Forest";
+            "app.main.impl standard.core.Equal for app.main.Forest.equal";
+            "app.main.impl standard.core.Equal for app.main.Forest.not_equal";
+            "standard.list.impl standard.core.Equal for standard.list.List";
+            "standard.list.impl standard.core.Equal for standard.list.List.equal";
+          ]);
+  Harness.test "a derived impl's method and a comparison assume the derived impl of a field's type"
+    (fun () ->
+      expect_assumed (equal_of "Outer")
+        ~expected:
+          [
+            "app.main.Outer";
+            "app.main.Span";
+            "app.main.impl standard.core.Equal for app.main.Span";
+            "app.main.impl standard.core.Equal for app.main.Span.equal";
+          ];
       expect_assumed
         (Support.make_top_path "app.main" "same_outer")
-        ~expected:[ "app.main.Outer"; "derived standard.core.Equal for app.main.Outer" ])
+        ~expected:[ "app.main.Outer"; "app.main.impl standard.core.Equal for app.main.Outer" ])
 
 let () =
   let lookups = lazy (make_call_edge_lookups Fixtures.Mir.code_reading_constants) in
@@ -1149,7 +1173,7 @@ let () =
           [
             "standard.numbers.signed.impl standard.core.Ordered for \
              standard.intrinsic.Int64.compare";
-            "derived standard.core.Equal for standard.core.Ordering.equal";
+            "standard.core.impl standard.core.Equal for standard.core.Ordering.equal";
           ]
         (list_edges (find_edge ~ending:"Int64.max" (list_edges (raised_of_shelf ())))));
   Harness.test "the body of a provided method calls its trait's method where it calls through Self"

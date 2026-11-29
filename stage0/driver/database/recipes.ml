@@ -100,9 +100,12 @@ let is_unresolved : Tracker.state option -> bool = function
   | Some (Has_failed | Is_blocked) -> true
   | Some Has_value | None -> false
 
-let is_derived_definition (row : Store.definition) =
-  let key = Declarations.decode_key row.key in
-  Path.is_derived_impl key.path || Path.is_derived_method key.path
+let is_synthetic_definition (database : Tracker.t) (row : Store.definition) =
+  match Store.find_spans database.store Main ~definition:row.id with
+  | Some encoded ->
+      Source.Definition_span.is_synthetic
+        (Marshal.from_string encoded 0 : Source.Definition_span.t array)
+  | None -> false
 
 let run_resolve (database : Tracker.t) (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -165,7 +168,7 @@ let run_resolve (database : Tracker.t) (row : Store.definition) =
   if List.mem (Some Tracker.Has_failed) states_before || has_failed then
     Tracker.replace_definition_diagnostics database Resolve ~package:key.module_.package
       ~definition:row.id
-      (if is_derived_definition row then []
+      (if is_synthetic_definition database row then []
        else List.concat_map (fun (_, _, diagnostics) -> diagnostics) outcomes)
 
 let drain_check_imports (database : Tracker.t) ?on_bug ids =
@@ -303,7 +306,7 @@ let run_fact database stage fact (row : Store.definition) ~id compute =
   ignore (Tracker.write database fact ~id (Some outcome));
   Tracker.replace_definition_diagnostics database stage
     ~package:(Declarations.decode_key row.key).module_.package ~definition:id
-    (if is_derived_definition row then [] else diagnostics)
+    (if is_synthetic_definition database row then [] else diagnostics)
 
 let run_constant_value database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -468,7 +471,7 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
   ignore (Tracker.write database Facts.body ~id:row.id (Some outcome));
   Tracker.replace_definition_diagnostics database Check_body ~package:key.module_.package
     ~definition:row.id
-    (if is_derived_definition row then [] else diagnostics)
+    (if is_synthetic_definition database row then [] else diagnostics)
 
 let run_check_ownership database (row : Store.definition) =
   let key = Declarations.decode_key row.key in

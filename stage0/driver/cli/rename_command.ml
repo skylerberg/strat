@@ -105,9 +105,10 @@ let parse_module_path package text =
   | { member = Some _; _ } | (exception Outcome.Cannot_run _) -> None
 
 let list_definition_occurrences database (names : Resolve.Names.lookups) (key : Resolve.Names.key) =
-  if Path.is_derived_impl key.path || Path.is_derived_method key.path then []
+  if Source.Node_order.is_synthetic (names.read_order key) then []
   else
     let source_lookups = Database.make_source_lookups database in
+    let definition = names.read_definition key and spans = source_lookups.read_spans key in
     match Database.read_resolved database key with
     | Some resolved ->
         let ({ file; base } : Resolve.Names.place) = source_lookups.read_place key in
@@ -119,8 +120,7 @@ let list_definition_occurrences database (names : Resolve.Names.lookups) (key : 
         List.map
           (fun ({ span; target } : Inspect.References.occurrence) ->
             (file, Source.Definition_span.to_file ~base span, target))
-          (Inspect.References.list_occurrences ~path:key.path (source_lookups.read_spans key)
-             (names.read_definition key) resolved tables)
+          (Inspect.References.list_occurrences ~path:key.path spans definition resolved tables)
     | None -> []
 
 let list_module_occurrences database snapshot packages (module_ : Path.module_) =

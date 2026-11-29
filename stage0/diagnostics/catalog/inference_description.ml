@@ -283,12 +283,6 @@ let describe : Inference.t -> Nodes.description = function
               "An assertion `by bit_vector` can name only integers and booleans, and this is a \
                `%s`."
               (Types.show type_)))
-  | Unchecked_invariant { at = origin } ->
-      make Cannot_derive (Build.at origin)
-        (say
-           "This invariant cannot be checked at run time, so `serialization.Deserialize` cannot be \
-            derived: a value read from data might break it. Write the `impl`, which checks the \
-            value another way.")
   | Argument_count { at = origin; callee; expected; given } ->
       let given_text = show_count given "is" "are" in
       make

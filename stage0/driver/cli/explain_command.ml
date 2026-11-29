@@ -34,7 +34,7 @@ let run ~position =
             let ({ base; _ } : Resolve.Names.place) = source_lookups.read_place key in
             let text = source_lookups.read_text key in
             if
-              (not (Path.is_derived_impl key.path || Path.is_derived_method key.path))
+              (not (Source.Node_order.is_synthetic (names.read_order key)))
               && base <= offset
               && offset <= base + String.length text
             then

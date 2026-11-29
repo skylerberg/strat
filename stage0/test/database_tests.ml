@@ -7,14 +7,13 @@ let make_key path : Resolve.Names.key =
 let make_main_key name = make_key (make_main_path name)
 let make_method owner name : Path.t = Method { owner; name }
 
-let make_impl_method ?(module_ = "app.main") ?(is_derived = false) ~trait ~for_type name =
+let make_impl_method ?(module_ = "app.main") ~trait ~for_type name =
   make_method
     (Impl
        {
          module_ = Support.parse_module module_;
          trait = { path = trait; arguments = []; associated = [] };
          for_type;
-         is_derived;
        })
     name
 
@@ -405,8 +404,7 @@ let version_with_a_written_default =
 let default_trait = Support.make_top_path "standard.core" "Default"
 
 let derived_version_default =
-  make_impl_method ~is_derived:true ~trait:default_trait ~for_type:(make_main_path "Version")
-    "default"
+  make_impl_method ~trait:default_trait ~for_type:(make_main_path "Version") "default"
 
 let expect_recursion_group text ~of_:name ~expected =
   let database = build [ ("app.main", text) ] in
@@ -999,11 +997,10 @@ let () =
       let file = Support.parse_file "app.main" in
       List.iter
         (fun (declaration : Resolve.Names.declaration) ->
-          if not (Path.is_derived_impl declaration.key.path) then
-            match Database.For_testing.find_proof (Support.prove database file) declaration.key with
-            | Some (Value _) -> ()
-            | Some (Failed | Blocked) | None ->
-                Harness.fail "%s has no proof" (Path.show declaration.key.path))
+          match Database.For_testing.find_proof (Support.prove database file) declaration.key with
+          | Some (Value _) -> ()
+          | Some (Failed | Blocked) | None ->
+              Harness.fail "%s has no proof" (Path.show declaration.key.path))
         ((Database.make_name_lookups database).list_declarations_in file));
   Harness.test "a definition may abort where it or a callee allocates" (fun () ->
       let source =
@@ -1714,24 +1711,7 @@ let () =
       in
       expect_included recomputed ~parts:[ Checked_body (make_main_key "calls_second") ];
       expect_untouched recomputed
-        ~is_excluded:(is_part_of [ make_main_path "uses_first"; make_main_path "uses_second" ]));
-  Harness.test "reformatting an invariant does not recompute the derived Deserialize or its readers"
-    (fun () ->
-      let make_signup invariant =
-        [
-          ( "app.main",
-            "use standard.serialization\ntype Signup(age: UInt32)\n  invariant " ^ invariant
-            ^ "\n  derives serialization.Deserialize\n" );
-        ]
-      in
-      expect_recomputed
-        (list_propagated ~before:(make_signup "age >= 13") ~after:(make_signup "age  >=\t13"))
-        ~exactly:
-          [
-            Import_check (Support.parse_file "app.main");
-            Declared (Support.parse_module "app.main");
-            Parsed (Support.parse_file "app.main");
-          ])
+        ~is_excluded:(is_part_of [ make_main_path "uses_first"; make_main_path "uses_second" ]))
 
 let make_lowered_program test =
   [

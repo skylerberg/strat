@@ -51,7 +51,7 @@ type t =
   | Method of { owner : t; name : string }
   | Member_constant of { owner : t; name : string }
   | Default of { owner : t; variant : string option; name : string }
-  | Impl of { module_ : module_; trait : reference; for_type : t; is_derived : bool }
+  | Impl of { module_ : module_; trait : reference; for_type : t }
   | Test of { module_ : module_; name : string }
   | Law_proof of { module_ : module_; trait : reference; law : string; for_type : t }
   | Unresolved of { file : file; names : string list }
@@ -65,12 +65,6 @@ let make_standard_path modules name = Top { module_ = make_standard_module modul
 
 let is_entry_point = function
   | Top { module_ = { modules = []; _ }; name = "main" } -> true
-  | _ -> false
-
-let is_derived_impl = function Impl { is_derived = true; _ } -> true | _ -> false
-
-let is_derived_method = function
-  | Method { owner = Impl { is_derived = true; _ }; _ } -> true
   | _ -> false
 
 let rec locate_package = function
@@ -99,9 +93,7 @@ and is_resolved_argument = function
 
 let rec show_name = function
   | Top { name; _ } | Test { name; _ } -> name
-  | Impl { trait; is_derived = true; _ } -> show_name trait.path
-  | Impl { trait; for_type; is_derived = false; _ } ->
-      show_name trait.path ^ " for " ^ show_name for_type
+  | Impl { trait; for_type; _ } -> show_name trait.path ^ " for " ^ show_name for_type
   | Law_proof { trait; law; for_type; _ } ->
       show_name trait.path ^ "." ^ law ^ " for " ^ show_name for_type
   | Unresolved { names; _ } -> String.concat "." names
@@ -113,9 +105,7 @@ let rec show = function
   | Default { owner; variant = None; name } -> Printf.sprintf "%s(%s)" (show owner) name
   | Default { owner; variant = Some variant; name } ->
       Printf.sprintf "%s.%s(%s)" (show owner) variant name
-  | Impl { trait; for_type; is_derived = true; _ } ->
-      Printf.sprintf "derived %s for %s" (show_reference trait) (show for_type)
-  | Impl { module_; trait; for_type; is_derived = false } ->
+  | Impl { module_; trait; for_type } ->
       Printf.sprintf "%s.impl %s for %s" (show_module module_) (show_reference trait)
         (show for_type)
   | Test { module_; name } -> Printf.sprintf "%s.test %S" (show_module module_) name

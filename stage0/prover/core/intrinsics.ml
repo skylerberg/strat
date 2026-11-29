@@ -390,26 +390,10 @@ let translate_lend (frame : State.frame) ~(site : Invocation.site) (lend : Intri
       Facts.raise_bug "`%s` without an element type, a container, and an index"
         (Intrinsic.show_operation (Lend lend))
 
-let read_invariant (frame : State.frame) (values : State.passed list) result_type =
-  match values with
-  | [ subject; clause ] -> (
-      match (clause.term, Validity.find_invariants frame.environment subject.type_) with
-      | Logic.Integer index, Some (source, written) -> (
-          match List.nth_opt written (Z.to_int index) with
-          | Some invariant ->
-              let inner =
-                Validity.make_type_frame frame source subject.type_ ~self:(Some subject.term)
-              in
-              snd (Validity.read_specification inner invariant)
-          | None -> Encoding.arrive frame "holds" result_type)
-      | _ -> Encoding.arrive frame "holds" result_type)
-  | _ -> Encoding.arrive frame "holds" result_type
-
 let translate_runtime (frame : State.frame) ~(site : Invocation.site) (runtime : Intrinsic.runtime)
     (values : State.passed list) ~changed result_type known =
   let operands = List.map (fun (passed : State.passed) -> passed.term) values in
   match runtime with
-  | Holds_invariant -> read_invariant frame values result_type
   | Shared_update ->
       Validity.assume_valid frame result_type (Lazy.force known);
       Lazy.force known
@@ -484,8 +468,8 @@ let keeps_potential : Intrinsic.operation -> bool = function
       | Storage_as | Storage_model | Array_model | Storage_address )
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Run_test | Report_tests_to | Live_blocks
-      | Environment_entry | Coroutine_resume | Coroutine_suspend | Holds_invariant | Shared_key
-      | System_is_os _ | System_is_architecture _ | Libc_number _ ) ->
+      | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key | System_is_os _
+      | System_is_architecture _ | Libc_number _ ) ->
       true
   | Buffer
       ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen

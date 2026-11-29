@@ -206,22 +206,6 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
         implementations;
       Statements.check_block_value state env ?expected body
   | Block body -> Values.check_block state env ?expected body
-  | Method_cost_of { metric; trait; method_; self_type } ->
-      let self_type = Interface.Elaborator.elaborate_type (State.read_context state) self_type in
-      State.elaborate state value.id
-        (Specification_call
-           (Method_cost
-              {
-                metric;
-                trait = { trait; trait_arguments = []; associated = [] };
-                name = method_;
-                self_type;
-              }));
-      Types.Integer
-  | Holds_invariant { value = tested; self_type; _ } ->
-      let self_type = Interface.Elaborator.elaborate_type (State.read_context state) self_type in
-      check state env tested self_type;
-      Types.bool
   | Expression_error -> Types.Error Catalog.reported_elsewhere
 
 and check_member_value state env (value : Syntax.expression) (base : Syntax.expression)

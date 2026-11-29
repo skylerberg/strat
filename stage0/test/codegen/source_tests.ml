@@ -44,7 +44,6 @@ let () =
                        trait =
                          { path = Well_known.make_path Equal; arguments = []; associated = [] };
                        for_type = Top { module_ = Codegen_support.example; name = "Both" };
-                       is_derived = true;
                      });
             instantiation = Ground.no_instantiation;
             assumed = [];

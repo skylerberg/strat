@@ -900,39 +900,6 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
         }
   | Provide { implementations; body } -> build_provide form env implementations body
   | Block body -> Block (build_block form env body)
-  | Method_cost_of _ -> (
-      match form.tables.elaborations.(value.id) with
-      | Some (Specification_call (Method_cost { metric; trait; name; self_type })) ->
-          Method_cost
-            {
-              metric;
-              method_ =
-                Trait_method
-                  {
-                    trait;
-                    name;
-                    self_type;
-                    instantiation = Types.no_instantiation;
-                    evidence = Bound;
-                  };
-            }
-      | _ -> raise_bug "a method cost has no elaboration")
-  | Holds_invariant { value = tested; self_type; index } ->
-      let self_type = Interface.Elaborator.elaborate_type form.context self_type in
-      let tested_expr = build_expression form env tested in
-      let origin = Core.Written value.id in
-      let index_expr =
-        make_synthetic_expression form ~origin (Types.make_builtin UInt64)
-          (Integer (Z.of_int index))
-      in
-      Call
-        (make_call form
-           ~callee:
-             (Intrinsic
-                { operation = Runtime Holds_invariant; type_arguments = [ Types.Type self_type ] })
-           ~arguments:
-             [ Operands.build_argument Read tested_expr; Operands.build_argument Read index_expr ]
-           ~lends:None)
   | Parenthesized _ | Mode _ -> raise_bug "a wrapper has no node of its own"
   | Self_type_value | Expression_error ->
       raise_bug "%s is not a value and has no core node" (show_node value.id)

@@ -205,18 +205,6 @@ let check_bit_vector_names state (form : Core.t) =
        })
     form.definition
 
-let check_deserialized_invariants state (elaborated : Interface.Environment.elaborated_interface)
-    (form : Core.t) =
-  match (form.definition, elaborated.interface) with
-  | Type { invariants; _ }, Type_interface interface
-    when List.exists (Well_known.is Deserialize) interface.derives ->
-      List.iter
-        (fun (invariant : Core.condition) ->
-          if not invariant.executable then
-            State.report state (Unchecked_invariant { at = invariant.value.origin }))
-        invariants
-  | _ -> ()
-
 let check_definition (state : State.state) (elaborated : Interface.Environment.elaborated_interface)
     ~checks_body ~has_syntax_error =
   let definition = state.definition in
@@ -473,7 +461,6 @@ let check (lookups : Lookups.t) (key : Resolve.Names.key) ~checks_body =
     | Some form ->
         check_bit_vector_names state form;
         let capability_uses = Capabilities.check state elaborated form in
-        check_deserialized_invariants state elaborated form;
         Some capability_uses
     | None ->
         state.capability_solution <- Some (Hashtbl.create 1);

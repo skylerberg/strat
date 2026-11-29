@@ -53,7 +53,6 @@ let make_constructor_symbol (ty : Types.ty) variant =
   Logic.Symbol.Constructor { type_ = ty; variant }
 
 let make_selector_symbol ty variant field = Logic.Symbol.Field { type_ = ty; variant; field }
-let is_standard_equal = Well_known.is Equal
 let sequence_path : Path.t = Well_known.make_path Sequence
 
 let make_sequence_type element =
@@ -171,21 +170,9 @@ let list_constructors (environment : State.environment) (ty : Types.ty) =
                fields )))
       (find_constructors environment ty)
 
-let rec is_equality_identity (environment : State.environment) ?(seen = []) (ty : Types.ty) =
+let is_equality_identity (_environment : State.environment) ?(seen = []) (ty : Types.ty) =
+  ignore seen;
   is_numeric ty || is_bool ty || Types.is_builtin Character ty || Types.equal ty Types.unit
-  || List.exists (Types.equal ty) seen
-  ||
-  match (find_visible_type environment ty, find_constructors environment ty) with
-  | Some (interface, _), Some shape ->
-      List.exists is_standard_equal interface.derives
-      && List.for_all
-           (fun (_, fields) ->
-             List.for_all
-               (fun (_, field_type) ->
-                 is_equality_identity environment ~seen:(ty :: seen) field_type)
-               fields)
-           shape
-  | _ -> false
 
 let make_in_range ty term =
   match Types.list_value_ranges ty with

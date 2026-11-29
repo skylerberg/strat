@@ -250,12 +250,12 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
         declare
           (Member_constant { owner = resolve_owner head; name = name.text })
           Member_constant false
-    | Impl { is_derived; trait_; type_; _ } ->
+    | Impl { trait_; type_; _ } ->
         let trait, for_type = resolve_local_header item trait_ type_ in
         make_written index
           ~visibility:(derive_header_visibility lookups trait for_type)
           item
-          (Impl { module_; trait; for_type; is_derived })
+          (Impl { module_; trait; for_type })
           Impl (type_.generics <> [])
     | Test { name; _ } ->
         let text =
@@ -291,7 +291,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
             let resolve_trait path =
               resolve_head lookups ~from:module_ ~imports path ~kinds:[ Trait ]
             in
-            top_level :: Derive.expand ~resolve_trait ~type_path ~text top_level.definition
+            top_level :: Derive.expand ~resolve_trait ~type_path top_level.definition
         | _ -> [ top_level ])
       top_levels
   in

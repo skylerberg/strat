@@ -89,7 +89,6 @@ type runtime =
   | Tasks_spawn
   | Shared_new
   | Shared_update
-  | Holds_invariant
   | Shared_key
   | System_is_os of Libc.os
   | System_is_architecture of Libc.architecture
@@ -185,7 +184,6 @@ let list_runtime_operations =
     Tasks_spawn;
     Shared_new;
     Shared_update;
-    Holds_invariant;
     Shared_key;
   ]
   @ List.map (fun os -> System_is_os os) Libc.oses
@@ -281,7 +279,6 @@ let show_runtime : runtime -> string = function
   | Tasks_spawn -> "tasks_spawn"
   | Shared_new -> "shared_new"
   | Shared_update -> "shared_update"
-  | Holds_invariant -> "holds_invariant"
   | Shared_key -> "shared_key"
   | System_is_os Linux -> "system_is_linux"
   | System_is_os Macos -> "system_is_macos"
@@ -365,7 +362,6 @@ let classify_cost = function
       ( Crash | Handle_from | Handle_descriptor | Handle_release | Report_tests_to | Live_blocks
       | Libc_number _ | System_is_os _ | System_is_architecture _ ) ->
       { time = Constant_time; allocations = No_allocations }
-  | Runtime Holds_invariant -> { time = Unbounded_time; allocations = Unknown_allocations }
   | Buffer (Compare_bytes | Storage_remove | Storage_insert) ->
       { time = Linear_in 0; allocations = No_allocations }
   | Buffer Find_byte | Runtime Environment_entry ->

@@ -441,28 +441,90 @@ let find_static_bound (frame : State.frame) (metric : Language.Metric.t) (clause
         | (Units | At_most | Exactly), (Order_of _ | At_most _ | Exactly _) -> None)
     clauses.costs
 
-let find_body_cost (frame : State.frame) (metric : Language.Metric.t) path ~substitution ~self_type
-    =
+let rec drop_parameter_branches parameter_symbols (term : Logic.term) =
+  if not (Logic.mentions parameter_symbols term) then Some term
+  else
+    match term with
+    | Logic.Operation (((Add | Subtract | Multiply | Negate) as operation), arguments) ->
+        let bounded = List.filter_map (drop_parameter_branches parameter_symbols) arguments in
+        if List.length bounded = List.length arguments then
+          Some (Logic.Operation (operation, bounded))
+        else None
+    | Logic.Operation (Ite, [ _; left; right ]) -> (
+        match
+          ( drop_parameter_branches parameter_symbols left,
+            drop_parameter_branches parameter_symbols right )
+        with
+        | Some left, Some right -> Some (Logic.larger left right)
+        | _ -> None)
+    | _ -> None
+
+let find_body_cost (frame : State.frame) (metric : Language.Metric.t) path
+    (signature : Types.signature) ~substitution ~self_type =
+  let has_mut_parameter =
+    (match signature.receiver with Some (Language.Mode.Mut, _) -> true | _ -> false)
+    || List.exists
+         (fun (parameter : Types.parameter_info) -> parameter.mode = Language.Mode.Mut)
+         signature.parameters
+  in
   match
-    ( Contracts.find_source frame.environment.lookups path,
+    ( has_mut_parameter || frame.environment.lookups.list_recursion_group path <> [],
+      signature.output,
+      Contracts.find_source frame.environment.lookups path,
       Mir.read_code frame.environment.lookups.mir path )
   with
-  | Some (source, _, _), Some { form = code; _ } -> (
+  | false, Types.Returns declared_output, Some (source, _, _), Some { form = code; _ } -> (
       let counter = Costs.make_operand_counter metric in
+      let base = make_static_frame frame source ~substitution ~self_type in
+      let result_type = Types.substitute_erased substitution declared_output in
+      let locals, types, self_term, parameter_symbols =
+        List.fold_left
+          (fun (locals, types, self_term, parameter_symbols) parameter ->
+            match code.body.locals.(parameter) with
+            | { kind = Source { local; _ }; type_; _ } ->
+                let ty = Types.substitute_erased substitution type_ in
+                let term = Encoding.arrive base "parameter" ty in
+                Validity.assume_valid base ty term;
+                let locals = Locals.add (Core_local local) term locals
+                and types = Locals.add (Core_local local) ty types
+                and self_term = if local = Self then Some term else self_term
+                and parameter_symbols =
+                  match term with
+                  | Logic.Symbol symbol -> symbol :: parameter_symbols
+                  | _ -> parameter_symbols
+                in
+                (locals, types, self_term, parameter_symbols)
+            | { kind = Temporary | Lent _; _ } -> (locals, types, self_term, parameter_symbols))
+          (Locals.empty, Locals.empty, None, [])
+          code.body.parameters
+      in
       let start =
         {
-          (make_static_frame frame source ~substitution ~self_type) with
+          base with
+          locals;
+          types;
+          self = self_term;
+          old_self = self_term;
           costs = { Facts.empty_costs with spent = [ (counter, Costs.zero) ] };
         }
       in
       let find_spent () =
-        match Lambdas.run_lambda_body start ~lambdas:code.lambdas code.body ~type_:self_type with
-        | Some (finished, result) -> (
-            match (List.assoc_opt counter finished.costs.spent, metric) with
-            | Some spent, Time ->
-                Some (Logic.add spent (Potentials.compute_potential finished self_type result))
-            | spent, (Allocations | Allocated_bytes) -> spent
-            | None, Time -> None)
+        match Lambdas.run_lambda_body start ~lambdas:code.lambdas code.body ~type_:result_type with
+        | Some (finished, result) ->
+            let spent =
+              match (List.assoc_opt counter finished.costs.spent, metric) with
+              | Some spent, Time ->
+                  Some (Logic.add spent (Potentials.compute_potential finished result_type result))
+              | spent, (Allocations | Allocated_bytes) -> spent
+              | None, Time -> None
+            in
+            Option.bind spent (fun spent ->
+                Option.map
+                  (fun bound ->
+                    match counter.counting with
+                    | Units -> Costs.reduce_constants bound
+                    | At_most | Exactly -> bound)
+                  (drop_parameter_branches parameter_symbols spent))
         | None -> None
       in
       try find_spent () with Facts.Unsupported _ -> None)
@@ -542,10 +604,11 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                 in
                 match (stated_bound, impl) with
                 | Some bound, _ -> Some bound
-                | None, Impl { is_derived = true; _ }
-                  when signature.receiver = None && signature.parameters = []
-                       && not has_own_generics ->
-                    find_body_cost frame metric path ~substitution ~self_type
+                | None, Impl { trait = { path = trait; _ }; _ }
+                  when (not has_own_generics)
+                       && (Well_known.is Equal trait || Well_known.is Hash trait
+                         || Well_known.is Ordered trait || Well_known.is Default trait) ->
+                    find_body_cost frame metric path signature ~substitution ~self_type
                 | None, _ -> None)
             | None -> None)
         | None -> None)
@@ -742,17 +805,6 @@ let spend_call_without_a_contract (frame : State.frame) (callee : Callee.t) valu
   in
   spend_operation ~after:frame ~values ~potential_change:None
     (compute_callee_amount ?capability_method frame.query frame ~uses:callee.uses ~values)
-
-let spend_derived_equality (frame : State.frame) (callee : Callee.t) values ~result_type ~result =
-  spend_operation ~after:frame ~values ~result_type
-    ~potential_change:
-      (Some
-         (fun () ->
-           Potentials.compute_call_potential_change ~before:frame ~after:frame values ~changed:[]
-             ~result_type ~result))
-    (compute_callee_amount
-       ~method_cost:(fun metric -> compute_method_cost frame metric callee)
-       frame.query frame ~uses:callee.uses ~values)
 
 let spend_indirect_call ~before ~(after : State.frame) ~location function_type called values
     ~changed ~result_type ~result =

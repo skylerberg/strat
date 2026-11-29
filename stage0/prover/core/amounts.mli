@@ -39,14 +39,6 @@ val spend_contract_call :
 
 val spend_call_without_a_contract : State.frame -> Callee.t -> State.passed list -> State.frame
 
-val spend_derived_equality :
-  State.frame ->
-  Callee.t ->
-  State.passed list ->
-  result_type:Types.ty ->
-  result:Logic.term ->
-  State.frame
-
 val spend_indirect_call :
   before:State.frame ->
   after:State.frame ->
