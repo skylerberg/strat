@@ -71,7 +71,7 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
             | Constant _ | Literal _ -> None)
           (Mir.list_changed_places
              ~list_modified:
-               (Mir.list_callee_modified_parts
+               (Mir.Call_edges.list_callee_modified_parts
                   ~read_signature:(Interface.Impls.read_signature interface)
                   interface Types.no_substitution)
              [ body.code ])
@@ -178,7 +178,7 @@ let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
 let check_ranges (context : Context.context) (tree : Mir.t) =
   let interface = context.lookups.interface in
   let list_modified =
-    Mir.list_callee_modified_parts
+    Mir.Call_edges.list_callee_modified_parts
       ~read_signature:(Interface.Impls.read_signature interface)
       interface Types.no_substitution
   in
