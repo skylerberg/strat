@@ -104,7 +104,7 @@ let make_infer database recorder : Infer.Lookups.t =
   let source = make_source database recorder in
   {
     interface = make_interface database recorder ~is_checked:true;
-    read_contract = read_of_key database recorder Facts.contract.whole;
+    read_contract = read_of_key database recorder Facts.contract_form;
     read_clause_text =
       (fun key origin ->
         Source.Definition_span.quote (source.read_text key)
@@ -144,7 +144,7 @@ let make_ownership database recorder : Ownership.Lookups.t =
   {
     find_code =
       (fun key ->
-        match read_of_key database recorder Facts.body_mir.whole key with
+        match read_of_key database recorder Facts.body_mir key with
         | Body code | Initializer code -> Some code
         | No_code -> None);
     list_places_without_keyword =
@@ -164,8 +164,8 @@ let make_mir (database : Tracker.t) recorder : Mir.lookups =
           Option.is_some
             (Tracker.find database recorder Facts.generated_mir.whole (Path.locate_package path)
                ~id:(Ids.of_path path)));
-    read_body_part = read_of_key database recorder Facts.body_mir.whole;
-    read_contract_part = read_of_key database recorder Facts.contract_mir.whole;
+    read_body_part = read_of_key database recorder Facts.body_mir;
+    read_contract_part = read_of_key database recorder Facts.contract_mir;
     read_generated_parts = read_of_path Facts.generated_mir.whole;
   }
 
@@ -256,13 +256,6 @@ let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
         Store.has_diagnostic database.store
           ~stage:(Kind.rank_stage Check_unexported)
           ~unit:(Ids.of_path path));
-    is_package_used =
-      (fun ~by dependency ->
-        let name = Path.show_package dependency in
-        recorder.note Reads (Selection Package_references) (Ids.of_package by) name;
-        Store.has_source database.store
-          ~target:(Tracker.locate (Entity Package) (Ids.of_package by) name)
-          ~source_kind:body_kind ~markers:references);
   }
 
 let locate_items (database : Tracker.t) =

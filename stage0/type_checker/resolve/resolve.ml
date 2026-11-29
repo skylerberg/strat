@@ -182,30 +182,35 @@ let resolve (lookups : Names.lookups) (key : Names.key) =
         else None ))
     sections
 
-let list_file_diagnostics (lookups : Names.lookups) (module_ : Path.module_)
-    (imports : Namespace.import list) ~(used : string list option) =
+type checked_import = {
+  import : Namespace.import;
+  module_exists : bool;
+  local_entry : Names.entry option;
+}
+
+let list_file_diagnostics ~module_ ~dependencies ~used imports =
   let diagnostics = ref [] in
   let report (import : Catalog.Resolve.import) = diagnostics := import :: !diagnostics in
   ignore
     (List.fold_left
-       (fun seen (import : Namespace.import) ->
+       (fun seen ({ import; module_exists; local_entry } : checked_import) ->
          let span = Source.make_span import.base import.stop and last = import.name in
+         let is_package_visible =
+           Names.is_package_visible ~from:module_ ~dependencies import.module_.package
+         in
          if Names.Scope.is_restricted_module ~from:module_ import.module_ then
            report (Intrinsic_module { item = span })
-         else if not (Names.is_visible_module lookups ~from:module_ import.module_) then
+         else if not (is_package_visible && module_exists) then
            report
              (Missing_module
                 {
                   item = span;
                   module_ = import.module_;
-                  path_start =
-                    (if Names.is_visible_package lookups ~from:module_ import.module_.package then
-                       None
-                     else Some module_);
+                  path_start = (if is_package_visible then None else Some module_);
                 })
          else if List.mem last seen then report (Imported_twice { item = span; last })
          else if
-           match lookups.find module_ last with
+           match local_entry with
            | Some entry -> Names.Scope.is_value_kind entry.kind
            | None -> false
          then report (Definition_named_like { item = span; last; module_ })

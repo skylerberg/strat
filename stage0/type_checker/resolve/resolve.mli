@@ -82,11 +82,17 @@ val find_head : resolved -> Syntax.expression -> head option
 val resolve :
   Names.lookups -> Names.key -> (section * (resolution, Catalog.diagnostic list) result option) list
 
+type checked_import = {
+  import : Namespace.import;
+  module_exists : bool;
+  local_entry : Names.entry option;
+}
+
 val list_file_diagnostics :
-  Names.lookups ->
-  Path.module_ ->
-  Namespace.import list ->
+  module_:Path.module_ ->
+  dependencies:Path.package list ->
   used:string list option ->
+  checked_import list ->
   Catalog.Resolve.import list
 
 type trait_header = {

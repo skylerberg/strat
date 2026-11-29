@@ -120,11 +120,9 @@ derived_interface (definition, state, value)
 signature_check (definition, state)
 type_facts      (definition, state, generics, copyable, plain, view, holds_function, contains)
 constant_value  (definition, state, value)
-contract        (definition, state, form)
-body            (definition, state, form, tables, capability_uses,
+contract        (definition, state, mir, form)
+body            (definition, state, mir, form, tables, capability_uses,
                  places_without_keyword, mode_keywords)
-body_mir        (definition, state, graph)
-contract_mir    (definition, state, graph)
 generated_mir   (definition, state, body, contract)
 call_node       (definition, state, kind, callees, size_changes)
 recursion_group (definition, state, representative, members)
@@ -149,7 +147,8 @@ of the groups whose columns changed.
 |---|---|
 | `interface.value` | Every other definition that names this one. `named` and `scope` are read only to check the definition's own signature, contract, and body. |
 | The checked interface: `interface.value` with the state of `signature_check` | Every stage after Check signatures, which takes an interface only once its signature has checked |
-| `body.form` | Build MIR |
+| `contract.mir` | List calls, Prove, Lower. `contract.form` is read by Check body. |
+| `body.mir` | List calls, Ownership, Prove, Lower. `body.form` is read by `explain`. |
 | `body.tables` | The usage check, `explain` |
 | `body.capability_uses` | The usage check |
 | `body.places_without_keyword`, `mode_keywords` | The ownership check |
@@ -162,7 +161,6 @@ of the groups whose columns changed.
 
 ```sql
 grant          (dependency, state, capabilities, unknown)
-dependency_use (dependency, state, is_used)
 item           (id, definition, key)
 lowered        (item, state, code, is_evaluated, sites)
 test_key       (item, state, key)
@@ -219,7 +217,7 @@ unit is computed.
 | A fact | A group of columns and an entity's id | The `value` of a definition's `interface` |
 | A lookup over the names | A lookup, the id of its scope, and a name | The entry `name` of a module; the members `name` of an owner; the impls of a trait for a type; the declarations of a file; the tests `name` of a package |
 | An entity | A definition's path, a file and the name of one of its imports, or a package and the name of a package that it uses | The target of a `references` edge |
-| A selection | A set of edges or of rows, and the id of the entity that scopes it | The `references` edges into the imports of a file; the `resolved` rows of a file that hold no value; the `references` edges from the bodies of a package to a package that it uses |
+| A selection | A set of edges or of rows, and the id of the entity that scopes it | The `references` edges into the imports of a file; the `resolved` rows of a file that hold no value |
 
 A change marks the units whose `reads` edge names a fact that changed, a
 lookup whose rows changed in the columns it reads, or a selection that
@@ -239,18 +237,16 @@ The orchestrator runs the stages in this order. Each row is one recipe.
 | Parse | File | `Parser.parse_source` | The file's text | `entry`, parse diagnostics |
 | Declare | Module | The declaring half of `Resolve.Namespace` | The parsed files of the module; lookups of entries, modules, and dependencies | `definition`, `syntax`, `import`, `impl`, with a row for each derived impl; `roots` edges to the items that run its tests and its package's `main` |
 | Synthesize | Impl | The trait's methods that the impl does not write | Name lookups | A `definition` row for each method the impl inherits or derives |
-| Resolve | Definition | `Resolve.resolve`, which walks the definition once | The definition's tree; name lookups | A `resolved` row for each section, `references` edges |
+| Resolve | Definition | `Resolve.resolve`, `Resolve.make_trait_header` | The definition's tree; name lookups | A `resolved` row for each section, `trait_header` for traits, `references` edges |
 | Resolve grants | Dependency | `Interface.Grants.resolve_grant` | The capabilities the manifest grants; name lookups | `grant` |
 | Check imports | File | `Resolve.list_file_diagnostics` | The file's `import` rows; the imports that a `references` edge names; whether a `resolved` row of the file holds no value, or Parse reported a syntax error in the file, either of which hides unused imports; lookups of the imported modules and of the entries of the file's module | Diagnostics |
-| Read trait headers | Trait | `Resolve.make_trait_header` | The tree and its resolved names | `trait_header` |
 | Evaluate constants | Constant | `Interface.Constants.evaluate_constant`, which evaluates a value that calls no function from its tree | The trees and resolved names of the constants it names and of the types it builds, whose field defaults it reads | `constant_value`: the value, or that it calls a function or has no value |
 | Elaborate headers | Trait, impl, or capability | `Interface.Elaborator.elaborate_header` | The tree and resolved names; trait headers, constant values, grants | `header` |
 | Elaborate | Definition | `Interface.Elaborator.elaborate_definition` | The tree and resolved names; headers | `interface` |
 | Derive interfaces | Derived impl | `Interface.Impls.derive_interface` | Interfaces | `derived_interface` |
 | Compute type facts | Type, with the types of its recursion | `Interface.Properties.compute_component_facts` | Interfaces; the type facts of the types its fields name | `type_facts` |
 | Check signatures | Definition | `Interface.Check.list_diagnostics` | Interfaces, type facts | `signature_check`, diagnostics |
-| Infer | Definition | `Infer.check_contract`, `Infer.check_body` | The tree, resolved names, and interface; lookups of interfaces and contracts | `contract`, `body`, `body_fact`, `references` edges |
-| Build MIR | Definition | `Mir.make_body_part`, `Mir.make_contract_part` | The body's and contract's forms | `body_mir`, `contract_mir` |
+| Infer | Definition | `Infer.check_contract`, `Infer.check_body`, `Mir.make_contract_part`, `Mir.make_body_part` | The tree, resolved names, and interface; lookups of interfaces and contracts | `contract`, `body`, `references` edges |
 | Generate MIR | Derived method | `Infer.derive_form` | Interfaces and contracts | `generated_mir` |
 | List calls | Definition, with the synthesized methods and derived impls | `Mir.Call_edges.list_path_edges`, `Mir.Call_edges.list_assumed_paths`, `Mir.Size_change.summarize` | MIR and interfaces | `call_node` (callees and size-change graphs), `calls` and `assumes` edges |
 | Group recursion | The definitions whose `calls` or `assumes` edges or size-change graphs changed, and their groups | Strongly connected components, once over the `calls` edges and once over both; for each recursion group, `Mir.Size_change.decide` over its members' graphs | The definitions that both reach and are reached by a changed one, the edges among them, and the size-change graphs of the members of each recursion group | `recursion_group`, `proof_group`, `termination` |
@@ -260,7 +256,6 @@ The orchestrator runs the stages in this order. Each row is one recipe.
 | Check an instantiation | Generic function or method, with the other stale units of the drain | `Package_checks.find_growing_cycles`, then `Package_checks.run` with `Instantiation` | The `instantiates` edges of its body and of each body that those edges reach, each read once for the drain | Diagnostics |
 | Check a test | Test | `Package_checks.run` with `Test` | The tests of its package that have its name | Diagnostics |
 | Check unexported | Function, method, constant, or member constant, with the other stale units of the drain | `Package_checks.classify_uses`, then `Package_checks.run` with `Unexported` | The `references` edges into the definition, one user at a time, and the declaration of each user | Diagnostics |
-| Check a dependency | Dependency | `Package_checks.run` with `Dependency` | Whether a body of the package references the dependency | `dependency_use` |
 | Prove | Definition | `Prover.prove` | MIR, contracts, `ownership`, `recursion_group`, `proof_group`, `termination`, the `may_abort` of its callees and of the `impl` methods and functions passed to them | `proof`, `hole`, `roots` edges to the items of its evaluations |
 | Decide | Definition | `Prover.pose`, the solver, `Prover.list_states` | The proof, the results of running its evaluations, and the outputs of the unit's own runs of Z3 | `verdict`, `solver_run` |
 | Lower | Item | `Lowering.lower`, `Lowering.check_calls` | MIR and interfaces; the callees of the item's definition and of each callee | `lowered`, `references` edges to the items its code names |
@@ -434,7 +429,7 @@ every proof that reads the constant standing.
 | A membership test on the rows of a join is written `+column IN (…)`, and a bare `column IN (…)` is written only where the list is to drive the index. | SQLite uses a list on a column that continues an index as part of the seek, once for each value of the list. The statement that lists the call edges among the definitions of a recursion scope tested each edge's target against the scope this way, so it sought the edge index once for each pair of definitions: 16 s of a 30 s build of the standard library, from one statement that returns 20 thousand rows. The unary plus keeps the test out of the seek. |
 | A drain selects its units from the `stale` rows, and from the entities in its scope only for the files an editor has open. | A command with no change must cost the same at every project size. Selecting from the scope read every definition of the named files once for each stage, and walked every root once for each level of the deepest chain of references. On 10,400 functions a command with no change took 438 ms, and an edit to one body took 729 ms, of which 17 ms was the edit's own work. A stale item that no settled root reaches stays stale, and each command asks about it again. |
 | The search for a proof that holds no value reads an index of those proofs alone. | A proof that is blocked while no package it depends on has a diagnostic is a compiler bug. Every command that proves searches for one, so that `check` never reports a package proven with a proof missing. The search joined every definition of the command's scope with its proof: 8 ms of a `check` with no change on 10,400 functions, and the one statement of that command that grew with the project. The index `proof_without_value` holds the proofs whose state is failed or blocked, so the search reads one row for each such proof. A definition whose Prove unit has not run is stale, and the drain before the search ends only when no stale unit of the scope is left. |
-| The checks of duplicate test names, instantiation cycles, unused definitions, and unused dependencies have one unit for each test, generic function, unexported definition, and dependency. | Each check was one unit for its package. That unit read every declaration and every `references` edge of the package, and it ran again whenever a definition was added, a body began or stopped using a definition, or a body began or stopped checking. Adding one function to a package of 10,400 took 495 ms, of which 468 ms was these four units. A test now reads the tests of its name. A dependency asks whether one `references` edge names it. The other two checks take their stale units as one set. |
+| The checks of duplicate test names, instantiation cycles, and unused definitions have one unit for each test, generic function, and unexported definition. Unused dependencies are queried directly from `edge` when manifest problems are listed. | Each check was one unit for its package. That unit read every declaration and every `references` edge of the package, and it ran again whenever a definition was added, a body began or stopped using a definition, or a body began or stopped checking. Adding one function to a package of 10,400 took 495 ms, of which 468 ms was these four units. A test now reads the tests of its name. Unused dependencies query `references` edges from `Check_body` in one statement. The other two checks take their stale units as one set. |
 | A stage whose units share a search takes its stale units as one set. | Check unexported and Check an instantiation each answer a question about a graph. One unit for each definition, searching alone, repeats the search of the others: forty generic functions whose calls grow in a chain ran 48,296 steps where ten ran 3,345. One pass over the stale units reads the edges of each definition once, so a bulk edit and a build from nothing cost in proportion to their size, as one edit does. |
 | A Check unexported unit records no read of its search, and a definition that is used holds no row of the stage. An edge that changes into a definition, a change to its visibility or container, and a user whose answer changes make the unit stale. | Whether a definition is used depends on every definition that reaches it. Recorded as reads, n unused functions that call each other store n² edges, and each is searched again when any of them changes. With the two events, a pass over the stale units visits each definition once: a search that finds no user that need not be used classifies every definition it visited, and a later search stops at a definition already classified. |
 | A diagnostic of an unused definition or dependency is hidden, and not removed, while a body of its package holds no value. | A unit that read whether its package has such a body ran again, for every unused definition of the package, each time any body began or stopped checking. The row of the diagnostic is a function of the edges alone, and the listing asks the index `body_without_value`, which holds a row only for a body that is failed or blocked. |
@@ -458,8 +453,8 @@ every proof that reads the constant standing.
 | `syntax.spans` | The node order and the broken parts that Resolve and Infer read, the listing of diagnostics, Lower |
 | `resolved.names`, `brackets`, `holes` | Elaborate, Infer, `explain` |
 | `header.value`, `interface.value` | Every stage after Elaborate |
-| `contract.form`, `body.form`, `body.tables` | Build MIR, Check bodies |
-| `body_mir.graph`, `contract_mir.graph` | Check bodies, Prove, Lower |
+| `contract.form`, `body.form`, `body.tables` | Check body, Check bodies, `explain` |
+| `body.mir`, `contract.mir` | List calls, Check bodies, Prove, Lower |
 | `proof.value` | Decide |
 | `verdict.failure` | The listing of a file's proof diagnostics |
 | `lowered.code` | Key tests, Render, and the trace of the code that a root reaches, for `holes` and for a release build's refusal of a `todo` |

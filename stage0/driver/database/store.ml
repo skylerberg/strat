@@ -145,6 +145,11 @@ let find_meta store name =
 let write_meta store name value =
   replace_row store ~table:"meta" [ ("name", Text name); ("value", Blob value) ]
 
+let encode_integers values = "[" ^ String.concat "," (List.map string_of_int values) ^ "]"
+
+let encode_texts values =
+  "[" ^ String.concat "," (List.map Diagnostic.encode_json_string values) ^ "]"
+
 type fact = {
   table : string;
   columns : string list;
@@ -250,17 +255,9 @@ type diagnostic = {
   detail : string;
 }
 
-let encode_optional = function Some value -> Integer value | None -> Null
+type unit_diagnostics = { unit : int; package : string; diagnostics : diagnostic list }
 
-let list_unit_diagnostics store schema ~stage ~unit =
-  Sql.list_rows store.sql
-    (Printf.sprintf
-       "SELECT definition, detail FROM %s.diagnostic WHERE stage = ?1 AND unit = ?2 ORDER BY \
-        position"
-       (name_schema schema))
-    [ Integer stage; Integer unit ]
-    (fun row ->
-      ((if Sql.is_null row 0 then None else Some (Sql.read_integer row 0)), Sql.read_blob row 1))
+let encode_optional = function Some value -> Integer value | None -> Null
 
 let has_diagnostic store ~stage ~unit =
   Sql.has_row store.sql "SELECT 1 FROM main.diagnostic WHERE stage = ?1 AND unit = ?2 LIMIT 1"
@@ -272,33 +269,78 @@ let mark_reported_units_stale store ~stage =
      WHERE stage = ?1"
     [ Integer stage ]
 
-let replace_diagnostics store ~stage ~unit ~package diagnostics =
-  let is_changed =
-    list_unit_diagnostics store Main ~stage ~unit
-    <> List.map (fun diagnostic -> (diagnostic.definition, diagnostic.detail)) diagnostics
-  in
-  if is_changed then begin
-    Sql.run store.sql "DELETE FROM main.diagnostic WHERE stage = ?1 AND unit = ?2"
-      [ Integer stage; Integer unit ];
-    List.iteri
-      (fun position diagnostic ->
+let replace_diagnostics store ~stage (units : unit_diagnostics list) =
+  match units with
+  | [] -> []
+  | units ->
+      let unit_ids = List.sort_uniq Int.compare (List.map (fun item -> item.unit) units) in
+      let before_by_unit = Hashtbl.create (List.length unit_ids) in
+      List.iter
+        (fun (unit, position, definition, detail) ->
+          Hashtbl.add before_by_unit unit (position, definition, detail))
+        (Sql.list_rows store.sql
+           "SELECT d.unit, d.position, d.definition, d.detail FROM json_each(?2) ids CROSS JOIN \
+            main.diagnostic d ON d.stage = ?1 AND d.unit = ids.value"
+           [ Integer stage; Text (encode_integers unit_ids) ]
+           (fun row ->
+             ( Sql.read_integer row 0,
+               Sql.read_integer row 1,
+               (if Sql.is_null row 2 then None else Some (Sql.read_integer row 2)),
+               Sql.read_blob row 3 )));
+      let changed_units = ref [] in
+      let rows_to_insert = ref [] in
+      let results =
+        List.map
+          (fun (item : unit_diagnostics) ->
+            let before =
+              List.map
+                (fun (_, definition, detail) -> (definition, detail))
+                (List.sort
+                   (fun (left, _, _) (right, _, _) -> Int.compare left right)
+                   (Hashtbl.find_all before_by_unit item.unit))
+            in
+            let after =
+              List.map
+                (fun diagnostic -> (diagnostic.definition, diagnostic.detail))
+                item.diagnostics
+            in
+            let is_changed = before <> after in
+            if is_changed then begin
+              changed_units := item.unit :: !changed_units;
+              List.iteri
+                (fun position diagnostic ->
+                  rows_to_insert :=
+                    (item.unit, position, item.package, diagnostic) :: !rows_to_insert)
+                item.diagnostics
+            end;
+            (item.unit, is_changed))
+          units
+      in
+      let changed_units = List.sort_uniq Int.compare !changed_units in
+      if changed_units <> [] then begin
         Sql.run store.sql
-          "INSERT INTO main.diagnostic (stage, unit, position, package, definition, file, \
-           severity, code, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
-          [
-            Integer stage;
-            Integer unit;
-            Integer position;
-            Text package;
-            encode_optional diagnostic.definition;
-            encode_optional diagnostic.file;
-            Text (if diagnostic.is_error then "error" else "warning");
-            Text diagnostic.code;
-            Blob diagnostic.detail;
-          ])
-      diagnostics
-  end;
-  is_changed
+          "DELETE FROM main.diagnostic WHERE stage = ?1 AND unit IN (SELECT value FROM \
+           json_each(?2))"
+          [ Integer stage; Text (encode_integers changed_units) ];
+        List.iter
+          (fun (unit, position, package, (diagnostic : diagnostic)) ->
+            Sql.run store.sql
+              "INSERT INTO main.diagnostic (stage, unit, position, package, definition, file, \
+               severity, code, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+              [
+                Integer stage;
+                Integer unit;
+                Integer position;
+                Text package;
+                encode_optional diagnostic.definition;
+                encode_optional diagnostic.file;
+                Text (if diagnostic.is_error then "error" else "warning");
+                Text diagnostic.code;
+                Blob diagnostic.detail;
+              ])
+          (List.rev !rows_to_insert)
+      end;
+      results
 
 let has_unchecked_body store ~package ~skipped_kind =
   Sql.has_row store.sql
@@ -342,64 +384,132 @@ let list_edges store schema ~(source : endpoint) =
         markers = Sql.read_integer row 3;
       })
 
-let encode_integers values = "[" ^ String.concat "," (List.map string_of_int values) ^ "]"
-
-let encode_texts values =
-  "[" ^ String.concat "," (List.map Diagnostic.encode_json_string values) ^ "]"
-
 type edge_change = { changed : endpoint; before : int; after : int }
 
-let replace_edges store ~(source : endpoint) edges =
-  let before = Hashtbl.create 16 in
-  List.iter
-    (fun { target; markers } -> Hashtbl.replace before target markers)
-    (list_edges store Main ~source);
-  let written =
-    List.filter_map
-      (fun { target; markers } ->
-        let markers_before = Option.value (Hashtbl.find_opt before target) ~default:0 in
-        Hashtbl.remove before target;
-        if markers_before = markers then None
-        else Some { changed = target; before = markers_before; after = markers })
-      edges
-  in
-  let removed =
-    Hashtbl.fold
-      (fun target markers removed -> { changed = target; before = markers; after = 0 } :: removed)
-      before []
-  in
-  let encode_rows changes =
-    "["
-    ^ String.concat ","
-        (List.map
-           (fun { changed = target; after; _ } ->
-             Printf.sprintf "[%d,%d,%s,%d]" target.kind target.id
-               (Diagnostic.encode_json_string target.name)
-               after)
-           changes)
-    ^ "]"
-  in
-  if written <> [] then
-    Sql.run store.sql
-      "INSERT OR REPLACE INTO main.edge (source_kind, source, target_kind, target, name, markers) \
-       SELECT ?1, ?2, json_extract(value, '$[0]'), json_extract(value, '$[1]'), \
-       json_extract(value, '$[2]'), json_extract(value, '$[3]') FROM json_each(?3)"
-      [ Integer source.kind; Integer source.id; Text (encode_rows written) ];
-  if removed <> [] then
-    Sql.run store.sql
-      "DELETE FROM main.edge WHERE source_kind = ?1 AND source = ?2 AND (target_kind, target, \
-       name) IN (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), \
-       json_extract(value, '$[2]') FROM json_each(?3))"
-      [ Integer source.kind; Integer source.id; Text (encode_rows removed) ];
-  written @ removed
+let replace_edges store ~source_kind units =
+  match units with
+  | [] -> []
+  | units ->
+      let source_ids = List.sort_uniq Int.compare (List.map fst units) in
+      let before_by_source = Hashtbl.create (List.length source_ids) in
+      List.iter
+        (fun (source, target, markers) ->
+          let table =
+            match Hashtbl.find_opt before_by_source source with
+            | Some table -> table
+            | None ->
+                let table = Hashtbl.create 8 in
+                Hashtbl.replace before_by_source source table;
+                table
+          in
+          Hashtbl.replace table target markers)
+        (Sql.list_rows store.sql
+           "SELECT e.source, e.target_kind, e.target, e.name, e.markers FROM json_each(?2) ids \
+            CROSS JOIN main.edge e ON e.source_kind = ?1 AND e.source = ids.value"
+           [ Integer source_kind; Text (encode_integers source_ids) ]
+           (fun row ->
+             ( Sql.read_integer row 0,
+               {
+                 kind = Sql.read_integer row 1;
+                 id = Sql.read_integer row 2;
+                 name = Sql.read_text row 3;
+               },
+               Sql.read_integer row 4 )));
+      let all_written = ref [] in
+      let all_removed = ref [] in
+      let changes_by_unit =
+        List.map
+          (fun (source, edges) ->
+            let before =
+              match Hashtbl.find_opt before_by_source source with
+              | Some table -> table
+              | None -> Hashtbl.create 0
+            in
+            let written =
+              List.filter_map
+                (fun { target; markers } ->
+                  let markers_before = Option.value (Hashtbl.find_opt before target) ~default:0 in
+                  Hashtbl.remove before target;
+                  if markers_before = markers then None
+                  else begin
+                    all_written := (source, target, markers) :: !all_written;
+                    Some { changed = target; before = markers_before; after = markers }
+                  end)
+                edges
+            in
+            let removed =
+              Hashtbl.fold
+                (fun target markers removed ->
+                  all_removed := (source, target) :: !all_removed;
+                  { changed = target; before = markers; after = 0 } :: removed)
+                before []
+            in
+            (source, written @ removed))
+          units
+      in
+      if !all_written <> [] then
+        Sql.run store.sql
+          "INSERT OR REPLACE INTO main.edge (source_kind, source, target_kind, target, name, \
+           markers) SELECT ?1, json_extract(value, '$[0]'), json_extract(value, '$[1]'), \
+           json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]') \
+           FROM json_each(?2)"
+          [
+            Integer source_kind;
+            Text
+              ("["
+              ^ String.concat ","
+                  (List.map
+                     (fun (source, (target : endpoint), markers) ->
+                       Printf.sprintf "[%d,%d,%d,%s,%d]" source target.kind target.id
+                         (Diagnostic.encode_json_string target.name)
+                         markers)
+                     !all_written)
+              ^ "]");
+          ];
+      if !all_removed <> [] then
+        Sql.run store.sql
+          "DELETE FROM main.edge WHERE source_kind = ?1 AND (source, target_kind, target, name) IN \
+           (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, \
+           '$[2]'), json_extract(value, '$[3]') FROM json_each(?2))"
+          [
+            Integer source_kind;
+            Text
+              ("["
+              ^ String.concat ","
+                  (List.map
+                     (fun (source, (target : endpoint)) ->
+                       Printf.sprintf "[%d,%d,%d,%s]" source target.kind target.id
+                         (Diagnostic.encode_json_string target.name))
+                     !all_removed)
+              ^ "]");
+          ];
+      changes_by_unit
 
-let has_source store ~(target : endpoint) ~source_kind ~markers =
-  Sql.has_row store.sql
-    "SELECT 1 FROM main.edge WHERE target_kind = ?1 AND target = ?2 AND name = ?3 AND source_kind \
-     = ?4 AND (markers & ?5) != 0 LIMIT 1"
-    [
-      Integer target.kind; Integer target.id; Text target.name; Integer source_kind; Integer markers;
-    ]
+let list_targets_with_source store ~(targets : endpoint list) ~source_kind ~markers =
+  match List.sort_uniq compare targets with
+  | [] -> []
+  | targets ->
+      Sql.list_rows store.sql
+        "SELECT json_extract(target.value, '$[0]'), json_extract(target.value, '$[1]'), \
+         json_extract(target.value, '$[2]') FROM json_each(?1) target WHERE EXISTS (SELECT 1 FROM \
+         main.edge e WHERE e.target_kind = json_extract(target.value, '$[0]') AND e.target = \
+         json_extract(target.value, '$[1]') AND e.name = json_extract(target.value, '$[2]') AND \
+         e.source_kind = ?2 AND (e.markers & ?3) != 0)"
+        [
+          Text
+            ("["
+            ^ String.concat ","
+                (List.map
+                   (fun (target : endpoint) ->
+                     Printf.sprintf "[%d,%d,%s]" target.kind target.id
+                       (Diagnostic.encode_json_string target.name))
+                   targets)
+            ^ "]");
+          Integer source_kind;
+          Integer markers;
+        ]
+        (fun row ->
+          { kind = Sql.read_integer row 0; id = Sql.read_integer row 1; name = Sql.read_text row 2 })
 
 let list_sources store ~(target : endpoint) ~markers =
   Sql.list_rows store.sql
@@ -416,17 +526,15 @@ let list_definitions_naming store ~(target : endpoint) ~markers =
     [ Integer target.kind; Integer target.id; Text target.name; Integer markers ] (fun row ->
       Sql.read_blob row 0)
 
-let list_names_of_edges_into store ~kind ~id ~markers =
-  Sql.list_rows store.sql
-    "SELECT DISTINCT name FROM main.edge WHERE target_kind = ?1 AND target = ?2 AND (markers & ?3) \
-     != 0 ORDER BY name" [ Integer kind; Integer id; Integer markers ] (fun row ->
-      Sql.read_text row 0)
-
-let has_unresolved store ~file =
-  Sql.has_row store.sql
-    "SELECT 1 FROM main.definition CROSS JOIN main.resolved ON resolved.definition = definition.id \
-     WHERE definition.file = ?1 AND resolved.state != 0"
-    [ Integer file ]
+let list_names_of_edges_into_many store ~kind ~ids ~markers =
+  match List.sort_uniq Int.compare ids with
+  | [] -> []
+  | ids ->
+      Sql.list_rows store.sql
+        "SELECT DISTINCT e.target, e.name FROM json_each(?1) ids CROSS JOIN main.edge e ON \
+         e.target_kind = ?2 AND e.target = ids.value WHERE (e.markers & ?3) != 0"
+        [ Text (encode_integers ids); Integer kind; Integer markers ]
+        (fun row -> (Sql.read_integer row 0, Sql.read_text row 1))
 
 let mark_sources_stale store ~(target : endpoint) ~markers =
   Sql.run store.sql
@@ -577,16 +685,22 @@ let list_keys_of_paths store ~paths =
         (fun row -> (Sql.read_integer row 0, Sql.read_blob row 1)))
     (list_schema_names store)
 
-let mark_groups_stale store ~stage ~path =
-  List.iter
-    (fun table ->
-      Sql.run store.sql
-        (Printf.sprintf
-           "INSERT OR IGNORE INTO main.stale (stage, id) SELECT ?1, path FROM main.%s WHERE \
-            representative = (SELECT representative FROM main.%s WHERE path = ?2)"
-           table table)
-        [ Integer stage; Integer path ])
-    [ "recursion_group"; "proof_group" ]
+let mark_groups_stale_many store ~stage ~paths =
+  match List.sort_uniq Int.compare paths with
+  | [] -> ()
+  | paths ->
+      let encoded = encode_integers paths in
+      List.iter
+        (fun table ->
+          Sql.run store.sql
+            (Printf.sprintf
+               "INSERT OR IGNORE INTO main.stale (stage, id) SELECT ?1, g.path FROM (SELECT \
+                DISTINCT representative FROM json_each(?2) ids CROSS JOIN main.%s src ON src.path \
+                = ids.value WHERE src.representative IS NOT NULL) reps CROSS JOIN main.%s g ON \
+                g.representative = reps.representative"
+               table table)
+            [ Integer stage; Text encoded ])
+        [ "recursion_group"; "proof_group" ]
 
 type item = { id : int; key : string; label : string; definition : int option }
 
@@ -1026,14 +1140,29 @@ let keep_for_dependents store ~markers =
   Sql.run store.sql "DELETE FROM main.stale" [];
   Sql.run store.sql "DELETE FROM main.item" []
 
-let mark_stale store ~stage ~id =
-  Sql.run store.sql "INSERT OR IGNORE INTO main.stale (stage, id) VALUES (?1, ?2)"
-    [ Integer stage; Integer id ]
+let mark_stale store ~stage ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> ()
+  | [ id ] ->
+      Sql.run store.sql "INSERT OR IGNORE INTO main.stale (stage, id) VALUES (?1, ?2)"
+        [ Integer stage; Integer id ]
+  | ids ->
+      Sql.run store.sql
+        "INSERT OR IGNORE INTO main.stale (stage, id) SELECT ?1, value FROM json_each(?2)"
+        [ Integer stage; Text (encode_integers ids) ]
 
 let unmark_stale store ~stage ~id =
   Sql.run store.sql "DELETE FROM main.stale WHERE stage = ?1 AND id = ?2"
     [ Integer stage; Integer id ];
   Sql.count_changes store.sql > 0
+
+let unmark_stale_many store ~stage ~ids =
+  match List.sort_uniq Int.compare ids with
+  | [] -> ()
+  | ids ->
+      Sql.run store.sql
+        "DELETE FROM main.stale WHERE stage = ?1 AND id IN (SELECT value FROM json_each(?2))"
+        [ Integer stage; Text (encode_integers ids) ]
 
 let is_stale store ~stage ~id =
   Sql.has_row store.sql "SELECT 1 FROM main.stale WHERE stage = ?1 AND id = ?2"
@@ -1119,6 +1248,30 @@ let find_entry store schema ~module_ ~name =
         1"
        entry_columns (name_schema schema))
     [ Integer module_; Text name ] read_entry
+
+let list_entries_by_module_and_name store schema ~pairs =
+  match List.sort_uniq compare pairs with
+  | [] -> []
+  | pairs ->
+      let qualified_entry_columns =
+        "e.file, e.position, e.module, e.file_name, e.name, e.kind, e.visibility, e.is_generic"
+      in
+      Sql.list_rows store.sql
+        (Printf.sprintf
+           "SELECT %s FROM json_each(?1) pair CROSS JOIN %s.entry e ON e.module = \
+            json_extract(pair.value, '$[0]') AND e.name = json_extract(pair.value, '$[1]')"
+           qualified_entry_columns (name_schema schema))
+        [
+          Text
+            ("["
+            ^ String.concat ","
+                (List.map
+                   (fun (module_, name) ->
+                     Printf.sprintf "[%d,%s]" module_ (Diagnostic.encode_json_string name))
+                   pairs)
+            ^ "]");
+        ]
+        read_entry
 
 let list_module_entries store schema ~module_ =
   Sql.list_rows store.sql
@@ -1217,6 +1370,9 @@ let find_definition store schema ~id =
        (name_schema schema))
     [ Integer id ] read_definition
 
+let qualified_definition_columns =
+  String.concat ", " (List.map (fun column -> "d." ^ column) definition_column_names)
+
 let list_definitions store schema selection =
   let condition, arguments =
     match selection with
@@ -1230,9 +1386,6 @@ let list_definitions store schema selection =
     (Printf.sprintf "SELECT %s FROM %s.definition WHERE %s" definition_columns (name_schema schema)
        condition)
     arguments read_definition
-
-let qualified_definition_columns =
-  String.concat ", " (List.map (fun column -> "d." ^ column) definition_column_names)
 
 let find_source_definition store ~(target : endpoint) ~source_kind ~markers ~from_ =
   Sql.find_row store.sql
@@ -1383,6 +1536,27 @@ let list_dependencies store schema ~package =
        (name_schema schema))
     [ Text package ] read_dependency
 
+let list_dependencies_by_packages store schema ~packages =
+  match List.sort_uniq String.compare packages with
+  | [] -> []
+  | packages ->
+      let rows =
+        Sql.list_rows store.sql
+          (Printf.sprintf
+             "SELECT d.id, d.package, d.dependency, d.capabilities, d.position FROM json_each(?1) \
+              packages CROSS JOIN %s.dependency d ON d.package = packages.value"
+             (name_schema schema))
+          [ Text (encode_texts packages) ]
+          (fun row -> (read_dependency row, Sql.read_integer row 4))
+      in
+      List.map fst
+        (List.sort
+           (fun ((left : dependency), left_position) ((right : dependency), right_position) ->
+             match String.compare left.package right.package with
+             | 0 -> Int.compare left_position right_position
+             | order -> order)
+           rows)
+
 let find_dependency store ~id =
   Sql.find_row store.sql
     "SELECT id, package, dependency, capabilities FROM main.dependency WHERE id = ?1" [ Integer id ]
@@ -1442,9 +1616,24 @@ let replace_file store (file : file) =
 
 let remove_file store ~id = Sql.run store.sql "DELETE FROM main.file WHERE id = ?1" [ Integer id ]
 
-let find_file_key store ~id =
-  Sql.find_row store.sql "SELECT key FROM main.file WHERE id = ?1" [ Integer id ] (fun row ->
-      Sql.read_blob row 0)
+type import_check_file = { id : int; key : string; hides_unused : bool }
+
+let list_import_check_files store ~parse_stage ~files =
+  match List.sort_uniq Int.compare files with
+  | [] -> []
+  | files ->
+      Sql.list_rows store.sql
+        "SELECT f.id, f.key, EXISTS (SELECT 1 FROM main.definition d CROSS JOIN main.resolved r ON \
+         r.definition = d.id WHERE d.file = f.id AND r.state != 0) OR EXISTS (SELECT 1 FROM \
+         main.diagnostic d WHERE d.stage = ?2 AND d.unit = f.id) FROM json_each(?1) ids CROSS JOIN \
+         main.file f ON f.id = ids.value"
+        [ Text (encode_integers files); Integer parse_stage ]
+        (fun row ->
+          {
+            id = Sql.read_integer row 0;
+            key = Sql.read_blob row 1;
+            hides_unused = Sql.read_integer row 2 <> 0;
+          })
 
 type import = { name : string; module_ : string; base : int; stop : int }
 
@@ -1461,6 +1650,36 @@ let list_imports store schema ~file =
         base = Sql.read_integer row 2;
         stop = Sql.read_integer row 3;
       })
+
+let list_imports_by_files store schema ~files =
+  match List.sort_uniq Int.compare files with
+  | [] -> []
+  | files ->
+      let rows =
+        Sql.list_rows store.sql
+          (Printf.sprintf
+             "SELECT i.file, i.position, i.name, i.module, i.base, i.stop FROM json_each(?1) ids \
+              CROSS JOIN %s.import i ON i.file = ids.value"
+             (name_schema schema))
+          [ Text (encode_integers files) ]
+          (fun row ->
+            ( Sql.read_integer row 0,
+              Sql.read_integer row 1,
+              {
+                name = Sql.read_text row 2;
+                module_ = Sql.read_blob row 3;
+                base = Sql.read_integer row 4;
+                stop = Sql.read_integer row 5;
+              } ))
+      in
+      List.map
+        (fun (file, _, import) -> (file, import))
+        (List.sort
+           (fun (left_file, left_position, _) (right_file, right_position, _) ->
+             match Int.compare left_file right_file with
+             | 0 -> Int.compare left_position right_position
+             | order -> order)
+           rows)
 
 let replace_imports store ~file imports =
   Sql.run store.sql "DELETE FROM main.import WHERE file = ?1" [ Integer file ];
@@ -1582,6 +1801,19 @@ let has_module store schema ~module_ =
         LIMIT 1"
        schema schema)
     [ Integer module_ ]
+
+let list_existing_modules store schema ~modules =
+  match List.sort_uniq Int.compare modules with
+  | [] -> []
+  | modules ->
+      let schema = name_schema schema in
+      Sql.list_rows store.sql
+        (Printf.sprintf
+           "SELECT ids.value FROM json_each(?1) ids WHERE EXISTS (SELECT 1 FROM %s.file f WHERE \
+            f.module = ids.value) OR EXISTS (SELECT 1 FROM %s.entry e WHERE e.module = ids.value)"
+           schema schema)
+        [ Text (encode_integers modules) ]
+        (fun row -> Sql.read_integer row 0)
 
 let find_place store schema ~definition =
   let schema = name_schema schema in

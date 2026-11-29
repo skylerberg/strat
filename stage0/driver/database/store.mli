@@ -43,9 +43,11 @@ type diagnostic = {
   detail : string;
 }
 
+type unit_diagnostics = { unit : int; package : string; diagnostics : diagnostic list }
+
 val has_diagnostic : t -> stage:int -> unit:int -> bool
 val mark_reported_units_stale : t -> stage:int -> unit
-val replace_diagnostics : t -> stage:int -> unit:int -> package:string -> diagnostic list -> bool
+val replace_diagnostics : t -> stage:int -> unit_diagnostics list -> (int * bool) list
 val has_unchecked_body : t -> package:string -> skipped_kind:int option -> bool
 
 val list_code_packages :
@@ -60,12 +62,17 @@ val list_edges : t -> schema -> source:endpoint -> edge list
 
 type edge_change = { changed : endpoint; before : int; after : int }
 
-val replace_edges : t -> source:endpoint -> edge list -> edge_change list
-val has_source : t -> target:endpoint -> source_kind:int -> markers:int -> bool
+val replace_edges : t -> source_kind:int -> (int * edge list) list -> (int * edge_change list) list
+
+val list_targets_with_source :
+  t -> targets:endpoint list -> source_kind:int -> markers:int -> endpoint list
+
 val list_sources : t -> target:endpoint -> markers:int -> endpoint list
 val list_definitions_naming : t -> target:endpoint -> markers:int -> string list
-val list_names_of_edges_into : t -> kind:int -> id:int -> markers:int -> string list
-val has_unresolved : t -> file:int -> bool
+
+val list_names_of_edges_into_many :
+  t -> kind:int -> ids:int list -> markers:int -> (int * string) list
+
 val mark_sources_stale : t -> target:endpoint -> markers:int -> unit
 
 val mark_stage_of_sources_stale :
@@ -90,7 +97,7 @@ val list_edges_into :
 val list_definitions_identified : t -> ids:int list -> (int * int * string) list
 val mark_paths_stale : t -> stage:int -> paths:int list -> unit
 val list_keys_of_paths : t -> paths:int list -> (int * string) list
-val mark_groups_stale : t -> stage:int -> path:int -> unit
+val mark_groups_stale_many : t -> stage:int -> paths:int list -> unit
 
 type item = { id : int; key : string; label : string; definition : int option }
 
@@ -193,8 +200,9 @@ val list_unread :
 
 val count_differing_rows : t -> other:schema -> (string * int) list
 val keep_for_dependents : t -> markers:int -> unit
-val mark_stale : t -> stage:int -> id:int -> unit
+val mark_stale : t -> stage:int -> ids:int list -> unit
 val unmark_stale : t -> stage:int -> id:int -> bool
+val unmark_stale_many : t -> stage:int -> ids:int list -> unit
 val is_stale : t -> stage:int -> id:int -> bool
 val list_stale : t -> stage:int -> entity:unit_entity -> scope:scope -> int list
 
@@ -212,6 +220,7 @@ type entry = {
 val list_file_entries : t -> file:int -> entry list
 val replace_file_entries : t -> file:int -> entry list -> unit
 val find_entry : t -> schema -> module_:int -> name:string -> entry option
+val list_entries_by_module_and_name : t -> schema -> pairs:(int * string) list -> entry list
 val list_module_entries : t -> schema -> module_:int -> entry list
 
 type definition = {
@@ -273,6 +282,7 @@ val replace_package : t -> name:string -> id:int -> dependencies:dependency list
 val remove_package : t -> name:string -> unit
 val list_packages : t -> schema -> string list
 val list_dependencies : t -> schema -> package:string -> dependency list
+val list_dependencies_by_packages : t -> schema -> packages:string list -> dependency list
 val find_dependency : t -> id:int -> dependency option
 
 type file = {
@@ -288,11 +298,15 @@ val find_file : t -> schema -> id:int -> file option
 val list_files : t -> schema -> selection -> file list
 val replace_file : t -> file -> unit
 val remove_file : t -> id:int -> unit
-val find_file_key : t -> id:int -> string option
+
+type import_check_file = { id : int; key : string; hides_unused : bool }
+
+val list_import_check_files : t -> parse_stage:int -> files:int list -> import_check_file list
 
 type import = { name : string; module_ : string; base : int; stop : int }
 
 val list_imports : t -> schema -> file:int -> import list
+val list_imports_by_files : t -> schema -> files:int list -> (int * import) list
 val replace_imports : t -> file:int -> import list -> unit
 
 type impl = {
@@ -318,6 +332,7 @@ val replace_module_law_proofs :
   t -> package:string -> module_:int -> law_proof list -> law_proof list
 
 val has_module : t -> schema -> module_:int -> bool
+val list_existing_modules : t -> schema -> modules:int list -> int list
 val find_place : t -> schema -> definition:int -> (string * int) option
 val find_file_order : t -> schema -> definition:int -> (string * int) option
 val find_text : t -> schema -> definition:int -> string option

@@ -41,7 +41,9 @@ let locate (target : Kind.target) id name : Store.endpoint =
   { kind = Kind.rank_target target; id; name }
 
 let locate_unit stage id : Store.endpoint = { kind = Kind.rank_stage stage; id; name = "" }
-let mark_stale tracker stage id = Store.mark_stale tracker.store ~stage:(Kind.rank_stage stage) ~id
+
+let mark_stale tracker stage id =
+  Store.mark_stale tracker.store ~stage:(Kind.rank_stage stage) ~ids:[ id ]
 
 let mark_readers tracker target id name =
   if tracker.records_reads then
@@ -71,61 +73,67 @@ let proof_graph : Store.proof_graph =
     markers = Kind.encode_markers [ Calls; Assumes ];
   }
 
-let package_kind = Kind.rank_target (Entity Package)
+let mark_groups_stale tracker paths =
+  if paths <> [] then begin
+    let stage = Kind.rank_stage Group_recursion in
+    Store.mark_stale tracker.store ~stage ~ids:paths;
+    Store.mark_groups_stale_many tracker.store ~stage ~paths
+  end
 
-let mark_group_stale tracker id =
-  mark_stale tracker Group_recursion id;
-  Store.mark_groups_stale tracker.store ~stage:(Kind.rank_stage Group_recursion) ~path:id
-
-let follow_edge_changes tracker (stage : Kind.stage) id changes =
+let follow_edge_changes tracker (stage : Kind.stage) changes_by_unit =
   let differs (change : Store.edge_change) marker =
     Kind.has_marker change.before marker <> Kind.has_marker change.after marker
   in
-  if stage = Check_body && tracker.records_reads then begin
-    (match
-       List.filter_map
-         (fun (change : Store.edge_change) ->
-           if change.changed.kind = definition_kind && differs change References then
-             Some change.changed.id
-           else None)
-         changes
-     with
-    | [] -> ()
-    | used ->
-        Store.mark_paths_stale tracker.store ~stage:(Kind.rank_stage Check_unexported) ~paths:used);
-    if
-      List.exists
-        (fun (change : Store.edge_change) ->
-          change.changed.kind = definition_kind
-          && (differs change Instantiates || differs change Grows))
-        changes
-    then begin
-      mark_stale tracker Check_instantiation id;
-      Store.mark_reported_units_stale tracker.store ~stage:(Kind.rank_stage Check_instantiation)
-    end;
-    List.iter
-      (fun (change : Store.edge_change) ->
-        if change.changed.kind = package_kind && differs change References then
-          mark_readers tracker (Selection Package_references) change.changed.id change.changed.name)
-      changes
-  end;
+  let unexported_paths = ref [] in
+  let instantiation_ids = ref [] in
+  let reader_targets = ref [] in
+  let recursion_paths = ref [] in
   List.iter
-    (fun (change : Store.edge_change) ->
-      if change.changed.kind = import_kind && differs change References then
-        mark_readers tracker (Selection Import_references) change.changed.id "")
-    changes;
-  if stage = List_calls then
-    begin if
-      List.exists
+    (fun (id, changes) ->
+      if stage = Check_body && tracker.records_reads then begin
+        List.iter
+          (fun (change : Store.edge_change) ->
+            if change.changed.kind = definition_kind && differs change References then
+              unexported_paths := change.changed.id :: !unexported_paths)
+          changes;
+        if
+          List.exists
+            (fun (change : Store.edge_change) ->
+              change.changed.kind = definition_kind
+              && (differs change Instantiates || differs change Grows))
+            changes
+        then instantiation_ids := id :: !instantiation_ids
+      end;
+      List.iter
         (fun (change : Store.edge_change) ->
-          change.changed.kind = definition_kind && (differs change Calls || differs change Assumes))
-        changes
-    then mark_group_stale tracker id
-    end
+          if change.changed.kind = import_kind && differs change References then
+            reader_targets :=
+              (Kind.Selection Import_references, change.changed.id, "") :: !reader_targets)
+        changes;
+      if
+        stage = List_calls
+        && List.exists
+             (fun (change : Store.edge_change) ->
+               change.changed.kind = definition_kind
+               && (differs change Calls || differs change Assumes))
+             changes
+      then recursion_paths := id :: !recursion_paths)
+    changes_by_unit;
+  if !unexported_paths <> [] then
+    Store.mark_paths_stale tracker.store
+      ~stage:(Kind.rank_stage Check_unexported)
+      ~paths:!unexported_paths;
+  if !instantiation_ids <> [] then begin
+    let stage = Kind.rank_stage Check_instantiation in
+    Store.mark_stale tracker.store ~stage ~ids:!instantiation_ids;
+    Store.mark_reported_units_stale tracker.store ~stage
+  end;
+  if !reader_targets <> [] then mark_readers_of_all tracker !reader_targets;
+  if !recursion_paths <> [] then mark_groups_stale tracker !recursion_paths
 
-let replace_edges tracker stage id edges =
-  let changes = Store.replace_edges tracker.store ~source:(locate_unit stage id) edges in
-  follow_edge_changes tracker stage id changes;
+let replace_edges tracker stage units =
+  let changes = Store.replace_edges tracker.store ~source_kind:(Kind.rank_stage stage) units in
+  follow_edge_changes tracker stage changes;
   changes
 
 type observation =
@@ -153,41 +161,106 @@ let list_noted_edges tracker noted =
       | markers -> { Store.target; markers } :: edges)
     noted []
 
-let record_observed tracker stage id compute =
+let capture_edges tracker ~should_note compute =
   let noted = Hashtbl.create 16 in
   let read_count = ref 0 in
   let note (marker : Kind.marker) target target_id name =
     if marker = Reads then incr read_count;
     let endpoint = locate target target_id name in
-    Hashtbl.replace noted endpoint
-      (Option.value (Hashtbl.find_opt noted endpoint) ~default:0 lor Kind.encode_markers [ marker ])
-  in
-  let result = compute { note } in
-  !observer
-    (Computed { stage; ids = [ id ]; reads = !read_count; distinct_reads = count_reads noted });
-  (result, replace_edges tracker stage id (list_noted_edges tracker noted))
-
-let record tracker stage id compute = fst (record_observed tracker stage id compute)
-
-let record_group tracker stage ids ~own compute =
-  let noted = Hashtbl.create 16 in
-  let read_count = ref 0 in
-  let own_kinds = List.map (fun fact -> Kind.rank_target (Fact fact)) own in
-  let note (marker : Kind.marker) target target_id name =
-    if marker = Reads then incr read_count;
-    let endpoint = locate target target_id name in
-    if not (List.mem endpoint.kind own_kinds && List.mem target_id ids) then
+    if should_note endpoint then
       Hashtbl.replace noted endpoint
         (Option.value (Hashtbl.find_opt noted endpoint) ~default:0
         lor Kind.encode_markers [ marker ])
   in
   let result = compute { note } in
-  !observer (Computed { stage; ids; reads = !read_count; distinct_reads = count_reads noted });
-  let edges = list_noted_edges tracker noted in
-  List.iter (fun id -> ignore (replace_edges tracker stage id edges)) ids;
+  (result, list_noted_edges tracker noted, !read_count, count_reads noted)
+
+let record_observed tracker stage id compute =
+  let result, edges, reads, distinct_reads =
+    capture_edges tracker ~should_note:(fun _ -> true) compute
+  in
+  !observer (Computed { stage; ids = [ id ]; reads; distinct_reads });
+  let changes =
+    match replace_edges tracker stage [ (id, edges) ] with [ (_, changes) ] -> changes | _ -> []
+  in
+  (result, changes)
+
+let record tracker stage id compute = fst (record_observed tracker stage id compute)
+
+let record_group tracker stage ids ~own compute =
+  let own_kinds = List.map (fun fact -> Kind.rank_target (Fact fact)) own in
+  let result, edges, reads, distinct_reads =
+    capture_edges tracker
+      ~should_note:(fun endpoint ->
+        not (List.mem endpoint.kind own_kinds && List.mem endpoint.id ids))
+      compute
+  in
+  !observer (Computed { stage; ids; reads; distinct_reads });
+  ignore (replace_edges tracker stage (List.map (fun id -> (id, edges)) ids));
   result
 
-let remove_edges tracker stage id = ignore (replace_edges tracker stage id [])
+type 'result computed_unit = {
+  id : int;
+  result : 'result;
+  edges : Store.edge list;
+  reads : int;
+  distinct_reads : int;
+}
+
+let run_batch tracker ?on_bug stage ids ~compute ~commit =
+  if ids <> [] then begin
+    let succeeded = ref [] in
+    List.iter
+      (fun id ->
+        if not (is_broken tracker stage id) then begin
+          let fail bug =
+            record_bug tracker stage [ id ] bug;
+            match on_bug with Some on_bug -> on_bug bug | None -> raise (Compiler_bug.Bug bug)
+          in
+          match
+            fail_for_test stage [ id ];
+            capture_edges tracker ~should_note:(fun _ -> true) (compute id)
+          with
+          | result, edges, reads, distinct_reads ->
+              succeeded := { id; result; edges; reads; distinct_reads } :: !succeeded
+          | exception Compiler_bug.Bug bug -> fail bug
+          | exception Interface.Properties.Recursion_limit _ ->
+              fail
+                {
+                  stage = "Database";
+                  message = "a stage after the checks reached a recursion limit";
+                  doing = [];
+                }
+        end)
+      ids;
+    let succeeded = List.rev !succeeded in
+    if succeeded <> [] then begin
+      let succeeded_ids = List.map (fun unit -> unit.id) succeeded in
+      let rank = Kind.rank_stage stage in
+      Store.unmark_stale_many tracker.store ~stage:rank ~ids:succeeded_ids;
+      try
+        List.iter
+          (fun unit ->
+            !observer
+              (Computed
+                 {
+                   stage;
+                   ids = [ unit.id ];
+                   reads = unit.reads;
+                   distinct_reads = unit.distinct_reads;
+                 }))
+          succeeded;
+        ignore
+          (replace_edges tracker stage (List.map (fun unit -> (unit.id, unit.edges)) succeeded));
+        commit (List.map (fun unit -> (unit.id, unit.result)) succeeded)
+      with raised ->
+        let backtrace = Printexc.get_raw_backtrace () in
+        Store.mark_stale tracker.store ~stage:rank ~ids:succeeded_ids;
+        Printexc.raise_with_backtrace raised backtrace
+    end
+  end
+
+let remove_edges tracker stage id = ignore (replace_edges tracker stage [ (id, []) ])
 
 type 'value outcome = Value of 'value | Failed | Blocked
 type state = Has_value | Has_failed | Is_blocked
@@ -381,7 +454,7 @@ let write_observed tracker fact ~id outcome =
   List.iter
     (fun target -> mark_readers tracker (Fact target) id "")
     (List.concat_map Kind.list_read_targets changed);
-  if List.mem Kind.Size_changes changed then mark_group_stale tracker id;
+  if List.mem Kind.Size_changes changed then mark_groups_stale tracker [ id ];
   !observer
     (if changed = [] then Unchanged { stage = fact.whole.stage; id }
      else Written { stage = fact.whole.stage; id; is_removal = Option.is_none outcome });
@@ -400,7 +473,8 @@ let forget tracker stage id =
   List.iter (fun (Any fact) -> ignore (write tracker fact ~id None)) (list_facts stage);
   remove_edges tracker stage id;
   ignore
-    (Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage) ~unit:id ~package:"" []);
+    (Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
+       [ { unit = id; package = ""; diagnostics = [] } ]);
   ignore (Store.unmark_stale tracker.store ~stage:(Kind.rank_stage stage) ~id)
 
 let encode_diagnostic ~definition ~file (description : _ Description.t) detail : Store.diagnostic =
@@ -412,24 +486,46 @@ let encode_diagnostic ~definition ~file (description : _ Description.t) detail :
     detail = Marshal.to_string detail [];
   }
 
-let replace_file_diagnostics tracker stage ~package ~file diagnostics =
-  Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage) ~unit:file
-    ~package:(Path.show_package package)
+let replace_file_diagnostics_batch tracker stage items =
+  Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
     (List.map
-       (fun diagnostic ->
-         encode_diagnostic ~definition:None ~file:(Some file)
-           (Renderer.describe_file_diagnostic diagnostic)
-           diagnostic)
-       diagnostics)
+       (fun (package, file, diagnostics) : Store.unit_diagnostics ->
+         {
+           unit = file;
+           package = Path.show_package package;
+           diagnostics =
+             List.map
+               (fun diagnostic ->
+                 encode_diagnostic ~definition:None ~file:(Some file)
+                   (Renderer.describe_file_diagnostic diagnostic)
+                   diagnostic)
+               diagnostics;
+         })
+       items)
+
+let replace_file_diagnostics tracker stage ~package ~file diagnostics =
+  match replace_file_diagnostics_batch tracker stage [ (package, file, diagnostics) ] with
+  | [ (_, is_changed) ] -> is_changed
+  | _ -> false
 
 let replace_placed_diagnostics tracker stage ~package ~unit placed =
-  Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage) ~unit
-    ~package:(Path.show_package package)
-    (List.map
-       (fun (definition, diagnostic) ->
-         encode_diagnostic ~definition:(Some definition) ~file:None (Catalog.describe diagnostic)
-           diagnostic)
-       placed)
+  match
+    Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
+      [
+        {
+          unit;
+          package = Path.show_package package;
+          diagnostics =
+            List.map
+              (fun (definition, diagnostic) ->
+                encode_diagnostic ~definition:(Some definition) ~file:None
+                  (Catalog.describe diagnostic) diagnostic)
+              placed;
+        };
+      ]
+  with
+  | [ (_, is_changed) ] -> is_changed
+  | _ -> false
 
 let replace_definition_diagnostics tracker stage ~package ~definition diagnostics =
   ignore

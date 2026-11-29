@@ -74,7 +74,7 @@ let scope_packages (database : t) packages : Store.scope =
 let drain_packages (database : t) ?on_bug ~through packages =
   drain database ?on_bug ~through ~scope:(scope_packages database packages) ()
 
-let last_checking_stage : Kind.stage = Check_dependency
+let last_checking_stage : Kind.stage = Check_unexported
 let loaded_meta = "loaded"
 let compiler_meta = "compiler"
 
@@ -307,9 +307,8 @@ let find_checker (stage : Kind.stage) : checker option =
   | Check_ownership -> Some Ownership
   | Check_sealed | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
   | Check_unexported -> Some Unexported
-  | Declare | Synthesize | Resolve_grant | Read_trait_header | Evaluate_constant | Derive_interface
-  | Compute_type_facts | Build_body_mir | Build_contract_mir | Generate_mir | List_calls
-  | Group_recursion | Find_aborts | Check_dependency | Prove | Lower | Key_tests | Evaluate
+  | Declare | Synthesize | Resolve_grant | Evaluate_constant | Derive_interface | Compute_type_facts
+  | Generate_mir | List_calls | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate
   | Run_test | Render _ | Decide ->
       None
 
@@ -450,24 +449,21 @@ let make_interface_lookups database =
 
 let make_proof_lookups database = Lookups.make_proof database Tracker.untracked
 
-let find_value database fact (key : Resolve.Names.key) =
-  match
-    Tracker.find database Tracker.untracked fact.Tracker.whole key.module_.package
-      ~id:(Ids.of_key key)
-  with
+let find_value database view (key : Resolve.Names.key) =
+  match Tracker.find database Tracker.untracked view key.module_.package ~id:(Ids.of_key key) with
   | Some (Tracker.Value value) -> Some value
   | Some (Failed | Blocked) | None -> None
 
 let read_resolved database key =
   match
     List.filter_map
-      (fun section -> find_value database (Facts.resolved section) key)
+      (fun section -> find_value database (Facts.resolved section).whole key)
       Resolve.sections
   with
   | [] -> None
   | sections -> Some (Resolve.merge sections)
 
-let read_checked_body database key = find_value database Facts.body key
+let read_checked_body database key = find_value database Facts.checked_body key
 let read_parsed database (file : Path.file) = fst (Parser.parse_source (read_source database file))
 
 let find_main database package =
@@ -485,27 +481,32 @@ type manifest_problem =
   | Unused_dependency of Path.package
 
 let list_manifest_problems (database : t) package =
-  let read fact ~id =
-    match Tracker.find database Tracker.untracked fact.Tracker.whole package ~id with
-    | Some (Tracker.Value value) -> Some value
-    | Some (Failed | Blocked) | None -> None
-  in
   let dependencies = (make_name_lookups database).list_dependency_names package in
   List.concat_map
     (fun dependency ->
-      match read Facts.grant ~id:(Ids.of_dependency package dependency) with
-      | Some (grant : Interface.Environment.grant) ->
+      match
+        Tracker.find database Tracker.untracked Facts.grant.whole package
+          ~id:(Ids.of_dependency package dependency)
+      with
+      | Some (Tracker.Value (grant : Interface.Environment.grant)) ->
           List.map (fun capability -> Not_a_capability { dependency; capability }) grant.unknown
-      | None -> [])
+      | Some (Failed | Blocked) | None -> [])
     dependencies
   @
   if has_unchecked_body database package then []
   else
+    let package_id = Ids.of_package package in
+    let target_of dependency =
+      Tracker.locate (Entity Package) package_id (Path.show_package dependency)
+    in
+    let used =
+      Store.list_targets_with_source database.store ~targets:(List.map target_of dependencies)
+        ~source_kind:(Kind.rank_stage Check_body)
+        ~markers:(Kind.encode_markers [ References ])
+    in
     List.filter_map
       (fun dependency ->
-        match read Facts.dependency_use ~id:(Ids.of_dependency package dependency) with
-        | Some false -> Some (Unused_dependency dependency)
-        | Some true | None -> None)
+        if List.mem (target_of dependency) used then None else Some (Unused_dependency dependency))
       dependencies
 
 let find_code_packages (database : t) package =
@@ -1172,7 +1173,6 @@ module For_testing = struct
           Any Facts.signature_check;
           Any Facts.contract;
           Any Facts.body;
-          Any Facts.body_mir;
         ]
 
   let make_proof_lookups = make_proof_lookups
@@ -1255,6 +1255,14 @@ module For_testing = struct
         else None)
       (Store.list_edges database.store Main ~source:(Tracker.locate_unit stage id))
 
+  let mark_stale (database : t) stage ids =
+    Store.mark_stale database.store ~stage:(Kind.rank_stage stage) ~ids
+
+  let forget (database : t) stage ids = List.iter (Tracker.forget database stage) ids
+
+  let drain_stage ?on_bug (database : t) stage =
+    drain_stages database ?on_bug [ stage ] ~scope:Everything
+
   let with_failing_unit = Tracker.with_failing_unit
 
   let add_root (database : t) item =
@@ -1263,8 +1271,10 @@ module For_testing = struct
     let edges = Store.list_edges database.store Main ~source in
     if not (List.exists (fun (edge : Store.edge) -> edge.target = root) edges) then begin
       ignore
-        (Store.replace_edges database.store ~source
-           ({ Store.target = root; markers = Kind.encode_markers [ Roots ] } :: edges));
+        (Store.replace_edges database.store ~source_kind:source.kind
+           [
+             (source.id, { Store.target = root; markers = Kind.encode_markers [ Roots ] } :: edges);
+           ]);
       Recipes.ensure_item database item
     end
 

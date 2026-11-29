@@ -74,7 +74,7 @@ let locate (part : part) : Database.For_testing.computed =
   | Signature_check key -> of_key Check_signature key
   | Contract key -> of_key Check_contract key
   | Checked_body key -> of_key Check_body key
-  | Body_mir key -> of_key Build_body_mir key
+  | Body_mir key -> of_key Check_body key
   | Generated_mir path -> of_path Generate_mir path
   | Call_edges path -> of_path List_calls path
   | Recursion_group path -> of_path Group_recursion path
@@ -3054,3 +3054,231 @@ let () =
         List.map (fun (state : Database.proof_state) -> state.site.span.start) states
         <> List.map (fun (state : Database.proof_state) -> state.site.span.start + 1) states_before
       then Harness.fail "the states did not move by the one byte added above them")
+
+let () =
+  let count_runs statements =
+    List.fold_left (fun total (count : Database.statement_count) -> total + count.runs) 0 statements
+  in
+  let expect_equal_to_cold database packages =
+    match Database.For_testing.list_differences database (Support.make_database packages) with
+    | [] -> ()
+    | differences ->
+        Harness.fail "the database differs from a cold build in %s"
+          (String.concat ", "
+             (List.map
+                (fun (table, count) -> Printf.sprintf "%s in %d rows" table count)
+                differences))
+  in
+  let drain_and_count database stage ids =
+    let measure_on target_database =
+      Database.For_testing.mark_stale target_database stage ids;
+      let observed, statements =
+        Database.count_statements (fun () ->
+            snd
+              (Database.For_testing.observe (fun () ->
+                   Database.For_testing.drain_stage target_database stage)))
+      in
+      let computed =
+        List.filter
+          (fun (unit : Database.For_testing.computed) -> unit.stage = stage)
+          observed.recomputed
+      in
+      if List.length computed <> List.length ids then
+        Harness.fail "expected %d computed units, observed %d" (List.length ids)
+          (List.length computed);
+      count_runs statements
+    in
+    let unchanged_runs = measure_on database in
+    let copy = Database.copy database in
+    Database.For_testing.forget copy stage ids;
+    let write_runs = measure_on copy in
+    Database.close_uncommitted copy;
+    (unchanged_runs, write_runs)
+  in
+  Harness.test "draining Check_imports executes a constant number of SQL statements" (fun () ->
+      let measure count =
+        let shared =
+          [
+            ("lib.util", "public fn helper() -> Int64 { 1 }\n");
+            ("app.local", "public fn value() -> Int64 { 2 }\n");
+          ]
+        in
+        let files =
+          List.init count (fun index ->
+              ( Printf.sprintf "app.part%d" index,
+                Printf.sprintf
+                  "use lib.util\n\
+                   use app.local\n\
+                   fn caller%d() -> Int64 { util.helper() + local.value() }\n"
+                  index ))
+        in
+        let packages = Support.setup ~dependencies:[ ("app", "lib") ] (shared @ files) in
+        let database = Support.make_database packages in
+        let ids =
+          List.map
+            (fun (name, _) -> Database.For_testing.identify_file (Support.parse_file name))
+            files
+        in
+        let runs = drain_and_count database Check_imports ids in
+        expect_equal_to_cold database packages;
+        runs
+      in
+      let for_four_unchanged, for_four_write = measure 4
+      and for_forty_unchanged, for_forty_write = measure 40 in
+      if for_four_unchanged <> for_forty_unchanged || for_four_write <> for_forty_write then
+        Harness.fail "ran (%d, %d) statements for 4 files and (%d, %d) for 40" for_four_unchanged
+          for_four_write for_forty_unchanged for_forty_write);
+  Harness.test "Check_imports reports duplicate, missing, shadowed, and unused imports across files"
+    (fun () ->
+      let packages =
+        Support.setup
+          ~dependencies:[ ("app", "lib") ]
+          [
+            ("lib.util", "public fn helper() -> Int64 { 1 }\n");
+            ("app.local", "public fn value() -> Int64 { 2 }\n");
+            ("app.shadowed", "public fn extra() -> Int64 { 3 }\n");
+            ( "app.first",
+              "use lib.util\n\
+               use standard.math\n\
+               use app.local\n\
+               use app.local\n\
+               use app.missing\n\
+               use app.shadowed\n\
+               fn shadowed() -> Int64 { 0 }\n\
+               fn caller() -> Int64 { util.helper() + local.value() }\n" );
+            ("app.broken", "use app.local\nfn broken() -> Int64 { unknown_name }\n");
+          ]
+      in
+      let database = Support.make_database packages in
+      let codes_of_first =
+        Support.list_codes
+          (Database.For_testing.list_diagnostics [ Resolve ] database
+             (Support.parse_file "app.first"))
+      in
+      List.iter
+        (fun code ->
+          if not (List.mem code codes_of_first) then
+            Harness.fail "missing expected diagnostic %s in %s" code
+              (String.concat ", " codes_of_first))
+        [ "resolve.unused_import"; "resolve.duplicate_import"; "resolve.unknown_module" ];
+      if List.length (List.filter (String.equal "resolve.duplicate_import") codes_of_first) <> 2
+      then
+        Harness.fail "expected 2 duplicate_import diagnostics in %s"
+          (String.concat ", " codes_of_first);
+      let codes_of_broken =
+        Support.list_codes
+          (Database.For_testing.list_diagnostics [ Resolve ] database
+             (Support.parse_file "app.broken"))
+      in
+      if List.mem "resolve.unused_import" codes_of_broken then
+        Harness.fail "unresolved file did not hide unused import";
+      expect_equal_to_cold database packages);
+  Harness.test "a compiler bug in Check_imports isolates only the failing file" (fun () ->
+      let files =
+        [
+          ("app.helper", "public fn value() -> Int64 { 1 }\n");
+          ("app.first", "use app.helper\nfn a() -> Int64 { helper.value() }\n");
+          ("app.second", "use app.helper\nfn b() -> Int64 { 1 }\n");
+          ("app.third", "use app.missing\nfn c() -> Int64 { 2 }\n");
+        ]
+      in
+      let packages = Support.setup files in
+      let database = Support.make_database packages in
+      let first_file = Support.parse_file "app.first"
+      and second_file = Support.parse_file "app.second"
+      and third_file = Support.parse_file "app.third" in
+      let first_id = Database.For_testing.identify_file first_file
+      and second_id = Database.For_testing.identify_file second_file
+      and third_id = Database.For_testing.identify_file third_file in
+      Database.For_testing.mark_stale database Check_imports [ first_id; second_id; third_id ];
+      let bugs = ref 0 in
+      let _, observed =
+        Database.For_testing.observe (fun () ->
+            Database.For_testing.with_failing_unit Check_imports second_id (fun () ->
+                Database.For_testing.drain_stage ~on_bug:(fun _ -> incr bugs) database Check_imports))
+      in
+      if !bugs <> 1 then Harness.fail "expected 1 bug, got %d" !bugs;
+      expect_same_units observed.recomputed
+        ~as_:
+          (List.sort_uniq compare
+             [ locate (Import_check first_file); locate (Import_check third_file) ]);
+      let _, retried =
+        Database.For_testing.observe (fun () ->
+            Database.For_testing.drain_stage database Check_imports)
+      in
+      expect_same_units retried.recomputed ~as_:[ locate (Import_check second_file) ];
+      expect_equal_to_cold database packages);
+  Harness.test "a non-bug exception in Check_imports leaves every file stale for retry" (fun () ->
+      let files =
+        [
+          ("app.helper", "public fn value() -> Int64 { 1 }\n");
+          ("app.first", "use app.helper\nfn a() -> Int64 { helper.value() }\n");
+          ("app.second", "use app.helper\nfn b() -> Int64 { 1 }\n");
+          ("app.third", "use app.missing\nfn c() -> Int64 { 2 }\n");
+        ]
+      in
+      let packages = Support.setup files in
+      let database = Support.make_database packages in
+      let first_file = Support.parse_file "app.first"
+      and second_file = Support.parse_file "app.second"
+      and third_file = Support.parse_file "app.third" in
+      let first_id = Database.For_testing.identify_file first_file
+      and second_id = Database.For_testing.identify_file second_file
+      and third_id = Database.For_testing.identify_file third_file in
+      Database.For_testing.mark_stale database Check_imports [ first_id; second_id; third_id ];
+      (match
+         Database.For_testing.with_failing_unit ~raising:Exit Check_imports second_id (fun () ->
+             Database.For_testing.drain_stage database Check_imports)
+       with
+      | () -> Harness.fail "Exit did not escape"
+      | exception Exit -> ());
+      let _, retried =
+        Database.For_testing.observe (fun () ->
+            Database.For_testing.drain_stage database Check_imports)
+      in
+      expect_same_units retried.recomputed
+        ~as_:
+          (List.sort_uniq compare
+             [
+               locate (Import_check first_file);
+               locate (Import_check second_file);
+               locate (Import_check third_file);
+             ]);
+      expect_equal_to_cold database packages);
+  Harness.test "listing manifest problems reports unused dependencies across many packages"
+    (fun () ->
+      let dependency_names = List.init 10 (fun index -> Printf.sprintf "dep%d" index) in
+      let app_source =
+        String.concat ""
+          (List.mapi
+             (fun index _ ->
+               if index mod 2 = 0 then Printf.sprintf "use dep%d.mod%d\n" index index else "")
+             dependency_names)
+        ^ "public fn total() -> Int64 {\n  "
+        ^ String.concat " + "
+            (List.filter_map
+               (fun index ->
+                 if index mod 2 = 0 then Some (Printf.sprintf "mod%d.value%d()" index index)
+                 else None)
+               (List.init 10 Fun.id))
+        ^ "\n}\n"
+      in
+      let dep_files =
+        List.mapi
+          (fun index name ->
+            ( Printf.sprintf "%s.mod%d" name index,
+              Printf.sprintf "public fn value%d() -> Int64 { %d }\n" index index ))
+          dependency_names
+      in
+      let dependencies = List.map (fun name -> ("app", name)) dependency_names in
+      let packages = Support.setup ~dependencies (("app.main", app_source) :: dep_files) in
+      let database = Support.make_database packages in
+      let unused =
+        List.filter_map
+          (function Database.Unused_dependency dep -> Some dep.name | Not_a_capability _ -> None)
+          (Database.list_manifest_problems database app)
+      in
+      let expected_unused = List.filteri (fun index _ -> index mod 2 = 1) dependency_names in
+      if List.sort String.compare unused <> List.sort String.compare expected_unused then
+        Harness.fail "unused dependencies %s differed from expected %s" (String.concat ", " unused)
+          (String.concat ", " expected_unused))

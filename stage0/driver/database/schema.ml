@@ -95,13 +95,11 @@ let tables =
       [];
     keyed_by_id "constant_value" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
     keyed_by_id "derived_interface" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
-    fact_of_definition "contract" (state ^ ", form BLOB");
+    fact_of_definition "contract" (state ^ ", mir BLOB, form BLOB");
     fact_of_definition ~has_index_without_value:true "body"
       (state
-     ^ ", form BLOB, tables BLOB, capability_uses BLOB, places_without_keyword BLOB, mode_keywords \
-        BLOB");
-    fact_of_definition "body_mir" (state ^ ", graph BLOB");
-    fact_of_definition "contract_mir" (state ^ ", graph BLOB");
+     ^ ", mir BLOB, form BLOB, tables BLOB, capability_uses BLOB, places_without_keyword BLOB, \
+        mode_keywords BLOB");
     keyed_by_id "generated_mir"
       ("path INTEGER PRIMARY KEY, " ^ state ^ ", body BLOB, contract BLOB")
       [];
@@ -135,9 +133,6 @@ let tables =
       [];
     keyed_by_id "grant"
       ("dependency INTEGER PRIMARY KEY, " ^ state ^ ", capabilities BLOB, unknown BLOB")
-      [];
-    keyed_by_id "dependency_use"
-      ("dependency INTEGER PRIMARY KEY, " ^ state ^ ", is_used INTEGER")
       [];
     keyed_by_id "item"
       "id INTEGER PRIMARY KEY, definition INTEGER, key BLOB NOT NULL, label TEXT NOT NULL"

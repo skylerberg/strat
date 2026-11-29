@@ -5,5 +5,4 @@ type t = {
   list_users : Path.t -> Resolve.Names.declaration Seq.t;
   list_used : Resolve.Names.key -> Resolve.Names.declaration list;
   was_unused : Path.t -> bool;
-  is_package_used : by:Path.package -> Path.package -> bool;
 }

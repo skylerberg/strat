@@ -5,7 +5,6 @@ type stage =
   | Resolve
   | Resolve_grant
   | Check_imports
-  | Read_trait_header
   | Evaluate_constant
   | Elaborate_header
   | Elaborate
@@ -14,8 +13,6 @@ type stage =
   | Check_signature
   | Check_contract
   | Check_body
-  | Build_body_mir
-  | Build_contract_mir
   | Generate_mir
   | List_calls
   | Group_recursion
@@ -28,7 +25,6 @@ type stage =
   | Check_instantiation
   | Check_test
   | Check_unexported
-  | Check_dependency
   | Prove
   | Lower
   | Key_tests
@@ -69,7 +65,6 @@ type fact =
   | May_abort
   | Usage_check
   | Ownership
-  | Dependency_use
   | Proof
   | Lowered
   | Test_key
@@ -102,7 +97,7 @@ type lookup =
   | Tests
 
 type entity = Definition | Import | Package | Item
-type selection = Unresolved | Import_references | Package_references
+type selection = Unresolved | Import_references
 type target = Fact of fact | Lookup of lookup | Entity of entity | Selection of selection
 
 val rank_target : target -> int

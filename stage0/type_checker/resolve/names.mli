@@ -72,7 +72,7 @@ val resolve_used_module : lookups -> from:Path.module_ -> Syntax.path -> Path.mo
 val list_visible_packages : lookups -> Path.package -> Path.package list
 val list_package_roots : Path.package list -> string list
 val list_transitive_dependencies : lookups -> Path.package -> Path.package list
-val is_visible_package : lookups -> from:Path.module_ -> Path.package -> bool
+val is_package_visible : from:Path.module_ -> dependencies:Path.package list -> Path.package -> bool
 val is_visible_module : lookups -> from:Path.module_ -> Path.module_ -> bool
 val find_definition : lookups -> Path.t -> (key * Syntax.definition) option
 

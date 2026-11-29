@@ -36,7 +36,7 @@ let grant : Interface.Environment.grant Tracker.fact =
       { capabilities = Tracker.unmarshal cells.(0); unknown = Tracker.unmarshal cells.(1) })
 
 let trait_header : Resolve.trait_header Tracker.fact =
-  make_marshaled ~stage:Read_trait_header ~table:"trait_header" ~id_column:"definition" Trait_header
+  make_marshaled ~stage:Resolve ~table:"trait_header" ~id_column:"definition" Trait_header
 
 let constant_value : Interface.Constants.outcome Tracker.fact =
   make_marshaled ~stage:Evaluate_constant ~table:"constant_value" ~id_column:"path" Constant_value
@@ -108,28 +108,52 @@ let signature_check : unit Tracker.fact =
     ~encode:(fun () -> [])
     ~decode:(fun _ -> ())
 
-let contract : Core.t Tracker.fact =
+type contract = { form : Core.t; mir : Mir.contract_part }
+
+let contract : contract Tracker.fact =
   Tracker.make_fact ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
-    ~groups:[ (Contract, [ "form" ]) ]
-    ~encode:(fun form -> [ Tracker.marshal form ])
-    ~decode:(fun cells -> Tracker.unmarshal cells.(0))
+    ~groups:[ (Contract_mir, [ "mir" ]); (Contract, [ "form" ]) ]
+    ~encode:(fun { form; mir } -> [ Tracker.marshal mir; Tracker.marshal form ])
+    ~decode:(fun cells -> { mir = Tracker.unmarshal cells.(0); form = Tracker.unmarshal cells.(1) })
+
+let contract_form : Core.t Tracker.view =
+  Tracker.make_view ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
+    ~target:Contract ~columns:[ "form" ] ~decode:(fun cells -> Tracker.unmarshal cells.(0))
+
+let contract_mir : Mir.contract_part Tracker.view =
+  Tracker.make_view ~stage:Check_contract ~table:"contract" ~id_column:"definition" ~fixed:[]
+    ~target:Contract_mir ~columns:[ "mir" ] ~decode:(fun cells -> Tracker.unmarshal cells.(0))
 
 let decode_boolean : Store.cell -> bool = function
   | Integer value -> value <> 0
   | Blob _ | Text _ | Null ->
       Compiler_bug.raise_bug ~stage:"Database" "a column that holds a boolean holds none"
 
-let body : Infer.checked Tracker.fact =
+type checked_body = { checked : Infer.checked; mir : Mir.body_part }
+
+let decode_checked_body offset cells : Infer.checked =
+  {
+    form = Tracker.unmarshal cells.(offset);
+    tables = Tracker.unmarshal cells.(offset + 1);
+    used_packages = [];
+    capability_uses = Tracker.unmarshal cells.(offset + 2);
+    places_without_keyword = Tracker.unmarshal cells.(offset + 3);
+    mode_keywords = Tracker.unmarshal cells.(offset + 4);
+  }
+
+let body : checked_body Tracker.fact =
   Tracker.make_fact ~stage:Check_body ~table:"body" ~id_column:"definition" ~fixed:[]
     ~groups:
       [
+        (Body_mir, [ "mir" ]);
         (Body_form, [ "form" ]);
         (Body_tables, [ "tables" ]);
         (Capability_uses, [ "capability_uses" ]);
         (Ownership_modes, [ "places_without_keyword"; "mode_keywords" ]);
       ]
-    ~encode:(fun (checked : Infer.checked) ->
+    ~encode:(fun { checked; mir } ->
       [
+        Tracker.marshal mir;
         Tracker.marshal checked.form;
         Tracker.marshal checked.tables;
         Tracker.marshal checked.capability_uses;
@@ -137,21 +161,19 @@ let body : Infer.checked Tracker.fact =
         Tracker.marshal checked.mode_keywords;
       ])
     ~decode:(fun cells ->
-      {
-        form = Tracker.unmarshal cells.(0);
-        tables = Tracker.unmarshal cells.(1);
-        used_packages = [];
-        capability_uses = Tracker.unmarshal cells.(2);
-        places_without_keyword = Tracker.unmarshal cells.(3);
-        mode_keywords = Tracker.unmarshal cells.(4);
-      })
+      { mir = Tracker.unmarshal cells.(0); checked = decode_checked_body 1 cells })
 
 let make_body_view target columns decode =
   Tracker.make_view ~stage:Check_body ~table:"body" ~id_column:"definition" ~fixed:[] ~target
     ~columns ~decode
 
-let body_form : Core.t Tracker.view =
-  make_body_view Body_form [ "form" ] (fun cells -> Tracker.unmarshal cells.(0))
+let checked_body : Infer.checked Tracker.view =
+  make_body_view Body_form
+    [ "form"; "tables"; "capability_uses"; "places_without_keyword"; "mode_keywords" ]
+    (decode_checked_body 0)
+
+let body_mir : Mir.body_part Tracker.view =
+  make_body_view Body_mir [ "mir" ] (fun cells -> Tracker.unmarshal cells.(0))
 
 let body_tables : Infer.tables Tracker.view =
   make_body_view Body_tables [ "tables" ] (fun cells -> Tracker.unmarshal cells.(0))
@@ -162,18 +184,6 @@ let capability_uses : Types.capability_set Tracker.view =
 let ownership_modes : ((Syntax.id * Language.Mode.t) list * Core.mode_keyword list) Tracker.view =
   make_body_view Ownership_modes [ "places_without_keyword"; "mode_keywords" ] (fun cells ->
       (Tracker.unmarshal cells.(0), Tracker.unmarshal cells.(1)))
-
-let make_graph_fact ~stage ~table target =
-  Tracker.make_fact ~stage ~table ~id_column:"definition" ~fixed:[]
-    ~groups:[ (target, [ "graph" ]) ]
-    ~encode:(fun value -> [ Tracker.marshal value ])
-    ~decode:(fun cells -> Tracker.unmarshal cells.(0))
-
-let body_mir : Mir.body_part Tracker.fact =
-  make_graph_fact ~stage:Build_body_mir ~table:"body_mir" Body_mir
-
-let contract_mir : Mir.contract_part Tracker.fact =
-  make_graph_fact ~stage:Build_contract_mir ~table:"contract_mir" Contract_mir
 
 let usage_check : unit Tracker.fact =
   Tracker.make_fact ~stage:Check_usage ~table:"usage_check" ~id_column:"definition" ~fixed:[]
@@ -239,13 +249,6 @@ let may_abort = make_abort_fact ~table:"may_abort" May_abort
 
 let proof : Prover.proof Tracker.fact =
   make_marshaled ~stage:Prove ~table:"proof" ~id_column:"definition" Proof
-
-let dependency_use : bool Tracker.fact =
-  Tracker.make_fact ~stage:Check_dependency ~table:"dependency_use" ~id_column:"dependency"
-    ~fixed:[]
-    ~groups:[ (Dependency_use, [ "is_used" ]) ]
-    ~encode:(fun is_used -> [ Integer (Bool.to_int is_used) ])
-    ~decode:(fun cells -> decode_boolean cells.(0))
 
 let lowered : (Lowering.lowered, Lowering.unbuildable) result Tracker.fact =
   Tracker.make_fact ~stage:Lower ~table:"lowered" ~id_column:"item" ~fixed:[]

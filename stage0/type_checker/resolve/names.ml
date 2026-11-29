@@ -125,11 +125,14 @@ let resolve_used_module lookups ~(from : Path.module_) (path : Syntax.path) =
   | first :: rest ->
       split_full_module ~visible_packages first.text (list_texts rest @ [ path.last.text ])
 
-let is_visible_package lookups ~(from : Path.module_) package =
-  List.mem package (list_visible_packages lookups from.package)
+let is_package_visible ~(from : Path.module_) ~dependencies package =
+  package = from.package || package = Path.standard_package || List.mem package dependencies
 
-let is_visible_module lookups ~from (module_ : Path.module_) =
-  is_visible_package lookups ~from module_.package && lookups.module_exists module_
+let is_visible_module lookups ~(from : Path.module_) (module_ : Path.module_) =
+  is_package_visible ~from
+    ~dependencies:(lookups.list_dependency_names from.package)
+    module_.package
+  && lookups.module_exists module_
 
 type source = {
   read_text : key -> string;
