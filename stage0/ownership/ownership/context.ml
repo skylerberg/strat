@@ -59,16 +59,13 @@ let is_view context type_ = Lazy.force (decide context type_).view
 let holds_function context type_ = Lazy.force (decide context type_).holds_function
 let lends_nothing context type_ = is_plain context type_ && not (holds_array context type_)
 
-let list_callee_signatures context (callee : Mir.callee) : Types.signature list =
-  let list_signatures path =
-    Option.to_list (Interface.Impls.read_signature context.lookups.interface path)
-  in
+let find_callee_signature context (callee : Mir.callee) : Types.signature option =
+  let read_signature path = Interface.Impls.read_signature context.lookups.interface path in
   match callee.target with
-  | Function { path; _ } -> list_signatures path
-  | Trait_method { trait; name; _ } -> list_signatures (Method { owner = trait.trait; name })
-  | Capability_method { capability; name } ->
-      list_signatures (Path.make_capability_method capability name)
-  | Intrinsic _ | Indirect _ -> []
+  | Function { path; _ } -> read_signature path
+  | Trait_method { trait; name; _ } -> read_signature (Method { owner = trait.trait; name })
+  | Capability_method { capability; name } -> read_signature (Method { owner = capability; name })
+  | Intrinsic _ | Indirect _ -> None
 
 let stores_function context (callee : Mir.callee) position =
   let is_declared (signature : Types.signature) =
@@ -84,7 +81,7 @@ let stores_function context (callee : Mir.callee) position =
   in
   match callee.target with
   | Indirect _ -> true
-  | _ -> List.exists is_declared (list_callee_signatures context callee)
+  | _ -> Option.fold ~none:false ~some:is_declared (find_callee_signature context callee)
 
 let list_modified_parts context (callee : Mir.callee) position (argument_type : Types.ty)
     (place : Place.t) =

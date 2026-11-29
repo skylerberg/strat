@@ -62,7 +62,6 @@ and argument = Named of reference | Parameter of string | Count of Z.t | Constan
 let standard_package = { owner = None; name = "standard" }
 let make_standard_module modules = { package = standard_package; modules }
 let make_standard_path modules name = Top { module_ = make_standard_module modules; name }
-let make_capability_method capability name = Method { owner = capability; name }
 
 let is_entry_point = function
   | Top { module_ = { modules = []; _ }; name = "main" } -> true

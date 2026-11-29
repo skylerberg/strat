@@ -27,7 +27,7 @@ let show_trait_name (trait : Path.t) =
   match trait with Top { name; _ } -> name | path -> Path.show path
 
 let show_declaration : Path.t -> string = function
-  | Method { owner; name; _ } -> Path.show_name owner ^ "." ^ name
+  | Method { owner; name } -> Path.show_name owner ^ "." ^ name
   | path -> Path.show_name path
 
 let write_bracket_remedy declared_on ~is_type =
@@ -665,14 +665,11 @@ let describe : Inference.t -> Nodes.description = function
       make Missing_argument (Build.at origin)
         (say "A method written in full takes its receiver as its first argument, without a label.")
   | Wrong_receiver { at = origin; name; wanted; expected } ->
-      let show_receiver = function
-        | None -> "no `self`"
-        | Some mode -> "`" ^ Language.Mode.show_prefix mode ^ "self`"
-      in
+      let show_mode mode = "`" ^ Language.Mode.show_prefix mode ^ "self`" in
+      let show_expected = function None -> "no `self`" | Some mode -> show_mode mode in
       make Wrong_receiver (Build.at origin)
         (say
-           (Printf.sprintf "`%s` takes %s, not %s." name (show_receiver expected)
-              (show_receiver wanted)))
+           (Printf.sprintf "`%s` takes %s, not %s." name (show_expected expected) (show_mode wanted)))
   | Missing_receiver_mode { receiver; name } ->
       make Missing_mode (Build.at receiver)
         (say

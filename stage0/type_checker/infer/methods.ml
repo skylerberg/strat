@@ -184,19 +184,16 @@ and check_callee_cost state env (value : Syntax.expression) (metric : Language.M
 
 and check_method_cost state (value : Syntax.expression) (metric : Language.Metric.t)
     (type_ : Types.ty) (member : Syntax.name) =
-  let methods =
-    Interface.Elaborator.list_bound_methods (State.read_context state) type_ member.text
-  in
-  match (Interface.Elaborator.find_operand_method methods, methods) with
-  | Some { self_type; trait; name }, _ ->
+  match Interface.Elaborator.list_bound_methods (State.read_context state) type_ member.text with
+  | [ { self_type; trait; name } ] ->
       State.elaborate state value.id
         (Specification_call (Method_cost { metric; trait; name; self_type }));
       Types.Integer
-  | None, [] ->
+  | [] ->
       State.make_error_type state
         (No_bound_method
            { at = Written member.id; type_ = State.normalize_known state type_; name = member.text })
-  | None, _ ->
+  | _ :: _ :: _ ->
       State.make_error_type state
         (Ambiguous_cost_method
            {
@@ -273,7 +270,7 @@ and check_static_call state env ?expected (value : Syntax.expression) type_ (mem
               Calls.check_arguments_alone state env arguments
                 (report_unknown_static_method state type_ member arguments))
       | Ok (Visible (Trait_method (trait, method_))) ->
-          check_trait_method_through_type state env ?expected value type_ trait method_ arguments
+          check_trait_method_through_type state env value type_ trait method_ arguments
       | Ok (Visible (Type_method method_path | List_method method_path)) -> (
           match
             Instantiation.find_function_signature state.signatures state.lookups method_path
@@ -342,9 +339,8 @@ and check_static_call state env ?expected (value : Syntax.expression) type_ (mem
                 name = member.text;
               }))
 
-and check_trait_method_through_type state env ?expected:_ ?trait_arguments
-    (value : Syntax.expression) self_type (trait : Types.trait_reference)
-    (method_ : Types.trait_method) arguments =
+and check_trait_method_through_type state env ?trait_arguments (value : Syntax.expression) self_type
+    (trait : Types.trait_reference) (method_ : Types.trait_method) arguments =
   let trait_generics = Members.list_trait_generics state.lookups trait.trait in
   match trait_arguments with
   | Some written when List.length written <> List.length trait_generics ->
@@ -449,11 +445,11 @@ and check_capability_call state env (value : Syntax.expression) capability (memb
   match
     Interface.Definition.find_trait_method state.lookups.interface capability ~name:member.text
   with
-  | Some method_ -> (
+  | Some _ -> (
       let instance =
         Instantiation.instantiate state ~written:value.id
           ~declared_on:(Method { owner = capability; name = member.text })
-          (Members.read_method_signature state.signatures state.lookups capability method_)
+          (Members.read_method_signature state.signatures state.lookups capability member.text)
       in
       match
         Calls.check_arguments state env Argument_matching.Call value instance.signature.parameters
@@ -563,7 +559,7 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
           | None ->
               Calls.check_arguments_alone state env arguments
                 (report_wrong_receiver
-                   ~wanted:(Some (Option.value ~default:Language.Mode.Read keyword_mode))
+                   ~wanted:(Option.value ~default:Language.Mode.Read keyword_mode)
                    ~expected:None)
           | Some ((Mut | Own) as receiver) when is_view_receiver && not view_implements ->
               State.make_error_type state
@@ -571,7 +567,7 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
           | Some Read -> (
               match keyword_mode with
               | None -> invoke resolved
-              | Some mode -> report_wrong_receiver ~wanted:(Some mode) ~expected:(Some Read))
+              | Some mode -> report_wrong_receiver ~wanted:mode ~expected:(Some Read))
           | Some Mut -> (
               match (keyword_mode, lent_mode) with
               | Some Mut, _ | None, Some Mut ->
@@ -581,9 +577,8 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
                   if place then
                     State.make_error_type state
                       (Missing_receiver_mode { receiver = Written base.id; name = member.text })
-                  else report_wrong_receiver ~wanted:(Some Read) ~expected:(Some Mut)
-              | Some ((Read | Own) as mode), _ ->
-                  report_wrong_receiver ~wanted:(Some mode) ~expected:(Some Mut))
+                  else report_wrong_receiver ~wanted:Read ~expected:(Some Mut)
+              | Some mode, _ -> report_wrong_receiver ~wanted:mode ~expected:(Some Mut))
           | Some Own -> (
               match keyword_mode with
               | Some Own -> invoke resolved
@@ -591,8 +586,7 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
                   if Places.is_place state.State.resolved state.State.tables base then
                     Modes.note_place_without_keyword state env base ~needs:Own;
                   invoke resolved
-              | Some ((Read | Mut) as mode) ->
-                  report_wrong_receiver ~wanted:(Some mode) ~expected:(Some Own)))
+              | Some mode -> report_wrong_receiver ~wanted:mode ~expected:(Some Own)))
       | Error _ ->
           State.make_error_type state
             (Ambiguous_method_call

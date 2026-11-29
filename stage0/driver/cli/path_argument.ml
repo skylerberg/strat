@@ -80,7 +80,7 @@ let is_top_named written : Path.t -> bool = function
   | _ -> false
 
 let find_member : Path.t -> (Path.t * string) option = function
-  | Method { owner; name; _ } | Member_constant { owner; name } -> Some (owner, name)
+  | Method { owner; name } | Member_constant { owner; name } -> Some (owner, name)
   | _ -> None
 
 let resolve_by_suffix declarations written =

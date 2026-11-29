@@ -294,15 +294,10 @@ let list_declared_types (signature : Types.signature) =
 let find_trait_declaration (interface : Interface.Lookups.t) (method_ : Path.t) =
   match method_ with
   | Method { owner = Impl { trait = { path = trait; _ }; _ }; name }
-  | Method { owner = Top _ as trait; name } -> (
-      match Interface.Definition.find_trait_interface interface trait with
-      | Some trait_interface ->
-          Option.map
-            (fun (_ : Types.trait_method) -> (trait, Path.Method { owner = trait; name }))
-            (List.find_opt
-               (fun (declared : Types.trait_method) -> declared.method_name = name)
-               trait_interface.methods)
-      | None -> None)
+  | Method { owner = Top _ as trait; name } ->
+      Option.map
+        (fun (_ : Types.trait_method) -> (trait, Path.Method { owner = trait; name }))
+        (Interface.Definition.find_trait_method interface trait ~name)
   | _ -> None
 
 let list_self_positions interface method_ =

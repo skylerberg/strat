@@ -448,7 +448,7 @@ let describe_obligation = function
   | Element_count_changes ->
       say
         "An iteration of this loop may change how many elements the collection has. The \
-         collection's `element(mut self)` must leave its `count` as it was."
+         collection's `element_mut` must leave its `count` as it was."
   | Out_of_range { at; type_ } ->
       tick at @ [ Text (Printf.sprintf " may not fit in `%s`." (Types.show type_)) ]
   | Divisor_may_be_zero { at } -> [ Text "The divisor in `"; quote_in at; Text "` may be zero." ]

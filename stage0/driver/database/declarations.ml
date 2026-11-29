@@ -129,15 +129,6 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
         Resolve.Namespace.compare_key left.key right.key)
       (List.map snd (list_written schema selection))
   in
-  let list_members owner name =
-    let owner_id = Ids.of_path owner in
-    note Members owner_id name;
-    List.sort Resolve.Namespace.compare_key
-      (List.map decode_key
-         (Store.list_member_keys store
-            (locate (Path.locate_package owner))
-            ~owner:owner_id ~member:name ~origin:written_origin))
-  in
   let list_impl_entries package selection =
     List.map
       (fun (_, entry) -> entry.entry)
@@ -187,10 +178,16 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
             look_up Declaration key (fun schema id ->
                 if module_ = Well_known.intrinsic_module then None
                 else Option.map (fun _ -> key) (Store.find_declared store schema ~id))
-        | Method { owner; name; _ } | Member_constant { owner; name } ->
-            List.find_opt
-              (fun (key : Resolve.Names.key) -> Path.equal key.path path)
-              (list_members owner name)
+        | Method _ | Member_constant _ ->
+            let path_id = Ids.of_path path in
+            note Members path_id "";
+            List.nth_opt
+              (List.sort Resolve.Namespace.compare_key
+                 (List.map decode_key
+                    (Store.list_path_keys store
+                       (locate (Path.locate_package path))
+                       ~path:path_id ~origin:written_origin)))
+              0
         | Default _ | Unresolved _ -> None);
     read_declaration =
       (fun key ->
@@ -237,7 +234,6 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
             List.map
               (fun ((_, declaration) : _ * Resolve.Names.declaration) -> declaration.key)
               (list_written schema (Of_container id))));
-    list_members;
     list_traits_declaring =
       (fun package name ->
         note Traits_declaring (Ids.of_package package) name;
@@ -304,9 +300,16 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
     | [| Integer module_; Text name |] -> [ (Kind.Entry, module_, name) ]
     | _ -> fail "entry")
   @ list_differing "definition"
-      [ "id"; "package"; "module"; "kind"; "owner"; "member"; "container"; "file" ] (function
+      [ "id"; "package"; "module"; "path"; "kind"; "member"; "container"; "file" ] (function
       | [|
-          Integer id; Text package; Integer module_; Integer kind; owner; member; container; file;
+          Integer id;
+          Text package;
+          Integer module_;
+          Integer path;
+          Integer kind;
+          member;
+          container;
+          file;
         |] ->
           let package = Store.identify package in
           let name_members container_id =
@@ -327,10 +330,14 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
           @ List.map
               (fun file -> (Kind.File_declarations, file, ""))
               (Option.to_list (read_optional "definition" file))
-          @ (match (read_optional "definition" owner, member) with
-            | Some owner, Text member ->
-                [ (Kind.Members, owner, member); (Traits_declaring, package, member) ]
-            | _ -> [])
+          @ (if kind = rank kinds Method || kind = rank kinds Member_constant then
+               [ (Kind.Members, path, "") ]
+             else [])
+          @ (if kind = rank kinds Method then
+               match member with
+               | Text member -> [ (Kind.Traits_declaring, package, member) ]
+               | _ -> []
+             else [])
           @
           if kind = rank kinds Trait then
             List.map (fun member -> (Kind.Traits_declaring, package, member)) (name_members id)
@@ -376,12 +383,10 @@ let is_equal_marshaled before after =
 let encode_definition ~text (declared : Resolve.Namespace.declared_definition) :
     Store.definition * Store.syntax =
   let key = declared.declaration.key in
-  let owner, member =
+  let member =
     match key.path with
-    | Method { owner; name; _ } | Member_constant { owner; name } ->
-        (Some (Ids.of_path owner), Some name)
-    | Test { name; _ } -> (None, Some name)
-    | Top _ | Default _ | Impl _ | Law_proof _ | Unresolved _ -> (None, None)
+    | Method { name; _ } | Member_constant { name; _ } | Test { name; _ } -> Some name
+    | Top _ | Default _ | Impl _ | Law_proof _ | Unresolved _ -> None
   in
   let item = declared.item in
   ( {
@@ -392,7 +397,6 @@ let encode_definition ~text (declared : Resolve.Namespace.declared_definition) :
       path = Ids.of_path key.path;
       ordinal = key.ordinal;
       name = Path.show key.path;
-      owner;
       member;
       kind = rank kinds declared.declaration.kind;
       visibility = rank visibilities declared.declaration.visibility;
@@ -414,11 +418,10 @@ let encode_definition ~text (declared : Resolve.Namespace.declared_definition) :
 
 let encode_synthesized ~origin ~(kind : Resolve.Names.kind) (key : Resolve.Names.key)
     ~synthesized_from ~container : Store.definition =
-  let owner, member =
+  let member =
     match key.path with
-    | Method { owner; name; _ } | Member_constant { owner; name } ->
-        (Some (Ids.of_path owner), Some name)
-    | Top _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _ -> (None, None)
+    | Method { name; _ } | Member_constant { name; _ } -> Some name
+    | Top _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _ -> None
   in
   {
     id = Ids.of_key key;
@@ -428,7 +431,6 @@ let encode_synthesized ~origin ~(kind : Resolve.Names.kind) (key : Resolve.Names
     path = Ids.of_path key.path;
     ordinal = key.ordinal;
     name = Path.show key.path;
-    owner;
     member;
     kind = rank kinds kind;
     visibility = rank visibilities Private;
@@ -508,11 +510,12 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
         rows
     end;
     match (key.path, row.member) with
-    | (Method { owner; name } | Member_constant { owner; name }), Some member ->
-        consider Members (Ids.of_path owner) name (fun () ->
-            Obj.repr (lookups.list_members owner name));
+    | Method _, Some member ->
+        consider Members row.path "" (fun () -> Obj.repr (lookups.find_key key.path));
         consider Traits_declaring (Ids.of_package package) member (fun () ->
             Obj.repr (lookups.list_traits_declaring package member))
+    | Member_constant _, _ ->
+        consider Members row.path "" (fun () -> Obj.repr (lookups.find_key key.path))
     | Test { name; _ }, _ ->
         consider Tests (Ids.of_package package) name (fun () ->
             Obj.repr (list_tests store package name))

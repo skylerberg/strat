@@ -89,8 +89,4 @@ let list_uses ~(resolve_module : Syntax.path -> Path.module_) (items : Syntax.pa
     items
 
 let is_named_by (definition : Path.t) target =
-  match (target, definition) with
-  | Definition (Method { owner; name; _ }), Method { owner = other_owner; name = other_name; _ } ->
-      Path.equal owner other_owner && name = other_name
-  | Definition path, definition -> Path.equal path definition
-  | Module _, _ -> false
+  match target with Definition path -> Path.equal path definition | Module _ -> false

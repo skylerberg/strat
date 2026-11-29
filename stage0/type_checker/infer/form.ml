@@ -501,10 +501,11 @@ let is_executable form (condition : Core.expression) =
         | Some signature -> signature.specification_only
         | _ -> false)
     | Trait_method { trait; name; _ } -> (
-        match Members.find_trait_method form.lookups trait.trait name with
-        | Some method_ ->
-            (Members.read_method_signature form.signatures form.lookups trait.trait method_)
-              .specification_only
+        match
+          Signatures.read form.signatures form.lookups.interface
+            (Method { owner = trait.trait; name })
+        with
+        | Some signature -> signature.specification_only
         | None -> false)
     | Capability_method _ | Intrinsic _ | Indirect _ -> false
   in

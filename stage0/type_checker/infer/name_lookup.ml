@@ -359,23 +359,24 @@ and lookup_trait_method (state : State.state) name
     (Types.trait_reference * Types.trait_method) Resolve.Names.lookup =
   match candidate with
   | Visible trait -> (
-      match Members.find_trait_method state.lookups trait.trait name with
+      match Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name with
       | Some method_ -> Visible (trait, method_)
       | None -> Absent)
   | Hidden (trait, visibility) -> (
-      match Members.find_trait_method state.lookups trait name with
+      match Interface.Definition.find_trait_method state.lookups.interface trait ~name with
       | Some _ -> Hidden (Method { owner = trait; name }, visibility)
       | None -> Absent)
   | Absent -> Absent
 
 and find_method_of_an_unmet_impl state receiver_type name =
   match
-    Resolve.Names.collect_visible
+    List.filter_map
+      (function Resolve.Names.Visible candidate -> Some candidate | Hidden _ | Absent -> None)
       (List.map (lookup_trait_method state name)
          (list_implemented_trait_lookups ~checks_conditions:false state receiver_type name))
   with
-  | Visible [ found ] -> Some found
-  | Visible _ | Hidden _ | Absent -> None
+  | [ candidate ] -> Some candidate
+  | _ -> None
 
 and list_trait_candidates (state : State.state) self_type name =
   let list_bound_candidates bounds =
@@ -463,7 +464,7 @@ and resolve_method ?(dot = false) state self_type name :
   | Visible method_, _ -> Ok (Visible method_)
   | _, _ :: _ :: _ -> Error (List.map fst visible_traits)
   | _, [ (trait, method_) ] -> Ok (Visible (Trait_method (trait, method_)))
-  | (Hidden _ | Absent), [] ->
+  | (Hidden _ | Absent), [] -> (
       let forwarded =
         match Types.find_list_of_array self_type with
         | Some (Types.Named { path = list_path; _ }) -> (
@@ -479,13 +480,24 @@ and resolve_method ?(dot = false) state self_type name :
             | Absent -> Absent)
         | _ -> Absent
       in
-      let hidden_trait =
-        Resolve.Names.choose_visible
-          (List.map
-             (Resolve.Names.map_visible (fun (trait, method_) -> Trait_method (trait, method_)))
-             trait_lookups)
-      in
-      Ok (Resolve.Names.choose_visible [ inherent; hidden_trait; forwarded ])
+      match forwarded with
+      | Visible _ -> Ok forwarded
+      | Hidden _ | Absent ->
+          let hidden =
+            match inherent with
+            | Hidden hidden -> Some hidden
+            | Visible _ | Absent -> (
+                match
+                  List.find_map
+                    (function
+                      | Resolve.Names.Hidden hidden -> Some hidden | Visible _ | Absent -> None)
+                    trait_lookups
+                with
+                | Some hidden -> Some hidden
+                | None -> (
+                    match forwarded with Hidden hidden -> Some hidden | Visible _ | Absent -> None))
+          in
+          Ok (match hidden with Some hidden -> Hidden hidden | None -> Absent))
 
 and instantiate_trait_method state ~written ~self_type (trait : Types.trait_reference)
     (method_ : Types.trait_method) =
@@ -496,7 +508,7 @@ and instantiate_trait_method state ~written ~self_type (trait : Types.trait_refe
         (Types.make_trait_substitution
            (Members.list_trait_generics state.lookups trait.trait)
            ~self:self_type trait)
-      (Members.read_method_signature state.signatures state.lookups trait.trait method_)
+      (Members.read_method_signature state.signatures state.lookups trait.trait method_.method_name)
   in
   ( instance,
     { Tables.trait; name = method_.method_name; self_type; instantiation = instance.instantiation }

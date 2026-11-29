@@ -166,8 +166,8 @@ let find_shadowed_constant (lookups : Lookups.t) ~(names : Resolve.Names.lookups
       | _ -> None)
   | _ -> None
 
-let read_method_signature lookups ~owner (method_ : Types.trait_method) =
-  let path = Path.Method { owner; name = method_.method_name } in
+let read_method_signature lookups ~owner ~name =
+  let path = Path.Method { owner; name } in
   match find_declared_signature lookups path with
   | Some signature -> signature
   | None ->

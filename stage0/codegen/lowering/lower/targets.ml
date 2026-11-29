@@ -62,8 +62,7 @@ let lookup_capability_method (context : Definitions.context) capability name =
   | None -> Definitions.raise_bug "%s has no method %s" (Path.show capability) name
   | Some slot -> (
       let signature =
-        Interface.Definition.read_method_signature context.lookups.interface ~owner:capability
-          (List.nth methods slot)
+        Interface.Definition.read_method_signature context.lookups.interface ~owner:capability ~name
       in
       match signature.output with
       | Returns _ -> (slot, signature)

@@ -27,7 +27,7 @@ let check_resource state (resource : Syntax.resource) =
         | Some method_
           when Option.is_none
                  (state.lookups.names.find_key
-                    (Path.make_capability_method capability method_.text)) ->
+                    (Path.Method { owner = capability; name = method_.text })) ->
             State.report state
               (No_method
                  { at = Written method_.id; owner = Path_owner capability; name = method_.text })

@@ -417,8 +417,7 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
   | Some restated ->
       let declared_by = restated.declared_by in
       let original =
-        Definition.read_method_signature state.lookups ~owner:restated.declared_by
-          { method_name = name.text; method_receiver = None; provided = false }
+        Definition.read_method_signature state.lookups ~owner:restated.declared_by ~name:name.text
       in
       let is_added (clause : Syntax.clause) =
         match clause.kind with Ensures _ | Cost _ -> true | _ -> false
@@ -552,9 +551,7 @@ let check (state : Checking.state) =
             check_private_in_public state ~visibility (list_signature_paths written)
               (Written name.id)
         | { kind = Impl _; _ }, Impl_interface impl ->
-            Impl_checks.check_impl_method state name
-              (Resolve.Names.classify_receiver signature.parameters)
-              written impl
+            Impl_checks.check_impl_method state name written impl
         | _ -> ())
     | Some _, _, _ -> ()
     | None, Function { signature; _ }, Function_interface elaborated ->

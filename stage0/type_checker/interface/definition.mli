@@ -18,7 +18,7 @@ val find_field_path_type :
   string list ->
   (Types.ty, field_path_error) result
 
-val read_method_signature : Lookups.t -> owner:Path.t -> Types.trait_method -> Types.signature
+val read_method_signature : Lookups.t -> owner:Path.t -> name:string -> Types.signature
 val find_trait_interface : Lookups.t -> Path.t -> Types.trait_interface option
 val read_trait_interface : Lookups.t -> Path.t -> Types.trait_interface
 val find_impl_interface : Lookups.t -> Path.t -> Types.impl_interface option

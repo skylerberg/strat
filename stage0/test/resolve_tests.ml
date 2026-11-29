@@ -628,9 +628,9 @@ let () =
   Harness.test "a method's type head names its type" (fun () ->
       let packages = setup [ ("app.main", Fixtures.Resolve.counter_method) ] in
       let owner = Path.Top { module_ = parse_module "app.main"; name = "Counter" } in
-      match (Support.make_names packages).list_members owner "get" with
-      | [ { path = Method { name = "get"; _ }; _ } ] -> ()
-      | reported -> Harness.fail "found %d members" (List.length reported));
+      match (Support.make_names packages).find_key (Method { owner; name = "get" }) with
+      | Some { path = Method { name = "get"; _ }; _ } -> ()
+      | None | Some _ -> Harness.fail "method `Counter.get` not found");
   Harness.test "a method can be written in another file of its type's package" (fun () ->
       let packages =
         setup
@@ -640,9 +640,9 @@ let () =
           ]
       in
       let owner = Path.Top { module_ = parse_module "app.main"; name = "Counter" } in
-      match (Support.make_names packages).list_members owner "get" with
-      | [ _ ] -> ()
-      | reported -> Harness.fail "found %d members" (List.length reported));
+      match (Support.make_names packages).find_key (Method { owner; name = "get" }) with
+      | Some _ -> ()
+      | None -> Harness.fail "method `Counter.get` not found");
   Harness.test "a body the parser could not read is not resolved" (fun () ->
       let packages = setup [ ("app.main", Fixtures.Resolve.body_with_a_broken_let) ] in
       let file = parse_file "app.main" in

@@ -10,9 +10,6 @@ let has_visible_method state owner name =
 let make_hidden_error state at (hidden, visibility) =
   State.make_error_type state (Hidden_member { at; hidden; visibility })
 
-let find_trait_method (lookups : Lookups.t) trait name =
-  Interface.Definition.find_trait_method lookups.interface trait ~name
-
 let find_fields (lookups : Lookups.t) path arguments =
   Option.bind (Interface.Definition.find_type_interface lookups.interface path) (fun interface ->
       Types.instantiate_fields interface arguments)
@@ -38,5 +35,5 @@ let list_trait_generics (lookups : Lookups.t) trait =
   | Some interface -> interface.trait_generics
   | None -> []
 
-let read_method_signature signatures (lookups : Lookups.t) trait method_ =
-  Signatures.read_of_method signatures lookups.interface ~owner:trait method_
+let read_method_signature signatures (lookups : Lookups.t) trait name =
+  Signatures.read_of_method signatures lookups.interface ~owner:trait ~name

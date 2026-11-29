@@ -14,7 +14,6 @@ type kind = Language.Definition_kind.t =
 type named = Function | Type | Trait | Capability | Constant | Theorem
 
 val convert_named : named -> kind
-val show_kind : kind -> string
 val is_constant : kind -> bool
 
 type visibility = Language.Visibility.t = Private | Internal | Public | Public_opaque
@@ -55,7 +54,6 @@ type lookups = {
   read_file_order : key -> file_order;
   find_container : key -> key option;
   list_contained : key -> key list;
-  list_members : Path.t -> string -> key list;
   list_traits_declaring : Path.package -> string -> Path.t list;
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
@@ -122,13 +120,8 @@ end
 
 val lookup_member : lookups -> from:Path.module_ -> Path.t -> Path.t lookup
 val map_visible : ('visible -> 'converted) -> 'visible lookup -> 'converted lookup
-val choose_visible : 'visible lookup list -> 'visible lookup
-val collect_visible : 'visible lookup list -> 'visible list lookup
 
 val list_declaring_trait_lookups :
   lookups -> visible_packages:Path.package list -> from:Path.module_ -> string -> Path.t lookup list
-
-val list_members_visible_to_package :
-  lookups -> package:Path.package -> Path.t -> string -> key list
 
 val find_kind : lookups -> Path.t -> named option

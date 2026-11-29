@@ -35,8 +35,7 @@ let () =
       match
         List.filter_map
           (function
-            | Lowered.Item.Code { path = Method { owner; name; _ }; _ } when Path.equal owner shelf
-              ->
+            | Lowered.Item.Code { path = Method { owner; name }; _ } when Path.equal owner shelf ->
                 Some name
             | _ -> None)
           (Emit_c.references (Backend.For_testing.compile_fragment backend read))

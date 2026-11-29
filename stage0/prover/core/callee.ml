@@ -158,7 +158,7 @@ let rec resolve_target (frame : State.frame) (written : _ Core.target) =
           capability_method = None;
         }
   | Capability_method { capability; name } ->
-      let path = Path.make_capability_method capability name in
+      let path : Path.t = Method { owner = capability; name } in
       Definition
         {
           path;
