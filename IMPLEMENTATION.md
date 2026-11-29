@@ -736,8 +736,8 @@ develop as well as make it easier to bootstrap the compiler in parts.
   obliges one calls `Validity.check_valid`, which first asks its record of
   the values already shown valid, so a value is proven once. A write
   through a passed place returns the end of the write, and the call ends it
-  after its postconditions: an element is checked there, and a step's
-  `self` is a value not known to be valid until then.
+  after its postconditions, where an element whose field was mutated is
+  checked.
 - **The validity of a type is a predicate.** `Validity` states
   `Logic.Symbol.Valid` of a type once in a query, with three kinds of
   axiom: the type's invariants and the facts that reading them assumes,

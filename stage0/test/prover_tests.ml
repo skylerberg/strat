@@ -1615,27 +1615,22 @@ let () =
       expect_not_proven
         (span ^ Fixtures.Prover.span_var_field_passed_mut_past_its_invariant)
         "prover.invariant");
-  Harness.test "a var that a step of an update leaves broken must meet its invariant" (fun () ->
-      expect_not_proven (span ^ Fixtures.Prover.span_var_left_broken_by_a_step) "prover.invariant");
   Harness.test "a value passed to a call must meet its invariant" (fun () ->
       expect_not_proven
         (span ^ Fixtures.Prover.span_passed_after_breaking_its_invariant)
         "prover.invariant");
-  Harness.test "a private method that takes mut self is a step of an update" (fun () ->
-      expect_proven (span ^ Fixtures.Prover.span_restore));
-  Harness.test "a step of an update assumes the invariants of its fields" (fun () ->
-      expect_proven (span ^ Fixtures.Prover.step_passing_a_field_that_meets_its_invariant));
-  Harness.test "a step of an update leaves its fields meeting their invariants" (fun () ->
+  Harness.test "a private mut self method assumes and preserves its invariant" (fun () ->
+      expect_proven (span ^ Fixtures.Prover.private_mut_method_assumes_and_preserves_invariant));
+  Harness.test "a private mut self method must preserve its invariant on return" (fun () ->
       expect_not_proven
-        (span ^ Fixtures.Prover.step_leaving_a_field_past_its_invariant)
+        (span ^ Fixtures.Prover.private_mut_method_breaking_invariant)
         "prover.invariant");
-  Harness.test "a public method that takes mut self is not a step of an update" (fun () ->
-      expect_not_proven (span ^ Fixtures.Prover.span_restored_by_a_public_method) "prover.invariant");
-  Harness.test "a method of a private trait that takes mut self is not a step of an update"
-    (fun () ->
+  Harness.test "a receiver passed to a private mut self method must meet its invariant" (fun () ->
       expect_not_proven
-        (span ^ Fixtures.Prover.span_restored_by_a_method_of_a_private_trait)
-        "prover.invariant")
+        (span ^ Fixtures.Prover.private_mut_method_called_with_broken_invariant)
+        "prover.invariant");
+  Harness.test "a private mut self method can be passed as a function value" (fun () ->
+      expect_proven (span ^ Fixtures.Prover.private_mut_method_passed_as_a_function_value))
 
 let run = Fixtures.Prover.run
 
@@ -2633,17 +2628,6 @@ let () =
       expect_not_proven Fixtures.Prover.span_low_raised_through_a_lend "prover.invariant");
   Harness.test "an element mutated through a lend that keeps its invariant proves" (fun () ->
       expect_proven Fixtures.Prover.span_high_raised_through_a_lend);
-  Harness.test "an element meets its invariant when a step on it returns" (fun () ->
-      expect_not_proven Fixtures.Prover.step_on_a_list_element_breaking_its_invariant
-        "prover.invariant";
-      expect_not_proven Fixtures.Prover.step_on_the_element_of_a_loop_breaking_its_invariant
-        "prover.invariant");
-  Harness.test "a value that a step left breaking its invariant is checked when it is passed"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.value_passed_to_a_call_after_a_step_broke_its_invariant
-        "prover.invariant");
-  Harness.test "a step on an element that restores its invariant proves" (fun () ->
-      expect_proven Fixtures.Prover.step_on_a_list_element_restoring_its_invariant);
   Harness.test "an element's invariant is proven from the ensures of a call that changes a part"
     (fun () ->
       expect_proven Fixtures.Prover.call_changing_a_part_of_a_list_element_within_its_invariant;

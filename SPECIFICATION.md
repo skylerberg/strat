@@ -553,34 +553,12 @@ public type Interval =
   `spans[0].low = 1` or `bump(mut spans[0].low)`, since the next read of
   the element assumes it. A write that a call makes ends when the call
   returns, so the call's `ensures` are known: the element meets its
-  invariant after `bump` where `bump` ensures enough, and after a step on
-  the element, `mut spans[0].widen()`, where the step restores it.
+  invariant after `bump` where `bump` ensures enough.
 - An invariant clause that calls a definition private to its type's
   module is known only in that module. Another module assumes the clause of
   every value of the type and proves it only of a value it was given or a
   call returned, so it cannot build a value of the type from its fields when
   the clause must hold.
-- A private method that takes `mut self` is a step of an update: the
-  invariant of its `self` is neither assumed when it is called nor required
-  when it returns. The invariants of its fields' types are both: a step
-  assumes that a `String` field holds UTF-8, and leaves it holding UTF-8.
-  A method written in a trait, a capability, or an `impl` is never one: a caller that reaches it through the trait assumes that
-  `self` meets its invariant when the call returns, and would otherwise
-  observe a broken value. For the same reason a step is not a function
-  value: `apply(mut span, Span.narrow)` is an error, and
-  `apply(mut span, fn(narrowed) { mut narrowed.narrow() })` is accepted
-  where the lambda leaves `narrowed` meeting its invariant. A step states
-  its precondition and postcondition with `requires` and `ensures`:
-
-  ```truss
-  fn SortedList[Element: Ordered].sift_into_place(mut self, index: UInt64)
-    requires index < self.items.length()
-    requires is_sorted(self.items[..index])
-    ensures is_sorted(self.items)
-  {
-    todo
-  }
-  ```
 
 ## Values and ownership
 

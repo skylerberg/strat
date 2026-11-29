@@ -289,8 +289,6 @@ may be broken temporarily inside an update.** For example,
 `SortedList.insert` appends an element and then shifts it into place. No
 other code can observe the unsorted intermediate state: the list has no
 aliases, panics terminate the program, and capability calls always return.
-Private `mut self` helpers neither assume nor establish the invariant, so
-`insert` can delegate steps while the list is mid-update.
 
 **An invariant cannot call a function whose proof depends on its type.**
 Function contracts are proven under the assumption that arguments satisfy
@@ -309,7 +307,6 @@ patterns over their fields instead.
 | An invariant belongs to the whole type, never to one variant. | It can state facts across all variants, and a clause after the last variant is unambiguous. Per-variant conditions use `match` or a constrained field type. |
 | An invariant clause calling a module-private definition is opaque outside its module. | Other modules cannot see the private definition and cannot construct a value that breaks the clause without proving it. |
 | A type with an invariant can still expose its fields. | An invariant constrains values; `opaque` controls construction and hides representation ([Visibility](#visibility)). |
-| A private `mut self` helper suspends only its own type's invariant. | Its fields' invariants belong to their types, so the helper assumes and preserves them instead of re-proving unchanged facts such as UTF-8 validity. |
 | Other packages neither assume nor prove an opaque type's invariant. | They cannot construct the type, so they cannot break its invariant. Guarantees for other packages belong in the contracts of its public functions. |
 
 ## Values and ownership

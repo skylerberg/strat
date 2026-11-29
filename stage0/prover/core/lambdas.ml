@@ -513,7 +513,6 @@ let make_passed_values (frame : State.frame) ~at (callee : Callee.t)
                  mode;
                  origin = Some site.origin;
                  passed_place = None;
-                 is_step_self = false;
                  type_ = Encoding.substitute_type frame site.type_;
                  declared_type = Encoding.substitute_declared_type frame site.type_;
                  term;

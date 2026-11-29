@@ -1010,7 +1010,6 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
         || Types.mentions_specification_only_type parameters output
         || Option.is_some
              (Option.bind receiver (fun (_, self) -> Types.find_specification_only_type self));
-      is_update_step = false;
       capture_free_parameters = Types.list_capture_free_parameters parameters;
     }
   in
@@ -1489,18 +1488,7 @@ let elaborate_definition (lookups : Lookups.t) (key : Resolve.Names.key) =
               in
               let context = { context with self_type } in
               let elaborated = elaborate_signature context ~owner:path ~head ~self_type signature in
-              let takes_mut_self =
-                match elaborated.receiver with
-                | Some (Mut, _) -> true
-                | Some ((Read | Own), _) | None -> false
-              in
-              make_elaborated_interface context
-                (Function_interface
-                   {
-                     elaborated with
-                     is_update_step =
-                       takes_mut_self && (lookups.names.read_declaration key).visibility = Private;
-                   })
+              make_elaborated_interface context (Function_interface elaborated)
           | Type_definition { is_tuple; generics; body; clauses; _ } ->
               let type_generics = elaborate_generics context path generics in
               let self =
@@ -1566,7 +1554,6 @@ let elaborate_definition (lookups : Lookups.t) (key : Resolve.Names.key) =
                      costs = [];
                      modifies = [];
                      specification_only = false;
-                     is_update_step = false;
                      capture_free_parameters = [];
                    })
           | Theorem { name; generics; parameters; clauses; _ } ->
