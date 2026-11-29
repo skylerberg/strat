@@ -577,7 +577,7 @@ starts:
 
 ```truss
 fn to_seconds(hours: UInt64) -> UInt64
-  requires hours * 60 * 60 <= UInt64.maximum
+  uses Panic unless hours * 60 * 60 <= UInt64.maximum
 {
   hours * 60 * 60
 }
@@ -594,9 +594,10 @@ test "constants that call functions" {
 - **The value is made of literals, other constants, operators, and calls,**
   and of the records, variants, collections, and strings built from them.
   An `if` or a loop goes in a function that the value calls.
-- **A function that a constant calls uses no capability.** The compiler has
-  no clock, console, or file to give it, and such a function cannot panic or
-  run forever. A call of `Clock.now()` in a constant is an error:
+- **A constant's calls use no capability.** The compiler has no clock,
+  console, or file to give them, and a call cannot panic or run forever.
+  `to_seconds(24)` proves the condition of its `Panic unless`, as any caller
+  without `Panic` does, so it has no `Panic`. A call of `Clock.now()` in a constant is an error:
 
   ```text
   main.truss:1:24: error[capabilities.not_available]: This call uses `Clock`, but the value of a constant may use no capability. A constant is computed when the program is compiled, and a build has no capabilities.
@@ -710,6 +711,18 @@ Nothing in scope bounds `left` or `right`, so the prover cannot rule out an
 overflow, and the message lists the ways to fix it. Each makes a different promise:
 
 ```truss
+fn add(left: UInt8, right: UInt8) -> UInt8
+  uses Panic unless left + right <= UInt8.maximum
+{
+  left + right
+}
+
+fn increment(value: UInt8) -> UInt8
+  uses Panic
+{
+  add(value, right: 1)
+}
+
 fn add_in_range(left: UInt8, right: UInt8) -> UInt8
   requires left + right <= UInt8.maximum
 {
@@ -724,36 +737,43 @@ fn add_checked(left: UInt8, right: UInt8) -> Option[UInt8] {
   left.checked_add(right)
 }
 
-fn add_or_stop(left: UInt8, right: UInt8) -> UInt8
-  uses Panic
-{
-  left + right
-}
-
-test "the ways to handle a sum that may not fit" uses Panic {
+test "the ways to handle a sum that may not fit" {
+  assert add(100, right: 155) == 255
   assert add_in_range(100, right: 155) == 255
   assert add_if_fits(200, right: 100) == None
   assert add_checked(200, right: 55) == Some(255)
-  assert add_or_stop(1, right: 2) == 3
+}
+
+test "a caller that may overflow declares Panic" uses Panic {
+  assert increment(41) == 42
 }
 ```
 
 | Function | Promise |
 |---|---|
+| `add` | The program stops when the sum does not fit, and only then |
 | `add_in_range` | Every caller proves that the sum fits: a `requires` clause is a precondition |
 | `add_if_fits` | The `if` establishes the bound before adding, and the other branch says that the sum does not fit |
 | `add_checked` | The same check, done by the standard library: the result is `None` when the sum does not fit |
-| `add_or_stop` | The program stops when the sum does not fit |
+
+**Where an operation's condition is easy to state, `uses Panic unless` the
+condition is the usual choice,** as in `add`. `uses Panic` declares that a
+function may stop the program, and `unless` limits it to calls where the
+condition fails. The compiler proves the body without `Panic` wherever the
+condition holds. A caller that proves the condition, as the first test does
+with its constant arguments, needs no `Panic` of its own. A caller that
+cannot, such as `increment`, declares `uses Panic`, and so does the test that
+calls it. A `requires` instead makes every caller prove the condition, so it
+suits a fact every caller can be expected to know.
 
 Arithmetic in a contract is exact, so `left + right <= UInt8.maximum` states
 the condition itself, not a smaller bound that implies it. Every function
 here returns the true sum or says that there is none.
 
-`uses Panic` declares that a function may stop the program, and the test
-that calls `add_or_stop` declares it too. In code that has `Panic`, an
-addition that does not fit stops the program with `arithmetic overflow`, so
-nothing about it is proven. Code without `Panic` proves every addition, and
-its release build checks none. To stop with a message of your own, write
+In code that has `Panic`, an addition that does not fit stops the program
+with `arithmetic overflow`, so nothing about it is proven. Code without
+`Panic` proves every addition, and its release build checks none. To stop
+with a message of your own, write
 `left.checked_add(right).expect("the sum fits in a UInt8")`.
 [Chapter 8](#8-error-handling) covers failure in detail.
 
@@ -833,7 +853,7 @@ result type after `->`:
 
 ```truss
 fn area(width: UInt64, height: UInt64) -> UInt64
-  requires width * height <= UInt64.maximum
+  uses Panic unless width * height <= UInt64.maximum
 {
   width * height
 }
@@ -875,8 +895,10 @@ test "calling functions" {
   variable named like a field needs no label: `Interval(start, stop)`.
   [Chapter 5](#5-records-and-sum-types) covers records.
 - **Clauses between the signature and the body** state what the function
-  promises. `requires` is one. [Chapter 13](#13-contracts-and-proofs) covers
-  them all.
+  promises. `uses Panic unless width * height <= UInt64.maximum` says that
+  `area` stops the program only where the product does not fit, and the
+  test's calls prove that it fits. [Chapter 13](#13-contracts-and-proofs)
+  covers clauses.
 
 Truss has no overloading by argument types: one name in a scope is one
 function. The order of definitions in a file never matters, so a function
@@ -1421,7 +1443,7 @@ fields by position, so each binding takes the name you choose:
 tuple type Span(start: UInt64, end: UInt64)
 
 fn width(span: Span) -> UInt64
-  requires span.start <= span.end
+  uses Panic unless span.start <= span.end
 {
   let low, high = span
   high - low
@@ -2612,16 +2634,17 @@ every function and every test.** The compiler proves the operation is safe,
 or the code is an error.
 
 You saw the overflow in [Chapter 3](#integer-overflow). Wherever the
-compiler cannot prove such an operation safe, one of three changes makes the
+compiler cannot prove such an operation safe, one of four changes makes the
 code compile:
 
 | Approach | Example |
 |---|---|
 | Establish the fact locally, with an `if` | `if index < items.length() { items[index] } else { 0 }` |
+| Stop the program where it fails, with `uses Panic unless` | `uses Panic unless divisor != 0` |
 | Require it of every caller, with `requires` | `requires divisor != 0` |
 | Call a method that returns an `Option` or a `Result` | `items.get(index)`, `total.checked_add(item)` |
 
-The third approach hands the failure back as a value, and the code decides
+The last approach hands the failure back as a value, and the code decides
 what to do with it, including stopping the program, as the next section
 shows.
 
@@ -2645,7 +2668,7 @@ call may end the program, and a server that must keep running can require
 handlers whose types have no `Panic`.
 
 `uses Panic` permits a crash. An integer operation that fails stops the
-program there, as in `add_or_stop` above. Indexing is still proven, so code
+program there, as in `increment` in [Chapter 3](#integer-overflow). Indexing is still proven, so code
 that should stop on a missing element writes the stop, with the checked
 form of the operation:
 
@@ -2720,13 +2743,15 @@ $ echo $?
 |---|---|
 | The input comes from outside the program: a user, a file, the network | Return a `Result`, and say what went wrong |
 | A value may be absent as a normal case | Return an `Option` |
-| The caller can be expected to know the fact | `requires`, so every caller proves it |
+| An operation is defined only where a condition holds, and the condition is easy to state | `uses Panic unless` the condition: a caller that proves it needs no `Panic`, and one that cannot declares it |
+| Every caller can be expected to know the fact | `requires`, so every caller proves it |
 | The code just checked the fact | Nothing: the prover knows it |
 | A failure would be a bug, and proving otherwise is not worth it | `uses Panic`: an integer operation then stops the program, and `expect` does for a checked one |
 
 `expect` is a fine choice for a script or a prototype. Code that others
-depend on usually proves its operations safe, since `Panic` in a signature
-spreads to every caller.
+depend on usually proves its operations safe, since a plain `Panic` in a
+signature spreads to every caller. `uses Panic unless` a condition spreads
+only to the callers that cannot prove it.
 
 ## 9. Generics, Traits, and Laws
 
@@ -3755,7 +3780,7 @@ passes once passes every time, until its code changes.
 
 ```truss
 fn price_with_tax(cents: UInt64) -> UInt64
-  requires cents + cents / 10 <= UInt64.maximum
+  uses Panic unless cents + cents / 10 <= UInt64.maximum
 {
   cents + cents / 10
 }
@@ -3775,7 +3800,8 @@ test "tax rounds down" {
   appears only in tests and proofs. After an `assert`, the rest of the test
   can rely on the asserted fact.
 - **A test is code like any other.** `truss check` type-checks and proves it,
-  so the call `price_with_tax(1005)` must meet the function's `requires`.
+  so the call `price_with_tax(1005)` proves the function's condition, or the
+  test would declare `uses Panic`.
 
 ```text
 $ truss test
@@ -3941,7 +3967,7 @@ code does:
 
 ```truss
 fn price_with_tax(cents: UInt64) -> UInt64
-  requires cents + cents / 10 <= UInt64.maximum
+  uses Panic unless cents + cents / 10 <= UInt64.maximum
 {
   cents + (echo cents / 10)
 }
@@ -3984,7 +4010,10 @@ A `requires` clause is a *precondition*: every caller proves it. An
 `ensures` clause is a *postcondition*: the function's body proves it, and
 every caller may rely on it. `result` names the returned value. A
 postcondition that may not hold is reported at the return that breaks it,
-with a note at the clause.
+with a note at the clause. Where callers should be free to skip the proof,
+`uses Panic unless` the condition takes the place of a `requires`
+([Chapter 3](#integer-overflow)): a caller that proves the condition needs no
+`Panic`, and one that cannot declares it.
 
 ```truss
 fn double(value: Int64) -> Int64
@@ -4199,7 +4228,7 @@ otherwise. A loop invariant says how large `total` can be:
 
 ```truss
 fn sum_below(limit: UInt64) -> UInt64
-  requires limit * limit <= UInt64.maximum
+  uses Panic unless limit * limit <= UInt64.maximum
   ensures result <= limit * limit
 {
   var total: UInt64 = 0
@@ -4318,7 +4347,7 @@ positive, or doubling it would not bring it closer to `limit`:
 
 ```truss
 fn first_power_of_two_above(limit: UInt64) -> UInt64
-  requires limit <= UInt64.maximum / 2
+  uses Panic unless limit <= UInt64.maximum / 2
 {
   var power: UInt64 = 1
   while power <= limit
@@ -4632,7 +4661,7 @@ test "a fact proven by evaluation" {
 
 | The error says | Try |
 |---|---|
-| "may not hold" or "may overflow", and nothing about the solver | The facts in scope allow the failure: add a `requires`, an `if`, or a checked operation. If the code reads a callee's result or a variable that a loop changes, add an `ensures` to the callee or an `invariant` to the loop |
+| "may not hold" or "may overflow", and nothing about the solver | The facts in scope allow the failure: add `uses Panic unless` the condition, a `requires`, an `if`, or a checked operation. If the code reads a callee's result or a variable that a loop changes, add an `ensures` to the callee or an `invariant` to the loop |
 | "This fails every time the code reaches it" | The facts on this path refute it, so no `proof` block about the step can help: change the code, or prove that the path is not taken |
 | "The solver reached its step limit before it decided whether this holds" | Break the step into smaller ones: an `assert` in a `proof` block, or a theorem |
 | An `ensures` "may not hold when the function returns here" | The path that ends at that return breaks the clause; the note points at the clause |
