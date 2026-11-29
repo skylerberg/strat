@@ -12,31 +12,6 @@ let find_local_name : Core.local -> string option = function
   | Self -> Some "self"
   | Synthetic _ -> None
 
-let list_callee_modified_parts ~read_signature (lookups : Interface.Lookups.t) substitution
-    (callee : Tree.callee) position : Types.modified list option =
-  let list_parts_of path =
-    Option.bind (read_signature path) (fun signature ->
-        Types.list_modified_parts signature position)
-  in
-  match callee.target with
-  | Function { path; _ } -> list_parts_of path
-  | Trait_method { trait; name; evidence; self_type; _ } -> (
-      match
-        Interface.Impls.locate_method lookups
-          (Interface.Impls.resolve_evidence lookups substitution ~self_type ~trait evidence)
-          ~name
-      with
-      | Some (Method_of_impl { impl; _ }) -> list_parts_of (Method { owner = impl; name })
-      | Some Declaration_for_view | None -> list_parts_of (Method { owner = trait.trait; name }))
-  | Capability_method { capability; name } -> list_parts_of (Method { owner = capability; name })
-  | Intrinsic { operation = Buffer Storage_swap | Lend Storage_at; _ } when position = 0 ->
-      Some [ { position; field_path = []; is_elements = true } ]
-  | Intrinsic _ -> None
-  | Indirect function_value -> (
-      match Types.strip_view (Walk.extract_operand_type function_value) with
-      | Types.Function function_type -> Types.list_function_modified_parts function_type position
-      | _ -> None)
-
 let make_code tree : Parts.code = { tree; graph = Expansion.expand tree }
 
 let make_body_part ?interface (form : Core.t) : body_part =

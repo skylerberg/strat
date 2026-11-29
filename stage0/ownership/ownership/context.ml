@@ -87,7 +87,7 @@ let list_modified_parts context (callee : Mir.callee) position (argument_type : 
     (place : Place.t) =
   let interface = context.lookups.interface in
   match
-    Mir.list_callee_modified_parts
+    Mir.Call_edges.list_callee_modified_parts
       ~read_signature:(Interface.Impls.read_signature interface)
       interface Types.no_substitution callee position
   with
