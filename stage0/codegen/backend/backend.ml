@@ -23,9 +23,8 @@ type t = {
 }
 
 let make_positions (lookups : lowered_lookups) =
-  Lowering.Positions.create
-    ~find_key:(Interface.Definition.find_key lookups.interface)
-    ~source:lookups.source ~read_source:lookups.read_source
+  Lowering.Positions.create ~find_key:lookups.interface.find_key ~source:lookups.source
+    ~read_source:lookups.read_source
 
 let make_env backend = Lowering.make_env backend.lookups.system backend.lookups.interface
 

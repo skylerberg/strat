@@ -865,8 +865,7 @@ let list_law_proofs (lookups : lookups) package (trait : Types.trait_reference)
     | Some type_head, Some declared ->
         List.concat_map
           (fun (law, _) ->
-            Interface.Definition.list_law_proofs lookups.interface ~package ~trait:trait.trait ~law
-              ~type_head)
+            lookups.interface.list_law_proofs package { trait = trait.trait; law; type_head })
           declared.laws
     | _ -> []
   in
@@ -908,7 +907,7 @@ let find_proven_impl (lookups : lookups) path =
         (Interface.Definition.find_impl_interface lookups.interface path)
 
 let list_trait_laws (lookups : lookups) trait =
-  match Interface.Definition.find_key lookups.interface trait with
+  match lookups.interface.find_key trait with
   | Some key -> (lookups.mir.read_contract_part key).laws
   | None -> []
 

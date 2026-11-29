@@ -436,10 +436,8 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
             let outcome, diagnostics = check_types Infer.check_body database recorder key in
             match outcome with
             | Value checked ->
-                let names = Lookups.make_names database recorder in
-                let interface_lookups = Lookups.make_interface database recorder ~is_checked:true in
                 let elaboration = Lookups.make_elaboration database recorder ~is_checked:true in
-                let definition = names.read_definition key in
+                let definition = elaboration.names.read_definition key in
                 List.iter
                   (fun used ->
                     recorder.note References (Entity Package) package (Path.show_package used))
@@ -457,20 +455,19 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
                       note Instantiates;
                       if grows then note Grows)
                     (Package_checks.list_instantiations key checked.form);
-                let interface = Interface.Definition.read_interface interface_lookups key in
+                let interface = elaboration.interface.read_interface key in
                 let mir = Mir.make_body_part ~interface checked.form in
                 let usage_diagnostics =
                   try
                     let resolved =
                       Resolve.merge
                         (List.map
-                           (fun section ->
-                             Tracker.read_value database recorder (Facts.resolved section).whole
-                               key.module_.package ~id:row.id)
+                           (fun section -> elaboration.read_resolved section key)
                            Resolve.sections)
                     in
-                    Usage.check interface_lookups ~elaboration ~names key ~definition ~resolved
-                      ~tables:checked.tables ~capability_uses:checked.capability_uses
+                    Usage.check elaboration.interface ~elaboration ~names:elaboration.names key
+                      ~definition ~resolved ~tables:checked.tables
+                      ~capability_uses:checked.capability_uses
                   with Tracker.Reads_failed_fact -> []
                 in
                 (Tracker.Value { Facts.checked; mir }, diagnostics @ usage_diagnostics)

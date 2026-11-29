@@ -105,7 +105,7 @@ let list_trait_paths (trait : Types.trait_reference) =
 let find_visibility (state : Checking.state) (path : Path.t) =
   match path with
   | Top { module_; name } -> (
-      match (Lookups.Internal.read_elaboration state.elaboration).names.find module_ name with
+      match state.elaboration.names.find module_ name with
       | Some entry -> Some entry.visibility
       | None -> None)
   | _ -> None
@@ -127,7 +127,7 @@ let check_method_location (state : Checking.state) (head : Syntax.type_head) =
   in
   match owner with
   | Some (Top { module_ = owner_module; name } as owner) -> (
-      match (Lookups.Internal.read_elaboration state.elaboration).names.find owner_module name with
+      match state.elaboration.names.find owner_module name with
       | Some { kind = Type; visibility; _ } ->
           if owner_module.package <> state.key.module_.package then
             Checking.report state
@@ -341,7 +341,7 @@ let check_trait_cycle (state : Checking.state) (requires : Syntax.path_type list
     List.exists (Path.equal state.key.path)
       (Elaborator.list_trait_closure state.elaboration required)
   in
-  match (Lookups.Internal.read_elaboration state.elaboration).find_trait_header state.key.path with
+  match state.elaboration.find_trait_header state.key.path with
   | Some header when List.exists is_required_by header.required -> (
       match requires with
       | first :: _ -> Checking.report state (Trait_cycle { at = Written first.id })
@@ -596,9 +596,9 @@ let check_modifies (state : Checking.state) (written : Syntax.signature)
 
 let check (state : Checking.state) =
   let lookups = state.lookups in
-  let elaboration = Lookups.Internal.read_elaboration state.elaboration in
+  let elaboration = state.elaboration in
   let definition = state.definition in
-  let visibility = Definition.read_visibility lookups state.key in
+  let visibility = (elaboration.names.read_declaration state.key).visibility in
   let is_broken part = Resolve.Names.is_broken elaboration.names state.key part in
   check_bounds state;
   let resolved = elaboration.read_resolved Interface state.key in
@@ -608,16 +608,12 @@ let check (state : Checking.state) =
       check_modifies state signature written
   | _ -> ());
   if not (is_broken Header) then
-    match
-      (Definition.find_container lookups state.key, definition.kind, state.elaborated.interface)
-    with
+    match (lookups.find_container state.key, definition.kind, state.elaborated.interface) with
     | ( Some container,
         (Function { signature; _ } | Method_declaration signature),
         Function_interface written ) -> (
         let name = Resolve.Names.extract_signature_name signature in
-        match
-          (elaboration.names.read_definition container, Definition.read_interface lookups container)
-        with
+        match (elaboration.names.read_definition container, lookups.read_interface container) with
         | { kind = Trait _; _ }, Trait_interface trait ->
             let has_body = match definition.kind with Function _ -> true | _ -> false in
             let is_restated =
@@ -708,14 +704,13 @@ let check (state : Checking.state) =
     | None, _, _ -> ()
 
 let list_diagnostics (elaboration : Lookups.elaboration) key =
-  let fields = Lookups.Internal.read_elaboration elaboration in
   let state =
     {
-      Checking.lookups = fields.interface;
+      Checking.lookups = elaboration.interface;
       elaboration;
       key;
-      definition = fields.names.read_definition key;
-      elaborated = fields.read_elaborated_interface key;
+      definition = elaboration.names.read_definition key;
+      elaborated = elaboration.read_elaborated_interface key;
       diagnostics = ref [];
     }
   in

@@ -133,7 +133,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
                 match member.path with
                 | Method { name; receiver; _ } -> Some (name, receiver)
                 | _ -> None)
-              (Definition.list_contained lookups state.key)
+              (state.elaboration.names.list_contained state.key)
           in
           List.iter
             (function
@@ -282,8 +282,8 @@ let list_named_definitions (resolved : Resolve.resolved) clauses =
   List.rev !targets
 
 let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trait declaration =
-  let elaboration = Lookups.Internal.read_elaboration state.elaboration in
-  match Definition.find_key state.lookups declaration with
+  let elaboration = state.elaboration in
+  match state.lookups.find_key declaration with
   | None -> ()
   | Some key ->
       let written = list_callback_contracts state.definition in

@@ -1,22 +1,4 @@
-let find_interface (lookups : Lookups.t) path = (Lookups.Internal.read lookups).find_interface path
-let read_interface (lookups : Lookups.t) key = (Lookups.Internal.read lookups).read_interface key
-let find_key (lookups : Lookups.t) path = (Lookups.Internal.read lookups).find_key path
-let find_container (lookups : Lookups.t) key = (Lookups.Internal.read lookups).find_container key
-let list_contained (lookups : Lookups.t) key = (Lookups.Internal.read lookups).list_contained key
-
-let read_kind (lookups : Lookups.t) key =
-  ((Lookups.Internal.read lookups).read_declaration key).kind
-
-let find_kind (lookups : Lookups.t) path = Option.map (read_kind lookups) (find_key lookups path)
-
-let read_visibility (lookups : Lookups.t) key =
-  ((Lookups.Internal.read lookups).read_declaration key).visibility
-
-let list_law_proofs (lookups : Lookups.t) ~package ~trait ~law ~type_head =
-  (Lookups.Internal.read lookups).list_law_proofs package { trait; law; type_head }
-
-let find_constant_value (lookups : Lookups.t) path =
-  (Lookups.Internal.read lookups).find_constant_value path
+let find_interface (lookups : Lookups.t) path = lookups.find_interface path
 
 let make_builtin_shape (builtin : Language.Builtin_type.t) : Types.type_interface =
   let bounds : Types.trait_reference list =
@@ -105,7 +87,7 @@ let find_trait_interface lookups (path : Path.t) =
 
 let find_impl_interface (lookups : Lookups.t) (path : Path.t) =
   match path with
-  | Derived { type_; trait } -> (Lookups.Internal.read lookups).find_derived_interface ~type_ ~trait
+  | Derived { type_; trait } -> lookups.find_derived_interface ~type_ ~trait
   | _ -> (
       match find_interface lookups path with Some (Impl_interface impl) -> Some impl | _ -> None)
 
@@ -143,7 +125,7 @@ let find_real_implementation (lookups : Lookups.t) capability =
   match
     List.filter
       (function Path.Impl { module_; _ } -> Well_known.is_system_module module_ | _ -> false)
-      ((Lookups.Internal.read lookups).list_impls_of_trait Path.standard_package capability)
+      (lookups.list_impls_of_trait Path.standard_package capability)
   with
   | [] -> None
   | [ impl ] -> Some impl

@@ -35,9 +35,7 @@ let list_missing (lookups : Lookups.t) ~package ~of_ (uses : Types.capability_se
   if not (needs_grant ~package ~of_) then []
   else
     let granted =
-      match (Lookups.Internal.read lookups).find_grant package of_ with
-      | Some grant -> grant.capabilities
-      | None -> []
+      match lookups.find_grant package of_ with Some grant -> grant.capabilities | None -> []
     in
     List.filter
       (fun path -> not (List.exists (Path.equal path) granted))

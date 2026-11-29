@@ -7,7 +7,7 @@ let has_todo (tree : Mir.t) =
   !has_todo
 
 let is_trait_method (interface : Interface.Lookups.t) key =
-  match Interface.Definition.find_container interface key with
+  match interface.find_container key with
   | Some container ->
       Option.is_some (Interface.Definition.find_trait_interface interface container.path)
   | None -> false

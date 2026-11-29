@@ -6,7 +6,7 @@ type result = {
 }
 
 let implements_capability (lookups : Lookups.t) key =
-  match Interface.Definition.find_container lookups.interface key with
+  match lookups.interface.find_container key with
   | Some (container : Resolve.Names.key) -> (
       match Interface.Definition.find_impl_interface lookups.interface container.path with
       | Some impl ->
@@ -21,7 +21,7 @@ let make_table entries =
   table
 
 let check_definition (lookups : Lookups.t) (key : Resolve.Names.key) : result =
-  let interface = Interface.Definition.read_interface lookups.interface key in
+  let interface = lookups.interface.read_interface key in
   let scope = Interface.Impls.read_scope lookups.interface key in
   let context : Context.context =
     {

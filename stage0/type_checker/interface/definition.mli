@@ -1,22 +1,5 @@
 val is_specification : Environment.interface -> bool
 val find_interface : Lookups.t -> Path.t -> Environment.interface option
-val read_interface : Lookups.t -> Resolve.Names.key -> Environment.interface
-val find_key : Lookups.t -> Path.t -> Resolve.Names.key option
-val find_container : Lookups.t -> Resolve.Names.key -> Resolve.Names.key option
-val list_contained : Lookups.t -> Resolve.Names.key -> Resolve.Names.key list
-val read_kind : Lookups.t -> Resolve.Names.key -> Language.Definition_kind.t
-val find_kind : Lookups.t -> Path.t -> Language.Definition_kind.t option
-val read_visibility : Lookups.t -> Resolve.Names.key -> Language.Visibility.t
-
-val list_law_proofs :
-  Lookups.t ->
-  package:Path.package ->
-  trait:Path.t ->
-  law:string ->
-  type_head:Path.t ->
-  Resolve.Names.key list
-
-val find_constant_value : Lookups.t -> Path.t -> Constant_value.outcome
 val find_type_interface : Lookups.t -> Path.t -> Types.type_interface option
 val read_type_interface : Lookups.t -> Path.t -> Types.type_interface
 val find_declared_signature : Lookups.t -> Path.t -> Types.signature option

@@ -343,7 +343,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
     | Some key ->
         Interface.Properties.Bounds.append (of_key key)
           (Option.fold ~none:Interface.Properties.Bounds.none ~some:of_key
-             (Interface.Definition.find_container interface key))
+             (interface.find_container key))
     | None -> Interface.Properties.Bounds.none
   in
   let normalize = Interface.Impls.normalize interface ~list_bounds in
@@ -382,7 +382,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
       | Some signature -> of_generics signature.generics
       | None -> [])
     @
-    match Option.bind key (Interface.Definition.find_container interface) with
+    match Option.bind key interface.find_container with
     | Some container -> list_declared container.path
     | None -> []
   in

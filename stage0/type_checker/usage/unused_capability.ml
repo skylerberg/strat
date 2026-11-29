@@ -60,12 +60,7 @@ let list_test_entries (name : Syntax.string_literal)
     capabilities
 
 let is_checked (interface : Interface.Lookups.t) (key : Resolve.Names.key) =
-  key.ordinal = 0
-  && Option.is_none (Interface.Definition.find_container interface key)
-  &&
-  match Interface.Definition.read_kind interface key with
-  | Function | Method | Test -> true
-  | Type | Trait | Capability | Constant | Member_constant | Theorem | Impl | Law_proof -> false
+  key.ordinal = 0 && Option.is_none (interface.find_container key)
 
 let list_bases capabilities = List.map Types.find_base (Types.list_capabilities capabilities)
 

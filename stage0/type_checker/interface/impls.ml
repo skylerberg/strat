@@ -17,7 +17,7 @@ let read_declaring_capability_trait lookups ~base (trait : Types.trait_reference
 let find_head = function Types.Named { path; _ } -> Some path | _ -> None
 
 let list_impls_for_type (lookups : Lookups.t) (type_ : Path.t) package =
-  (Lookups.Internal.read lookups).list_impls_of_type package type_
+  lookups.list_impls_of_type package type_
 
 let list_impls_of_trait_for_type lookups ~trait ~type_ package =
   List.filter_map
@@ -25,7 +25,7 @@ let list_impls_of_trait_for_type lookups ~trait ~type_ package =
     (list_impls_for_type lookups type_ package)
 
 let list_impls_of_trait (lookups : Lookups.t) ~trait package =
-  List.sort_uniq Path.compare ((Lookups.Internal.read lookups).list_impls_of_trait package trait)
+  List.sort_uniq Path.compare (lookups.list_impls_of_trait package trait)
 
 let derived_generics (generics : Types.generic list) (trait_reference : Types.trait_reference) =
   List.map
@@ -954,7 +954,7 @@ let resolve_evidence lookups substitution ~self_type ~trait (evidence : Types.ev
 
 let read_scope (lookups : Lookups.t) (key : Resolve.Names.key) :
     Environment.known_bounds Environment.scope =
-  let scope = (Lookups.Internal.read lookups).read_scope key in
+  let scope = lookups.read_scope key in
   match key.path with
   | Method { owner = Impl _ | Derived _; _ } -> (
       match read_signature lookups key.path with

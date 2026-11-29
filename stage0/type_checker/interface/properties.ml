@@ -411,7 +411,7 @@ let compute_component_facts (lookups : Lookups.t) interfaces =
     let facts_of path =
       match Path.Map.find_opt path assumed with
       | Some facts -> facts
-      | None -> (Lookups.Internal.read lookups).read_type_facts path
+      | None -> lookups.read_type_facts path
     in
     let next = map_each (fun _ interface -> compute_facts lookups ~facts_of interface) in
     if Path.Map.equal ( = ) next assumed then next else settle next
@@ -442,21 +442,19 @@ let decide_property (lookups : Lookups.t) ~list_bounds ~normalize property type_
     in
     if adds_nothing then Some [] else None
   in
-  let read_type_facts = (Lookups.Internal.read lookups).read_type_facts in
   compute_decision
     ~is_conjunction:
       (match property with Copyable | Plain -> true | View | Holds_function -> false)
-    (compute_conditions lookups ~facts_of:read_type_facts ~resolve:normalize ~compute_leaf property
-       (normalize type_))
+    (compute_conditions lookups ~facts_of:lookups.read_type_facts ~resolve:normalize ~compute_leaf
+       property (normalize type_))
 
 let decide_storable (lookups : Lookups.t) ~list_bounds ~normalize type_ =
   let compute_leaf type_ =
     if has_bound lookups ~list_bounds type_ (Well_known.make_path Storable) then Some [] else None
   in
   compute_decision ~is_conjunction:true
-    (compute_conditions lookups ~facts_of:(Lookups.Internal.read lookups).read_type_facts
-       ~resolve:normalize ~compute_leaf View (normalize type_))
+    (compute_conditions lookups ~facts_of:lookups.read_type_facts ~resolve:normalize ~compute_leaf
+       View (normalize type_))
 
 let collect_contents (lookups : Lookups.t) ~normalize type_ =
-  walk_contents lookups ~facts_of:(Lookups.Internal.read lookups).read_type_facts ~resolve:normalize
-    (fst (normalize type_))
+  walk_contents lookups ~facts_of:lookups.read_type_facts ~resolve:normalize (fst (normalize type_))

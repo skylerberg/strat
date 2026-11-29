@@ -42,9 +42,8 @@ let make_names (database : Tracker.t) (recorder : Tracker.recorder) =
             "a unit lists the declarations of a package, and no edge records that read");
     }
 
-let make_interface (database : Tracker.t) (recorder : Tracker.recorder) ~is_checked :
-    Interface.Lookups.t =
-  let names = make_names database recorder in
+let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is_checked
+    (names : Resolve.Names.lookups) : Interface.Lookups.t =
   let of_key view (key : Resolve.Names.key) read =
     read database recorder view key.module_.package ~id:(Ids.of_key key)
   in
@@ -62,41 +61,59 @@ let make_interface (database : Tracker.t) (recorder : Tracker.recorder) ~is_chec
     | Method _ | Member_constant _ -> Option.map read_interface (names.find_key path)
     | Default _ | Derived _ | Unresolved _ -> None
   in
-  Interface.Lookups.create ~find_interface ~read_interface
-    ~read_scope:(fun key -> (of_key elaborated key Tracker.read_value).scope)
-    ~find_derived_interface:(fun ~type_ ~trait ->
-      Option.iter (fun key -> ignore (read_interface key)) (names.find_key type_);
-      of_path Facts.derived_interface.whole (Path.Derived { type_; trait }) Tracker.find_value)
-    ~read_type_facts:(fun path -> of_path Facts.type_facts.whole path Tracker.read_value)
-    ~find_grant:(fun package dependency ->
-      Tracker.find_value database recorder Facts.grant.whole package
-        ~id:(Ids.of_dependency package dependency))
-    ~find_constant_value:(fun path ->
-      Option.value
-        (of_path Facts.constant_value.whole path Tracker.find_value)
-        ~default:Interface.Constants.Unevaluated)
-    ~find_key:names.find_key ~find_container:names.find_container
-    ~list_contained:names.list_contained ~read_declaration:names.read_declaration
-    ~list_impls_of_type:names.list_impls_of_type ~list_impls_of_trait:names.list_impls_of_trait
-    ~list_law_proofs:names.list_law_proofs
+  {
+    find_interface;
+    read_interface;
+    read_scope = (fun key -> (of_key elaborated key Tracker.read_value).scope);
+    find_derived_interface =
+      (fun ~type_ ~trait ->
+        Option.iter (fun key -> ignore (read_interface key)) (names.find_key type_);
+        of_path Facts.derived_interface.whole (Path.Derived { type_; trait }) Tracker.find_value);
+    read_type_facts = (fun path -> of_path Facts.type_facts.whole path Tracker.read_value);
+    find_grant =
+      (fun package dependency ->
+        Tracker.find_value database recorder Facts.grant.whole package
+          ~id:(Ids.of_dependency package dependency));
+    find_key = names.find_key;
+    find_container = names.find_container;
+    list_impls_of_type = names.list_impls_of_type;
+    list_impls_of_trait = names.list_impls_of_trait;
+    list_law_proofs = names.list_law_proofs;
+  }
+
+let make_interface database recorder ~is_checked =
+  make_interface_with database recorder ~is_checked (make_names database recorder)
 
 let make_elaboration (database : Tracker.t) (recorder : Tracker.recorder) ~is_checked :
     Interface.Lookups.elaboration =
   let names = make_names database recorder in
-  let interface = make_interface database recorder ~is_checked in
   let of_key view (key : Resolve.Names.key) read =
     read database recorder view key.module_.package ~id:(Ids.of_key key)
   in
-  Interface.Lookups.create_elaboration ~interface ~names
-    ~read_resolved:(fun section key -> of_key (Facts.resolved section).whole key Tracker.read_value)
-    ~find_header:(fun key -> of_key Facts.header.whole key Tracker.find_value)
-    ~find_trait_header:(fun path ->
-      Option.bind (names.find_key path) (fun key ->
-          of_key Facts.trait_header.whole key Tracker.find_value))
-    ~read_elaborated_interface:(fun key ->
-      of_key
-        (if is_checked then Facts.checked_elaborated else Facts.elaborated.whole)
-        key Tracker.read_value)
+  let of_path view path read =
+    read database recorder view (Path.locate_package path) ~id:(Ids.of_path path)
+  in
+  {
+    interface = make_interface_with database recorder ~is_checked names;
+    names;
+    read_resolved =
+      (fun section key -> of_key (Facts.resolved section).whole key Tracker.read_value);
+    find_constant_value =
+      (fun path ->
+        Option.value
+          (of_path Facts.constant_value.whole path Tracker.find_value)
+          ~default:Interface.Constants.Unevaluated);
+    find_header = (fun key -> of_key Facts.header.whole key Tracker.find_value);
+    find_trait_header =
+      (fun path ->
+        Option.bind (names.find_key path) (fun key ->
+            of_key Facts.trait_header.whole key Tracker.find_value));
+    read_elaborated_interface =
+      (fun key ->
+        of_key
+          (if is_checked then Facts.checked_elaborated else Facts.elaborated.whole)
+          key Tracker.read_value);
+  }
 
 let read_of_key (database : Tracker.t) recorder view (key : Resolve.Names.key) =
   Tracker.read_value database recorder view key.module_.package ~id:(Ids.of_key key)
@@ -107,16 +124,14 @@ let make_source (database : Tracker.t) (recorder : Tracker.recorder) =
 
 let make_infer database recorder : Infer.Lookups.t =
   let source = make_source database recorder in
-  let names = make_names database recorder in
-  let interface = make_interface database recorder ~is_checked:true in
   let elaboration = make_elaboration database recorder ~is_checked:true in
   {
-    interface;
+    interface = elaboration.interface;
     elaboration;
-    names;
-    read_resolved =
-      (fun section key -> read_of_key database recorder (Facts.resolved section).whole key);
-    read_elaborated_interface = read_of_key database recorder Facts.checked_elaborated;
+    names = elaboration.names;
+    read_resolved = elaboration.read_resolved;
+    find_constant_value = elaboration.find_constant_value;
+    read_elaborated_interface = elaboration.read_elaborated_interface;
     read_contract = read_of_key database recorder Facts.contract_form;
     read_clause_text =
       (fun key origin ->
@@ -208,7 +223,7 @@ let make_ownership database recorder : Ownership.Lookups.t =
     list_bare_names = (fun key -> collect_bare_names (names.read_definition key));
     list_parameter_types = (fun key -> collect_parameter_types (names.read_definition key));
     find_written_modifies = (fun key -> find_written_modifies (names.read_definition key));
-    interface = make_interface database recorder ~is_checked:true;
+    interface = make_interface_with database recorder ~is_checked:true names;
   }
 
 let make_mir (database : Tracker.t) recorder : Mir.lookups =
@@ -267,7 +282,7 @@ let find_fix_places (definition : Syntax.definition) : Prover.Lookups.fix_places
 let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Lookups.t =
   let names = make_names database recorder in
   {
-    interface = make_interface database recorder ~is_checked:true;
+    interface = make_interface_with database recorder ~is_checked:true names;
     mir = make_mir database recorder;
     list_must_be_disjoint = read_of_key database recorder Facts.ownership.whole;
     list_recursion_group = list_recursion_group database recorder;
@@ -279,6 +294,8 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
              ~id:(Ids.of_path path)));
     list_proof_group = list_group database recorder Facts.proof_group;
     may_abort = may_abort database recorder;
+    list_contained = names.list_contained;
+    is_private = (fun key -> (names.read_declaration key).visibility = Resolve.Names.Private);
     find_fix_places = (fun key -> find_fix_places (names.read_definition key));
   }
 
@@ -308,9 +325,10 @@ let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
         Seq.Cons (Declarations.decode_declaration row, list_users_from path ~from_:(row.id + 1))
     | None -> Seq.Nil
   in
+  let names = make_names database recorder in
   {
-    interface = make_interface database recorder ~is_checked:true;
-    names = make_names database recorder;
+    interface = make_interface_with database recorder ~is_checked:true names;
+    names;
     list_tests =
       (fun package name ->
         recorder.note Reads (Lookup Tests) (Ids.of_package package) name;

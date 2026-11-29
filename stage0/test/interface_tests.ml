@@ -661,7 +661,7 @@ let () =
       | None -> Harness.fail "no signature");
   Harness.test "the body of an impl's method is checked under its trait's bounds" (fun () ->
       let interface, feed = read_feed () in
-      match Interface.Definition.find_key interface feed with
+      match interface.find_key feed with
       | None -> Harness.fail "no key"
       | Some key -> (
           match
