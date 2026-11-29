@@ -20,7 +20,6 @@ type t = {
   available : Types.capability_set;
   declared_uses : Types.capability_set option;
   ruled_out : ruled_out option;
-  in_lambda : bool;
   terminates : bool;
   measures : Mir.formula list;
   proven_laws : (Types.trait_reference * Types.ty) option;

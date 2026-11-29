@@ -516,8 +516,7 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
         in
         Vc.assume_all (cb_ens_axiom :: apply_axioms)
   in
-  Vc.suppress_fixes (no_alloc_vc @ Vc.scope (param_vc @ cb_req_vc @ lam_body_vc @ lam_bound_vc))
-  @ relation_vc
+  no_alloc_vc @ Vc.scope (param_vc @ cb_req_vc @ lam_body_vc @ lam_bound_vc) @ relation_vc
 
 let verify_function_ref (ctx : Lower_state.context) ~path ~instantiation ~fn_ty ~fn_val ~cb_opt
     ~origin : Vc.block =

@@ -50,7 +50,6 @@ type t = {
   recursive_costs_assumed : int ref;
   model_functions : (Logic.term -> Logic.term) option Model_table.t;
   lambda_costs : lambda_cost_record Tables.Term_table.t;
-  entry_names : (Logic.symbol * string option) list ref;
   limiting : Logic.symbol list ref;
   induction_bound : Logic.term option ref;
   induction_premise : induction_premise_finder option ref;
@@ -121,7 +120,6 @@ let create env ~eval_formula ?(eval_body_cost = no_body_cost) ?(eval_initializer
     recursive_costs_assumed = ref 0;
     model_functions = Model_table.create 16;
     lambda_costs = Tables.Term_table.create 8;
-    entry_names = ref [];
     limiting = ref [];
     induction_bound = ref None;
     induction_premise = ref None;
@@ -130,7 +128,7 @@ let create env ~eval_formula ?(eval_body_cost = no_body_cost) ?(eval_initializer
   }
 
 let with_available theory available =
-  { theory with env = { theory.env with available; declared_uses = None; in_lambda = true } }
+  { theory with env = { theory.env with available; declared_uses = None } }
 
 let env theory = theory.env
 let symbols theory = theory.symbols
@@ -1633,6 +1631,3 @@ let lambda_assumes_recursive_costs theory term =
 
 let eval_body_cost theory metric path ~substitution ~self_type =
   theory.eval_body_cost theory metric path ~substitution ~self_type
-
-let set_entry_names theory names = theory.entry_names := names
-let entry_names theory = !(theory.entry_names)

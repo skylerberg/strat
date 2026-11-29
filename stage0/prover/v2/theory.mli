@@ -116,8 +116,6 @@ val note_lambda_cost :
 val find_lambda_cost : t -> Logic.term -> Language.Metric.t -> Logic.term option
 val find_lambda_captures : t -> Logic.term -> Core.local list option
 val lambda_assumes_recursive_costs : t -> Logic.term -> bool
-val set_entry_names : t -> (Logic.symbol * string option) list -> unit
-val entry_names : t -> (Logic.symbol * string option) list
 val with_limiting : t -> Logic.symbol list -> (unit -> 'a) -> 'a
 
 val apply_function_or_limited :

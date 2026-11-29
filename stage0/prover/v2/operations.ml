@@ -13,9 +13,8 @@ let allows_panic (theory : Theory.t) =
       | _ -> false)
     (Types.list_capabilities (Theory.env theory).available)
 
-let panic_check ?(is_spec = false) ?(fixes = []) theory location obligation goal =
-  if (not is_spec) && allows_panic theory then []
-  else [ Vc.make_check ~fixes ~is_panic_gated:(not is_spec) location obligation goal ]
+let panic_check ?(is_spec = false) theory location obligation goal =
+  if (not is_spec) && allows_panic theory then [] else [ Vc.make_check location obligation goal ]
 
 let make_float_of_integer (exponent, significand) rounding_mode integer =
   Logic.Operation
@@ -63,9 +62,7 @@ let compare_terms ty (compared : Language.Comparison.t) left right =
 let convert_from_integer ?(is_spec = false) theory ~source ~origin ty term =
   let location = Env.locate (Theory.env theory) source origin in
   let checks =
-    panic_check ~is_spec
-      ~fixes:(Fixes.make_range_fix theory ~source ty term)
-      theory location
+    panic_check ~is_spec theory location
       (Out_of_range { at = Env.quote source origin; type_ = ty })
       (Encoding.make_in_range ty term)
   in
@@ -99,14 +96,7 @@ let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.sc
   in
   let zero_checks =
     if is_division then
-      let fixes =
-        match Fixes.find_parameter_code theory ~source right with
-        | Some divisor ->
-            Fixes.add_requires theory
-              [ Clause (Fixes.make_comparison divisor Not_equal (Integer Z.zero)) ]
-        | None -> []
-      in
-      panic_check ~is_spec ~fixes theory location
+      panic_check ~is_spec theory location
         (Divisor_may_be_zero { at = Env.quote source origin })
         (Logic.not_ (Logic.equal right (Logic.int 0)))
     else []
@@ -115,9 +105,7 @@ let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.sc
     match Encoding.find_bounds ty with
     | Some (low, _) when is_division ->
         if Z.sign low < 0 then
-          panic_check ~is_spec
-            ~fixes:(Fixes.make_division_overflow_fix theory ~source ty left right)
-            theory location
+          panic_check ~is_spec theory location
             (Division_overflow { at = Env.quote source origin; type_ = ty })
             (Logic.not_ Logic.(equal left (Integer low) &&& equal right (int (-1))))
         else []
@@ -129,9 +117,7 @@ let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.sc
           | Subtract when unsigned -> Logic.less_equal (Integer low) exact
           | _ -> Encoding.make_in_range ty exact
         in
-        panic_check ~is_spec
-          ~fixes:(Fixes.make_overflow_fix theory ~source ty operation left right exact)
-          theory location
+        panic_check ~is_spec theory location
           (Overflow { at = Env.quote source origin; type_ = ty })
           goal
     | None -> []
@@ -172,14 +158,7 @@ let eval_shift ~is_spec theory ~source ~origin ~amount_origin (operation : Intri
           | Some amount -> (Env.locate env source amount, Env.quote source amount, true)
           | None -> (location, Env.quote source origin, false)
         in
-        let fixes =
-          match Fixes.find_parameter_code theory ~source right with
-          | Some amount_code ->
-              Fixes.add_requires theory
-                [ Clause (Fixes.make_comparison amount_code Less (Integer (Z.of_int bits))) ]
-          | None -> []
-        in
-        panic_check ~is_spec ~fixes theory at_amount
+        panic_check ~is_spec theory at_amount
           (Shift_amount { amount; is_operand; bits })
           Logic.(less right (int bits))
     | None -> Env.raise_unsupported location (Shift_of ty)
@@ -444,9 +423,7 @@ let eval_primitive ?(is_spec = false) theory ~source ~origin (operation : Intrin
       let negated = Logic.negate inner in
       if Encoding.find_bounds ty <> None then
         let checks =
-          panic_check ~is_spec
-            ~fixes:(Fixes.make_negation_fix theory ~source ty inner)
-            theory location
+          panic_check ~is_spec theory location
             (Overflow { at = Env.quote source origin; type_ = ty })
             (Encoding.make_in_range ty negated)
         in

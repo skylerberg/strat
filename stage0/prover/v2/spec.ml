@@ -425,8 +425,6 @@ and eval_definition_call (ctx : context) (origin : Core.origin) location
               result = None;
             }
           in
-          let entry_pairs = List.mapi (fun position term -> (position, term)) arg_terms in
-          let type_names = Fixes.list_type_names entry_sub in
           let saved_eval = !evaluating_requires in
           evaluating_requires := definition.path :: saved_eval;
           let req_evals, cond_use_checks =
@@ -466,12 +464,8 @@ and eval_definition_call (ctx : context) (origin : Core.origin) location
                               | Elsewhere None -> []
                               | Always | In_run _ ->
                                   let ev = eval req_ctx req.clause in
-                                  let fixes =
-                                    Fixes.list_required_fixes ctx.theory ~source:ctx.source
-                                      entry_clauses req ev.term entry_pairs ~type_names
-                                  in
                                   let check =
-                                    Vc.make_check ~is_panic_gated:false ~fixes
+                                    Vc.make_check
                                       ~cited:(entry_clauses.callee.key, req.clause.origin)
                                       ~holds_when:
                                         (Types.substitute_condition entry_sub req.clause.holds_when)
@@ -493,12 +487,8 @@ and eval_definition_call (ctx : context) (origin : Core.origin) location
           let req_checks =
             List.concat_map
               (fun ((req : Mir.requirement), ev) ->
-                let fixes =
-                  Fixes.list_required_fixes ctx.theory ~source:ctx.source entry_clauses req ev.term
-                    entry_pairs ~type_names
-                in
                 let check =
-                  Vc.make_check ~fixes
+                  Vc.make_check
                     ~cited:(entry_clauses.callee.key, req.clause.origin)
                     ~holds_when:(Types.substitute_condition entry_sub req.clause.holds_when)
                     location

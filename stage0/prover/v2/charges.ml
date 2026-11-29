@@ -1084,7 +1084,4 @@ let check_promise ?cited theory ~substitution (store : Store.t) (promise : promi
           }
       in
       Vc.assume_all ev.assumptions
-      @ Vc.assert_check
-          (Vc.make_check ?cited ~holds_when
-             ~can_be_required:(promise.counter.counting <> Units)
-             location obligation goal)
+      @ Vc.assert_check (Vc.make_check ?cited ~holds_when location obligation goal)

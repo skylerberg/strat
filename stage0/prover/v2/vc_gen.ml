@@ -1,7 +1,3 @@
-let is_failing_operation : Diagnostic.Code.prover -> bool = function
-  | Overflow | Division | Shift -> true
-  | _ -> false
-
 let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
   match (obligation, code) with
   | (Precondition_may_use { capability; _ } | Uses_where_ruled_out { capability; _ }), _ ->
@@ -42,26 +38,6 @@ let build_obligation (theory : Theory.t) ~substitution ~only_conditional ~path ~
       let goal = Logic.( ==> ) condition check.goal in
       if (not check.is_proven_by_evaluation) && Logic.is_valid goal then None
       else
-        let fixes =
-          if (not check.allow_fixes) || env.in_lambda then []
-          else
-            let base_fixes =
-              match check.fixes with
-              | [] when check.can_be_required && not (Logic.is_refuted check.goal) -> (
-                  match Fixes.find_goal_code theory check.goal with
-                  | Some required ->
-                      Fixes.add_requires ~premise:condition theory [ Clause required ]
-                  | None -> [])
-              | existing -> Fixes.attach_premise theory ~premise:condition existing
-            in
-            match (guarded, env.declared_uses) with
-            | Some capability, Some declared
-              when check.is_panic_gated
-                   && (is_failing_operation code || code = Capability_condition)
-                   && not (Types.may_use capability declared) ->
-                base_fixes @ Fixes.make_uses_fix env capability
-            | _ -> base_fixes
-        in
         let raw_query : Logic.query =
           {
             declarations = Symbols.list_declarations (Theory.symbols theory);
@@ -84,7 +60,6 @@ let build_obligation (theory : Theory.t) ~substitution ~only_conditional ~path ~
             instance = { builtins = []; condition = instance_condition };
             location = check.location;
             cited = check.cited;
-            fixes;
             query = pruned;
             has_untriggered_written_fact =
               Logic.has_untriggered_fact pruned ~is_counted:(Theory.is_written_quantifier theory);

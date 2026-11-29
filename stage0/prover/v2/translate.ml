@@ -12,9 +12,9 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
 let bind_parameters (theory : Theory.t) substitution (parameters : Mir.parameter list) =
   let env = Theory.env theory in
   let symbols = Theory.symbols theory in
-  let vc, store, entry_names =
+  let vc, store =
     List.fold_left
-      (fun (vc, store, names) (parameter : Mir.parameter) ->
+      (fun (vc, store) (parameter : Mir.parameter) ->
         let ty = Encoding.substitute_type env substitution parameter.type_ in
         match parameter.local with
         | Self ->
@@ -22,9 +22,7 @@ let bind_parameters (theory : Theory.t) substitution (parameters : Mir.parameter
             let term = Logic.Symbol sym in
             let valid = Theory.make_validity theory ty term in
             let store = Store.note_valid (Store.bind_self store ty term) ty term in
-            ( vc @ Vc.assume (Encoding.make_in_range ty term) @ Vc.assume valid,
-              store,
-              (sym, None) :: names )
+            (vc @ Vc.assume (Encoding.make_in_range ty term) @ Vc.assume valid, store)
         | local ->
             let name = Env.read_parameter_name parameter in
             let sym = Symbols.fresh symbols ("parameter." ^ name) (Encoding.sort_of ty) in
@@ -32,12 +30,9 @@ let bind_parameters (theory : Theory.t) substitution (parameters : Mir.parameter
             let valid = Theory.make_validity theory ty term in
             let store = Store.bind store (Locals.Core_local local) ty term in
             let store = Store.note_valid store ty term in
-            ( vc @ Vc.assume (Encoding.make_in_range ty term) @ Vc.assume valid,
-              store,
-              (sym, Some name) :: names ))
-      ([], Store.empty, []) parameters
+            (vc @ Vc.assume (Encoding.make_in_range ty term) @ Vc.assume valid, store))
+      ([], Store.empty) parameters
   in
-  Theory.set_entry_names theory (List.rev entry_names);
   (vc, Store.snapshot_old store)
 
 let read_parameter_value (store : Store.t) (parameter : Mir.parameter) =
@@ -361,14 +356,8 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
           impl_checks @ own_assumes @ trait_checks
       | _ ->
           List.concat_map
-            (fun ((req : Mir.requirement), ev) ->
-              let checks =
-                List.map
-                  (fun (c : Vc.check) ->
-                    { c with fixes = Fixes.place_before_requires env req.clause.origin c.fixes })
-                  ev.Spec.checks
-              in
-              Vc.assert_all checks @ Vc.assume_all ev.assumptions @ Vc.assume ev.term)
+            (fun (_, (ev : Spec.evaluated)) ->
+              Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions @ Vc.assume ev.term)
             own_reqs
     in
     let on_return (exit_store : Store.t) (returned : Logic.term option)

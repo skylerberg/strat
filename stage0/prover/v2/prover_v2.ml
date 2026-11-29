@@ -376,7 +376,7 @@ let list_states posed ~answers ~refutations =
                       instance = obligation.instance;
                       obligation = obligation.obligation;
                       failure;
-                      fixes = obligation.fixes;
+                      fixes = [];
                       withheld = obligation.withheld;
                       cited =
                         Option.map

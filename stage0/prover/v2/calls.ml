@@ -182,7 +182,6 @@ let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ~source 
     bind_clauses_context theory entry_clauses ~substitution:entry_sub ~entries ~exits:entries
       ~result:None ()
   in
-  let type_names = Fixes.list_type_names entry_sub in
   let req_vc, req_terms =
     Spec.with_evaluating_requires definition.path (fun () ->
         List.fold_left
@@ -194,12 +193,8 @@ let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ~source 
             | Elsewhere None -> (vc, terms)
             | Always | In_run _ ->
                 let ev = Spec.eval req_ctx req.clause in
-                let fixes =
-                  Fixes.list_required_fixes theory ~source entry_clauses req ev.term entries
-                    ~type_names
-                in
                 let check =
-                  Vc.make_check ~fixes
+                  Vc.make_check
                     ~cited:(entry_clauses.callee.key, req.clause.origin)
                     ~holds_when:(Types.substitute_condition entry_sub req.clause.holds_when)
                     location
@@ -242,12 +237,8 @@ let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ~source 
                     | Elsewhere None -> []
                     | Always | In_run _ ->
                         let ev = Spec.eval req_ctx req.clause in
-                        let fixes =
-                          Fixes.list_required_fixes theory ~source entry_clauses req ev.term entries
-                            ~type_names
-                        in
                         let check =
-                          Vc.make_check ~is_panic_gated:true ~fixes
+                          Vc.make_check
                             ~cited:(entry_clauses.callee.key, req.clause.origin)
                             ~holds_when:(Types.substitute_condition entry_sub req.clause.holds_when)
                             location
