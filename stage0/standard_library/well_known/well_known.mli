@@ -144,6 +144,7 @@ type associated =
   | Index_key
   | Index_output
   | Iterable_element_type
+  | Iterable_mut_element_type
   | Cursor_element
   | Into_cursor_cursor_type
   | Model_value

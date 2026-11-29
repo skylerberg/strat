@@ -397,7 +397,7 @@ let show_signature (signature : Syntax.signature) =
     make_form "" (list show_parameter signature.parameters);
     (match signature.result with
     | Some (Returns type_) -> "-> " ^ show_type_expression type_
-    | Some (Lends (written, type_)) -> "lends " ^ show_moded written type_
+    | Some (Lends type_) -> "lends mut " ^ show_type_expression type_
     | None -> "");
   ]
   @ list show_clause signature.clauses

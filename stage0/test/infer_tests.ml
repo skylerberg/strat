@@ -1397,9 +1397,54 @@ let () =
       expect_fine Fixtures.Infer.views_in_ordered_positions);
   Harness.test "a view is written as a type argument of a function and of a type" (fun () ->
       expect_fine Fixtures.Infer.view_written_as_a_type_argument);
-  Harness.test "a view of a number is no type argument" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.view_of_a_number_written_as_a_type_argument
-        "types.not_viewable");
+  Harness.test "a view of a number collapses as a type argument" (fun () ->
+      expect_fine Fixtures.Infer.view_of_a_number_written_as_a_type_argument);
+  Harness.test "generalized views project fields, match variants, and forward read-only traits"
+    (fun () ->
+      expect_fine
+        "type Item(name: String, count: Int64)\n\
+         derives Equal\n\n\
+         type Expr =\n\
+        \  | Literal(value: Int64)\n\
+        \  | Named(item: Item)\n\n\
+         fn read_item(item: view Item) -> view String {\n\
+        \  item.name\n\
+         }\n\n\
+         fn read_expr(expr: view Expr) -> Option[view Item] {\n\
+        \  match expr {\n\
+        \    Literal(_) => None\n\
+        \    Named(item) => Some(item)\n\
+        \  }\n\
+         }\n\n\
+         fn unwrap_view_option(choice: view Option[Item]) -> Option[view Item] {\n\
+        \  match choice {\n\
+        \    Some(item) => Some(item)\n\
+        \    None => None\n\
+        \  }\n\
+         }\n\n\
+         fn same[T: Equal](left: view T, right: view T) -> Bool {\n\
+        \  left == right\n\
+         }\n\n\
+         fn take_item(item: Item) -> Int64 {\n\
+        \  item.count\n\
+         }\n\n\
+         fn pass_view_to_read_only(item: view Item) -> Int64 {\n\
+        \  take_item(item)\n\
+         }\n");
+  Harness.test "nested non-slice views do not coerce to owned containers" (fun () ->
+      expect_one_diagnostic
+        "type Item(name: String)\n\n\
+         fn read_items(items: List[Item]) -> UInt64 { items.length() }\n\n\
+         fn pass(items: List[view Item]) -> UInt64 { read_items(items) }\n"
+        "types.mismatch";
+      expect_one_diagnostic
+        "type Item(name: String)\n\n\
+         fn read_option(item: Option[Item]) -> Bool { item.is_some() }\n\n\
+         fn pass(item: Option[view Item]) -> Bool { read_option(item) }\n"
+        "types.mismatch";
+      expect_fine
+        "fn read_names(names: List[String]) -> UInt64 { names.length() }\n\n\
+         fn pass(names: List[view String]) -> UInt64 { read_names(names) }\n");
   Harness.test "a `mut self` method that a trait provides rebinds a view receiver" (fun () ->
       expect_fine Fixtures.Infer.view_receiver_of_a_provided_method_that_rebinds_self);
   Harness.test "a view satisfies no bound whose impl writes a method that takes `self` by `own`"
@@ -1545,7 +1590,7 @@ let () =
   Harness.test "a tuple pattern binds the fields of a tuple type by position" (fun () ->
       let text = Fixtures.Infer.tuple_patterns_bind_fields_by_position in
       expect_fine text;
-      expect_type text "name" ~occurrence:2 "String";
+      expect_type text "name" ~occurrence:2 "view String";
       expect_type text "count" ~occurrence:4 "Int64";
       expect_type text "index" ~occurrence:2 "UInt64";
       expect_type text "byte" ~occurrence:4 "UInt8");

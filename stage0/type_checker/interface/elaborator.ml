@@ -176,8 +176,7 @@ let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
   | View_type viewed -> (
       match elaborate_type context viewed with
       | (Types.Error _ | Types.Hole) as unknown -> unknown
-      | type_ when Types.is_viewable type_ -> Types.make_view type_
-      | type_ -> report_error_type context (Not_viewable_type { at = Written written.id; type_ }))
+      | type_ -> Types.make_view type_)
   | Type_error -> Types.Error Catalog.reported_elsewhere
 
 and elaborate_self context (at : Core.origin) =
@@ -983,7 +982,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
     match written.result with
     | None -> Types.Returns Types.unit
     | Some (Returns result) -> Types.Returns (elaborate_type context result)
-    | Some (Lends (mode, result)) -> Types.Lends (elaborate_mode mode, elaborate_type context result)
+    | Some (Lends result) -> Types.Lends (elaborate_type context result)
   in
   let uses = elaborate_uses context written.clauses in
   report_time_of_run_forever context ~uses written.clauses;

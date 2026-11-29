@@ -90,15 +90,18 @@ let parse_parameters cursor ~method_ =
 let parse_result cursor =
   if Cursor.accept_punctuation cursor Arrow then
     Some (Syntax.Returns (Parse_expression.parse_type_expression cursor))
-  else if Cursor.accept_keyword cursor Lends then begin
-    let own = Cursor.peek cursor in
-    let mode = Atoms.parse_mode cursor in
-    if mode = Some Own then
-      Cursor.report cursor own.span
-        (Lends_own { removed = Source.make_span own.span.start (Cursor.peek cursor).span.start });
-    Some (Lends (mode, Parse_expression.parse_type_expression cursor))
-  end
-  else None
+  else
+    let lends = Cursor.peek cursor in
+    if Cursor.accept_keyword cursor Lends then begin
+      (if Cursor.accept_keyword cursor Mut then ()
+       else
+         let next = Cursor.peek cursor in
+         if Cursor.accept_keyword cursor Own then
+           Cursor.report cursor next.span (Lends_own { replaced = next.span })
+         else Cursor.report cursor lends.span (Lends_without_mut { lends = lends.span }));
+      Some (Lends (Parse_expression.parse_type_expression cursor))
+    end
+    else None
 
 let parse_clauses cursor =
   let rec gather clauses =

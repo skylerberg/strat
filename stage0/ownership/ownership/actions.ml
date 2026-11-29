@@ -212,6 +212,7 @@ let access_place builder (place : Mir.place) ~(borrowed_as : Types.ty option) =
       | Local local -> (
           let is_owned_temporary =
             (lookup_local_info builder local).kind = Temporary
+            && (not (is_inside_view builder place))
             &&
             match borrowed_as with
             | Some type_ ->
@@ -412,9 +413,16 @@ let emit_call builder (call : Mir.call) origin =
     call.arguments
 
 let list_result_views builder (call : Mir.call) =
-  List.concat_map
-    (fun (mode, value) -> list_argument_views builder mode value)
-    (list_viewable_arguments builder call)
+  List.concat
+    (List.mapi
+       (fun position argument ->
+         match find_viewable_argument builder argument with
+         | Some (mode, value)
+           when Context.callee_argument_may_reach_return_view builder.context call.callee position
+           ->
+             list_argument_views builder mode value
+         | _ -> [])
+       call.arguments)
 
 let make_lent_part builder (call : Mir.call) ~part_type ~is_loop_part =
   let views =
@@ -439,7 +447,7 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
       | None, _ -> make_value [])
   | Operand operand -> make_value (list_operand_views builder operand)
   | Operation _ | Compare _ | Is_variant _ | Function_value _ | Value_parameter _ | Specification _
-    ->
+  | Convert { conversion = From_view; _ } ->
       make_value []
   | Not operand | Convert { value = operand; _ } | Copy operand ->
       make_value (list_operand_views builder operand)
@@ -720,7 +728,7 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
       | Pull { cursor; _ } ->
           pull builder iteration origin;
           hold builder part_place (make_value (list_copy_views builder cursor)))
-  | Yield { mode; part; _ } ->
+  | Yield { part; _ } ->
       let rec list_leaves : Mir.yielded -> Mir.operand list = function
         | Part operand -> [ operand ]
         | Built { fields; _ } -> List.concat_map (fun (_, field) -> list_leaves field) fields
@@ -734,16 +742,14 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
           | _ -> false)
         uses;
       let lent = List.concat_map (list_lent_places builder) (list_leaves part) in
-      if mode = Mut then begin
-        List.iter (fun place -> emit builder (Mutate place) origin) lent;
-        let borrowed_arguments =
-          List.mapi (fun position place -> { place; mode; origin; position }) lent
-        in
-        if List.length borrowed_arguments > 1 then
-          emit builder
-            (Arguments { borrowed_arguments; view_arguments = []; is_yielded = true })
-            origin
-      end;
+      List.iter (fun place -> emit builder (Mutate place) origin) lent;
+      let borrowed_arguments =
+        List.mapi (fun position place -> { place; mode = Mut; origin; position }) lent
+      in
+      if List.length borrowed_arguments > 1 then
+        emit builder
+          (Arguments { borrowed_arguments; view_arguments = []; is_yielded = true })
+          origin;
       let find_lent_by_address (operand : Mir.operand) =
         match (find_operand_place operand, find_operand_type operand) with
         | Some place, Some type_ when not (Context.is_plain builder.context type_) -> Some place

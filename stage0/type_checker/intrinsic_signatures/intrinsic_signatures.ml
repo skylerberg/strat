@@ -30,7 +30,7 @@ let list_uses : Intrinsic.operation -> Types.capability list = function
       ( Crash | Handle_from | Handle_descriptor | Handle_release | Coroutine_start
       | Coroutine_resume | Coroutine_suspend | Shared_new | Holds_invariant | System_is_os _
       | System_is_architecture _ | Libc_number _ )
-  | Scalar _ | Buffer _ | Lend _ ->
+  | Scalar _ | Buffer _ ->
       []
 
 let make_signature (operation : Intrinsic.operation) : Types.signature =
@@ -171,7 +171,8 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
       make_array_signature
         ~make_output:(fun array -> Returns array)
         (fun _ -> [ input ~mode:Own "storage" (make_storage_type element) ])
-  | Lend Storage_at -> with_storage ~output:(Lends (Read, element)) [ input "index" uint64 ]
+  | Buffer Storage_at ->
+      with_storage ~output:(Returns (Types.make_view element)) [ input "index" uint64 ]
   | Buffer Storage_range ->
       with_storage
         ~output:(Returns (Types.make_view (make_storage_type element)))
@@ -310,10 +311,9 @@ let classify_cost (operation : Intrinsic.operation) =
       | Round_to_even | To_bits | From_bits | Is_nan | Leading_zeros | Trailing_zeros | Count_ones
       | Swap_bytes | Rotate_left | Rotate_right | Multiply_high )
   | Buffer
-      ( Storage_empty | Storage_length | Storage_capacity | Storage_pop | Storage_swap
+      ( Storage_empty | Storage_length | Storage_capacity | Storage_pop | Storage_swap | Storage_at
       | Storage_range | Storage_as | Storage_address | Array_from_storage | Storage_model
       | Array_model | Storage_lengthen | Storage_shorten | Storage_push )
-  | Lend Storage_at
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Handle_release | Report_tests_to | Live_blocks
       | Libc_number _ | System_is_os _ | System_is_architecture _ ) ->

@@ -11,5 +11,5 @@ val make_call :
   list_bounds:Interface.Properties.Bounds.t ->
   callee:Core.operand Core.target ->
   arguments:Core.argument list ->
-  lends:Language.Mode.t option ->
+  lends:bool ->
   Core.call

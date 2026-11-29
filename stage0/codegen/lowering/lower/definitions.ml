@@ -15,6 +15,7 @@ let make_monomorphic_context (interface : Interface.Lookups.t) : Monomorphic.con
     normalize = Interface.Impls.normalize interface ~list_bounds:Interface.Impls.list_no_bounds;
     normalize_capabilities =
       Interface.Impls.normalize_capabilities interface ~list_bounds:Interface.Impls.list_no_bounds;
+    is_plain = Interface.Impls.is_plain interface ~list_bounds:Interface.Impls.list_no_bounds;
   }
 
 let uint64 = Ground.make_builtin UInt64
@@ -169,15 +170,15 @@ let classify_result context substitution (result : Types.result) =
       ( Convention.classify_result context.env
           (Monomorphic.ground context.monomorphic substitution ty),
         true )
-  | Lends (mode, ty) ->
+  | Lends ty ->
       let part = Monomorphic.ground context.monomorphic substitution ty in
       ( (if Memory_layout.has_zero_size context.env part then Convention.Nothing
-         else Convention.Returned (Pointer { target = Value part; writable = mode = Mut })),
+         else Convention.Returned (Pointer { target = Value part; writable = true })),
         true )
 
 let list_lending_parameters context substitution (result : Types.result) : Lowered.ty list =
   match result with
-  | Lends (_, ty) ->
+  | Lends ty ->
       let part = Monomorphic.ground context.monomorphic substitution ty in
       (if Memory_layout.has_zero_size context.env part then []
        else [ Lowered.Pointer { target = Value part; writable = true } ])

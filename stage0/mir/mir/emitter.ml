@@ -41,6 +41,7 @@ type t = {
   held_places : (Tree.local, Tree.place) Hashtbl.t;
   bound_to_places : (Tree.local, unit) Hashtbl.t;
   lent_parts : (Tree.local, unit) Hashtbl.t;
+  extended_temporaries : (Tree.local, unit) Hashtbl.t;
   aliasing_names : (Tree.local, unit) Hashtbl.t;
   loan_starts : (int, Tree.operand * Language.Mode.t) Hashtbl.t;
   is_specification : bool;
@@ -75,6 +76,7 @@ let create ?(is_specification = false) ~entry_locals ?(takes_free_locals = false
     held_places = Hashtbl.create 8;
     bound_to_places = Hashtbl.create 8;
     lent_parts = Hashtbl.create 8;
+    extended_temporaries = Hashtbl.create 8;
     aliasing_names = Hashtbl.create 8;
     loan_starts = Hashtbl.create 8;
   }
@@ -290,6 +292,12 @@ let rec borrow_place builder (place : Tree.place) =
 let partition_lent_parts builder temporaries =
   List.partition (Hashtbl.mem builder.lent_parts) temporaries
 
+let partition_retained_temporaries builder temporaries =
+  List.partition
+    (fun local ->
+      Hashtbl.mem builder.lent_parts local || Hashtbl.mem builder.extended_temporaries local)
+    temporaries
+
 let run_in_condition builder scope evaluate =
   let statement_scope = find_statement_scope builder in
   let bound_before = statement_scope.bound in
@@ -303,9 +311,9 @@ let run_in_condition builder scope evaluate =
 let run_in_scrutinee_frame builder evaluate =
   let scope = make_block_scope () in
   let value = run_in_condition builder scope evaluate in
-  let lent_parts, others = partition_lent_parts builder scope.temporaries in
+  let retained, others = partition_retained_temporaries builder scope.temporaries in
   List.iter (add_temporary builder) (List.rev others);
-  scope.temporaries <- lent_parts;
+  scope.temporaries <- retained;
   (value, scope)
 
 let make_arm_scope ~scrutinee =
@@ -317,7 +325,8 @@ let make_arm_scope ~scrutinee =
   }
 
 let run_in_guarded_block builder scope origin build =
-  let lent_parts, others = partition_lent_parts builder scope.temporaries in
+  let lent_parts, non_lent = partition_lent_parts builder scope.temporaries in
+  let extended, others = List.partition (Hashtbl.mem builder.extended_temporaries) non_lent in
   match (lent_parts, List.find_opt (Hashtbl.mem builder.aliasing_names) (List.rev scope.bound)) with
   | _ :: _, Some alias ->
       let name =
@@ -325,7 +334,9 @@ let run_in_guarded_block builder scope origin build =
         | Source { local; _ } -> local
         | Temporary | Lent _ -> raise_bug "a name that may alias a lent part and is no source local"
       in
-      run_in_block_scope builder { scope with loans = []; temporaries = lent_parts } origin
+      run_in_block_scope builder
+        { scope with loans = []; temporaries = lent_parts @ extended }
+        origin
         (fun () ->
           List.iter
             (fun loan ->
@@ -335,8 +346,8 @@ let run_in_guarded_block builder scope origin build =
           end_scope builder { scope with bound = []; temporaries = others } origin;
           build ())
   | _ ->
-      end_scope builder { scope with bound = [] } origin;
-      run_in_block_scope builder { scope with loans = []; temporaries = [] } origin build
+      end_scope builder { scope with bound = []; temporaries = others } origin;
+      run_in_block_scope builder { scope with loans = []; temporaries = extended } origin build
 
 let run_in_value_scope builder origin (build : unit -> Tree.operand option) =
   run_in_scope builder origin (fun () ->
@@ -549,7 +560,9 @@ let compound_target builder = builder.compound_target
 let allocate_place_temporary builder ~node type_ origin =
   let local = allocate_local builder Temporary type_ origin in
   (match List.assoc_opt node builder.extended with
-  | Some scope -> scope.temporaries <- local :: scope.temporaries
+  | Some scope ->
+      Hashtbl.replace builder.extended_temporaries local ();
+      scope.temporaries <- local :: scope.temporaries
   | None -> add_temporary builder local);
   local
 
@@ -560,6 +573,7 @@ let extend_operand builder ~node (operand : Tree.operand) type_ origin =
       match operand with
       | Use { place = { root = Local local; projections = [] }; _ }
         when (Hashtbl.find builder.infos local).kind = Temporary ->
+          Hashtbl.replace builder.extended_temporaries local ();
           if not (List.mem local target.temporaries) then begin
             List.iter
               (fun scope ->
@@ -572,6 +586,7 @@ let extend_operand builder ~node (operand : Tree.operand) type_ origin =
           operand
       | Use _ ->
           let local = allocate_local builder Temporary type_ origin in
+          Hashtbl.replace builder.extended_temporaries local ();
           target.temporaries <- local :: target.temporaries;
           assign builder (make_local_place local) (Operand operand) origin;
           Use { place = make_local_place local; type_; origin }

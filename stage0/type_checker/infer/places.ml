@@ -35,17 +35,21 @@ let rec find_keyword_operation resolved tables (value : Syntax.expression) =
   | Member (base, _) | Bracket (base, _) | Try base -> find_keyword_operation resolved tables base
   | _ -> None
 
-let rec find_lent_mode resolved (tables : Tables.t) (value : Syntax.expression) :
-    Language.Mode.t option =
+let rec is_lent resolved (tables : Tables.t) (value : Syntax.expression) : bool =
   match value.kind with
   | Call _ ->
-      Option.bind (Tables.find_call tables value.id) (fun (call : Tables.call) -> call.lends)
-  | Member (base, _) | Parenthesized base -> find_lent_mode resolved tables base
+      Option.fold ~none:false
+        ~some:(fun (call : Tables.call) -> call.lends)
+        (Tables.find_call tables value.id)
+  | Member (base, _) | Parenthesized base -> is_lent resolved tables base
   | Bracket (base, _) when resolved.Resolve.brackets.(value.id) <> Some Type_arguments ->
-      find_lent_mode resolved tables base
+      Option.fold ~none:false
+        ~some:(fun (call : Tables.call) -> call.lends)
+        (Tables.find_call tables value.id)
+      || is_lent resolved tables base
   | Mode (_, inner) when Option.is_some (find_keyword_operation resolved tables inner) ->
-      find_lent_mode resolved tables inner
-  | _ -> None
+      is_lent resolved tables inner
+  | _ -> false
 
 let rec is_plain_string_literal (value : Syntax.expression) =
   match value.kind with
@@ -60,8 +64,7 @@ let rec is_in_sequence (resolved : Resolve.resolved) (value : Syntax.expression)
   | _ -> false
 
 let is_borrowed resolved tables (value : Syntax.expression) =
-  is_place resolved tables value || is_plain_string_literal value
-  || Option.is_some (find_lent_mode resolved tables value)
+  is_place resolved tables value || is_plain_string_literal value || is_lent resolved tables value
   || is_in_sequence resolved value
 
 let classify_scrutinee_mode resolved tables (scrutinee : Syntax.expression) : Language.Mode.t =

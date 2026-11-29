@@ -53,7 +53,11 @@ let encode env ty =
         encode_call element (Storage.index_element value (Copy (Lowered.make_local_place index))))
   in
   (match Representation.classify env ty with
-  | View viewed -> encode_call viewed value
+  | View viewed ->
+      let viewed_place =
+        if Memory_layout.is_pointer_view env ty then Lowered.project value Deref else value
+      in
+      encode_call viewed viewed_place
   | Storage element ->
       append_bytes (Storage.project_capacity value) (Memory_layout.compute_integer_size UInt64);
       encode_elements element

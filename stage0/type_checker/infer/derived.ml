@@ -157,7 +157,7 @@ let derive_form (lookups : Lookups.t) (path : Path.t) : Core.t option =
                            instantiation = { Types.no_instantiation with type_arguments };
                            evidence;
                          })
-                    ~arguments ~lends:None))
+                    ~arguments ~lends:false))
           in
           let trait_call method_ ~self_type ~evidence arguments type_ =
             let { Well_known.owner; name; receiver } = Well_known.locate_method method_ in
@@ -179,7 +179,7 @@ let derive_form (lookups : Lookups.t) (path : Path.t) : Core.t option =
                            instantiation = Types.no_instantiation;
                            evidence;
                          })
-                    ~arguments ~lends:None))
+                    ~arguments ~lends:false))
           in
           let text_argument text =
             Operands.build_argument Read (node Types.string_type (Literal (Text text)))
@@ -334,7 +334,7 @@ let derive_form (lookups : Lookups.t) (path : Path.t) : Core.t option =
                                  instantiation = Types.no_instantiation;
                                })
                           ~arguments:[ passed state; count_argument number ]
-                          ~lends:None))
+                          ~lends:false))
                 in
                 of_self hasher_type (fun variant index mine ->
                     let given = node hasher_type (Copy (Place hasher)) in
@@ -610,7 +610,7 @@ let derive_form (lookups : Lookups.t) (path : Path.t) : Core.t option =
                                       };
                                   })
                              ~arguments:[ make_source_argument Mut; text_argument field.field_name ]
-                             ~lends:None)))
+                             ~lends:false)))
                 in
                 let invariant_clauses =
                   match lookups.interface.names.find_key type_ with
@@ -648,7 +648,7 @@ let derive_form (lookups : Lookups.t) (path : Path.t) : Core.t option =
                                 Operands.build_argument Read
                                   (node uint64 (Integer (Z.of_int index)));
                               ]
-                            ~lends:None))
+                            ~lends:false))
                   in
                   let error =
                     trait_call Deserializer_error ~self_type:source_type ~evidence:Bound
@@ -924,7 +924,7 @@ let derive_form (lookups : Lookups.t) (path : Path.t) : Core.t option =
                                                            make_source_argument Read;
                                                            read name_place;
                                                          ]
-                                                       ~lends:None))) );
+                                                       ~lends:false))) );
                                         ];
                                     }))))
                     in

@@ -131,7 +131,11 @@ let walk_expression_children visit (node : Core.expression) =
       | Over_elements { pattern; elements = { count; position; element; _ } } ->
           visit.expression count;
           visit.pattern position;
-          walk_place visit element;
+          (match element with
+          | Place_element place -> walk_place visit place
+          | Call_element { collection; call } ->
+              walk_place visit collection;
+              visit.expression call);
           visit.pattern pattern);
       visit.expression body
 
@@ -139,10 +143,14 @@ let walk_iteration visit : Core.iteration -> unit = function
   | Integer_range { start; stop; _ } ->
       visit.expression start;
       visit.expression stop
-  | Elements { count; position; element; _ } ->
+  | Elements { count; position; element; _ } -> (
       visit.expression count;
       visit.pattern position;
-      walk_place visit element
+      match element with
+      | Place_element place -> walk_place visit place
+      | Call_element { collection; call } ->
+          walk_place visit collection;
+          visit.expression call)
   | Cursor { cursor; next; _ } ->
       walk_place visit cursor;
       visit.callee next

@@ -305,7 +305,7 @@ let build_trait_method_value form (value : Syntax.expression) (trait_method : Ta
                    (List.map2
                       (fun (mode, _, _) argument -> Operands.build_argument mode argument)
                       parameters arguments)
-                 ~lends:None)
+                 ~lends:false)
       in
       Lambda
         {
@@ -423,7 +423,7 @@ let build_list_literal form ~origin (element : Types.ty) (elements : Core.expres
   let make_storage operation ~type_arguments arguments =
     make storage_type
       (Call
-         (make_call form ~callee:(Intrinsic { operation; type_arguments }) ~arguments ~lends:None))
+         (make_call form ~callee:(Intrinsic { operation; type_arguments }) ~arguments ~lends:false))
   in
   let storage =
     match elements with
@@ -450,7 +450,7 @@ let build_list_literal form ~origin (element : Types.ty) (elements : Core.expres
                 { Types.no_instantiation with type_arguments = [ Types.Type element ] };
             })
        ~arguments:[ { mode = Own; value = Value storage } ]
-       ~lends:None)
+       ~lends:false)
 
 let build_constant_pattern form (id : Syntax.id) (value : Core.pattern_constant) : Core.pattern_kind
     =
@@ -528,8 +528,7 @@ let is_executable form (condition : Core.expression) =
     condition;
   !executable
 
-let rec lend_statements form (mode : Language.Mode.t) (value : Core.expression) :
-    Core.statement list =
+let rec lend_statements form (value : Core.expression) : Core.statement list =
   let make_statements kind = [ make_statement form ~origin:(rewrite_origin value.origin) kind ] in
   let make_branching kind =
     let type_ = if value.type_ = Types.Never then Types.Never else Types.unit in
@@ -538,30 +537,23 @@ let rec lend_statements form (mode : Language.Mode.t) (value : Core.expression) 
   match value.kind with
   | If { condition; then_; else_ = Some else_ } ->
       make_branching
-        (If
-           {
-             condition;
-             then_ = lend_block form mode then_;
-             else_ = Some (lend_block form mode else_);
-           })
+        (If { condition; then_ = lend_block form then_; else_ = Some (lend_block form else_) })
   | Match { scrutinees; arms } ->
       make_branching
         (Match
            {
              scrutinees;
              arms =
-               List.map
-                 (fun (arm : Core.arm) -> { arm with body = lend_block form mode arm.body })
-                 arms;
+               List.map (fun (arm : Core.arm) -> { arm with body = lend_block form arm.body }) arms;
            })
-  | Block body -> make_branching (Block (lend_block form mode body))
+  | Block body -> make_branching (Block (lend_block form body))
   | _ when value.type_ = Types.Never -> make_statements (Evaluate value)
-  | _ -> make_statements (Yield { mode; part = Operands.build mode value })
+  | _ -> make_statements (Yield { part = Operands.build Language.Mode.Mut value })
 
-and lend_block form mode (body : Core.block) : Core.block =
+and lend_block form (body : Core.block) : Core.block =
   match body.value with
   | None -> body
-  | Some value -> { statements = body.statements @ lend_statements form mode value; value = None }
+  | Some value -> { statements = body.statements @ lend_statements form value; value = None }
 
 let rec is_fixed_place : Core.place -> bool = function
   | Local _ | Constant _ -> true
@@ -604,6 +596,7 @@ let apply_conversion form (id : Syntax.id) (inner : Core.expression) (conversion
   | To_integer -> convert To_integer
   | From_integer -> convert From_integer
   | To_view -> convert To_view
+  | From_view -> convert From_view
   | Array_as_list -> (
       let base : Core.place = match inner.kind with Use place -> place | _ -> Temporary inner in
       match Types.find_list_of_array inner.type_ with
@@ -795,13 +788,13 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
   | Echo inner -> Echo (build_expression form env inner)
   | Return inner -> (
       match (inner, env.output) with
-      | Some inner, Some (Lends (mode, _)) ->
+      | Some inner, Some (Lends _) ->
           let origin = make_rewrite_origin value.id in
           let returned = make_synthetic_expression form ~origin Types.Never (Return None) in
           Block
             {
               statements =
-                lend_statements form mode (build_expression form env inner)
+                lend_statements form (build_expression form env inner)
                 @ [ make_statement form ~origin (Evaluate returned) ];
               value = None;
             }
@@ -1120,19 +1113,18 @@ and build_call_kind ?function_value form env (value : Syntax.expression) (record
           declared
       in
       Construct { variant; fields = written @ defaulted }
-  | None, (Indirect | Function _ | Trait_method _ | Capability_method _ | Intrinsic _) -> (
+  | None, (Indirect | Function _ | Trait_method _ | Capability_method _ | Intrinsic _) ->
       let function_value = Option.map (build_expression form env) function_value in
       let call =
         Core.Call (build_call form env ~construct:value.id ~lends ?function_value recorded)
       in
-      match lends with
-      | Some _ ->
-          Use
-            (Lent
-               (make_synthetic_expression form
-                  ~origin:(compute_expression_origin value call)
-                  recorded.callee_result call))
-      | None -> call)
+      if lends then
+        Use
+          (Lent
+             (make_synthetic_expression form
+                ~origin:(compute_expression_origin value call)
+                recorded.callee_result call))
+      else call
 
 and build_operator form env (value : Syntax.expression) operation
     (operands : Syntax.expression list) : Core.kind =
@@ -1164,7 +1156,7 @@ and build_comparison form env (value : Syntax.expression) comparison (left : Syn
       let origin = make_rewrite_origin value.id in
       let call =
         make_synthetic_expression form ~origin recorded.callee_result
-          (Call (build_call form env ~construct:value.id ~lends:None recorded))
+          (Call (build_call form env ~construct:value.id ~lends:false recorded))
       in
       let make_matches_variant variant : Core.kind =
         Matches
@@ -1253,7 +1245,7 @@ and build_interpolated_string form env ~origin (literal : Syntax.string_literal)
                             value = Value (make Types.string_type (Literal (Text pushed.value)));
                           };
                         ]
-                      ~lends:None))));
+                      ~lends:false))));
       ]
   in
   let make_display interpolated (display : Tables.call) =
@@ -1268,7 +1260,7 @@ and build_interpolated_string form env ~origin (literal : Syntax.string_literal)
                       Operands.build_argument Read (build_expression form env interpolated);
                       { mode = Mut; value = Place text_place };
                     ]
-                  ~lends:None))))
+                  ~lends:false))))
   in
   Block
     {
@@ -1310,7 +1302,7 @@ and build_tagged_string form env (value : Syntax.expression) (literal : Syntax.s
             make_synthetic_expression form
               ~origin:(make_rewrite_origin interpolated.id)
               call.callee_result
-              (Call (build_call form env ~construct:interpolated.id ~lends:None call))
+              (Call (build_call form env ~construct:interpolated.id ~lends:false call))
         | None -> build_expression form env interpolated)
       literal.rest conversions
   in
@@ -1328,7 +1320,7 @@ and build_tagged_string form env (value : Syntax.expression) (literal : Syntax.s
       (Call
          (make_call form ~callee:(convert_callee form callee)
             ~arguments:[ Operands.build_argument Read argument ]
-            ~lends:None))
+            ~lends:false))
   in
   let call = call_tag from_template.callee from_template.callee_result template in
   let mentions_type_parameter =
@@ -1384,7 +1376,7 @@ and build_converted_literal form (value : Syntax.expression) ~(element : Types.t
     (make_call form
        ~callee:(convert_callee form recorded.callee)
        ~arguments:[ Operands.build_argument Own list ]
-       ~lends:None)
+       ~lends:false)
 
 and build_converted_map_literal form (value : Syntax.expression) ~(key : Types.ty)
     ~(value_type : Types.ty) (recorded : Tables.call)
@@ -1500,36 +1492,54 @@ and build_elements form ~origin (collection : Core.place) ~(count : Tables.call)
            (make_call form
               ~callee:(convert_callee form count.callee)
               ~arguments:[ make_receiver Read ]
-              ~lends:None));
+              ~lends:false));
     position = make_binding form ~origin ~is_var:false ~mode:Own uint64 local;
     element =
       (match element with
       | Sequence_element ->
           let sequence = Core_walk.compute_place_type collection in
-          Element
+          Place_element
+            (Element
+               {
+                 id = allocate_node_id form;
+                 base = collection;
+                 index = position;
+                 type_ =
+                   (match Types.find_sequence_element sequence with
+                   | Some element_type -> element_type
+                   | None ->
+                       raise_bug "the checker visits the elements of `%s` as places"
+                         (Types.show sequence));
+                 origin;
+               })
+      | Returned_by_call element ->
+          Call_element
             {
-              id = allocate_node_id form;
-              base = collection;
-              index = position;
-              type_ =
-                (match Types.find_sequence_element sequence with
-                | Some element_type -> element_type
-                | None ->
-                    raise_bug "the checker visits the elements of `%s` as places"
-                      (Types.show sequence));
-              origin;
+              collection;
+              call =
+                make_synthetic_expression form ~origin element.callee_result
+                  (Call
+                     (make_call form
+                        ~callee:(convert_callee form element.callee)
+                        ~arguments:
+                          [
+                            make_receiver Read;
+                            { mode = Read; value = Operands.build Read position };
+                          ]
+                        ~lends:false));
             }
       | Lent_by_call element ->
-          Lent
-            (make_synthetic_expression form ~origin element.callee_result
-               (Call
-                  (make_call form
-                     ~callee:(convert_callee form element.callee)
-                     ~arguments:
-                       [
-                         make_receiver lends; { mode = Read; value = Operands.build Read position };
-                       ]
-                     ~lends:(Some lends)))));
+          Place_element
+            (Lent
+               (make_synthetic_expression form ~origin element.callee_result
+                  (Call
+                     (make_call form
+                        ~callee:(convert_callee form element.callee)
+                        ~arguments:
+                          [
+                            make_receiver Mut; { mode = Read; value = Operands.build Read position };
+                          ]
+                        ~lends:true)))));
     lends;
   }
 
@@ -1592,7 +1602,7 @@ and build_for_loop form env (written : Syntax.statement) (iterable : Syntax.expr
                  (make_call form
                     ~callee:(convert_callee form cursor_call.callee)
                     ~arguments:[ { mode = Own; value = Operands.build Own collection } ]
-                    ~lends:None))
+                    ~lends:false))
       in
       let next = build_cursor_next form cursor in
       let make_cursor_loop ?remaining (place : Core.place) : Core.statement_kind =
@@ -1611,7 +1621,7 @@ and build_for_loop form env (written : Syntax.statement) (iterable : Syntax.expr
                            (make_call form
                               ~callee:(convert_callee form remaining.callee)
                               ~arguments:[ { mode = Read; value = Place place } ]
-                              ~lends:None));
+                              ~lends:false));
                     ];
               })
             remaining
@@ -1702,7 +1712,7 @@ and build_compound_assign form env (written : Syntax.statement) (target : Syntax
                        Operands.build_argument (read_argument_mode 0) current;
                        Operands.build_argument (read_argument_mode 1) bound_value;
                      ]
-                   ~lends:None),
+                   ~lends:false),
               Operands.build (decide_binding_mode form (read_argument_mode 1) right.type_) right ))
     | Some _ -> raise_bug "a compound assignment's call is not a trait method call"
     | None -> make_built_in (convert_to_operation operation)
@@ -1754,7 +1764,7 @@ and build_statement_kind form env (written : Syntax.statement) : Core.statement_
       match Tables.find_call form.tables written.id with
       | Some recorded ->
           let id = allocate_node_id form in
-          let call = build_call form env ~construct:written.id ~lends:None recorded in
+          let call = build_call form env ~construct:written.id ~lends:false recorded in
           Evaluate
             { id; origin = make_rewrite_origin written.id; type_ = Types.unit; kind = Call call }
       | None ->
@@ -1985,9 +1995,7 @@ let build_function form ~holds_body (written : Syntax.signature) (body_block : S
   let contract = build_contract form env written.clauses in
   let body = if holds_body then Option.map (build_block form env) body_block else None in
   let body =
-    match signature.output with
-    | Lends (mode, _) -> Option.map (lend_block form mode) body
-    | Returns _ -> body
+    match signature.output with Lends _ -> Option.map (lend_block form) body | Returns _ -> body
   in
   Function { parameters; contract; body }
 

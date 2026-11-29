@@ -778,8 +778,8 @@ let describe : Inference.t -> Nodes.description = function
       make (code_of_mutation by) (Build.at origin)
         (say
            (Printf.sprintf
-              "An element of `%s` cannot be mutated in place: `%s` implements `Index`, which lends \
-               an element read-only, and not `IndexMut`.%s"
+              "An element of `%s` cannot be mutated in place: `%s` implements `Index`, which \
+               returns a read-only view, and not `IndexMut`.%s"
               (Types.show self_type) (Types.show self_type)
               (if assigns then " Assign the whole element with `=`." else "")))
   | View_written { at = origin; by; view } ->
@@ -809,12 +809,6 @@ let describe : Inference.t -> Nodes.description = function
               "`%s` cannot be mutated here: only a `var`, a `mut` parameter, or `mut self`, and \
                their parts, can be %s."
               name (show_mutation by)))
-  | Lent_read_only_assigned { at = origin } ->
-      make Not_assignable (Build.at origin)
-        ~fixes:[ insert_mut_fix origin ]
-        (say
-           "This part is lent read-only, so it cannot be mutated. Pass the place it is lent from \
-            `mut`, so that it is lent `mut`.")
   | Mode_on_assignment_target { at = origin; inner; keyword } ->
       make Redundant_mode (Build.at origin)
         ~fixes:[ remove_keyword_fix origin inner ]
@@ -837,13 +831,6 @@ let describe : Inference.t -> Nodes.description = function
         ~fixes:[ insert_mut_fix origin ]
         (say
            (Printf.sprintf "%s may mutate its argument, so the call site passes it `mut`."
-              (name_recipient recipient)))
-  | Lent_read_only_argument { at = origin; recipient } ->
-      make Wrong_mode (Build.at origin)
-        (say
-           (Printf.sprintf
-              "%s may mutate its argument, and this part is lent read-only. Pass the place it is \
-               lent from `mut`, so that it is lent `mut`."
               (name_recipient recipient)))
   | Temporary_passed_mut { at = origin; recipient } ->
       make Wrong_mode (Build.at origin)

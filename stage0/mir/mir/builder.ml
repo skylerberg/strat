@@ -630,9 +630,9 @@ and lower_held_expression builder (value : Core.expression) =
 
 and lower_lent builder (lending : Core.expression) ~duration : Tree.place option =
   match lending.kind with
-  | Call ({ lends = Some mode; _ } as called) ->
+  | Call ({ lends = true; _ } as called) ->
       let* call = lower_call builder called ~node:lending.id ~origin:lending.origin in
-      let part = Emitter.allocate_local builder (Lent mode) lending.type_ lending.origin in
+      let part = Emitter.allocate_local builder (Lent Mut) lending.type_ lending.origin in
       Emitter.add_lent_part builder part;
       Emitter.emit builder (Basic (Lend { part; call })) lending.origin;
       (match call.arguments with
@@ -781,7 +781,10 @@ and lower_truth builder (node : Core.expression) : Tree.operand option =
       let right = Emitter.build_block builder (fun () -> lower_expression builder right) in
       Emitter.hold_choice builder node.type_ node.origin (Connective { connective; left; right })
   | Matches { value; pattern } ->
-      let* scrutinee = lower_scrutinee builder value in
+      let* scrutinee =
+        Emitter.run_extending_to_current_scope builder (list_extended_temporaries value) (fun () ->
+            lower_scrutinee builder value)
+      in
       Emitter.run_binding_to_statement builder (fun () ->
           match_patterns builder [ pattern ]
             [ (scrutinee, compute_operand_origin value) ]
@@ -846,24 +849,28 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
   let origin = node.origin in
   let scrutinee_values, scrutinee_lends =
     Emitter.run_in_scrutinee_frame builder (fun () ->
-        let* scrutinee_values =
-          In_order.run builder
-            (In_order.all
-               (List.map
-                  (fun (scrutinee : Core.operand) ->
-                    In_order.map
-                      (fun value -> (scrutinee, value))
-                      (plan_operand builder Read scrutinee))
-                  scrutinees))
-        in
-        Some
-          (List.map
-             (fun ((scrutinee : Core.operand), value) ->
-               let origin = compute_operand_origin scrutinee in
-               ( value,
-                 ( lower_scrutinee_place builder value (compute_core_operand_type scrutinee) origin,
-                   origin ) ))
-             scrutinee_values))
+        Emitter.run_extending_to_current_scope builder
+          (List.concat_map list_extended_temporaries scrutinees) (fun () ->
+            let* scrutinee_values =
+              In_order.run builder
+                (In_order.all
+                   (List.map
+                      (fun (scrutinee : Core.operand) ->
+                        In_order.map
+                          (fun value -> (scrutinee, value))
+                          (plan_operand builder Read scrutinee))
+                      scrutinees))
+            in
+            Some
+              (List.map
+                 (fun ((scrutinee : Core.operand), value) ->
+                   let origin = compute_operand_origin scrutinee in
+                   ( value,
+                     ( lower_scrutinee_place builder value
+                         (compute_core_operand_type scrutinee)
+                         origin,
+                       origin ) ))
+                 scrutinee_values)))
   in
   let* scrutinee_values = scrutinee_values in
   let evaluated = List.map fst scrutinee_values in
@@ -1363,9 +1370,9 @@ and lower_statement builder (node : Core.statement) =
                     by_bit_vector = Option.is_some by;
                   }))
             origin
-      | Yield { mode; part = written } -> (
-          match lower_yielded builder mode written with
-          | Some part -> Emitter.emit builder (Yield { mode; part }) origin
+      | Yield { part = written } -> (
+          match lower_yielded builder Language.Mode.Mut written with
+          | Some part -> Emitter.emit builder (Yield { part }) origin
           | None -> ()))
 
 and bind_or_match ?matched ?owned builder (pattern : Core.pattern) place ~origin =
@@ -1449,24 +1456,46 @@ and lower_elements_loop ?matched builder ~origin ~(pattern : Core.pattern)
           each (fun () ->
               bind_position ();
               Option.iter
-                (fun (place, (iterated_element : Tree.elements)) ->
+                (fun (place, (iterated_element : Tree.elements), is_owned) ->
                   iterated := Some iterated_element;
-                  bind_or_match ?matched builder pattern place ~origin)
+                  bind_or_match ?matched ~owned:is_owned builder pattern place ~origin)
                 (lower_loop_element builder element ~lends ~count:counted)))
   | None -> ()
 
-and lower_loop_element builder (element : Core.place) ~lends ~count :
-    (Tree.place * Tree.elements) option =
+and lower_loop_element builder (element : Core.element_source) ~lends ~count :
+    (Tree.place * Tree.elements * bool) option =
   match element with
-  | Lent lending -> (
+  | Call_element { collection; call } ->
+      let* collection_place = lower_place builder collection in
+      ignore
+        (Emitter.start_loan builder
+           (make_borrow collection collection_place Read)
+           Read Loop_body call.origin);
+      let* operand = lower_expression builder call in
+      let local =
+        match operand with
+        | Use { place = { root = Local local; projections = [] }; _ } -> local
+        | _ ->
+            let temporary = Emitter.allocate_temporary builder call.type_ call.origin in
+            Emitter.assign builder
+              (Emitter.make_local_place temporary)
+              (Operand operand) call.origin;
+            temporary
+      in
+      Some
+        ( Emitter.make_local_place local,
+          { Tree.element = Returned_by_call local; collection = collection_place; count },
+          true )
+  | Place_element (Lent lending) -> (
       let* part = lower_lent builder lending ~duration:Loop_body in
       match part.root with
       | Local local -> (
           match find_lent_place builder local with
-          | Some collection -> Some (part, { Tree.element = Lent_by_call local; collection; count })
+          | Some collection ->
+              Some (part, { Tree.element = Lent_by_call local; collection; count }, false)
           | None -> raise_bug "a loop over elements whose collection no call borrows")
       | Constant _ | Literal _ -> raise_bug "a loop over elements that a constant lends")
-  | Element { id; base; index = position; origin; _ } ->
+  | Place_element (Element { id; base; index = position; origin; _ }) ->
       let* sequence = lower_place builder base in
       let* index = lower_expression builder position in
       ignore (Emitter.start_loan builder (make_borrow base sequence lends) lends Loop_body origin);
@@ -1476,9 +1505,9 @@ and lower_loop_element builder (element : Core.place) ~lends ~count :
       in
       Some
         ( place,
-          { Tree.element = Sequence_element { place; mode = lends }; collection = sequence; count }
-        )
-  | Local _ | Constant _ | Field _ | Range _ | Temporary _ ->
+          { Tree.element = Sequence_element { place; mode = lends }; collection = sequence; count },
+          false )
+  | Place_element (Local _ | Constant _ | Field _ | Range _ | Temporary _) ->
       raise_bug "a loop over elements that are neither lent by a call nor elements of a sequence"
 
 and find_lent_place builder part =
@@ -1590,7 +1619,16 @@ and lower_quantified builder (node : Core.expression) (quantifier : Language.Qua
               bind ~owned:true builder position
                 (Emitter.make_local_place parameter)
                 ~scrutinee_origin:position.origin;
-              let* element = lower_place builder element in
+              let* element =
+                match element with
+                | Place_element place -> lower_place builder place
+                | Call_element { call; _ } ->
+                    let* value = lower_expression builder call in
+                    let held = Emitter.allocate_local builder Temporary call.type_ call.origin in
+                    let place = Emitter.make_local_place held in
+                    Emitter.assign builder place (Operand value) call.origin;
+                    Some place
+              in
               match_patterns builder [ pattern ] [ (element, pattern.origin) ] origin) )
   in
   let body = Emitter.build_block builder (fun () -> lower_expression builder body) in

@@ -482,8 +482,10 @@ type_arguments = "[" type_argument { "," type_argument } [ "," ] "]" ;
 type_argument  = type | INTEGER | LOWER_NAME | UPPER_NAME "=" type ;
 ```
 
-- `view T` is the type of a view of a `List` or a `String`
-  ([Views](#views)). `view` before any other type is an error.
+- `view T` is the type of a read-only view of any type `T` ([Views](#views)).
+  `view view T` collapses to `view T`, and `view S` collapses to `S` for
+  builtin scalar types (`Bool`, fixed-width integers, floating-point types,
+  `Character`, `Unit`, `Never`, and `Integer`).
 - `Items.Element` names an associated type of a type parameter. It names
   no associated type of an associated type: `Source.Cursor.Element` is
   written through a parameter, as in
@@ -492,7 +494,7 @@ type_argument  = type | INTEGER | LOWER_NAME | UPPER_NAME "=" type ;
   parameter, as in `Array[UInt8, 32]`.
 - `UPPER_NAME "=" type` constrains an associated type, as in
   `Iterable[Element = Int64]`, including one that a required trait
-  declares, as in `IterableMut[Element = Int64]`.
+  declares, as in `IterableMut[MutElement = Int64]`.
 
 ### Generic parameters
 
@@ -642,9 +644,9 @@ fn Option[Value].take(mut self) -> Option[Value] {
 
 ### Views
 
-A view refers to the elements of a `List` or the bytes of a `String` owned
-by another value. Read-only parameters, `let` bindings of places or string
-literals, `for x in items` loop variables, and ranges are views:
+A view is a read-only reference to a value owned by another place. Read-only
+parameters, `let` bindings of places or string literals, `for x in items` loop
+variables, and ranges are views:
 
 ```truss
 let middle = items[1..4]
@@ -664,24 +666,36 @@ type Token(text: view String, line: UInt64)
 
 fn first_word(text: String) -> view String
 
+fn List[Element].first(self) -> Option[view Element]
+
 var longest: view String = words[0]
 ```
 
-- **`view T` is a view of `T`,** where `T` is `List` or `String`. It
-  provides the read-only methods of `T`, is read-only, and is `Plain`:
-  copying it views the same elements, and dropping it frees nothing.
+- **`view T` is a read-only view of any type `T`.** It provides the read-only
+  methods of `T`, field projection (yielding `view F` for a non-`Plain` field
+  `F` or a copy for a `Plain` non-`Array` field), and pattern matching (binding
+  viewed payloads), is read-only, and is `Plain`: copying it views the same
+  value, and dropping it frees nothing. `view view T` collapses to `view T`,
+  and `view S` collapses to `S` for builtin scalar types (`Bool`, fixed-width
+  integers, floats, `Character`, `Unit`, `Never`, and `Integer`).
+- **Representation:** `view String` and `view List[E]` keep the slice header
+  representation (`(ptr, len, cap)`), preserving sub-slicing and `Array` to
+  `view List[E]` coercion. Non-recursive zero-size types and non-recursive
+  `Plain` types without `Array` pass by value. All other types (`Record`,
+  `Sum`, `Array`, `Handle`, `Shared`, opaque types, function types, and
+  cyclic-through-`view` types) are represented as a non-null `const T*`
+  pointer, so `Option[view T]` uses the null niche and occupies one pointer.
 - **A place of type `T` converts to `view T`** wherever a view is expected:
   arguments, record fields, collection literal elements, annotated bindings,
   assignments, and return values. An `Array` converts to a `List` of its
   elements wherever a read-only `List`, `mut List`, or `view List` is
   expected.
-- **A `List` or `String` place given to an undecided type parameter infers a
-  view.** In `let found = Some(names[0])`, the `String` place without `own`
-  resolves the type parameter to `view String`, giving `Option[view String]`.
+- **A borrowed place given to an undecided type parameter infers a view.** In
+  `let found = Some(names[0])`, the `String` place without `own` resolves the
+  type parameter to `view String`, giving `Option[view String]`.
   - Applies to `own` parameters of generic functions, constructed fields,
     list literal elements, and map literal keys and values.
-  - Applies to places of `List` or `String`, including constants and parts
-    lent read-only by lending methods.
+  - Applies to non-`Plain` places (and `Array` places), including constants.
   - `Some(own name)` moves `name` and `Some(names[0].copy())` copies it,
     both yielding `Option[String]`.
   - Applies only when `view T` satisfies every bound on the type parameter;
@@ -693,71 +707,80 @@ var longest: view String = words[0]
     subsequent places do not infer a view.
   - Unannotated list and map literals infer their element, key, and value
     types independent of element order: when any element is a `view T` or a
-    borrowed `List` or `String` place, all elements match `T` or `view T`,
-    and `view T` satisfies every bound on the type variable, the literal
-    infers `view T` and converts every element to `view T`.
+    borrowed place, all elements match `T` or `view T`, and `view T` satisfies
+    every bound on the type variable, the literal infers `view T` and converts
+    every element to `view T`.
 - **A view never converts implicitly to an owned value.** Use `copy()` to
-  allocate an owned `List` or `String`.
-- **Read-only parameters ignore `view` when matching types.** A `List[String]`
-  parameter accepts `List[view String]`, and `Map[String, Int64]` accepts a
-  `view String` lookup key. When a read-only argument is a construction or an
-  `if`, `match`, or block yielding constructions, the expected type propagates
-  `view` into viewable type arguments whose bounds accept `view` (and wraps
-  a viewable `if`, `match`, or block in `view`).
+  allocate an owned copy of `T`.
+- **Top-level read-only parameters and nested slice views ignore `view` when
+  matching types.** A read-only parameter of type `T` accepts `view T` with no
+  extra monomorphization (the ABI already passes non-scalar read-only
+  parameters by `const T*`, slice headers by pointer, and scalars by value).
+  Because `view String` and `view List[E]` share their owned element layout, a
+  read-only `List[String]` or `Option[String]` parameter also accepts
+  `List[view String]` or `Option[view String]`. Nested non-slice views (such
+  as `List[view Entry]` or `Option[view Entry]`) have a distinct element
+  layout and do not coerce to `List[Entry]` or `Option[Entry]`.
 - **A parameter declared `view T` may be stored in the result or a `mut`
   parameter.** A plain `T` parameter is borrowed only for the duration of
   the call; storing a view of it is an error.
 - **Nothing is written through a view.** A view cannot be passed `mut`, have
-  its elements assigned, or be iterated with `mut`. A `var` of type `view T`
-  may be reassigned to view different elements.
+  its fields or elements assigned, or be iterated with `mut`. A `var` of type
+  `view T` may be reassigned to view another value.
 - **`let` binds a place read-only; `var` binds an owned value.**
   `let rest = items[1..]` views the range, whereas `var rest = items[1..]`
   is an error and must be written `var rest = items[1..].copy()` or
   `var rest: view List[Int64] = items[1..]`. A `let` initialized by an `if`,
-  `match`, or block is a view when every branch yields a `List` or `String`
-  place.
-- **Being a view is a property of a type.** `view T`, any capturing lambda,
-  and any composite type containing a view (such as a record with a
-  `view String` field or `List[view String]`) are views.
+  `match`, or block is a view when every branch yields a place of a common
+  type.
+- **Being a view is a property of a type.** `view T` (unless `T` collapses to
+  a scalar), any capturing lambda, and any composite type containing a view
+  (such as a record with a `view String` field or `Option[view Entry]`) are
+  views.
 - **`Storable`** is the compiler-derived prelude trait satisfied by every
   non-view type; no type declares it explicitly.
 - **A view never outlives the place it views.** It may be bound, passed, and
   held in local records or collections, but cannot be used where `Storable`
   is required.
 - **A returned view may view only parameters or places they view.** Callers
-  treat a returned view as borrowing every read-only and view argument
-  except `Plain` arguments that contain no `Array` (an `Array` is stored in
-  place, so viewing its elements borrows the argument). A value cannot hold
-  a view of a part of itself.
+  treat a returned view as borrowing read-only and view arguments whose
+  uninstantiated parameter type can structurally contain a viewed type in the
+  return type, excluding `Plain` arguments that contain no `Array` (an `Array`
+  is stored in place, so viewing its elements borrows the argument). For
+  example, `Map[Key, Value].get(self, key: Key) -> Option[view Value]` borrows
+  `self` and not a local `key`. A value cannot hold a view of a part of
+  itself.
 - **A view implements a trait via a derived `impl` from its viewed type.**
   `view T` implements `Trait` whenever a derived `impl` that forwards each
   method written in `T`'s `impl` (as `T.method(self, ...)`) and inherits all
   other trait methods with `Self = view T` satisfies every `impl` rule,
-  including required traits. Forwarded calls pass arguments normally, so a
-  view cannot satisfy `mut` or `own` parameters or return `Self`. Thus
-  `view String` implements `Equal`, `Hash`, `Display`, and `Ordered`,
-  allowing `List[view String]` to be sorted and `Map[view String, Int64]` to
-  be keyed by views.
+  including required traits. The same forwarding applies when `T` is a type
+  parameter constrained by `Trait`. Forwarded calls pass arguments normally,
+  so a view cannot satisfy `mut` or `own` parameters or return `Self`. Thus
+  `view String` and `view Element` (when `Element: Ordered`) implement
+  `Equal`, `Hash`, `Display`, and `Ordered`, allowing `List[view String]` to
+  be sorted and `Map[view String, Int64]` to be keyed by views.
 - **`mut` access is never stored.** It exists only as a `mut` parameter, a
-  `mut` loop variable, or a lambda's `mut` parameter, lasting for that call,
-  iteration, or `provide mut` block. Disjoint ranges of the same `List` or
-  `Array` can be passed `mut` side by side (such as
-  `sort(mut items[..middle])` and `sort(mut items[middle..])`) when the
-  prover verifies non-overlap.
+  `mut` loop variable, a `lends mut` result, or a lambda's `mut` parameter,
+  lasting for that call, statement, iteration, or `provide mut` block.
+  Disjoint ranges of the same `List` or `Array` can be passed `mut` side by
+  side (such as `sort(mut items[..middle])` and `sort(mut items[middle..])`)
+  when the prover verifies non-overlap.
 - **A range passes `mut` only to a parameter declared `modifies items[..]`**
   ([Changed parts](#changed-parts)), guaranteeing the callee does not change
   the length.
 - **A temporary is dropped at the end of its statement,** except when a
-  `let` extends its lifetime to the end of the enclosing block. A temporary
-  in the tail expression of an `if`, `match`, or block branch that is
-  converted to a view or lends to a returned view stays alive until the end
-  of the enclosing statement (or the enclosing block when bound by a `let`);
-  locals declared inside a branch still end with that branch. A `let`
-  extends the lifetime of any temporary converted directly to a view, any
-  temporary base of a bound element or range (directly or through fields),
-  any read-only or view argument (including the receiver) of a call
-  returning a view type that may borrow from that argument, and any such
-  temporary inside a constructed record/variant field, `with` update,
+  `let` extends its lifetime to the end of the enclosing block (or when an
+  `if`/`while` condition or `match` scrutinee binds a view of it used in the
+  guarded block or arm). A temporary in the tail expression of an `if`,
+  `match`, or block branch that is converted to a view or lends to a returned
+  view stays alive until the end of the enclosing statement (or the enclosing
+  block when bound by a `let`); locals declared inside a branch still end with
+  that branch. A `let` extends the lifetime of any temporary converted
+  directly to a view, any temporary base of a bound element or range (directly
+  or through fields), any read-only or view argument (including the receiver)
+  of a call returning a view type that may borrow from that argument, and any
+  such temporary inside a constructed record/variant field, `with` update,
   collection literal, `if`, `match`, or block tail. For example, both
   `let middle = make_list()[1..4]` and `let first = first_word(make_text())`
   keep their temporary alive for the `let`'s block, whereas a `var` does not
@@ -825,7 +848,7 @@ parameter     = [ mode ] "self"
               | LOWER_NAME ":" [ mode ] type [ "=" expression ] ;
 mode          = "mut" | "own" ;
 
-result        = "->" type | "lends" [ mode ] type ;
+result        = "->" type | "lends" "mut" type ;
 body          = block ;
 ```
 
@@ -1536,7 +1559,7 @@ function type, plus the terms `time(visit)`, `allocations(visit)`,
   fn List[Element].max_by(
     self,
     compare: (fn(Element, Element) -> Ordering uses generic Granted),
-  ) lends Option[Element]
+  ) -> Option[view Element]
     uses generic Granted
     ensures (result is Some(_)) == (self.length() > 0)
     ensures self.model().is_totally_ordered_by(compare) ==> match result {
@@ -1594,8 +1617,10 @@ other overloading.
 
 ### Lending methods
 
-A *lending* method declares `lends` instead of `->` to lend its caller
-access to a part of `self` for the rest of the caller's statement.
+A *lending* method declares `lends mut T` instead of `->` to lend its caller
+mutable access to a part of `mut self` for the rest of the caller's statement.
+Read-only access to a part of `self` is returned as a `view` type (`-> view T`
+or `-> Option[view T]`) instead of lending.
 
 ```truss
 fn Grid.cell(mut self, position: Position) lends mut Cell {
@@ -1605,36 +1630,14 @@ fn Grid.cell(mut self, position: Position) lends mut Cell {
 mut grid.cell(position).visit()
 ```
 
-- `lends Cell` lends read-only access; `lends mut Cell` lends `mut` access,
-  written `mut part`.
+- `lends` always requires `mut`: `lends mut Cell` lends `mut` access, written
+  `mut part`.
 - **No code in the method runs after it lends.** Owned locals of the method
   are dropped when it lends, before the caller uses the lent part.
 - **The lend lasts for the rest of the caller's statement,** even if the
   statement exits early.
-- **In an `if` or `while` condition, the lend ends after the condition** if
-  every variable bound by the condition is a copy (a non-view `Plain`
-  binding without `mut`), allowing the guarded block to mutate the receiver
-  (as in `if counts.get(word) is Some(count) { counts[word] = count + 1 }`).
-  Otherwise the lend lasts through the then-block or loop body. A lend
-  never extends into an `else` block.
-- **In `match`, each arm decides independently** using the scrutinees,
-  patterns, and guard as the condition and the arm body as the guarded
-  block. A scrutinee's lend stays active while testing arms; a failing guard
-  ends its lends before testing the next arm.
-
-  ```truss
-  fn tally(counts: mut Map[String, UInt64], word: String) {
-    match counts.get(word) {
-      Some(count) => counts[word.copy()] = count.saturating_add(1)
-      None => counts[word.copy()] = 1
-    }
-  }
-  ```
-
 - **While lent, the entire receiver is borrowed:** the statement cannot
-  access a `mut`-lent receiver elsewhere and cannot mutate a read-only-lent
-  receiver. If the receiver is a view, its owner is also borrowed (so
-  `names[..].first()` borrows `names`). Disjoint elements or ranges of the
+  access a `mut`-lent receiver elsewhere. Disjoint elements or ranges of the
   same `List` or `Array` may be lent simultaneously when the prover verifies
   non-overlap.
 - Writing `mut` on the receiver selects the `lends mut` overload; the lent
@@ -1642,37 +1645,20 @@ mut grid.cell(position).visit()
 - **A lent part cannot be kept:** it cannot be moved, returned, stored, or
   bound with `let` except by copying it.
 - **A lending method cannot be named as a function value.**
-- A lending method may lend a freshly constructed value, which is dropped
-  when the lend ends.
 - **A method may lend only a part of its first parameter or a whole value it
-  constructed,** never a part of an owned local or another parameter. A
-  `Plain` part is lent as a copy from anywhere; a view part may view any
-  parameter, like a returned view.
-
-The lent value may be a constructor applied to places:
-
-```truss
-fn List[Element].get(self, index: UInt64) lends Option[Element] {
-  if index < self.length() {
-    Some(self[index])
-  } else {
-    None
-  }
-}
-```
-
-- Place arguments to the constructor are lent without copying (constructors
-  may nest); non-place arguments are owned by the lent value and dropped
-  when the lend ends.
-- In a `mut` lend, each `mut`-lent place is marked `mut`, mutations write
-  through to that place when the lend ends, and multiple `mut`-lent places
-  must be disjoint.
+  constructed,** never a part of an owned local or another parameter.
+- The lent value may be a record constructor applied to `mut` places: each
+  `mut`-lent place is marked `mut`, mutations write through to that place when
+  the lend ends, non-place arguments are owned by the lent value and dropped
+  when the lend ends, and multiple `mut`-lent places must be disjoint.
 - **A `mut`-lent place cannot appear inside a variant** at any depth.
 
 #### Contracts of lending methods
 
 ```truss
 impl IterableMut for List[Element] {
+  type MutElement = Element
+
   fn element(mut self, position: UInt64) lends mut Element
     requires position < self.count()
     ensures identical(result, old(self.model())[position])
@@ -2027,17 +2013,18 @@ fn load_config(file: Path) -> Result[Config, ConfigError]
 
   | Loop | Required trait | Each iteration |
   |---|---|---|
-  | `for item in items` | `Iterable` | Lent `items.element(position)` |
-  | `for item in mut items` | `IterableMut` | Lent `mut items.element(position)` |
+  | `for item in items` | `Iterable` | Value returned by `items.element(position)` (such as `view E`) |
+  | `for item in mut items` | `IterableMut` | Lent `mut items.element(position)` of type `Self.MutElement` |
   | `for item in own items` | `IntoCursor` | Owns the next value from `items.cursor()` |
   | `for item in cursor` | `Cursor` | Owns the next value from `cursor.next()` |
 
   If an iterable does not implement the loop's trait, it falls back to
   `Cursor`; implementing neither is an error.
-- **Positional `for` loops** evaluate `items.count()` once and lend
-  `items.element(position)` for each `position` in `0..count` (`List` and
-  `Array` lend element places `items[position]` directly without calling
-  `element`, and also implement `Iterable`/`IterableMut` for generic code).
+- **Positional `for` loops** evaluate `items.count()` once and read
+  `items.element(position)` (or lend `mut items.element(position)` for
+  `IterableMut`) for each `position` in `0..count` (`List` and `Array` read
+  or lend element places `items[position]` directly without calling `element`,
+  and also implement `Iterable`/`IterableMut` for generic code).
   `for item in mut items[1..]` lends mutable range elements; views cannot be
   iterated `mut` ([Views](#views)).
 - A `mut` loop mutates elements in place without changing `count` (as
@@ -2774,7 +2761,7 @@ trait Index {
   type Key
   type Output
   fn contains_key(self, key: Self.Key) -> Bool
-  fn at(self, key: Self.Key) lends Self.Output
+  fn at(self, key: Self.Key) -> view Self.Output
     requires self.contains_key(key)
 }
 ```

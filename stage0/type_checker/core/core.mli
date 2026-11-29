@@ -46,7 +46,7 @@ and call = {
   callee : callee;
   arguments : argument list;
   evaluation_order : int list;
-  lends : Language.Mode.t option;
+  lends : bool;
   lending_arguments : lending_argument list;
 }
 
@@ -133,7 +133,7 @@ and specification_function =
   | Calls
 
 and construction = Array | Specification_only
-and conversion = Widen | To_integer | From_integer | To_view
+and conversion = Widen | To_integer | From_integer | To_view | From_view
 
 and binder =
   | Over_type of { local : local; type_ : Types.ty }
@@ -169,14 +169,24 @@ and statement_kind =
   | Concurrent of statement list
   | Proof of block
   | Assert of { condition : condition; by : Language.Proof_method.t option }
-  | Yield of { mode : Language.Mode.t; part : operand }
+  | Yield of { part : operand }
 
 and iteration =
   | Integer_range of { start : expression; stop : expression; inclusive : bool }
   | Elements of elements
   | Cursor of { cursor : place; next : callee; next_origin : origin }
 
-and elements = { count : expression; position : pattern; element : place; lends : Language.Mode.t }
+and element_source =
+  | Place_element of place
+  | Call_element of { collection : place; call : expression }
+
+and elements = {
+  count : expression;
+  position : pattern;
+  element : element_source;
+  lends : Language.Mode.t;
+}
+
 and loop_clause = Invariant of expression | Decreases of expression list | Cost of cost
 and 'clause conditional = { holds_when : Types.condition; clause : 'clause }
 and cost = { origin : origin; amortized : bool; resource : resource; bound : bound }

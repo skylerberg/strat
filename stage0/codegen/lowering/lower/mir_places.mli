@@ -11,6 +11,7 @@ val lookup_local_place : Lowering.state -> Mir.local -> Lowered.place
 val convert_comparison : Language.Comparison.t -> Lowered.comparison
 val ground_argument : Lowering.state -> Types.argument -> Ground.argument
 val split_arguments : Lowering.state -> Types.argument list -> Ground.ty list * Z.t list
+val deref_if_pointer_view : Lowering.state -> Lowered.place -> Lowered.place
 val lower_place : Lowering.state -> Mir.place -> Lowered.place
 val list_variants : Lowering.state -> Ground.ty -> (string option * (string * Ground.ty) list) list
 

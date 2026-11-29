@@ -37,6 +37,8 @@ val state :
   result_type:Types.ty ->
   group_member:Path.t option ->
   is_on_bound_values:bool ->
+  ?is_triggered:bool ->
+  unit ->
   unit
 
 val states : Query.t -> application -> State.clauses -> Mir.formula -> bool

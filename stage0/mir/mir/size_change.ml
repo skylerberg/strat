@@ -68,7 +68,7 @@ let relate_operand state : Tree.operand -> bound list = function
   | Immediate _ -> []
 
 let relate_rvalue state : Tree.rvalue -> bound list = function
-  | Operand value | Copy value | Convert { conversion = To_view; value; _ } ->
+  | Operand value | Copy value | Convert { conversion = To_view | From_view; value; _ } ->
       relate_operand state value
   | Convert { conversion = Widen | To_integer | From_integer; _ }
   | Operation _ | Compare _ | Not _ | Construct _ | Array _ | Is_variant _ | Function_value _
@@ -408,7 +408,7 @@ let find_value_maker (lookups : Call_edges.lookups) (generics : Types.generic li
     match Interface.Impls.read_signature interface declaration with
     | None -> Some declaration
     | Some signature ->
-        let result = match signature.output with Returns ty | Lends (_, ty) -> ty in
+        let result = match signature.output with Returns ty | Lends ty -> ty in
         let writes_self =
           List.exists
             (fun (parameter : Types.parameter_info) ->

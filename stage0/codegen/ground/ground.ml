@@ -23,22 +23,28 @@ let find_viewed = function
       Some viewed
   | Named _ | Function _ | Never -> None
 
-let rec erase_views ty =
+let is_slice_viewable = function
+  | Named { path; _ } -> (
+      match Well_known.of_path path with
+      | Some (List | String) -> true
+      | _ -> Well_known.find_builtin_type path = Some Storage)
+  | Function _ | Never -> false
+
+let is_scalar_value = function
+  | Never -> true
+  | Named { path; _ } -> (
+      match Well_known.find_builtin_type path with
+      | Some
+          ( Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64
+          | Bool | Character | Unit | Never | Integer ) ->
+          true
+      | Some (Array | Storage | Handle | Shared | View) | None -> false)
+  | Function _ -> false
+
+let make_view ty =
   match find_viewed ty with
-  | Some viewed -> erase_views viewed
-  | None -> (
-      match ty with
-      | Named { path; arguments } ->
-          Named
-            {
-              path;
-              arguments =
-                List.map
-                  (function
-                    | Type argument -> Type (erase_views argument) | Value _ as value -> value)
-                  arguments;
-            }
-      | Function _ | Never -> ty)
+  | Some _ -> ty
+  | None -> if is_scalar_value ty then ty else make_builtin View ~arguments:[ Type ty ]
 
 let rec to_string = function
   | Named { path; arguments = [ Type viewed ] } when Well_known.find_builtin_type path = Some View

@@ -55,6 +55,7 @@ module Code = struct
     | Misplaced_visibility
     | Misplaced_self
     | Lends_own
+    | Lends_without_mut
     | Repeated_clause
     | Cost_word
     | Loop_cost_bound
@@ -198,7 +199,6 @@ module Code = struct
     | Implements_built_in_capability
     | Impl_uses
     | Impl_modifies
-    | Not_viewable
     | Unknown_associated_type
     | Unknown_associated_capability
     | Not_a_field_path
@@ -349,6 +349,7 @@ module Code = struct
     | Misplaced_visibility -> "misplaced_visibility"
     | Misplaced_self -> "misplaced_self"
     | Lends_own -> "lends_own"
+    | Lends_without_mut -> "lends_without_mut"
     | Repeated_clause -> "repeated_clause"
     | Cost_word -> "cost_word"
     | Loop_cost_bound -> "loop_cost_bound"
@@ -494,7 +495,6 @@ module Code = struct
     | Implements_built_in_capability -> "implements_built_in_capability"
     | Impl_uses -> "impl_uses"
     | Impl_modifies -> "impl_modifies"
-    | Not_viewable -> "not_viewable"
     | Unknown_associated_type -> "unknown_associated_type"
     | Unknown_associated_capability -> "unknown_associated_capability"
     | Not_a_field_path -> "not_a_field_path"

@@ -33,7 +33,9 @@ let check context (mir : Mir.Graph.t) =
                          schedule;
                          collection = find_collection_type body ~inside lent;
                        })
-              | Some { element = Lent_by_call _ | Sequence_element _; _ } | None -> ());
+              | Some { element = Returned_by_call _ | Lent_by_call _ | Sequence_element _; _ }
+              | None ->
+                  ());
               match (schedule, iteration) with
               | Concurrent, Pull _ when Context.is_view context body.locals.(part).type_ ->
                   Context.report context

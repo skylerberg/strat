@@ -6,6 +6,7 @@ type context = {
   find_type_interface : Path.t -> Types.type_interface option;
   normalize : Types.ty -> Types.ty;
   normalize_capabilities : Types.capability_set -> Types.capability_set;
+  is_plain : Types.ty -> bool;
 }
 
 let list_capabilities context substitution (set : Types.capability_set) : Path.t list =
@@ -31,6 +32,9 @@ let list_capabilities context substitution (set : Types.capability_set) : Path.t
 
 let rec ground context substitution (ty : Types.ty) : Ground.ty =
   match context.normalize (Types.substitute substitution ty) with
+  | Named { path; arguments = [ Type viewed ] } when Well_known.find_builtin_type path = Some View
+    ->
+      Ground.make_view (ground context Types.no_substitution viewed)
   | Named { path; arguments } ->
       Named { path; arguments = List.map (ground_argument context Types.no_substitution) arguments }
   | Function function_type -> Function (ground_function context Types.no_substitution function_type)
@@ -189,9 +193,123 @@ let compute_defined_shape context path arguments : Memory_layout.shape =
       | Builtin_type _ -> raise_bug "a built-in type under a path that is not built in"
       | Types.Todo_type -> raise (Todo_type path))
 
-let rec compute_shape context (ty : Ground.ty) =
+let rec has_zero_size_shape context seen (ty : Ground.ty) =
+  if List.mem ty seen then false
+  else
+    let seen = ty :: seen in
+    match Ground.find_viewed ty with
+    | Some viewed -> has_zero_size_shape context seen viewed
+    | None -> (
+        match (find_builtin_shape ty, ty) with
+        | Some (Record []), _ | Some (Sum []), _ | Some (Array (_, 0)), _ -> true
+        | Some (Array (element, _)), _ -> has_zero_size_shape context seen element
+        | Some _, _ -> false
+        | None, Named { path; arguments } -> (
+            match context.find_type_interface path with
+            | Some { shape = Record fields; type_generics; _ } ->
+                let substitution = make_substitution type_generics arguments in
+                List.for_all
+                  (fun (field : Types.field) ->
+                    has_zero_size_shape context seen (ground context substitution field.field_type))
+                  fields
+            | Some { shape = Sum []; _ } -> true
+            | Some { shape = Sum [ { indirect = false; fields; _ } ]; type_generics; _ } ->
+                let substitution = make_substitution type_generics arguments in
+                List.for_all
+                  (fun (field : Types.field) ->
+                    has_zero_size_shape context seen (ground context substitution field.field_type))
+                  (Option.value fields ~default:[])
+            | Some _ | None -> false)
+        | None, (Never | Function _) -> false)
+
+let rec reaches_any_seen context targets visited (ty : Ground.ty) =
+  if List.mem ty targets then true
+  else if List.mem ty visited then false
+  else
+    let visited = ty :: visited in
+    match ty with
+    | Never | Function _ -> false
+    | Named { path; arguments } -> (
+        match Well_known.find_builtin_type path with
+        | Some (View | Array | Storage | Shared) ->
+            List.exists
+              (function
+                | Ground.Type inner -> reaches_any_seen context targets visited inner
+                | Value _ -> false)
+              arguments
+        | Some _ -> false
+        | None -> (
+            match context.find_type_interface path with
+            | Some interface -> (
+                let substitution = make_substitution interface.type_generics arguments in
+                let check_fields fields =
+                  List.exists
+                    (fun (field : Types.field) ->
+                      reaches_any_seen context targets visited
+                        (ground context substitution field.field_type))
+                    fields
+                in
+                match interface.shape with
+                | Record fields -> check_fields fields
+                | Sum variants ->
+                    List.exists
+                      (fun (variant : Types.variant) ->
+                        check_fields (Option.value variant.fields ~default:[]))
+                      variants
+                | Builtin_type _ | Todo_type -> false)
+            | None -> false))
+
+let rec is_plain_value context seen (ty : Ground.ty) =
+  if List.mem ty seen then false
+  else
+    let seen = ty :: seen in
+    match ty with
+    | Never -> true
+    | Function _ -> false
+    | Named { path; arguments } -> (
+        match Well_known.find_builtin_type path with
+        | Some
+            ( Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64
+            | Bool | Character | Unit | Never ) ->
+            true
+        | Some View -> (
+            match arguments with
+            | [ Type viewed ] -> not (reaches_any_seen context seen [] viewed)
+            | _ -> false)
+        | Some (Array | Storage | Handle | Shared | Integer) -> false
+        | None -> (
+            match context.find_type_interface path with
+            | Some interface -> (
+                let substitution = make_substitution interface.type_generics arguments in
+                let check_fields fields =
+                  List.for_all
+                    (fun (field : Types.field) ->
+                      is_plain_value context seen (ground context substitution field.field_type))
+                    fields
+                in
+                ((not interface.opaque) || context.is_plain (convert_ty ty))
+                &&
+                match interface.shape with
+                | Record fields -> check_fields fields
+                | Sum variants ->
+                    List.for_all
+                      (fun (variant : Types.variant) ->
+                        (not variant.indirect)
+                        && check_fields (Option.value variant.fields ~default:[]))
+                      variants
+                | Builtin_type _ | Todo_type -> false)
+            | None -> false))
+
+let is_by_value_view context (viewed : Ground.ty) =
+  Ground.is_slice_viewable viewed
+  || has_zero_size_shape context [] viewed
+  || is_plain_value context [] viewed
+
+let rec compute_shape context (ty : Ground.ty) : Memory_layout.shape =
   match Ground.find_viewed ty with
-  | Some viewed -> compute_shape context viewed
+  | Some viewed ->
+      if is_by_value_view context viewed then compute_shape context viewed
+      else Scalar (Pointer (Const_data viewed))
   | None -> (
       match (find_builtin_shape ty, ty) with
       | Some shape, _ -> shape

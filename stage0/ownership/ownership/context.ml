@@ -58,9 +58,243 @@ let decide context (type_ : Types.ty) =
 
 let holds_array context type_ = Lazy.force (decide context type_).holds_array
 let is_plain context type_ = Lazy.force (decide context type_).plain
-let is_view context type_ = Lazy.force (decide context type_).view
+let is_type_view context type_ = Lazy.force (decide context type_).view
 let holds_function context type_ = Lazy.force (decide context type_).holds_function
 let lends_nothing context type_ = is_plain context type_ && not (holds_array context type_)
+
+let is_view context type_ =
+  let visited = Type_table.create 16 in
+  let rec has_borrowing_view (ty : Types.ty) =
+    if not (is_type_view context ty) then false
+    else
+      match Types.find_viewed ty with
+      | Some viewed ->
+          not
+            (is_plain context viewed
+            && (not (holds_array context viewed))
+            && not (is_type_view context viewed))
+      | None -> (
+          match ty with
+          | Types.Named { path; arguments } -> (
+              match Well_known.find_builtin_type path with
+              | Some (Storage | Array | Shared) ->
+                  List.exists
+                    (function Types.Type inner -> has_borrowing_view inner | Value _ -> false)
+                    arguments
+              | Some _ -> false
+              | None ->
+                  if Type_table.mem visited ty then false
+                  else begin
+                    Type_table.replace visited ty ();
+                    match
+                      Interface.Definition.find_type_interface context.lookups.interface path
+                    with
+                    | Some ({ shape = Record _; _ } as type_interface) ->
+                        List.exists
+                          (fun (field : Types.field) -> has_borrowing_view field.field_type)
+                          (Option.value ~default:[]
+                             (Types.instantiate_fields type_interface arguments))
+                    | Some ({ shape = Sum _; _ } as type_interface) ->
+                        List.exists
+                          (fun (variant : Types.variant) ->
+                            List.exists
+                              (fun (field : Types.field) -> has_borrowing_view field.field_type)
+                              (Option.value ~default:[] variant.fields))
+                          (Option.value ~default:[]
+                             (Types.instantiate_variants type_interface arguments))
+                    | Some { shape = Todo_type; _ } -> true
+                    | Some { shape = Builtin_type _; _ } | None -> false
+                  end)
+          | _ -> true)
+  in
+  has_borrowing_view type_
+
+let find_concrete_callee_signature context (callee : Mir.callee) : Types.signature option =
+  match callee.target with
+  | Function { path; _ } -> Interface.Impls.read_signature context.lookups.interface path
+  | Trait_method
+      { name; receiver; evidence = Impl { impl; _ } | Derived_for_view { viewed = impl; _ }; _ } ->
+      Interface.Impls.read_signature context.lookups.interface
+        (Method { owner = impl; name; receiver })
+  | Trait_method { evidence = Bound; _ } | Capability_method _ | Intrinsic _ | Indirect _ -> None
+
+let collect_viewed_targets interface (type_ : Types.ty) : [ `Any | `Targets of Types.ty list ] =
+  let exception Any_target in
+  let visited = Type_table.create 16 in
+  let targets = Type_table.create 8 in
+  let rec visit (ty : Types.ty) =
+    match Types.find_viewed ty with
+    | Some viewed -> Type_table.replace targets viewed ()
+    | None -> (
+        match ty with
+        | Types.Parameter _ | Types.Projection _ | Types.Function _ | Types.Error _ | Types.Hole
+        | Types.Variable _ ->
+            raise Any_target
+        | Types.Never | Types.Integer -> ()
+        | Types.Named { path; arguments } -> (
+            match Well_known.find_builtin_type path with
+            | Some (Storage | Array | Shared) ->
+                List.iter (function Types.Type inner -> visit inner | Value _ -> ()) arguments
+            | Some _ -> ()
+            | None ->
+                if not (Type_table.mem visited ty) then begin
+                  Type_table.replace visited ty ();
+                  match Interface.Definition.find_type_interface interface path with
+                  | Some ({ shape = Record _; _ } as type_interface) ->
+                      let fields =
+                        Option.value ~default:[] (Types.instantiate_fields type_interface arguments)
+                      in
+                      List.iter (fun (field : Types.field) -> visit field.field_type) fields
+                  | Some ({ shape = Sum _; _ } as type_interface) ->
+                      let variants =
+                        Option.value ~default:[]
+                          (Types.instantiate_variants type_interface arguments)
+                      in
+                      List.iter
+                        (fun (variant : Types.variant) ->
+                          List.iter
+                            (fun (field : Types.field) -> visit field.field_type)
+                            (Option.value ~default:[] variant.fields))
+                        variants
+                  | Some { shape = Todo_type; _ } -> raise Any_target
+                  | Some { shape = Builtin_type _; _ } | None -> ()
+                end))
+  in
+  try
+    visit type_;
+    `Targets (Type_table.fold (fun target () collected -> target :: collected) targets [])
+  with Any_target -> `Any
+
+let type_may_contain interface ~(generics : Types.generic list) (source : Types.ty)
+    (target : Types.ty) =
+  let parameter_bounds_mention parameter target_param =
+    List.exists
+      (fun (generic : Types.generic) ->
+        generic.generic = parameter
+        &&
+        match generic.kind with
+        | Type_generic bounds ->
+            List.exists
+              (fun (bound : Types.trait_reference) ->
+                List.exists
+                  (function
+                    | Types.Type arg ->
+                        Types.exists (Types.equal (Types.Parameter target_param)) arg
+                    | Value _ -> false)
+                  bound.trait_arguments
+                || List.exists
+                     (fun (_, ty) -> Types.exists (Types.equal (Types.Parameter target_param)) ty)
+                     bound.associated)
+              bounds
+        | Value_generic -> false)
+      generics
+  in
+  let visited = Type_table.create 16 in
+  let rec visit (ty : Types.ty) =
+    if Types.equal ty target then true
+    else
+      match Types.find_viewed ty with
+      | Some viewed -> visit viewed
+      | None -> (
+          match ty with
+          | Types.Function _ | Types.Error _ | Types.Hole | Types.Variable _ -> true
+          | Types.Never | Types.Integer -> false
+          | Types.Parameter parameter -> (
+              match target with
+              | Types.Parameter target_param ->
+                  parameter = target_param || parameter_bounds_mention parameter target_param
+              | _ -> true)
+          | Types.Projection _ -> (
+              match target with
+              | Types.Parameter _ -> Types.exists (Types.equal target) ty
+              | _ -> true)
+          | Types.Named { path; arguments } -> (
+              match Well_known.find_builtin_type path with
+              | Some Array -> (
+                  match (arguments, target) with
+                  | ( Types.Type element :: _,
+                      Types.Named { path = target_path; arguments = [ Types.Type target_element ] }
+                    )
+                    when Well_known.is List target_path ->
+                      visit element || Types.equal element target_element
+                  | _ ->
+                      List.exists
+                        (function Types.Type inner -> visit inner | Value _ -> false)
+                        arguments)
+              | Some Storage -> (
+                  match (arguments, target) with
+                  | ( [ Types.Type element ],
+                      Types.Named { path = target_path; arguments = [ Types.Type target_element ] }
+                    )
+                    when Well_known.is List target_path ->
+                      visit element || Types.equal element target_element
+                  | [ Types.Type element ], Types.Named { path = target_path; arguments = [] }
+                    when Well_known.is String target_path
+                         && Types.equal element (Types.make_builtin UInt8) ->
+                      true
+                  | _ ->
+                      List.exists
+                        (function Types.Type inner -> visit inner | Value _ -> false)
+                        arguments)
+              | Some Shared ->
+                  List.exists
+                    (function Types.Type inner -> visit inner | Value _ -> false)
+                    arguments
+              | Some _ -> false
+              | None ->
+                  if Type_table.mem visited ty then false
+                  else begin
+                    Type_table.replace visited ty ();
+                    match Interface.Definition.find_type_interface interface path with
+                    | Some ({ shape = Record _; _ } as type_interface) ->
+                        let fields =
+                          Option.value ~default:[]
+                            (Types.instantiate_fields type_interface arguments)
+                        in
+                        List.exists (fun (field : Types.field) -> visit field.field_type) fields
+                    | Some ({ shape = Sum _; _ } as type_interface) ->
+                        let variants =
+                          Option.value ~default:[]
+                            (Types.instantiate_variants type_interface arguments)
+                        in
+                        List.exists
+                          (fun (variant : Types.variant) ->
+                            List.exists
+                              (fun (field : Types.field) -> visit field.field_type)
+                              (Option.value ~default:[] variant.fields))
+                          variants
+                    | Some { shape = Todo_type; _ } -> true
+                    | Some { shape = Builtin_type _; _ } | None -> false
+                  end))
+  in
+  visit source
+
+let callee_argument_may_reach_return_view context (callee : Mir.callee) position =
+  match find_concrete_callee_signature context callee with
+  | None -> true
+  | Some signature -> (
+      let parameter_type =
+        match signature.receiver with
+        | Some (_, self_type) when position = 0 -> Some self_type
+        | Some _ ->
+            Option.map
+              (fun (info : Types.parameter_info) -> info.type_)
+              (List.nth_opt signature.parameters (position - 1))
+        | None ->
+            Option.map
+              (fun (info : Types.parameter_info) -> info.type_)
+              (List.nth_opt signature.parameters position)
+      in
+      match parameter_type with
+      | None -> true
+      | Some parameter_type -> (
+          let interface = context.lookups.interface in
+          match collect_viewed_targets interface (Types.extract_result_type signature.output) with
+          | `Any -> true
+          | `Targets targets ->
+              List.exists
+                (type_may_contain interface ~generics:signature.generics parameter_type)
+                targets))
 
 let list_callee_signatures context (callee : Mir.callee) : Types.signature list =
   let list_signatures path =
@@ -259,7 +493,7 @@ let find_view_declaration context (root : Place.root) : Catalog.Ownership.view_d
       match
         (Local_table.find_opt context.origins local, Local_table.find_opt context.types local)
       with
-      | Some (Written name), Some type_ when Types.is_viewable type_ ->
+      | Some (Written name), Some type_ when not (lends_nothing context type_) ->
           Option.map
             (fun type_node : Catalog.Ownership.view_declaration ->
               { type_node = Written type_node; view_type = Types.make_view type_ })

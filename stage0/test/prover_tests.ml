@@ -1357,11 +1357,11 @@ let () =
   Harness.test "a lending method that lends a part it does not promise" (fun () ->
       expect_not_proven Fixtures.Prover.couple_larger_lending_first "prover.ensures"
         ~fixed:
-          ( "ensures result >= self.first && result >= self.second\n{\n  self.first",
+          ( "ensures result >= self.first && result >= self.second\n{\n  mut self.first",
             "ensures result >= self.first && result >= self.second\n\
             \  requires self.first >= self.second\n\
              {\n\
-            \  self.first" ));
+            \  mut self.first" ));
   Harness.test "a loop over a user's collection gets the facts of its `count` and its `element`"
     (fun () -> expect_proven (couple ^ Fixtures.Prover.couple_loop_counted));
   Harness.test

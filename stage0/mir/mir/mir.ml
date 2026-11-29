@@ -26,7 +26,7 @@ let list_callee_modified_parts ~read_signature (lookups : Interface.Lookups.t) s
           list_parts_of (Method { owner = trait.trait; name; receiver }))
   | Capability_method { capability; name } ->
       list_parts_of (Path.make_capability_method capability name)
-  | Intrinsic { operation = Buffer Storage_swap | Lend Storage_at; _ } when position = 0 ->
+  | Intrinsic { operation = Buffer Storage_swap; _ } when position = 0 ->
       Some [ { position; field_path = []; is_elements = true } ]
   | Intrinsic _ | Indirect _ -> None
 

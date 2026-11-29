@@ -157,6 +157,12 @@ let lower_range state place start stop ~sequence ~origin =
   in
   Targets.lower_borrowed_sequence state range_type ~buffer:first_element ~length:(Copy count)
 
+let deref_if_pointer_view state (place : Lowered.place) : Lowered.place =
+  match Lowering.find_place_type state place with
+  | Some (Value ty) when Memory_layout.is_pointer_view state.context.env ty ->
+      Lowered.project place Deref
+  | _ -> place
+
 let rec lower_place state (written : Mir.place) : Lowered.place =
   let root =
     match written.root with
@@ -167,6 +173,7 @@ let rec lower_place state (written : Mir.place) : Lowered.place =
   in
   List.fold_left
     (fun place (projection : Mir.projection) ->
+      let place = deref_if_pointer_view state place in
       match projection with
       | Field field -> Lowered.project place (Field field)
       | Variant_field { variant; field } -> Lowered.project place (Variant_field { variant; field })

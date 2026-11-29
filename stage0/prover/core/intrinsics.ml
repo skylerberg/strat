@@ -367,27 +367,18 @@ let translate_buffer_operation (frame : State.frame) ~(site : Invocation.site)
               &&& (greater length (int 0) ==> greater_equal known (int 1)));
           known
       | None -> known)
+  | Storage_at ->
+      let sequence = storage (read_operand 0) and index = read_operand 1 in
+      let (_ : State.frame) =
+        require_precondition frame site Element_at_index
+          Logic.(less_equal (int 0) index &&& less index (length sequence))
+      in
+      index_element frame.environment frame.query element sequence index
   | Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen
   | Storage_shorten | Storage_push | Storage_pop | Storage_insert | Storage_remove | Storage_swap
   | Storage_range | Storage_from_array | Array_from_storage | Find_byte ->
       Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
         (Intrinsic.show_operation (Buffer operation))
-
-let translate_lend (frame : State.frame) ~(site : Invocation.site) (lend : Intrinsic.lend) types
-    (values : State.passed list) =
-  match (types, values) with
-  | element :: _, [ container; index ] ->
-      let sequence = match lend with Storage_at -> model_storage frame element container.term in
-      let (_ : State.frame) =
-        require_precondition frame site Element_at_index
-          Logic.(
-            less_equal (int 0) index.term
-            &&& less index.term (Models.make_sequence_length element sequence))
-      in
-      index_element frame.environment frame.query element sequence index.term
-  | _ ->
-      Facts.raise_bug "`%s` without an element type, a container, and an index"
-        (Intrinsic.show_operation (Lend lend))
 
 let read_invariant (frame : State.frame) (values : State.passed list) result_type =
   match values with
@@ -457,7 +448,6 @@ let translate_intrinsic (frame : State.frame) ~(site : Invocation.site)
         | _, [] -> Facts.raise_bug "`%s` has no element type" (Intrinsic.show_operation operation)
       in
       translate_buffer_operation frame ~site buffer element values result_type (Lazy.force known)
-  | Lend lend -> translate_lend frame ~site lend types values
   | Runtime runtime -> translate_runtime frame ~site runtime values ~changed result_type known
 
 let replace_element (frame : State.frame) element ~before ~after index part =
@@ -477,10 +467,10 @@ let replace_element (frame : State.frame) element ~before ~after index part =
            ==> equal (at after (Symbol limit)) (at before (Symbol limit))) ))
 
 let keeps_potential : Intrinsic.operation -> bool = function
-  | Scalar _ | Lend _
+  | Scalar _
   | Buffer
-      ( Storage_swap | Compare_bytes | Find_byte | Storage_length | Storage_capacity | Storage_range
-      | Storage_as | Storage_model | Array_model | Storage_address )
+      ( Storage_swap | Compare_bytes | Find_byte | Storage_length | Storage_capacity | Storage_at
+      | Storage_range | Storage_as | Storage_model | Array_model | Storage_address )
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Run_test | Report_tests_to | Live_blocks
       | Environment_entry | Coroutine_resume | Coroutine_suspend | Holds_invariant | Shared_key

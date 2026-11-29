@@ -27,7 +27,7 @@ type call = {
   arguments : argument list;
   omitted_defaults : string list;
   callee_result : Types.ty;
-  lends : Language.Mode.t option;
+  lends : bool;
 }
 
 type resolution =
@@ -43,7 +43,7 @@ type resolution =
 val show_resolution : resolution -> string
 
 type literal = Integer_value of Z.t | Float_value of float
-type element_access = Sequence_element | Lent_by_call of call
+type element_access = Sequence_element | Returned_by_call of call | Lent_by_call of call
 
 type loop =
   | Integer_range of { element : Types.ty; inclusive : bool }
@@ -77,6 +77,7 @@ type conversion =
   | From_never
   | Array_as_list
   | To_view
+  | From_view
   | Function_widening
   | To_integer
   | From_integer
@@ -130,7 +131,7 @@ type t = {
 val create : int -> t
 
 val make_method_call :
-  ?lends:Language.Mode.t ->
+  ?lends:bool ->
   Types.trait_reference ->
   Well_known.method_ ->
   self_type:Types.ty ->

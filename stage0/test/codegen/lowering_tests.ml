@@ -6,12 +6,12 @@ let () =
   Codegen_support.test "an index of a list out of bounds is reported where the index is written"
     (fun () ->
       Codegen_support.expect_output Fixtures.Lowering.grid_cell_index_out_of_bounds
-        "test 0 panicked\nmessage 47\nindex out of bounds\n  at example/main.truss:4:3\n");
+        "test 0 panicked\nmessage 47\nindex out of bounds\n  at example/main.truss:4:7\n");
   Codegen_support.test
     "a check in a called lending method of the standard library reports the program's call site"
     (fun () ->
       Codegen_support.expect_output Fixtures.Lowering.map_index_by_a_missing_key
-        "test 0 panicked\nmessage 48\nindex out of bounds\n  at example/main.truss:3:11\n");
+        "test 0 panicked\nmessage 47\nindex out of bounds\n  at example/main.truss:3:3\n");
   Codegen_support.test
     "a lending method of the standard library is forwarded through a call whose capability \
      parameter it instantiates with no capability" (fun () ->
@@ -63,7 +63,7 @@ let () =
          message 108\n\
          no cell\n\
         \  at example/main.truss:6:3\n\
-        \  called at example/main.truss:12:3\n\
+        \  called at example/main.truss:12:7\n\
         \  called at example/main.truss:17:10\n")
 
 let expect_fold name ~folded ~run source =

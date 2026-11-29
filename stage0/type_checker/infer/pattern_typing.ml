@@ -25,6 +25,9 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
   let is_var = binding = Var in
   let part_binding : State.binding = match binding with Parameter -> Let | Var | Let -> binding in
   let type_ = State.normalize state type_ in
+  let is_viewed = Types.is_view type_ in
+  let unwrapped = Types.strip_view type_ in
+  let field_mode = if is_viewed && not is_var then Language.Mode.Read else mode in
   state.tables.scrutinee_types.(written.id) <- Some type_;
   let recurse = check_pattern_with state env ~binding:part_binding ~mode in
   let check_unknown type_ =
@@ -79,11 +82,11 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                   check_qualified_constant state bound.id (Written bound.id) constant type_)
             [ start; stop ])
   | Variant { name = variant_name; fields } -> (
-      match type_ with
+      match unwrapped with
       | Types.Named { path; arguments } -> (
           match Members.find_variants state.lookups path arguments with
           | Some variants -> (
-              check_fields_visible state (Core.Written written.id) path type_;
+              check_fields_visible state (Core.Written written.id) path unwrapped;
               match
                 List.find_opt
                   (fun (variant : Types.variant) -> variant.variant_name = variant_name.text)
@@ -99,7 +102,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                   let declared = Option.value ~default:[] variant.fields in
                   let matched =
                     check_pattern_fields state env written declared
-                      (Option.value ~default:[] fields) ~binding:part_binding ~mode
+                      (Option.value ~default:[] fields) ~binding:part_binding ~mode:field_mode
                       ~owner:(Catalog.Inference.Variant_name variant.variant_name)
                       ~is_tuple_type:false
                   in
@@ -140,11 +143,11 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                (No_variants { at = Written written.id; type_ = State.normalize_known state type_ }))
       )
   | Record fields -> (
-      match type_ with
+      match unwrapped with
       | Types.Named { path; arguments } -> (
           match Members.find_fields state.lookups path arguments with
           | Some record_fields -> (
-              check_fields_visible state (Written written.id) path type_;
+              check_fields_visible state (Written written.id) path unwrapped;
               let is_tuple_type = Members.is_tuple_type state.lookups path in
               match
                 if accepts_tuple_pattern && is_tuple_type then
@@ -166,11 +169,12 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                          type_;
                        });
                   check_tuple_fields state env written type_ record_fields patterns
-                    ~binding:part_binding ~mode
+                    ~binding:part_binding ~mode:field_mode
               | None ->
                   let matched =
                     check_pattern_fields state env written record_fields fields
-                      ~binding:part_binding ~mode ~owner:(Type_named type_) ~is_tuple_type
+                      ~binding:part_binding ~mode:field_mode ~owner:(Type_named type_)
+                      ~is_tuple_type
                   in
                   state.tables.patterns.(written.id) <-
                     Some (Record_pattern { type_; fields = order_fields record_fields matched }))
@@ -192,14 +196,14 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
         State.make_error_type state
           (Not_a_tuple_type_pattern { at; type_ = State.make_shown state type_ })
       in
-      match type_ with
+      match unwrapped with
       | Types.Error _ | Types.Hole -> check_each type_
       | Types.Named { path; arguments } when Members.is_tuple_type state.lookups path -> (
           match Members.find_fields state.lookups path arguments with
           | Some declared when List.length declared = List.length patterns ->
-              check_fields_visible state at path type_;
+              check_fields_visible state at path unwrapped;
               check_tuple_fields state env written type_ declared patterns ~binding:part_binding
-                ~mode
+                ~mode:field_mode
           | Some declared ->
               check_each
                 (State.make_error_type state

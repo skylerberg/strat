@@ -518,9 +518,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                   && (match signature.receiver with
                     | Some (Mut, ty) -> not (holds_at_impl ty)
                     | _ -> true)
-                  &&
-                  match signature.output with
-                  | Returns ty | Lends (_, ty) -> not (holds_at_impl ty)
+                  && match signature.output with Returns ty | Lends ty -> not (holds_at_impl ty)
                 in
                 let stated_bound =
                   if includes_created_potential && not creates_no_potential then None

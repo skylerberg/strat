@@ -253,7 +253,6 @@ type t =
   | Mutation_in_formula of { at : Core.origin; by : mutation }
   | Captured_mutation of { at : Core.origin; by : mutation; name : string }
   | Read_only_mutation of { at : Core.origin; by : mutation; name : string }
-  | Lent_read_only_assigned of { at : Core.origin }
   | Mode_on_assignment_target of {
       at : Core.origin;
       inner : Core.origin;
@@ -262,7 +261,6 @@ type t =
   | Not_assignable_place of { at : Core.origin }
   | Mode_on_read_argument of { at : Core.origin; inner : Core.origin; recipient : recipient }
   | Missing_mut_argument of { at : Core.origin; recipient : recipient }
-  | Lent_read_only_argument of { at : Core.origin; recipient : recipient }
   | Temporary_passed_mut of { at : Core.origin; recipient : recipient }
   | Redundant_own of { at : Core.origin; inner : Core.origin; type_ : Types.ty }
   | Mut_for_own of { at : Core.origin; recipient : recipient }

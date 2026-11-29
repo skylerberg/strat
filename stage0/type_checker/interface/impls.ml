@@ -441,14 +441,16 @@ let rec find_evidence lookups ~(list_bounds : bounds) ?(depth = 0) ?(checks_cond
               Some (Evidence Bound)
             else None
         | Types.Named _ when Types.is_view type_ -> (
-            match
-              find_evidence lookups ~list_bounds ~depth ~checks_conditions (Types.strip_view type_)
-                wanted
-            with
-            | Some (Evidence (Impl { impl = viewed; substitution }))
+            let viewed = Types.strip_view type_ in
+            match find_evidence lookups ~list_bounds ~depth ~checks_conditions viewed wanted with
+            | Some (Evidence (Impl { impl = viewed_impl; substitution }))
               when derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~view:type_
-                     viewed substitution ->
-                Some (Evidence (Derived_for_view { viewed; substitution }))
+                     viewed_impl substitution ->
+                Some (Evidence (Derived_for_view { viewed = viewed_impl; substitution }))
+            | Some (Evidence Bound)
+              when derives_bound_for_view lookups ~list_bounds ~depth ~checks_conditions ~view:type_
+                     ~viewed wanted ->
+                Some (Evidence Bound)
             | Some _ | None -> None)
         | Types.Named _ ->
             List.find_map
@@ -533,6 +535,72 @@ and derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~(view 
                ~self:(Types.make_view viewed_impl.for_type))
       | Some _ | None -> false)
 
+and derives_bound_for_view lookups ~list_bounds ~depth ~checks_conditions ~(view : Types.ty)
+    ~(viewed : Types.ty) (wanted : Types.trait_reference) =
+  match Definition.find_trait_interface lookups wanted.trait with
+  | Some trait when not trait.is_capability ->
+      let instantiate_method ~self (declared : Types.trait_method) =
+        let declared_signature =
+          Definition.read_method_signature lookups ~owner:wanted.trait declared
+        in
+        let substitution = Types.make_trait_substitution trait.trait_generics ~self wanted in
+        Types.map_signature (normalize lookups ~list_bounds)
+          (Types.substitute_signature substitution declared_signature)
+      in
+      let substitution = Types.make_trait_substitution trait.trait_generics ~self:view wanted in
+      List.for_all
+        (fun declared ->
+          signature_forwards_to_viewed
+            ~of_view:(instantiate_method ~self:view declared)
+            ~of_viewed:(instantiate_method ~self:viewed declared))
+        trait.methods
+      && List.for_all
+           (fun required ->
+             Option.is_some
+               (find_evidence lookups ~list_bounds ~depth:(depth + 1) ~checks_conditions view
+                  (Types.map_trait (normalize lookups ~list_bounds)
+                     (Types.substitute_trait substitution required))))
+           trait.requires
+  | Some _ | None -> false
+
+and signature_forwards_to_viewed ~(of_view : Types.signature) ~(of_viewed : Types.signature) =
+  let rec fits_read_parameter ~top_level argument parameter =
+    Types.equal argument parameter
+    ||
+    match (Types.find_viewed argument, Types.find_viewed parameter) with
+    | Some viewed, None when top_level || Types.is_slice_viewable viewed ->
+        fits_read_parameter ~top_level:false viewed parameter
+    | _ -> (
+        match (argument, parameter) with
+        | Types.Named left, Types.Named right when Path.equal left.path right.path ->
+            List.length left.arguments = List.length right.arguments
+            && List.for_all2
+                 (fun left right ->
+                   match (left, right) with
+                   | Types.Type left, Types.Type right ->
+                       fits_read_parameter ~top_level:false left right
+                   | Types.Value left, Types.Value right -> left = right
+                   | _ -> false)
+                 left.arguments right.arguments
+        | _ -> false)
+  in
+  let passes (mode : Language.Mode.t) argument parameter =
+    Types.equal argument parameter
+    || (mode = Read && fits_read_parameter ~top_level:true argument parameter)
+  in
+  (match (of_view.receiver, of_viewed.receiver) with
+    | Some (mode, argument), Some (_, parameter) -> passes mode argument parameter
+    | None, None -> true
+    | Some _, None | None, Some _ -> false)
+  && List.for_all2
+       (fun (argument : Types.parameter_info) (parameter : Types.parameter_info) ->
+         passes parameter.mode argument.type_ parameter.type_)
+       of_view.parameters of_viewed.parameters
+  && (not (Types.is_lending of_view.output))
+  && Types.equal
+       (Types.extract_result_type of_view.output)
+       (Types.extract_result_type of_viewed.output)
+
 and forwards_to_viewed_method lookups (trait : Types.trait_interface)
     (viewed_impl : Types.impl_interface) (declared : Types.trait_method) =
   let declared_signature =
@@ -552,22 +620,9 @@ and forwards_to_viewed_method lookups (trait : Types.trait_interface)
       }
       declared_signature
   in
-  let of_view = instantiate ~self:(Types.make_view viewed_impl.for_type)
-  and of_viewed = instantiate ~self:viewed_impl.for_type in
-  let passes (mode : Language.Mode.t) argument parameter =
-    mode = Read || Types.equal argument parameter
-  in
-  (match (of_view.receiver, of_viewed.receiver) with
-    | Some (mode, argument), Some (_, parameter) -> passes mode argument parameter
-    | None, None -> true
-    | Some _, None | None, Some _ -> false)
-  && List.for_all2
-       (fun (argument : Types.parameter_info) (parameter : Types.parameter_info) ->
-         passes parameter.mode argument.type_ parameter.type_)
-       of_view.parameters of_viewed.parameters
-  && Types.equal
-       (Types.extract_result_type of_view.output)
-       (Types.extract_result_type of_viewed.output)
+  signature_forwards_to_viewed
+    ~of_view:(instantiate ~self:(Types.make_view viewed_impl.for_type))
+    ~of_viewed:(instantiate ~self:viewed_impl.for_type)
 
 and decide_property_trait lookups ~list_bounds trait type_ =
   let normalize = normalize lookups ~list_bounds in

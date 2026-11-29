@@ -4,6 +4,7 @@ type context = {
   find_type_interface : Path.t -> Types.type_interface option;
   normalize : Types.ty -> Types.ty;
   normalize_capabilities : Types.capability_set -> Types.capability_set;
+  is_plain : Types.ty -> bool;
 }
 
 val ground : context -> Types.substitution -> Types.ty -> Ground.ty

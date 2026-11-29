@@ -146,7 +146,7 @@ let rec check_string_literal state env ?expected (value : Syntax.expression)
                             in
                             let view = Types.make_view interpolated_type in
                             if
-                              Types.is_viewable interpolated_type
+                              (not (Types.equal view interpolated_type))
                               && Places.is_borrowed state.State.resolved state.State.tables
                                    interpolated
                               && Option.is_some
@@ -476,41 +476,74 @@ and check_if state env ?expected (test : Syntax.expression) then_ else_ =
       in
       join state env ~expected
         [
-          (then_type, Core.Written then_.id, find_block_value then_);
-          (else_type, else_span, else_end);
+          (then_type, Core.Written then_.id, find_block_value then_, []);
+          (else_type, else_span, else_end, []);
         ]
 
 and check_block state env ?expected (body : Syntax.block) =
   let type_ = Statements.check_block_value state env ?expected body in
-  join state env ~expected [ (type_, Core.Written body.id, find_block_value body) ]
+  join state env ~expected [ (type_, Core.Written body.id, find_block_value body, []) ]
 
 and find_block_value (written : Syntax.block) =
   match List.rev written.statements with
   | { kind = Expression value; _ } :: _ -> Some value
   | _ -> None
 
+and list_pattern_bindings (pattern : Syntax.pattern) =
+  match pattern.kind with
+  | Binding name -> [ name.id ]
+  | Variant { fields = Some fields; _ } | Record fields ->
+      List.concat_map
+        (fun (field : Syntax.pattern_field) ->
+          match field.kind with
+          | Named_field (_, inner) | Field inner -> list_pattern_bindings inner
+          | Rest -> [])
+        fields
+  | Variant { fields = None; _ } -> []
+  | Tuple patterns | Alternatives patterns -> List.concat_map list_pattern_bindings patterns
+  | Wildcard | Qualified_constant _ | Literal _ | Pattern_range _ | Pattern_error -> []
+
+and root_name (expression : Syntax.expression) =
+  match expression.kind with
+  | Name name -> Some name
+  | Member (base, _) | Bracket (base, _) | Parenthesized base -> root_name base
+  | _ -> None
+
+and is_bound_in (state : State.state) binding_ids (expression : Syntax.expression) =
+  binding_ids <> []
+  &&
+  match Option.bind (root_name expression) (State.find_target state) with
+  | Some (Resolve.Local binding) -> List.mem binding binding_ids
+  | _ -> false
+
 and join state env ~expected branches =
   let live =
     List.filter
-      (fun (type_, _, _) -> Conversions.read_expected_head state type_ <> Types.Never)
+      (fun (type_, _, _, _) -> Conversions.read_expected_head state type_ <> Types.Never)
       branches
   in
   match (live, expected) with
   | [], _ -> Types.Never
   | _, Some expected ->
       List.iter
-        (fun (actual, span, expression) ->
+        (fun (actual, span, expression, _) ->
           Conversions.convert state env ?expression span ~actual ~expected)
         live;
       expected
-  | (first, _, _) :: rest, None -> (
-      let is_view (type_, _, _) = Types.is_view (Conversions.read_expected_head state type_) in
-      let is_borrowed_place ((type_, _, (expression : Syntax.expression option)) as branch) =
+  | (first, _, _, _) :: rest, None -> (
+      let is_view (type_, _, _, _) = Types.is_view (Conversions.read_expected_head state type_) in
+      let is_borrowed_place
+          ((type_, _, (expression : Syntax.expression option), own_bindings) as branch) =
+        let head = Conversions.read_expected_head state type_ in
         (not (is_view branch))
-        && Types.is_viewable (Conversions.read_expected_head state type_)
+        && (Types.is_slice_viewable head
+           || State.decide_property state Interface.Properties.Plain head
+              = Interface.Properties.Fails)
         &&
         match expression with
-        | Some written -> Places.is_borrowed state.State.resolved state.State.tables written
+        | Some written ->
+            (not (is_bound_in state own_bindings written))
+            && Places.is_borrowed state.State.resolved state.State.tables written
         | None -> false
       in
       let joined_view =
@@ -521,16 +554,16 @@ and join state env ~expected branches =
         | None -> None
       in
       match joined_view with
-      | Some (view, _, _) ->
+      | Some (view, _, _, _) ->
           let view = Types.make_view (Conversions.read_expected_head state view) in
           List.iter
-            (fun (actual, span, expression) ->
+            (fun (actual, span, expression, _) ->
               Conversions.convert state env ?expression span ~actual ~expected:view)
             live;
           view
       | None ->
           List.iter
-            (fun (type_, span, _) ->
+            (fun (type_, span, _, _) ->
               if not (State.unify state first type_) then
                 Failures.report_mismatch state span ~expected:first ~actual:type_)
             rest;
@@ -548,6 +581,7 @@ and match_ state env ?expected scrutinees arms =
   let branch_types =
     List.map
       (fun (arm : Syntax.arm) ->
+        let own_bindings = ref [] in
         if List.length arm.patterns <> List.length types then
           let unknown =
             State.make_error_type state
@@ -565,14 +599,18 @@ and match_ state env ?expected scrutinees arms =
         else
           List.iter2
             (fun written (scrutinee, type_) ->
-              Pattern_typing.check_pattern state env written type_
-                ~mode:
-                  (Places.classify_scrutinee_mode state.State.resolved state.State.tables scrutinee))
+              let mode =
+                Places.classify_scrutinee_mode state.State.resolved state.State.tables scrutinee
+              in
+              if mode = Language.Mode.Own then
+                own_bindings := list_pattern_bindings written @ !own_bindings;
+              Pattern_typing.check_pattern state env written type_ ~mode)
             arm.patterns types;
         Option.iter (fun guard -> Hooks.check state env guard Types.bool) arm.guard;
         ( check_arm_value state env ?expected arm.body,
           Core.Written arm.body.id,
-          match arm.body.kind with Expression value -> Some value | _ -> None ))
+          (match arm.body.kind with Expression value -> Some value | _ -> None),
+          !own_bindings ))
       arms
   in
   join state env ~expected branch_types

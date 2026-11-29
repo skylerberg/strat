@@ -32,7 +32,7 @@ and function_type = {
   costs : cost list;
 }
 
-and result = Returns of ty | Lends of Language.Mode.t * ty
+and result = Returns of ty | Lends of ty
 
 and capability =
   | Built_in of Language.Builtin_capability.t
@@ -249,10 +249,21 @@ let find_viewed = function
 let strip_view type_ = Option.value ~default:type_ (find_viewed type_)
 let is_view type_ = Option.is_some (find_viewed type_)
 
-let make_view viewed =
-  if is_view viewed then viewed else make_builtin View ~arguments:[ Type viewed ]
+let is_scalar_value = function
+  | Never | Integer -> true
+  | type_ -> (
+      match find_builtin type_ with
+      | Some
+          ( Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64
+          | Bool | Character | Unit ) ->
+          true
+      | _ -> false)
 
-let is_viewable type_ =
+let make_view viewed =
+  if is_view viewed || is_scalar_value viewed then viewed
+  else make_builtin View ~arguments:[ Type viewed ]
+
+let is_slice_viewable type_ =
   is_well_known List type_ || is_well_known String type_ || is_builtin Storage type_
 
 let signed_integer_types : Language.Builtin_type.t list = [ Int8; Int16; Int32; Int64 ]
@@ -359,6 +370,9 @@ let rec substitute substitution type_ =
   if is_empty_substitution substitution then type_
   else
     match type_ with
+    | Named { path; arguments = [ Type viewed ] } when Well_known.find_builtin_type path = Some View
+      ->
+        make_view (substitute substitution viewed)
     | Named { path; arguments } ->
         Named { path; arguments = List.map (substitute_argument substitution) arguments }
     | Parameter parameter -> (
@@ -452,8 +466,8 @@ let substitute_evidence outer = function
       Derived_for_view { viewed; substitution = substitute_substitution outer substitution }
   | Bound -> Bound
 
-let extract_result_type = function Returns type_ | Lends (_, type_) -> type_
-let find_lent_mode = function Lends (mode, _) -> Some mode | Returns _ -> None
+let extract_result_type = function Returns type_ | Lends type_ -> type_
+let is_lending = function Lends _ -> true | Returns _ -> false
 let map_argument map = function Type type_ -> Type (map type_) | Value _ as value -> value
 
 let map_trait map (reference : trait_reference) =
@@ -477,6 +491,9 @@ let rec map ?(map_capabilities = Fun.id) transform type_ =
   | None -> (
       let map = map ~map_capabilities transform in
       match type_ with
+      | Named { path; arguments = [ Type viewed ] }
+        when Well_known.find_builtin_type path = Some View ->
+          make_view (map viewed)
       | Named { path; arguments } ->
           Named { path; arguments = List.map (map_argument map) arguments }
       | Projection { base; trait = reference; name } ->
@@ -659,7 +676,7 @@ and show_trait trait =
 and show_output = function
   | Returns type_ when type_ = unit -> ""
   | Returns type_ -> " -> " ^ show type_
-  | Lends (written, type_) -> " lends " ^ Language.Mode.show_prefix written ^ show type_
+  | Lends type_ -> " lends mut " ^ show type_
 
 and show_function (function_type : function_type) =
   let inputs =
@@ -879,7 +896,7 @@ let map_signature transform (signature : signature) =
     output =
       (match signature.output with
       | Returns type_ -> Returns (transform type_)
-      | Lends (mode, type_) -> Lends (mode, transform type_));
+      | Lends type_ -> Lends (transform type_));
   }
 
 let substitute_signature substitution (signature : signature) =

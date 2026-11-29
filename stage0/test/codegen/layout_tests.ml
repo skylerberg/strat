@@ -239,4 +239,62 @@ let () =
   Codegen_support.test "a String is its storage's buffer, length, and capacity" (fun () ->
       Codegen_support.expect_string ~expected:"24/8 struct(storage@0) niche storage.buffer 0+1"
         (Codegen_support.show_standard_layout
-           (Codegen_support.make_standard_type "text" "String" ())))
+           (Codegen_support.make_standard_type "text" "String" ())));
+  Codegen_support.test "generalized view layouts match pointer, slice, plain, and zero-size cases"
+    (fun () ->
+      let source =
+        "type Marker()\n\
+         type Point(x: Int64, y: Int64)\n\
+         type Entry(name: String, count: Int64)\n\
+         type Node(name: String, parent: Option[view Node])\n\
+         fn keep(\n\
+        \  a: view Marker,\n\
+        \  b: view Point,\n\
+        \  c: view Entry,\n\
+        \  d: Option[view Entry],\n\
+        \  e: view Array[Int64, 4],\n\
+        \  f: view Node,\n\
+        \  g: Option[view Node],\n\
+         ) {}\n"
+      in
+      let database, _ = Codegen_support.load source in
+      let interface = Database.make_interface_lookups database in
+      let context : Monomorphic.context =
+        {
+          find_type_interface = Interface.Definition.find_type_interface interface;
+          normalize = Fun.id;
+          normalize_capabilities = Fun.id;
+          is_plain = Interface.Impls.is_plain interface ~list_bounds:Interface.Impls.list_no_bounds;
+        }
+      in
+      let layouts =
+        Memory_layout.create Codegen_support.host ~compute_shape:(Monomorphic.compute_shape context)
+      in
+      let layout_of type_ =
+        Memory_layout.For_testing.to_string (Memory_layout.of_type layouts type_)
+      in
+      let named name =
+        Ground.Named { path = Top { module_ = Codegen_support.example; name }; arguments = [] }
+      in
+      let option_of value =
+        Codegen_support.make_standard_type "option" "Option" ~arguments:[ Type value ] ()
+      in
+      let array_of element count =
+        Codegen_support.make_standard_type "list" "Array"
+          ~arguments:[ Type element; Value (Z.of_int count) ]
+          ()
+      in
+      Codegen_support.expect_string ~expected:"0/1 zero"
+        (layout_of (Ground.make_view (named "Marker")));
+      Codegen_support.expect_string ~expected:"16/8 struct(x@0 y@8)"
+        (layout_of (Ground.make_view (named "Point")));
+      Codegen_support.expect_string ~expected:"8/8 pointer niche . 0+1"
+        (layout_of (Ground.make_view (named "Entry")));
+      Codegen_support.expect_string ~expected:"8/8 niche-encoded(Some; None=0 at value)"
+        (layout_of (option_of (Ground.make_view (named "Entry"))));
+      Codegen_support.expect_string ~expected:"8/8 pointer niche . 0+1"
+        (layout_of (Ground.make_view (array_of int64 4)));
+      Codegen_support.expect_string ~expected:"8/8 pointer niche . 0+1"
+        (layout_of (Ground.make_view (named "Node")));
+      Codegen_support.expect_string ~expected:"8/8 niche-encoded(Some; None=0 at value)"
+        (layout_of (option_of (Ground.make_view (named "Node")))))

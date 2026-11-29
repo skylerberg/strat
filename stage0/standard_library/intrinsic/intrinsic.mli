@@ -59,13 +59,12 @@ type buffer =
   | Storage_swap
   | Storage_from_array
   | Array_from_storage
+  | Storage_at
   | Storage_range
   | Storage_as
   | Storage_model
   | Array_model
   | Storage_address
-
-type lend = Storage_at
 
 type runtime =
   | Crash
@@ -89,7 +88,7 @@ type runtime =
   | Libc of Libc.function_
   | Libc_number of Libc.number
 
-type operation = Scalar of scalar | Buffer of buffer | Lend of lend | Runtime of runtime
+type operation = Scalar of scalar | Buffer of buffer | Runtime of runtime
 
 val operations : operation list
 val show_operation : operation -> string

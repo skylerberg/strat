@@ -144,6 +144,7 @@ type associated =
   | Index_key
   | Index_output
   | Iterable_element_type
+  | Iterable_mut_element_type
   | Cursor_element
   | Into_cursor_cursor_type
   | Model_value
@@ -327,6 +328,7 @@ let associated_types =
     (Index_key, Index, "Key");
     (Index_output, Index, "Output");
     (Iterable_element_type, Iterable, "Element");
+    (Iterable_mut_element_type, Iterable_mut, "MutElement");
     (Cursor_element, Cursor, "Element");
     (Into_cursor_cursor_type, Into_cursor, "Cursor");
     (Model_value, Model, "Value");

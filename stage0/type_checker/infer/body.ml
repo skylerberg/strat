@@ -17,6 +17,7 @@ let no_output : State.env =
     compile_time = false;
     in_quantifier = false;
     binds_view = false;
+    mutates_place = false;
   }
 
 let constant_expression : State.env = { no_output with compile_time = true }
@@ -37,7 +38,7 @@ let check_body state (env : State.env) (written : Syntax.block) =
             | Expression _, Some (Returns output) when State.resolve state output = Types.unit ->
                 Statements.check_statement state env last ~last:false
             | Expression value, Some (Returns output) -> Expressions.check state env value output
-            | Expression value, Some (Lends (_, part)) ->
+            | Expression value, Some (Lends part) ->
                 State.mark_lent_tails state value;
                 Expressions.check state env value part
             | _, Some (Returns output) ->
@@ -169,6 +170,7 @@ let check_function state ~broken_body (written : Syntax.signature)
       compile_time = false;
       in_quantifier = false;
       binds_view = false;
+      mutates_place = false;
     }
   in
   declare_parameters state written.parameters signature;

@@ -32,6 +32,7 @@ val is_plain : context -> Types.ty -> bool
 val is_view : context -> Types.ty -> bool
 val holds_function : context -> Types.ty -> bool
 val lends_nothing : context -> Types.ty -> bool
+val callee_argument_may_reach_return_view : context -> Mir.callee -> int -> bool
 val stores_function : context -> Mir.callee -> int -> bool
 val find_place_without_keyword : context -> Core.origin -> Language.Mode.t option
 val report : context -> Catalog.Ownership.t -> unit

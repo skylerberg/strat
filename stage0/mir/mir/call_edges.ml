@@ -753,7 +753,7 @@ let list_signature_types (lookups : lookups) path =
   | Some (Function_interface signature | Test_interface signature | Theorem_interface signature) ->
       List.map snd (Option.to_list signature.receiver)
       @ List.map (fun (parameter : Types.parameter_info) -> parameter.type_) signature.parameters
-      @ [ (match signature.output with Returns type_ | Lends (_, type_) -> type_) ]
+      @ [ (match signature.output with Returns type_ | Lends type_ -> type_) ]
   | Some (Constant_interface _) ->
       [ Interface.Definition.read_constant_type lookups.interface path ]
   | Some (Type_interface _) -> list_field_types lookups.interface path

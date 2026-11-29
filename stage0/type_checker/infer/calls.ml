@@ -75,7 +75,7 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
                  arguments = checked;
                  omitted_defaults = [];
                  callee_result = result;
-                 lends = None;
+                 lends = false;
                });
           result)
   | Types.Error _ | Types.Hole -> check_arguments_alone state env arguments callee_type
@@ -84,11 +84,13 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
         (State.make_error_type state
            (Not_callable { at = Written callee.id; callee = State.make_shown state callee_type }))
 
-and check_argument state env value (parameter : Types.parameter_info) =
-  check_passed state env value ~recipient:(Catalog.Inference.Named_parameter parameter.name)
-    ~mode:parameter.mode parameter.type_
+and check_argument ?(infer_view = true) state env value (parameter : Types.parameter_info) =
+  check_passed ~infer_view state env value
+    ~recipient:(Catalog.Inference.Named_parameter parameter.name) ~mode:parameter.mode
+    parameter.type_
 
-and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Language.Mode.t) type_ =
+and check_passed ?(infer_view = true) state env (value : Syntax.expression) ~recipient
+    ~(mode : Language.Mode.t) type_ =
   let inner =
     match value.kind with
     | Mode (mode, inner)
@@ -121,7 +123,7 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
                     | Types.Type inner ->
                         let inner = view_parts inner in
                         Types.Type
-                          (if Types.is_viewable inner then Types.make_view inner else inner)
+                          (if Types.is_slice_viewable inner then Types.make_view inner else inner)
                     | Types.Value _ as count -> count
                   in
                   let chosen =
@@ -185,12 +187,18 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
           List.filter (fun tail -> not (is_diverging_tail tail)) (list_tail_expressions inner)
         in
         let has_construction = List.exists is_value_construction live_tails in
-        if Types.is_viewable head then
+        if Types.is_slice_viewable head then
           if is_branching inner then
             let viewed = if has_construction then view_parts type_ else type_ in
             Types.make_view viewed
           else if has_construction then view_parts type_
           else type_
+        else if
+          is_branching inner
+          && (not (Types.is_view head))
+          && State.decide_property state Interface.Properties.Plain head
+             = Interface.Properties.Fails
+        then Types.make_view type_
         else if
           has_construction
           && List.for_all
@@ -200,12 +208,18 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
         else type_
     | Mut | Own -> type_
   in
-  let actual = Hooks.check_expression state env ~expected inner in
+  let inner_env =
+    match value.kind with
+    | Mode (Mut, _) when inner != value -> { env with State.mutates_place = true }
+    | _ -> env
+  in
+  let actual = Hooks.check_expression state inner_env ~expected inner in
   if inner != value then begin
     State.record state value actual
   end;
   let mode = Option.value (Modes.find_lent_field_mode state value actual) ~default:mode in
-  if mode = Own then Modes.infer_view_of_borrowed_place state env value ~actual ~expected:type_;
+  if mode = Own && infer_view then
+    Modes.infer_view_of_borrowed_place state env value ~actual ~expected:type_;
   Conversions.coerce state env ~argument:mode value ~actual ~expected:type_;
   Modes.check_mode state env value ~recipient mode actual;
   mode
@@ -421,7 +435,7 @@ and construct state env ?expected ?type_arguments (value : Syntax.expression) ty
                  arguments = checked;
                  omitted_defaults = left_out;
                  callee_result = type_;
-                 lends = None;
+                 lends = false;
                });
           type_)
 

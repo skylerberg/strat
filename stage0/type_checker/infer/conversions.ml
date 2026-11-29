@@ -128,8 +128,8 @@ let convert (state : State.state) (env : State.env) ?argument
     | Some list when Types.is_well_known List (read_expected_head state wanted_list) -> Some list
     | _ -> None
   in
-  match Types.find_viewed wanted with
-  | Some viewed when is_known actual_type && not (Types.is_view actual_type) -> (
+  match (Types.find_viewed wanted, Types.find_viewed actual_type) with
+  | Some viewed, None when is_known actual_type -> (
       match find_list_of_array ~wanted_list:viewed with
       | Some list ->
           if State.unify ~modulo_views:true state viewed list then
@@ -139,6 +139,16 @@ let convert (state : State.state) (env : State.env) ?argument
           if State.unify ~modulo_views:true state viewed actual_type then
             record_conversions [ (Tables.To_view, expected) ]
           else ignore (refuse ()))
+  | None, Some viewed
+    when (not is_read)
+         && argument <> Some Language.Mode.Mut
+         && is_known wanted
+         && (env.specification
+            || State.decide_property state Interface.Properties.Plain viewed
+               = Interface.Properties.Holds) ->
+      if State.unify ~modulo_views:false state wanted viewed then
+        record_conversions [ (Tables.From_view, expected) ]
+      else ignore (refuse ())
   | _ -> (
       match
         match argument with

@@ -575,7 +575,8 @@ let rec read_rvalue (frame : State.frame) run (value : Mir.rvalue) ~(site : Invo
         ty;
       (frame, translate_operand value)
   | Value_parameter parameter -> (frame, Models.make_value_term frame (Value_parameter parameter))
-  | Convert { conversion = To_integer | To_view; value; _ } -> (frame, translate_operand value)
+  | Convert { conversion = To_integer | To_view | From_view; value; _ } ->
+      (frame, translate_operand value)
   | Convert { conversion = From_integer; value; _ } ->
       (frame, Operations.convert_from_integer frame site (translate_operand value))
   | Function_value { path; instantiation; is_argument } ->
@@ -809,7 +810,7 @@ and read_statement (frame : State.frame) run (statement : Mir.statement) =
       read_bit_vector_assertion frame run statement names code
   | Provide { target; provided; body; _ } -> read_provide frame run target provided body
   | Choose { target; choice } -> write_assignment run target (read_choice frame run choice)
-  | Yield { mode; part } -> read_yield frame run statement mode part
+  | Yield { part } -> read_yield frame run statement part
   | Jump jump -> read_jump frame run statement jump
   | Fork { fork; concurrent; branches } -> read_fork frame run fork ~concurrent branches
   | Resume { winner; exits } -> read_resume frame run statement winner exits
@@ -883,7 +884,7 @@ and read_provide (frame : State.frame) run target provided (body : Mir.block) =
   in
   write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read)
 
-and read_yield (frame : State.frame) run (statement : Mir.statement) mode part =
+and read_yield (frame : State.frame) run (statement : Mir.statement) part =
   let origin = statement.origin in
   let frame, handed = read_yielded_value frame run ~origin part in
   let part_type =
@@ -892,7 +893,7 @@ and read_yield (frame : State.frame) run (statement : Mir.statement) mode part =
     | Built { type_; _ } -> Encoding.substitute_type frame type_
   in
   let lent, after =
-    Lending.lend_part frame origin mode ~handed ~lends_places:(lends_places part)
+    Lending.lend_part frame origin ~handed ~lends_places:(lends_places part)
       ~write_back:(fun frame final ->
         write_back_part frame.environment run part_type part frame final)
   in
@@ -1057,10 +1058,8 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
   let find_lent_mode (elements : Mir.elements) =
     match elements.element with
     | Sequence_element { mode; _ } -> mode
-    | Lent_by_call part -> (
-        match run.infos.(part).kind with
-        | Lent mode -> mode
-        | Source _ | Temporary -> Facts.raise_bug "a loop's element that no call lends")
+    | Returned_by_call _ -> Language.Mode.Read
+    | Lent_by_call _ -> Language.Mode.Mut
   in
   let count_kept_by_iterations =
     Option.bind elements (fun (elements : Mir.elements) ->
@@ -1131,7 +1130,7 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
         Option.map
           (fun (elements : Mir.elements) ->
             match elements.element with
-            | Lent_by_call part -> run.infos.(part).type_
+            | Returned_by_call part | Lent_by_call part -> run.infos.(part).type_
             | Sequence_element { place; _ } -> compute_place_type frame run place)
           elements;
       invariant_count = count_kept_by_iterations;
@@ -1151,23 +1150,31 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
                     read_place
                       { (Counters.stop_counting at) with makes_obligations = false }
                       run place)
-            | (Read | Own), Lent_by_call lent ->
+            | (Read | Own), Returned_by_call returned ->
                 Some
                   (fun at ->
-                    let rec lend frame = function
-                      | [] -> Facts.raise_bug "a loop over elements that no statement lends"
+                    let rec compute frame = function
+                      | [] -> Facts.raise_bug "a loop over elements that no call computes"
                       | (statement : Mir.statement) :: rest -> (
                           let frame =
                             Option.value (read_statement frame run statement) ~default:frame
                           in
                           match statement.kind with
-                          | Basic (Lend { part; _ }) when part = lent -> frame
-                          | _ -> lend frame rest)
+                          | Basic
+                              (Call
+                                 { destination = Some { root = Local target; projections = [] }; _ })
+                            when target = returned ->
+                              frame
+                          | Basic (Assign { target = { root = Local target; projections = [] }; _ })
+                            when target = returned ->
+                              frame
+                          | _ -> compute frame rest)
                     in
                     read_place
-                      (lend (Counters.stop_counting at) after_bindings)
+                      (compute (Counters.stop_counting at) after_bindings)
                       run
-                      { root = Local lent; projections = [] }));
+                      { root = Local returned; projections = [] })
+            | (Read | Own), Lent_by_call _ -> None);
       bind_element;
       compute_changed_in =
         (fun frame ->

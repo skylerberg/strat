@@ -331,7 +331,11 @@ let () =
         "(fn yields ((yield: Int64)) -> Int64 (block yield))");
   Harness.test "lends own" (fun () ->
       Parse_support.expect_error "fn T.part(own self) lends own Part {}" ~code:Lends_own
-        ~at:"own Part" ~fixed:("own Part", "Part"));
+        ~at:"own Part" ~fixed:("own Part", "mut Part"));
+  Harness.test "lends without mut" (fun () ->
+      Parse_support.expect_error "fn T.part(self) lends Part {}" ~code:Lends_without_mut
+        ~at:"lends Part" ~fixed:("lends Part", "-> view Part")
+        ~alternatives:[ ("lends Part", "lends mut Part") ]);
   Harness.test "break outside a loop" (fun () ->
       Parse_support.expect_body_error "break" ~code:Misplaced_loop_exit ~at:"break");
   Harness.test "continue across a lambda" (fun () ->

@@ -185,7 +185,8 @@ type problem =
   | Self_outside_method
   | Self_not_first
   | Self_in_capability
-  | Lends_own of { removed : Source.span }
+  | Lends_own of { replaced : Source.span }
+  | Lends_without_mut of { lends : Source.span }
   | Repeated_uses
   | Repeated_decreases
   | Repeated_modifies

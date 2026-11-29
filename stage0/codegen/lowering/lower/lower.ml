@@ -58,7 +58,7 @@ let lower_source_code context ~path ~instantiation ~assumed : Emit_c.fragment =
   in
   let lending : Lowering.lending option =
     match (code.result, List.rev lending_locals) with
-    | Lends (_, ty), site :: record :: slot ->
+    | Lends ty, site :: record :: slot ->
         Some
           {
             slot = (match slot with [ slot ] -> Some (Lowered.make_local_place slot) | _ -> None);

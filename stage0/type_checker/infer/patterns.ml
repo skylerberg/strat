@@ -29,7 +29,7 @@ let read_variants context path arguments =
     (fun interface -> Types.instantiate_variants interface arguments)
 
 let read_constructor_fields context type_ constructor =
-  match (type_, constructor) with
+  match (Types.strip_view type_, constructor) with
   | Types.Named { path; arguments }, Variant name -> (
       match read_variants context path arguments with
       | Some variants -> (
@@ -53,7 +53,7 @@ let compute_arity context type_ constructor =
 
 let list_constructors context type_ : (constructor * Types.ty list) list option =
   let list_types = List.map (fun (field : Types.field) -> field.field_type) in
-  match type_ with
+  match Types.strip_view type_ with
   | Types.Named { path; arguments } -> (
       match Interface.Definition.find_type_interface context.lookups.interface path with
       | Some ({ shape = Sum _; _ } as interface) ->

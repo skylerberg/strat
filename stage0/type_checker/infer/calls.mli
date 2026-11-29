@@ -9,7 +9,12 @@ val check_function_value_call :
   Types.ty
 
 val check_argument :
-  State.state -> State.env -> Syntax.expression -> Types.parameter_info -> Language.Mode.t
+  ?infer_view:bool ->
+  State.state ->
+  State.env ->
+  Syntax.expression ->
+  Types.parameter_info ->
+  Language.Mode.t
 
 val check_arguments :
   State.state ->

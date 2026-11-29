@@ -2,6 +2,7 @@ type integer = Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
 
 type pointee =
   | Data of Ground.ty
+  | Const_data of Ground.ty
   | Block of Ground.ty * string
   | Code of Ground.function_type
   | Opaque
@@ -51,6 +52,7 @@ val system : env -> Libc.system
 val compute_shape : env -> Ground.ty -> shape
 val of_type : env -> Ground.ty -> t
 val has_zero_size : env -> Ground.ty -> bool
+val is_pointer_view : env -> Ground.ty -> bool
 val is_indirect : env -> Ground.ty -> string -> bool
 val lay_out_block : env -> Ground.ty -> string -> t
 val compute_scalar_size : scalar -> int

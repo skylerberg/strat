@@ -5,12 +5,30 @@ let rec check_expression (state : State.state) (env : State.env) ?expected
     | If _ | Match _ | Block _ | Parenthesized _ -> env
     | _ -> if env.binds_view then { env with binds_view = false } else env
   in
+  let env =
+    match value.kind with
+    | Member _ | Bracket _ | Parenthesized _ | Mode (Mut, _) -> env
+    | _ -> if env.mutates_place then { env with mutates_place = false } else env
+  in
   let type_ =
     if Hashtbl.mem state.lent_tails value.id then check_lent_part state env value
     else check_expression_kind state env ?expected value
   in
   State.record state value type_;
   State.note_compiled_expression state env value;
+  let type_ =
+    match (value.kind, Types.find_viewed (State.resolve state type_)) with
+    | Bracket (base, [ Item _ ]), Some viewed
+      when match state.tables.types.(base.id) with
+           | Some base_type ->
+               Option.is_some
+                 (Types.find_specification_sequence_element
+                    (Conversions.read_actual_head state base base_type))
+           | None -> false ->
+        Conversions.coerce state env value ~actual:type_ ~expected:viewed;
+        viewed
+    | _ -> type_
+  in
   match State.resolve state type_ with
   | Types.Variable index
     when env.specification
@@ -23,7 +41,7 @@ let rec check_expression (state : State.state) (env : State.env) ?expected
 and check_lent_part state env (value : Syntax.expression) : Types.ty =
   Hashtbl.remove state.lent_tails value.id;
   match env.output with
-  | Some (Lends (mode, part)) ->
+  | Some (Lends part) ->
       let inner =
         match value.kind with
         | Mode (mode, inner)
@@ -33,9 +51,10 @@ and check_lent_part state env (value : Syntax.expression) : Types.ty =
             inner
         | _ -> value
       in
-      Hashtbl.replace state.yielded inner.id (match mode with Mut -> Mut | Read | Own -> Read);
-      let actual = check_expression state env ~expected:part inner in
-      if inner != value then if mode = Mut then Modes.mutate state env ~by:Passed_mut inner;
+      Hashtbl.replace state.yielded inner.id Language.Mode.Mut;
+      let inner_env = { env with State.mutates_place = true } in
+      let actual = check_expression state inner_env ~expected:part inner in
+      if inner != value then Modes.mutate state env ~by:Passed_mut inner;
       Conversions.coerce state env inner ~actual ~expected:part;
       actual
   | _ -> check_expression_kind state env value
@@ -107,18 +126,23 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | Prefix (operator, inner) -> Operators.check_prefix state env ?expected value operator inner
   | Mode (mode, inner) ->
       State.note_mode_keyword state value mode inner;
-      (match Places.find_keyword_operation state.State.resolved state.State.tables inner with
+      let keyword_operation =
+        Places.find_keyword_operation state.State.resolved state.State.tables inner
+      in
+      (match keyword_operation with
       | Some (call_id, _) ->
           state.keyword_modes <-
             (call_id, match mode with Mut -> Language.Mode.Mut | Own -> Language.Mode.Own)
             :: state.keyword_modes
       | None -> ());
-      let type_ = check_expression state env ?expected inner in
-      if
-        mode = Mut
-        && Option.is_none
-             (Places.find_keyword_operation state.State.resolved state.State.tables inner)
-      then Modes.mutate state env ~by:Passed_mut inner;
+      let inner_env =
+        if mode = Mut && Option.is_none keyword_operation then
+          { env with State.mutates_place = true }
+        else env
+      in
+      let type_ = check_expression state inner_env ?expected inner in
+      if mode = Mut && Option.is_none keyword_operation then
+        Modes.mutate state env ~by:Passed_mut inner;
       type_
   | Binary { operator; left; right; _ } ->
       Operators.check_binary state env ?expected value operator left right
@@ -183,7 +207,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       State.reject_in_formula state env (Written value.id) Return_expression;
       (match (inner, env.output) with
       | Some inner, Some (Returns output) -> check state env inner output
-      | Some inner, Some (Lends (_, part)) ->
+      | Some inner, Some (Lends part) ->
           State.mark_lent_tails state inner;
           check state env inner part
       | None, Some (Returns output) ->
@@ -246,7 +270,7 @@ and is_field state env (inner : Syntax.expression) (member : Syntax.name) =
     | Some type_ -> type_
     | None -> check_expression state env inner
   in
-  match Conversions.read_actual_head state inner base_type with
+  match Types.strip_view (Conversions.read_actual_head state inner base_type) with
   | Types.Named { path; arguments } -> (
       match Members.find_fields state.lookups path arguments with
       | Some fields ->
@@ -286,18 +310,19 @@ and check_index state env ?expected:_ (value : Syntax.expression) (base : Syntax
           State.make_error_type state
             (Not_sliceable { at = Written value.id; base = State.make_shown state base_type }))
   | [ Item key ] -> (
+      let key_env = { env with State.mutates_place = false } in
       if Types.is_well_known String (Types.strip_view base_type) then begin
         State.make_error_type state (String_indexed { at = Written value.id })
       end
       else
         match (Types.find_sequence_element base_type, base_type) with
         | _, (Types.Error _ | Types.Hole) ->
-            ignore (check_expression state env key);
+            ignore (check_expression state key_env key);
             base_type
         | Some element, _ ->
             let uint64 = Types.make_builtin UInt64 in
-            let actual = check_expression state env ~expected:uint64 key in
-            Conversions.coerce state env ~argument:Read key ~actual ~expected:uint64;
+            let actual = check_expression state key_env ~expected:uint64 key in
+            Conversions.coerce state key_env ~argument:Read key ~actual ~expected:uint64;
             element
         | None, _ -> (
             let { Well_known.owner; _ } = Well_known.locate_method Index_at in
@@ -312,16 +337,33 @@ and check_index state env ?expected:_ (value : Syntax.expression) (base : Syntax
                 in
                 let key_type = resolve_associated Index_key
                 and output = resolve_associated Index_output in
-                let actual = check_expression state env ~expected:key_type key in
-                Conversions.coerce state env ~argument:Read key ~actual ~expected:key_type;
-                State.elaborate state value.id
-                  (Call
-                     (Tables.make_method_call ~lends:Read index_trait Index_at ~self_type:base_type
-                        ~result:output
-                        [ (base, Read); (key, Read) ]));
-                output
+                let actual = check_expression state key_env ~expected:key_type key in
+                Conversions.coerce state key_env ~argument:Read key ~actual ~expected:key_type;
+                let index_mut_at = Well_known.locate_method Index_mut_at in
+                let index_mut =
+                  Types.make_trait_reference ~arguments:[] (Well_known.make_path index_mut_at.owner)
+                in
+                if
+                  env.mutates_place
+                  && Option.is_some (State.find_evidence state base_type index_mut)
+                then begin
+                  State.elaborate state value.id
+                    (Call
+                       (Tables.make_method_call ~lends:true index_mut Index_mut_at
+                          ~self_type:base_type ~result:output
+                          [ (base, Mut); (key, Read) ]));
+                  output
+                end
+                else begin
+                  let result = Types.make_view output in
+                  State.elaborate state value.id
+                    (Call
+                       (Tables.make_method_call index_trait Index_at ~self_type:base_type ~result
+                          [ (base, Read); (key, Read) ]));
+                  result
+                end
             | None ->
-                ignore (check_expression state env key);
+                ignore (check_expression state key_env key);
                 State.make_error_type state
                   (Not_indexable { at = Written value.id; base = State.make_shown state base_type })
             ))

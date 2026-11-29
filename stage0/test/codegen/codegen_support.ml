@@ -300,6 +300,10 @@ let standard_context : Monomorphic.context =
       (fun path -> Interface.Definition.find_type_interface (Lazy.force standard_interface) path);
     normalize = Fun.id;
     normalize_capabilities = Fun.id;
+    is_plain =
+      (fun ty ->
+        Interface.Impls.is_plain (Lazy.force standard_interface)
+          ~list_bounds:Interface.Impls.list_no_bounds ty);
   }
 
 let make_standard_type module_ name ?(arguments = []) () =

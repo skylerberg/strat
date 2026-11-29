@@ -210,7 +210,6 @@ type t =
   | Restated_requires of { at : Core.origin; name : string; declared_by : Path.t }
   | Restated_decreases of { at : Core.origin; name : string; declared_by : Path.t }
   | Restated_modifies of { at : Core.origin; name : string; declared_by : Path.t }
-  | Not_viewable_type of { at : Core.origin; type_ : Types.ty }
   | Indexed_modified_part of { at : Core.origin }
   | Not_a_modified_part of { at : Core.origin }
   | Modified_non_parameter of { at : Core.origin; name : string }

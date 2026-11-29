@@ -84,10 +84,31 @@ let is_struct types (ty : Ground.ty) =
       match dataful.payload.form with Struct _ -> true | _ -> false)
   | Zero_size | Scalar _ | Tag_only _ -> false
 
+let rec erase_same_layout_views types (ty : Ground.ty) : Ground.ty =
+  match Ground.find_viewed ty with
+  | Some viewed when not (Memory_layout.is_pointer_view types.env ty) ->
+      erase_same_layout_views types viewed
+  | Some viewed -> Ground.make_view (erase_same_layout_views types viewed)
+  | None -> (
+      match ty with
+      | Named { path; arguments } ->
+          Named
+            {
+              path;
+              arguments =
+                List.map
+                  (function
+                    | Ground.Type argument -> Ground.Type (erase_same_layout_views types argument)
+                    | Value _ as value -> value)
+                  arguments;
+            }
+      | Function _ | Never -> ty)
+
 let rec render_value_type types (ty : Ground.ty) : C_text.t =
-  let ty = Ground.erase_views ty in
+  let ty = erase_same_layout_views types ty in
   match (compute_layout types ty).form with
   | Zero_size -> Text "void"
+  | Scalar (Pointer (Const_data _)) -> render_key types (Type ty)
   | Scalar scalar -> render_scalar_type types scalar
   | _ -> render_key types (Type ty)
 
@@ -101,6 +122,7 @@ and render_scalar_type types : Memory_layout.scalar -> C_text.t = function
 
 and render_pointee_type types : Memory_layout.pointee -> C_text.t = function
   | Data ty -> render_value_type types ty ++ Text " *"
+  | Const_data ty -> Text "const " ++ render_value_type types ty ++ Text " *"
   | Block (ty, variant) -> render_key types (Block (ty, variant)) ++ Text " *"
   | Code function_type -> render_key types (Code function_type)
   | Opaque -> Text "void *"
@@ -122,7 +144,7 @@ let render_member_type types : Memory_layout.member -> C_text.t = function
   | Raw scalar -> render_scalar_type types scalar
 
 let list_held_keys types : Memory_layout.member -> C_text.key list = function
-  | Typed ty when is_struct types ty -> [ Type (Ground.erase_views ty) ]
+  | Typed ty when is_struct types ty -> [ Type (erase_same_layout_views types ty) ]
   | Typed _ | Raw _ -> []
 
 let render_member ~indent c_type name = Text indent ++ c_type ++ Text (" " ^ name ^ ";\n")
@@ -179,7 +201,9 @@ and define_text types (key : C_text.key) =
               body =
                 render_member ~indent:"  " (render_value_type types element)
                   (Printf.sprintf "items[%d]" count);
-              holds = (if is_struct types element then [ Type element ] else []);
+              holds =
+                (if is_struct types element then [ Type (erase_same_layout_views types element) ]
+                 else []);
             }
       | Tagged { tag; variants; _ } ->
           let members, holds =
@@ -205,6 +229,7 @@ and define_text types (key : C_text.key) =
                 ++ Concat members ++ Text "  } payload;\n";
               holds = List.concat holds;
             }
+      | Scalar (Pointer (Const_data _) as scalar) -> Typedef (render_scalar_type types scalar)
       | Niche_encoded _ -> C_runtime.raise_bug "a niche-encoded payload is a struct or a pointer"
       | Zero_size | Scalar _ -> C_runtime.raise_bug "%s needs no definition" (Ground.to_string ty))
   | Block (ty, variant) -> (
@@ -251,7 +276,7 @@ and define_text types (key : C_text.key) =
               (fun (_, ty) ->
                 match ty with
                 | Lowered.Value ty when is_struct types ty ->
-                    [ C_text.Type (Ground.erase_views ty) ]
+                    [ C_text.Type (erase_same_layout_views types ty) ]
                 | _ -> [])
               fields;
         }

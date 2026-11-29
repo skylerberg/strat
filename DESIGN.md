@@ -393,16 +393,22 @@ invalidates the check of that body alone (*O(change)*). The cost is that no
 data structure holds a view after the function returns. Code that keeps a
 value takes it as `own` or copies it.
 
-**A returned view is assumed to view every read-only and view argument.** A
-signature therefore never says which argument the result views. Rust says
-which with a lifetime parameter. Truss's rule over-approximates: an argument
-that the result does not view stays immutable while the result is live. The
-rule excludes `Plain` arguments, such as indexes, so that case is rare.
+**A view is a mode of any type, written `view T`, not a separate type.**
+A second type would duplicate every collection and record method and force
+copies across APIs. With one type, ownership is stated only where it matters:
+fields, type arguments, return types, and stored parameters. `view String` and
+`view List[E]` keep their slice header layout (`(ptr, len, cap)`), preserving
+sub-slicing and `Array` coercion; non-recursive zero-size types and `Plain`
+types without `Array` pass by value; all other types (`Record`, `Sum`, `Array`,
+handles, and cyclic-through-`view` types) compile to a non-null `const T*`
+pointer, so `Option[view T]` uses the null niche and fits in one pointer.
 
-**A view is a mode of `List` and `String`, written `view T`, not a separate
-type.** A second type would duplicate every collection method and force
-copies across APIs. With one type, ownership of storage is stated only where
-it matters: fields, type arguments, return types, and stored parameters.
+**A returned view is assumed to view only parameters whose uninstantiated type
+can structurally reach a viewed type in the result.** A signature still never
+needs lifetime parameters. Type-directed reachability excludes `Plain`
+arguments without `Array` and unrelated parameters such as lookup keys
+(`Map[K, V].get(self, key: K) -> Option[view V]` borrows `self`, not `key`),
+eliminating spurious key borrows while staying strictly local and conservative.
 
 **Views are read-only; elements are mutated through a mutable range,** as in
 `sort(mut items[1..])`. Mutable access always names the underlying place so
@@ -425,8 +431,8 @@ and in `sort`.
 | Generic code that stores a value requires `Storable`. | A type parameter may stand for a view; the bound prevents generic code from letting a view escape. |
 | `mut` access is never stored. | It lasts for one call, loop iteration, or `provide mut` block, so ownership checks never track mutable references across statements. |
 | A range passes `mut` only to a parameter declared `modifies items[..]`. | A range has no capacity of its own, so `push` would overwrite adjacent elements. `modifies items[..]` guarantees unchanged length so one function serves both lists and ranges. |
-| Read-only arguments ignore `view` when matching parameter types. | A view shares the layout of its owned type and read-only parameters cannot mutate, drop, or store it, letting `view String` look up `Map[String, Int64]` without allocating. |
-| A `List` or `String` place at an undecided type parameter infers a view (e.g., `Some(names[0])`). | Moving the place is illegal; inferring a zero-cost tracked view avoids requiring `copy()` unless ownership is declared. |
+| Read-only arguments ignore `view` at the top level and inside slice-viewable containers. | Top-level `view T` matches a read-only `T` parameter with zero monomorphization, and `view String` / `view List[E]` share their owned element layout so `List[view String]` passes to `List[String]`. Nested pointer views (`List[view Entry]`) have a distinct element layout and do not coerce implicitly. |
+| A borrowed non-`Plain` place at an undecided type parameter infers a view (e.g., `Some(names[0])`). | Moving the place is illegal; inferring a zero-cost tracked view avoids requiring `copy()` unless ownership is declared. |
 | A parameter declared `T` is borrowed for the call; `view T` may be stored in the result. | Most functions only read arguments, so `T` promises nothing stays borrowed while `view T` alerts the caller's ownership check. |
 
 ### Lending methods
@@ -436,10 +442,10 @@ Rules: [Lending methods](SPECIFICATION.md#lending-methods),
 
 A method cannot return `mut` access to a part of `self`, because `mut`
 access is never stored, and `scores[i] += 1` needs that access. A lending
-method lends the part to the caller instead, for the rest of the caller's
-statement. Indexing a type other than a `List` or an `Array` is
-a lending method of the prelude trait `Index`, so a user's collection gets
-the syntax of a `List`.
+method (`lends mut T`) lends mutable access to the caller instead, for the
+rest of the caller's statement. Read-only access to parts (such as `Index.at`,
+`List.get`, and `Map.get`) returns `view` types rather than lending, so
+`lends` always requires `mut`.
 
 **No code of a lending method runs after the lend.** Swift's `_read` and
 `_modify` accessors also lend a part for one access, but they are
@@ -469,7 +475,8 @@ mutated. Such a type takes the new value in an ordinary method, as
 Rules: [Loops](SPECIFICATION.md#loops).
 
 A `for` loop over a collection visits it by position: the loop evaluates
-`count()` once, and each iteration is lent `element(position)`. The
+`count()` once, and each iteration reads `element(position)` (or lends
+`mut element(position)` for `IterableMut`). The
 alternative is a generator: a method that is suspended between
 iterations. A generator keeps its locals alive across the loop's body, and
 it needs rules for the code that runs when the loop exits early. That is
@@ -493,7 +500,7 @@ positions. [Cursors](#cursors) cover both cases.
 | Rule | Reason |
 |---|---|
 | `for` loops dispatch through `Iterable`, `IterableMut`, and `IntoCursor`, never by method name. | Trait bounds let generic code loop over type parameters, inherit `map`/`filter`/`fold`, and rely on the trait contracts. |
-| Lending elements to read and to mutate are separate traits, `Iterable` and `IterableMut`. | A packed collection such as `BitSet` has no place to lend `mut`. |
+| Reading elements (`Iterable`) and mutating them in place (`IterableMut`) are separate traits. | `Iterable.element` returns `Self.Element` (such as `view E` or `Bool`); `IterableMut` declares `type MutElement` and `lends mut Self.MutElement`, which packed collections such as `BitSet` cannot implement. |
 | Consuming a collection is a separate trait, `IntoCursor`, with `type Cursor: Cursor`. | Views such as `view List` or `Keys` are iterable without owning elements to yield, while `Heap` yields owned elements without positions. |
 
 ### Cursors

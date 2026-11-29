@@ -210,7 +210,7 @@ let visit_signature on_expression (signature : Syntax.signature) =
   List.iter (visit_generic_parameter on_expression) signature.generics;
   List.iter (visit_parameter on_expression) signature.parameters;
   (match signature.result with
-  | Some (Returns type_ | Lends (_, type_)) -> visit_type_expression on_expression type_
+  | Some (Returns type_ | Lends type_) -> visit_type_expression on_expression type_
   | None -> ());
   List.iter (visit_clause on_expression) signature.clauses
 
@@ -521,7 +521,7 @@ let walk_names ~on_name (definition : Syntax.definition) =
     List.iter walk_generic signature.generics;
     List.iter walk_parameter signature.parameters;
     (match signature.result with
-    | Some (Returns result | Lends (_, result)) -> walk_type result
+    | Some (Returns result | Lends result) -> walk_type result
     | None -> ());
     List.iter walk_clause signature.clauses
   in

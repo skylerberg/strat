@@ -27,7 +27,7 @@ type call = {
   arguments : argument list;
   omitted_defaults : string list;
   callee_result : Types.ty;
-  lends : Language.Mode.t option;
+  lends : bool;
 }
 
 type resolution =
@@ -51,7 +51,7 @@ let show_resolution = function
   | Specification_value -> "specification"
 
 type literal = Integer_value of Z.t | Float_value of float
-type element_access = Sequence_element | Lent_by_call of call
+type element_access = Sequence_element | Returned_by_call of call | Lent_by_call of call
 
 type loop =
   | Integer_range of { element : Types.ty; inclusive : bool }
@@ -85,6 +85,7 @@ type conversion =
   | From_never
   | Array_as_list
   | To_view
+  | From_view
   | Function_widening
   | To_integer
   | From_integer
@@ -147,8 +148,8 @@ let create size =
     elaborations = Array.make size None;
   }
 
-let make_method_call ?lends trait (method_ : Well_known.method_) ~self_type ~result arguments : call
-    =
+let make_method_call ?(lends = false) trait (method_ : Well_known.method_) ~self_type ~result
+    arguments : call =
   let { Well_known.name; receiver; _ } = Well_known.locate_method method_ in
   {
     callee =
@@ -218,6 +219,7 @@ let map ~map_type ~map_argument ~map_capabilities (tables : t) : t =
             element =
               (match element with
               | Sequence_element -> Sequence_element
+              | Returned_by_call element -> Returned_by_call (map_call element)
               | Lent_by_call element -> Lent_by_call (map_call element));
             lends;
           }
@@ -327,7 +329,8 @@ let list_arguments_at (tables : t) id =
   let list_loop = function
     | Integer_range { element; _ } -> [ Types.Type element ]
     | Elements { count; element = Sequence_element; _ } -> list_call count
-    | Elements { count; element = Lent_by_call element; _ } -> list_call count @ list_call element
+    | Elements { count; element = Returned_by_call element | Lent_by_call element; _ } ->
+        list_call count @ list_call element
     | Pulled { cursor; cursor_call; remaining; _ } ->
         (Types.Type cursor :: Option.fold ~none:[] ~some:list_call cursor_call)
         @ Option.fold ~none:[]

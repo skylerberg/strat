@@ -51,7 +51,15 @@ let find_projection_type env ~list_environment ty projection =
   let result =
     match (projection, ty) with
     | Deref, Pointer { target; _ } -> Some target
-    | Deref, Raw (Pointer (Data target) | Nullable_pointer (Data target)) -> Some (Value target)
+    | ( Deref,
+        Raw
+          ( Pointer (Data target | Const_data target)
+          | Nullable_pointer (Data target | Const_data target) ) ) ->
+        Some (Value target)
+    | Deref, Value ty -> (
+        match (Memory_layout.of_type env ty).form with
+        | Scalar (Pointer (Data target | Const_data target)) -> Some (Value target)
+        | _ -> raise_bug "a dereference of %s, which is not a pointer" (Ground.to_string ty))
     | Field name, Value record -> (
         let layout = Memory_layout.of_type env record in
         match layout.form with

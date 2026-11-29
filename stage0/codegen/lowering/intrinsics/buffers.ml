@@ -280,13 +280,14 @@ let lower (context : Context.t) (buffer : Intrinsic.buffer) =
         (Storage.build_borrowed
            (Storage.make_storage_type (read_element_type ()))
            ~buffer:first_element ~length:count)
-  | Storage_model | Array_model -> Context.raise_bug "a model, which exists only in specifications"
-
-let lower_lend (context : Context.t) (lend : Intrinsic.lend) : Lowered.place =
-  let read_place = Context.read_place context in
-  let read_operand = Context.read_operand context in
-  match lend with
   | Storage_at ->
       let sequence = read_place 0 in
-      Context.check_index context (read_operand 1) (Context.copy_length sequence);
-      Storage.index_element sequence (read_operand 1)
+      check_index (read_operand 1) (Context.copy_length sequence);
+      let element = read_element_type () in
+      let viewed = Ground.make_view element in
+      if not (Memory_layout.has_zero_size env viewed) then
+        let slot = Storage.index_element sequence (read_operand 1) in
+        if Memory_layout.is_pointer_view env viewed then
+          set (Use (Address { place = slot; writable = false }))
+        else set (Use (Copy slot))
+  | Storage_model | Array_model -> Context.raise_bug "a model, which exists only in specifications"

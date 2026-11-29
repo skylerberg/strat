@@ -68,6 +68,9 @@ let rec resolve unifier (type_ : Types.ty) =
       match Hashtbl.find_opt unifier.type_solutions index with
       | Some bound -> resolve unifier bound
       | None -> type_)
+  | Named { path; arguments = [ Type viewed ] } when Well_known.find_builtin_type path = Some View
+    ->
+      Types.make_view (resolve unifier viewed)
   | _ -> type_
 
 let rec read_root unifier index =
@@ -88,6 +91,9 @@ let rec resolve_value unifier (value : Types.value) =
 let rec zonk unifier (type_ : Types.ty) : Types.ty =
   let zonk = zonk unifier in
   match resolve unifier type_ with
+  | Named { path; arguments = [ Type viewed ] } when Well_known.find_builtin_type path = Some View
+    ->
+      Types.make_view (zonk viewed)
   | Named { path; arguments } ->
       Named { path; arguments = List.map (zonk_argument unifier) arguments }
   | Projection { base; trait; name } ->
@@ -224,19 +230,46 @@ let list_argument_unknowns unifier = function
       | Value_variable index -> [ Unknown_value index ]
       | _ -> [])
 
-let rec unify ?(modulo_views = false) unifier (left : Types.ty) (right : Types.ty) =
+type view_mode = Exact | Nested_slices | Top_level
+
+let rec unify_with ~view_mode unifier (left : Types.ty) (right : Types.ty) =
   unifier.refused_code_unknown <- None;
   let left = resolve unifier left and right = resolve unifier right in
   let is_known : Types.ty -> bool = function
     | Variable _ | Error _ | Hole -> false
     | Named _ | Parameter _ | Projection _ | Function _ | Never | Integer -> true
   in
-  let left, right, modulo_views =
+  let is_collapsed_scalar type_ =
+    is_known type_ && Option.is_none (Types.find_viewed (Types.make_view type_))
+  in
+  let is_collapsed_target type_ =
+    match type_ with
+    | Types.Variable index -> (
+        match find_domain unifier index with
+        | Some (_ :: _ as domain) ->
+            List.for_all (fun builtin -> is_collapsed_scalar (Types.make_builtin builtin)) domain
+        | Some [] | None -> false)
+    | _ -> is_collapsed_scalar type_
+  in
+  let can_strip viewed =
+    match view_mode with
+    | Top_level -> true
+    | Nested_slices -> Types.is_slice_viewable (resolve unifier viewed)
+    | Exact -> false
+  in
+  let inner_mode =
+    match view_mode with Top_level | Nested_slices -> Nested_slices | Exact -> Exact
+  in
+  let left, right, nested_mode =
     match (Types.find_viewed left, Types.find_viewed right) with
-    | Some left, Some right -> (resolve unifier left, resolve unifier right, true)
-    | Some viewed, None when modulo_views && is_known right -> (resolve unifier viewed, right, true)
-    | None, Some viewed when modulo_views && is_known left -> (left, resolve unifier viewed, true)
-    | _ -> (left, right, modulo_views)
+    | Some left, Some right -> (resolve unifier left, resolve unifier right, Nested_slices)
+    | Some viewed, None when is_collapsed_target right -> (resolve unifier viewed, right, inner_mode)
+    | None, Some viewed when is_collapsed_target left -> (left, resolve unifier viewed, inner_mode)
+    | Some viewed, None when is_known right && can_strip viewed ->
+        (resolve unifier viewed, right, Nested_slices)
+    | None, Some viewed when is_known left && can_strip viewed ->
+        (left, resolve unifier viewed, Nested_slices)
+    | _ -> (left, right, inner_mode)
   in
   match (left, right) with
   | Types.Variable index, ((Types.Error _ | Types.Hole) as unknown)
@@ -258,36 +291,43 @@ let rec unify ?(modulo_views = false) unifier (left : Types.ty) (right : Types.t
       && bind unifier index other
   | Named left, Named right ->
       Path.equal left.path right.path
-      && unify_arguments ~modulo_views unifier left.arguments right.arguments
+      && unify_arguments_with ~view_mode:nested_mode unifier left.arguments right.arguments
   | Parameter left, Parameter right -> left = right
   | Function left, Function right ->
       List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
       && List.length left.inputs = List.length right.inputs
       && List.for_all2
            (fun (left_mode, left) (right_mode, right) ->
-             left_mode = right_mode && unify unifier left right)
+             left_mode = right_mode && unify_with ~view_mode:Exact unifier left right)
            left.inputs right.inputs
-      && unify unifier left.output right.output
+      && unify_with ~view_mode:Exact unifier left.output right.output
       && unify_capabilities unifier left.uses right.uses
   | Projection left, Projection right ->
       left.name = right.name
       && Path.equal left.trait.trait right.trait.trait
-      && unify_arguments unifier left.trait.trait_arguments right.trait.trait_arguments
-      && unify unifier left.base right.base
+      && unify_arguments_with ~view_mode:Exact unifier left.trait.trait_arguments
+           right.trait.trait_arguments
+      && unify_with ~view_mode:Exact unifier left.base right.base
   | Never, Never | Integer, Integer -> true
   | _ -> false
 
-and unify_arguments ?(modulo_views = false) unifier left right =
+and unify_arguments_with ~view_mode unifier left right =
   unifier.refused_code_unknown <- None;
   List.length left = List.length right
   && List.for_all2
        (fun left right ->
          match (left, right) with
-         | Types.Type left, Types.Type right -> unify ~modulo_views unifier left right
+         | Types.Type left, Types.Type right -> unify_with ~view_mode unifier left right
          | Types.Value left, Types.Value right -> unify_value unifier left right
          | Types.Type (Types.Error _), _ | _, Types.Type (Types.Error _) -> true
          | _ -> false)
        left right
+
+and unify ?(modulo_views = false) unifier left right =
+  unify_with ~view_mode:(if modulo_views then Top_level else Exact) unifier left right
+
+and unify_arguments ?(modulo_views = false) unifier left right =
+  unify_arguments_with ~view_mode:(if modulo_views then Nested_slices else Exact) unifier left right
 
 and unify_value unifier left right =
   let bind_value index value =

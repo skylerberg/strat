@@ -32,7 +32,7 @@ and function_type = {
   costs : cost list;
 }
 
-and result = Returns of ty | Lends of Language.Mode.t * ty
+and result = Returns of ty | Lends of ty
 
 and capability =
   | Built_in of Language.Builtin_capability.t
@@ -80,7 +80,7 @@ val find_viewed : ty -> ty option
 val strip_view : ty -> ty
 val is_view : ty -> bool
 val make_view : ty -> ty
-val is_viewable : ty -> bool
+val is_slice_viewable : ty -> bool
 val erase_views : ty -> ty
 val erase_argument_views : argument -> argument
 val erase_trait_views : trait_reference -> trait_reference
@@ -165,7 +165,7 @@ type evidence =
 
 val substitute_evidence : substitution -> evidence -> evidence
 val extract_result_type : result -> ty
-val find_lent_mode : result -> Language.Mode.t option
+val is_lending : result -> bool
 val map_argument : (ty -> ty) -> argument -> argument
 val map_trait : (ty -> ty) -> trait_reference -> trait_reference
 

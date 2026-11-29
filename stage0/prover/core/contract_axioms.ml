@@ -239,6 +239,16 @@ let find_smaller_than_entry (frame : State.frame) (callee_clauses : State.clause
   | Some through_recursion, Some through_laws -> Some (Logic.( &&& ) through_recursion through_laws)
   | None, _ | _, None -> None
 
+let has_application_of symbol =
+  Logic.exists_subterm (function Logic.Apply (applied, _) -> applied = symbol | _ -> false)
+
+let find_definition (application : application) (term : Logic.term) =
+  let defines body = not (has_application_of application.symbol body) in
+  match term with
+  | Operation (Equal, [ left; right ]) when left = application.term && defines right -> Some right
+  | Operation (Equal, [ left; right ]) when right = application.term && defines left -> Some left
+  | _ -> None
+
 let state_with_trigger (outer : State.frame) (application : application) (contract : State.contract)
     ~substitution_of ~result_type ~group_member ~is_triggered =
   let symbol = application.symbol and sorts = application.sorts in
@@ -398,26 +408,16 @@ let state_with_trigger (outer : State.frame) (application : application) (contra
                                readable_clauses)) ))))
 
 let state outer (application : application) (contract : State.contract) ~substitution_of
-    ~result_type ~group_member ~is_on_bound_values =
+    ~result_type ~group_member ~is_on_bound_values ?(is_triggered = true) () =
   let add =
     state_with_trigger outer application contract ~substitution_of ~result_type ~group_member
   in
   if not application.is_limited then
-    if contract.result_kind = `Returns && not (Types.equal result_type Types.unit) then
-      add ~is_triggered:true
+    if is_triggered && contract.result_kind = `Returns && not (Types.equal result_type Types.unit)
+    then add ~is_triggered:true
     else if is_on_bound_values then add ~is_triggered:false
 
 let states (query : Query.t) (application : application) (clauses : State.clauses)
     (clause : Mir.formula) =
   Axiom_clause_table.mem (read_state query).axiom_clauses
     (application.symbol, clauses.callee.key, clauses.callee.definition, clause.origin)
-
-let has_application_of symbol =
-  Logic.exists_subterm (function Logic.Apply (applied, _) -> applied = symbol | _ -> false)
-
-let find_definition (application : application) (term : Logic.term) =
-  let defines body = not (has_application_of application.symbol body) in
-  match term with
-  | Operation (Equal, [ left; right ]) when left = application.term && defines right -> Some right
-  | Operation (Equal, [ left; right ]) when right = application.term && defines left -> Some left
-  | _ -> None

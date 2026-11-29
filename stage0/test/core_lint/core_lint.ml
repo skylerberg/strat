@@ -146,7 +146,9 @@ let check_call_types context (node : Core.expression) (call : Core.call) =
             let found = read_operand_type argument.value in
             let expected, found =
               match argument.mode with
-              | Read -> (Types.erase_views expected, Types.erase_views found)
+              | Read ->
+                  ( Types.erase_views (normalize_type context expected),
+                    Types.erase_views (normalize_type context found) )
               | Mut | Own -> (expected, found)
             in
             if not (fits context ~expected ~found) then
@@ -154,7 +156,7 @@ let check_call_types context (node : Core.expression) (call : Core.call) =
                 "argument %d of a call of `%s` has the type `%s`, and its parameter `%s`" position
                 callee (Types.show found) (Types.show expected))
           (List.combine parameters call.arguments);
-      let result = match output with Returns result | Lends (_, result) -> Some result in
+      let result = match output with Returns result | Lends result -> Some result in
       Option.iter
         (fun result ->
           if
@@ -577,7 +579,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
               (Types.show used) (Types.show bound)
         | _ -> ())
     | Constant { type_ = constant; _ } -> check_type "a constant" constant
-    | Lent { kind = Call { lends = Some _; _ }; _ } | Temporary _ -> ()
+    | Lent { kind = Call { lends = true; _ }; _ } | Temporary _ -> ()
     | Lent _ -> report "a `Lent` place is not a call of a lending method"
     | Field { base; type_ = field; _ } ->
         check_type "a field" field;
@@ -599,18 +601,16 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
     | Constant { path; _ } -> report "%s mutates the constant `%s`" subject (Path.show path)
     | Field { base; _ } | Element { base; _ } | Range { base; _ } ->
         check_mutable_place subject base
-    | Lent { kind = Call { lends = Some Mut; _ }; _ } -> ()
-    | Lent _ -> report "%s mutates a place that is lent read-only" subject
+    | Lent { kind = Call { lends = true; _ }; _ } -> ()
+    | Lent _ -> report "%s mutates a place that is not lent `mut`" subject
   in
   let yielded = Hashtbl.create 8 in
-  let rec check_yielded_operand (mode : Language.Mode.t) (part : Core.operand) =
+  let rec check_yielded_operand (part : Core.operand) =
     match part with
-    | Place core_place ->
-        if mode = Mut then check_mutable_place "a `Yield` with the mode `mut`" core_place
-        else check_place core_place
+    | Place core_place -> check_mutable_place "a `Yield`" core_place
     | Value ({ kind = Construct { fields; _ }; _ } as node) ->
         Hashtbl.replace yielded node.id ();
-        List.iter (fun (_, field) -> check_yielded_operand mode field) fields
+        List.iter (fun (_, field) -> check_yielded_operand field) fields
     | Value _ -> ()
   in
   Core_walk.walk_definition
@@ -619,9 +619,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
          Core_walk.ignore_all with
          statement =
            (fun (node : Core.statement) ->
-             match node.kind with
-             | Yield { mode; part } -> check_yielded_operand mode part
-             | _ -> ());
+             match node.kind with Yield { part } -> check_yielded_operand part | _ -> ());
        })
     form.definition;
   let rec list_bindings (pattern : Core.pattern) : (Core.local * Types.ty * Language.Mode.t) list =
@@ -632,12 +630,26 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
     | Alternatives (first :: _) -> list_bindings first
     | Alternatives [] | Wildcard | Literal _ | Range _ | Equal_to _ -> []
   in
+  let rec list_owned_bindings ~under_view (pattern : Core.pattern) :
+      (Core.local * Types.ty * Language.Mode.t) list =
+    let under_view = under_view || Types.is_view pattern.type_ in
+    match pattern.kind with
+    | Bind { local; mode; _ } -> if under_view then [] else [ (local, pattern.type_, mode) ]
+    | Variant { fields; _ } | Record fields ->
+        List.concat_map (fun (_, inner) -> list_owned_bindings ~under_view inner) fields
+    | Alternatives (first :: _) -> list_owned_bindings ~under_view first
+    | Alternatives [] | Wildcard | Literal _ | Range _ | Equal_to _ -> []
+  in
   let check_binds_own subject (value : Core.operand) (pattern : Core.pattern) =
     check_operand value;
     match value with
-    | Value _ ->
-        if List.exists (fun (_, _, mode) -> mode <> Language.Mode.Own) (list_bindings pattern) then
-          report "%s on a value binds a name that is not `own`" subject
+    | Value value ->
+        let under_view = Types.is_view value.type_ in
+        if
+          List.exists
+            (fun (_, _, mode) -> mode <> Language.Mode.Own)
+            (list_owned_bindings ~under_view pattern)
+        then report "%s on a value binds a name that is not `own`" subject
     | Place _ -> ()
   in
   Core_walk.walk_definition
@@ -741,9 +753,13 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
                    | _ -> report "the position of an `Elements` loop is not a `Bind`"
                  in
                  match element with
-                 | Lent { kind = Call { lends = Some mode; _ }; _ } when mode = lends -> ()
-                 | Element { index = { kind = Use (Local { local; _ }); _ }; _ }
+                 | Place_element (Lent { kind = Call { lends = true; _ }; _ }) when lends = Mut ->
+                     ()
+                 | Place_element (Element { index = { kind = Use (Local { local; _ }); _ }; _ })
                    when Some local = position ->
+                     ()
+                 | Call_element { call = { kind = Call { lends = false; _ }; _ }; _ }
+                   when lends = Read ->
                      ()
                  | _ ->
                      report

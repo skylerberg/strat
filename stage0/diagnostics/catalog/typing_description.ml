@@ -541,13 +541,6 @@ let describe : Typing.t -> Nodes.description = function
               "`%s` restates `%s.%s`, so it adds only `ensures` and `cost` clauses. The parts that \
                its implementations change are those that `%s.%s` names."
               name (Path.show declared_by) name (Path.show declared_by) name))
-  | Not_viewable_type { at = origin; type_ } ->
-      make Not_viewable (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`view` applies to a `String` and to a `List`, and this type is `%s`. A value of \
-               another type is viewed by a read-only parameter, a `let`, or a lending method."
-              (Types.show type_)))
   | Indexed_modified_part { at = origin } ->
       make Not_a_field_path (Build.at origin)
         (say

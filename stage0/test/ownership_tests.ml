@@ -204,35 +204,15 @@ let () =
   let make_lending_source name signature body =
     shelf ^ "fn Shelf." ^ name ^ signature ^ " {\n" ^ body ^ "}\n"
   in
-  Harness.test "a lent constructor lends a place without a mode keyword" (fun () ->
+  Harness.test "a view-returning method can return an option of a view" (fun () ->
       expect_fine
-        (make_lending_source "get" "(self, index: UInt64) lends Option[String]"
+        (make_lending_source "get" "(self, index: UInt64) -> Option[view String]"
            "  if index < self.books.length() {\n\
            \    Some(self.books[index])\n\
            \  } else {\n\
            \    None\n\
            \  }\n"
         ^ Fixtures.Ownership.shelf_title_matched));
-  Harness.test "a constructor nested in a lent constructor lends places too" (fun () ->
-      expect_fine
-        (make_lending_source "first" "(self) lends Option[First]"
-           "  Some(First(title: self.books[0], rest: self.books[1..]))\n"));
-  Harness.test "a lent constructor that lends no place owns its fields" (fun () ->
-      expect_fine
-        (make_lending_source "copied" "(self) lends Tagged"
-           "  Tagged(tag: \"new\".copy(), book: self.books[0].copy())\n"));
-  Harness.test "a `Plain` place in a lent constructor is copied, so it lends nothing" (fun () ->
-      expect_fine
-        (make_lending_source "numbered" "(self, index: UInt64) lends Numbered"
-           "  Numbered(index: index, title: self.books[index].copy())\n"));
-  Harness.test "a local is a place that a lent constructor lends" (fun () ->
-      expect_fine
-        (make_lending_source "tagged" "(self) lends Tagged"
-           "  let tag = \"new\".copy()\n  Tagged(tag: tag, book: self.books[0])\n"));
-  Harness.test "a lent constructor that lends a place owns a value that the method made" (fun () ->
-      expect_fine
-        (make_lending_source "tagged" "(self) lends Tagged"
-           "  Tagged(tag: \"new\".copy(), book: self.books[0])\n"));
   Harness.test "a place lent `mut` inside a variant is rejected" (fun () ->
       expect_one_diagnostic
         (make_lending_source "first" "(mut self) lends mut Option[String]"
@@ -257,27 +237,25 @@ let () =
         "ownership.needs_lent_mut"
         ~fixed:("title: self.books[0]", "title: mut self.books[0]")
         ~alternatives:[ ("title: self.books[0]", "title: self.books[0].copy()") ]);
-  Harness.test "a place in a constructor lent read-only takes no `mut` keyword" (fun () ->
-      expect_one_diagnostic
-        (make_lending_source "numbered" "(self) lends Numbered"
-           "  Numbered(index: 0, title: mut self.books[0])\n")
-        "types.redundant_mode"
-        ~fixed:("mut self.books[0]", "self.books[0]"));
   Harness.test "a lending method cannot lend a part of a local it owns" (fun () ->
       expect_one_diagnostic ~says:"a part of `sorted`"
-        (make_lending_source "first_sorted" "(self) lends String"
-           "  var sorted = self.books.copy()\n  mut sorted.sort()\n  sorted[0]\n")
+        (make_lending_source "first_sorted" "(mut self) lends mut String"
+           "  var sorted = self.books.copy()\n  mut sorted.sort()\n  mut sorted[0]\n")
         "ownership.view_escapes");
-  Harness.test "a lending method cannot lend a part of a temporary" (fun () ->
-      expect_one_diagnostic ~says:"of a temporary"
-        (make_lending_source "first_copied" "(self) lends String" "  self.books.copy()[0]\n")
+  Harness.test "a view-returning method cannot return a view of a local or temporary" (fun () ->
+      expect_one_diagnostic ~says:"`sorted`"
+        (make_lending_source "first_sorted" "(self) -> view String"
+           "  var sorted = self.books.copy()\n  mut sorted.sort()\n  sorted[0]\n")
+        "ownership.view_escapes";
+      expect_one_diagnostic ~says:"a temporary"
+        (make_lending_source "first_copied" "(self) -> view String" "  self.books.copy()[0]\n")
         "ownership.view_escapes");
   Harness.test "a lending method cannot lend a field of a local it owns inside a constructor"
     (fun () ->
       expect_one_diagnostic ~says:"a part of `both`"
-        (make_lending_source "tagged" "(self) lends Tagged"
-           "  let both = Tagged(tag: \"new\".copy(), book: \"old\".copy())\n\
-           \  Tagged(tag: both.tag, book: self.books[0])\n")
+        (make_lending_source "tagged" "(mut self) lends mut Tagged"
+           "  var both = Tagged(tag: \"new\".copy(), book: \"old\".copy())\n\
+           \  Tagged(tag: mut both.tag, book: mut self.books[0])\n")
         "ownership.view_escapes");
   Harness.test
     "a view of a borrowed parameter stored in a `mut` parameter escapes, with a fix that declares \
@@ -291,103 +269,92 @@ let () =
           "Declare `items` as a view, as in `items: view List[Int64]`, so that each caller keeps \
            its argument borrowed."
         ~fixed:("items: List[Int64]", "items: view List[Int64]"));
-  List.iter
-    (fun (subject, parameter, stored) ->
-      Harness.test
-        (Printf.sprintf "a view of %s stored in a `mut` parameter escapes, with no fix" subject)
-        (fun () ->
-          let text =
-            "type Bag(items: List[Int64])\n\
-             type Held(viewed: view List[Int64])\n\
-             fn keep(held: mut Held, " ^ parameter ^ ") {\n  held.viewed = " ^ stored ^ "\n}\n"
-          in
-          let root = List.hd (String.split_on_char '.' stored) in
-          expect_one_diagnostic text "ownership.view_escapes"
-            ~says:
-              (Printf.sprintf
-                 "Take the stored part of `%s` as a view, such as a `view List` or a `view \
-                  String`, so that each caller keeps its argument borrowed."
-                 root)))
-    [
-      ("a part of a borrowed parameter", "bag: Bag", "bag.items");
-      ("a `mut` parameter", "items: mut List[Int64]", "items");
-    ];
-  Harness.test "a lending method can lend the whole of a local it owns" (fun () ->
-      expect_fine
-        (make_lending_source "first_sorted" "(self) lends List[String]"
-           "  var sorted = self.books.copy()\n  mut sorted.sort()\n  sorted\n"));
-  Harness.test "a lending method can lend a `Plain` part of a local it owns, which is a copy"
+  Harness.test
+    "a view of a part of a borrowed parameter stored in a `mut` parameter escapes, with a fix that \
+     declares it `view`" (fun () ->
+      let text =
+        "type Bag(items: List[Int64])\n\
+         type Held(viewed: view List[Int64])\n\
+         fn keep(held: mut Held, bag: Bag) {\n\
+        \  held.viewed = bag.items\n\
+         }\n"
+      in
+      expect_one_diagnostic text "ownership.view_escapes"
+        ~says:
+          "Declare `bag` as a view, as in `bag: view Bag`, so that each caller keeps its argument \
+           borrowed."
+        ~fixed:("bag: Bag", "bag: view Bag"));
+  Harness.test "a view of a `mut` parameter stored in a `mut` parameter escapes, with no fix"
     (fun () ->
-      expect_fine
-        (make_lending_source "longest" "(self) lends UInt64"
-           "  var lengths: List[UInt64] = []\n\
-           \  for book in self.books {\n\
-           \    mut lengths.push(book.length())\n\
-           \  }\n\
-           \  mut lengths.sort()\n\
-           \  lengths[0]\n"));
+      let text =
+        "type Held(viewed: view List[Int64])\n\
+         fn keep(held: mut Held, items: mut List[Int64]) {\n\
+        \  held.viewed = items\n\
+         }\n"
+      in
+      expect_one_diagnostic text "ownership.view_escapes"
+        ~says:
+          "Take the stored part of `items` as a view, such as a `view List` or a `view String`, so \
+           that each caller keeps its argument borrowed.");
   (let catalog = "type Catalog(titles: Map[String, String])\n\n" in
    let make_lending_source name signature body =
      catalog ^ "fn Catalog." ^ name ^ signature ^ " {\n" ^ body ^ "}\n"
    in
-   Harness.test "a lending method forwards a part that a key it owns selects" (fun () ->
+   Harness.test "a view-returning method forwards a part that a key it owns selects" (fun () ->
        expect_fine
-         (make_lending_source "title" "(self, prefix: String) lends String"
+         (make_lending_source "title" "(self, prefix: String) -> view String"
             "  let key = prefix.copy()\n  self.titles[key]\n"));
-   Harness.test "a lending method forwards a part inside a constructor" (fun () ->
+   Harness.test "a view-returning method forwards a part inside an Option" (fun () ->
        expect_fine
-         (make_lending_source "find" "(self, prefix: String) lends Option[String]"
+         (make_lending_source "find" "(self, prefix: String) -> Option[view String]"
             "  let key = prefix.copy()\n\
             \  if self.titles.contains(key) {\n\
             \    Some(self.titles[key])\n\
             \  } else {\n\
             \    None\n\
             \  }\n"));
-   Harness.test "a lending method cannot forward a part of a map it owns" (fun () ->
+   Harness.test "a view-returning method cannot forward a part of a map it owns" (fun () ->
        expect_one_diagnostic ~says:"a view of `copied`"
-         (make_lending_source "title" "(self, key: String) lends String"
+         (make_lending_source "title" "(self, key: String) -> view String"
             "  let copied = self.titles.copy()\n  copied[key]\n")
          "ownership.view_escapes");
-   Harness.test "a lending method cannot forward a part of a map it owns inside a constructor"
+   Harness.test "a view-returning method cannot forward a part of a map it owns inside an Option"
      (fun () ->
        expect_one_diagnostic ~says:"a view of `copied`"
-         (make_lending_source "find" "(self, key: String) lends Option[String]"
+         (make_lending_source "find" "(self, key: String) -> Option[view String]"
             "  let copied = self.titles.copy()\n  Some(copied[key])\n")
          "ownership.view_escapes");
    Harness.test "a lending method cannot lend a part of a parameter that is not its first"
      (fun () ->
        expect_one_diagnostic ~says:"a part of `other`"
-         (make_lending_source "first_of" "(self, other: List[String]) lends String" "  other[0]\n")
+         (make_lending_source "first_of" "(mut self, other: mut List[String]) lends mut String"
+            "  mut other[0]\n")
          "ownership.lends_other_parameter");
    Harness.test "a lending method cannot forward a part of a map that is not its first parameter"
      (fun () ->
        expect_one_diagnostic ~says:"a part of `other`"
          (make_lending_source "title_in"
-            "(self, other: Map[String, String], key: String) lends String" "  other[key]\n")
-         "ownership.lends_other_parameter");
-   Harness.test "a lending method can lend a `Plain` part of a parameter that is not its first"
-     (fun () ->
-       expect_fine
-         (make_lending_source "count_of" "(self, other: List[UInt64]) lends UInt64" "  other[0]\n")));
+            "(mut self, other: mut Map[String, String], key: String) lends mut String"
+            "  mut other[key]\n")
+         "ownership.lends_other_parameter"));
   (let shelves = "type Shelves(titles: Map[String, List[String]])\n\n" in
    let make_lending_source name signature body =
      shelves ^ "fn Shelves." ^ name ^ signature ^ " {\n" ^ body ^ "}\n"
    in
-   Harness.test "a lending method forwards an element of a list that a lending call lent" (fun () ->
+   Harness.test "a view-returning method forwards an element of a viewed list" (fun () ->
        expect_fine
-         (make_lending_source "first" "(self, shelf: String) lends String"
+         (make_lending_source "first" "(self, shelf: String) -> view String"
             "  self.titles[shelf][0]\n"));
-   Harness.test "a lending method cannot forward an element of a list in a map it owns" (fun () ->
+   Harness.test "a view-returning method cannot forward an element of a list in a map it owns"
+     (fun () ->
        expect_one_diagnostic ~says:"a view of `copied`"
-         (make_lending_source "first" "(self, shelf: String) lends String"
+         (make_lending_source "first" "(self, shelf: String) -> view String"
             "  let copied = self.titles.copy()\n  copied[shelf][0]\n")
          "ownership.view_escapes");
-   Harness.test "an element of a list that a lending call lent is not bound with `let`" (fun () ->
-       expect_one_diagnostic
+   Harness.test "an element of a viewed list can be bound with `let`" (fun () ->
+       expect_fine
          (make_lending_source "first_length" "(self, shelf: String) -> UInt64"
-            "  let first = self.titles[shelf][0]\n  first.length()\n")
-         "ownership.lent_part_escapes"
-         ~fixed:("self.titles[shelf][0]", "self.titles[shelf][0].copy()")));
+            "  let first = self.titles[shelf][0]\n  first.length()\n")));
   Harness.test "a lent constructor is not lent one place `mut` twice" (fun () ->
       expect_one_diagnostic
         (make_lending_source "both" "(mut self) lends mut Both"
@@ -1221,22 +1188,16 @@ let () =
       expect_fine Fixtures.Ownership.else_block_mutating_the_lender);
   Harness.test "a lambda's parameter in the condition does not alias the lent part" (fun () ->
       expect_fine Fixtures.Ownership.then_block_mutating_the_lender_after_a_lambda_in_the_condition);
-  Harness.test
-    "the then-block cannot mutate the lender while a name the condition binds aliases the lent part"
+  Harness.test "the then-block cannot mutate the lender while a name the condition binds views it"
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.then_block_mutating_the_lender
         "ownership.mutated_while_viewed"
-        ~says:
-          "`names` cannot be passed `mut` while it is lent to a lending call until `name` goes out \
-           of scope.");
-  Harness.test
-    "a `while` body cannot mutate the lender while a name the condition binds aliases the lent part"
+        ~says:"`names` cannot be passed `mut` while `name`, which views it, is still live.");
+  Harness.test "a `while` body cannot mutate the lender while a name the condition binds views it"
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.while_body_mutating_the_lender
         "ownership.mutated_while_viewed"
-        ~says:
-          "`names` cannot be passed `mut` while it is lent to a lending call until `name` goes out \
-           of scope.");
+        ~says:"`names` cannot be passed `mut` while `name`, which views it, is still live.");
   Harness.test
     "a name an `if` condition binds may alias the lent part when the `if` is the function's result"
     (fun () -> expect_fine Fixtures.Ownership.if_as_the_result_aliasing_the_lent_part);
@@ -1254,29 +1215,23 @@ let () =
       expect_fine Fixtures.Ownership.arm_mutating_the_lender_when_it_binds_only_copies);
   Harness.test "a `match` arm that binds no name may mutate the lender" (fun () ->
       expect_fine Fixtures.Ownership.arm_binding_nothing_mutating_the_lender);
-  Harness.test "a `match` arm cannot mutate the lender while a name it binds aliases the lent part"
-    (fun () ->
+  Harness.test "a `match` arm cannot mutate the lender while a name it binds views it" (fun () ->
       expect_one_diagnostic
         Fixtures.Ownership.arm_mutating_the_lender_while_a_name_aliases_the_lent_part
         "ownership.mutated_while_viewed"
-        ~says:
-          "`names` cannot be passed `mut` while it is lent to a lending call until `name` goes out \
-           of scope.");
+        ~says:"`names` cannot be passed `mut` while `name`, which views it, is still live.");
   Harness.test "an arm may mutate the lender when its guard binds only copies" (fun () ->
       expect_fine Fixtures.Ownership.arm_mutating_the_lender_when_its_guard_binds_only_copies);
   Harness.test "the arm after a failed guard may mutate the guard's lender" (fun () ->
       expect_fine Fixtures.Ownership.arm_after_a_failed_guard_mutating_the_guards_lender);
   Harness.test "a name that a guard binds may alias the lent part until the arm ends" (fun () ->
       expect_fine Fixtures.Ownership.guard_binding_a_name_that_aliases_the_lent_part);
-  Harness.test "an arm cannot mutate the lender while a name its guard binds aliases the lent part"
-    (fun () ->
+  Harness.test "an arm cannot mutate the lender while a name its guard binds views it" (fun () ->
       expect_one_diagnostic
         Fixtures.Ownership
         .arm_mutating_the_lender_while_a_name_its_guard_binds_aliases_the_lent_part
         "ownership.mutated_while_viewed"
-        ~says:
-          "`names` cannot be passed `mut` while it is lent to a lending call until `name` goes out \
-           of scope.")
+        ~says:"`names` cannot be passed `mut` while `name`, which views it, is still live.")
 
 let () =
   List.iter
@@ -1379,50 +1334,47 @@ let () =
     (fun () -> expect_fine (grid ^ Fixtures.Ownership.grid_cell_visited_through_mut));
   Harness.test "a part lent `mut` is assigned to" (fun () ->
       expect_fine (grid ^ Fixtures.Ownership.grid_cell_name_assigned_through_mut));
-  Harness.test "a part lent read-only is not assigned to" (fun () ->
+  Harness.test "a viewed part is not assigned to" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.grid_cell_name_assigned)
-        "types.not_assignable"
-        ~fixed:("grid.cell(0).name = \"new\"", "mut grid.cell(0).name = \"new\""));
-  Harness.test "a part lent read-only is not passed `mut`" (fun () ->
-      expect_one_diagnostic (grid ^ Fixtures.Ownership.grid_cell_passed_as_mut) "types.wrong_mode");
-  Harness.test "a lent part cannot be moved" (fun () ->
+        "types.not_assignable");
+  Harness.test "a viewed part is not passed `mut`" (fun () ->
+      expect_one_diagnostic
+        (grid ^ Fixtures.Ownership.grid_cell_passed_as_mut)
+        "types.wrong_mode"
+        ~says:"This is a view, and a view is read-only, so it cannot be passed `mut`.");
+  Harness.test "a viewed part cannot be moved as owned, with a fix" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.grid_cell_moved)
-        "ownership.not_owned"
+        "types.mismatch"
         ~fixed:("take(grid.cell(0))", "take(grid.cell(0).copy())"));
-  Harness.test "a lent part cannot be the receiver of a method that takes `own self`, with a fix"
-    (fun () ->
+  Harness.test "a viewed part cannot be the receiver of a method that takes `own self`" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.lent_receiver_moved)
-        "ownership.not_owned"
-        ~fixed:("grid.cell(0).into_name()", "grid.cell(0).copy().into_name()"));
-  Harness.test "a lent part cannot be returned" (fun () ->
+        "types.wrong_receiver" ~says:"Copy the view with `copy()` to own a value.");
+  Harness.test "a viewed part cannot be returned as owned, with a fix" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.grid_cell_returned)
-        "ownership.not_owned"
+        "types.mismatch"
         ~fixed:("grid.cell(0)", "grid.cell(0).copy()"));
-  Harness.test "a `let` cannot bind a lent part, with a fix that copies the scrutinee" (fun () ->
-      expect_one_diagnostic
-        (grid ^ Fixtures.Ownership.let_of_a_grid_cell)
-        "ownership.lent_part_escapes" ~at:("held", 1)
-        ~fixed:("let held = grid.cell(0)", "let held = grid.cell(0).copy()"));
-  Harness.test "a `let` cannot bind a field of a lent part, with a fix that copies the scrutinee"
+  Harness.test "a `let` can bind a viewed part, its field, and a pattern over view Option[T]"
     (fun () ->
+      expect_fine (grid ^ Fixtures.Ownership.let_of_a_grid_cell);
+      expect_fine (grid ^ Fixtures.Ownership.let_of_a_grid_cell_name);
+      expect_fine Fixtures.Ownership.let_else_of_a_lent_option);
+  Harness.test "a `let` cannot bind a part lent `mut`, with a fix that copies it" (fun () ->
       expect_one_diagnostic
-        (grid ^ Fixtures.Ownership.let_of_a_grid_cell_name)
-        "ownership.lent_part_escapes" ~at:("name = grid", 1)
-        ~fixed:("let name = grid.cell(0).name", "let name = grid.cell(0).name.copy()"));
-  Harness.test
-    "a `let` pattern cannot bind a part of a lent part, with a fix that copies the scrutinee"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.let_else_of_a_lent_option
-        "ownership.lent_part_escapes" ~at:("title) =", 1)
-        ~fixed:
-          ("let Some(title) = shelf.title() else {", "let Some(title) = shelf.title().copy() else {"));
-  Harness.test "a `let` copies a `Plain` lent part" (fun () ->
+        (grid
+       ^ "fn look(cell: Cell) {}\n\
+          fn f(grid: mut Grid) {\n\
+         \  let held = mut grid.cell(0)\n\
+         \  look(held)\n\
+          }\n")
+        "ownership.lent_part_escapes"
+        ~fixed:("let held = mut grid.cell(0)", "let held = mut grid.cell(0).copy()"));
+  Harness.test "a `let` copies a `Plain` value" (fun () ->
       expect_fine (counter ^ Fixtures.Ownership.let_of_a_lent_count));
-  Harness.test "a `match` on a lent part binds views of it, which cannot be moved" (fun () ->
+  Harness.test "a `match` on a viewed part binds views of it, which cannot be moved" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.match_on_a_grid_cell)
         "ownership.not_owned" ~fixed:("own name", "name.copy()"));
@@ -1436,16 +1388,9 @@ let () =
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.grid_and_its_cell_passed_together)
         "ownership.mutated_while_viewed");
-  Harness.test "a receiver lent read-only to a lending call cannot be mutated in the same statement"
-    (fun () ->
-      expect_one_diagnostic
-        (tally ^ Fixtures.Ownership.tally_element_assigned_from_another)
-        "ownership.mutated_while_viewed"
-        ~says:
-          "`tally` cannot be passed `mut` while it is lent to a lending call until this statement \
-           ends.");
-  Harness.test "two parts of a place are lent read-only in one statement" (fun () ->
-      expect_fine (tally ^ Fixtures.Ownership.sum_of_two_tally_indexes));
+  Harness.test "two parts of a place are read in one statement" (fun () ->
+      expect_fine (tally ^ Fixtures.Ownership.sum_of_two_tally_indexes);
+      expect_fine (tally ^ Fixtures.Ownership.tally_element_assigned_from_another));
   Harness.test "a lending call's loan ends with its statement" (fun () ->
       expect_fine (grid ^ Fixtures.Ownership.grid_cell_visited_then_counted));
   Harness.test "a loan started in a `while` condition ends before the loop body" (fun () ->
@@ -1497,10 +1442,11 @@ let () =
           ( "fn f(held: mut List[view List[Int64]], source: List[Int64]) {",
             "fn f(held: mut List[view List[Int64]], source: view List[Int64]) {" ));
   Harness.test
-    "a view of a read-only parameter that is not a view cannot be stored in a `mut` parameter"
+    "a view of a read-only array parameter cannot be stored in a `mut` parameter, with a fix"
     (fun () ->
       expect_one_diagnostic Fixtures.Ownership.view_of_a_list_parameter_pushed_onto_a_mut_list
-        "ownership.view_escapes");
+        "ownership.view_escapes"
+        ~fixed:("source: Array[Int64, 4]", "source: view Array[Int64, 4]"));
   Harness.test "a `mut self` method cannot store a view of a local in `self`" (fun () ->
       expect_one_diagnostic
         (window ^ Fixtures.Ownership.window_narrowed_to_a_local)
@@ -1508,11 +1454,12 @@ let () =
   Harness.test "a `mut self` method can store a view argument in `self`" (fun () ->
       expect_fine (window ^ Fixtures.Ownership.window_widened_with_a_view));
   Harness.test
-    "a `mut self` method cannot store in `self` a view of a read-only parameter that is not a view"
+    "a `mut self` method cannot store in `self` a view of a read-only array parameter, with a fix"
     (fun () ->
       expect_one_diagnostic
         (window ^ Fixtures.Ownership.window_widened_with_a_view_of_a_list)
-        "ownership.view_escapes");
+        "ownership.view_escapes"
+        ~fixed:("data: Array[Int64, 4]", "data: view Array[Int64, 4]"));
   Harness.test "a `mut self` method cannot make `self` self-referential" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.cached_viewing_its_own_items
         "ownership.self_referential");
@@ -1606,13 +1553,13 @@ let () =
         \  mut items.push(1)\n\
         \  holds\n\
          }\n");
-  Harness.test "a lending call on the left of ==> keeps its loan during the right operand"
+  Harness.test "a view-returning call on the left of ==> keeps its view during the right operand"
     (fun () ->
       expect_one_diagnostic
-        "fn f(items: mut List[Int64]) -> Bool {\n\
+        "fn f(items: mut List[String]) -> Bool {\n\
         \  items.get(0) is Some(first) ==> {\n\
-        \    mut items.push(1)\n\
-        \    first > 0\n\
+        \    mut items.push(\"x\")\n\
+        \    first.length() > 0\n\
         \  }\n\
          }\n"
         "ownership.mutated_while_viewed");
@@ -1805,4 +1752,47 @@ let () =
         \  }\n\
         \  held.length()\n\
          }\n"
-        "ownership.views_temporary")
+        "ownership.views_temporary");
+  Harness.test "generalized views enforce escape, mutation, Storable, temporary extension, and copy"
+    (fun () ->
+      let entry = "type Entry(name: String, count: Int64)\n\n" in
+      expect_one_diagnostic
+        (entry
+       ^ "fn dangle() -> view Entry {\n  let local = Entry(name: \"a\", count: 1)\n  local\n}\n")
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        (entry
+       ^ "fn mutate_while_viewed(entries: mut List[Entry]) -> UInt64 {\n\
+         \  let first: view Entry = entries[0]\n\
+         \  mut entries.push(Entry(name: \"b\", count: 2))\n\
+         \  first.name.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed";
+      expect_fine
+        (entry
+       ^ "fn mutate_after_view_dies(entries: mut List[Entry]) -> UInt64 {\n\
+         \  let first: view Entry = entries[0]\n\
+         \  let length = first.name.length()\n\
+         \  mut entries.push(Entry(name: \"b\", count: 2))\n\
+         \  length\n\
+          }\n");
+      expect_one_diagnostic
+        (entry
+       ^ "fn store[T: Storable](x: own T) -> T { own x }\n\
+          fn bad(e: view Entry) -> view Entry { store(e) }\n")
+        "types.unsatisfied_bound";
+      expect_fine
+        (entry
+       ^ "fn make_entry() -> Entry { Entry(name: \"a\", count: 1) }\n\
+          fn get_view(e: Entry) -> view Entry { e }\n\
+          fn extend_temp() -> UInt64 {\n\
+         \  let viewed = get_view(make_entry())\n\
+         \  viewed.name.length()\n\
+          }\n");
+      expect_fine (entry ^ "fn clone_view(e: view Entry) -> Entry {\n  e.copy()\n}\n");
+      expect_fine
+        (entry
+       ^ "fn lookup(table: Map[String, Entry], prefix: String) -> Option[view Entry] {\n\
+         \  let key = \"${prefix}!\"\n\
+         \  table.get(key)\n\
+          }\n"))

@@ -404,7 +404,7 @@ let state_definition (frame : State.frame) (function_type : Types.function_type)
   Contract_axioms.state frame
     { symbol; sorts; term = value; is_limited = false }
     contract ~substitution_of ~result_type:function_type.output ~group_member
-    ~is_on_bound_values:true;
+    ~is_on_bound_values:true ();
   Facts.add_theorem frame ~because:(Defines term)
     (Logic.forall (parameters, Logic.equal (apply_function function_type term inputs) value))
 

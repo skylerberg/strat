@@ -44,7 +44,7 @@ and check_named_method_call state env ?expected (value : Syntax.expression)
         | _ -> false
       in
       match (arguments, env.output) with
-      | [ argument ], Some (Lends (_, part)) when names_result argument.value ->
+      | [ argument ], Some (Lends part) when names_result argument.value ->
           ignore (Hooks.check_expression state env argument.value);
           let part = State.normalize state part in
           state.tables.resolutions.(value.id) <- Some Specification_value;
@@ -58,8 +58,17 @@ and check_named_method_call state env ?expected (value : Syntax.expression)
       | [ first; second ] ->
           State.elaborate state value.id (Specification_call Identical);
           let first_type = Hooks.check_expression state env first.value in
-          let second_type = Hooks.check_expression state env ~expected:first_type second.value in
-          if not (State.unify state first_type second_type) then
+          let second_type =
+            Hooks.check_expression state env
+              ~expected:(Types.strip_view (State.resolve state first_type))
+              second.value
+          in
+          if
+            not
+              (State.unify state
+                 (Types.strip_view (State.resolve state first_type))
+                 (Types.strip_view (State.resolve state second_type)))
+          then
             Failures.report_mismatch state (Written second.value.id) ~expected:first_type
               ~actual:second_type;
           Types.bool
@@ -152,7 +161,11 @@ and check_callback_ensures state env (value : Syntax.expression) (base : Syntax.
       | None ->
           List.iter2
             (fun (argument : Syntax.argument) expected_type ->
-              Hooks.check state env argument.value expected_type)
+              let actual =
+                Hooks.check_expression state env ~expected:expected_type argument.value
+              in
+              Conversions.coerce state env ~argument:Read argument.value ~actual
+                ~expected:expected_type)
             arguments expected;
           State.elaborate state value.id
             (Specification_call (Specification_function Callback_ensures));
@@ -405,7 +418,9 @@ and check_trait_method_call state env (value : Syntax.expression) self_type
         let parameter : Types.parameter_info =
           { name = "self"; mode; type_ = receiver_type; has_default = false }
         in
-        let mode = Calls.check_argument state env receiver.value parameter in
+        let mode =
+          Calls.check_argument ~infer_view:(mode <> Own) state env receiver.value parameter
+        in
         Ok ([ { Tables.expression = receiver.value; core_argument_index = 0; mode } ], rest)
     | Some _, ([] | { label = Some _; _ } :: _) ->
         Error (report_missing_receiver state env value arguments)
@@ -428,7 +443,7 @@ and check_trait_method_call state env (value : Syntax.expression) self_type
                  arguments = receiver_argument @ checked;
                  omitted_defaults = left_out;
                  callee_result = result;
-                 lends = Types.find_lent_mode instance.signature.output;
+                 lends = Types.is_lending instance.signature.output;
                });
           Solver.require state (Method_call (Written value.id)) self_type reference;
           State.normalize state result)
@@ -522,7 +537,7 @@ and check_capability_call state env (value : Syntax.expression) capability (memb
                  arguments = checked;
                  omitted_defaults = left_out;
                  callee_result = result;
-                 lends = None;
+                 lends = false;
                });
           result)
   | None ->
@@ -538,8 +553,13 @@ and check_capability_call state env (value : Syntax.expression) capability (memb
 
 and check_method_call state env ?expected (value : Syntax.expression) (base : Syntax.expression)
     (member : Syntax.name) ~type_arguments arguments =
+  let base_env =
+    if List.assoc_opt value.id state.keyword_modes = Some Language.Mode.Mut then
+      { env with State.mutates_place = true }
+    else env
+  in
   let written_receiver_type =
-    let head = Conversions.read_expected_head state (Hooks.check_expression state env base) in
+    let head = Conversions.read_expected_head state (Hooks.check_expression state base_env base) in
     if Name_lookup.has_sealed_method state head member.text then head
     else
       Solver.decide_default state ~site:Method_call ~at:(Written value.id)
@@ -555,24 +575,21 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
     | Some (Evidence (Impl _ | Bound) | Built_in | Accepted _) | None -> false
   in
   let has_mode_keyword = List.mem_assoc value.id state.keyword_modes in
-  let lent_mode =
-    if has_mode_keyword then None
-    else Places.find_lent_mode state.State.resolved state.State.tables base
+  let is_lent_mut =
+    (not has_mode_keyword) && Places.is_lent state.State.resolved state.State.tables base
   in
   let wanted : Path.receiver =
-    match (List.assoc_opt value.id state.keyword_modes, lent_mode) with
-    | Some Mut, _ | None, Some Mut -> Instance Mut
-    | Some Own, _ -> Instance Own
+    match List.assoc_opt value.id state.keyword_modes with
+    | Some Mut -> Instance Mut
+    | None when is_lent_mut -> Instance Mut
+    | Some Own -> Instance Own
     | _ -> Instance Read
   in
-  let place =
-    Places.is_place state.State.resolved state.State.tables base || Option.is_some lent_mode
-  in
+  let place = Places.is_place state.State.resolved state.State.tables base || is_lent_mut in
   let choose overloads =
     match List.assoc_opt wanted overloads with
     | Some method_path -> Some (wanted, method_path)
-    | None when lent_mode = Some Language.Mode.Mut && List.mem_assoc (Path.Instance Read) overloads
-      ->
+    | None when is_lent_mut && List.mem_assoc (Path.Instance Read) overloads ->
         Some (Path.Instance Read, List.assoc (Path.Instance Read) overloads)
     | None
       when (not has_mode_keyword)
@@ -805,7 +822,7 @@ and check_trait_method_with_receiver state env (value : Syntax.expression)
                  arguments = receiver_argument :: checked;
                  omitted_defaults = left_out;
                  callee_result = result;
-                 lends = Types.find_lent_mode instance.signature.output;
+                 lends = Types.is_lending instance.signature.output;
                });
           List.iter
             (Solver.require state (Method_call (Written value.id)) receiver_type)

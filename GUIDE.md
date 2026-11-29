@@ -1195,9 +1195,9 @@ test "a range views part of a list" {
 `middle.copy()` makes a list that owns copies of the elements.
 
 A view that a function returns, or that a field or a `var` holds, says so in
-its type: `view List[Int64]` and `view String`. A `List` or a `String`
-becomes a view wherever one is expected. This is Truss's one implicit
-conversion.
+its type: `view T` works for any type `T`, such as `view List[Int64]`,
+`view String`, or `view Entry`. A place of type `T` becomes a `view T`
+wherever one is expected.
 
 Views come with two rules, which are what let Truss do without stored
 references:
@@ -1242,29 +1242,9 @@ A view cannot be stored where an owned value goes, such as a field declared
 `view String` holds one, and a view held in a record or a list makes that
 record or list a view too.
 
-### Lending methods
-
-Some methods hand back a part of their receiver instead of a new value. A
-*lending* method declares `lends` where a result type would go:
-
-```text
-public fn List[Element].get(self, index: UInt64) lends Option[Element]
-```
-
-The lent part is the caller's to use **for the rest of the statement**, not
-to keep. Binding it to a name is an error, whose fix copies the part:
-
-```text
-main.truss:2:7: error[ownership.lent_part_escapes]: This part is lent only until the statement ends, so it cannot be bound to a name. Use it in this statement, or copy it.
-  |   let first = names.get(0)
-  |       ^^^^^
-  fix: Copy the scrutinee.
-    insert ".copy()" at main.truss:2:27
-
-1 error. `truss check --fix` fixes it.
-```
-
-Use the part within the statement, or copy it:
+Collection lookups such as `List.get` and `Map.get` return `Option[view Element]`
+and `Option[view Value]`, so their results can be bound with `let`, returned
+from helper functions, or copied with `copy()` when an owned value is needed:
 
 ```truss
 fn first_name(names: List[String]) -> Option[String] {
@@ -1279,15 +1259,29 @@ fn count_of(counts: Map[String, UInt64], word: String) -> UInt64 {
   }
 }
 
-test "using lent parts" {
+test "reading through returned views" {
   assert first_name(["Ada", "Grace"]) == Some("Ada")
   assert count_of(["the": 3], word: "the") == 3
 }
 ```
 
-A `Plain` part, such as the `UInt64` in `count_of`, can be bound, because
-binding it copies it. Indexing a place, as in `names[0]`, gives a place, not
-a lent part, so `let first = names[0]` binds a view of the element.
+### Lending methods
+
+For mutable access to a part of a receiver, a *lending* method declares
+`lends mut` where a result type would go:
+
+```text
+public fn IndexMut.at(mut self, key: Self.Key) lends mut Self.Output
+```
+
+The lent part is the caller's to mutate **for the rest of the statement**, not
+to keep. Binding it to a name is an error, whose fix copies the part:
+
+```text
+main.truss:2:7: error[ownership.lent_part_escapes]: This part is lent only until the statement ends, so it cannot be bound to a name. Use it in this statement, or copy it.
+  |   let first = mut shelf.first_item()
+  |       ^^^^^
+```
 
 ### Moving out of a place
 
@@ -3056,7 +3050,7 @@ trait Index {
   type Key
   type Output
   fn contains_key(self, key: Self.Key) -> Bool
-  fn at(self, key: Self.Key) lends Self.Output
+  fn at(self, key: Self.Key) -> view Self.Output
     requires self.contains_key(key)
 }
 ```
@@ -5009,8 +5003,8 @@ through the methods of a prelude trait:
 
 | Loop | Trait | Methods |
 |---|---|---|
-| `for item in items` | `Iterable` | `count(self) -> UInt64`, and `element(self, position: UInt64)`, which lends the element at a position |
-| `for item in mut items` | `IterableMut` | `element(mut self, position: UInt64)`, which lends the element `mut` |
+| `for item in items` | `Iterable` | `count(self) -> UInt64`, and `element(self, position: UInt64) -> Self.Element` |
+| `for item in mut items` | `IterableMut` | `type MutElement`, and `element(mut self, position: UInt64) lends mut Self.MutElement` |
 | `for item in own items` | `IntoCursor` | `cursor(own self)`, which returns a cursor that owns the elements |
 
 ### Indexing your own types
@@ -5032,7 +5026,7 @@ impl Index for Board {
     key < self.cells.length()
   }
 
-  fn at(self, key: UInt64) lends Bool
+  fn at(self, key: UInt64) -> Bool
     requires key < self.cells.length()
   {
     self.cells[key]
@@ -5048,7 +5042,7 @@ impl Iterable for Board {
     self.cells.length()
   }
 
-  fn element(self, position: UInt64) lends Bool {
+  fn element(self, position: UInt64) -> Bool {
     self.cells[position]
   }
 }

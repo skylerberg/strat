@@ -150,6 +150,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Misplaced_visibility _ -> Misplaced_visibility
   | Self_outside_method | Self_not_first | Self_in_capability -> Misplaced_self
   | Lends_own _ -> Lends_own
+  | Lends_without_mut _ -> Lends_without_mut
   | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_loop_decreases ->
       Repeated_clause
   | Missing_body _ -> Missing_body
@@ -407,8 +408,12 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          only an implementation's methods take `self`."
   | Lends_own _ ->
       say
-        "A part a `lends` method lends stays with `self`, so it cannot be `own`. A method that \
-         hands over an owned value returns it with `->`."
+        "A part a `lends mut` method lends stays with `self`, so it cannot be `own`. Write `lends \
+         mut` for a mutable part, or `->` for an owned return value."
+  | Lends_without_mut _ ->
+      say
+        "`lends` requires `mut`: write `lends mut` to lend a mutable part, or `-> view` to return \
+         a read-only view."
   | Repeated_uses ->
       say
         "A signature has at most one `uses` clause; list every capability in one, separated by \
@@ -692,7 +697,12 @@ let describe_fixes (at : Source.span) : Parsing.problem -> Source.span Descripti
   | Loop_keyword -> [ fix (write "while true") [ replace at "while true" ] ]
   | Constant_keyword _ -> [ fix (write "let") [ replace at "let" ] ]
   | Misplaced_visibility { removed; _ } -> [ fix (say "Remove it") [ delete removed ] ]
-  | Lends_own { removed } -> [ fix (say "Remove `own`") [ delete removed ] ]
+  | Lends_own { replaced } -> [ fix (write "mut") [ replace replaced "mut" ] ]
+  | Lends_without_mut { lends } ->
+      [
+        fix (write "-> view") [ replace lends "-> view" ];
+        fix (write "lends mut") [ replace lends "lends mut" ];
+      ]
   | Missing_body { can_add_todo = true } ->
       [ fix (say "Add `{ todo }`") [ insert_after at " { todo }" ] ]
   | One_field_tuple { removed } -> [ fix (say "Remove `tuple`") [ delete removed ] ]

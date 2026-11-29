@@ -1,5 +1,5 @@
 type mutation = Catalog.Inference.mutation = Assignment | Passed_mut
-type immutable = Read_only of string | Captured of string | Lent_read_only | Not_a_place
+type immutable = Read_only of string | Captured of string | Not_a_place
 
 let find_immutable_name state (name : Syntax.name) =
   match State.find_target state name with
@@ -31,11 +31,9 @@ let rec find_immutable state (env : State.env) (value : Syntax.expression) : imm
     when Option.is_some
            (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
       find_immutable state env inner
-  | Call _ -> (
-      match Places.find_lent_mode state.State.resolved state.State.tables value with
-      | Some Language.Mode.Mut -> None
-      | Some _ -> Some Lent_read_only
-      | None -> Some Not_a_place)
+  | Call _ ->
+      if Places.is_lent state.State.resolved state.State.tables value then None
+      else Some Not_a_place
   | _ -> Some Not_a_place
 
 let is_mutable state env value = Option.is_none (find_immutable state env value)
@@ -45,52 +43,90 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
   match Tables.find_call state.tables value.id with
   | Some
       ({ callee = Trait_method ({ trait; name; receiver; self_type; _ } as method_); arguments; _ }
-       as call)
-    when Well_known.is_method Index_at (Method { owner = trait.trait; name; receiver }) -> (
-      let index_mut_at = Well_known.locate_method Index_mut_at in
-      let index_mut =
-        Types.make_trait_reference ~arguments:[] (Well_known.make_path index_mut_at.owner)
-      in
-      match State.find_evidence state self_type index_mut with
-      | Some _ ->
-          State.elaborate state value.id
-            (Call
-               {
-                 call with
-                 callee =
-                   Trait_method
-                     {
-                       method_ with
-                       trait = index_mut;
-                       name = index_mut_at.name;
-                       receiver = index_mut_at.receiver;
-                     };
-                 arguments =
-                   List.map
-                     (fun (argument : Tables.argument) ->
-                       if argument.core_argument_index = 0 then
-                         { argument with mode = Language.Mode.Mut }
-                       else argument)
-                     arguments;
-                 lends = Some Mut;
-               })
-      | None ->
-          Option.iter
-            (fun by ->
-              let assigns =
-                Option.is_some
-                  (State.find_evidence state self_type
-                     (Types.make_trait_reference ~arguments:[] (Well_known.make_path Index_assign)))
-              in
-              State.report state
-                (Index_not_mutable
+       as call) -> (
+      let callee_path = Path.Method { owner = trait.trait; name; receiver } in
+      let is_index_at = Well_known.is_method Index_at callee_path
+      and is_index_mut_at = Well_known.is_method Index_mut_at callee_path in
+      if is_index_at || is_index_mut_at then
+        let index_mut_at = Well_known.locate_method Index_mut_at in
+        let index_mut =
+          Types.make_trait_reference ~arguments:[] (Well_known.make_path index_mut_at.owner)
+        in
+        match State.find_evidence state self_type index_mut with
+        | Some _ ->
+            if is_index_at then begin
+              State.elaborate state value.id
+                (Call
                    {
-                     at = Written value.id;
-                     by;
-                     self_type = State.normalize_known state self_type;
-                     assigns;
-                   }))
-            report_with)
+                     call with
+                     callee =
+                       Trait_method
+                         {
+                           method_ with
+                           trait = index_mut;
+                           name = index_mut_at.name;
+                           receiver = index_mut_at.receiver;
+                         };
+                     arguments =
+                       List.map
+                         (fun (argument : Tables.argument) ->
+                           if argument.core_argument_index = 0 then
+                             { argument with mode = Language.Mode.Mut }
+                           else argument)
+                         arguments;
+                     callee_result = Types.strip_view call.callee_result;
+                     lends = true;
+                   });
+              match state.tables.types.(value.id) with
+              | Some type_ -> state.tables.types.(value.id) <- Some (Types.strip_view type_)
+              | None -> ()
+            end
+        | None ->
+            if is_index_mut_at then begin
+              let index_at = Well_known.locate_method Index_at in
+              let index_trait =
+                Types.make_trait_reference ~arguments:[] (Well_known.make_path index_at.owner)
+              in
+              State.elaborate state value.id
+                (Call
+                   {
+                     call with
+                     callee =
+                       Trait_method
+                         {
+                           method_ with
+                           trait = index_trait;
+                           name = index_at.name;
+                           receiver = index_at.receiver;
+                         };
+                     arguments =
+                       List.map
+                         (fun (argument : Tables.argument) ->
+                           if argument.core_argument_index = 0 then
+                             { argument with mode = Language.Mode.Read }
+                           else argument)
+                         arguments;
+                     callee_result = Types.make_view call.callee_result;
+                     lends = false;
+                   })
+            end;
+            Option.iter
+              (fun by ->
+                let assigns =
+                  Option.is_some
+                    (State.find_evidence state self_type
+                       (Types.make_trait_reference ~arguments:[]
+                          (Well_known.make_path Index_assign)))
+                in
+                State.report state
+                  (Index_not_mutable
+                     {
+                       at = Written value.id;
+                       by;
+                       self_type = State.normalize_known state self_type;
+                       assigns;
+                     }))
+              report_with)
   | _ -> ()
 
 let rec use_mutable_indexes (state : State.state) ~(report_with : mutation option)
@@ -126,7 +162,6 @@ let mutate state env ~(by : mutation) (value : Syntax.expression) =
   | None, _ -> ()
   | Some (Captured name), _ -> State.report state (Captured_mutation { at; by; name })
   | Some (Read_only name), _ -> State.report state (Read_only_mutation { at; by; name })
-  | Some Lent_read_only, Assignment -> State.report state (Lent_read_only_assigned { at })
   | Some Not_a_place, Assignment -> (
       match value.kind with
       | Mode (mode, inner) when Places.is_place state.State.resolved state.State.tables inner ->
@@ -138,15 +173,15 @@ let mutate state env ~(by : mutation) (value : Syntax.expression) =
                  keyword = (match mode with Mut -> Mut | Own -> Own);
                })
       | _ -> State.report state (Not_assignable_place { at }))
-  | Some (Lent_read_only | Not_a_place), Passed_mut -> ());
-  (match find_immutable state env value with
-  | None when not (State.is_formula env) -> check_view_writes state ~by value
-  | Some _ | None -> ());
+  | Some Not_a_place, Passed_mut -> ());
   use_mutable_indexes state value
     ~report_with:
       (match find_immutable state env value with
       | None when not (State.is_formula env) -> Some by
-      | _ -> None)
+      | _ -> None);
+  match find_immutable state env value with
+  | None when not (State.is_formula env) -> check_view_writes state ~by value
+  | Some _ | None -> ()
 
 let rec note_place_without_keyword (state : State.state) env (place : Syntax.expression) ~needs =
   match place.kind with
@@ -158,7 +193,7 @@ let rec note_place_without_keyword (state : State.state) env (place : Syntax.exp
 type argument_form =
   | With_mode of Language.Mode.t * Syntax.expression
   | Place
-  | Lent of Language.Mode.t
+  | Lent_mut
   | Temporary
 
 let classify_argument state (value : Syntax.expression) =
@@ -167,35 +202,29 @@ let classify_argument state (value : Syntax.expression) =
     when Option.is_none
            (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
       With_mode ((match mode with Mut -> Mut | Own -> Own), inner)
-  | _ -> (
-      match Places.find_lent_mode state.State.resolved state.State.tables value with
-      | Some mode -> Lent mode
-      | None ->
-          if Places.is_place state.State.resolved state.State.tables value then Place else Temporary
-      )
+  | _ ->
+      if Places.is_lent state.State.resolved state.State.tables value then Lent_mut
+      else if Places.is_place state.State.resolved state.State.tables value then Place
+      else Temporary
 
 let is_known_not_plain state type_ =
   State.decide_property state Interface.Properties.Plain type_ = Interface.Properties.Fails
 
-let find_lent_field_mode (state : State.state) (value : Syntax.expression) type_ :
+let find_lent_field_mode (state : State.state) (value : Syntax.expression) _type_ :
     Language.Mode.t option =
   match (Hashtbl.find_opt state.yielded value.id, classify_argument state value) with
-  | Some Read, With_mode (Mut, _) -> Some Read
-  | Some Read, (Place | Lent _) when is_known_not_plain state type_ -> Some Read
   | Some Mut, With_mode (Mut, _) -> Some Mut
   | _ -> None
 
 let check_mode state env (value : Syntax.expression) ~recipient (mode : Language.Mode.t) type_ =
   match (mode, classify_argument state value) with
-  | Read, (Place | Temporary | Lent _) -> ()
+  | Read, (Place | Temporary | Lent_mut) -> ()
   | Read, With_mode (_, inner) ->
       State.report state
         (Mode_on_read_argument { at = Written value.id; inner = Written inner.id; recipient })
   | Mut, With_mode (Mut, inner) -> mutate state env ~by:Passed_mut inner
   | Mut, Place -> State.report state (Missing_mut_argument { at = Written value.id; recipient })
-  | Mut, Lent Mut -> mutate state env ~by:Passed_mut value
-  | Mut, Lent (Read | Own) ->
-      State.report state (Lent_read_only_argument { at = Written value.id; recipient })
+  | Mut, Lent_mut -> mutate state env ~by:Passed_mut value
   | Mut, (Temporary | With_mode (Own, _)) ->
       State.report state (Temporary_passed_mut { at = Written value.id; recipient })
   | Own, With_mode (Own, inner) ->
@@ -207,7 +236,7 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
           then
             State.report state
               (Redundant_own { at = Written value.id; inner = Written inner.id; type_ = final_type }))
-  | Own, (Temporary | Lent _) -> ()
+  | Own, (Temporary | Lent_mut) -> ()
   | Own, Place when Hashtbl.find_opt state.yielded value.id = Some Mut ->
       note_place_without_keyword state env value ~needs:Mut
   | Own, Place -> note_place_without_keyword state env value ~needs:Own
@@ -218,9 +247,12 @@ let find_view_of_borrowed_place (state : State.state) env (value : Syntax.expres
   if not (State.runs env) then None
   else
     match (classify_argument state value, Hashtbl.find_opt state.yielded value.id) with
-    | (Place | Lent Read), (None | Some Read) -> (
+    | Place, None -> (
         match State.normalize state actual with
-        | viewed when Types.is_viewable viewed -> Some (Types.make_view viewed)
+        | viewed
+          when (not (Types.is_view viewed))
+               && (Types.is_slice_viewable viewed || is_known_not_plain state viewed) ->
+            Some (Types.make_view viewed)
         | _ -> None)
     | _ -> None
 
@@ -247,4 +279,4 @@ let infer_view_of_borrowed_place (state : State.state) env (value : Syntax.expre
 let note_owned_value state env (value : Syntax.expression) =
   match classify_argument state value with
   | Place -> note_place_without_keyword state env value ~needs:Own
-  | With_mode _ | Lent _ | Temporary -> ()
+  | With_mode _ | Lent_mut | Temporary -> ()

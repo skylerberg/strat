@@ -10,6 +10,7 @@ type env = {
   compile_time : bool;
   in_quantifier : bool;
   binds_view : bool;
+  mutates_place : bool;
 }
 
 val runs : env -> bool

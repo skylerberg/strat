@@ -219,7 +219,7 @@ let instantiate (state : State.state) ~written ~declared_on ?(extra = Types.no_s
         output =
           (match substituted.output with
           | Returns output -> Returns (flatten output)
-          | Lends (mode, part) -> Lends (mode, flatten part));
+          | Lends part -> Lends (flatten part));
       };
     substitution;
     instantiation;

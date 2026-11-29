@@ -245,20 +245,19 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
   | Operand operand -> Mir_places.write_operand state operand destination
   | Operation { operation; type_arguments; operands } ->
       let type_arguments, value_arguments = Mir_places.split_arguments state type_arguments in
-      ignore
-        (Intrinsics.lower ~value_arguments
-           ?reported:(Mir_places.find_reported_site state)
-           ~trace:(Lowering.find_panic_trace state) state.context.env state.builder
-           state.context.types (Scalar operation) ~type_arguments
-           (List.map
-              (fun operand ->
-                let operand_ty = Mir_places.compute_operand_type state operand in
-                if Storage.find_storage_element operand_ty <> None then
-                  Intrinsics.Place (Mir_places.lower_operand_place state operand)
-                else Intrinsics.Value (Mir_places.lower_operand state operand))
-              operands)
-           ~destination:(Some destination)
-           ~site:(Mir_places.locate_site state origin))
+      Intrinsics.lower ~value_arguments
+        ?reported:(Mir_places.find_reported_site state)
+        ~trace:(Lowering.find_panic_trace state) state.context.env state.builder state.context.types
+        (Scalar operation) ~type_arguments
+        (List.map
+           (fun operand ->
+             let operand_ty = Mir_places.compute_operand_type state operand in
+             if Storage.find_storage_element operand_ty <> None then
+               Intrinsics.Place (Mir_places.lower_operand_place state operand)
+             else Intrinsics.Value (Mir_places.lower_operand state operand))
+           operands)
+        ~destination:(Some destination)
+        ~site:(Mir_places.locate_site state origin)
   | Compare { comparison; left; right } ->
       assign
         (Compare
@@ -279,7 +278,9 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
             (Lowered.project destination (Index (Lowered.make_uint64_constant index))))
         elements
   | Is_variant { place = tested; variant } ->
-      assign (Is_variant (Mir_places.lower_place state tested, variant))
+      assign
+        (Is_variant
+           (Mir_places.deref_if_pointer_view state (Mir_places.lower_place state tested), variant))
   | Convert { conversion = Widen; value = inner; _ } -> (
       match (Mir_places.compute_operand_type state inner, ty) with
       | Function source, Function target when source <> target ->
@@ -296,11 +297,24 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
   | Convert { conversion = To_integer | From_integer; _ } ->
       Definitions.raise_bug "a conversion that exists only in specifications"
   | Convert { conversion = To_view; value; _ } ->
-      Emit_c.Ir_builder.emit state.builder
-        (Assign (destination, Use (Copy (Mir_places.lower_operand_place state value))))
+      let source = Mir_places.lower_operand_place state value in
+      let source_ty = Mir_places.compute_operand_type state value in
+      if
+        Memory_layout.is_pointer_view state.context.env ty
+        && not (Memory_layout.is_pointer_view state.context.env source_ty)
+      then
+        Emit_c.Ir_builder.emit state.builder
+          (Assign (destination, Use (Address { place = source; writable = false })))
+      else Emit_c.Ir_builder.emit state.builder (Assign (destination, Use (Copy source)))
+  | Convert { conversion = From_view; value; _ } ->
+      let source =
+        Mir_places.deref_if_pointer_view state (Mir_places.lower_operand_place state value)
+      in
+      Emit_c.Ir_builder.emit state.builder (Assign (destination, Use (Copy source)))
   | Copy source ->
       Drop_and_copy.copy_into state.context.drop_and_copy state.builder ~destination
-        ~source:(Mir_places.lower_operand_place state source)
+        ~source:
+          (Mir_places.deref_if_pointer_view state (Mir_places.lower_operand_place state source))
         ty
   | Function_value { path; instantiation; _ } -> (
       match ty with
@@ -392,14 +406,10 @@ and lower_call_into state (call : Mir.call) destination ~origin =
       match call.arguments with
       | [ value; clause ] -> check_invariant state ~value ~clause ~destination
       | _ -> Definitions.raise_bug "holds_invariant takes a value and a clause")
-  | Intrinsic { operation; type_arguments } -> (
-      match
-        Mir_calls.lower_intrinsic state operation ~type_arguments call.arguments
-          ~destination:(Some destination)
-          ~site:(Mir_places.locate_site state origin)
-      with
-      | Some _ -> Definitions.raise_bug "a lending intrinsic that lends no part"
-      | None -> ())
+  | Intrinsic { operation; type_arguments } ->
+      Mir_calls.lower_intrinsic state operation ~type_arguments call.arguments
+        ~destination:(Some destination)
+        ~site:(Mir_places.locate_site state origin)
   | Capability_method { capability; name } ->
       let slot, signature = Targets.lookup_capability_method state.context capability name in
       let arguments =
@@ -411,11 +421,10 @@ and lower_call_into state (call : Mir.call) destination ~origin =
       else if Path.equal capability Definitions.panic_path then
         match (arguments, Lowering.find_panic_trace state) with
         | [ (_, _, message) ], Some trace ->
-            ignore
-              (Intrinsics.lower state.context.env state.builder state.context.types (Runtime Crash)
-                 ~type_arguments:[] [ Intrinsics.Place message ] ~destination:None
-                 ~site:(Mir_places.locate_site state origin)
-                 ~trace:(Some trace))
+            Intrinsics.lower state.context.env state.builder state.context.types (Runtime Crash)
+              ~type_arguments:[] [ Intrinsics.Place message ] ~destination:None
+              ~site:(Mir_places.locate_site state origin)
+              ~trace:(Some trace)
         | [ _ ], None -> Definitions.raise_bug "Panic.crash where Panic has no evidence"
         | _ -> Definitions.raise_bug "Panic.crash takes one message"
       else begin
@@ -442,12 +451,15 @@ and lower_call_into state (call : Mir.call) destination ~origin =
         if not c_signature.returns then Lowering.emit_unreachable_block state
       end
   | Indirect function_value ->
+      let callee_ty = Mir_places.compute_operand_type state function_value in
       let function_type =
-        match Mir_places.compute_operand_type state function_value with
+        match Option.value ~default:callee_ty (Ground.find_viewed callee_ty) with
         | Function function_type -> function_type
         | callee_ty -> Definitions.raise_bug "a call of %s" (Ground.to_string callee_ty)
       in
-      let value = Mir_places.lower_operand_place state function_value in
+      let value =
+        Mir_places.deref_if_pointer_view state (Mir_places.lower_operand_place state function_value)
+      in
       Targets.lower_indirect_call state ~function_type ~value
         ~site:(Some (Mir_places.locate_site state origin))
         (List.map
@@ -459,6 +471,8 @@ and lower_call_into state (call : Mir.call) destination ~origin =
 
 and check_invariant state ~value ~clause ~destination =
   let _, value_ty, value_place = Mir_calls.lower_argument_place state value in
+  let value_ty = Option.value ~default:value_ty (Ground.find_viewed value_ty) in
+  let value_place = Mir_places.deref_if_pointer_view state value_place in
   let index =
     match clause with
     | { value = Immediate { value = Integer index; _ }; _ } -> Z.to_int index
@@ -488,17 +502,6 @@ and lend ?(forwards = 0) state part (call : Mir.call) ~origin =
   match
     (call.callee.target, if forwards < 8 then Mir_lends.find_forwarded_call state call else None)
   with
-  | Intrinsic { operation; type_arguments }, _ ->
-      Hashtbl.replace (Mir_places.require_mir_frame state).placed_parts part ();
-      Lowering.run_in_statement state (fun () ->
-          match
-            Mir_calls.lower_intrinsic state operation ~type_arguments call.arguments
-              ~destination:None
-              ?reported:(Mir_places.find_reported_site state)
-              ~site:(Mir_places.locate_site state origin)
-          with
-          | Some place -> Mir_places.bind_local state part place
-          | None -> Definitions.raise_bug "a lent place from an intrinsic that does not lend")
   | _, Some { setup; lent } -> (
       List.iter
         (fun (local, type_, (computing : Mir.call)) ->
@@ -535,9 +538,9 @@ and lend ?(forwards = 0) state part (call : Mir.call) ~origin =
           ]
       in
       let compute_lent_place (output : Types.result) substitution emit_call =
-        let mode, part_ty =
+        let part_ty =
           match output with
-          | Lends (mode, ty) -> (mode, Monomorphic.ground state.context.monomorphic substitution ty)
+          | Lends ty -> Monomorphic.ground state.context.monomorphic substitution ty
           | Returns _ -> Definitions.raise_bug "a lending call of a method that does not lend"
         in
         Mir_lends.emit_mark state Lend_begin lent;
@@ -547,8 +550,7 @@ and lend ?(forwards = 0) state part (call : Mir.call) ~origin =
         end
         else begin
           let pointer =
-            Lowering.allocate_local state
-              (Pointer { target = Value part_ty; writable = mode = Mut })
+            Lowering.allocate_local state (Pointer { target = Value part_ty; writable = true })
           in
           emit_call ~lending:(list_lent_operands part_ty) pointer;
           Lowered.project pointer Deref
@@ -579,7 +581,7 @@ and lend ?(forwards = 0) state part (call : Mir.call) ~origin =
       Mir_lends.emit_mark state Lend_called lent;
       Mir_places.bind_local state part place
 
-and lend_part state ~(mode : Language.Mode.t) (part : Mir.yielded) =
+and lend_part state (part : Mir.yielded) =
   let frame = Mir_places.require_mir_frame state in
   let lending =
     match frame.lending with
@@ -616,13 +618,12 @@ and lend_part state ~(mode : Language.Mode.t) (part : Mir.yielded) =
         | Borrow { place = written; _ } -> (
             Emit_c.Ir_builder.emit state.builder
               (Assign (destination, Use (Copy (Mir_places.lower_place state written))));
-            match (find_lent_in_place written, mode) with
-            | Some source, Mut -> [ ([], Deferred_write_back { source; ty }) ]
-            | Some _, (Read | Own) -> []
-            | None, Mut when outlives written ->
+            match find_lent_in_place written with
+            | Some source -> [ ([], Deferred_write_back { source; ty }) ]
+            | None when outlives written ->
                 Definitions.raise_bug "a place lent `mut` that is not reached through a pointer"
-            | None, _ ->
-                if not (outlives written || Lowering.is_trivial state ty) then
+            | None ->
+                if not (Lowering.is_trivial state ty) then
                   Definitions.raise_bug "a lent part of %s that the method owns"
                     (Ground.to_string ty);
                 [])
@@ -682,7 +683,7 @@ and lend_part state ~(mode : Language.Mode.t) (part : Mir.yielded) =
       let pointer : Lowered.operand =
         match part with
         | Part (Borrow { place = written; _ }) when find_lent_in_place written <> None ->
-            Address { place = Option.get (find_lent_in_place written); writable = mode = Mut }
+            Address { place = Option.get (find_lent_in_place written); writable = true }
         | _ ->
             Emit_c.Ir_builder.emit_when state.builder
               (Test (Equal, Copy slot_pointer, Constant Null))
@@ -701,7 +702,7 @@ and lend_part state ~(mode : Language.Mode.t) (part : Mir.yielded) =
                      }));
             let slot = Lowered.project slot_pointer Deref in
             List.iter (defer slot) (write part slot);
-            Address { place = slot; writable = mode = Mut }
+            Address { place = slot; writable = true }
       in
       match Lowering.find_result_place state with
       | Some result -> Emit_c.Ir_builder.emit state.builder (Assign (result, Use pointer))
@@ -783,8 +784,8 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
              default = Mir_drops.resolve_jump state region next;
            });
       Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
-  | Yield { mode; part; resume } ->
-      Lowering.run_in_statement state (fun () -> lend_part state ~mode part);
+  | Yield { part; resume } ->
+      Lowering.run_in_statement state (fun () -> lend_part state part);
       Mir_drops.goto state region resume
   | For { iteration; part; body; after; loop; _ } ->
       Mir_drops.claim state region after;

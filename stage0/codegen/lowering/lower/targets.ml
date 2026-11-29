@@ -50,6 +50,13 @@ let convert_operand state (mode : Language.Mode.t) ty (place : Lowered.place)
       | Read | Mut -> Some (Copy place))
 
 let pass state (mode : Language.Mode.t) ty place =
+  let place =
+    match (mode, Ground.find_viewed ty, Lowering.find_place_type state place) with
+    | Language.Mode.Read, None, Some (Value actual)
+      when Memory_layout.is_pointer_view state.context.env actual ->
+        Lowered.project place Deref
+    | _ -> place
+  in
   convert_operand state mode ty place (Convention.classify_parameter state.context.env mode ty)
 
 let raise_lending_capability_method capability name =

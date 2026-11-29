@@ -259,7 +259,9 @@ let state_axiom (after : State.frame) (call : call) applied =
       (fun { application; is_on_bound_values; _ } ->
         Contract_axioms.state after application call.contract
           ~substitution_of:call.definition.substitution_of ~result_type:call.result_type
-          ~group_member:call.callee.group_member ~is_on_bound_values)
+          ~group_member:call.callee.group_member ~is_on_bound_values
+          ~is_triggered:(not (Well_known.is_method Iterable_element call.definition.declaration))
+          ())
       applied
 
 let assume_ensures (call : call) ~(base : State.frame) ~(after : State.frame) ~changed ~applied
@@ -577,11 +579,7 @@ let call_function_value (frame : State.frame) (site : Invocation.site) ~through
 
 let call_intrinsic (frame : State.frame) ~(site : Invocation.site) operation type_arguments
     (values : State.passed list) ~result_type ~declared_result_type =
-  let havoc =
-    match (operation : Intrinsic.operation) with
-    | Lend _ -> { after = frame; written = []; end_writes = ignore }
-    | Scalar _ | Buffer _ | Runtime _ -> havoc_whole_arguments frame values
-  in
+  let havoc = havoc_whole_arguments frame values in
   let frame = havoc.after in
   let changed = List.map (find_written havoc) values in
   let types =

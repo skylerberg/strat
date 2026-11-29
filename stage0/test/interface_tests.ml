@@ -81,9 +81,35 @@ let () =
              fn words(text: String) -> List[view String] { todo }\n\n\
              fn first(text: String) -> view String { todo }\n" );
         ]);
-  Harness.test "`view` of a type that is no `String` and no `List` is an error" (fun () ->
-      expect_one_diagnostic "type Holder(count: view Int64)\n" "types.not_viewable"
-        ~says:"`view` applies to a `String` and to a `List`");
+  Harness.test "`view` applies to arbitrary types and collapses nested views and scalars" (fun () ->
+      expect_no_diagnostics
+        [
+          ( "app.main",
+            "type Point(x: Int64, y: Int64)\n\
+             type Entry(name: String, point: Point)\n\
+             type Holder(count: view Int64, entry: view Entry, nested: view view Entry, items: \
+             view Array[Int64, 4])\n\n\
+             fn identity[T](value: view T) -> view view T { todo }\n" );
+        ];
+      let packages =
+        Support.setup
+          [
+            ( "app.main",
+              "type Entry(name: String)\n\
+               fn scalar(x: view Int64) -> view Int64 { todo }\n\
+               fn nested(x: view view Entry) -> view Entry { todo }\n" );
+          ]
+      in
+      let interface = make_interface packages in
+      (match Interface.Definition.find_declared_signature interface (app "scalar") with
+      | Some { output = Returns output; _ } ->
+          if Types.show output <> "Int64" then Harness.fail "scalar output %s" (Types.show output)
+      | _ -> Harness.fail "no scalar signature");
+      match Interface.Definition.find_declared_signature interface (app "nested") with
+      | Some { parameters = [ { type_; _ } ]; output = Returns output; _ } ->
+          if Types.show type_ <> "view Entry" || Types.show output <> "view Entry" then
+            Harness.fail "nested %s -> %s" (Types.show type_) (Types.show output)
+      | _ -> Harness.fail "no nested signature");
   Harness.test "an impl's method restates its trait's `Self` parameter as a `List`" (fun () ->
       expect_no_diagnostics [ ("app.main", Fixtures.Interface.merged_impl_for_a_list) ]);
   Harness.test "a main outside the root module may have any signature" (fun () ->

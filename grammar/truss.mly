@@ -121,7 +121,7 @@ mode_opt:
 result_opt:
   | { () }
   | ARROW type_expression { () }
-  | LENDS mode_opt type_expression { () }
+  | LENDS MUT type_expression { () }
 
 signature:
   | FN LOWER generics_opt parameters result_opt list(clause) { () }

@@ -4,6 +4,7 @@ type integer = Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
 
 type pointee =
   | Data of Ground.ty
+  | Const_data of Ground.ty
   | Block of Ground.ty * string
   | Code of Ground.function_type
   | Opaque
@@ -377,6 +378,11 @@ let rec to_string layout =
     (match layout.niche with None -> "" | Some niche -> " " ^ show_niche niche)
 
 let has_zero_size env ty = (of_type env ty).size = 0
+
+let is_pointer_view env ty =
+  match (Ground.find_viewed ty, (of_type env ty).form) with
+  | Some _, Scalar (Pointer (Const_data _)) -> true
+  | _ -> false
 
 let is_indirect env ty variant =
   let is_block (payload : t) =

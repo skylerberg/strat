@@ -55,6 +55,7 @@ module Code : sig
     | Misplaced_visibility
     | Misplaced_self
     | Lends_own
+    | Lends_without_mut
     | Repeated_clause
     | Cost_word
     | Loop_cost_bound
@@ -198,7 +199,6 @@ module Code : sig
     | Implements_built_in_capability
     | Impl_uses
     | Impl_modifies
-    | Not_viewable
     | Unknown_associated_type
     | Unknown_associated_capability
     | Not_a_field_path

@@ -91,7 +91,9 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
     when assigns_through_index state env written target value ->
       ()
   | Assignment { target = written_target; operator; value } -> (
-      let target_type = Hooks.check_expression state env written_target in
+      let target_type =
+        Hooks.check_expression state { env with State.mutates_place = true } written_target
+      in
       Modes.mutate state env ~by:Assignment written_target;
       match operator with
       | Assign ->
@@ -135,7 +137,10 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
       in
       let loop_element = ref None in
       Solver.run_in_statement state env (Written iterable.id) (fun () ->
-          let element, variable_mode = check_loop_iterable state env written ~mode inner in
+          let iterable_env =
+            if mode = Language.Mode.Mut then { env with State.mutates_place = true } else env
+          in
+          let element, variable_mode = check_loop_iterable state iterable_env written ~mode inner in
           (match annotation with
           | Some written_annotation ->
               let annotated =
@@ -203,7 +208,9 @@ and assigns_through_index state env (written : Syntax.statement) (target : Synta
   match (target.kind, state.resolved.brackets.(target.id)) with
   | Bracket (_, [ Item { kind = Range _; _ } ]), _ -> false
   | Bracket (base, [ Item key ]), (Some Index | None) -> (
-      let base_type = Conversions.read_checked_head state env base in
+      let base_type =
+        Conversions.read_checked_head state { env with State.mutates_place = true } base
+      in
       let { Well_known.owner; name; receiver } = Well_known.locate_method Index_assign_assign in
       let trait = make_trait owner in
       match
@@ -321,34 +328,76 @@ and check_loop_iterable state env (written : Syntax.statement) ~mode (iterable :
 
 and find_elements_loop state ~cause ~at type_ (lends : Language.Mode.t) =
   let iterable = make_trait Iterable in
-  let lending_method =
-    match (Types.find_sequence_element type_, lends) with
-    | Some _, (Read | Own) -> None
-    | Some _, Mut when not (Types.is_view type_) -> None
-    | _, Mut -> Some (make_trait Iterable_mut, Well_known.Iterable_mut_element)
-    | None, (Read | Own) -> Some (iterable, Iterable_element)
-  in
-  let required = match lending_method with Some (trait, _) -> trait | None -> iterable in
-  if require_if_implemented state ~cause type_ required then
-    let element = Solver.resolve_associated_type state type_ iterable Iterable_element_type ~at in
-    Some
-      ( Tables.Elements
-          {
-            count =
-              Tables.make_method_call iterable Iterable_count ~self_type:type_
-                ~result:(Types.make_builtin UInt64) [];
-            element =
-              (match lending_method with
-              | None -> Sequence_element
-              | Some (trait, method_) ->
+  let iterable_mut = make_trait Iterable_mut in
+  match (Types.find_sequence_element type_, lends) with
+  | Some element, (Read | Own) ->
+      if require_if_implemented state ~cause type_ iterable then
+        Some
+          ( Tables.Elements
+              {
+                count =
+                  Tables.make_method_call iterable Iterable_count ~self_type:type_
+                    ~result:(Types.make_builtin UInt64) [];
+                element = Sequence_element;
+                lends;
+              },
+            element,
+            lends )
+      else None
+  | Some element, Mut when not (Types.is_view type_) ->
+      if require_if_implemented state ~cause type_ iterable then
+        Some
+          ( Tables.Elements
+              {
+                count =
+                  Tables.make_method_call iterable Iterable_count ~self_type:type_
+                    ~result:(Types.make_builtin UInt64) [];
+                element = Sequence_element;
+                lends = Mut;
+              },
+            element,
+            Language.Mode.Mut )
+      else None
+  | _, Mut ->
+      if require_if_implemented state ~cause type_ iterable_mut then
+        let element =
+          Solver.resolve_associated_type state type_ iterable_mut Iterable_mut_element_type ~at
+        in
+        Some
+          ( Tables.Elements
+              {
+                count =
+                  Tables.make_method_call iterable Iterable_count ~self_type:type_
+                    ~result:(Types.make_builtin UInt64) [];
+                element =
                   Lent_by_call
-                    (Tables.make_method_call ~lends trait method_ ~self_type:type_ ~result:element
-                       []));
-            lends;
-          },
-        element,
-        lends )
-  else None
+                    (Tables.make_method_call ~lends:true iterable_mut Iterable_mut_element
+                       ~self_type:type_ ~result:element []);
+                lends = Mut;
+              },
+            element,
+            Language.Mode.Mut )
+      else None
+  | None, (Read | Own) ->
+      if require_if_implemented state ~cause type_ iterable then
+        let element =
+          Solver.resolve_associated_type state type_ iterable Iterable_element_type ~at
+        in
+        Some
+          ( Tables.Elements
+              {
+                count =
+                  Tables.make_method_call iterable Iterable_count ~self_type:type_
+                    ~result:(Types.make_builtin UInt64) [];
+                element =
+                  Returned_by_call
+                    (Tables.make_method_call iterable Iterable_element ~self_type:type_
+                       ~result:element []);
+                lends = Read;
+              },
+            element,
+            Language.Mode.Own )
+      else None
 
 and find_consuming_loop state ~cause ~at type_ =
   let into_cursor = make_trait Into_cursor and cursor_trait = make_trait Cursor in
