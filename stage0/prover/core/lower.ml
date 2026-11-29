@@ -431,6 +431,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
         elements;
         bindings;
         body;
+        _;
       }
     when is_spec ->
       Spec_lower.lower_spec_for_quantifier ~lower_statements ~lower_block vc ctx store ~quantifier
@@ -438,13 +439,18 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
   | While { loop; condition; body; failed; compared } when not is_spec ->
       Loops.lower_while ~lower_statements ~lower_block vc ctx store ~loop ~condition ~body ~failed
         ~compared
-  | For { loop; iteration; part; elements; bindings; body } when not is_spec ->
-      For_loops.lower_for ~lower_statements ~lower_block vc ctx store ~loop ~iteration ~part
-        ~elements ~bindings ~body
-  | Fork { concurrent; branches; _ } when not is_spec ->
-      Forks.lower_fork ~lower_statements vc ctx store ~concurrent ~branches
-  | Resume { winner; exits } when not is_spec ->
-      Forks.lower_resume ~lower_statements vc ctx store ~winner ~exits
+  | For { loop; iteration; part; elements; bindings; body; exits } when not is_spec -> (
+      let out =
+        For_loops.lower_for ~lower_statements ~lower_block vc ctx store ~loop ~iteration ~part
+          ~elements ~bindings ~body
+      in
+      match (out.fallthrough, exits) with
+      | Some next, Some (winner, resume_exits) ->
+          let res = Forks.lower_resume ~lower_statements vc ctx next ~winner ~exits:resume_exits in
+          { res with breaks = out.breaks @ res.breaks; cancels = out.cancels @ res.cancels }
+      | _ -> out)
+  | Fork { concurrent; branches; exits; _ } when not is_spec ->
+      Forks.lower_fork ~lower_statements vc ctx store ~concurrent ~branches ~exits
   | Provide { target; provided; body; _ } when not is_spec ->
       Forks.lower_provide ~lower_block vc ctx store ~target ~provided ~body
   | Yield { mode; part } when not is_spec ->

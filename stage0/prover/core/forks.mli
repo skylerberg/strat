@@ -17,6 +17,7 @@ val lower_fork :
   Store.t ->
   concurrent:bool ->
   branches:Mir.block list ->
+  exits:(Mir.local * Mir.early_exit list) option ->
   Places.outcome
 
 val lower_resume :

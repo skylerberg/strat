@@ -6,6 +6,10 @@ let list_choice_blocks = function
   | Conditional { condition; then_; else_; _ } -> [ condition; then_; else_ ]
   | Connective { left; right; _ } -> [ left; right ]
 
+let list_exit_blocks = function
+  | None -> []
+  | Some (_, exits) -> List.map (fun (exit : Tree.early_exit) -> exit.resumed) exits
+
 let list_nested_blocks (statement : Tree.statement) : Tree.block list =
   match statement.kind with
   | Basic (Assign { value = Specification (Quantified { matches; body; _ }); _ }) ->
@@ -14,12 +18,11 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
   | Choose { choice; _ } -> list_choice_blocks choice
   | While { condition; body; failed; _ } ->
       [ condition; body; { statements = failed; value = None } ]
-  | For { elements; bindings; body; _ } ->
+  | For { elements; bindings; body; exits; _ } ->
       Option.to_list (Option.map (fun (elements : Tree.elements) -> elements.count) elements)
-      @ [ bindings; body ]
-  | Fork { branches; _ } -> branches
+      @ [ bindings; body ] @ list_exit_blocks exits
+  | Fork { branches; exits; _ } -> branches @ list_exit_blocks exits
   | Provide { body; _ } -> [ body ]
-  | Resume { exits; _ } -> List.map (fun (exit : Tree.early_exit) -> exit.resumed) exits
   | Basic
       ( Assign
           {
@@ -131,7 +134,7 @@ let visit_statement_places visit (statement : Tree.statement) =
   | Jump (Cancel { returned; _ }) -> Option.iter (fun (value, _) -> visit_operand value) returned
   | Jump (Break | Continue | Unreachable | Written_unreachable | Todo)
   | Basic (Live _ | Dead _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _)
-  | While _ | Fork _ | Resume _ ->
+  | While _ | Fork _ ->
       ()
 
 let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
@@ -145,7 +148,7 @@ let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
       | Basic
           ( Assign _ | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _
           | Loan_end _ )
-      | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _ ->
+      | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Yield _ | Jump _ ->
           ());
       List.iter (visit_block ~on_locals ~on_value visit) (list_nested_blocks statement))
     block.statements;
@@ -294,7 +297,7 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
         | Basic
             ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
             | Proof _ | Evaluated_assert _ )
-        | Assert_by_bit_vector _ | While _ | Fork _ | Resume _
+        | Assert_by_bit_vector _ | While _ | Fork _
         | For { iteration = Range _; _ }
         | Yield { mode = Read | Own; _ }
         | Jump (Return _ | Break | Continue | Unreachable | Written_unreachable | Todo) ->
@@ -313,8 +316,7 @@ let find_callee (statement : Tree.statement) : Tree.callee option =
       ( Assign _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
       | Proof _ | Evaluated_assert _ )
   | For { iteration = Range _; _ }
-  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _
-    ->
+  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Yield _ | Jump _ ->
       None
 
 let is_in_sequence (place : Tree.place) =

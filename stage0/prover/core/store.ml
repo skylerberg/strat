@@ -283,36 +283,48 @@ let havoc_parts vc (env : Env.t) (symbols : Symbols.t) store
         | None -> (key, [ fields ]) :: acc)
       [] parts
   in
-  let havoc_value label ty =
+  let havoc_value label ~entry_valid ty =
     let fresh = Symbols.fresh symbols label (Encoding.sort_of ty) in
     Vc.emit_assume vc (Encoding.make_in_range ty fresh);
-    Vc.emit_assume vc (Validity_theory.make_valid_term env ty fresh);
+    let valid_fresh = Validity_theory.make_valid_term env ty fresh in
+    (match entry_valid with
+    | None -> Vc.emit_assume vc valid_fresh
+    | Some cond -> Vc.emit_assume vc (Logic.( ==> ) cond valid_fresh));
     fresh
   in
   List.fold_left
     (fun store (key, field_lists) ->
       match (Locals.find_opt key store.types, Locals.find_opt key store.locals) with
-      | Some ty, Some current when not (List.exists (( = ) []) field_lists) ->
-          let next, valids =
-            List.fold_left
-              (fun (value, valids) fields ->
-                let replaced = ref None in
-                match
-                  Encoding.replace_part env ty value fields (fun part_ty _ ->
-                      let fresh = havoc_value "loop.part" part_ty in
-                      replaced := Some (part_ty, fresh);
-                      fresh)
-                with
-                | Some next ->
-                    (next, Option.fold ~none:valids ~some:(fun p -> p :: valids) !replaced)
-                | None ->
-                    let fresh = havoc_value "loop.havoc" ty in
-                    (fresh, (ty, fresh) :: valids))
-              (current, []) field_lists
+      | Some ty, Some current ->
+          let is_valid = is_known_valid store ty current in
+          let entry_valid =
+            if is_valid then None else Some (Validity_theory.make_valid_term env ty current)
           in
-          List.fold_left (fun s (t, v) -> note_valid s t v) (bind store key ty next) valids
-      | Some ty, _ ->
-          let fresh = havoc_value "loop.havoc" ty in
+          if not (List.exists (( = ) []) field_lists) then
+            let next, valids =
+              List.fold_left
+                (fun (value, valids) fields ->
+                  let replaced = ref None in
+                  match
+                    Encoding.replace_part env ty value fields (fun part_ty _ ->
+                        let fresh = havoc_value "loop.part" ~entry_valid part_ty in
+                        if is_valid then replaced := Some (part_ty, fresh);
+                        fresh)
+                  with
+                  | Some next ->
+                      (next, Option.fold ~none:valids ~some:(fun p -> p :: valids) !replaced)
+                  | None ->
+                      let fresh = havoc_value "loop.havoc" ~entry_valid ty in
+                      (fresh, if is_valid then (ty, fresh) :: valids else valids))
+                (current, []) field_lists
+            in
+            List.fold_left (fun s (t, v) -> note_valid s t v) (bind store key ty next) valids
+          else
+            let fresh = havoc_value "loop.havoc" ~entry_valid ty in
+            let bound = bind store key ty fresh in
+            if is_valid then note_valid bound ty fresh else bound
+      | Some ty, None ->
+          let fresh = havoc_value "loop.havoc" ~entry_valid:None ty in
           note_valid (bind store key ty fresh) ty fresh
       | None, _ -> store)
     store grouped

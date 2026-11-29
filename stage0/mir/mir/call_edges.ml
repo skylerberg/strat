@@ -353,7 +353,7 @@ let list_statement_edges interface instance (statement : Tree.statement) =
       | Ghost_assert _ | Proof _ | Evaluated_assert _ )
   | For _
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo)
-  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ ->
+  | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Yield _ ->
       []
 
 type dependency_kind = Read | Direct_call | Passed of higher_order_argument

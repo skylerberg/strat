@@ -115,21 +115,27 @@ let merge_exit_stores = function
   | (_, first) :: rest ->
       Some (List.fold_left (fun acc (cond, s) -> Store.merge ~condition:cond s acc) first rest)
 
-let rec resolve_aliases (ctx : context) (store : Store.t) (place : Mir.place) =
-  match place.root with
-  | Local local -> (
-      match Locals.find_opt (Locals.make_key ctx.infos local) store.aliases with
-      | Some bound ->
-          List.concat_map
-            (fun (bound_on, bound_place) ->
-              List.map
-                (fun (cond, (resolved : Mir.place)) ->
-                  ( Logic.( &&& ) bound_on cond,
-                    { resolved with projections = resolved.projections @ place.projections } ))
-                (resolve_aliases ctx store bound_place))
-            bound
-      | None -> [ (Logic.Boolean true, place) ])
-  | Constant _ | Literal _ -> [ (Logic.Boolean true, place) ]
+let resolve_aliases (ctx : context) (store : Store.t) (place : Mir.place) =
+  let rec resolve seen (place : Mir.place) =
+    match place.root with
+    | Local local -> (
+        let key = Locals.make_key ctx.infos local in
+        if List.mem key seen then [ (Logic.Boolean true, place) ]
+        else
+          match Locals.find_opt key store.aliases with
+          | Some bound ->
+              List.concat_map
+                (fun (bound_on, bound_place) ->
+                  List.map
+                    (fun (cond, (resolved : Mir.place)) ->
+                      ( Logic.( &&& ) bound_on cond,
+                        { resolved with projections = resolved.projections @ place.projections } ))
+                    (resolve (key :: seen) bound_place))
+                bound
+          | None -> [ (Logic.Boolean true, place) ])
+    | Constant _ | Literal _ -> [ (Logic.Boolean true, place) ]
+  in
+  resolve [] place
 
 let find_operand_origin : Mir.operand -> Core.origin option = function
   | Use { origin; _ } | Borrow { origin; _ } | Take { origin; _ } -> Some origin
