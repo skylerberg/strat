@@ -3,13 +3,17 @@ let is_model_built_from_contents : Path.t -> bool = function
       Well_known.is Model trait.path && Well_known.is_built_from_elements for_type
   | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ -> false
 
-let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Logic.term list =
+let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Logic.term list =
   let ty = Types.erase_views ty in
   let sort = Encoding.sort_of ty in
   let value_symbol = Symbols.make_variable "rank.value" in
   let value_term = Logic.Symbol value_symbol in
   let parent_rank = Logic.Apply (Logic.Symbol.Rank ty, [ value_term ]) in
-  let sequence_deps, sequence_axioms =
+  let non_negative =
+    Logic.forall ~trigger:[ parent_rank ]
+      ([ (value_symbol, sort) ], Logic.less_equal (Logic.int 0) parent_rank)
+  in
+  let sequence_axioms =
     match Encoding.find_sequence_type_element ty with
     | Some element ->
         let index_symbol = Symbols.make_variable "rank.index" in
@@ -17,13 +21,12 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
         let length = Logic.Apply (Encoding.make_sequence_length_symbol element, [ value_term ]) in
         let item = Logic.Apply (Encoding.make_sequence_at_symbol element, [ value_term; index ]) in
         let item_rank = Logic.Apply (Logic.Symbol.Rank element, [ item ]) in
-        ( [ element ],
-          [
-            Logic.forall ~trigger:[ item ]
-              ( [ (value_symbol, sort); (index_symbol, Logic.Int) ],
-                Logic.(
-                  less_equal (int 0) index &&& less index length ==> less item_rank parent_rank) );
-          ] )
+        [
+          Logic.forall ~trigger:[ item ]
+            ( [ (value_symbol, sort); (index_symbol, Logic.Int) ],
+              Logic.(less_equal (int 0) index &&& less index length ==> less item_rank parent_rank)
+            );
+        ]
     | None -> (
         let buffer_element =
           match Encoding.find_storage_element ty with
@@ -35,25 +38,24 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
             let sequence_type = Encoding.make_sequence_type element in
             let model = Logic.Apply (Logic.Symbol.Model ty, [ value_term ]) in
             let sequence_rank = Logic.Apply (Logic.Symbol.Rank sequence_type, [ model ]) in
-            ( [ sequence_type ],
-              [
-                Logic.forall ~trigger:[ parent_rank; model ]
-                  ([ (value_symbol, sort) ], Logic.less sequence_rank parent_rank);
-              ] )
-        | None -> ([], []))
+            [
+              Logic.forall ~trigger:[ parent_rank; model ]
+                ([ (value_symbol, sort) ], Logic.less sequence_rank parent_rank);
+            ]
+        | None -> [])
   in
-  let field_deps, field_axioms =
+  let field_axioms =
     match Encoding.find_constructors env ty with
     | Some shape ->
         List.fold_left
-          (fun (deps, axioms) (variant, fields) ->
+          (fun axioms (variant, fields) ->
             let guard =
               match shape with
               | [ (None, _) ] -> Logic.Boolean true
               | _ -> Logic.Is (Encoding.make_constructor_symbol ty variant, value_term)
             in
             List.fold_left
-              (fun (deps, axioms) (field, field_type) ->
+              (fun axioms (field, field_type) ->
                 let field_type = Types.erase_views field_type in
                 match Encoding.sort_of field_type with
                 | Logic.Type_sort _ ->
@@ -64,10 +66,10 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
                         ( [ (value_symbol, sort) ],
                           Logic.( ==> ) guard (Logic.less child_rank parent_rank) )
                     in
-                    (field_type :: deps, axiom :: axioms)
-                | _ -> (deps, axioms))
-              (deps, axioms) fields)
-          ([], []) shape
+                    axiom :: axioms
+                | _ -> axioms)
+              axioms fields)
+          [] shape
     | None -> (
         let model_trait : Types.trait_reference =
           { trait = Well_known.make_path Model; trait_arguments = []; associated = [] }
@@ -85,7 +87,7 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
                         name = Well_known.show_associated Model_value;
                       }))
             in
-            if Types.is_error model_type then ([], [])
+            if Types.is_error model_type then []
             else
               let model_method =
                 Logic.Symbol.Function
@@ -103,14 +105,36 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
                       (Logic.Apply (Logic.Symbol.Rank model_type, [ term ]))
                       parent_rank )
               in
-              ( [ model_type ],
-                [
-                  bound_rank (Logic.Apply (model_method, [ value_term ]));
-                  bound_rank (Logic.Apply (Logic.Symbol.Model ty, [ value_term ]));
-                ] )
-        | _ -> ([], []))
+              [
+                bound_rank (Logic.Apply (model_method, [ value_term ]));
+                bound_rank (Logic.Apply (Logic.Symbol.Model ty, [ value_term ]));
+              ]
+        | _ -> [])
   in
-  (sequence_deps @ List.rev field_deps, sequence_axioms @ List.rev field_axioms)
+  non_negative :: (sequence_axioms @ List.rev field_axioms)
+
+let axioms_for_power () =
+  let base = Symbols.make_variable "power.base"
+  and first = Symbols.make_variable "power.first"
+  and second = Symbols.make_variable "power.second" in
+  let base_term = Logic.Symbol base
+  and first_term = Logic.Symbol first
+  and second_term = Logic.Symbol second in
+  let power exponent = Logic.Apply (Logic.Symbol.Integer_power, [ base_term; exponent ]) in
+  [
+    Logic.forall
+      ~trigger:[ power first_term; power second_term ]
+      ( [ (base, Int); (first, Int); (second, Int) ],
+        Logic.(
+          greater_equal base_term (int 1)
+          &&& less_equal (int 0) first_term
+          &&& less_equal first_term second_term
+          ==> less_equal (power first_term) (power second_term)
+          &&& (greater_equal base_term (int 2)
+              &&& less_equal (int 0) first_term
+              &&& less first_term second_term
+              ==> less (power first_term) (power second_term))) );
+  ]
 
 let make_power_facts base exponent =
   let power exponent = Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ]) in

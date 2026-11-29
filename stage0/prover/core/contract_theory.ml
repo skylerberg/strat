@@ -288,7 +288,7 @@ let axioms_for_contract (env : Env.t) (symbols : Symbols.t) ~eval_formula ~induc
                       (binder_sorts, Logic.( ==> ) base_premise nested);
                   ]
           in
-          (can_call_intro @ assume_axioms, [ body ])
+          (can_call_intro @ assume_axioms, [ base_premise; body ])
       | None ->
           let result_valid_axioms =
             match Option.map (fun ty -> make_validity ty applied) result_type with

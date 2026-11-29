@@ -1,6 +1,5 @@
-val axioms_for_rank :
-  Env.t -> declare:(Logic.declaration -> unit) -> Types.ty -> Types.ty list * Logic.term list
-
+val axioms_for_rank : Env.t -> declare:(Logic.declaration -> unit) -> Types.ty -> Logic.term list
+val axioms_for_power : unit -> Logic.term list
 val make_power_facts : Logic.term -> Logic.term -> Logic.term list * (Logic.term * Logic.term)
 val make_power_order : Logic.term -> Logic.term -> Logic.term -> Logic.term
 val make_log_facts : Logic.term -> halving:bool -> Logic.term list * Logic.term option

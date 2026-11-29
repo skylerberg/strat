@@ -13,3 +13,4 @@ val find_model_function :
   Env.t -> Symbols.t -> Types.ty -> model:Types.ty -> (Logic.term -> Logic.term) option
 
 val axioms_for_array_model_symbol : Logic.symbol -> Types.ty -> (Types.ty * Logic.term) option
+val axioms_for_compare_bytes_order : unit -> Logic.term list

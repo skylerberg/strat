@@ -190,3 +190,31 @@ let axioms_for_array_model_symbol (symbol : Logic.symbol) (ty : Types.ty) =
           Logic.forall ~trigger:[ elements ]
             ([ (array_var, Encoding.sort_of ty) ], Logic.equal length count_term) )
   | _ -> None
+
+let axioms_for_compare_bytes_order () =
+  let byte_sequence_sort =
+    Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8))
+  in
+  let first = Symbols.make_variable "bytes.first"
+  and second = Symbols.make_variable "bytes.second"
+  and third = Symbols.make_variable "bytes.third" in
+  let order left right =
+    Logic.Apply (Logic.Symbol.Compare_bytes_order, [ Logic.Symbol left; Logic.Symbol right ])
+  in
+  let over names body =
+    Logic.forall (List.map (fun name -> (name, byte_sequence_sort)) names, body)
+  in
+  [
+    over [ first; second; third ]
+      Logic.(
+        less (order first second) (int 0)
+        &&& less (order second third) (int 0)
+        ==> less (order first third) (int 0));
+    over [ first ] (Logic.equal (order first first) (Logic.int 0));
+    over [ first; second ]
+      Logic.(
+        less_equal (int (-1)) (order first second)
+        &&& less_equal (order first second) (int 1)
+        &&& (equal (order first second) (int 0) ==> equal (Symbol first) (Symbol second))
+        &&& equal (order second first) (negate (order first second)));
+  ]

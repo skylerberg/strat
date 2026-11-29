@@ -313,7 +313,34 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
                      && not (Contracts.has_invariants env type_) ->
                   Sequence_theory.axioms_for_element_field env type_ ~variant ~field
               | Rank ty ->
-                  snd (Arithmetic_theory.axioms_for_rank env ~declare:(Symbols.declare symbols) ty)
+                  Arithmetic_theory.axioms_for_rank env ~declare:(Symbols.declare symbols) ty
+              | Integer_power -> Arithmetic_theory.axioms_for_power ()
+              | Generic_value _ ->
+                  [ Encoding.make_in_range (Types.make_builtin UInt64) (Logic.Symbol symbol) ]
+              | Libc_number number ->
+                  [
+                    Encoding.make_in_range
+                      (Types.make_builtin
+                         (Intrinsic.convert_libc_scalar (Libc.classify_number number)))
+                      (Logic.Symbol symbol);
+                  ]
+              | System runtime ->
+                  let alternatives : Intrinsic.runtime list =
+                    match runtime with
+                    | System_is_os _ -> List.map (fun os -> Intrinsic.System_is_os os) Libc.oses
+                    | System_is_architecture _ ->
+                        List.map
+                          (fun arch -> Intrinsic.System_is_architecture arch)
+                          Libc.architectures
+                    | _ -> []
+                  in
+                  List.filter_map
+                    (fun other ->
+                      if other = runtime then None
+                      else Some Logic.(not_ (Symbol symbol &&& Symbol (Logic.Symbol.System other))))
+                    alternatives
+              | Block_bytes _ -> [ Logic.less_equal (Logic.int 1) (Logic.Symbol symbol) ]
+              | Compare_bytes_order -> Sequence_theory.axioms_for_compare_bytes_order ()
               | Sequence_range elem -> sequence_axioms cache elem
               | Model ty | Capacity ty ->
                   let elem_opt, model_axioms = Sequence_theory.axioms_for_model env ty in

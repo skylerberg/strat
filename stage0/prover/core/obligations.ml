@@ -213,8 +213,7 @@ let build_obligation (sink : sink) ~substitution ~only_conditional ~path_conditi
           let pruned =
             Logic.declare_derived ~find_signature:Signatures.find_signature
               ~list_constructors:(Encoding.list_constructors env)
-              (Logic.prune ~find_signature:Signatures.find_signature
-                 ~list_axioms:Signatures.list_axioms prepared)
+              (Logic.prune ~find_signature:Signatures.find_signature prepared)
           in
           Emitted
             {
