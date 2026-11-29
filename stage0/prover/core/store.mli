@@ -120,7 +120,10 @@ val is_changed : t -> Mir.local -> bool
 val note_valid : t -> Types.ty -> Logic.term -> t
 val is_known_valid : t -> Types.ty -> Logic.term -> bool
 val remove_locals : t -> Locals.local list -> t
-val merge : ?symbols:Symbols.t -> condition:Logic.term -> t -> t -> t
+
+val merge :
+  ?symbols:Symbols.t -> ?merged_condition:Logic.term -> condition:Logic.term -> t -> t -> t
+
 val havoc_parts : Env.t -> Symbols.t -> t -> (Locals.local * string list) list -> t
 val strip_mir_locals : t -> t
 

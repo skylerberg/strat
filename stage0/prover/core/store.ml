@@ -215,11 +215,14 @@ let remove_locals store keys =
       { acc with locals = Locals.remove key acc.locals; aliases = Locals.remove key acc.aliases })
     store keys
 
-let merge ?symbols ~condition left right =
+let merge ?symbols ?merged_condition ~condition left right =
   let merged_condition =
-    name_condition left.vc ?symbols
-      (if left.condition = right.condition then left.condition
-       else Logic.( ||| ) left.condition right.condition)
+    match merged_condition with
+    | Some cond -> cond
+    | None ->
+        name_condition left.vc ?symbols
+          (if left.condition = right.condition then left.condition
+           else Logic.( ||| ) left.condition right.condition)
   in
   let types =
     Locals.merge
@@ -289,6 +292,14 @@ let merge ?symbols ~condition left right =
         | _ -> acc)
       locals []
   in
+  let name_spent amount =
+    match symbols with
+    | Some symbols ->
+        let sym = Symbols.fresh symbols "spent" Logic.Int in
+        Vc.assume_raw left.vc (Logic.equal sym amount);
+        sym
+    | None -> amount
+  in
   let spent =
     Costs.join_spent left.costs.spent
       ~paths:
@@ -296,7 +307,7 @@ let merge ?symbols ~condition left right =
           (condition, list_renamings left.locals, left.costs.spent);
           (Logic.not_ condition, list_renamings right.locals, right.costs.spent);
         ]
-      ~name:Fun.id
+      ~name:name_spent
   in
   let conditional_counters =
     List.fold_left

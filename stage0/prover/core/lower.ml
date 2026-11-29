@@ -42,16 +42,25 @@ and lower_block (ctx : Places.context) (store : Store.t) (block : Mir.block) : P
   in
   { value; exits = out.exits }
 
-and merge_two_arms (ctx : Places.context) ~condition (then_out : Places.block_outcome)
-    (else_out : Places.block_outcome) : Places.block_outcome =
+and merge_two_arms (ctx : Places.context) ~(outer : Store.t) ~condition
+    ((entered_then : Store.t), (then_out : Places.block_outcome))
+    ((entered_else : Store.t), (else_out : Places.block_outcome)) : Places.block_outcome =
   let exits = Places.append_exits then_out.exits else_out.exits in
   let value =
     match (then_out.value, else_out.value) with
     | Some (left_store, left_val), Some (right_store, right_val) ->
+        let merged_condition =
+          if
+            left_store.condition == entered_then.condition
+            && right_store.condition == entered_else.condition
+          then Some outer.condition
+          else None
+        in
         let merged_store =
           if Option.is_none ctx.spec && ctx.bound_vars = [] then
-            Store.merge ~symbols:ctx.runner.symbols ~condition left_store right_store
-          else Store.merge ~condition left_store right_store
+            Store.merge ~symbols:ctx.runner.symbols ?merged_condition ~condition left_store
+              right_store
+          else Store.merge ?merged_condition ~condition left_store right_store
         in
         Some
           ( merged_store,
@@ -75,27 +84,33 @@ and lower_choice (ctx : Places.context) (store : Store.t) (choice : Mir.choice) 
   match choice with
   | Conditional { condition; then_; else_ } ->
       bind_block store condition (fun after_cond cond_term ->
-          let then_out = lower_block ctx (restrict_store ctx after_cond cond_term) then_
-          and else_out =
-            lower_block ctx (restrict_store ctx after_cond (Logic.not_ cond_term)) else_
-          in
-          merge_two_arms ctx ~condition:cond_term then_out else_out)
+          let entered_then = restrict_store ctx after_cond cond_term
+          and entered_else = restrict_store ctx after_cond (Logic.not_ cond_term) in
+          let then_out = lower_block ctx entered_then then_
+          and else_out = lower_block ctx entered_else else_ in
+          merge_two_arms ctx ~outer:after_cond ~condition:cond_term (entered_then, then_out)
+            (entered_else, else_out))
   | Connective { connective; left; right } ->
       bind_block store left (fun after_left left_term ->
           let short_guard = if connective = Or then left_term else Logic.not_ left_term in
           let right_guard = if connective = Or then Logic.not_ left_term else left_term in
+          let short_store = restrict_store ctx after_left short_guard
+          and right_entered = restrict_store ctx after_left right_guard in
           let short_out =
             {
               Places.empty_block_outcome with
-              value =
-                Some (restrict_store ctx after_left short_guard, Logic.Boolean (connective <> And));
+              value = Some (short_store, Logic.Boolean (connective <> And));
             }
           in
-          let right_out = lower_block ctx (restrict_store ctx after_left right_guard) right in
+          let right_out = lower_block ctx right_entered right in
           let merged =
             match connective with
-            | And | Implies -> merge_two_arms ctx ~condition:left_term right_out short_out
-            | Or -> merge_two_arms ctx ~condition:left_term short_out right_out
+            | And | Implies ->
+                merge_two_arms ctx ~outer:after_left ~condition:left_term (right_entered, right_out)
+                  (short_store, short_out)
+            | Or ->
+                merge_two_arms ctx ~outer:after_left ~condition:left_term (short_store, short_out)
+                  (right_entered, right_out)
           in
           let value =
             match (merged.value, right_out.value) with
@@ -118,27 +133,38 @@ and lower_choice (ctx : Places.context) (store : Store.t) (choice : Mir.choice) 
         | [ { Mir.tests; guard = None; value } ] ->
             bind_block current_store tests (fun after_test test_term ->
                 Store.assume after_test test_term;
-                lower_block ctx (restrict_store ctx after_test test_term) value)
+                let entered = restrict_store ctx after_test test_term in
+                let out = lower_block ctx entered value in
+                let value =
+                  Option.map
+                    (fun (after, term) ->
+                      ( (if after.Store.condition == entered.condition then
+                           { after with condition = after_test.condition }
+                         else after),
+                        term ))
+                    out.value
+                in
+                { out with value })
         | { Mir.tests; guard; value } :: rest ->
             bind_block current_store tests (fun after_test test_term ->
                 let matched_store = restrict_store ctx after_test test_term in
+                let unmatched_store = restrict_store ctx after_test (Logic.not_ test_term) in
                 let matched_out =
                   match guard with
                   | None -> lower_block ctx matched_store value
                   | Some guard_block ->
                       bind_block matched_store guard_block (fun after_guard guard_term ->
-                          let val_out =
-                            lower_block ctx (restrict_store ctx after_guard guard_term) value
-                          and fall_out =
-                            lower_cases
-                              (restrict_store ctx after_guard (Logic.not_ guard_term))
-                              rest
+                          let val_entered = restrict_store ctx after_guard guard_term
+                          and fall_entered =
+                            restrict_store ctx after_guard (Logic.not_ guard_term)
                           in
-                          merge_two_arms ctx ~condition:guard_term val_out fall_out)
-                and unmatched_out =
-                  lower_cases (restrict_store ctx after_test (Logic.not_ test_term)) rest
-                in
-                merge_two_arms ctx ~condition:test_term matched_out unmatched_out)
+                          let val_out = lower_block ctx val_entered value
+                          and fall_out = lower_cases fall_entered rest in
+                          merge_two_arms ctx ~outer:after_guard ~condition:guard_term
+                            (val_entered, val_out) (fall_entered, fall_out))
+                and unmatched_out = lower_cases unmatched_store rest in
+                merge_two_arms ctx ~outer:after_test ~condition:test_term
+                  (matched_store, matched_out) (unmatched_store, unmatched_out))
       in
       lower_cases store cases
 
