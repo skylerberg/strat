@@ -43,62 +43,22 @@ let read_parameter_value (store : Store.t) (parameter : Mir.parameter) =
 let make_clause_context theory (clauses : Contracts.clauses) ~substitution
     ~(entry_parameters : Mir.parameter list) ~(entry_store : Store.t) ~(exit_store : Store.t)
     ~result ?final_result () =
-  let env = Theory.env theory in
   let list_values store =
     let raw = List.filter_map (read_parameter_value store) entry_parameters in
-    match (entry_parameters, raw) with
-    | { local = Self; _ } :: _, _ :: rest
-      when not
-             (List.exists
-                (fun (parameter : Mir.parameter) -> parameter.local = Self)
-                clauses.parameters) ->
-        rest
-    | _ -> raw
+    let values =
+      match (entry_parameters, raw) with
+      | { local = Self; _ } :: _, _ :: rest
+        when not
+               (List.exists
+                  (fun (parameter : Mir.parameter) -> parameter.local = Self)
+                  clauses.parameters) ->
+          rest
+      | _ -> raw
+    in
+    List.mapi (fun index value -> (index, value)) values
   in
-  let entry_vals = list_values entry_store in
-  let exit_vals = list_values exit_store in
-  let self = ref None and old_self = ref None and self_type = ref None in
-  let locals, old_locals, types =
-    List.fold_left
-      (fun (locals, old_locals, types) (index, (parameter : Mir.parameter)) ->
-        let ty = Encoding.substitute_type env substitution parameter.type_ in
-        let entry_val = List.nth_opt entry_vals index in
-        let exit_val = List.nth_opt exit_vals index in
-        match parameter.local with
-        | Self ->
-            self := exit_val;
-            old_self := entry_val;
-            self_type := Some ty;
-            (locals, old_locals, types)
-        | local ->
-            let key = Locals.Core_local local in
-            let locals =
-              Option.fold ~none:locals ~some:(fun t -> Locals.add key t locals) exit_val
-            in
-            let old_locals =
-              Option.fold ~none:old_locals ~some:(fun t -> Locals.add key t old_locals) entry_val
-            in
-            (locals, old_locals, Locals.add key ty types))
-      (Locals.empty, Locals.empty, Locals.empty)
-      (List.mapi (fun i p -> (i, p)) clauses.parameters)
-  in
-  {
-    Spec.theory;
-    source = clauses.callee;
-    substitution;
-    locals;
-    types;
-    old_locals;
-    self = !self;
-    old_self = !old_self;
-    self_type = !self_type;
-    result;
-    final_result;
-    visited = None;
-    lambdas = [||];
-    binders = [];
-    holds_when = [];
-  }
+  Spec.bind_clauses theory clauses ~substitution ~entries:(list_values entry_store)
+    ~exits:(list_values exit_store) ~result ?final_result ()
 
 let eval_body_cost theory metric path ~substitution ~self_type =
   let env = Theory.env theory in

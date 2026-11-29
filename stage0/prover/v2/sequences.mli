@@ -1,5 +1,3 @@
-type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc.check list }
-
 type element_write = {
   term : Logic.term;
   bounds_checks : Vc.check list;
@@ -22,7 +20,7 @@ val read_element :
   Types.ty ->
   Logic.term ->
   Logic.term ->
-  evaluated
+  Vc.evaluated
 
 val write_element :
   Theory.t ->
@@ -43,7 +41,7 @@ val read_range :
   Logic.term ->
   Logic.term ->
   Logic.term option ->
-  evaluated
+  Vc.evaluated
 
 val write_range :
   Theory.t ->
@@ -54,7 +52,7 @@ val write_range :
   Logic.term ->
   Logic.term option ->
   Logic.term ->
-  evaluated
+  Vc.evaluated
 
 val make_empty_sum_axiom : Theory.t -> Types.ty -> Logic.term -> Logic.term
 
@@ -70,7 +68,7 @@ val eval_map :
   origin:Core.origin ->
   Types.ty ->
   (Logic.term * Logic.term * Core.origin) list ->
-  evaluated
+  Vc.evaluated
 
 val eval_buffer_intrinsic :
   Theory.t ->
@@ -80,7 +78,7 @@ val eval_buffer_intrinsic :
   Types.argument list ->
   Types.ty ->
   Logic.term list ->
-  evaluated
+  Vc.evaluated
 
 val eval_runtime_intrinsic :
   Theory.t ->
@@ -89,4 +87,4 @@ val eval_runtime_intrinsic :
   Intrinsic.runtime ->
   Types.ty ->
   Logic.term list ->
-  evaluated
+  Vc.evaluated

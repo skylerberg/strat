@@ -1,5 +1,3 @@
-type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc.check list }
-
 type element_write = {
   term : Logic.term;
   bounds_checks : Vc.check list;
@@ -9,7 +7,7 @@ type element_write = {
   valid_assumption : Logic.term;
 }
 
-let pure term = { term; assumptions = []; checks = [] }
+let pure = Vc.pure
 
 let make_length theory (element : Types.ty) seq =
   let element = Types.erase_views element in
@@ -72,7 +70,7 @@ let model_of theory (ty : Types.ty) term =
                   Some (element, Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ]))
               | _ -> None)))
 
-let read_element theory ~source ~origin ~is_ghost seq_ty seq_term index_term =
+let read_element theory ~source ~origin ~is_ghost seq_ty seq_term index_term : Vc.evaluated =
   let env = Theory.env theory in
   let location = Env.locate env source origin in
   match model_of theory seq_ty seq_term with
@@ -167,7 +165,8 @@ let write_element theory ~source ~origin seq_ty seq_term index_term new_value =
         valid_assumption;
       }
 
-let read_range theory ~source ~origin ~is_ghost seq_ty seq_term start_term stop_term_opt =
+let read_range theory ~source ~origin ~is_ghost seq_ty seq_term start_term stop_term_opt :
+    Vc.evaluated =
   let env = Theory.env theory in
   let symbols = Theory.symbols theory in
   let location = Env.locate env source origin in
@@ -203,7 +202,8 @@ let read_range theory ~source ~origin ~is_ghost seq_ty seq_term start_term stop_
         in
         { term = result; assumptions = result_model; checks }
 
-let write_range theory ~source ~origin seq_ty seq_term start_term stop_term_opt new_slice =
+let write_range theory ~source ~origin seq_ty seq_term start_term stop_term_opt new_slice :
+    Vc.evaluated =
   let env = Theory.env theory in
   let symbols = Theory.symbols theory in
   let location = Env.locate env source origin in
@@ -402,7 +402,7 @@ let rec eval_literal theory (literal : Language.Literal.t) (ty : Types.ty) =
   in
   (term, valid :: assumes)
 
-let eval_map theory ~source ~origin map_ty entries =
+let eval_map theory ~source ~origin map_ty entries : Vc.evaluated =
   let env = Theory.env theory in
   let symbols = Theory.symbols theory in
   let map_ty = Types.erase_views map_ty in
@@ -485,7 +485,7 @@ let eval_map theory ~source ~origin map_ty entries =
       Env.raise_unsupported location (Literal_of map_ty)
 
 let eval_buffer_intrinsic theory ~source ~origin (operation : Intrinsic.buffer) type_arguments
-    result_type operands =
+    result_type operands : Vc.evaluated =
   let env = Theory.env theory in
   let symbols = Theory.symbols theory in
   let location = Env.locate env source origin in
@@ -558,7 +558,7 @@ let eval_buffer_intrinsic theory ~source ~origin (operation : Intrinsic.buffer) 
         (Intrinsic_at_parameter { operation = Buffer operation; parameter = result_type })
 
 let eval_runtime_intrinsic theory ~source:_ ~origin:_ (operation : Intrinsic.runtime) result_type
-    _operands =
+    _operands : Vc.evaluated =
   let symbols = Theory.symbols theory in
   match operation with
   | System_is_os _ | System_is_architecture _ -> pure (Logic.Symbol (Logic.Symbol.System operation))

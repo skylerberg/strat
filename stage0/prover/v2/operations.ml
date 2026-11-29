@@ -1,6 +1,4 @@
-type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc.check list }
-
-let pure term = { term; assumptions = []; checks = [] }
+let pure = Vc.pure
 let is_nan value = Logic.Operation (Fp_is_nan, [ value ])
 
 let allows_panic (theory : Theory.t) =
@@ -59,7 +57,7 @@ let compare_terms ty (compared : Language.Comparison.t) left right =
     | Greater -> Logic.greater left right
     | Greater_equal -> Logic.greater_equal left right
 
-let convert_from_integer ?(is_spec = false) theory ~source ~origin ty term =
+let convert_from_integer ?(is_spec = false) theory ~source ~origin ty term : Vc.evaluated =
   let location = Env.locate (Theory.env theory) source origin in
   let checks =
     panic_check ~is_spec theory location
@@ -70,7 +68,7 @@ let convert_from_integer ?(is_spec = false) theory ~source ~origin ty term =
 
 let find_width (ty : Types.ty) = Option.map fst (Types.find_integer_bits ty)
 
-let declare_opaque theory ty operation arguments =
+let declare_opaque theory ty operation arguments : Vc.evaluated =
   let sorts = List.map (fun _ -> Logic.Int) arguments in
   let integer =
     Option.map
@@ -83,7 +81,8 @@ let declare_opaque theory ty operation arguments =
   let term = Logic.Apply (symbol, arguments) in
   { term; assumptions = [ Encoding.make_in_range ty term ]; checks = [] }
 
-let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.scalar) left right =
+let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.scalar) left right :
+    Vc.evaluated =
   let location = Env.locate (Theory.env theory) source origin in
   let exact, is_division =
     match operation with
@@ -147,7 +146,7 @@ let compute_exactly (operation : Intrinsic.scalar) left right =
       Env.raise_bug "`%s` has no exact integer result" (Intrinsic.show_operation (Scalar operation))
 
 let eval_shift ~is_spec theory ~source ~origin ~amount_origin (operation : Intrinsic.scalar) ty left
-    right =
+    right : Vc.evaluated =
   let env = Theory.env theory in
   let location = Env.locate env source origin in
   let checks =
@@ -185,7 +184,7 @@ let eval_shift ~is_spec theory ~source ~origin ~amount_origin (operation : Intri
   in
   { term = opaque.term; assumptions = opaque.assumptions @ extra; checks }
 
-let eval_bitwise theory (operation : Intrinsic.scalar) ty left right =
+let eval_bitwise theory (operation : Intrinsic.scalar) ty left right : Vc.evaluated =
   let opaque = declare_opaque theory ty operation [ left; right ] in
   let term = opaque.term in
   let extra =
@@ -223,7 +222,7 @@ let eval_bitwise theory (operation : Intrinsic.scalar) ty left right =
   in
   { term; assumptions = opaque.assumptions @ extra; checks = [] }
 
-let eval_bit_count theory (operation : Intrinsic.scalar) ty value ~fallback =
+let eval_bit_count theory (operation : Intrinsic.scalar) ty value ~fallback : Vc.evaluated =
   let low, _ = Option.get (Encoding.find_bounds ty) in
   match find_width ty with
   | Some bits ->
@@ -266,7 +265,7 @@ let eval_bit_count theory (operation : Intrinsic.scalar) ty value ~fallback =
   | None -> pure (fallback ())
 
 let eval_conversion ~is_spec theory ~source ~origin (operation : Intrinsic.scalar) types operands
-    ~fallback =
+    ~fallback : Vc.evaluated =
   let location = Env.locate (Theory.env theory) source origin in
   match (operation, types) with
   | Convert, [ source_ty; target ]
@@ -323,7 +322,7 @@ let eval_conversion ~is_spec theory ~source ~origin (operation : Intrinsic.scala
   | _ -> pure (fallback ())
 
 let eval_float_or_bit ~is_spec theory ~source ~origin (operation : Intrinsic.scalar) types operands
-    ~fallback =
+    ~fallback : Vc.evaluated =
   match (operation, types) with
   | (Ieee_equal | Ieee_less), ty :: _ when Encoding.find_float_format ty <> None -> (
       match operands with
@@ -396,7 +395,7 @@ let eval_float_or_bit ~is_spec theory ~source ~origin (operation : Intrinsic.sca
   | _ -> eval_conversion ~is_spec theory ~source ~origin operation types operands ~fallback
 
 let eval_primitive ?(is_spec = false) theory ~source ~origin (operation : Intrinsic.scalar) types
-    operands ~arguments ~fallback =
+    operands ~arguments ~fallback : Vc.evaluated =
   let location = Env.locate (Theory.env theory) source origin in
   (match List.find_opt (function Types.Parameter _ | Projection _ -> true | _ -> false) types with
   | Some parameter ->

@@ -19,6 +19,11 @@ and stmt =
 
 and block = stmt list
 
+type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : check list }
+
+val pure : Logic.term -> evaluated
+val of_evaluated : evaluated -> block
+
 val make_check :
   ?cited:Resolve.Names.key * Core.origin ->
   ?holds_when:Types.condition ->

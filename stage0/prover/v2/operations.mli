@@ -1,5 +1,3 @@
-type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc.check list }
-
 val make_float_literal : int * int -> float -> Logic.term
 val compare_terms : Types.ty -> Language.Comparison.t -> Logic.term -> Logic.term -> Logic.term
 
@@ -10,7 +8,7 @@ val convert_from_integer :
   origin:Core.origin ->
   Types.ty ->
   Logic.term ->
-  evaluated
+  Vc.evaluated
 
 val eval_primitive :
   ?is_spec:bool ->
@@ -22,4 +20,4 @@ val eval_primitive :
   Logic.term list ->
   arguments:Core.origin option list ->
   fallback:(unit -> Logic.term) ->
-  evaluated
+  Vc.evaluated

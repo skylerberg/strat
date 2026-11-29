@@ -19,6 +19,10 @@ and stmt =
 
 and block = stmt list
 
+type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : check list }
+
+let pure term = { term; assumptions = []; checks = [] }
+
 let make_check ?cited ?(holds_when = []) ?(is_proven_by_evaluation = false) ?(is_bit_vector = false)
     location obligation goal =
   { obligation; location; cited; holds_when; goal; is_proven_by_evaluation; is_bit_vector }
@@ -31,6 +35,7 @@ let assume_all facts =
 let guard = function Logic.Boolean true -> [] | condition -> [ Guard condition ]
 let assert_check check = [ Assert check ]
 let assert_all checks = List.map (fun check -> Assert check) checks
+let of_evaluated (ev : evaluated) = assert_all ev.checks @ assume_all ev.assumptions
 let scope = function [] -> [] | body -> [ Scope body ]
 let branch = function [] -> [] | arms -> [ Branch arms ]
 

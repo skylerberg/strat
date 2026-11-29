@@ -16,7 +16,35 @@ type context = {
   holds_when : Types.condition;
 }
 
-type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc.check list }
+type evaluated = Vc.evaluated = {
+  term : Logic.term;
+  assumptions : Logic.term list;
+  checks : Vc.check list;
+}
+
+type requirement_result = { evaluated : Vc.evaluated; check : Vc.check }
+
+val bind_clauses :
+  Theory.t ->
+  Contracts.clauses ->
+  substitution:Types.substitution ->
+  entries:(int * Logic.term) list ->
+  exits:(int * Logic.term) list ->
+  result:Logic.term option ->
+  ?final_result:Logic.term ->
+  ?binders:(Logic.symbol * Logic.sort * Logic.term) list ->
+  unit ->
+  context
+
+val eval_requirements :
+  Theory.t ->
+  location:Obligation.location ->
+  callee_path:Path.t ->
+  entry_clauses:Contracts.clauses ->
+  entry_sub:Types.substitution ->
+  req_ctx:context ->
+  filter_capability:(Types.capability -> bool) ->
+  requirement_result list * requirement_result list
 
 val eval : context -> Mir.formula -> evaluated
 val with_evaluating_requires : Path.t -> (unit -> 'a) -> 'a
