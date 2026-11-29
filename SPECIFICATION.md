@@ -1218,7 +1218,11 @@ fn serve(listener: mut Listener)
   function can obtain values of an unconstrained type parameter `T` only
   from its own arguments, so callbacks and bound methods receive only
   arguments of type `T` or sub-values extracted from arguments containing
-  `T`. This assumption does not apply when the generic function can
+  `T`. This also applies to an associated-type projection (such as
+  `Self.Element` in `Iterable.map` or `C.Element` for `C: Iterable`) when
+  the concrete `impl` defines that associated type as an unconstrained
+  generic parameter of the `impl` occurring within `self`'s type. This
+  assumption does not apply when the generic function or `impl` can
   fabricate fresh values of `T`, namely if:
   - a bound method returns `T` or mutates `mut T` without ensuring the
     result is identical to an input (unlike `Ordered.max`),

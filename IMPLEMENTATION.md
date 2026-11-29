@@ -464,7 +464,9 @@ develop as well as make it easier to bootstrap the compiler in parts.
   of a place. A call that passes code to a generic function gets the graphs
   that parametricity gives: one for each way of choosing, for each
   parameter of the code, an argument of the generic function that holds the
-  type parameter. The List calls stage stores the graphs with the call
+  type parameter (resolving associated-type projections through concrete
+  `impl`s, including `Derived_for_view` on inherited trait methods). The
+  List calls stage stores the graphs with the call
   edges. The Group recursion stage, once for each group, decides the group
   with `Size_change.decide`: it closes the graphs of the members without
   `decreases` under composition, lists the calls on a cycle whose
