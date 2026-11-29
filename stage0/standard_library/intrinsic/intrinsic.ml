@@ -343,3 +343,36 @@ let contract_operations_by_path =
           operations))
 
 let find_contract_operation path = Path.Map.find_opt path contract_operations_by_path
+
+type time = Constant_time | Linear_in of int | Unbounded_time
+type allocations = No_allocations | Unknown_allocations
+type cost = { time : time; allocations : allocations }
+
+let classify_cost = function
+  | Scalar
+      ( Add | Subtract | Multiply | Divide | Remainder | Negate | Wrapping_add | Wrapping_subtract
+      | Wrapping_multiply | Add_overflows | Subtract_overflows | Multiply_overflows | Equal | Less
+      | Ieee_equal | Ieee_less | Bit_and | Bit_or | Bit_xor | Complement | Shift_left | Shift_right
+      | Convert | Fits | Square_root | Fused_multiply_add | Floor | Ceiling | Truncate
+      | Round_to_even | To_bits | From_bits | Is_nan | Leading_zeros | Trailing_zeros | Count_ones
+      | Swap_bytes | Rotate_left | Rotate_right | Multiply_high )
+  | Buffer
+      ( Storage_empty | Storage_length | Storage_capacity | Storage_pop | Storage_swap
+      | Storage_range | Storage_as | Storage_address | Array_from_storage | Storage_model
+      | Array_model | Storage_lengthen | Storage_shorten | Storage_push )
+  | Lend Storage_at
+  | Runtime
+      ( Crash | Handle_from | Handle_descriptor | Handle_release | Report_tests_to | Live_blocks
+      | Libc_number _ | System_is_os _ | System_is_architecture _ ) ->
+      { time = Constant_time; allocations = No_allocations }
+  | Runtime Holds_invariant -> { time = Unbounded_time; allocations = Unknown_allocations }
+  | Buffer (Compare_bytes | Storage_remove | Storage_insert) ->
+      { time = Linear_in 0; allocations = No_allocations }
+  | Buffer Find_byte | Runtime Environment_entry ->
+      { time = Unbounded_time; allocations = No_allocations }
+  | Buffer (Storage_set_capacity | Storage_with_capacity | Storage_from_array) ->
+      { time = Linear_in 0; allocations = Unknown_allocations }
+  | Runtime
+      ( Run_test | Libc _ | Coroutine_start | Coroutine_resume | Coroutine_suspend | Tasks_spawn
+      | Shared_new | Shared_update | Shared_key ) ->
+      { time = Unbounded_time; allocations = Unknown_allocations }

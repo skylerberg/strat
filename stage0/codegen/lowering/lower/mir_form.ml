@@ -183,7 +183,7 @@ and lower_basic state (basic : Mir.basic) ~origin =
       Emit_c.Ir_builder.start state.builder failed;
       let message =
         "assert "
-        ^ Lowering.quote_span state (Mir_places.read_spans state).(Core_walk.locate_origin origin)
+        ^ Lowering.quote_span state (Mir_places.read_spans state).(Source.locate_origin origin)
       in
       Emit_c.Ir_builder.finish state.builder
         (Fail

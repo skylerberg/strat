@@ -9,23 +9,23 @@ and field_witness = { field : string; witness : witness }
 
 type t =
   | Shadowing_arm of {
-      arm : Core.origin;
+      arm : Source.origin;
       name : string;
       constant : Path.t;
-      bindings : Core.origin list;
+      bindings : Source.origin list;
     }
-  | Unreachable_arm of { arm : Core.origin }
+  | Unreachable_arm of { arm : Source.origin }
   | Unreachable_alternative of {
-      alternative : Core.origin;
-      previous : Core.origin option;
-      next : Core.origin option;
+      alternative : Source.origin;
+      previous : Source.origin option;
+      next : Source.origin option;
       is_after_alternatives : bool;
     }
   | Not_covered of {
-      match_ : Core.origin;
-      last_arm : Core.origin option;
+      match_ : Source.origin;
+      last_arm : Source.origin option;
       witness : witness list;
       other_witnesses : witness list list;
       may_have_more : bool;
     }
-  | Refutable of { pattern : Core.origin; witness : witness }
+  | Refutable of { pattern : Source.origin; witness : witness }

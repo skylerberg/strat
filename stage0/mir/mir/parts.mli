@@ -10,12 +10,12 @@ type contract_part = {
 
 type lookups = {
   find_form_origin : Path.t -> (Interface.form_origin * Types.substitution) option;
-  read_body_part : Resolve.Names.key -> body_part;
-  read_contract_part : Resolve.Names.key -> contract_part;
+  read_body_part : Path.key -> body_part;
+  read_contract_part : Path.key -> contract_part;
   read_generated_parts : Path.t -> body_part * contract_part;
 }
 
-type 'form sourced = { source : Resolve.Names.key; form : 'form }
+type 'form sourced = { source : Path.key; form : 'form }
 
 val find_code : body_part -> Tree.t option
 val find_graph : body_part -> Graph.t option

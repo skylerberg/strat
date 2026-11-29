@@ -2169,7 +2169,7 @@ let make_angles_package text =
   make_directory [ ("truss.toml", make_manifest "acme.angles"); ("degrees/degrees.truss", text) ]
 
 let turn = Fixtures.Cli.turn
-let angles = { Path.owner = Some "acme"; name = "angles" }
+let angles : Path.package = { owner = Some "acme"; name = "angles" }
 
 let list_published registry name =
   List.map

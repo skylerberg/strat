@@ -44,9 +44,12 @@ type declaration = { key : key; kind : kind; visibility : visibility; generic : 
 type place = { file : Path.file; base : int }
 type file_order = { file : Path.file; index : int }
 
-let show_key key =
-  if key.ordinal = 0 then Path.show key.path
-  else Printf.sprintf "%s#%d" (Path.show key.path) key.ordinal
+let show_key = Path.show_key
+
+let cover_names names : Source.origin Catalog.range =
+  { covering = List.map (fun (name : Syntax.name) : Source.origin -> Written name.id) names }
+
+let cover_path (path : Syntax.path) = cover_names (path.modules @ [ path.last ])
 
 let extract_signature_name (signature : Syntax.signature) =
   match signature.name with Plain_name name | Member_name (_, name) -> name

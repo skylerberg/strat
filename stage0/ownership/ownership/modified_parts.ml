@@ -21,7 +21,7 @@ let is_trait_method (interface : Interface.Lookups.t) key =
       match (interface.names.read_definition container).kind with Trait _ -> true | _ -> false)
   | None -> false
 
-let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
+let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
   let interface = context.lookups.interface in
   match Interface.Impls.read_signature interface key.path with
   | None -> ()

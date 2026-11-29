@@ -1312,7 +1312,7 @@ and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mi
           (Assertion
              {
                definition = frame.source.key.path;
-               condition = Core_walk.locate_origin statement.origin;
+               condition = Source.locate_origin statement.origin;
              })
       in
       Query.declare frame.query (Logic.Constant (symbol, Logic.Bool));

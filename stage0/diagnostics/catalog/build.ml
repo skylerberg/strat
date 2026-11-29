@@ -1,6 +1,6 @@
 let node origin : Nodes.node = Node origin
 
-let cover ({ covering } : Core.origin Description.range) =
+let cover ({ covering } : Source.origin Description.range) =
   { Description.covering = List.map node covering }
 
 let at origin = Description.At (node origin)
@@ -12,13 +12,13 @@ let replace origin pieces = Description.Replace (node origin, pieces)
 let insert_before origin pieces = Description.Insert_before (node origin, pieces)
 let insert_after origin pieces = Description.Insert_after (node origin, pieces)
 
-let map_boundary : Core.origin Description.boundary -> Nodes.node Description.boundary = function
+let map_boundary : Source.origin Description.boundary -> Nodes.node Description.boundary = function
   | Start origin -> Start (node origin)
   | Stop origin -> Stop (node origin)
 
 let delete start stop = Description.Delete (map_boundary start, map_boundary stop)
 
-let remove_entry entry (siblings : Core.origin Description.siblings) =
+let remove_entry entry (siblings : Source.origin Description.siblings) =
   Description.Remove_entry
     {
       entry = cover entry;
@@ -65,7 +65,7 @@ let name_call callee =
   | Some callee -> Printf.sprintf "call to `%s`" (show_callee callee)
   | None -> "call"
 
-let describe_call ?callee (origin : Core.origin) =
+let describe_call ?callee (origin : Source.origin) =
   let call = name_call callee in
   match origin with
   | Written _ -> [ Description.Text ("this " ^ call) ]

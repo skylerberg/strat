@@ -24,6 +24,8 @@ type place = { file : Path.file; base : int }
 type file_order = { file : Path.file; index : int }
 
 val show_key : key -> string
+val cover_names : Syntax.name list -> Source.origin Catalog.range
+val cover_path : Syntax.path -> Source.origin Catalog.range
 val extract_signature_name : Syntax.signature -> Syntax.name
 val classify_receiver : Syntax.parameter list -> Path.receiver
 

@@ -180,12 +180,12 @@ let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
       | type_ -> report_error_type context (Not_viewable_type { at = Written written.id; type_ }))
   | Type_error -> Types.Error Catalog.reported_elsewhere
 
-and elaborate_self context (at : Core.origin) =
+and elaborate_self context (at : Source.origin) =
   match context.self_type with
   | Some self -> Ok self
   | None -> Error (record_diagnostic context.diagnostics (Misplaced_self_type { at }))
 
-and elaborate_self_associated context (at : Core.origin) (key : Syntax.name) =
+and elaborate_self_associated context (at : Source.origin) (key : Syntax.name) =
   match List.assoc_opt key.text context.self_associated with
   | Some fixed -> fixed
   | None -> (
@@ -274,7 +274,7 @@ and check_arity context (path : Syntax.path_type) expected : (unit, Catalog.repo
              (Arity
                 {
                   at = Written path.id;
-                  written = Catalog.cover_path path.path;
+                  written = Resolve.Names.cover_path path.path;
                   expected = List.length expected;
                   given = argument_count;
                 }))
@@ -292,7 +292,7 @@ and check_arity context (path : Syntax.path_type) expected : (unit, Catalog.repo
                        (Argument_kind
                           {
                             at = Written path.id;
-                            written = Catalog.cover_path path.path;
+                            written = Resolve.Names.cover_path path.path;
                             parameter = name;
                             mismatch;
                           });
@@ -307,7 +307,7 @@ and check_arity context (path : Syntax.path_type) expected : (unit, Catalog.repo
         match errors with [] -> Ok () | error :: _ -> Error error)
 
 and elaborate_path_type context (path : Syntax.path_type) : Types.ty =
-  let written = Catalog.cover_path path.path in
+  let written = Resolve.Names.cover_path path.path in
   match find_target context path.path.last with
   | Some (Type_parameter _) when path.arguments <> [] ->
       report_error_type context (Arguments_to_parameter { at = Written path.id; written })
@@ -345,7 +345,7 @@ and elaborate_path_type context (path : Syntax.path_type) : Types.ty =
 
 and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_type) :
     (Types.trait_reference, Catalog.reported) Stdlib.result =
-  let written = Catalog.cover_path path.path in
+  let written = Resolve.Names.cover_path path.path in
   let build_trait_reference trait : (Types.trait_reference, Catalog.reported) Stdlib.result =
     let associated =
       List.sort compare
@@ -417,7 +417,7 @@ and elaborate_trait_bounds context paths =
     List.find_map (function Error report -> Some report | Ok _ -> None) references )
 
 and elaborate_capability_path context (path : Syntax.path_type) : Types.capability list =
-  let written = Catalog.cover_path path.path in
+  let written = Resolve.Names.cover_path path.path in
   match find_target context path.path.last with
   | Some (Type_parameter _) ->
       report_error_capability context
@@ -560,7 +560,7 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
   let report_error diagnostic = Error (record_diagnostic context.diagnostics diagnostic) in
   let elaborate_counted (path : Syntax.path_type) (method_ : Syntax.name option) :
       (Types.resource, Catalog.reported) Stdlib.result =
-    let written = Catalog.cover_path path.path in
+    let written = Resolve.Names.cover_path path.path in
     match find_target context path.path.last with
     | Some (Definition (Capability, capability)) -> (
         match method_ with
@@ -888,7 +888,7 @@ let elaborate_modifies context (signature : Types.signature) (clauses : Syntax.c
     | _ -> true
   in
   let elaborate_entry (value : Syntax.expression) =
-    let at : Core.origin = Written value.id in
+    let at : Source.origin = Written value.id in
     match split_part value with
     | None ->
         report
@@ -943,7 +943,7 @@ let elaborate_modifies context (signature : Types.signature) (clauses : Syntax.c
                                Catalog.read_entry_siblings
                                  (List.map
                                     (fun (entry : Syntax.expression) ->
-                                      { Catalog.covering = [ Core.Written entry.id ] })
+                                      { Catalog.covering = [ Source.Written entry.id ] })
                                     entries)
                                  index;
                            });
@@ -1026,7 +1026,7 @@ let elaborate_type_head context owner (head : Syntax.type_head) =
               (Head_arity
                  {
                    at = Written head.id;
-                   written = Catalog.cover_path head.path;
+                   written = Resolve.Names.cover_path head.path;
                    expected = List.length expected;
                    given = List.length generics;
                  })
@@ -1049,7 +1049,7 @@ let elaborate_type_head context owner (head : Syntax.type_head) =
           (Head_not_a_type
              {
                at = Written head.id;
-               written = Catalog.cover_path head.path;
+               written = Resolve.Names.cover_path head.path;
                kind = Resolve.Names.convert_named kind;
              }) )
   | Some (Unknown report) -> (generics, Types.Error report)

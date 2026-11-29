@@ -1,5 +1,5 @@
-type quoted = { key : Path.key; origin : Core.origin }
-type location = Node of Core.origin | Whole_definition
+type quoted = { key : Path.key; origin : Source.origin }
+type location = Node of Source.origin | Whole_definition
 type call = { at : location; callee : Path.t option }
 type returning = This_method | Named_function of Path.t | This_lambda
 type counting = Upper_bound | Exact
@@ -183,11 +183,11 @@ type required =
   | Clause of Code.t
   | Substituted_clause of {
       clause : quoted;
-      replacements : (Core.origin * Code.t) list;
+      replacements : (Source.origin * Code.t) list;
       type_names : (string * Types.ty) list;
     }
 
-type clause_place = Before_clause of Core.origin | Before_body of Core.origin
+type clause_place = Before_clause of Source.origin | Before_body of Source.origin
 
 type fix =
   | Add_requires of {
@@ -197,7 +197,7 @@ type fix =
       condition : Types.condition;
     }
   | Add_uses of { capability : Types.capability; place : clause_place }
-  | Add_to_uses of { capability : Types.capability; uses : Core.origin }
+  | Add_to_uses of { capability : Types.capability; uses : Source.origin }
 
 type citation = Cited_here | Cited_at of { path : string; line : int }
 type instance = { builtins : (string * Language.Builtin_type.t) list; condition : Types.condition }

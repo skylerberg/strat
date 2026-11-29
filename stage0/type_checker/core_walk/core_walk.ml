@@ -9,9 +9,6 @@ type visit = {
 let ignore_all =
   { expression = ignore; statement = ignore; pattern = ignore; callee = ignore; place = ignore }
 
-let locate_origin : Core.origin -> Syntax.id = function
-  | Written node | Desugared { construct = node; _ } -> node
-
 let compute_place_type : Core.place -> Types.ty = function
   | Local { type_; _ }
   | Constant { type_; _ }
