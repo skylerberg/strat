@@ -577,7 +577,7 @@ starts:
 
 ```truss
 fn to_seconds(hours: UInt64) -> UInt64
-  requires hours <= 24
+  requires hours * 60 * 60 <= UInt64.maximum
 {
   hours * 60 * 60
 }
@@ -710,26 +710,18 @@ Nothing in scope bounds `left` or `right`, so the prover cannot rule out an
 overflow, and the message lists the ways to fix it. Each makes a different promise:
 
 ```truss
-fn add_small(left: UInt8, right: UInt8) -> UInt8
-  requires left <= 100 && right <= 100
+fn add_in_range(left: UInt8, right: UInt8) -> UInt8
+  requires left + right <= UInt8.maximum
 {
   left + right
 }
 
-fn add_or_stay(left: UInt8, right: UInt8) -> UInt8 {
-  if left <= 100 && right <= 100 { left + right } else { left }
-}
-
-fn add_saturating(left: UInt8, right: UInt8) -> UInt8 {
-  left.saturating_add(right)
+fn add_if_fits(left: UInt8, right: UInt8) -> Option[UInt8] {
+  if left <= UInt8.maximum - right { Some(left + right) } else { None }
 }
 
 fn add_checked(left: UInt8, right: UInt8) -> Option[UInt8] {
   left.checked_add(right)
-}
-
-fn add_wrapping(left: UInt8, right: UInt8) -> UInt8 {
-  left.wrapping_add(right)
 }
 
 fn add_or_stop(left: UInt8, right: UInt8) -> UInt8
@@ -738,24 +730,24 @@ fn add_or_stop(left: UInt8, right: UInt8) -> UInt8
   left + right
 }
 
-test "the ways an addition can fit" uses Panic {
-  assert add_small(100, right: 100) == 200
-  assert add_or_stay(200, right: 100) == 200
-  assert add_saturating(200, right: 100) == 255
-  assert add_checked(200, right: 100) == None
-  assert add_wrapping(200, right: 100) == 44
+test "the ways to handle a sum that may not fit" uses Panic {
+  assert add_in_range(100, right: 155) == 255
+  assert add_if_fits(200, right: 100) == None
+  assert add_checked(200, right: 55) == Some(255)
   assert add_or_stop(1, right: 2) == 3
 }
 ```
 
 | Function | Promise |
 |---|---|
-| `add_small` | Every caller proves that its arguments are at most 100: a `requires` clause is a precondition |
-| `add_or_stay` | The `if` establishes the bound before adding |
-| `add_saturating` | The result stops at the type's maximum |
-| `add_checked` | The result is `None` when the sum does not fit |
-| `add_wrapping` | The result wraps around, as hardware arithmetic does |
+| `add_in_range` | Every caller proves that the sum fits: a `requires` clause is a precondition |
+| `add_if_fits` | The `if` establishes the bound before adding, and the other branch says that the sum does not fit |
+| `add_checked` | The same check, done by the standard library: the result is `None` when the sum does not fit |
 | `add_or_stop` | The program stops when the sum does not fit |
+
+Arithmetic in a contract is exact, so `left + right <= UInt8.maximum` states
+the condition itself, not a smaller bound that implies it. Every function
+here returns the true sum or says that there is none.
 
 `uses Panic` declares that a function may stop the program, and the test
 that calls `add_or_stop` declares it too. In code that has `Panic`, an
@@ -841,7 +833,7 @@ result type after `->`:
 
 ```truss
 fn area(width: UInt64, height: UInt64) -> UInt64
-  requires width <= 1000 && height <= 1000
+  requires width * height <= UInt64.maximum
 {
   width * height
 }
@@ -1110,7 +1102,7 @@ every place it passes:
 
 | Parameter | Call | The function may |
 |---|---|---|
-| `items: List[Int64]` | `total(items)` | Read the caller's value, which it sees without a copy |
+| `items: List[Int64]` | `has_negative(items)` | Read the caller's value, which it sees without a copy |
 | `items: mut List[Int64]` | `clear(mut items)` | Change the caller's value, which the caller sees afterward |
 | `item: own String` | `keep(own item)` | Keep the value: the caller gives it up |
 
@@ -1122,12 +1114,13 @@ a range such as `mut numbers[1..]` too when its function declares
 length, as `sort` does and `push` does not.
 
 ```truss
-fn total(numbers: List[Int64]) -> Int64 {
-  var sum: Int64 = 0
+fn has_negative(numbers: List[Int64]) -> Bool {
   for number in numbers {
-    sum = sum.saturating_add(number)
+    if number < 0 {
+      return true
+    }
   }
-  sum
+  false
 }
 
 fn reset(numbers: mut List[Int64]) {
@@ -1137,9 +1130,9 @@ fn reset(numbers: mut List[Int64]) {
 }
 
 test "parameter modes" {
-  var numbers = [3, 4, 5]
-  assert total(numbers) == 12
-  assert total(numbers[1..]) == 9
+  var numbers = [3, -4, 5]
+  assert has_negative(numbers)
+  assert !has_negative(numbers[2..])
   reset(mut numbers)
   assert numbers == [0, 0, 0]
 }
@@ -1352,7 +1345,7 @@ null.
 ### Records
 
 ```truss
-type Rectangle(width: UInt64, height: UInt64)
+type Rectangle(width: UInt32, height: UInt32)
   derives Equal
 
 test "building and reading a record" {
@@ -1409,13 +1402,14 @@ field of that name:
 ```truss
 type Point(x: Int64, y: Int64)
 
-fn sum(point: Point) -> Int64 {
+fn is_on_diagonal(point: Point) -> Bool {
   let (x, y) = point
-  x.saturating_add(y)
+  x == y
 }
 
 test "a record pattern" {
-  assert sum(Point(x: 1, y: 2)) == 3
+  assert is_on_diagonal(Point(x: 2, y: 2))
+  assert !is_on_diagonal(Point(x: 1, y: 2))
 }
 ```
 
@@ -1456,38 +1450,42 @@ A method is a function whose name is its type's name, a dot, and its own
 name:
 
 ```truss
-type Rectangle(width: UInt64, height: UInt64)
+type Rectangle(width: UInt32, height: UInt32)
   derives Equal
 
-fn Rectangle.square(size: UInt64) -> Rectangle {
+fn Rectangle.square(size: UInt32) -> Rectangle {
   Rectangle(width: size, height: size)
 }
 
 fn Rectangle.area(self) -> UInt64 {
-  self.width.saturating_multiply(self.height)
+  UInt64.from_integer(self.width) * UInt64.from_integer(self.height)
 }
 
 fn Rectangle.can_hold(self, other: Rectangle) -> Bool {
   self.width > other.width && self.height > other.height
 }
 
-fn Rectangle.double_width(mut self) {
-  self.width = self.width.saturating_multiply(2)
+fn Rectangle.rotate(mut self) {
+  let width = self.width
+  self.width = self.height
+  self.height = width
 }
 
 test "methods" {
   var frame = Rectangle(width: 30, height: 50)
   assert frame.area() == 1500
   assert frame.can_hold(Rectangle.square(10))
-  mut frame.double_width()
-  assert frame.width == 60
-  assert Rectangle.area(frame) == 3000
+  mut frame.rotate()
+  assert frame.width == 50
+  assert Rectangle.area(frame) == 1500
 }
 ```
 
 - A method whose first parameter is `self` is called on a value:
   `frame.area()`. `self` takes a mode as any parameter does: `self`,
   `mut self`, or `own self`.
+- `area` returns a `UInt64`, which holds the product of any two `UInt32`s,
+  so the types alone prove that the multiplication fits.
 - A method without `self`, such as `Rectangle.square`, is called on the
   type. It is how Truss writes a constructor.
 - Every method can also be called through its type's name, as
@@ -1736,16 +1734,16 @@ fn first_long_word(words: List[String]) -> Option[UInt64] {
 }
 
 fn count_lines() -> UInt64
-  uses Console, RunForever
+  uses Console, Panic, RunForever
 {
   var count: UInt64 = 0
   while Console.read_line() is Some(_) {
-    count = count.saturating_add(1)
+    count += 1
   }
   count
 }
 
-test "is" uses RunForever {
+test "is" uses Panic, RunForever {
   assert first_long_word(["truss", "go"]) == Some(5)
   var screen = console.CapturedConsole.new(input: ["first", "second"])
   let count = provide mut screen {
@@ -1756,7 +1754,10 @@ test "is" uses RunForever {
 ```
 
 `count_lines` reads until the input ends, which nothing guarantees will
-happen, so it declares `uses RunForever`, and so does its test.
+happen, so it declares `uses RunForever`. Nothing bounds how many lines it
+reads either, so `count += 1` may overflow, and `count_lines` declares
+`uses Panic`: a count past `UInt64.maximum` stops the program. Its test
+declares both.
 
 #### let else
 
@@ -1816,7 +1817,7 @@ file of its module changes nothing.
 `point.truss`:
 
 ```truss
-public type Point(x: Int64, y: Int64)
+public type Point(x: UInt32, y: UInt32)
   derives Equal
 
 public fn origin() -> Point {
@@ -1835,16 +1836,12 @@ public fn report(point: Point)
 ```truss
 use geometry
 
-public fn manhattan(from: geometry.Point, to: geometry.Point) -> Int64 {
-  span(from.x, second: to.x).saturating_add(span(from.y, second: to.y))
+public fn manhattan(from: geometry.Point, to: geometry.Point) -> UInt64 {
+  UInt64.from_integer(span(from.x, second: to.x)) + UInt64.from_integer(span(from.y, second: to.y))
 }
 
-fn span(first: Int64, second: Int64) -> Int64 {
-  if first > second {
-    first.saturating_subtract(second)
-  } else {
-    second.saturating_subtract(first)
-  }
+fn span(first: UInt32, second: UInt32) -> UInt32 {
+  if first > second { first - second } else { second - first }
 }
 ```
 
@@ -2122,20 +2119,22 @@ test "reading elements" {
 #### Changing elements
 
 ```truss
-fn double_each(numbers: mut List[Int64]) {
+fn zero_negatives(numbers: mut List[Int64]) {
   for number in mut numbers {
-    number = number.saturating_multiply(2)
+    if number < 0 {
+      number = 0
+    }
   }
 }
 
 test "changing elements" {
-  var numbers = [3, 1, 2]
+  var numbers = [3, -1, 2]
   mut numbers.sort()
-  assert numbers == [1, 2, 3]
-  double_each(mut numbers)
-  assert numbers == [2, 4, 6]
+  assert numbers == [-1, 2, 3]
+  zero_negatives(mut numbers)
+  assert numbers == [0, 2, 3]
   numbers[0] = 10
-  assert numbers == [10, 4, 6]
+  assert numbers == [10, 2, 3]
 }
 ```
 
@@ -2198,15 +2197,17 @@ fn parsed(texts: List[String]) -> List[Int64] {
   texts.filter_map(fn(text) { Int64.parse(text).ok() })
 }
 
-fn total_length(words: List[String]) -> UInt64 {
-  words.fold[UInt64](0, combine: fn(total, word) { total.saturating_add(word.length()) })
+fn longest_length(words: List[String]) -> UInt64 {
+  words.fold[UInt64](0, combine: fn(longest, word) {
+    if word.length() > longest { word.length() } else { longest }
+  })
 }
 
 test "transforming" {
   assert evens([1, 2, 3, 4]) == [2, 4]
   assert lengths(["a", "abc"]) == [1, 3]
   assert parsed(["1", "x", "3"]) == [1, 3]
-  assert total_length(["ab", "cde"]) == 5
+  assert longest_length(["ab", "cde"]) == 3
 }
 ```
 
@@ -2225,7 +2226,8 @@ test "transforming" {
 - **A lambda knows that its argument is an element of the collection,** and
   nothing more. In `numbers.map(fn(number) { number * 2 })`, the
   multiplication fits only where the caller's `requires` bounds every
-  element. Otherwise use `saturating_multiply`.
+  element. Otherwise `numbers.map(fn(number) { number.checked_multiply(2) })`
+  gives `None` for each element whose double does not fit.
 
 ### Strings
 
@@ -2356,11 +2358,13 @@ which keys were first inserted, so a program that walks a map gives the same
 output every run.
 
 ```truss
-fn count_words(text: String) -> Map[String, UInt64] {
+fn count_words(text: String) -> Map[String, UInt64]
+  uses Panic
+{
   var counts: Map[String, UInt64] = [:]
   for word in text.split_whitespace() {
     mut counts.update(word.copy(), default: 0, change: fn(count) {
-      count = count.saturating_add(1)
+      count += 1
     })
   }
   counts
@@ -2375,7 +2379,7 @@ fn group_by_lowercase(words: List[String]) -> Map[String, List[String]] {
   groups
 }
 
-test "maps" {
+test "maps" uses Panic {
   var ports = ["http": 80, "https": 443]
   assert ports.get("https") == Some(443)
   assert ports.get("ftp") == None
@@ -2401,9 +2405,10 @@ test "maps" {
   reads a value, and the compiler proves the key is present; `get` returns
   an `Option`.
 - `update` changes the value for a key in place, inserting the default
-  first when the key is missing. Its lambda takes the value `mut`. Nothing
-  bounds how often a word repeats, so the count saturates rather than
-  overflowing.
+  first when the key is missing. Its lambda takes the value `mut`. The prover
+  sees no bound on how often a word repeats, so `count += 1` may overflow,
+  and `count_words` declares `uses Panic`. A lambda's capabilities come from
+  its body, and `update` passes them on.
 - `get_or_insert` also inserts the default when the key is missing, then
   lends the value `mut` for the rest of the statement. `group_by_lowercase`
   pushes onto each key's list this way, with no index into a separate list.
@@ -2657,19 +2662,19 @@ fn parse_known_port(text: String) -> UInt16
   UInt16.parse(text).expect("the port is a constant of this program")
 }
 
-fn checked_count(count: UInt64) -> UInt64
+fn withdraw(balance: UInt64, amount: UInt64) -> UInt64
   uses Panic
 {
-  if count > 1000 {
-    Panic.crash("more than a thousand items is a bug in the caller")
+  if amount > balance {
+    Panic.crash("a withdrawal larger than the balance is a bug in the caller")
   }
-  count
+  balance - amount
 }
 
 fn main(arguments: List[String]) -> ExitCode
   uses Console, Panic
 {
-  Console.print_line("${parse_known_port("8080")} ${checked_count(3)}")
+  Console.print_line("${parse_known_port("8080")} ${withdraw(10, amount: 3)}")
   Console.print_line("${third([1, 2])}")
   ExitCode.success
 }
@@ -2677,7 +2682,7 @@ fn main(arguments: List[String]) -> ExitCode
 
 ```text
 $ truss run
-8080 3
+8080 7
 panic: the list holds at least three items
   at standard/option/option.truss:239:13
   called at main.truss:4:3
@@ -2700,7 +2705,9 @@ $ echo $?
   as they are.
 - **`Panic.crash(message)`** stops the program on purpose. The panic's
   message goes to standard error with where it happened and the chain of
-  calls that led there, and the program exits with status 101.
+  calls that led there, and the program exits with status 101. A crash never
+  returns, so after the `if` in `withdraw` the prover knows that `amount` is
+  at most `balance`, and `balance - amount` fits.
 - **A panic cannot be caught.** Code that caught one could go on with a
   value whose invariant was broken partway through an update. A program that
   must not stop proves that it cannot panic instead.
@@ -2766,19 +2773,20 @@ A lowercase type parameter is a `UInt64` known when the code is compiled. An
 array's length is one:
 
 ```truss
-fn sum_array[count: UInt64](values: Array[Int64, count]) -> Int64 {
-  var total: Int64 = 0
-  for value in values {
-    total = total.saturating_add(value)
-  }
-  total
+fn last_of[count: UInt64](values: Array[Int64, count]) -> Int64
+  requires count > 0
+{
+  values[count - 1]
 }
 
 test "a value parameter" {
   let triple: Array[Int64, 3] = [1, 2, 3]
-  assert sum_array(triple) == 6
+  assert last_of(triple) == 3
 }
 ```
+
+`count` is a value in the body and in the contract, so `values[count - 1]`
+is in bounds wherever `count > 0`.
 
 ### Generic types
 
@@ -3119,6 +3127,8 @@ When one list must hold values of different types, a sum type names them,
 and implements the trait by passing each call on to the value it holds:
 
 ```truss
+use standard.math
+
 trait Shape {
   fn area(self) -> Float64
 }
@@ -3136,7 +3146,7 @@ impl Shape for Square {
 impl Shape for Circle {
   fn area(self) -> Float64
   {
-    3.14159 * self.radius * self.radius
+    math.pi * self.radius * self.radius
   }
 }
 
@@ -3200,7 +3210,7 @@ fn above(numbers: List[Int64], threshold: Int64) -> List[Int64] {
 }
 
 test "lambdas" {
-  assert apply_twice(5, step: fn(value) { value.saturating_multiply(2) }) == 20
+  assert apply_twice(20, step: fn(value) { value / 2 }) == 5
   assert above([1, 5, 10], threshold: 4) == [5, 10]
   var scores = [10, 20, 30]
   mut scores.update_each(fn(score) { score = score / 2 })
@@ -3443,13 +3453,13 @@ rules of [views](#views): it cannot outlive the function that made it. A
 lambda that reads nothing from around it can be returned and stored:
 
 ```truss
-fn incrementer() -> fn(Int64) -> Int64 {
-  fn(value) { value.saturating_add(1) }
+fn parity_check() -> fn(Int64) -> Bool {
+  fn(value) { value % 2 == 0 }
 }
 
 test "a returned lambda" {
-  let next = incrementer()
-  assert next(41) == 42
+  let is_even = parity_check()
+  assert is_even(42)
 }
 ```
 
@@ -3590,17 +3600,17 @@ needs `Handles`:
 use standard.files
 
 fn count_lines(name: String) -> Result[UInt64, SystemError]
-  uses FileRead, Handles, RunForever
+  uses FileRead, Handles, Panic, RunForever
 {
   var reader = FileRead.open(Path.new(name))?
   var count: UInt64 = 0
   while mut reader.read_line()? is Some(_) {
-    count = count.saturating_add(1)
+    count += 1
   }
   Ok(count)
 }
 
-test "a handle on a memory file" uses RunForever {
+test "a handle on a memory file" uses Panic, RunForever {
   var disk = files.MemoryFiles.new().with_text(Path.new("a.txt"), contents: "one\ntwo\n")
   let counted = provide mut disk {
     count_lines("a.txt")
@@ -3610,7 +3620,9 @@ test "a handle on a memory file" uses RunForever {
 ```
 
 Reading until the end of a file has no measure the compiler can see, so
-`count_lines` declares `uses RunForever`. A handle is closed when its owner
+`count_lines` declares `uses RunForever`, and its count has no bound, so it
+declares `uses Panic`, as the console's `count_lines` in
+[Chapter 5](#is) does. A handle is closed when its owner
 is done with it, on every path, and closing it never fails. A handle is not `Copyable`, so it has exactly one
 owner.
 
@@ -3743,7 +3755,7 @@ passes once passes every time, until its code changes.
 
 ```truss
 fn price_with_tax(cents: UInt64) -> UInt64
-  requires cents <= 1_000_000
+  requires cents + cents / 10 <= UInt64.maximum
 {
   cents + cents / 10
 }
@@ -3929,7 +3941,7 @@ code does:
 
 ```truss
 fn price_with_tax(cents: UInt64) -> UInt64
-  requires cents <= 1_000_000
+  requires cents + cents / 10 <= UInt64.maximum
 {
   cents + (echo cents / 10)
 }
@@ -3976,14 +3988,14 @@ with a note at the clause.
 
 ```truss
 fn double(value: Int64) -> Int64
-  requires value >= -1000 && value <= 1000
+  requires Int64.minimum <= value * 2 && value * 2 <= Int64.maximum
   ensures result == value * 2
 {
   value * 2
 }
 
 fn quadruple(value: Int64) -> Int64
-  requires value >= -500 && value <= 500
+  requires Int64.minimum <= value * 4 && value * 4 <= Int64.maximum
   ensures result == value * 4
 {
   double(double(value))
@@ -3997,15 +4009,20 @@ test "contracts" {
 **A caller knows a function only by its signature.** The prover never looks
 inside `double` when it checks `quadruple`. Without `ensures result == value
 * 2`, nothing tells it that `double(value)` is small enough to pass to
-`double` again:
+`double` again, or that `quadruple` returns `value * 4`:
 
 ```text
-main.truss:10:3: error[prover.requires]: `value >= -1000 && value <= 1000` may not hold for this call to `double`.
+main.truss:11:3: error[prover.requires]: `Int64.minimum <= value * 2 && value * 2 <= Int64.maximum` may not hold for this call to `double`.
   |   double(double(value))
   |   ^^^^^^^^^^^^^^^^^^^^^
   note: main.truss:2:12: This is the clause that must hold.
 
-1 error
+main.truss:11:3: error[prover.ensures]: `result == value * 4` may not hold when the function returns here.
+  |   double(double(value))
+  |   ^^^^^^^^^^^^^^^^^^^^^
+  note: main.truss:9:11: This is the clause that must hold.
+
+2 errors
 ```
 
 This rule is what makes Truss scale. Each function is proven once, against
@@ -4027,14 +4044,14 @@ which is how a contract describes a change:
 type Counter(count: UInt64)
 
 fn Counter.increment(mut self)
-  requires self.count < 100
+  requires self.count < UInt64.maximum
   ensures self.count == old(self.count) + 1
 {
   self.count += 1
 }
 
 fn add_two(counter: mut Counter)
-  requires counter.count < 50
+  requires counter.count + 2 <= UInt64.maximum
   ensures counter.count == old(counter.count) + 2
 {
   mut counter.increment()
@@ -4182,7 +4199,7 @@ otherwise. A loop invariant says how large `total` can be:
 
 ```truss
 fn sum_below(limit: UInt64) -> UInt64
-  requires limit <= 1000
+  requires limit * limit <= UInt64.maximum
   ensures result <= limit * limit
 {
   var total: UInt64 = 0
@@ -4301,11 +4318,11 @@ positive, or doubling it would not bring it closer to `limit`:
 
 ```truss
 fn first_power_of_two_above(limit: UInt64) -> UInt64
-  requires limit < 1_000_000
+  requires limit <= UInt64.maximum / 2
 {
   var power: UInt64 = 1
   while power <= limit
-    invariant power >= 1 && power <= 2_000_000
+    invariant power >= 1
   {
     power *= 2
   }
@@ -4337,31 +4354,37 @@ A `cost` clause bounds a resource that a call uses, and the compiler proves
 it from the body and from the cost clauses of the calls the body makes:
 
 ```truss
-fn gain(change: Int64) -> Int64
+fn is_gain(change: Int64) -> Bool
   cost time O(1)
 {
-  if change > 0 { change } else { 0 }
+  change > 0
 }
 
-fn total_gain(changes: List[Int64]) -> Int64
+fn count_gains(changes: List[Int64]) -> UInt64
   cost time O(changes.length())
 {
-  var total: Int64 = 0
-  for change in changes {
-    total = total.saturating_add(gain(change))
+  var count: UInt64 = 0
+  for change in changes
+    invariant count <= visited.length()
+  {
+    if is_gain(change) {
+      count += 1
+    }
   }
-  total
+  count
 }
 
 test "a cost bound" {
-  assert total_gain([3, -2, 4]) == 7
+  assert count_gains([3, -2, 4]) == 2
 }
 ```
 
 **A function that a cost-bounded function calls states a cost too.** The
 prover bounds a call only by the callee's `cost` clause, as it knows the
-callee's result only by its `ensures`. Without `cost time O(1)` on `gain`,
-`total_gain` proves no bound.
+callee's result only by its `ensures`. Without `cost time O(1)` on `is_gain`,
+`count_gains` proves no bound. The invariant is what keeps `count += 1` from
+overflowing: a count of the iterations so far is at most the length of
+`changes`.
 
 | Clause | Promises |
 |---|---|
@@ -4486,20 +4509,20 @@ time. A proof block is removed from the compiled program.
 
 ```truss
 fn double(value: Int64) -> Int64
-  requires value >= -1000 && value <= 1000
+  requires Int64.minimum <= value * 2 && value * 2 <= Int64.maximum
   ensures result == value * 2
 {
   value * 2
 }
 
 theorem doubling_is_even(value: Int64)
-  requires value >= -1000 && value <= 1000
+  requires Int64.minimum <= value * 2 && value * 2 <= Int64.maximum
   ensures double(value) % 2 == 0
 {
 }
 
 theorem doubles_are_even(values: view List[Int64])
-  requires forall i in 0..values.length() => values[i] >= -1000 && values[i] <= 1000
+  requires forall i in 0..values.length() => Int64.minimum <= values[i] * 2 && values[i] * 2 <= Int64.maximum
   ensures forall i in 0..values.length() => double(values[i]) % 2 == 0
 {
   assert forall i in 0..values.length() => {
@@ -4509,7 +4532,7 @@ theorem doubles_are_even(values: view List[Int64])
 }
 
 fn half_of_double(value: Int64) -> Int64
-  requires value >= -1000 && value <= 1000
+  requires Int64.minimum <= value * 2 && value * 2 <= Int64.maximum
   ensures result == value
 {
   let doubled = double(value)
@@ -4639,34 +4662,35 @@ A `parallel` block runs each statement directly inside it, a *branch*, at
 the same time, and ends when every branch has ended:
 
 ```truss
-fn sum(numbers: List[Int64]) -> Int64 {
+fn sum(numbers: List[Int64]) -> Option[Int64] {
   var total: Int64 = 0
   for number in numbers {
-    total = total.saturating_add(number)
+    total = total.checked_add(number)?
   }
-  total
+  Some(total)
 }
 
-fn parallel_sum(numbers: List[Int64]) -> Int64 {
+fn parallel_sum(numbers: List[Int64]) -> Option[Int64] {
   let halves = numbers.split_at(numbers.length() / 2)
   parallel {
     let left = sum(halves.first)
     let right = sum(halves.second)
   }
-  left.saturating_add(right)
+  left?.checked_add(right?)
 }
 
-fn square_all(numbers: mut List[Int64]) {
+fn halve_all(numbers: mut List[Int64]) {
   parallel for number in mut numbers {
-    number = number.saturating_multiply(number)
+    number = number / 2
   }
 }
 
 test "parallel code" {
-  assert parallel_sum([1, 2, 3, 4]) == 10
-  var numbers = [1, 2, 3]
-  square_all(mut numbers)
-  assert numbers == [1, 4, 9]
+  assert parallel_sum([1, 2, 3, 4]) == Some(10)
+  assert parallel_sum([Int64.maximum, 1]) == None
+  var numbers = [2, 4, 6]
+  halve_all(mut numbers)
+  assert numbers == [1, 2, 3]
 }
 ```
 
@@ -4708,24 +4732,24 @@ function declares `uses Tasks`:
 use standard.files
 use standard.tasks
 
-fn total_size(first: String, second: String) -> Result[UInt64, SystemError]
+fn same_contents(first: String, second: String) -> Result[Bool, SystemError]
   uses Tasks, FileRead
 {
   concurrent {
     let one = FileRead.read_text(Path.new(first))?
     let two = FileRead.read_text(Path.new(second))?
   }
-  Ok(one.length().saturating_add(two.length()))
+  Ok(one == two)
 }
 
 test "concurrent reads" uses Panic, RunForever {
   var disk = files.MemoryFiles.new()
     .with_text(Path.new("a"), contents: "abc")
     .with_text(Path.new("b"), contents: "de")
-  let size = provide mut disk, tasks.SeededTasks.new(1) {
-    total_size("a", second: "b")
+  let same = provide mut disk, tasks.SeededTasks.new(1) {
+    same_contents("a", second: "b")
   }
-  assert size.ok() == Some(5)
+  assert same.ok() == Some(false)
 }
 ```
 
@@ -4733,7 +4757,7 @@ test "concurrent reads" uses Panic, RunForever {
   use the capabilities of the code around them, and may leave the block.
 - **A branch that leaves the block with `?`, `return`, or `break` cancels
   the others,** waits for them to end, and then leaves. Here, if the first
-  read fails, the second is cancelled and `total_size` returns the error.
+  read fails, the second is cancelled and `same_contents` returns the error.
 - **In a cancelled task, a standard capability call that would wait returns
   at once,** with `Err(SystemError.Cancelled)`, `None`, or nothing.
   `Tasks.cancelled()` tells a task whether it is cancelled.
@@ -4760,7 +4784,7 @@ The standard library's `tasks` module holds the tools tasks share:
 ```truss
 use standard.tasks
 
-fn produce_and_consume() -> Int64
+fn produce_and_consume() -> List[Int64]
   uses Tasks, RunForever
 {
   let channel: tasks.Channel[Int64] = tasks.Channel.new()
@@ -4772,11 +4796,11 @@ fn produce_and_consume() -> Int64
       channel.close()
     }
     let received = {
-      var total: Int64 = 0
+      var numbers: List[Int64] = []
       while channel.receive() is Some(number) {
-        total = total.saturating_add(number)
+        mut numbers.push(number)
       }
-      total
+      own numbers
     }
   }
   received
@@ -4786,7 +4810,7 @@ test "a channel between two tasks" uses Panic, RunForever {
   let received = provide tasks.SeededTasks.new(7) {
     produce_and_consume()
   }
-  assert received == 6
+  assert received == [1, 2, 3]
 }
 ```
 
@@ -4865,11 +4889,11 @@ test "a cursor's provided methods" {
   assert Countdown(left: 5).take(2).to_list() == [4, 3]
   assert Countdown(left: 5).skip(3).to_list() == [1, 0]
   assert Countdown(left: 4).count() == 4
-  var sums: List[UInt64] = []
-  for left, right in Countdown(left: 2).zip(Countdown(left: 2)) {
-    mut sums.push(left.saturating_add(right))
+  var pairs: List[String] = []
+  for left, right in Countdown(left: 2).zip(Countdown(left: 3)) {
+    mut pairs.push("${left}-${right}")
   }
-  assert sums == [2, 0]
+  assert pairs == ["1-2", "0-1"]
 }
 ```
 
@@ -4993,9 +5017,11 @@ impl Iterable for Board {
 
 fn filled(board: Board) -> UInt64 {
   var total: UInt64 = 0
-  for cell in board {
+  for cell in board
+    invariant total <= visited.length()
+  {
     if cell {
-      total = total.saturating_add(1)
+      total += 1
     }
   }
   total
