@@ -1531,8 +1531,10 @@ function type, plus the terms `time(visit)`, `allocations(visit)`,
   accept all inputs allowed by `requires` and satisfy `ensures` on them; a
   caller's own function parameter is accepted if its clauses imply the
   callee's. Other function values guarantee nothing.
-- **An `impl` method must repeat its trait method's callback contracts
-  clause for clause.**
+- **An `impl` method keeps its trait method's callback contracts.** A
+  parameter with no callback clauses inherits the trait's; if the `impl`
+  restates them, its `requires` and `ensures` must be equivalent to the
+  trait's under the method's precondition.
 - **`visit.ensures(...)` is a specification-only relation** stating that the
   function passed for parameter `visit` may produce the given result for the
   given inputs (a `mut` input passes its entry value followed by its exit

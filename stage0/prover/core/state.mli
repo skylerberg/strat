@@ -21,6 +21,15 @@ type contract = {
   result_kind : [ `Returns | `Lends ];
 }
 
+type callback_context = {
+  source : source;
+  locals : Logic.term Locals.t;
+  types : Types.ty Locals.t;
+  self : Logic.term option;
+  self_type : Types.ty option;
+  substitution : Types.substitution;
+}
+
 type known_function =
   | Named of {
       path : Path.t;
@@ -30,7 +39,7 @@ type known_function =
       group_member : Path.t option;
       may_abort : bool;
     }
-  | Own of { name : string; callback : Mir.callback }
+  | Own of { name : string; callback : Mir.callback; inherited : callback_context option }
 
 type ruled_out = { capability : Types.capability; condition : Catalog.Prover.quoted list }
 type kept = Every_capability | Capabilities of Types.capability list

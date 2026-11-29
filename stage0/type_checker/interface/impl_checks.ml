@@ -242,79 +242,6 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
           if (not trait.is_capability) && impl.impl_uses <> Types.no_capabilities then
             Checking.report state (Uses_on_trait_impl { at = Written trait_path.id }))
 
-let list_callback_contracts (definition : Syntax.definition) =
-  let parameters =
-    match definition.kind with
-    | Function { signature; _ } | Method_declaration signature -> signature.parameters
-    | _ -> []
-  in
-  List.filter_map
-    (fun (parameter : Syntax.parameter) ->
-      match parameter.kind with
-      | Named_parameter { name; type_ = { kind = Function_type { clauses; _ }; _ }; _ } ->
-          Some
-            ( name.text,
-              List.filter
-                (fun (clause : Syntax.clause) ->
-                  match clause.kind with
-                  | Requires _ | Ensures _ -> true
-                  | Uses _ | Cost _ | Decreases _ | Modifies _ | Clause_error -> false)
-                clauses )
-      | Named_parameter _ | Self_parameter _ | Parameter_error -> None)
-    parameters
-
-let list_named_definitions (resolved : Resolve.resolved) clauses =
-  let targets = ref [] in
-  let visit =
-    Syntax_walk.make_deep_visitor
-      {
-        Syntax_walk.ignore_all with
-        expression =
-          (fun expression ->
-            match expression.kind with
-            | Name name | Member (_, name) -> (
-                match resolved.names.(name.id) with
-                | Some ((Definition _ | Variant _ | Module _) as target) ->
-                    targets := target :: !targets
-                | _ -> ())
-            | _ -> ());
-      }
-  in
-  List.iter (Syntax_walk.walk_clause visit) clauses;
-  List.rev !targets
-
-let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trait declaration =
-  let elaboration = state.elaboration in
-  match state.lookups.find_key declaration with
-  | None -> ()
-  | Some key ->
-      let written = list_callback_contracts state.definition in
-      let declared_resolution = elaboration.read_resolved Interface key
-      and written_resolution = elaboration.read_resolved Interface state.key in
-      List.iter
-        (fun (parameter, (clauses : Syntax.clause list)) ->
-          let written_clauses = Option.value ~default:[] (List.assoc_opt parameter written) in
-          if
-            List.map Syntax_print.show_clause clauses
-            <> List.map Syntax_print.show_clause written_clauses
-            || list_named_definitions declared_resolution clauses
-               <> list_named_definitions written_resolution written_clauses
-          then
-            Checking.report state
-              (Callback_contract_mismatch
-                 {
-                   at = Written name.id;
-                   name = name.text;
-                   trait;
-                   parameter;
-                   declaration = key;
-                   clauses =
-                     List.map
-                       (fun (clause : Syntax.clause) : Source.origin -> Written clause.id)
-                       clauses;
-                 }))
-        (list_callback_contracts (elaboration.names.read_definition key))
-
 let check_impl_method (state : Checking.state) (name : Syntax.name) (written : Types.signature)
     (impl : Types.impl_interface) =
   let list_bounds = Checking.list_bounds state in
@@ -425,6 +352,4 @@ let check_impl_method (state : Checking.state) (name : Syntax.name) (written : T
                                part;
                                trait = impl.implements.trait;
                              })
-                    | None ->
-                        check_callback_contracts state name ~trait:impl.implements.trait
-                          implemented.declaration)))
+                    | None -> ())))

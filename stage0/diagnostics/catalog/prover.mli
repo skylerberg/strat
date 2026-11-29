@@ -132,6 +132,10 @@ type obligation =
   | Cost_promise of { promise : promise; unstated : (Path.t * Types.ty) list }
   | Impl_precondition of { clause : quoted }
   | Trait_precondition of { clause : quoted }
+  | Impl_callback_requires of { parameter : string; clause : quoted }
+  | Trait_callback_requires of { parameter : string; clause : quoted }
+  | Impl_callback_ensures of { parameter : string; clause : quoted }
+  | Trait_callback_ensures of { parameter : string; clause : quoted }
   | Impl_capability_condition of { capability : Types.capability; clause : quoted }
   | Postcondition of { clause : quoted; promiser : Path.t option; moment : postcondition_moment }
   | Law_may_fail of { trait : Types.trait_reference; law : string; for_type : Types.ty }

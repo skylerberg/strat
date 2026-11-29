@@ -235,14 +235,25 @@ let find_parameter_type (environment : State.environment) (callee : t) index =
 
 let find_callback (frame : State.frame) (callee : t) position ~known =
   match callee.target with
-  | Definition { declaration; declaration_substitution; _ } ->
-      Option.bind (Contracts.find_callee_clauses frame.environment declaration)
-        (fun (clauses : State.clauses) ->
-          Option.map
-            (fun callback ->
-              ( clauses.callee,
-                Contracts.make_entry_frame frame clauses ~arguments:known
-                  ~substitution:declaration_substitution,
-                callback ))
-            (List.assoc_opt position clauses.callbacks))
+  | Definition { declaration; declaration_substitution; _ } -> (
+      let lookup clauses substitution =
+        Option.map
+          (fun callback ->
+            ( clauses.State.callee,
+              Contracts.make_entry_frame frame clauses ~arguments:known ~substitution,
+              callback ))
+          (List.assoc_opt position clauses.callbacks)
+      in
+      match
+        Option.bind (Contracts.find_callee_clauses frame.environment declaration) (fun clauses ->
+            lookup clauses declaration_substitution)
+      with
+      | Some _ as callback -> callback
+      | None ->
+          Option.bind (Contracts.find_inherited_clauses frame.environment declaration)
+            (fun (trait_clauses, trait_substitution) ->
+              lookup trait_clauses
+                (Types.combine_substitutions
+                   (Types.substitute_substitution declaration_substitution trait_substitution)
+                   declaration_substitution)))
   | Function_value | Intrinsic _ -> None
