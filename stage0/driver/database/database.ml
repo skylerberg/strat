@@ -306,9 +306,9 @@ let find_checker (stage : Kind.stage) : checker option =
   | Check_ownership -> Some Ownership
   | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
   | Check_unexported -> Some Unexported
-  | Declare | Synthesize | Resolve_grant | Evaluate_constant | Derive_interface | Compute_type_facts
-  | Generate_mir | List_calls | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate
-  | Run_test | Render _ | Decide ->
+  | Declare | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
+  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _
+  | Decide ->
       None
 
 let has_unchecked_body (database : t) (package : Path.package) =
@@ -1103,7 +1103,7 @@ let list_definitions_naming (database : t) (path : Path.t) =
           :: List.map
                (fun (key : Resolve.Names.key) -> key.path)
                ((make_name_lookups database).list_members owner name))
-    | Top _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _ | Unresolved _ -> [ path ]
+    | Top _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _ -> [ path ]
   in
   List.sort_uniq compare
     (List.concat_map
@@ -1166,10 +1166,6 @@ module For_testing = struct
 
   let make_mir_lookups database = Lookups.make_mir database Tracker.untracked
 
-  let read_derived_form database path =
-    try Infer.derive_form (Lookups.make_infer database Tracker.untracked) path
-    with Tracker.Reads_failed_fact -> None
-
   let read_core database path =
     Option.bind ((make_mir_lookups database).find_form_origin path)
       (fun ((origin : Interface.form_origin), substitution) ->
@@ -1179,8 +1175,7 @@ module For_testing = struct
           | Written key | Inherited key ->
               Option.map
                 (fun (checked : Infer.checked) -> checked.form)
-                (read_checked_body database key)
-          | Derived _ -> read_derived_form database path))
+                (read_checked_body database key)))
 
   let read_ownership (database : t) (key : Resolve.Names.key) =
     Tracker.read database Tracker.untracked Facts.ownership.whole key.module_.package

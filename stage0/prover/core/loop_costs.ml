@@ -255,11 +255,11 @@ let find_constant_count bounds =
 
 let is_written_in_home_package (environment : State.environment) callee =
   match environment.lookups.mir.find_form_origin callee with
-  | Some (Written key, _) ->
+  | Some (Written key, _) when not (Path.is_derived_method key.path) ->
       Path.compare_package (Path.locate_package key.path)
         (Path.locate_package environment.home.path)
       = 0
-  | Some ((Derived _ | Inherited _), _) | None -> false
+  | Some ((Written _ | Inherited _), _) | None -> false
 
 let explain_uncounted_potential (environment : State.environment) (call : Amounts.call_amount)
     metric : Catalog.Prover.unbounded =

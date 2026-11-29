@@ -839,82 +839,17 @@ let check interface ~names source_lookups (key : Resolve.Names.key) form =
   check_form interface source_lookups ~path:key.path ~key:(Some key) form;
   check_written_origins names key form
 
-let check_derived_origins path (form : Core.t) =
-  let check subject (origin : Core.origin) =
-    match origin with
-    | Desugared { desugaring = Derived; _ } -> ()
-    | Written _ | Desugared _ ->
-        Harness.fail "%s: %s has an origin other than its `derives` entry" (Path.show path) subject
-  in
-  check "the definition" form.origin;
-  Core_walk.walk_definition
-    {
-      Core_walk.ignore_all with
-      expression = (fun (node : Core.expression) -> check "an expression" node.origin);
-      statement = (fun (node : Core.statement) -> check "a statement" node.origin);
-      pattern = (fun (node : Core.pattern) -> check "a pattern" node.origin);
-    }
-    form.definition
-
-let check_derived interface source_lookups path form =
-  check_form interface source_lookups ~path ~key:None form;
-  check_derived_origins path form
-
-let list_provided_methods interface (impl : Types.impl_interface) =
-  match Interface.Definition.find_trait_interface interface impl.implements.trait with
-  | Some trait ->
-      List.filter_map
-        (fun (method_ : Types.trait_method) ->
-          if method_.provided then Some method_.method_name else None)
-        trait.methods
-  | None -> []
-
-let check_derived_impls database interface (names : Resolve.Names.lookups) (type_ : Path.t) =
-  let is_todo =
-    match Interface.Definition.find_type_interface interface type_ with
-    | Some { shape = Todo_type; _ } -> true
-    | Some _ | None -> false
-  in
-  let check_impl count (impl : Path.t) =
-    match Interface.Definition.find_impl_interface interface impl with
-    | None -> Harness.fail "`%s` has no interface" (Path.show impl)
-    | Some impl_interface ->
-        let provided = list_provided_methods interface impl_interface in
-        List.fold_left
-          (fun count (name, receiver) ->
-            let path : Path.t = Method { owner = impl; name; receiver } in
-            match Database.For_testing.read_derived_form database path with
-            | Some form ->
-                check_derived interface (Database.make_source_lookups database) path form;
-                count + 1
-            | None when List.mem name provided -> count
-            | None -> Harness.fail "`%s` has no core form for `%s`" (Path.show impl) name
-            | exception Compiler_bug.Bug bug ->
-                Harness.fail "`%s`, `%s`: %s" (Path.show impl) name (Compiler_bug.to_string bug))
-          count impl_interface.impl_methods
-  in
-  if is_todo then 0
-  else
-    List.fold_left
-      (fun count (_, (impl : Path.t)) ->
-        match impl with
-        | Derived { type_ = derived; _ } when Path.equal derived type_ -> check_impl count impl
-        | _ -> count)
-      0
-      (names.list_impls_of_type (Path.locate_package type_) type_)
-
 let check_file database (file : Path.file) =
   let interface = Database.make_interface_lookups database in
   let names = Database.make_name_lookups database in
   List.fold_left
     (fun count (declaration : Resolve.Names.declaration) ->
       let key = declaration.key in
-      let written =
+      if Path.is_derived_impl key.path then count
+      else
         match Database.read_checked_body database key with
         | Some checked ->
             check interface ~names (Database.make_source_lookups database) key checked.form;
-            1
-        | None -> 0
-      in
-      count + written + check_derived_impls database interface names key.path)
+            count + 1
+        | None -> count)
     0 (names.list_declarations_in file)

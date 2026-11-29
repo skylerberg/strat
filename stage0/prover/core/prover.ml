@@ -69,94 +69,103 @@ let list_integer_instances (lookups : Lookups.t) (path : Path.t) =
     (self @ generics)
   |> List.filter (fun (shown, _) -> shown <> [])
 
-let translate_derived_default (lookups : Lookups.t) (key : Resolve.Names.key)
-    (source : State.source) =
-  let derives_default =
-    match Interface.Definition.find_interface lookups.interface key.path with
-    | Some (Interface.Environment.Type_interface interface) ->
-        List.exists (Well_known.is Default) interface.derives
-    | _ -> Facts.raise_bug "%s is not a type" (Path.show key.path)
-  in
-  let path =
-    Well_known.make_impl_method_path Default_default
-      ~impl:(Derived { type_ = key.path; trait = Well_known.make_path Default })
-  in
-  if derives_default && Option.is_some (Mir.read_code lookups.mir path) then
-    let outcome =
-      match Translate.find_circular_proof lookups source ~path with
-      | Some circular -> circular
-      | None -> Translate.translate_function lookups source ~path
-    in
-    List.map
-      (fun (obligation : Obligation.t) ->
-        match Catalog.Prover_description.find_code obligation.obligation with
-        | Invariant -> { obligation with obligation = Derived_default_invariant }
-        | _ -> obligation)
-      outcome.obligations
-  else []
+let find_derived_default_type = function
+  | Path.Method
+      {
+        owner = Impl { for_type; trait = { path = trait; _ }; is_derived = true; _ };
+        name = "default";
+        receiver = Static;
+      }
+    when Well_known.is Default trait ->
+      Some for_type
+  | _ -> None
+
+let map_derived_default_obligations (outcome : Obligation.outcome) : Obligation.outcome =
+  {
+    outcome with
+    obligations =
+      List.map
+        (fun (obligation : Obligation.t) ->
+          match Catalog.Prover_description.find_code obligation.obligation with
+          | Invariant -> { obligation with obligation = Derived_default_invariant }
+          | _ -> obligation)
+        outcome.obligations;
+  }
 
 let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
-  let interface = lookups.interface.read_interface key
-  and source = Contracts.read_source_at_key lookups key in
   try
-    match (interface, lazy (Translate.find_circular_proof lookups source ~path:key.path)) with
-    | (Function_interface _ | Test_interface _), _
-      when Mir.find_code (lookups.mir.read_body_part key) = None -> (
-        match Mir.read_defaults lookups.mir key.path with
-        | Some { form = _ :: _; _ } ->
-            Obligations (Translate.translate_defaults lookups source ~path:key.path)
-        | Some { form = []; _ } | None -> Not_proven_here)
-    | Trait_interface _, _ -> Not_proven_here
-    | _, (lazy (Some circular)) -> Obligations circular
-    | Theorem_interface _, _ ->
-        Obligations (Translate.translate_function lookups source ~path:key.path)
-    | (Function_interface _ | Test_interface _), _ -> (
-        let prove_with substitution =
-          Translate.translate_function ~substitution lookups source ~path:key.path
-        in
-        let defaults = Translate.translate_defaults lookups source ~path:key.path in
-        match list_integer_instances lookups key.path with
-        | [] ->
-            Obligations (Translate.merge_outcomes [ prove_with Types.no_substitution; defaults ])
-        | instances ->
-            let outcomes =
-              List.map
-                (fun (builtins, substitution) ->
-                  let outcome = prove_with substitution in
-                  {
-                    outcome with
-                    Obligation.obligations =
-                      List.map
-                        (fun (obligation : Obligation.t) ->
-                          { obligation with instance = { obligation.instance with builtins } })
-                        outcome.obligations;
-                  })
-                instances
+    match find_derived_default_type key.path with
+    | Some type_ -> (
+        match Mir.read_type_clauses lookups.mir type_ with
+        | Some { form = { invariants = _ :: _; _ }; _ }
+          when Option.is_some (Mir.read_code lookups.mir key.path) ->
+            let source = Contracts.read_source_at_key lookups key in
+            let outcome =
+              match Translate.find_circular_proof lookups source ~path:key.path with
+              | Some circular -> circular
+              | None -> Translate.translate_function lookups source ~path:key.path
             in
-            Obligations (Translate.merge_outcomes (outcomes @ [ defaults ])))
-    | Constant_interface _, _ ->
-        Obligations (Translate.translate_constant lookups source ~path:key.path)
-    | Impl_interface _, _ ->
-        let outcomes = translate_impl lookups key source in
-        Obligations (Translate.merge_outcomes outcomes)
-    | (Law_proof_interface _ | Error_interface _), _ -> Not_proven_here
-    | Type_interface _, _ -> (
-        let has_defaults () =
-          match Mir.read_defaults lookups.mir key.path with
-          | Some { form = _ :: _; _ } -> true
-          | Some { form = []; _ } | None -> false
-        in
-        match Mir.read_type_clauses lookups.mir key.path with
-        | Some { form = { invariants = _ :: _; _ }; _ } ->
-            let outcome = Translate.translate_type lookups source ~path:key.path in
-            Obligations
-              {
-                outcome with
-                obligations = outcome.obligations @ translate_derived_default lookups key source;
-              }
-        | Some { form = { potential; _ }; _ } when Option.is_some potential || has_defaults () ->
-            Obligations (Translate.translate_type lookups source ~path:key.path)
-        | Some _ | None -> Not_proven_here)
+            Obligations (map_derived_default_obligations outcome)
+        | _ -> Not_proven_here)
+    | None when Path.is_derived_impl key.path || Path.is_derived_method key.path -> Not_proven_here
+    | None -> (
+        let interface = lookups.interface.read_interface key
+        and source = Contracts.read_source_at_key lookups key in
+        match (interface, lazy (Translate.find_circular_proof lookups source ~path:key.path)) with
+        | (Function_interface _ | Test_interface _), _
+          when Mir.find_code (lookups.mir.read_body_part key) = None -> (
+            match Mir.read_defaults lookups.mir key.path with
+            | Some { form = _ :: _; _ } ->
+                Obligations (Translate.translate_defaults lookups source ~path:key.path)
+            | Some { form = []; _ } | None -> Not_proven_here)
+        | Trait_interface _, _ -> Not_proven_here
+        | _, (lazy (Some circular)) -> Obligations circular
+        | Theorem_interface _, _ ->
+            Obligations (Translate.translate_function lookups source ~path:key.path)
+        | (Function_interface _ | Test_interface _), _ -> (
+            let prove_with substitution =
+              Translate.translate_function ~substitution lookups source ~path:key.path
+            in
+            let defaults = Translate.translate_defaults lookups source ~path:key.path in
+            match list_integer_instances lookups key.path with
+            | [] ->
+                Obligations
+                  (Translate.merge_outcomes [ prove_with Types.no_substitution; defaults ])
+            | instances ->
+                let outcomes =
+                  List.map
+                    (fun (builtins, substitution) ->
+                      let outcome = prove_with substitution in
+                      {
+                        outcome with
+                        Obligation.obligations =
+                          List.map
+                            (fun (obligation : Obligation.t) ->
+                              { obligation with instance = { obligation.instance with builtins } })
+                            outcome.obligations;
+                      })
+                    instances
+                in
+                Obligations (Translate.merge_outcomes (outcomes @ [ defaults ])))
+        | Constant_interface _, _ ->
+            Obligations (Translate.translate_constant lookups source ~path:key.path)
+        | Impl_interface _, _ ->
+            let outcomes = translate_impl lookups key source in
+            Obligations (Translate.merge_outcomes outcomes)
+        | (Law_proof_interface _ | Error_interface _), _ -> Not_proven_here
+        | Type_interface _, _ -> (
+            let has_defaults () =
+              match Mir.read_defaults lookups.mir key.path with
+              | Some { form = _ :: _; _ } -> true
+              | Some { form = []; _ } | None -> false
+            in
+            match Mir.read_type_clauses lookups.mir key.path with
+            | Some { form = { invariants = _ :: _; _ }; _ } ->
+                Obligations (Translate.translate_type lookups source ~path:key.path)
+            | Some { form = { potential; _ }; _ } when Option.is_some potential || has_defaults ()
+              ->
+                Obligations (Translate.translate_type lookups source ~path:key.path)
+            | Some _ | None -> Not_proven_here))
   with Facts.Unsupported { location; construct; foreign_definition } ->
     Unsupported { location; construct; foreign = foreign_definition }
 

@@ -7,7 +7,6 @@ val elaborated : Interface.Environment.elaborated_interface Tracker.fact
 val interface : Interface.Environment.interface Tracker.view
 val checked_interface : Interface.Environment.interface Tracker.view
 val checked_elaborated : Interface.Environment.elaborated_interface Tracker.view
-val derived_interface : Types.impl_interface Tracker.fact
 val type_facts : Interface.Environment.type_facts Tracker.fact
 val signature_check : unit Tracker.fact
 
@@ -25,8 +24,6 @@ val body_mir : Mir.body_part Tracker.view
 
 val ownership_modes :
   ((Syntax.id * Language.Mode.t) list * (Source.node_id * Source.node_id) list) Tracker.view
-
-val generated_mir : (Mir.body_part * Mir.contract_part) Tracker.fact
 
 type call_node = { callees : Path.t list; size_changes : Mir.Size_change.summary }
 

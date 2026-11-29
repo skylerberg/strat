@@ -509,7 +509,8 @@ let find_compiler_given_result (frame : State.frame) (callee : Callee.t)
     when Encoding.is_equality_identity frame.environment self_type ->
       Some (Without_contract (Some (frame, Logic.equal left right)))
   | ( Some Equal_equal,
-      (Impl { impl = Derived _; _ } | Derived_for_view { viewed = Derived _; _ }),
+      ( Impl { impl = Path.Impl { is_derived = true; _ }; _ }
+      | Derived_for_view { viewed = Path.Impl { is_derived = true; _ }; _ } ),
       [ left; right ] ) ->
       let spent =
         Amounts.spend_derived_equality frame callee values ~result_type:declared_result_type

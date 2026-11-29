@@ -106,7 +106,7 @@ let use_path cursor : Syntax.path option =
     if not (Cursor.is_at_end cursor) then Cursor.fail cursor Line_break_after_module_path;
     names
   with
-  | last :: modules -> Some { modules = List.rev modules; last }
+  | last :: modules -> Some { modules = List.rev modules; last; resolved = None }
   | [] -> None
   | exception Cursor.Failed -> None
 

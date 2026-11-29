@@ -8,12 +8,10 @@ type stage =
   | Evaluate_constant
   | Elaborate_header
   | Elaborate
-  | Derive_interface
   | Compute_type_facts
   | Check_signature
   | Check_contract
   | Check_body
-  | Generate_mir
   | List_calls
   | Group_recursion
   | Find_aborts
@@ -42,12 +40,10 @@ let stages =
     Evaluate_constant;
     Elaborate_header;
     Elaborate;
-    Derive_interface;
     Compute_type_facts;
     Check_signature;
     Check_contract;
     Check_body;
-    Generate_mir;
     List_calls;
     Group_recursion;
     Find_aborts;
@@ -86,7 +82,6 @@ type fact =
   | Header
   | Interface
   | Elaboration
-  | Derived_interface
   | Type_facts
   | Signature_check
   | Checked_interface
@@ -95,7 +90,6 @@ type fact =
   | Ownership_modes
   | Body_mir
   | Contract_mir
-  | Generated_mir
   | Callees
   | Size_changes
   | Recursion_group
@@ -122,7 +116,6 @@ let facts =
     Header;
     Interface;
     Elaboration;
-    Derived_interface;
     Type_facts;
     Signature_check;
     Checked_interface;
@@ -131,7 +124,6 @@ let facts =
     Ownership_modes;
     Body_mir;
     Contract_mir;
-    Generated_mir;
     Callees;
     Size_changes;
     Recursion_group;
@@ -240,12 +232,10 @@ let show_stage = function
   | Evaluate_constant -> "value"
   | Elaborate_header -> "header"
   | Elaborate -> "interface"
-  | Derive_interface -> "derived interface"
   | Compute_type_facts -> "type facts"
   | Check_signature -> "signature check"
   | Check_contract -> "contract"
   | Check_body -> "checked body"
-  | Generate_mir -> "generated MIR"
   | List_calls -> "call edges"
   | Group_recursion -> "recursion group"
   | Find_aborts -> "abort sites"
@@ -269,14 +259,12 @@ let show_fact = function
   | Constant_value -> "value"
   | Header -> "header"
   | Interface | Elaboration | Checked_interface -> "interface"
-  | Derived_interface -> "derived interface"
   | Type_facts -> "type facts"
   | Signature_check -> "signature check"
   | Contract -> "contract"
   | Body_form | Ownership_modes -> "checked body"
   | Body_mir -> "MIR of the body"
   | Contract_mir -> "MIR of the contract"
-  | Generated_mir -> "generated MIR"
   | Callees -> "call edges"
   | Size_changes -> "size-change graphs"
   | Recursion_group -> "recursion group"
@@ -315,22 +303,21 @@ let show_lookup = function
   | Tests -> "tests of a name"
 
 let is_signature = function
-  | Header | Trait_header | Constant_value | Interface | Elaboration | Derived_interface
-  | Type_facts | Signature_check | Checked_interface | Contract | Contract_mir ->
+  | Header | Trait_header | Constant_value | Interface | Elaboration | Type_facts | Signature_check
+  | Checked_interface | Contract | Contract_mir ->
       true
-  | Resolved _ | Grant | Body_form | Ownership_modes | Body_mir | Generated_mir | Callees
-  | Size_changes | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort
-  | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ->
+  | Resolved _ | Grant | Body_form | Ownership_modes | Body_mir | Callees | Size_changes
+  | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort | Ownership
+  | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ->
       false
 
 let list_read_targets = function
   | Interface -> [ Interface; Checked_interface ]
   | Signature_check -> [ Checked_interface ]
-  | ( Resolved _ | Grant | Trait_header | Constant_value | Header | Elaboration | Derived_interface
-    | Type_facts | Checked_interface | Contract | Body_form | Ownership_modes | Body_mir
-    | Contract_mir | Generated_mir | Callees | Size_changes | Recursion_group | Proof_group
-    | Termination | Aborts_outside_group | May_abort | Ownership | Proof | Lowered | Test_key
-    | Evaluation | Test_run | Unit _ ) as fact ->
+  | ( Resolved _ | Grant | Trait_header | Constant_value | Header | Elaboration | Type_facts
+    | Checked_interface | Contract | Body_form | Ownership_modes | Body_mir | Contract_mir | Callees
+    | Size_changes | Recursion_group | Proof_group | Termination | Aborts_outside_group | May_abort
+    | Ownership | Proof | Lowered | Test_key | Evaluation | Test_run | Unit _ ) as fact ->
       [ fact ]
 
 let lookups_of_definition = [ Imports; Declaration; Tree; Text; Place; Container; Contained ]

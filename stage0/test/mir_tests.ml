@@ -547,6 +547,7 @@ let () =
             module_;
             trait = { path = Top { module_; name = "Shape" }; arguments = []; associated = [] };
             for_type = Top { module_; name = type_name };
+            is_derived = false;
           }
       in
       let parts = make_mir_parts packages in
@@ -932,7 +933,13 @@ let make_call_edge_lookups text : Mir.Call_edges.lookups =
   }
 
 let make_derived_impl type_name trait : Path.t =
-  Derived { type_ = Support.make_top_path "app.main" type_name; trait = Well_known.make_path trait }
+  Impl
+    {
+      module_ = Support.parse_module "app.main";
+      trait = { path = Well_known.make_path trait; arguments = []; associated = [] };
+      for_type = Support.make_top_path "app.main" type_name;
+      is_derived = true;
+    }
 
 let expect_paths ~expected paths =
   let actual = List.sort compare (List.map Path.show paths) in

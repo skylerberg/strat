@@ -49,7 +49,7 @@ let rec find_offending_expression (state : State.state) ~bound (value : Syntax.e
       | Some _ as offending -> offending
       | None -> find_offending_expression state ~bound:(list_bound_locals pattern @ bound) body)
   | Quantified { binder = Binder_type _; _ } -> None
-  | Name _ | Member _ | Bracket _ -> find_in_resolved ()
+  | Name _ | Member _ | Bracket _ | Resolved _ -> find_in_resolved ()
   | Call (_, arguments) -> (
       match Tables.find_call state.tables value.id with
       | Some { callee = Constructor _; _ } ->

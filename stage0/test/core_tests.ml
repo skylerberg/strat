@@ -383,19 +383,23 @@ let () =
         (Support.list_declarations packages (Support.parse_module "app.main")))
 
 let () =
-  Harness.test "a `todo` type has no derived core form" (fun () ->
+  Harness.test "a `todo` type has no derived core body" (fun () ->
       let packages = Support.setup [ ("app.main", "type Later = todo\n  derives Equal\n") ] in
+      let module_ = Support.parse_module "app.main" in
       let path =
         Well_known.make_impl_method_path Equal_equal
           ~impl:
-            (Derived
+            (Impl
                {
-                 type_ = Top { module_ = Support.parse_module "app.main"; name = "Later" };
-                 trait = Well_known.make_path Equal;
+                 module_;
+                 trait = { path = Well_known.make_path Equal; arguments = []; associated = [] };
+                 for_type = Top { module_; name = "Later" };
+                 is_derived = true;
                })
       in
-      if Database.For_testing.read_derived_form (Support.make_database packages) path <> None then
-        Harness.fail "it has a core form");
+      match Database.For_testing.read_core (Support.make_database packages) path with
+      | Some ({ definition = Function { body = None; _ }; _ }, _) | None -> ()
+      | Some _ -> Harness.fail "it has a core body");
   Harness.test "every derived method of a record and of a sum type satisfies the invariants"
     (fun () ->
       let packages = Support.setup [ ("app.main", Fixtures.Core.types_deriving_every_trait) ] in
@@ -460,7 +464,15 @@ let () =
         (list_observed "twice"));
   Harness.test "a method of a derived impl has the generated core form" (fun () ->
       let packages = Support.setup [ ("app.main", text) ] in
-      let owner : Path.t = Derived { type_ = both; trait = Well_known.make_path Equal } in
+      let owner : Path.t =
+        Impl
+          {
+            module_ = Support.parse_module "app.main";
+            trait = { path = Well_known.make_path Equal; arguments = []; associated = [] };
+            for_type = both;
+            is_derived = true;
+          }
+      in
       match
         ( Database.For_testing.read_core (Support.make_database packages)
             (Method { owner; name = "equal"; receiver = Instance Read }),

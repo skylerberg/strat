@@ -59,6 +59,7 @@ type t =
   | Deserialize
   | Serializer
   | Deserializer
+  | Serialization_error
   | Deserialize_required
   | Deserialize_optional
   | Unknown_variant
@@ -238,6 +239,7 @@ let items =
     (Deserialize, [ "serialization" ], "Deserialize");
     (Serializer, [ "serialization" ], "Serializer");
     (Deserializer, [ "serialization" ], "Deserializer");
+    (Serialization_error, [ "serialization" ], "Error");
     (Deserialize_required, [ "serialization" ], "required");
     (Deserialize_optional, [ "serialization" ], "optional");
     (Unknown_variant, [ "serialization" ], "unknown_variant");

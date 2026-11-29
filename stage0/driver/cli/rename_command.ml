@@ -105,21 +105,23 @@ let parse_module_path package text =
   | { member = Some _; _ } | (exception Outcome.Cannot_run _) -> None
 
 let list_definition_occurrences database (names : Resolve.Names.lookups) (key : Resolve.Names.key) =
-  let source_lookups = Database.make_source_lookups database in
-  match Database.read_resolved database key with
-  | Some resolved ->
-      let ({ file; base } : Resolve.Names.place) = source_lookups.read_place key in
-      let tables =
-        Option.map
-          (fun (checked : Infer.checked) -> checked.tables)
-          (Database.read_checked_body database key)
-      in
-      List.map
-        (fun ({ span; target } : Inspect.References.occurrence) ->
-          (file, Source.Definition_span.to_file ~base span, target))
-        (Inspect.References.list_occurrences ~path:key.path (source_lookups.read_spans key)
-           (names.read_definition key) resolved tables)
-  | None -> []
+  if Path.is_derived_impl key.path || Path.is_derived_method key.path then []
+  else
+    let source_lookups = Database.make_source_lookups database in
+    match Database.read_resolved database key with
+    | Some resolved ->
+        let ({ file; base } : Resolve.Names.place) = source_lookups.read_place key in
+        let tables =
+          Option.map
+            (fun (checked : Infer.checked) -> checked.tables)
+            (Database.read_checked_body database key)
+        in
+        List.map
+          (fun ({ span; target } : Inspect.References.occurrence) ->
+            (file, Source.Definition_span.to_file ~base span, target))
+          (Inspect.References.list_occurrences ~path:key.path (source_lookups.read_spans key)
+             (names.read_definition key) resolved tables)
+    | None -> []
 
 let list_module_occurrences database snapshot packages (module_ : Path.module_) =
   let names = Database.make_name_lookups database in

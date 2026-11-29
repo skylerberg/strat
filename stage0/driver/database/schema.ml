@@ -94,13 +94,9 @@ let tables =
      ^ ", generics BLOB, copyable BLOB, plain BLOB, view BLOB, holds_function BLOB, contains BLOB")
       [];
     keyed_by_id "constant_value" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
-    keyed_by_id "derived_interface" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
     fact_of_definition "contract" (state ^ ", mir BLOB, form BLOB");
     fact_of_definition ~has_index_without_value:true "body"
       (state ^ ", mir BLOB, form BLOB, tables BLOB, places_without_keyword BLOB, mode_keywords BLOB");
-    keyed_by_id "generated_mir"
-      ("path INTEGER PRIMARY KEY, " ^ state ^ ", body BLOB, contract BLOB")
-      [];
     keyed_by_id "call_node"
       ("path INTEGER PRIMARY KEY, " ^ state ^ ", callees BLOB, size_changes BLOB")
       [];

@@ -59,6 +59,7 @@ type t =
   | Deserialize
   | Serializer
   | Deserializer
+  | Serialization_error
   | Deserialize_required
   | Deserialize_optional
   | Unknown_variant

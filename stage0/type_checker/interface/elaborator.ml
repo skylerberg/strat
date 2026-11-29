@@ -1181,7 +1181,7 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
       ( Ok
           (Trait_parts { trait_generics; requires; associated_types; associated_capabilities; laws }),
         context )
-  | Impl { trait_; type_ = head; uses; members } -> (
+  | Impl { trait_; type_ = head; uses; members; _ } -> (
       let impl_generics, for_type = elaborate_type_head context path head in
       match elaborate_trait_reference ~capability:true context trait_ with
       | Error report -> (Error report, context)

@@ -26,7 +26,8 @@ let is_visible packages (module_ : Path.module_) visibility =
        packages
 
 let is_shown packages (declaration : Resolve.Names.declaration) =
-  is_visible packages declaration.key.module_ declaration.visibility
+  (not (Path.is_derived_impl declaration.key.path || Path.is_derived_method declaration.key.path))
+  && is_visible packages declaration.key.module_ declaration.visibility
 
 let list_shown_packages (names : Resolve.Names.lookups) packages =
   List.sort_uniq Path.compare_package

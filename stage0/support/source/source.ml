@@ -1,5 +1,5 @@
 type node_id = int
-type desugaring = Rewrite | For_loop | Quantifier | Try | Derived
+type desugaring = Rewrite | For_loop | Quantifier | Try
 type origin = Written of node_id | Desugared of { construct : node_id; desugaring : desugaring }
 
 let locate_origin = function Written node | Desugared { construct = node; _ } -> node

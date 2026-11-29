@@ -2,7 +2,6 @@ type t = {
   find_interface : Path.t -> Environment.interface option;
   read_interface : Resolve.Names.key -> Environment.interface;
   read_scope : Resolve.Names.key -> Environment.known_bounds Environment.scope;
-  find_derived_interface : type_:Path.t -> trait:Path.t -> Types.impl_interface option;
   read_type_facts : Path.t -> Environment.type_facts;
   find_grant : Path.package -> Path.package -> Environment.grant option;
   find_key : Path.t -> Resolve.Names.key option;

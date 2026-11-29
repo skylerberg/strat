@@ -196,12 +196,13 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
   | Mut, (Temporary | With_mode (Own, _)) ->
       State.report state (Temporary_passed_mut { at = Written value.id; recipient })
   | Own, With_mode (Own, _) ->
-      State.check_when_final state (fun () ->
-          let final_type = State.finalize_type state type_ in
-          if
-            State.decide_property state Interface.Properties.Plain final_type
-            = Interface.Properties.Holds
-          then State.report state (Redundant_own { at = Written value.id; type_ = final_type }))
+      if not (Path.is_derived_method state.key.path) then
+        State.check_when_final state (fun () ->
+            let final_type = State.finalize_type state type_ in
+            if
+              State.decide_property state Interface.Properties.Plain final_type
+              = Interface.Properties.Holds
+            then State.report state (Redundant_own { at = Written value.id; type_ = final_type }))
   | Own, (Temporary | Lent _) -> ()
   | Own, Place when Hashtbl.find_opt state.yielded value.id = Some Mut ->
       note_place_without_keyword state env value ~needs:Mut

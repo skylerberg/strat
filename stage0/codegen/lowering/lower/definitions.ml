@@ -118,26 +118,17 @@ let make_code context (path : Path.t) (instantiation : Ground.instantiation) : c
         Instances.make_substitution context.lookups.interface path interface instantiation
       in
       let enclosing_impl =
-        match path with
-        | Method { owner = (Impl _ | Derived _) as impl; _ } -> Some impl
-        | _ -> None
+        match path with Method { owner = Impl _ as impl; _ } -> Some impl | _ -> None
       in
       match (context.lookups.mir.find_form_origin path, path) with
       | Some (Written key, _), _ ->
           make_function_code context ~enclosing_impl key ~interface ~substitution
-      | Some (Derived type_key, _), _ ->
-          {
-            (make_unwritten_code ~definition:type_key.path ~substitution ~result:interface.output) with
-            written = Some (read_written context type_key);
-            enclosing_impl;
-          }
-      | ( Some (Inherited declaration, trait_substitution),
-          Method { owner = (Impl _ | Derived _) as impl; _ } ) ->
+      | Some (Inherited declaration, trait_substitution), Method { owner = Impl _ as impl; _ } ->
           make_declared_code context ~impl ~declaration ~trait_substitution path instantiation
       | Some (Inherited _, _), _ ->
           raise_bug "%s inherits a method outside an impl" (Path.show path)
       | None, _ -> raise_bug "%s is not a function" (Path.show path))
-  | Member_constant _ | Default _ | Impl _ | Derived _ | Law_proof _ | Unresolved _ ->
+  | Member_constant _ | Default _ | Impl _ | Law_proof _ | Unresolved _ ->
       raise_bug "%s is not code" (Path.show path)
 
 let panic_path = Well_known.make_builtin_capability_path Panic

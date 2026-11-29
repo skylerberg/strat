@@ -33,7 +33,11 @@ let run ~position =
             let key = declaration.key in
             let ({ base; _ } : Resolve.Names.place) = source_lookups.read_place key in
             let text = source_lookups.read_text key in
-            if base <= offset && offset <= base + String.length text then
+            if
+              (not (Path.is_derived_impl key.path || Path.is_derived_method key.path))
+              && base <= offset
+              && offset <= base + String.length text
+            then
               match Database.read_resolved database key with
               | Some resolved ->
                   let tables =

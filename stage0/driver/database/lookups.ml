@@ -59,16 +59,12 @@ let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is
         if module_ = Well_known.intrinsic_module then None
         else of_key interface { module_; path; ordinal = 0 } Tracker.find_value
     | Method _ | Member_constant _ -> Option.map read_interface (names.find_key path)
-    | Default _ | Derived _ | Unresolved _ -> None
+    | Default _ | Unresolved _ -> None
   in
   {
     find_interface;
     read_interface;
     read_scope = (fun key -> (of_key elaborated key Tracker.read_value).scope);
-    find_derived_interface =
-      (fun ~type_ ~trait ->
-        Option.iter (fun key -> ignore (read_interface key)) (names.find_key type_);
-        of_path Facts.derived_interface.whole (Path.Derived { type_; trait }) Tracker.find_value);
     read_type_facts = (fun path -> of_path Facts.type_facts.whole path Tracker.read_value);
     find_grant =
       (fun package dependency ->
@@ -214,19 +210,11 @@ let make_ownership database recorder : Ownership.Lookups.t =
   }
 
 let make_mir (database : Tracker.t) recorder : Mir.lookups =
-  let read_of_path view path =
-    Tracker.read_value database recorder view (Path.locate_package path) ~id:(Ids.of_path path)
-  in
   {
     find_form_origin =
-      Interface.find_form_origin (make_interface database recorder ~is_checked:true)
-        ~is_derived:(fun path ->
-          Option.is_some
-            (Tracker.find database recorder Facts.generated_mir.whole (Path.locate_package path)
-               ~id:(Ids.of_path path)));
+      Interface.find_form_origin (make_interface database recorder ~is_checked:true);
     read_body_part = read_of_key database recorder Facts.body_mir;
     read_contract_part = read_of_key database recorder Facts.contract_mir;
-    read_generated_parts = read_of_path Facts.generated_mir.whole;
   }
 
 let make_call_edges database recorder : Mir.Call_edges.lookups =

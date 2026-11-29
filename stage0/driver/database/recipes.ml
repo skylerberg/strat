@@ -100,6 +100,10 @@ let is_unresolved : Tracker.state option -> bool = function
   | Some (Has_failed | Is_blocked) -> true
   | Some Has_value | None -> false
 
+let is_derived_definition (row : Store.definition) =
+  let key = Declarations.decode_key row.key in
+  Path.is_derived_impl key.path || Path.is_derived_method key.path
+
 let run_resolve (database : Tracker.t) (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   let is_trait = Declarations.decode_kind row.kind = Trait in
@@ -161,7 +165,8 @@ let run_resolve (database : Tracker.t) (row : Store.definition) =
   if List.mem (Some Tracker.Has_failed) states_before || has_failed then
     Tracker.replace_definition_diagnostics database Resolve ~package:key.module_.package
       ~definition:row.id
-      (List.concat_map (fun (_, _, diagnostics) -> diagnostics) outcomes)
+      (if is_derived_definition row then []
+       else List.concat_map (fun (_, _, diagnostics) -> diagnostics) outcomes)
 
 let drain_check_imports (database : Tracker.t) ?on_bug ids =
   if ids <> [] then begin
@@ -297,7 +302,8 @@ let run_fact database stage fact (row : Store.definition) ~id compute =
   in
   ignore (Tracker.write database fact ~id (Some outcome));
   Tracker.replace_definition_diagnostics database stage
-    ~package:(Declarations.decode_key row.key).module_.package ~definition:id diagnostics
+    ~package:(Declarations.decode_key row.key).module_.package ~definition:id
+    (if is_derived_definition row then [] else diagnostics)
 
 let run_constant_value database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -332,20 +338,6 @@ let run_elaborate database (row : Store.definition) =
       | [], Error_interface _ -> (Blocked, [])
       | [], _ -> (Value elaborated, [])
       | descriptions, _ -> (Failed, descriptions))
-
-let run_derive_interface database (row : Store.definition) =
-  let key = Declarations.decode_key row.key in
-  run_fact database Derive_interface Facts.derived_interface row ~id:row.path (fun recorder ->
-      match key.path with
-      | Derived { type_; trait } -> (
-          match
-            Interface.Impls.derive_interface
-              (Lookups.make_interface database recorder ~is_checked:false)
-              ~type_ ~trait
-          with
-          | Some interface -> (Value interface, [])
-          | None -> (Blocked, []))
-      | _ -> Compiler_bug.raise_bug ~stage:"Database" "%s is no derived impl" (Path.show key.path))
 
 let find_type_interface lookups path =
   try Interface.Definition.find_type_interface lookups path with Tracker.Reads_failed_fact -> None
@@ -475,7 +467,8 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
   in
   ignore (Tracker.write database Facts.body ~id:row.id (Some outcome));
   Tracker.replace_definition_diagnostics database Check_body ~package:key.module_.package
-    ~definition:row.id diagnostics
+    ~definition:row.id
+    (if is_derived_definition row then [] else diagnostics)
 
 let run_check_ownership database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -483,19 +476,6 @@ let run_check_ownership database (row : Store.definition) =
       let result = Ownership.check (Lookups.make_ownership database recorder) key in
       if List.exists Catalog.is_error result.diagnostics then (Failed, result.diagnostics)
       else (Value result.must_be_disjoint, result.diagnostics))
-
-let run_generate_mir (database : Tracker.t) (row : Store.definition) =
-  let path = (Declarations.decode_key row.key).path in
-  let outcome =
-    Tracker.record database Generate_mir row.path (fun recorder ->
-        try
-          Option.map
-            (fun form : _ Tracker.outcome ->
-              Value (Mir.make_body_part form, Mir.make_contract_part path form))
-            (Infer.derive_form (Lookups.make_infer database recorder) path)
-        with Tracker.Reads_failed_fact -> Some Blocked)
-  in
-  ignore (Tracker.write database Facts.generated_mir ~id:row.path outcome)
 
 let run_list_calls database (row : Store.definition) =
   let path = (Declarations.decode_key row.key).path in
@@ -1176,14 +1156,10 @@ let list_linked (database : Tracker.t) profile ~roots =
 
 let decode_kind (row : Store.definition) = Declarations.decode_kind row.kind
 let is_written (row : Store.definition) = row.origin = Declarations.written_origin
-let is_proven_definition = is_written
 let is_first (row : Store.definition) = row.ordinal = 0
 
 let has_call_node (row : Store.definition) =
-  (is_written row && is_first row)
-  || row.origin = Declarations.inherited_method_origin
-  || row.origin = Declarations.derived_impl_origin
-  || row.origin = Declarations.derived_method_origin
+  (is_written row && is_first row) || row.origin = Declarations.inherited_method_origin
 
 let definition_stages =
   [
@@ -1208,12 +1184,6 @@ let definition_stages =
     };
     { stage = Elaborate; unit_id = Of_definition; applies = is_written; run = run_elaborate };
     {
-      stage = Derive_interface;
-      unit_id = Of_path;
-      applies = (fun row -> row.origin = Declarations.derived_impl_origin);
-      run = run_derive_interface;
-    };
-    {
       stage = Compute_type_facts;
       unit_id = Of_path;
       applies = (fun row -> is_written row && is_first row && decode_kind row = Type);
@@ -1232,12 +1202,6 @@ let definition_stages =
       run = run_check_contract;
     };
     { stage = Check_body; unit_id = Of_definition; applies = is_written; run = run_check_body };
-    {
-      stage = Generate_mir;
-      unit_id = Of_path;
-      applies = (fun row -> row.origin = Declarations.derived_method_origin);
-      run = run_generate_mir;
-    };
     { stage = List_calls; unit_id = Of_path; applies = has_call_node; run = run_list_calls };
     {
       stage = Group_recursion;
@@ -1289,19 +1253,16 @@ let definition_stages =
           | _ -> false);
       run = (fun database row -> classify_uses database [ row ]);
     };
-    { stage = Prove; unit_id = Of_definition; applies = is_proven_definition; run = run_prove };
+    { stage = Prove; unit_id = Of_definition; applies = is_written; run = run_prove };
   ]
 
 let identify_unit recipe (row : Store.definition) =
   match recipe.unit_id with Of_definition -> row.id | Of_path -> row.path
 
-let is_impl (row : Store.definition) =
-  (is_written row && is_first row && decode_kind row = Impl)
-  || row.origin = Declarations.derived_impl_origin
+let is_impl (row : Store.definition) = is_written row && is_first row && decode_kind row = Impl
 
 let is_synthesized_method (row : Store.definition) =
   row.origin = Declarations.inherited_method_origin
-  || row.origin = Declarations.derived_method_origin
 
 let list_synthesized_methods (database : Tracker.t) (impl : Store.definition) =
   List.filter is_synthesized_method
@@ -1313,7 +1274,7 @@ let rec forget_definition (database : Tracker.t) (row : Store.definition) =
     (fun recipe ->
       if recipe.applies row then Tracker.forget database recipe.stage (identify_unit recipe row))
     definition_stages;
-  if is_proven_definition row then begin
+  if is_written row then begin
     Tracker.forget database Decide row.id;
     Store.replace_holes database.store ~definition:row.id [];
     ignore (Store.replace_verdicts database.store ~definition:row.id []);
@@ -1334,7 +1295,7 @@ let create_units database (row : Store.definition) =
     (fun recipe ->
       if recipe.applies row then Tracker.mark_stale database recipe.stage (identify_unit recipe row))
     definition_stages;
-  if is_proven_definition row then Tracker.mark_stale database Decide row.id;
+  if is_written row then Tracker.mark_stale database Decide row.id;
   if is_impl row then Tracker.mark_stale database Synthesize row.id
 
 let run_synthesize (database : Tracker.t) (impl : Store.definition) =
@@ -1342,7 +1303,6 @@ let run_synthesize (database : Tracker.t) (impl : Store.definition) =
   let trait =
     match key.path with
     | Impl { trait; _ } -> Some trait.path
-    | Derived { trait; _ } -> Some trait
     | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ -> None
   in
   let synthesized =
@@ -1359,11 +1319,7 @@ let run_synthesize (database : Tracker.t) (impl : Store.definition) =
                     else
                       Some
                         (Declarations.encode_synthesized
-                           ~origin:
-                             (if Infer.is_derived_method method_ then
-                                Declarations.derived_method_origin
-                              else Declarations.inherited_method_origin)
-                           ~kind:Method
+                           ~origin:Declarations.inherited_method_origin ~kind:Method
                            { module_ = key.module_; path = method_; ordinal = 0 }
                            ~synthesized_from:(Ids.of_key member) ~container:(Some impl.id))
                 | _ -> None)
@@ -1557,10 +1513,10 @@ let locate_entity (stage : Kind.stage) : Store.unit_entity =
   | Declare -> Module_unit
   | Resolve_grant -> Dependency_unit
   | Synthesize | Decide -> Definition_unit
-  | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Derive_interface
-  | Compute_type_facts | Check_signature | Check_contract | Check_body | Generate_mir | List_calls
-  | Group_recursion | Find_aborts | Check_ownership | Check_impl | Check_type | Check_instantiation
-  | Check_test | Check_unexported | Prove -> (
+  | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Compute_type_facts
+  | Check_signature | Check_contract | Check_body | List_calls | Group_recursion | Find_aborts
+  | Check_ownership | Check_impl | Check_type | Check_instantiation | Check_test | Check_unexported
+  | Prove -> (
       match (find_recipe stage).unit_id with
       | Of_definition -> Definition_unit
       | Of_path -> Path_unit)
@@ -1756,9 +1712,8 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
         end
       in
       List.iter run_after_callees stale
-  | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Derive_interface | Check_signature
-  | Check_body | Generate_mir | List_calls | Check_ownership | Check_impl | Check_type | Check_test
-  | Prove ->
+  | Resolve | Evaluate_constant | Elaborate_header | Elaborate | Check_signature | Check_body
+  | List_calls | Check_ownership | Check_impl | Check_type | Check_test | Prove ->
       let recipe = find_recipe stage in
       run_each (fun database id -> recipe.run database (read_first_definition database recipe id)));
   stale <> []

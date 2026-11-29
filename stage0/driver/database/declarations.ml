@@ -69,9 +69,7 @@ let decode_import (row : Store.import) : Resolve.Namespace.import =
   { name = row.name; module_ = Marshal.from_string row.module_ 0; base = row.base; stop = row.stop }
 
 let written_origin = 0
-let derived_impl_origin = 1
 let inherited_method_origin = 2
-let derived_method_origin = 3
 
 type impl_entry = { declared_in : Path.module_; entry : (Path.t * Path.t) * Path.t }
 
@@ -193,7 +191,7 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
             List.find_opt
               (fun (key : Resolve.Names.key) -> Path.equal key.path path)
               (list_members owner name)
-        | Default _ | Derived _ | Unresolved _ -> None);
+        | Default _ | Unresolved _ -> None);
     read_declaration =
       (fun key ->
         look_up Declaration key (fun schema id ->
@@ -383,7 +381,7 @@ let encode_definition ~text (declared : Resolve.Namespace.declared_definition) :
     | Method { owner; name; _ } | Member_constant { owner; name } ->
         (Some (Ids.of_path owner), Some name)
     | Test { name; _ } -> (None, Some name)
-    | Top _ | Default _ | Impl _ | Derived _ | Law_proof _ | Unresolved _ -> (None, None)
+    | Top _ | Default _ | Impl _ | Law_proof _ | Unresolved _ -> (None, None)
   in
   let item = declared.item in
   ( {
@@ -420,7 +418,7 @@ let encode_synthesized ~origin ~(kind : Resolve.Names.kind) (key : Resolve.Names
     match key.path with
     | Method { owner; name; _ } | Member_constant { owner; name } ->
         (Some (Ids.of_path owner), Some name)
-    | Top _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _ | Unresolved _ -> (None, None)
+    | Top _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _ -> (None, None)
   in
   {
     id = Ids.of_key key;
@@ -657,35 +655,6 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
     (fun ((lookup : Kind.lookup), scope, name, read) before ->
       if compare before (read ()) <> 0 then add lookup scope name)
     candidates results_before;
-  let synthesized =
-    List.filter_map
-      (fun ((_, type_), impl) ->
-        match impl with
-        | Path.Derived _ ->
-            Some
-              (encode_synthesized ~origin:derived_impl_origin ~kind:Impl
-                 { module_; path = impl; ordinal = 0 }
-                 ~synthesized_from:(Ids.of_key { module_; path = type_; ordinal = 0 })
-                 ~container:None)
-        | _ -> None)
-      declarations.impls
-  in
-  let synthesized_before =
-    List.filter
-      (fun (row : Store.definition) -> row.origin = derived_impl_origin)
-      (Store.list_definitions store Main (Of_module module_id))
-  in
-  let has_row rows (row : Store.definition) =
-    List.exists (fun (candidate : Store.definition) -> candidate.id = row.id) rows
-  in
-  List.iter
-    (fun (row : Store.definition) ->
-      if not (has_row synthesized row) then Store.remove_definition store ~id:row.id)
-    synthesized_before;
-  List.iter
-    (fun (row : Store.definition) ->
-      if not (List.mem row synthesized_before) then Store.replace_definition store row)
-    synthesized;
   let is_same_kind (before : Store.definition option) (row : Store.definition) =
     match before with Some before -> before.kind = row.kind | None -> false
   in
@@ -696,12 +665,10 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
       List.filter_map
         (fun ((row : Store.definition), _) ->
           if is_same_kind (find_before row.id) row then None else Some row)
-        rows
-      @ List.filter (fun row -> not (has_row synthesized_before row)) synthesized;
+        rows;
     removed =
       List.filter
         (fun (row : Store.definition) ->
           not (is_same_kind (Option.map fst (find_after row.id)) row))
-        rows_before
-      @ List.filter (fun row -> not (has_row synthesized row)) synthesized_before;
+        rows_before;
   }
