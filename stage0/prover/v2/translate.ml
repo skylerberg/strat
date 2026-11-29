@@ -290,11 +290,15 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
     in
     let eval_reqs (clauses : Contracts.clauses) clause_sub =
       let ctx =
-        make_clause_context theory clauses ~substitution:clause_sub
-          ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store ~result:None ()
+        {
+          (make_clause_context theory clauses ~substitution:clause_sub
+             ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store ~result:None
+             ())
+          with
+          evaluating_requires = [ path ];
+        }
       in
-      Spec.with_evaluating_requires path (fun () ->
-          List.map (fun (req : Mir.requirement) -> (req, Spec.eval ctx req.clause)) clauses.requires)
+      List.map (fun (req : Mir.requirement) -> (req, Spec.eval ctx req.clause)) clauses.requires
     in
     let pre_vc =
       let own_reqs = eval_reqs own substitution in
@@ -542,16 +546,19 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
       | Some cap -> (
           let assume_from (clauses : Contracts.clauses) clause_sub =
             let clause_ctx =
-              make_clause_context theory clauses ~substitution:clause_sub
-                ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store
-                ~result:None ()
+              {
+                (make_clause_context theory clauses ~substitution:clause_sub
+                   ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store
+                   ~result:None ())
+                with
+                evaluating_requires = [ path ];
+              }
             in
-            Spec.with_evaluating_requires path (fun () ->
-                List.concat_map
-                  (fun (req : Mir.requirement) ->
-                    let ev = Spec.eval clause_ctx req.clause in
-                    Vc.assume_all ev.assumptions @ Vc.assume ev.term)
-                  (list_capability_conditions ~substitution:clause_sub cap clauses.conditional_uses))
+            List.concat_map
+              (fun (req : Mir.requirement) ->
+                let ev = Spec.eval clause_ctx req.clause in
+                Vc.assume_all ev.assumptions @ Vc.assume ev.term)
+              (list_capability_conditions ~substitution:clause_sub cap clauses.conditional_uses)
           in
           let own_vc = assume_from own substitution in
           if own_vc <> [] then own_vc

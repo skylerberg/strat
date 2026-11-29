@@ -16,6 +16,7 @@ and stmt =
   | Assert of check
   | Branch of arm list
   | Scope of block
+  | Hole of Resolve.Names.key * Obligation.location
 
 and block = stmt list
 
@@ -38,6 +39,25 @@ let assert_all checks = List.map (fun check -> Assert check) checks
 let of_evaluated (ev : evaluated) = assert_all ev.checks @ assume_all ev.assumptions
 let scope = function [] -> [] | body -> [ Scope body ]
 let branch = function [] -> [] | arms -> [ Branch arms ]
+let hole key location = [ Hole (key, location) ]
+
+let rec has_hole (block : block) =
+  List.exists
+    (function
+      | Hole _ -> true
+      | Scope inner -> has_hole inner
+      | Branch arms -> List.exists (fun (arm : arm) -> has_hole arm.body) arms
+      | Assume _ | Guard _ | Assert _ -> false)
+    block
+
+let rec has_unreachable (block : block) =
+  List.exists
+    (function
+      | Assume (Logic.Boolean false) -> true
+      | Scope inner -> has_unreachable inner
+      | Branch arms -> List.exists (fun (arm : arm) -> has_unreachable arm.body) arms
+      | Assume _ | Guard _ | Assert _ | Hole _ -> false)
+    block
 
 let rec keep_only_bit_vector_checks ~cited_key (block : block) : block =
   List.concat_map
@@ -58,7 +78,7 @@ let rec keep_only_bit_vector_checks ~cited_key (block : block) : block =
                (fun (arm : arm) ->
                  { arm with body = keep_only_bit_vector_checks ~cited_key arm.body })
                arms)
-      | (Assume _ | Guard _) as stmt -> [ stmt ])
+      | (Assume _ | Guard _ | Hole _) as stmt -> [ stmt ])
     block
 
 let rec collect_assumptions (block : block) =
@@ -66,7 +86,7 @@ let rec collect_assumptions (block : block) =
     (function
       | Assume fact | Guard fact -> [ fact ]
       | Assert check when not (Logic.is_refuted check.goal) -> [ check.goal ]
-      | Assert _ | Scope _ -> []
+      | Assert _ | Scope _ | Hole _ -> []
       | Branch arms ->
           List.concat_map
             (fun (arm : arm) ->
@@ -83,6 +103,7 @@ let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
   let rec walk ~path ~facts (stmts : block) =
     let rec step path local_path facts exported checks = function
       | [] -> (List.rev exported, List.rev checks)
+      | Hole _ :: rest -> step path local_path facts exported checks rest
       | Assume (Logic.Boolean true) :: rest -> step path local_path facts exported checks rest
       | Assume fact :: rest ->
           step path local_path (fact :: facts)

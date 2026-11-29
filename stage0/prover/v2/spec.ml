@@ -14,6 +14,7 @@ type context = {
   lambdas : Mir.body array;
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   holds_when : Types.condition;
+  evaluating_requires : Path.t list;
 }
 
 type evaluated = Vc.evaluated = {
@@ -23,15 +24,6 @@ type evaluated = Vc.evaluated = {
 }
 
 type requirement_result = { evaluated : Vc.evaluated; check : Vc.check }
-
-let evaluating_requires : Path.t list ref = ref []
-
-let with_evaluating_requires path run =
-  let saved = !evaluating_requires in
-  evaluating_requires := path :: saved;
-  Fun.protect ~finally:(fun () -> evaluating_requires := saved) run
-
-let is_evaluating_requires path = List.exists (Path.equal path) !evaluating_requires
 
 let bind_clauses theory (clauses : Contracts.clauses) ~substitution ~entries ~exits ~result
     ?final_result ?(binders = []) () : context =
@@ -83,6 +75,7 @@ let bind_clauses theory (clauses : Contracts.clauses) ~substitution ~entries ~ex
     lambdas = [||];
     binders;
     holds_when = [];
+    evaluating_requires = [];
   }
 
 let eval (ctx : context) (formula : Mir.formula) : evaluated =
@@ -102,12 +95,14 @@ let eval (ctx : context) (formula : Mir.formula) : evaluated =
       lambdas = ctx.lambdas;
       binders = ctx.binders;
       holds_when = ctx.holds_when;
+      evaluating_requires = ctx.evaluating_requires;
     }
     formula
 
 let eval_requirements theory ~location ~callee_path ~(entry_clauses : Contracts.clauses) ~entry_sub
     ~req_ctx ~filter_capability =
   let env = Theory.env theory in
+  let req_ctx = { req_ctx with evaluating_requires = callee_path :: req_ctx.evaluating_requires } in
   let eval_one make_obligation (req : Mir.requirement) =
     match Conditions.decide env ~substitution:entry_sub req.clause.holds_when with
     | Elsewhere (Some undecided) ->
@@ -124,41 +119,40 @@ let eval_requirements theory ~location ~callee_path ~(entry_clauses : Contracts.
         in
         Some { evaluated = ev; check }
   in
-  with_evaluating_requires callee_path (fun () ->
-      let reqs =
-        List.filter_map
-          (eval_one (fun req ->
-               Catalog.Prover.Precondition_may_fail
-                 {
-                   clause = Env.quote entry_clauses.callee req.clause.origin;
-                   call = { at = location; callee = Some callee_path };
-                 }))
-          entry_clauses.requires
-      in
-      let cond_uses =
-        List.concat_map
-          (fun (conditional : Mir.conditional_use) ->
-            let capabilities =
-              Types.list_capabilities
-                (Types.substitute_capabilities entry_sub
-                   (Types.make_capability_set [ conditional.capability ]))
-              |> List.filter filter_capability
-            in
-            match capabilities with
-            | [] -> []
-            | capability :: _ ->
-                List.filter_map
-                  (eval_one (fun req ->
-                       Catalog.Prover.Precondition_may_use
-                         {
-                           capability = Types.find_base capability;
-                           clause = Env.quote entry_clauses.callee req.clause.origin;
-                           call = { at = location; callee = Some callee_path };
-                         }))
-                  conditional.unless)
-          entry_clauses.conditional_uses
-      in
-      (reqs, cond_uses))
+  let reqs =
+    List.filter_map
+      (eval_one (fun req ->
+           Catalog.Prover.Precondition_may_fail
+             {
+               clause = Env.quote entry_clauses.callee req.clause.origin;
+               call = { at = location; callee = Some callee_path };
+             }))
+      entry_clauses.requires
+  in
+  let cond_uses =
+    List.concat_map
+      (fun (conditional : Mir.conditional_use) ->
+        let capabilities =
+          Types.list_capabilities
+            (Types.substitute_capabilities entry_sub
+               (Types.make_capability_set [ conditional.capability ]))
+          |> List.filter filter_capability
+        in
+        match capabilities with
+        | [] -> []
+        | capability :: _ ->
+            List.filter_map
+              (eval_one (fun req ->
+                   Catalog.Prover.Precondition_may_use
+                     {
+                       capability = Types.find_base capability;
+                       clause = Env.quote entry_clauses.callee req.clause.origin;
+                       call = { at = location; callee = Some callee_path };
+                     }))
+              conditional.unless)
+      entry_clauses.conditional_uses
+  in
+  (reqs, cond_uses)
 
 let inspect_lend_mentions (formula : Mir.formula) =
   let has_final = ref false in

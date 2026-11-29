@@ -4,10 +4,8 @@ type spec_state = {
   final_result : Logic.term option;
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   holds_when : Types.condition;
+  evaluating_requires : Path.t list;
   expected_sort : Logic.sort;
-  returned : Logic.term option ref;
-  hit_todo : bool ref;
-  hit_unreachable : bool ref;
 }
 
 type context = {

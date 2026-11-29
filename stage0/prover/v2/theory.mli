@@ -15,6 +15,7 @@ type spec_context = {
   lambdas : Mir.body array;
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   holds_when : Types.condition;
+  evaluating_requires : Path.t list;
 }
 
 type spec_evaluator = t -> in_axiom:bool -> spec_context -> Mir.formula -> Vc.evaluated

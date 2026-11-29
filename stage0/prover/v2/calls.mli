@@ -36,6 +36,7 @@ val apply :
   ?is_recursive:bool ->
   ?is_spec:bool ->
   ?spec_binders:(Logic.symbol * Logic.sort * Logic.term) list ->
+  ?evaluating_requires:Path.t list ->
   ?arg_origins:Core.origin option list ->
   source:Env.source ->
   substitution:Types.substitution ->

@@ -43,6 +43,7 @@ type spec_context = {
   lambdas : Mir.body array;
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   holds_when : Types.condition;
+  evaluating_requires : Path.t list;
 }
 
 type t = {
@@ -165,6 +166,7 @@ let eval_formula theory ~source ~substitution ~self ~locals ~result ~binders (fo
         lambdas = formula.lambdas;
         binders;
         holds_when = formula.holds_when;
+        evaluating_requires = [];
       }
       formula
   in

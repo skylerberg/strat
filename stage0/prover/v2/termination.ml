@@ -64,6 +64,7 @@ let bind_callee_context theory (clauses : Contracts.clauses) ~substitution
     lambdas = [||];
     binders = [];
     holds_when = [];
+    evaluating_requires = [];
   }
 
 let find_decreases_clauses (env : Env.t) (definition : Callee.definition)
@@ -323,7 +324,7 @@ let collect_vc_checks block =
           List.fold_left (fun acc (arm : Vc.arm) -> List.rev_append (walk [] arm.body) acc) acc arms
         in
         walk acc rest
-    | (Vc.Assume _ | Vc.Guard _) :: rest -> walk acc rest
+    | (Vc.Assume _ | Vc.Guard _ | Vc.Hole _) :: rest -> walk acc rest
   in
   walk [] block
 

@@ -87,6 +87,7 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
   in
   let rec step path local_path facts exported obligations = function
     | [] -> (List.rev exported, obligations)
+    | Vc.Hole _ :: rest -> step path local_path facts exported obligations rest
     | Vc.Assume (Logic.Boolean true) :: rest -> step path local_path facts exported obligations rest
     | Vc.Assume fact :: rest ->
         step path local_path (fact :: facts)

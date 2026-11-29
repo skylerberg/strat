@@ -369,4 +369,5 @@ let to_spec_context theory ~source ~substitution ?result ?final_result ?(holds_w
     lambdas = [||];
     binders = [];
     holds_when;
+    evaluating_requires = [];
   }

@@ -16,6 +16,7 @@ and stmt =
   | Assert of check
   | Branch of arm list
   | Scope of block
+  | Hole of Resolve.Names.key * Obligation.location
 
 and block = stmt list
 
@@ -42,5 +43,8 @@ val assert_check : check -> block
 val assert_all : check list -> block
 val scope : block -> block
 val branch : arm list -> block
+val hole : Resolve.Names.key -> Obligation.location -> block
+val has_hole : block -> bool
+val has_unreachable : block -> bool
 val keep_only_bit_vector_checks : cited_key:Resolve.Names.key -> block -> block
 val collect_assumptions : block -> Logic.term list

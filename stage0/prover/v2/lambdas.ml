@@ -782,3 +782,105 @@ let verify_callback_arguments ~lower_statements (ctx : Lower_state.context) (sto
               | _ -> []))
         (List.combine (List.mapi (fun i a -> (i, a)) call.arguments) values)
   | _ -> []
+
+let lower_indirect_call (ctx : Lower_state.context) (store : Store.t) ~(callee : Callee.t)
+    ~callee_op ~origin ~result_type ~declared_result_type (values : Calls.passed list) :
+    Vc.block * Store.t * Logic.term =
+  let env = Theory.env ctx.theory in
+  let location = Env.locate env ctx.source origin in
+  let callee_vc, callee_term = Lower_state.read_operand ctx store callee_op in
+  let callee_ty =
+    Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type callee_op)
+  in
+  let callback_entry =
+    match callee_op with
+    | Use { place = { root = Local local; projections = [] }; _ }
+    | Borrow { place = { root = Local local; projections = [] }; _ }
+    | Take { place = { root = Local local; projections = [] }; _ } ->
+        let key = Locals.make_key ctx.infos local in
+        List.find_opt (fun (cb_key, _, _) -> cb_key = key) ctx.callbacks
+    | _ -> None
+  in
+  let cb_base =
+    Store.to_spec_context ctx.theory ~source:ctx.source ~substitution:ctx.substitution store
+  in
+  let cb_req_vc =
+    match callback_entry with
+    | Some (_, cb_name, cb) ->
+        let params = List.map (fun (p : Calls.passed) -> (p.type_, p.term, None)) values in
+        let req_ctx = bind_callback_inputs cb_base cb.inputs params ~use_exit:false in
+        List.concat_map
+          (fun (req : Mir.formula) ->
+            let ev = Spec.eval req_ctx req in
+            Vc.of_evaluated ev
+            @ Vc.assert_check
+                (Vc.make_check location
+                   (Callback_precondition
+                      {
+                        clause = Env.quote ctx.source req.origin;
+                        call = { at = location; callee = None };
+                        name = cb_name;
+                      })
+                   ev.term))
+          cb.requires
+    | None -> []
+  in
+  let has_mut =
+    List.exists (fun (passed : Calls.passed) -> passed.mode = Language.Mode.Mut) values
+  in
+  let havoc_vc, finalize_muts, store, written =
+    Calls.havoc_mut ctx.theory store values ~list_modified:(fun _ -> None)
+  in
+  let exit_values =
+    List.map
+      (fun (p : Calls.passed) ->
+        (p.position, Option.value (List.assoc_opt p.position written) ~default:p.term))
+      values
+  in
+  let result =
+    if has_mut || Env.remove_panic callee.uses <> Types.no_capabilities then
+      Logic.Symbol
+        (Symbols.fresh (Theory.symbols ctx.theory) "cb_result" (Encoding.sort_of result_type))
+    else
+      let arg_sorts = List.map (fun (p : Calls.passed) -> Encoding.sort_of p.type_) values in
+      let apply_sym = Logic.Symbol.Apply (arg_sorts @ [ Encoding.sort_of result_type ]) in
+      Logic.Apply (apply_sym, callee_term :: List.map (fun (p : Calls.passed) -> p.term) values)
+  in
+  let cb_ens_vc =
+    match callback_entry with
+    | Some (_, _, cb) ->
+        let params =
+          List.map2
+            (fun (p : Calls.passed) (_, exit_t) -> (p.type_, p.term, Some exit_t))
+            values exit_values
+        in
+        let ens_ctx =
+          bind_callback_inputs { cb_base with result = Some result } cb.inputs params ~use_exit:true
+        in
+        assume_formulas ens_ctx cb.ensures
+    | None -> []
+  in
+  let cb_rel_vc =
+    let arg_specs =
+      List.map2
+        (fun (p : Calls.passed) (_, exit_t) ->
+          (p.mode, p.type_, p.term, if p.mode = Language.Mode.Mut then Some exit_t else None))
+        values exit_values
+    in
+    Vc.assume
+      (make_callback_ensures_term callee_term (Encoding.sort_of callee_ty) arg_specs result_type
+         result)
+  in
+  let res_valid = Theory.make_validity ctx.theory result_type result in
+  let fin_vc, after_cb_store = finalize_muts (Store.note_valid store result_type result) in
+  let cost_vc, after_cb_store =
+    match (ctx.charges, callee_ty) with
+    | Some tracker, Types.Function fn_ty when not ctx.is_ghost ->
+        Charges.spend_indirect_call tracker ~before:store ~after:after_cb_store ~location fn_ty
+          callee_term (Calls.to_charge_passed values) ~changed:exit_values
+          ~result_type:declared_result_type ~result
+    | _ -> ([], after_cb_store)
+  in
+  ( callee_vc @ cb_req_vc @ havoc_vc @ Vc.assume res_valid @ cb_ens_vc @ cb_rel_vc @ fin_vc @ cost_vc,
+    after_cb_store,
+    result )

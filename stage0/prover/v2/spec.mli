@@ -14,6 +14,7 @@ type context = {
   lambdas : Mir.body array;
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   holds_when : Types.condition;
+  evaluating_requires : Path.t list;
 }
 
 type evaluated = Vc.evaluated = {
@@ -47,7 +48,5 @@ val eval_requirements :
   requirement_result list * requirement_result list
 
 val eval : context -> Mir.formula -> evaluated
-val with_evaluating_requires : Path.t -> (unit -> 'a) -> 'a
-val is_evaluating_requires : Path.t -> bool
 val holds_where_lent : Mir.formula -> bool
 val holds_at_lend_end : Mir.formula -> bool

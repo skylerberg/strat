@@ -1,18 +1,3 @@
-val bind_callback_inputs :
-  Spec.context ->
-  Core.local list ->
-  (Types.ty * Logic.term * Logic.term option) list ->
-  use_exit:bool ->
-  Spec.context
-
-val make_callback_ensures_term :
-  Logic.term ->
-  Logic.sort ->
-  (Language.Mode.t * Types.ty * Logic.term * Logic.term option) list ->
-  Types.ty ->
-  Logic.term ->
-  Logic.term
-
 val verify_lambda :
   lower_statements:
     (Lower_state.context -> Store.t -> Mir.statement list -> Vc.block * Lower_state.outcome) ->
@@ -45,3 +30,14 @@ val verify_callback_arguments :
   Mir.call ->
   Calls.passed list ->
   Vc.block
+
+val lower_indirect_call :
+  Lower_state.context ->
+  Store.t ->
+  callee:Callee.t ->
+  callee_op:Mir.operand ->
+  origin:Core.origin ->
+  result_type:Types.ty ->
+  declared_result_type:Types.ty ->
+  Calls.passed list ->
+  Vc.block * Store.t * Logic.term

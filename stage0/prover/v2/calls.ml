@@ -129,8 +129,8 @@ let assume_contract_ensures theory (definition : Callee.definition) (contract : 
     (Contracts.list_clause_sets contract)
 
 let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ?(is_spec = false)
-    ?(spec_binders = []) ~source ~is_ghost (store : Store.t) ~origin ~result_type
-    ~declared_result_type (callee : Callee.t) (definition : Callee.definition)
+    ?(spec_binders = []) ?(evaluating_requires = []) ~source ~is_ghost (store : Store.t) ~origin
+    ~result_type ~declared_result_type (callee : Callee.t) (definition : Callee.definition)
     (contract : Contracts.contract) (values : passed list) =
   let env = Theory.env theory in
   (match definition.trait_method with
@@ -209,15 +209,20 @@ let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ?(is_spe
         ([], store, applied)
     | Some (_, _, true, applied) when is_spec ->
         (Vc.assume (Encoding.make_in_range result_type applied), store, applied)
-    | Some (_, _, _, applied) when is_spec && Spec.is_evaluating_requires definition.path ->
+    | Some (_, _, _, applied)
+      when is_spec && List.exists (Path.equal definition.path) evaluating_requires ->
         (Vc.assume (Encoding.make_in_range result_type applied), store, applied)
     | _ ->
         let entries = List.map (fun passed -> (passed.position, passed.term)) values in
         let entry_clauses = Contracts.select_precondition_clauses contract in
         let entry_sub = definition.substitution_of entry_clauses in
         let req_ctx =
-          Spec.bind_clauses theory entry_clauses ~substitution:entry_sub ~entries ~exits:entries
-            ~result:None ~binders:spec_binders ()
+          {
+            (Spec.bind_clauses theory entry_clauses ~substitution:entry_sub ~entries ~exits:entries
+               ~result:None ~binders:spec_binders ())
+            with
+            evaluating_requires;
+          }
         in
         let filter_capability =
           if is_spec then fun _ -> true
@@ -438,8 +443,8 @@ let eval_intrinsic_call theory ~source ~is_spec ~origin ~result_type
             (Intrinsic_at_parameter { operation; parameter = result_type }))
 
 let apply theory ?charges ?(is_recursive = false) ?(is_spec = false) ?(spec_binders = [])
-    ?(arg_origins = []) ~source ~substitution:_ ~is_ghost store ~origin ~result_type
-    ~declared_result_type (callee : Callee.t) (values : passed list) =
+    ?(evaluating_requires = []) ?(arg_origins = []) ~source ~substitution:_ ~is_ghost store ~origin
+    ~result_type ~declared_result_type (callee : Callee.t) (values : passed list) =
   let env = Theory.env theory in
   let location = Env.locate env source origin in
   let ruled_out_vc = if is_ghost || is_spec then [] else check_ruled_out_use env location callee in
@@ -465,8 +470,9 @@ let apply theory ?charges ?(is_recursive = false) ?(is_spec = false) ?(spec_bind
   let apply_definition (definition : Callee.definition) =
     match definition.contract with
     | Some contract ->
-        apply_contract theory ?charges ~is_recursive ~is_spec ~spec_binders ~source ~is_ghost store
-          ~origin ~result_type ~declared_result_type callee definition contract values
+        apply_contract theory ?charges ~is_recursive ~is_spec ~spec_binders ~evaluating_requires
+          ~source ~is_ghost store ~origin ~result_type ~declared_result_type callee definition
+          contract values
     | None ->
         let havoc_vc, finalize_mut, store, _ =
           if is_spec then ([], (fun s -> ([], s)), store, [])
