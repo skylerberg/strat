@@ -50,4 +50,10 @@ let () =
 
 let () =
   Harness.test "two strings with the same text are equal" (fun () ->
-      expect_proven Fixtures.Library_use.two_equal_string_literals)
+      expect_proven Fixtures.Library_use.two_equal_string_literals);
+  Harness.test "substring and split_at preserve boundaries and models for find" (fun () ->
+      expect_proven Fixtures.Library_use.string_substring_and_find);
+  Harness.test "starts_with, ends_with, strip_prefix, and strip_suffix expose boundaries and models"
+    (fun () -> expect_proven Fixtures.Library_use.string_prefix_and_suffix_substrings);
+  Harness.test "find_character, find_byte, push_byte, and ASCII byte methods prove without Panic"
+    (fun () -> expect_proven Fixtures.Library_use.string_find_character_and_byte_contracts)
