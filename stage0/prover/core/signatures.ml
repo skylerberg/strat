@@ -1,3 +1,6 @@
+let sequence_sort element = Encoding.sort_of (Encoding.make_sequence_type element)
+let byte_sequence_sort = sequence_sort (Types.make_builtin UInt8)
+
 let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = function
   | Apply sorts -> (
       match List.rev sorts with
@@ -12,48 +15,33 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Valid ty | Hidden_invariants ty -> Some ([ Encoding.sort_of ty ], Bool)
   | Rank ty | Capacity ty | Slack ty | Potential ty -> Some ([ Encoding.sort_of ty ], Int)
   | Model (Named { arguments = Type element :: _; _ } as ty) ->
-      Some ([ Encoding.sort_of ty ], Encoding.sort_of (Encoding.make_sequence_type element))
-  | Model ty when Types.is_well_known String ty ->
-      Some
-        ( [ Encoding.sort_of ty ],
-          Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) )
+      Some ([ Encoding.sort_of ty ], sequence_sort element)
+  | Model ty when Types.is_well_known String ty -> Some ([ Encoding.sort_of ty ], byte_sequence_sort)
   | Sequence_range element ->
-      let sequence = Encoding.sort_of (Encoding.make_sequence_type element) in
+      let sequence = sequence_sort element in
       Some ([ sequence; Int; Int ], sequence)
-  | Function { callee; type_arguments = [ Type element ] }
-    when Path.equal callee (Well_known.make_method_path Index_at) ->
-      Some
-        ([ Encoding.sort_of (Encoding.make_sequence_type element); Int ], Encoding.sort_of element)
-  | Function { callee; type_arguments = [ Type element ] }
-    when Path.equal callee (Well_known.make_method_path Sequence_length) ->
-      Some ([ Encoding.sort_of (Encoding.make_sequence_type element) ], Int)
-  | Function { callee; type_arguments = [ Type element ] }
-    when Path.equal callee (Well_known.make_method_path Sequence_sum) ->
-      Some ([ Encoding.sort_of (Encoding.make_sequence_type element); Function_sort 1 ], Int)
-  | Function
-      {
-        callee =
-          Path.Method { owner = Path.Impl { trait = { path = trait_path; _ }; _ }; name = "model" };
-        type_arguments = [ Type self_ty ];
-      }
-    when Well_known.is Model trait_path -> (
-      match Types.erase_views self_ty with
-      | Types.Named { path; arguments = [ Types.Type element ] } when Well_known.is List path ->
-          Some ([ Encoding.sort_of self_ty ], Encoding.sort_of (Encoding.make_sequence_type element))
-      | ty when Types.is_well_known String ty ->
-          Some
-            ( [ Encoding.sort_of self_ty ],
-              Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) )
-      | ty -> (
-          match Encoding.find_array_shape ty with
-          | Some (element, _) ->
-              Some
-                ( [ Encoding.sort_of self_ty ],
-                  Encoding.sort_of (Encoding.make_sequence_type element) )
-          | None -> None))
-  | Compare_bytes_order ->
-      let bytes = Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) in
-      Some ([ bytes; bytes ], Int)
+  | Function { callee; type_arguments = [ Type element ] } -> (
+      if Path.equal callee (Well_known.make_method_path Index_at) then
+        Some ([ sequence_sort element; Int ], Encoding.sort_of element)
+      else if Path.equal callee (Well_known.make_method_path Sequence_length) then
+        Some ([ sequence_sort element ], Int)
+      else if Path.equal callee (Well_known.make_method_path Sequence_sum) then
+        Some ([ sequence_sort element; Function_sort 1 ], Int)
+      else
+        match callee with
+        | Path.Method { owner = Path.Impl { trait = { path = trait_path; _ }; _ }; name = "model" }
+          when Well_known.is Model trait_path -> (
+            match Types.erase_views element with
+            | Types.Named { path; arguments = [ Types.Type item ] } when Well_known.is List path ->
+                Some ([ Encoding.sort_of element ], sequence_sort item)
+            | ty when Types.is_well_known String ty ->
+                Some ([ Encoding.sort_of element ], byte_sequence_sort)
+            | ty ->
+                Option.map
+                  (fun (item, _) -> ([ Encoding.sort_of element ], sequence_sort item))
+                  (Encoding.find_array_shape ty))
+        | _ -> None)
+  | Compare_bytes_order -> Some ([ byte_sequence_sort; byte_sequence_sort ], Int)
   | Callback_cost { sort; _ } -> Some ([ sort ], Int)
   | Bit_count _ | Integer_log -> Some ([ Int ], Int)
   | Integer_power -> Some ([ Int; Int ], Int)
@@ -69,10 +57,10 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
 let list_axioms : Logic.symbol -> Logic.term list = function
   | Rank ty as symbol ->
       let each = Logic.Symbol.Variable { label = "ranked.value"; numbers = [] } in
+      let ranked = Logic.Apply (symbol, [ Logic.Symbol each ]) in
       [
-        Logic.forall
-          ( [ (each, Encoding.sort_of ty) ],
-            Logic.less_equal (Logic.int 0) (Logic.Apply (symbol, [ Logic.Symbol each ])) );
+        Logic.forall ~trigger:[ ranked ]
+          ([ (each, Encoding.sort_of ty) ], Logic.less_equal (Logic.int 0) ranked);
       ]
   | Generic_value _ as symbol ->
       [ Encoding.make_in_range (Types.make_builtin UInt64) (Logic.Symbol symbol) ]
@@ -87,9 +75,7 @@ let list_axioms : Logic.symbol -> Logic.term list = function
         match runtime with
         | System_is_os _ -> List.map (fun os -> Intrinsic.System_is_os os) Libc.oses
         | System_is_architecture _ ->
-            List.map
-              (fun architecture -> Intrinsic.System_is_architecture architecture)
-              Libc.architectures
+            List.map (fun arch -> Intrinsic.System_is_architecture arch) Libc.architectures
         | _ -> []
       in
       List.filter_map
@@ -98,34 +84,38 @@ let list_axioms : Logic.symbol -> Logic.term list = function
           else Some Logic.(not_ (Symbol symbol &&& Symbol (Logic.Symbol.System other))))
         alternatives
   | Integer_power as symbol ->
-      let base = Logic.Symbol.Variable { label = "power.base"; numbers = [] }
-      and first = Logic.Symbol.Variable { label = "power.first"; numbers = [] }
-      and second = Logic.Symbol.Variable { label = "power.second"; numbers = [] } in
-      let b = Logic.Symbol base and a = Logic.Symbol first and c = Logic.Symbol second in
-      let pow x = Logic.Apply (symbol, [ b; x ]) in
+      let variable label = Logic.Symbol.Variable { label; numbers = [] } in
+      let base = variable "power.base"
+      and first = variable "power.first"
+      and second = variable "power.second" in
+      let base_term = Logic.Symbol base
+      and first_term = Logic.Symbol first
+      and second_term = Logic.Symbol second in
+      let power exponent = Logic.Apply (symbol, [ base_term; exponent ]) in
       [
         Logic.forall
-          ~trigger:[ pow a; pow c ]
+          ~trigger:[ power first_term; power second_term ]
           ( [ (base, Int); (first, Int); (second, Int) ],
             Logic.(
-              greater_equal b (int 1)
-              &&& less_equal (int 0) a
-              &&& less_equal a c
-              ==> less_equal (pow a) (pow c)
-              &&& (greater_equal b (int 2)
-                  &&& less_equal (int 0) a
-                  &&& less a c
-                  ==> less (pow a) (pow c))) );
+              greater_equal base_term (int 1)
+              &&& less_equal (int 0) first_term
+              &&& less_equal first_term second_term
+              ==> less_equal (power first_term) (power second_term)
+              &&& (greater_equal base_term (int 2)
+                  &&& less_equal (int 0) first_term
+                  &&& less first_term second_term
+                  ==> less (power first_term) (power second_term))) );
       ]
   | Block_bytes _ as symbol -> [ Logic.less_equal (Logic.int 1) (Logic.Symbol symbol) ]
   | Compare_bytes_order as symbol ->
-      let bytes = Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) in
       let variable label = Logic.Symbol.Variable { label; numbers = [] } in
       let first = variable "bytes.first"
       and second = variable "bytes.second"
       and third = variable "bytes.third" in
       let order left right = Logic.Apply (symbol, [ Logic.Symbol left; Logic.Symbol right ]) in
-      let over names body = Logic.forall (List.map (fun name -> (name, bytes)) names, body) in
+      let over names body =
+        Logic.forall (List.map (fun name -> (name, byte_sequence_sort)) names, body)
+      in
       [
         over [ first; second; third ]
           Logic.(

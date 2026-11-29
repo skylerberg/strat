@@ -9,23 +9,20 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
   let value_symbol = Symbols.make_variable "rank.value" in
   let value_term = Logic.Symbol value_symbol in
   let parent_rank = Logic.Apply (Logic.Symbol.Rank ty, [ value_term ]) in
-  let base_axiom =
-    Logic.forall ~trigger:[ parent_rank ]
-      ([ (value_symbol, sort) ], Logic.less_equal (Logic.int 0) parent_rank)
-  in
-  let seq_deps, seq_axioms =
+  let sequence_deps, sequence_axioms =
     match Encoding.find_sequence_type_element ty with
     | Some element ->
-        let idx_sym = Symbols.make_variable "rank.index" in
-        let idx = Logic.Symbol idx_sym in
-        let len = Logic.Apply (Encoding.make_sequence_length_symbol element, [ value_term ]) in
-        let elem = Logic.Apply (Encoding.make_sequence_at_symbol element, [ value_term; idx ]) in
-        let elem_rank = Logic.Apply (Logic.Symbol.Rank element, [ elem ]) in
+        let index_symbol = Symbols.make_variable "rank.index" in
+        let index = Logic.Symbol index_symbol in
+        let length = Logic.Apply (Encoding.make_sequence_length_symbol element, [ value_term ]) in
+        let item = Logic.Apply (Encoding.make_sequence_at_symbol element, [ value_term; index ]) in
+        let item_rank = Logic.Apply (Logic.Symbol.Rank element, [ item ]) in
         ( [ element ],
           [
-            Logic.forall ~trigger:[ elem ]
-              ( [ (value_symbol, sort); (idx_sym, Logic.Int) ],
-                Logic.(less_equal (int 0) idx &&& less idx len ==> less elem_rank parent_rank) );
+            Logic.forall ~trigger:[ item ]
+              ( [ (value_symbol, sort); (index_symbol, Logic.Int) ],
+                Logic.(
+                  less_equal (int 0) index &&& less index length ==> less item_rank parent_rank) );
           ] )
     | None -> (
         let buffer_element =
@@ -35,13 +32,13 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
         in
         match buffer_element with
         | Some element ->
-            let seq_ty = Encoding.make_sequence_type element in
+            let sequence_type = Encoding.make_sequence_type element in
             let model = Logic.Apply (Logic.Symbol.Model ty, [ value_term ]) in
-            let seq_rank = Logic.Apply (Logic.Symbol.Rank seq_ty, [ model ]) in
-            ( [ seq_ty ],
+            let sequence_rank = Logic.Apply (Logic.Symbol.Rank sequence_type, [ model ]) in
+            ( [ sequence_type ],
               [
                 Logic.forall ~trigger:[ parent_rank; model ]
-                  ([ (value_symbol, sort) ], Logic.less seq_rank parent_rank);
+                  ([ (value_symbol, sort) ], Logic.less sequence_rank parent_rank);
               ] )
         | None -> ([], []))
   in
@@ -62,12 +59,12 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
                 | Logic.Type_sort _ ->
                     let selected = Encoding.select_field env ty variant field value_term in
                     let child_rank = Logic.Apply (Logic.Symbol.Rank field_type, [ selected ]) in
-                    let ax =
+                    let axiom =
                       Logic.forall ~trigger:[ parent_rank; selected ]
                         ( [ (value_symbol, sort) ],
                           Logic.( ==> ) guard (Logic.less child_rank parent_rank) )
                     in
-                    (field_type :: deps, ax :: axioms)
+                    (field_type :: deps, axiom :: axioms)
                 | _ -> (deps, axioms))
               (deps, axioms) fields)
           ([], []) shape
@@ -77,7 +74,7 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
         in
         match Encoding.find_impl env model_trait ty with
         | Some (impl, _) when is_model_built_from_contents impl ->
-            let model_ty =
+            let model_type =
               Types.erase_views
                 (Interface.Impls.normalize env.lookups.interface
                    ~list_bounds:Interface.Impls.list_no_bounds
@@ -88,9 +85,9 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
                         name = Well_known.show_associated Model_value;
                       }))
             in
-            if Types.is_error model_ty then ([], [])
+            if Types.is_error model_type then ([], [])
             else
-              let model_fn_sym =
+              let model_method =
                 Logic.Symbol.Function
                   {
                     callee = Well_known.make_impl_method_path Model_model ~impl;
@@ -98,21 +95,22 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
                       Encoding.list_method_type_arguments model_trait ~self_type:ty [];
                   }
               in
-              declare (Logic.Function (model_fn_sym, [ sort ], Encoding.sort_of model_ty));
-              let model_app = Logic.Apply (model_fn_sym, [ value_term ]) in
-              let model_rank = Logic.Apply (Logic.Symbol.Rank model_ty, [ model_app ]) in
-              let raw_model = Logic.Apply (Logic.Symbol.Model ty, [ value_term ]) in
-              let raw_model_rank = Logic.Apply (Logic.Symbol.Rank model_ty, [ raw_model ]) in
-              ( [ model_ty ],
+              declare (Logic.Function (model_method, [ sort ], Encoding.sort_of model_type));
+              let bound_rank term =
+                Logic.forall ~trigger:[ term ]
+                  ( [ (value_symbol, sort) ],
+                    Logic.less_equal
+                      (Logic.Apply (Logic.Symbol.Rank model_type, [ term ]))
+                      parent_rank )
+              in
+              ( [ model_type ],
                 [
-                  Logic.forall ~trigger:[ model_app ]
-                    ([ (value_symbol, sort) ], Logic.less_equal model_rank parent_rank);
-                  Logic.forall ~trigger:[ raw_model ]
-                    ([ (value_symbol, sort) ], Logic.less_equal raw_model_rank parent_rank);
+                  bound_rank (Logic.Apply (model_method, [ value_term ]));
+                  bound_rank (Logic.Apply (Logic.Symbol.Model ty, [ value_term ]));
                 ] )
         | _ -> ([], []))
   in
-  (seq_deps @ List.rev field_deps, (base_axiom :: seq_axioms) @ List.rev field_axioms)
+  (sequence_deps @ List.rev field_deps, sequence_axioms @ List.rev field_axioms)
 
 let make_power_facts base exponent =
   let power exponent = Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ]) in
@@ -133,11 +131,10 @@ let make_power_facts base exponent =
 
 let make_power_order base left right =
   let power exponent = Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ]) in
-  Logic.(
-    greater_equal base (int 1)
-    ==> (less_equal left right
-        ==> less_equal (power left) (power right)
-        &&& (less_equal right left ==> less_equal (power right) (power left))))
+  let monotone low high =
+    Logic.(less_equal (int 0) low &&& less_equal low high ==> less_equal (power low) (power high))
+  in
+  Logic.(greater_equal base (int 1) ==> (monotone left right &&& monotone right left))
 
 let make_log_facts number ~halving =
   let log number = Logic.Apply (Logic.Symbol.Integer_log, [ number ]) in
@@ -173,33 +170,24 @@ let axioms_for_potential_credit (symbols : Symbols.t) credit_symbol =
           (Logic.ite (Logic.Symbol is_credited) (Logic.Symbol saved) (Logic.int 0)) );
   ]
 
-let find_constant_owner (path : Path.t) =
-  match path with Default { owner; _ } -> owner | _ -> path
+let find_source_of (env : Env.t) path =
+  Option.map (fun (source, _, _) -> source) (Env.find_source env.lookups path)
 
 let find_constant_initializer (env : Env.t) (path : Path.t) =
-  let owner = find_constant_owner path in
-  let source_opt =
-    match Env.find_source env.lookups owner with Some (src, _, _) -> Some src | None -> None
+  let read target owner =
+    match Mir.read_initializer env.lookups.mir target with
+    | Some { form = code; _ } -> Some (find_source_of env owner, code)
+    | None -> None
   in
-  match Mir.read_initializer env.lookups.mir path with
-  | Some { form = code; _ } -> Some (source_opt, code)
-  | None -> (
-      match path with
-      | Path.Default { owner; variant; name } -> (
-          match Interface.Impls.find_implemented_method env.lookups.interface owner with
-          | Some implemented -> (
-              let trait_default = Path.Default { owner = implemented.declaration; variant; name } in
-              match Mir.read_initializer env.lookups.mir trait_default with
-              | Some { form = code; _ } ->
-                  let trait_src =
-                    Option.map
-                      (fun (src, _, _) -> src)
-                      (Env.find_source env.lookups implemented.declaration)
-                  in
-                  Some (trait_src, code)
-              | None -> None)
-          | None -> None)
-      | _ -> None)
+  match (path, read path (match path with Path.Default { owner; _ } -> owner | _ -> path)) with
+  | _, (Some _ as initializer_) -> initializer_
+  | Path.Default { owner; variant; name }, None ->
+      Option.bind (Interface.Impls.find_implemented_method env.lookups.interface owner)
+        (fun implemented ->
+          read
+            (Path.Default { owner = implemented.declaration; variant; name })
+            implemented.declaration)
+  | _, None -> None
 
 let is_constant_expression (code : Mir.t) =
   let is_literal_callee : Mir.operand Core.target -> bool = function
@@ -219,23 +207,23 @@ let is_constant_expression (code : Mir.t) =
     code;
   not !calls_function
 
-let is_evaluated_constant (env : Env.t) path code =
-  (not (is_constant_expression code))
-  && env.lookups.list_recursion_group path = []
-  && Option.is_none
-       (Types.find_specification_only_type
-          (Interface.Definition.read_constant_type env.lookups.interface path))
+let read_constant_type (env : Env.t) substitution path =
+  Encoding.substitute_type env substitution
+    (Interface.Definition.read_constant_type env.lookups.interface path)
 
 let constant_term (env : Env.t) (symbols : Symbols.t) path substitution :
     Logic.term * Logic.term list * Vc.note list =
-  let ty =
-    Encoding.substitute_type env substitution
-      (Interface.Definition.read_constant_type env.lookups.interface path)
-  in
+  let ty = read_constant_type env substitution path in
   let is_evaluated =
+    Types.is_empty_substitution substitution
+    &&
     match find_constant_initializer env path with
     | Some (_, code) ->
-        Types.is_empty_substitution substitution && is_evaluated_constant env path code
+        (not (is_constant_expression code))
+        && env.lookups.list_recursion_group path = []
+        && Option.is_none
+             (Types.find_specification_only_type
+                (Interface.Definition.read_constant_type env.lookups.interface path))
     | None -> false
   in
   let symbol : Logic.symbol =
@@ -249,20 +237,18 @@ let constant_term (env : Env.t) (symbols : Symbols.t) path substitution :
 
 let axioms_for_constant (env : Env.t) (symbols : Symbols.t) ~eval_initializer ~path ~substitution
     ~try_inline symbol : Logic.term list * Vc.note list =
-  let ty =
-    Encoding.substitute_type env substitution
-      (Interface.Definition.read_constant_type env.lookups.interface path)
-  in
+  let ty = read_constant_type env substitution path in
   Symbols.declare symbols (Logic.Constant (symbol, Encoding.sort_of ty));
   let valid = Validity_theory.make_valid_term env ty (Logic.Symbol symbol) in
   let inline_axioms, notes =
     if not try_inline then ([], [])
     else
       match find_constant_initializer env path with
-      | Some (Some src, code) -> (
-          match eval_initializer ~source:src ~substitution code with
-          | Some (ev : Vc.evaluated) ->
-              (ev.assumptions @ [ Logic.equal (Logic.Symbol symbol) ev.term ], ev.notes)
+      | Some (Some source, code) -> (
+          match eval_initializer ~source ~substitution code with
+          | Some (evaluated : Vc.evaluated) ->
+              ( evaluated.assumptions @ [ Logic.equal (Logic.Symbol symbol) evaluated.term ],
+                evaluated.notes )
           | None -> ([], []))
       | _ -> ([], [])
   in
