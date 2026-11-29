@@ -1,5 +1,6 @@
-type file = { path : Path.file; written : Syntax.file; resolve_type : Syntax.path -> Path.t option }
-type rejection = { type_base : int; diagnostic : Catalog.diagnostic }
-type expansion = { expanded : Syntax.file; rejections : rejection list }
+type expansion = {
+  impls : (Path.file * Syntax.top_level) list;
+  rejections : (Names.key * Catalog.diagnostic) list;
+}
 
-val expand : file list -> expansion list
+val expand : Names.lookups -> Resolve.Namespace.module_declarations -> expansion

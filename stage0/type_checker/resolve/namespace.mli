@@ -17,7 +17,18 @@ type module_declarations = {
 
 val builtin_entries : Names.entry list
 val list_entries : Syntax.file -> Names.entry list
-val find_type_path : Names.lookups -> file:Path.file -> Syntax.file -> Syntax.path -> Path.t option
+val list_parameter_names : Syntax.generic_parameter list -> string list
 val declare : Names.lookups -> (Path.file * Syntax.file * string) list -> module_declarations
+
+val find_type_path :
+  Names.lookups -> module_declarations -> Path.file -> Syntax.path -> Path.t option
+
+val add_definitions :
+  Names.lookups ->
+  files:(Path.file * string) list ->
+  module_declarations ->
+  (Path.file * Syntax.top_level) list ->
+  module_declarations
+
 val find_impl_heads : Names.lookups -> Path.t -> (Path.t * Path.t) option
 val compare_key : Names.key -> Names.key -> int
