@@ -26,4 +26,3 @@ type tasks_use = Uses_tasks | Through_parameter | No_tasks
 val compute_tasks_use : ?read_solved:(int -> Types.capability_set) -> Core.block -> tasks_use
 val can_use_tasks : Core.block -> bool
 val traverse_indirect : ('a -> 'b option) -> 'a Core.target -> 'b Core.target option
-val find_local_name : Core.local -> string option
