@@ -7,6 +7,11 @@ include Parts
 
 let expand_formula = Expansion.expand_formula
 
+let find_local_name : Core.local -> string option = function
+  | Declared { name; _ } | Trait_parameter { name; _ } -> Some name
+  | Self -> Some "self"
+  | Synthetic _ -> None
+
 let list_callee_modified_parts ~read_signature (lookups : Interface.Lookups.t) substitution
     (callee : Tree.callee) position : Types.modified list option =
   let list_parts_of path =
@@ -52,7 +57,7 @@ let list_defaults (definition : Core.definition) : code default list =
   | Function { parameters; _ } ->
       List.filter_map
         (fun (parameter : Core.parameter) ->
-          match (parameter.default, Core_walk.find_local_name parameter.local) with
+          match (parameter.default, find_local_name parameter.local) with
           | Some default, Some name ->
               Some { variant = None; name; value = make_code (Builder.of_expression default) }
           | Some _, None ->
@@ -66,7 +71,6 @@ let list_defaults (definition : Core.definition) : code default list =
         defaults
   | Test _ | Law_proof _ | Trait _ | Constant _ | Empty -> []
 
-let find_local_name = Core_walk.find_local_name
 let make_parameter ({ local; mode; type_; _ } : Core.parameter) : parameter = { local; mode; type_ }
 
 let of_conditional_clause ~parameters ({ holds_when; clause } : Core.expression Core.conditional) =
