@@ -290,6 +290,7 @@ let merge_packages paths ~into = Store.merge paths ~into
 type checker =
   | Parse
   | Resolve
+  | Derive
   | Interface
   | Infer
   | Usage
@@ -301,12 +302,13 @@ let find_checker (stage : Kind.stage) : checker option =
   match stage with
   | Parse -> Some Parse
   | Resolve | Check_imports -> Some Resolve
+  | Declare -> Some Derive
   | Elaborate_header | Elaborate | Check_signature -> Some Interface
   | Check_contract | Check_body -> Some Infer
   | Check_ownership -> Some Ownership
   | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
   | Check_unexported -> Some Unexported
-  | Declare | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
+  | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
   | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _
   | Decide ->
       None
@@ -415,7 +417,7 @@ let list_blocking_diagnostics database file =
     (list_located database file ~is_selected:(fun checker located ->
          match checker with
          | Parse -> true
-         | Resolve | Interface | Infer | Usage | Ownership ->
+         | Resolve | Derive | Interface | Infer | Usage | Ownership ->
              Option.is_some located.definition && not located.is_in_test
          | Package_checks | Unexported -> false))
 
@@ -1136,6 +1138,7 @@ module For_testing = struct
   type nonrec checker = checker =
     | Parse
     | Resolve
+    | Derive
     | Interface
     | Infer
     | Usage
@@ -1146,7 +1149,7 @@ module For_testing = struct
   let list_diagnostics = list_diagnostics
 
   let fragment_checkers : checker list =
-    [ Parse; Resolve; Interface; Infer; Usage; Ownership; Package_checks ]
+    [ Parse; Resolve; Derive; Interface; Infer; Usage; Ownership; Package_checks ]
 
   let make_unchecked_interface_lookups database =
     Lookups.make_interface database Tracker.untracked ~is_checked:false

@@ -1,0 +1,38 @@
+let check packages =
+  Database.For_testing.list_diagnostics [ Resolve; Derive; Interface ]
+    (Support.make_database packages)
+
+let expect_one_diagnostic = Support.expect_one_diagnostic ~check
+let expect_no_diagnostics = Support.expect_no_diagnostics ~check
+let expect_codes = Support.expect_codes ~check
+
+let () =
+  Harness.test "only a record derives Default" (fun () ->
+      expect_one_diagnostic Fixtures.Derive.variant_type_deriving_default "types.cannot_derive";
+      expect_no_diagnostics [ ("app.main", "type Point(x: Int64, y: Int64)\n  derives Default\n") ]);
+  Harness.test "a rejected derive generates no impl, so no field is checked for it" (fun () ->
+      expect_one_diagnostic Fixtures.Derive.variant_with_an_opaque_field_deriving_default
+        "types.cannot_derive" ~says:"only a record can derive it");
+  Harness.test "deriving Deserialize rejects a type with an invariant" (fun () ->
+      expect_one_diagnostic Fixtures.Derive.deserialize_of_bounds_with_an_invariant
+        "types.cannot_derive");
+  Harness.test "deriving Ordered needs Equal derived too" (fun () ->
+      expect_one_diagnostic "type Point(x: Int64)\n  derives Ordered\n" "types.cannot_derive"
+        ~says:"needs `Equal` to be derived too");
+  Harness.test "a type derives each trait once" (fun () ->
+      expect_one_diagnostic "type Point(x: Int64) derives Equal, Equal\n" "types.repeated_derive"
+        ~says:"The type already derives `Equal`.");
+  Harness.test "only some traits can be derived" (fun () ->
+      expect_one_diagnostic "type P()\n  derives Iterable\n" "types.not_derivable");
+  Harness.test "a type cannot be derived" (fun () ->
+      expect_one_diagnostic "type Point(x: Int64)\n  derives Int64\n" "types.not_derivable");
+  Harness.test "a type parameter cannot be derived" (fun () ->
+      expect_one_diagnostic "type Box[Value](value: Value)\n  derives Value\n" "types.not_derivable");
+  Harness.test "an unknown name in derives is reported once, by resolution" (fun () ->
+      expect_one_diagnostic "type Point(x: Int64)\n  derives Missing\n" "resolve.unknown_name");
+  Harness.test "a trait with a written impl cannot be derived too" (fun () ->
+      expect_one_diagnostic Fixtures.Derive.equal_derived_and_written "types.cannot_derive"
+        ~says:"The type already has a written `impl` of `Equal`");
+  Harness.test "a derived Ordered needs a derived Equal, not a written one" (fun () ->
+      expect_codes Fixtures.Derive.equal_written_and_ordered_derived
+        [ "types.cannot_derive"; "types.cannot_derive" ])

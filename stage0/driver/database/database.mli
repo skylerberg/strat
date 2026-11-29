@@ -31,6 +31,7 @@ val merge_packages : string list -> into:string -> unit
 type checker =
   | Parse
   | Resolve
+  | Derive
   | Interface
   | Infer
   | Usage
@@ -109,6 +110,7 @@ module For_testing : sig
   type nonrec checker = checker =
     | Parse
     | Resolve
+    | Derive
     | Interface
     | Infer
     | Usage

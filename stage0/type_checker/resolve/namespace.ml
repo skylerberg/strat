@@ -199,11 +199,6 @@ let is_head_kind (lookups : Names.lookups) (path : Path.t) ~(kinds : Names.named
       match Well_known.find_builtin_type path with Some (Never | Integer) -> false | _ -> true)
   | _ -> false
 
-let resolve_head (lookups : Names.lookups) ~from ~imports (path : Syntax.path) ~kinds =
-  match find_head_type lookups ~from ~imports path with
-  | Some (_, path) when is_head_kind lookups path ~kinds -> Some path
-  | _ -> None
-
 let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports ~text
     (top_levels : Syntax.top_level list) =
   let module_ = file.module_ in
@@ -281,19 +276,6 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
               (Top { module_; name = entry.name })
               (Names.convert_named entry.kind) entry.generic)
   in
-  let expanded_top_levels =
-    List.concat_map
-      (fun (top_level : Syntax.top_level) ->
-        match top_level.definition.value.kind with
-        | Type_definition { name; _ } ->
-            let type_path : Path.t = Top { module_; name = name.text } in
-            let resolve_trait path =
-              resolve_head lookups ~from:module_ ~imports path ~kinds:[ Trait ]
-            in
-            top_level :: Derive.expand ~resolve_trait ~type_path top_level.definition
-        | _ -> [ top_level ])
-      top_levels
-  in
   let _, declared =
     List.fold_left
       (fun (index, declared) (top_level : Syntax.top_level) ->
@@ -313,7 +295,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
           | None -> []
         in
         (index + 1 + List.length top_level.methods, List.rev_append methods (container :: declared)))
-      (0, []) expanded_top_levels
+      (0, []) top_levels
   in
   List.filter_map Fun.id (List.rev declared)
 
@@ -384,22 +366,25 @@ let list_entries (file : Syntax.file) = list_file_entries file.definitions
 let extract_last_name (module_ : Path.module_) =
   match List.rev (Path.list_module_parts module_) with last :: _ -> last | [] -> ""
 
+let list_imports lookups (file : Path.file) (parsed : Syntax.file) =
+  List.map
+    (fun (item : Syntax.path Syntax.item) ->
+      let module_ = Scope.resolve_used_module lookups ~from:file.module_ item.value in
+      { name = extract_last_name module_; module_; base = item.base; stop = item.stop })
+    parsed.uses
+
+let list_import_names imports = List.map (fun import -> (import.name, import.module_)) imports
+
+let find_type_path lookups ~(file : Path.file) parsed =
+  let imports = list_import_names (list_imports lookups file parsed) in
+  fun path -> Option.map snd (find_head_type lookups ~from:file.module_ ~imports path)
+
 let declare (lookups : Names.lookups) (files : (Path.file * Syntax.file * string) list) =
   let imports =
-    List.map
-      (fun ((file : Path.file), (parsed : Syntax.file), _) ->
-        ( file,
-          List.map
-            (fun (item : Syntax.path Syntax.item) ->
-              let module_ = Scope.resolve_used_module lookups ~from:file.module_ item.value in
-              { name = extract_last_name module_; module_; base = item.base; stop = item.stop })
-            parsed.uses ))
-      files
+    List.map (fun ((file : Path.file), parsed, _) -> (file, list_imports lookups file parsed)) files
   in
   let list_file_imports file =
-    List.map
-      (fun import -> (import.name, import.module_))
-      (Option.value ~default:[] (List.assoc_opt file imports))
+    list_import_names (Option.value ~default:[] (List.assoc_opt file imports))
   in
   let written =
     number_written

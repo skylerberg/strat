@@ -447,21 +447,12 @@ let describe : Typing.t -> Nodes.description = function
       in
       make Duplicate_member (Build.at origin)
         (say (Printf.sprintf "Another %s of this %s is already named `%s`." member container name))
-  | Not_derivable { at = origin; written } ->
-      make Not_derivable (Build.at origin)
-        (say
-           "Only `Equal`, `Hash`, `Ordered`, `Default`, `Copyable`, `Plain`, \
-            `serialization.Serialize`, and `serialization.Deserialize` can be derived, not "
-        @ tick written @ say ".")
   | Derives_inferred { at = origin; written } ->
       make Derives_inferred (Build.at origin)
         (say "Whether " @ tick written
         @ say
             " holds for this type is derived from its fields, which are visible. Only an opaque \
              type declares it.")
-  | Repeated_derive { at = origin; written } ->
-      make Repeated_derive (Build.at origin)
-        (say "The type already derives " @ tick written @ say ".")
   | Field_not_derivable { at = origin; written } ->
       make Cannot_derive (Build.at origin)
         (say "A field of this type is not " @ tick written @ say ", so the type cannot be.")
@@ -471,21 +462,6 @@ let describe : Typing.t -> Nodes.description = function
            "A type that declares a `cost potential` is not `Plain`: an implicit copy would \
             duplicate the potential, and a caller could spend it twice. Derive `Copyable`, whose \
             `copy()` pays for the potential of the copy.")
-  | Default_of_sum { at = origin } ->
-      make Cannot_derive (Build.at origin)
-        (say
-           "`Default` is derived as each field's default, so only a record can derive it: no \
-            variant of this type is its default. Write the `impl`, which says which variant is.")
-  | Deserialize_with_invariant { at = origin } ->
-      make Cannot_derive (Build.at origin)
-        (say
-           "`serialization.Deserialize` cannot be derived for a type with an `invariant`: a value \
-            read from data might break the invariant. Write the `impl`, which checks the invariant \
-            before constructing the value.")
-  | Derived_without_equal { at = origin; written } ->
-      make Cannot_derive (Build.at origin)
-        (say "Deriving " @ tick written
-        @ say " needs `Equal` to be derived too, so that the two agree.")
   | Field_lacks_impl { at = origin; type_; written } ->
       make Cannot_derive (Build.at origin)
         (say (Printf.sprintf "A field of type `%s` does not implement " (Types.show type_))

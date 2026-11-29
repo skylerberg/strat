@@ -9,8 +9,6 @@ let find_kind (trait : Path.t) =
   else if Well_known.is Deserialize trait then Some Deserialize
   else None
 
-let is_derivable trait = Option.is_some (find_kind trait)
-
 type builder = { mutable spans : Source.Definition_span.t list; mutable count : int }
 
 let make_builder () = { spans = []; count = 0 }
@@ -1050,40 +1048,152 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
   let method_item = make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind in
   { Syntax.definition; methods = [ method_item ] }
 
-let expand ~resolve_trait ~type_path (type_item : Syntax.definition Syntax.item) =
+type file = { path : Path.file; written : Syntax.file; resolve_type : Syntax.path -> Path.t option }
+type rejection = { type_base : int; diagnostic : Catalog.diagnostic }
+type expansion = { expanded : Syntax.file; rejections : rejection list }
+type decision = Generated of kind * Path.t | Declared | Rejected of Catalog.Derive.t
+
+let cover_path (path : Syntax.path) : Source.origin Catalog.range =
+  {
+    covering =
+      List.map
+        (fun (name : Syntax.name) : Source.origin -> Written name.id)
+        (path.modules @ [ path.last ]);
+  }
+
+let list_generic_names (generics : Syntax.generic_parameter list) =
+  List.filter_map
+    (fun (generic : Syntax.generic_parameter) ->
+      match generic.kind with
+      | Type_parameter (name, _) | Value_parameter (name, _) -> Some name.text
+      | Generic_error -> None)
+    generics
+
+let list_entries ~resolve_type ~generic_names (clauses : Syntax.type_clause list) =
+  List.concat_map
+    (fun (clause : Syntax.type_clause) ->
+      match clause.kind with
+      | Derives traits ->
+          List.filter_map
+            (fun (written : Syntax.path_type) ->
+              match written.path with
+              | { modules = []; last; _ } when List.mem last.text generic_names ->
+                  Some (written, None)
+              | _ -> Option.map (fun trait -> (written, Some trait)) (resolve_type written.path))
+            traits
+      | Type_invariant _ | Potential _ -> [])
+    clauses
+
+let decide ~is_written ~is_sum ~has_invariants entries =
+  let decide_entry seen ((written : Syntax.path_type), target) : decision =
+    let at : Source.origin = Written written.id and shown = cover_path written.path in
+    match target with
+    | None -> Rejected (Not_derivable { at; written = shown })
+    | Some trait when List.exists (Path.equal trait) seen ->
+        Rejected (Repeated_derive { at; written = shown })
+    | Some trait when Well_known.is Copyable trait || Well_known.is Plain trait -> Declared
+    | Some trait -> (
+        match find_kind trait with
+        | None -> Rejected (Not_derivable { at; written = shown })
+        | Some Default when is_sum -> Rejected (Default_of_sum { at })
+        | Some Deserialize when has_invariants -> Rejected (Deserialize_with_invariant { at })
+        | Some _ when is_written trait -> Rejected (Derived_and_written { at; written = shown })
+        | Some kind -> Generated (kind, trait))
+  in
+  let _, reversed =
+    List.fold_left
+      (fun (seen, decisions) ((written, target) as entry) ->
+        ( Option.fold ~none:seen ~some:(fun trait -> trait :: seen) target,
+          (written, decide_entry seen entry) :: decisions ))
+      ([], []) entries
+  in
+  let decisions = List.rev reversed in
+  let is_equal_generated =
+    List.exists (function _, Generated (Equal, _) -> true | _ -> false) decisions
+  in
+  List.map
+    (fun ((written : Syntax.path_type), decision) ->
+      match decision with
+      | Generated ((Ordered | Hash), _) when not is_equal_generated ->
+          ( written,
+            Rejected
+              (Derived_without_equal { at = Written written.id; written = cover_path written.path })
+          )
+      | _ -> (written, decision))
+    decisions
+
+let derive_type ~(file : file) ~written_impls (type_item : Syntax.definition Syntax.item) =
   match type_item.value.kind with
-  | Type_definition { is_tuple; generics; body; clauses; _ } ->
+  | Type_definition { name; is_tuple; generics; body; clauses }
+    when type_item.positions.syntax_errors = [] ->
+      let type_path : Path.t = Top { module_ = file.path.module_; name = name.text } in
       let shape = extract_shape ~is_tuple body in
+      let is_written trait =
+        List.exists
+          (fun (written_trait, for_type) ->
+            Path.equal written_trait trait && Path.equal for_type type_path)
+          written_impls
+      in
       let has_invariants =
         List.exists
           (fun (clause : Syntax.type_clause) ->
             match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
           clauses
       in
-      let seen = ref [] in
-      List.concat_map
-        (fun (clause : Syntax.type_clause) ->
-          match clause.kind with
-          | Derives traits ->
-              List.filter_map
-                (fun (written : Syntax.path_type) ->
-                  match resolve_trait written.path with
-                  | Some trait_path -> (
-                      match find_kind trait_path with
-                      | Some kind
-                        when (not (List.exists (Path.equal trait_path) !seen))
-                             && not
-                                  ((kind = Default
-                                   && match body with Variants _ -> true | _ -> false)
-                                  || (kind = Deserialize && has_invariants)) ->
-                          seen := trait_path :: !seen;
-                          let entry_span = type_item.positions.spans.(written.id) in
-                          Some
-                            (make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path
-                               ~generics ~shape kind)
-                      | _ -> None)
-                  | None -> None)
-                traits
-          | Type_invariant _ | Potential _ -> [])
-        clauses
-  | _ -> []
+      let decisions =
+        decide ~is_written
+          ~is_sum:(match body with Variants _ -> true | Fields _ | Type_todo -> false)
+          ~has_invariants
+          (list_entries ~resolve_type:file.resolve_type ~generic_names:(list_generic_names generics)
+             clauses)
+      in
+      ( List.filter_map
+          (fun ((written : Syntax.path_type), decision) ->
+            match decision with
+            | Generated (kind, trait_path) ->
+                Some
+                  (make_impl_top_level ~type_item
+                     ~entry_span:type_item.positions.spans.(written.id)
+                     ~trait_path ~type_path ~generics ~shape kind)
+            | Declared | Rejected _ -> None)
+          decisions,
+        List.filter_map
+          (fun (_, decision) ->
+            match decision with
+            | Rejected diagnostic ->
+                Some { type_base = type_item.base; diagnostic = Catalog.Derive diagnostic }
+            | Generated _ | Declared -> None)
+          decisions )
+  | _ -> ([], [])
+
+let list_written_impls (file : file) =
+  List.filter_map
+    (fun (top_level : Syntax.top_level) ->
+      match top_level.definition.value.kind with
+      | Impl { trait_; type_; _ } -> (
+          match (file.resolve_type trait_.path, file.resolve_type type_.path) with
+          | Some trait, Some for_type -> Some (trait, for_type)
+          | _ -> None)
+      | _ -> None)
+    file.written.definitions
+
+let expand files =
+  let written_impls = List.concat_map list_written_impls files in
+  List.map
+    (fun (file : file) ->
+      let derived =
+        List.map
+          (fun (top_level : Syntax.top_level) ->
+            (top_level, derive_type ~file ~written_impls top_level.definition))
+          file.written.definitions
+      in
+      {
+        expanded =
+          {
+            file.written with
+            definitions =
+              List.concat_map (fun (top_level, (impls, _)) -> top_level :: impls) derived;
+          };
+        rejections = List.concat_map (fun (_, (_, rejections)) -> rejections) derived;
+      })
+    files

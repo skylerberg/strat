@@ -1361,6 +1361,21 @@ let list_roots (declarations : Resolve.Namespace.module_declarations) =
         (list_paths (fun declaration ->
              declaration.kind = Function && Path.is_entry_point declaration.key.path))
 
+let place_rejection (declarations : Resolve.Namespace.module_declarations)
+    ((file : Path.file), (rejection : Derive.rejection)) =
+  match
+    List.find_opt
+      (fun (declared : Resolve.Namespace.declared_definition) ->
+        declared.file = file
+        && declared.item.base = rejection.type_base
+        && declared.declaration.kind = Type)
+      declarations.definitions
+  with
+  | Some declared -> (Ids.of_key declared.declaration.key, rejection.diagnostic)
+  | None ->
+      Compiler_bug.raise_bug ~stage:"Database" "a rejected derives entry in %s has no type"
+        (Path.show_file file)
+
 let run_declare (database : Tracker.t) id =
   let module_ : Path.module_ =
     match Store.find_module_key database.store Main ~id with
@@ -1372,20 +1387,42 @@ let run_declare (database : Tracker.t) id =
       (fun (file : Store.file) -> (Declarations.decode_file file.key, file.text))
       (Store.list_files database.store Main (Of_module id))
   in
-  let (declarations, roots), changes =
+  let (declarations, rejections, roots), changes =
     Tracker.record_observed database Declare id (fun recorder ->
         recorder.note Reads (Lookup Files) id "";
         List.iter
           (fun ((file : Path.file), _) -> recorder.note Reads (Lookup Source) (Ids.of_file file) "")
           files;
+        let names = Lookups.make_names database recorder in
+        let parsed = List.map (fun (file, text) -> (file, fst (parse file text), text)) files in
+        let expansions =
+          Derive.expand
+            (List.map
+               (fun (file, written, _) : Derive.file ->
+                 {
+                   path = file;
+                   written;
+                   resolve_type = Resolve.Namespace.find_type_path names ~file written;
+                 })
+               parsed)
+        in
         let declarations =
-          Resolve.Namespace.declare
-            (Lookups.make_names database recorder)
-            (List.map (fun (file, text) -> (file, fst (parse file text), text)) files)
+          Resolve.Namespace.declare names
+            (List.map2
+               (fun (file, _, text) (expansion : Derive.expansion) ->
+                 (file, expansion.expanded, text))
+               parsed expansions)
+        in
+        let rejections =
+          List.concat
+            (List.map2
+               (fun (file, _, _) (expansion : Derive.expansion) ->
+                 List.map (fun rejection -> (file, rejection)) expansion.rejections)
+               parsed expansions)
         in
         let roots = list_roots declarations in
         List.iter (fun root -> recorder.note Roots (Entity Item) (Ids.of_item root) "") roots;
-        (declarations, roots))
+        (declarations, rejections, roots))
   in
   follow_item_edges database ~items:roots changes;
   let written = Declarations.write_module database.store module_ ~files declarations in
@@ -1407,8 +1444,14 @@ let run_declare (database : Tracker.t) id =
   List.iter (Tracker.mark_stale database Check_imports) written.files_with_changed_imports;
   List.iter (forget_definition database) written.removed;
   List.iter (create_units database) written.added;
+  let is_diagnosed_otherwise =
+    Tracker.replace_placed_diagnostics database Declare ~package:module_.package ~unit:id
+      (List.map (place_rejection declarations) rejections)
+  in
   Tracker.report Declare id
-    ~is_changed:(written.changes <> [] || written.added <> [] || written.removed <> []);
+    ~is_changed:
+      (written.changes <> [] || written.added <> [] || written.removed <> []
+     || is_diagnosed_otherwise);
   if files = [] then begin
     Store.remove_module database.store ~id;
     Tracker.forget database Declare id

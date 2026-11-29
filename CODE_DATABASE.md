@@ -104,8 +104,7 @@ written when the standard package is added.
 Each table's key is the definition's id. `state` is `value`, `failed`, or
 `blocked`. A fact that a pass reads by a path alone, with no module and
 ordinal, is keyed by the id of the path, which `definition.path` holds:
-`type_facts`, `constant_value`, `derived_interface`, `generated_mir`,
-`call_node`, `recursion_group`, `proof_group`, `termination`,
+`type_facts`, `constant_value`, `call_node`, `recursion_group`, `proof_group`, `termination`,
 `aborts_outside_group`, and `may_abort`. Such a fact is in the
 database of the package that declares the definition. A method written on a
 type of another package is an error, and its path names the other package,
@@ -116,14 +115,12 @@ resolved        (definition, section, state, names, brackets, holes)
 trait_header    (definition, state, value)
 header          (definition, state, value)
 interface       (definition, state, value, named, scope)
-derived_interface (definition, state, value)
 signature_check (definition, state)
 type_facts      (definition, state, generics, copyable, plain, view, holds_function, contains)
 constant_value  (definition, state, value)
 contract        (definition, state, mir, form)
 body            (definition, state, mir, form, tables,
                  places_without_keyword, mode_keywords)
-generated_mir   (definition, state, body, contract)
 call_node       (definition, state, kind, callees, size_changes)
 recursion_group (definition, state, representative, members)
 proof_group     (definition, state, representative, members)
@@ -232,19 +229,17 @@ The orchestrator runs the stages in this order. Each row is one recipe.
 | Stage | Unit | Pass | Input | Rows written |
 |---|---|---|---|---|
 | Parse | File | `Parser.parse_source` | The file's text | `entry`, parse diagnostics |
-| Declare | Module | `Resolve.Namespace.declare`, which expands each `derives` clause with `Derive.expand` | The parsed files of the module; lookups of entries, modules, and dependencies | `definition`, `syntax`, `import`, `impl`, with a row for each derived impl; `roots` edges to the items that run its tests and its package's `main` |
-| Synthesize | Impl | The trait's methods that the impl does not write | Name lookups | A `definition` row for each method the impl inherits or derives |
+| Declare | Module | `Derive.expand`, which expands each `derives` entry into an impl or rejects it, then `Resolve.Namespace.declare` | The parsed files of the module; lookups of entries, modules, and dependencies | `definition`, `syntax`, `import`, `impl`, with a row for each derived impl; a diagnostic on the type for each rejected `derives` entry; `roots` edges to the items that run its tests and its package's `main` |
+| Synthesize | Impl | The trait's methods that the impl does not write | Name lookups | A `definition` row for each method the impl inherits |
 | Resolve | Definition | `Resolve.resolve`, `Resolve.make_trait_header` | The definition's tree; name lookups | A `resolved` row for each section, `trait_header` for traits, `references` edges |
 | Resolve grants | Dependency | `Interface.Grants.resolve_grant` | The capabilities the manifest grants; name lookups | `grant` |
 | Check imports | File | `Resolve.list_file_diagnostics` | The file's `import` rows; the imports that a `references` edge names; whether a `resolved` row of the file holds no value, or Parse reported a syntax error in the file, either of which hides unused imports; lookups of the imported modules and of the entries of the file's module | Diagnostics |
 | Evaluate constants | Constant | `Interface.Constants.evaluate_constant`, which evaluates a value that calls no function from its tree | The trees and resolved names of the constants it names and of the types it builds, whose field defaults it reads | `constant_value`: the value, or that it calls a function or has no value |
 | Elaborate headers | Trait, impl, or capability | `Interface.Elaborator.elaborate_header` | The tree and resolved names; trait headers, constant values, grants | `header` |
 | Elaborate | Definition | `Interface.Elaborator.elaborate_definition` | The tree and resolved names; headers | `interface` |
-| Derive interfaces | Derived impl | `Interface.Impls.derive_interface` | Interfaces | `derived_interface` |
 | Compute type facts | Type, with the types of its recursion | `Interface.Properties.compute_component_facts` | Interfaces; the type facts of the types its fields name | `type_facts` |
 | Check signatures | Definition | `Interface.Check.list_diagnostics` | Interfaces, type facts | `signature_check`, diagnostics |
 | Infer | Definition | `Infer.check_contract`, `Infer.check_body`, `Mir.make_contract_part`, `Mir.make_body_part`, `Usage.check` | The tree, resolved names, and interface; lookups of interfaces and contracts | `contract`, `body`, `references` edges, diagnostics |
-| Generate MIR | Derived method | `Infer.derive_form` | Interfaces and contracts | `generated_mir` |
 | List calls | Definition, with the synthesized methods and derived impls | `Mir.Call_edges.list_path_edges`, `Mir.Call_edges.list_assumed_paths`, `Mir.Size_change.summarize` | MIR and interfaces | `call_node` (callees and size-change graphs), `calls` and `assumes` edges |
 | Group recursion | The definitions whose `calls` or `assumes` edges or size-change graphs changed, and their groups | Strongly connected components, once over the `calls` edges and once over both; for each recursion group, `Mir.Size_change.decide` over its members' graphs | The definitions that both reach and are reached by a changed one, the edges among them, and the size-change graphs of the members of each recursion group | `recursion_group`, `proof_group`, `termination` |
 | Find aborts | Path, a definition's callees before it | Whether the code of the definition that runs holds a call of `intrinsic.crash` or of an intrinsic that allocates, or calls a definition outside its recursion group that may abort, and the trait methods that it or such a callee calls through a bound. A storage of capacity zero is no allocation. A specification-only definition does neither. Once the members of a group are computed, whether any of them does, written for each member. | The definition's MIR and signature, its `recursion_group`, and its callees' `may_abort` | `aborts_outside_group`, `may_abort` |

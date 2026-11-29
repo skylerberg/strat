@@ -1,7 +1,5 @@
-val is_derivable : Path.t -> bool
+type file = { path : Path.file; written : Syntax.file; resolve_type : Syntax.path -> Path.t option }
+type rejection = { type_base : int; diagnostic : Catalog.diagnostic }
+type expansion = { expanded : Syntax.file; rejections : rejection list }
 
-val expand :
-  resolve_trait:(Syntax.path -> Path.t option) ->
-  type_path:Path.t ->
-  Syntax.definition Syntax.item ->
-  Syntax.top_level list
+val expand : file list -> expansion list

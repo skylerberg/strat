@@ -271,13 +271,17 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
          (Impls.derived_generics interface.type_generics
             { Types.trait; trait_arguments = []; associated = [] }))
   in
-  let entries = Definition.list_derives_entries resolved clauses in
-  let has_invariants =
-    List.exists
-      (fun (clause : Syntax.type_clause) ->
-        match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
-      clauses
+  let has_derived_impl trait =
+    Option.is_some
+      (state.lookups.find_key
+         (Impl
+            {
+              module_ = state.key.module_;
+              trait = { path = trait; arguments = []; associated = [] };
+              for_type = state.key.path;
+            }))
   in
+  let entries = Definition.list_derives_entries resolved clauses in
   List.iteri
     (fun index (_, (written : Syntax.path_type), trait) ->
       let shown = Names.cover_path written.path in
@@ -286,11 +290,7 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
           (fun (_, _, earlier) -> Path.equal earlier trait)
           (List.filteri (fun earlier _ -> earlier < index) entries)
       in
-      if is_repeated then
-        Checking.report state (Repeated_derive { at = Written written.id; written = shown })
-      else if
-        not (Derive.is_derivable trait || Well_known.is Copyable trait || Well_known.is Plain trait)
-      then Checking.report state (Not_derivable { at = Written written.id; written = shown })
+      if is_repeated then ()
       else if Well_known.is Copyable trait || Well_known.is Plain trait then
         begin if not interface.opaque then
           Checking.report state (Derives_inferred { at = Written written.id; written = shown })
@@ -312,17 +312,7 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
           else if not holds then
             Checking.report state (Field_not_derivable { at = Written written.id; written = shown })
         end
-      else begin
-        (if Well_known.is Default trait then
-           match interface.shape with
-           | Sum _ -> Checking.report state (Default_of_sum { at = Written written.id })
-           | Record _ | Todo_type | Builtin_type _ -> ());
-        if Well_known.is Deserialize trait && has_invariants then
-          Checking.report state (Deserialize_with_invariant { at = Written written.id });
-        if Well_known.is Ordered trait || Well_known.is Hash trait then
-          if not (List.exists (Well_known.is Equal) interface.derives) then
-            Checking.report state
-              (Derived_without_equal { at = Written written.id; written = shown });
+      else if has_derived_impl trait then begin
         let needed =
           match interface.shape with
           | Record fields when Well_known.is Default trait ->
