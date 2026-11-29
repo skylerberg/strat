@@ -139,22 +139,6 @@ let check_termination_step vc ~lower_statements (ctx : Places.context) ~loop_loc
                  (Unmeasured_loop_where_ruled_out { condition })
                  (Logic.Boolean false))
         | _ -> ()
-      else
-        Option.iter
-          (fun term ->
-            List.iter
-              (fun (cond_term, condition) ->
-                Vc.emit_assert vc
-                  (Vc.make_check loop_location
-                     (Uses_where_ruled_out
-                        {
-                          capability = Types.Built_in Language.Builtin_capability.Run_forever;
-                          call = { at = loop_location; callee = None };
-                          condition;
-                        })
-                     (Logic.not_ cond_term)))
-              (Termination.ruled_out_run_forever term))
-          ctx.termination
 
 let make_prefix_equal_axiom label ?(guard = Logic.Boolean true) ~trigger elem seq bound rhs =
   let idx_var = Symbols.make_variable label in

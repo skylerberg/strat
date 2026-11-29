@@ -5,7 +5,6 @@ type t = {
   source : Env.source;
   substitution : Types.substitution;
   allows_run_forever : bool;
-  ruled_out_run_forever : (Logic.term * Catalog.Prover.quoted list) list;
   entry_measures : (Logic.term list * Catalog.Prover.quoted list) option;
   entry_ranks : ranked_value list;
   verdict : Mir.Size_change.verdict Lazy.t;
@@ -147,6 +146,11 @@ let oblige_call_without_decrease location (termination : t) (unproved : Mir.Size
           })
        (Logic.Boolean false))
 
+let is_rejected_at_its_call (env : Env.t) (call : Mir.Size_change.call) =
+  match env.lookups.mir.find_form_origin call.callee with
+  | Some (Inherited _, _) -> true
+  | Some (Written _, _) | None -> false
+
 let check_size_change termination location ~origin ~callee =
   let env = termination.runner.env in
   if
@@ -159,7 +163,8 @@ let check_size_change termination location ~origin ~callee =
       List.find_opt
         (fun (unproved : Mir.Size_change.call) ->
           Path.equal unproved.caller env.node
-          && unproved.origin = origin && Path.equal unproved.callee callee)
+          && unproved.origin = origin && Path.equal unproved.callee callee
+          && not (is_rejected_at_its_call env unproved))
         verdict.calls_without_decrease
     with
     | Some unproved ->
@@ -168,11 +173,6 @@ let check_size_change termination location ~origin ~callee =
     | None -> []
   else []
 
-let is_rejected_at_its_call (env : Env.t) (call : Mir.Size_change.call) =
-  match env.lookups.mir.find_form_origin call.callee with
-  | Some (Inherited _, _) -> true
-  | Some (Written _, _) | None -> false
-
 let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.term) list) =
   let env = termination.runner.env in
   let location = Env.locate env termination.source origin in
@@ -180,25 +180,7 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
     match callee.target with Callee.Definition definition -> Some definition.path | _ -> None
   in
   let call_info : Catalog.Prover.call = { at = location; callee = callee_path } in
-  let ruled_out_vc =
-    if Types.may_use (Built_in Run_forever) callee.uses && termination.ruled_out_run_forever <> []
-    then
-      List.concat_map
-        (fun (cond_term, condition) ->
-          Vc.assert_check
-            (Vc.make_check location
-               (Uses_where_ruled_out
-                  {
-                    capability = Types.Built_in Language.Builtin_capability.Run_forever;
-                    call = call_info;
-                    condition;
-                  })
-               (Logic.not_ cond_term)))
-        termination.ruled_out_run_forever
-    else []
-  in
-  let recursion_vc =
-    match callee.target with
+  match callee.target with
     | Callee.Definition definition when Env.is_in_recursion_group env definition.path -> (
         let impl_rejection =
           if not env.terminates then None
@@ -263,8 +245,6 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
                 if termination.allows_run_forever then []
                 else check_size_change termination location ~origin ~callee:definition.path))
     | _ -> []
-  in
-  ruled_out_vc @ recursion_vc
 
 let collect_vc_checks block =
   let rec walk acc = function
@@ -281,34 +261,9 @@ let collect_vc_checks block =
   walk [] block
 
 let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store ~decreases
-    ~conditional_uses =
+    ~conditional_uses:_ =
   let env = runner.env in
   let spec_ctx = Store.to_spec_context runner ~source ~substitution entry_store in
-  let ruled_out_vc, ruled_out_run_forever =
-    List.fold_left
-      (fun (vc, acc) (conditional : Mir.conditional_use) ->
-        match conditional.capability with
-        | Types.Built_in Language.Builtin_capability.Run_forever ->
-            let evals =
-              List.map
-                (fun (req : Mir.requirement) -> (req, Spec.eval spec_ctx req.clause))
-                conditional.unless
-            in
-            let cond_vc =
-              Vc.build_block (fun b -> List.iter (fun (_, ev) -> Vc.emit_evaluated b ev) evals)
-            in
-            let term =
-              Logic.conjunction (List.map (fun (_, (ev : Spec.evaluated)) -> ev.term) evals)
-            in
-            let quotes =
-              List.map
-                (fun ((req : Mir.requirement), _) -> Env.quote source req.clause.origin)
-                evals
-            in
-            (vc @ cond_vc, acc @ [ (term, quotes) ])
-        | _ -> (vc, acc))
-      ([], []) conditional_uses
-  in
   let allows_run_forever = not env.terminates in
   let undecided_vc, active_decreases =
     List.fold_left
@@ -357,7 +312,6 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
       source;
       substitution;
       allows_run_forever;
-      ruled_out_run_forever;
       entry_measures;
       entry_ranks;
       verdict;
@@ -369,10 +323,9 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
     let entries = List.map (fun (position, _, term) -> (position, term)) args in
     collect_vc_checks (check_call termination ~origin callee entries)
   in
-  (ruled_out_vc @ undecided_vc @ measure_vc, termination, find_induction_premise, check_spec_call)
+  (undecided_vc @ measure_vc, termination, find_induction_premise, check_spec_call)
 
 let allows_run_forever termination = termination.allows_run_forever
-let ruled_out_run_forever termination = termination.ruled_out_run_forever
 
 let check_body termination (body : Mir.body) =
   let env = termination.runner.env in

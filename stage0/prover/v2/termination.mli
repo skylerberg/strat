@@ -11,7 +11,6 @@ val create :
   Vc.block * t * Spec.induction_premise_finder * Spec.spec_call_checker
 
 val allows_run_forever : t -> bool
-val ruled_out_run_forever : t -> (Logic.term * Catalog.Prover.quoted list) list
 val check_call : t -> origin:Core.origin -> Callee.t -> (int * Logic.term) list -> Vc.block
 val check_body : t -> Mir.body -> Vc.block
 val make_compared_measure : Language.Comparison.t -> Logic.term -> Logic.term -> Logic.term option
