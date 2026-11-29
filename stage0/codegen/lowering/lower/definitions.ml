@@ -120,7 +120,7 @@ let make_code context (path : Path.t) (instantiation : Ground.instantiation) : c
       let enclosing_impl =
         match path with Method { owner = Impl _ as impl; _ } -> Some impl | _ -> None
       in
-      match (context.lookups.mir.find_form_origin path, path) with
+      match (Interface.find_form_origin context.lookups.interface path, path) with
       | Some (Written key, _), _ ->
           make_function_code context ~enclosing_impl key ~interface ~substitution
       | Some (Inherited declaration, trait_substitution), Method { owner = Impl _ as impl; _ } ->

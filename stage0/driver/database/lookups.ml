@@ -210,9 +210,14 @@ let make_ownership database recorder : Ownership.Lookups.t =
   }
 
 let make_mir (database : Tracker.t) recorder : Mir.lookups =
+  let interface = make_interface database recorder ~is_checked:true in
   {
-    find_form_origin =
-      Interface.find_form_origin (make_interface database recorder ~is_checked:true);
+    find_source =
+      (fun path ->
+        Option.map
+          (fun ((origin : Interface.form_origin), _) ->
+            match origin with Written key | Inherited key -> key)
+          (Interface.find_form_origin interface path));
     read_body_part = read_of_key database recorder Facts.body_mir;
     read_contract_part = read_of_key database recorder Facts.contract_mir;
   }

@@ -183,7 +183,7 @@ let check_size_change (frame : State.frame) location ~origin ~callee =
     | None -> ()
 
 let is_rejected_at_its_call (environment : State.environment) (call : Mir.Size_change.call) =
-  match environment.lookups.mir.find_form_origin call.callee with
+  match Interface.find_form_origin environment.lookups.interface call.callee with
   | Some (Inherited _, _) -> true
   | Some (Written _, _) | None -> false
 
@@ -310,7 +310,7 @@ let find_recursive_callee (frame : State.frame) location group_member =
   in
   match group_member with
   | Some target when frame.makes_obligations -> (
-      match frame.environment.lookups.mir.find_form_origin target with
+      match Interface.find_form_origin frame.environment.lookups.interface target with
       | Some (Inherited _, _) when frame.terminates -> reject target Inherits
       | Some ((Written _ | Inherited _), _) | None -> Some target)
   | Some _ | None -> None
