@@ -201,12 +201,11 @@ and parse_function_type cursor ~clauses:with_clauses =
         match clause.kind with
         | Uses uses ->
             List.exists
-              (fun (use : Syntax.capability_use) ->
-                Option.is_some use.unless || use.unless_values <> [])
+              (fun (use : Syntax.capability_use) -> use.unless <> [] || use.unless_values <> [])
               uses
         | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> false
       in
-      if Option.is_some clause.condition || has_unless then
+      if clause.condition <> [] || has_unless then
         Cursor.report cursor
           (Cursor.read_span cursor clause.id |> Cursor.make_file_span cursor)
           Function_type_condition)
@@ -328,26 +327,21 @@ and parse_capability_uses cursor =
         and values =
           List.filter_map (function `Value value -> Some value | `Bound _ -> None) atoms
         in
-        {
-          capability;
-          unless = (match bounds with [] -> None | bounds -> Some bounds);
-          unless_values = values;
-        }
-      else { capability; unless = None; unless_values = [] })
+        { capability; unless = bounds; unless_values = values }
+      else { capability; unless = []; unless_values = [] })
 
 and parse_condition_after cursor (keyword : Token.keyword) =
   if Cursor.accept_keyword cursor keyword then
-    Some
-      (List.filter_map
-         (function
-           | `Bound bound -> Some bound
-           | `Value (value : Syntax.expression) ->
-               Cursor.report cursor
-                 (Cursor.read_span cursor value.id |> Cursor.make_file_span cursor)
-                 Value_condition_in_when;
-               None)
-         (parse_condition_atoms cursor))
-  else None
+    List.filter_map
+      (function
+        | `Bound bound -> Some bound
+        | `Value (value : Syntax.expression) ->
+            Cursor.report cursor
+              (Cursor.read_span cursor value.id |> Cursor.make_file_span cursor)
+              Value_condition_in_when;
+            None)
+      (parse_condition_atoms cursor)
+  else []
 
 and is_bound_atom cursor =
   let rec skip_arguments offset depth =
@@ -417,7 +411,7 @@ and parse_clauses cursor ~in_function_type =
                       skip ()
                 in
                 skip ();
-                { kind = Clause_error; condition = None; id = Cursor.allocate_id_from cursor start }
+                { kind = Clause_error; condition = []; id = Cursor.allocate_id_from cursor start }
         in
         reject_repeated_clause cursor ~start clauses clause;
         gather (clause :: clauses)
@@ -442,9 +436,9 @@ and parse_clause cursor : Syntax.clause =
   in
   let condition =
     match kind with
-    | Uses _ -> if Cursor.is_keyword cursor When then Cursor.fail cursor Uses_separator else None
+    | Uses _ -> if Cursor.is_keyword cursor When then Cursor.fail cursor Uses_separator else []
     | Modifies _ ->
-        if Cursor.is_keyword cursor When then Cursor.fail cursor Modifies_separator else None
+        if Cursor.is_keyword cursor When then Cursor.fail cursor Modifies_separator else []
     | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error ->
         parse_condition_after cursor When
   in

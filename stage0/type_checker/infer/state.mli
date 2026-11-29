@@ -128,7 +128,7 @@ val report_specification_only : state -> Catalog.Inference.t -> Catalog.reported
 val check_compiled_binding : state -> Syntax.id -> unit
 val check_compiled_expression : state -> Syntax.id -> unit
 val reduce_condition : state -> Types.condition -> Types.condition option
-val record_condition : state -> Syntax.id -> Syntax.condition option -> Types.condition option
+val record_condition : state -> Syntax.id -> Syntax.condition -> Types.condition option
 val with_mode : state -> Unify.mode -> (unit -> 'a) -> 'a
 val with_added_condition : state -> Types.condition -> (unit -> 'a) -> 'a
 val read_context : state -> Interface.Elaborator.t

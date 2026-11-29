@@ -667,8 +667,8 @@ and elaborate_capability_uses context uses =
     (fun (use : Syntax.capability_use) ->
       let capabilities = elaborate_capability context use.capability in
       match (use.unless, use.unless_values) with
-      | None, [] -> capabilities
-      | Some unless, [] ->
+      | [], [] -> capabilities
+      | unless, [] ->
           let unless = elaborate_condition context unless in
           List.filter_map (fun capability -> Types.make_unless capability unless) capabilities
       | unless, (first :: _ : Syntax.expression list) ->
@@ -679,7 +679,7 @@ and elaborate_capability_uses context uses =
             capabilities
           in
           if context.is_in_capability then report In_capability_method
-          else if Option.is_some unless then report Joined_with_bound
+          else if unless <> [] then report Joined_with_bound
           else List.map (fun capability -> Types.Capability_unless_values capability) capabilities)
     uses
 
@@ -772,7 +772,7 @@ let list_constant_costs (clauses : Syntax.clause list) : Types.cost list =
   List.filter_map
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { amortized; resource = Metric metric; bound } when Option.is_none clause.condition ->
+      | Cost { amortized; resource = Metric metric; bound } when clause.condition = [] ->
           Option.map
             (fun bound -> { Types.amortized; resource = Metric metric; bound })
             (find_literal_bound bound)

@@ -386,11 +386,11 @@ and resolve_clause_condition state scope (condition : Syntax.condition) =
 
 and resolve_capability_use state scope (use : Syntax.capability_use) =
   resolve_capability_reference state scope use.capability;
-  Option.iter (resolve_clause_condition state scope) use.unless;
+  resolve_clause_condition state scope use.unless;
   List.iter (resolve_expression state (enter_specification scope)) use.unless_values
 
 and resolve_clause state scope (clause : Syntax.clause) =
-  Option.iter (resolve_clause_condition state scope) clause.condition;
+  resolve_clause_condition state scope clause.condition;
   match clause.kind with
   | Uses uses -> List.iter (resolve_capability_use state scope) uses
   | Requires value -> resolve_expression state (enter_specification scope) value
@@ -872,7 +872,7 @@ and resolve_statement state scope (statement_ : Syntax.statement) =
 
 and resolve_loop_clause state scope ~clause_words (written : Syntax.loop_clause) =
   let specification = bind_words (enter_specification scope) clause_words in
-  Option.iter (resolve_clause_condition state scope) written.condition;
+  resolve_clause_condition state scope written.condition;
   match written.kind with
   | Invariant value -> resolve_expression state specification value
   | Loop_decreases measures -> List.iter (resolve_expression state specification) measures

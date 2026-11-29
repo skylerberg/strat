@@ -7,9 +7,7 @@ let cover_use (use : Syntax.capability_use) : Source.origin Catalog.range =
   {
     covering =
       Source.Written use.capability.id
-      :: List.map
-           (fun (bound : Syntax.bound_condition) -> Source.Written bound.id)
-           (Option.value use.unless ~default:[])
+      :: List.map (fun (bound : Syntax.bound_condition) -> Source.Written bound.id) use.unless
       @ List.map (fun (value : Syntax.expression) -> Source.Written value.id) use.unless_values;
   }
 
