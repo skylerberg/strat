@@ -24,7 +24,8 @@ let show_expected = function
   | Impl_member -> "`fn`, `type`, or `capability` to start a member of the `impl`"
   | Potential_word -> "`potential`; a type's only cost clause is `cost potential expression`"
   | Function_type_clause keyword ->
-      Printf.sprintf "`uses`, `cost`, `requires`, or `ensures`; a function type has no `%s`"
+      Printf.sprintf
+        "`uses`, `cost`, `modifies`, `requires`, or `ensures`; a function type has no `%s`"
         (Token.spell_keyword keyword)
   | Body_start -> "`{` to start the body"
   | Cost_bound -> "a bound: `O(...)`, `<=`, or `==`"
@@ -450,12 +451,13 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
          callback's cost as `time(visit)`."
   | Function_type_needs_names ->
       say
-        "A function type with `requires` or `ensures` names every input, as in `fn(index: \
-         UInt64)`, so that its clauses can mention them."
+        "A function type with `requires`, `ensures`, or `modifies` names every input, as in \
+         `fn(index: UInt64)`, so that its clauses can mention them."
   | Function_type_extra_names ->
       say
-        "A function type names its inputs only when a `requires` or an `ensures` mentions them; \
-         remove the names, since calls through a function value pass arguments by position."
+        "A function type names its inputs only when a `requires`, `ensures`, or `modifies` \
+         mentions them; remove the names, since calls through a function value pass arguments by \
+         position."
   | Parenthesized_type ->
       say "Parentheses around a function type are only for its clauses; remove them."
   | Empty_generic_parameters -> say "Generic parameters cannot be empty."

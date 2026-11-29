@@ -5058,4 +5058,54 @@ let () =
           fn show_viewed_lambda_list(arguments: view List[Expression]) -> UInt64 {\n\
          \  let parts = arguments.map(fn(child) { show_expression_lambda(child) })\n\
          \  parts.length()\n\
-          }\n"))
+          }\n"));
+  Harness.test "indirect calls preserve fields and lengths outside a function type's modifies"
+    (fun () ->
+      expect_proven
+        "type Counter(count: UInt64, limit: UInt64)\n\n\
+         fn step_twice(counter: mut Counter, step: (fn(counter: mut Counter) modifies \
+         counter.count))\n\
+        \  ensures counter.limit == old(counter.limit)\n\
+         {\n\
+        \  step(mut counter)\n\
+        \  step(mut counter)\n\
+         }\n\n\
+         fn step_loop(\n\
+        \  counter: mut Counter,\n\
+        \  steps: UInt64,\n\
+        \  step: (fn(counter: mut Counter) modifies counter.count),\n\
+         )\n\
+        \  ensures counter.limit == old(counter.limit)\n\
+         {\n\
+        \  for _ in 0..steps {\n\
+        \    step(mut counter)\n\
+        \  }\n\
+         }\n\n\
+         fn transform_tail(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies \
+         items[..]))\n\
+        \  requires items.length() >= 2\n\
+        \  ensures items.length() == old(items.length())\n\
+        \  ensures items[0] == old(items[0])\n\
+         {\n\
+        \  f(mut items[1..])\n\
+         }\n\n\
+         fn bump(counter: mut Counter)\n\
+        \  modifies counter.count\n\
+         {\n\
+        \  if counter.count < 100 {\n\
+        \    counter.count += 1\n\
+        \  }\n\
+         }\n\n\
+         fn require_limit_kept(\n\
+        \  counter: mut Counter,\n\
+        \  step: (fn(c: mut Counter) modifies c.count ensures c.limit == old(c.limit)),\n\
+         )\n\
+        \  ensures counter.limit == old(counter.limit)\n\
+         {\n\
+        \  step(mut counter)\n\
+         }\n\n\
+         fn pass_named(counter: mut Counter)\n\
+        \  ensures counter.limit == old(counter.limit)\n\
+         {\n\
+        \  require_limit_kept(mut counter, bump)\n\
+         }\n")

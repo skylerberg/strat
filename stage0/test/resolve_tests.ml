@@ -472,7 +472,20 @@ let () =
         ~use:("log", 2) ~binding:("log", 1));
   Harness.test "a record's fields are in scope in its invariant" (fun () ->
       expect_reference "type Range(low: Int64, high: Int64)\n  invariant low <= high\n"
-        ~name:("low", 2) "field low")
+        ~name:("low", 2) "field low");
+  Harness.test "a function type with modifies may reuse an enclosing parameter name" (fun () ->
+      let text =
+        "type TokenCursor(index: UInt64)\n\n\
+         fn walk(cursor: mut TokenCursor, step: (fn(cursor: mut TokenCursor) modifies \
+         cursor.index)) {}\n"
+      in
+      expect_no_diagnostics [ ("app.main", text) ];
+      expect_binding_reference text ~use:("cursor", 3) ~binding:("cursor", 2);
+      expect_one_diagnostic
+        "type TokenCursor(index: UInt64)\n\n\
+         fn walk(step: (fn(cursor: mut TokenCursor, cursor: mut TokenCursor) modifies \
+         cursor.index)) {}\n"
+        "resolve.shadowed_name" ~at:("cursor", 2))
 
 let others = [ ("app.shapes", Fixtures.Resolve.others_shapes) ]
 

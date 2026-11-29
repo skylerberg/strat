@@ -631,7 +631,8 @@ let continue_ builder origin =
   | _ :: _, tasks -> leave_tasks builder tasks Exit_continue origin
   | [], _ -> raise_bug "a `continue` outside a loop"
 
-let finish ?(captures = []) ?(is_functional = false) ?value_type builder ~parameters : Tree.body =
+let finish ?(captures = []) ?(is_functional = false) ?value_type ?(modifies = []) builder
+    ~parameters : Tree.body =
   if builder.reaches then raise_bug "a body whose end control reaches";
   {
     parameters;
@@ -640,6 +641,7 @@ let finish ?(captures = []) ?(is_functional = false) ?value_type builder ~parame
     code = { statements = statements builder; value = None };
     is_functional;
     value_type;
+    modifies;
   }
 
 let build_formula builder ~origin ~type_ (build : unit -> Tree.local list * Tree.operand option) :

@@ -50,6 +50,7 @@ val check_read : State.frame -> Logic.term -> unit
 val check_passed :
   State.frame ->
   at:Core.origin ->
+  havoc_modified:(State.frame -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option) ->
   Callee.t ->
   State.passed ->
   arguments:(int * Logic.term) list ->

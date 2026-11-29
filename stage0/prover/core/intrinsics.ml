@@ -230,6 +230,7 @@ let measure_type element : Types.function_type =
     output = Types.Integer;
     uses = Types.no_capabilities;
     costs = [];
+    modifies = [];
   }
 
 let make_sequence_sum element term measure =
@@ -613,3 +614,13 @@ let replace_elements (frame : State.frame) (sequence : Types.ty) before =
     after
   end
   else write_sequence frame sequence before ~write_model:keep_length
+
+let havoc_modified_parts (frame : State.frame) type_ before parts =
+  List.fold_left
+    (fun whole (part : Types.modified) ->
+      Option.bind whole (fun whole ->
+          Encoding.replace_part frame.environment type_ whole part.field_path
+            (fun part_type before ->
+              if part.is_elements then replace_elements frame part_type before
+              else Encoding.arrive frame "changed" part_type)))
+    (Some before) parts

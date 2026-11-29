@@ -238,6 +238,7 @@ and body = {
   code : block;
   is_functional : bool;
   value_type : Types.ty option;
+  modifies : Types.modified list;
 }
 
 and t = { body : body; lambdas : body array }
