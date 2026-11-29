@@ -17,8 +17,8 @@ let with_spec_sort (ctx : Places.context) expected_sort =
   | Some spec -> { ctx with spec = Some { spec with expected_sort } }
   | None -> ctx
 
-let emit_bit_vector_check vc (ctx : Places.context) ~location ~origin ?(holds_when = []) ~named
-    eval_isolated =
+let emit_bit_vector_check vc (ctx : Places.context) ~location ~origin ?(holds_when = [])
+    ?(assumed = []) ~named eval_isolated =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   if not (is_test env) then
     let iso_store, range_facts =
@@ -31,10 +31,10 @@ let emit_bit_vector_check vc (ctx : Places.context) ~location ~origin ?(holds_wh
         (Store.empty, []) named
     in
     let iso_vc, iso_goal = Vc.build (fun builder -> eval_isolated builder iso_store) in
-    let iso_facts = List.rev range_facts @ Vc.collect_assumptions iso_vc in
+    let iso_facts = List.rev range_facts @ Vc.export_assumptions ~include_asserts:false iso_vc in
     let cited = if not (Env.is_home env ctx.source) then Some (ctx.source.key, origin) else None in
     Vc.emit_assert vc
-      (Vc.make_check ?cited ~is_bit_vector:true ~isolated:iso_facts ~holds_when location
+      (Vc.make_check ?cited ~assumed ~is_bit_vector:true ~isolated:iso_facts ~holds_when location
          (Bit_vector_assertion_may_fail { clause = Env.quote ctx.source origin })
          iso_goal)
 
@@ -212,11 +212,13 @@ let lower_spec_for_quantifier ~lower_statements ~lower_block vc (ctx : Places.co
         let body_vc, (body_out : Places.outcome) =
           Vc.build (fun builder -> lower_statements builder inner_ctx after_bind body.statements)
         in
-        let after_body = Option.value body_out.fallthrough ~default:after_bind in
         let holds =
-          Option.value
-            (Locals.find_opt decides_key after_body.locals)
-            ~default:(Logic.Boolean (quantifier = Forall))
+          match body_out.fallthrough with
+          | Some after_body ->
+              Option.value
+                (Locals.find_opt decides_key after_body.locals)
+                ~default:(Logic.Boolean (quantifier = Forall))
+          | None -> Symbols.fresh ctx.runner.symbols "diverged" Logic.Bool
         in
         Vc.flatten_to_evaluated body_vc holds)
   in
@@ -258,7 +260,7 @@ let lower_ghost_assert vc (ctx : Places.context) (store : Store.t) ~location
           condition.parameters
       in
       emit_bit_vector_check vc ctx ~location ~origin:condition.origin
-        ~holds_when:condition.holds_when ~named (fun builder iso_store ->
+        ~holds_when:condition.holds_when ~assumed:[ ev.term ] ~named (fun builder iso_store ->
           let iso_ev =
             Spec.eval
               (Store.to_spec_context ctx.runner ~source:ctx.source ~substitution:ctx.substitution
@@ -273,7 +275,6 @@ let lower_ghost_assert vc (ctx : Places.context) (store : Store.t) ~location
         (Vc.make_check ~holds_when:condition.holds_when location
            (Assertion_may_fail { clause = Env.quote ctx.source condition.origin })
            ev.term));
-  Vc.emit_assume vc ev.term;
   Places.continue_with store
 
 let lower_assert_by_bit_vector ~lower_block vc (ctx : Places.context) (store : Store.t) ~location
@@ -290,12 +291,20 @@ let lower_assert_by_bit_vector ~lower_block vc (ctx : Places.context) (store : S
   Option.iter
     (fun (after_store, _) ->
       let cond = Places.read_operand vc ctx after_store condition in
-      emit_bit_vector_check vc ctx ~location ~origin ~named (fun builder iso_store ->
-          let iso_ctx = { ctx with is_ghost = true; charges = None; termination = None } in
+      emit_bit_vector_check vc ctx ~location ~origin ~assumed:[ cond ] ~named
+        (fun builder iso_store ->
+          let iso_ctx =
+            {
+              ctx with
+              runner = Capabilities.enter_pure ctx.runner;
+              is_ghost = true;
+              charges = None;
+              termination = None;
+            }
+          in
           match (lower_block builder iso_ctx iso_store code : Places.block_outcome).value with
           | Some (iso_after, _) -> Places.read_operand builder iso_ctx iso_after condition
-          | None -> Logic.Boolean true);
-      Vc.emit_assume vc cond)
+          | None -> Symbols.fresh ctx.runner.symbols "diverged" Logic.Bool))
     out.value;
   { Places.fallthrough = Option.map fst out.value; breaks = out.breaks; cancels = out.cancels }
 
@@ -306,6 +315,7 @@ let lower_proof ~lower_statements vc (ctx : Places.context) (store : Store.t) (m
         let proof_ctx =
           {
             ctx with
+            runner = Capabilities.enter_pure ctx.runner;
             is_ghost = true;
             charges = None;
             termination = None;
@@ -346,6 +356,7 @@ let lower_evaluated_assert ~lower_statements vc (ctx : Places.context) (store : 
   let ghost_ctx =
     {
       ctx with
+      runner = Capabilities.enter_pure ctx.runner;
       is_ghost = true;
       charges = None;
       infos = code.body.locals;

@@ -3,7 +3,9 @@ type check = {
   location : Obligation.location;
   cited : (Resolve.Names.key * Core.origin) option;
   holds_when : Types.condition;
+  guarded_by : Types.capability option;
   goal : Logic.term;
+  assumed : Logic.term list;
   is_proven_by_evaluation : bool;
   is_bit_vector : bool;
   isolated : Logic.term list option;
@@ -54,14 +56,17 @@ let pure term = { term; assumptions = []; checks = []; notes = [] }
 let make_evaluated ?(assumptions = []) ?(checks = []) ?(notes = []) term =
   { term; assumptions; checks; notes }
 
-let make_check ?cited ?(holds_when = []) ?(is_proven_by_evaluation = false) ?(is_bit_vector = false)
-    ?isolated ?cost_comparison location obligation goal =
+let make_check ?cited ?(holds_when = []) ?guarded_by ?(assumed = [])
+    ?(is_proven_by_evaluation = false) ?(is_bit_vector = false) ?isolated ?cost_comparison location
+    obligation goal =
   {
     obligation;
     location;
     cited;
     holds_when;
+    guarded_by;
     goal;
+    assumed;
     is_proven_by_evaluation;
     is_bit_vector;
     isolated;
@@ -86,10 +91,11 @@ let rec has_hole (block : block) =
       | Assume _ | Guard _ | Assert _ | Note _ -> false)
     block
 
-let rec keep_only_bit_vector_checks ~cited_key (block : block) : block =
+let rec cite_checks ~cited_key (block : block) : block =
   List.concat_map
     (function
-      | Assert check when check.is_bit_vector ->
+      | Assert { obligation = Assertion_may_fail _; is_bit_vector = false; _ } -> []
+      | Assert check ->
           let cited =
             match (check.cited, check.location) with
             | Some _, _ -> check.cited
@@ -97,33 +103,64 @@ let rec keep_only_bit_vector_checks ~cited_key (block : block) : block =
             | None, Whole_definition -> None
           in
           [ Assert { check with cited; location = Whole_definition } ]
-      | Assert _ -> []
-      | Scope inner -> scope (keep_only_bit_vector_checks ~cited_key inner)
+      | Scope inner -> scope (cite_checks ~cited_key inner)
       | Branch arms -> (
           match
-            List.map
-              (fun (arm : arm) ->
-                { arm with body = keep_only_bit_vector_checks ~cited_key arm.body })
-              arms
+            List.map (fun (arm : arm) -> { arm with body = cite_checks ~cited_key arm.body }) arms
           with
           | [] -> []
           | mapped -> [ Branch mapped ])
       | (Assume _ | Guard _ | Note _) as stmt -> [ stmt ])
     block
 
-let rec collect_assumptions (block : block) =
-  List.concat_map
-    (function
-      | Assume fact | Guard fact -> [ fact ]
-      | Assert check when Option.is_none check.isolated && check.goal <> Logic.Boolean false ->
-          [ check.goal ]
-      | Assert _ | Scope _ | Note _ -> []
-      | Branch arms ->
-          List.concat_map
-            (fun (arm : arm) ->
-              List.map (fun fact -> Logic.( ==> ) arm.guard fact) (collect_assumptions arm.body))
-            arms)
-    block
+let export_assumptions ~include_asserts (block : block) =
+  let qualify local_path fact =
+    match (local_path, fact) with
+    | _, Logic.Boolean true -> None
+    | [], fact -> Some fact
+    | conditions, fact -> Some (Logic.( ==> ) (Logic.conjunction (List.rev conditions)) fact)
+  in
+  let rec walk local_path acc = function
+    | [] -> List.rev acc
+    | Assume fact :: rest ->
+        let acc = match qualify local_path fact with Some f -> f :: acc | None -> acc in
+        walk local_path acc rest
+    | Guard (Logic.Boolean true) :: rest -> walk local_path acc rest
+    | Guard cond :: rest -> walk (cond :: local_path) acc rest
+    | Assert check :: rest ->
+        let extras =
+          if not include_asserts then []
+          else
+            let goal_part =
+              if Option.is_none check.isolated && check.goal <> Logic.Boolean false then
+                [ check.goal ]
+              else []
+            in
+            goal_part @ check.assumed
+        in
+        let acc =
+          List.fold_left
+            (fun acc fact -> match qualify local_path fact with Some f -> f :: acc | None -> acc)
+            acc extras
+        in
+        walk local_path acc rest
+    | Branch arms :: rest ->
+        let acc =
+          List.fold_left
+            (fun acc (arm : arm) ->
+              let arm_facts = walk [] [] arm.body in
+              List.fold_left
+                (fun acc fact ->
+                  match qualify (arm.guard :: local_path) fact with
+                  | Some f -> f :: acc
+                  | None -> acc)
+                acc arm_facts)
+            acc arms
+        in
+        walk local_path acc rest
+    | (Scope _ | Note _) :: rest -> walk local_path acc rest
+  in
+  walk [] [] block
 
 let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
   let qualify local_path fact =

@@ -387,17 +387,14 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
   | Basic (Live _ | Dead _ | Echo _) -> Places.continue_with store
   | Basic (Assert operand) ->
       let cond = Places.read_operand vc ctx store operand in
-      let in_axiom = match ctx.spec with Some spec -> spec.in_axiom | None -> false in
-      if
-        (not in_axiom)
-        && (not (Spec_lower.is_test env))
-        && (is_spec || not (Types.may_use (Built_in Panic) env.available))
-      then
-        Vc.emit_assert vc
-          (Vc.make_check location
-             (Assertion_may_fail { clause = Env.quote ctx.source statement.origin })
-             cond);
-      Vc.emit_assume vc cond;
+      if not is_in_axiom then
+        if Spec_lower.is_test env || ((not is_spec) && Capabilities.allows_panic env) then
+          Vc.emit_assume vc cond
+        else
+          Vc.emit_assert vc
+            (Capabilities.make_panic_check location
+               (Assertion_may_fail { clause = Env.quote ctx.source statement.origin })
+               cond);
       Places.continue_with store
   | Basic (Ghost_assert { condition; by_bit_vector }) ->
       Spec_lower.lower_ghost_assert vc ctx store ~location ~condition ~by_bit_vector
@@ -480,9 +477,10 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       Vc.emit_assume vc (Logic.Boolean false);
       Places.terminated
   | Jump Written_unreachable ->
-      if not is_in_axiom then (
-        Vc.emit_assert vc (Vc.make_check location Unreachable_reached (Logic.Boolean false));
-        Vc.emit_assume vc (Logic.Boolean false));
+      if not is_in_axiom then
+        Vc.emit_assert vc
+          (Vc.make_check ~assumed:[ Logic.Boolean false ] location Unreachable_reached
+             (Logic.Boolean false));
       Places.terminated
   | Jump Todo ->
       Vc.emit_note vc (Hole (ctx.source.key, Obligation.Node statement.origin));
@@ -504,8 +502,9 @@ let eval_spec ~in_axiom (spec_ctx : Spec.context) (formula : Mir.formula) : Vc.e
     }
   in
   let returned = ref None in
+  let spec_runner = Capabilities.enter_pure spec_ctx.runner in
   let ctx =
-    Places.make_context spec_ctx.runner ~is_ghost:true
+    Places.make_context spec_runner ~is_ghost:true
       ~spec:
         {
           in_axiom;

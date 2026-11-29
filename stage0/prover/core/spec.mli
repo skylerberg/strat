@@ -43,8 +43,6 @@ type evaluated = Vc.evaluated = {
 
 type requirement_result = { evaluated : Vc.evaluated; check : Vc.check }
 
-val with_available : runner -> Types.capability_set -> runner
-
 val bind_clauses :
   runner ->
   Contracts.clauses ->

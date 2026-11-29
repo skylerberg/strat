@@ -11,15 +11,16 @@ let assert_type_invariant ?(deep = false) vc (runner : Spec.runner) (store : Sto
   if Store.is_known_valid store ty term then store
   else
     let goal, assumptions = Places.expand_validity vc runner ~includes_ranges:false ~deep ty term in
+    let valid_fact = if deep then [ Validity_theory.make_valid_term runner.env ty term ] else [] in
     (match goal with
-    | Logic.Boolean true -> ()
+    | Logic.Boolean true -> Vc.emit_assumes vc valid_fact
     | goal ->
         Vc.emit_assumes vc assumptions;
-        Vc.emit_assert vc (Vc.make_check location (Invariant_may_fail { type_ = ty; moment }) goal));
-    if deep then (
-      Vc.emit_assume vc (Validity_theory.make_valid_term runner.env ty term);
-      Store.note_valid store ty term)
-    else store
+        Vc.emit_assert vc
+          (Vc.make_check ~assumed:valid_fact location
+             (Invariant_may_fail { type_ = ty; moment })
+             goal));
+    if deep then Store.note_valid store ty term else store
 
 let check_argument_invariants vc (runner : Spec.runner) store ~location
     (values : Store.passed_arg list) =
@@ -166,27 +167,6 @@ let eval_contract_requirements vc (runner : Spec.runner) ~location ~callee_path 
   in
   List.iter emit reqs;
   List.iter emit cond_uses
-
-let may_use_unconditionally (env : Env.t) capability (uses : Types.capability_set) =
-  List.exists
-    (function
-      | Types.Capability_unless_values _ -> false
-      | cap ->
-          Types.may_use capability
-            (Conditions.decide_available env.lookups ~current:env.current ~condition:env.condition
-               (Types.make_capability_set [ cap ])))
-    (Types.list_capabilities uses)
-
-let check_ruled_out_use vc (env : Env.t) location (callee : Callee.t) =
-  match env.ruled_out with
-  | Some { capability; condition }
-    when (not (Types.may_use capability env.available))
-         && may_use_unconditionally env capability callee.uses ->
-      Vc.emit_assert vc
-        (Vc.make_check location
-           (Uses_where_ruled_out { capability; call = { at = location; callee = None }; condition })
-           (Logic.Boolean false))
-  | Some _ | None -> ()
 
 let find_compiler_given_result (callee_trait : Callee.trait_method) operands =
   let method_ =
@@ -345,12 +325,7 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         (store, applied)
     | _ ->
         let entries = entries_of values in
-        let filter_capability =
-          if is_spec then fun _ -> true
-          else fun cap ->
-            let base = Types.find_base cap in
-            Types.may_use base callee.uses && not (Types.may_use base env.available)
-        in
+        let filter_capability = Capabilities.requires_conditional_check env ~is_spec callee.uses in
         eval_contract_requirements vc runner ~location ~callee_path:definition.path
           ~evaluating_requires ~spec_binders ~filter_capability definition contract entries;
         let after_store, pending_havoc, written =
@@ -361,7 +336,8 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         in
         let exits = exits_of entries written in
         let may_axiomatize =
-          (not may_abort) && not (may_use_unconditionally env (Built_in Panic) callee.uses)
+          (not may_abort)
+          && not (Capabilities.may_use_unconditionally env (Built_in Panic) callee.uses)
         in
         let result_term =
           match logic_symbol with
@@ -428,7 +404,7 @@ let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) 
   let env = runner.env and symbols = runner.symbols in
   let is_spec = Option.is_some ctx.spec in
   let location = Env.locate env ctx.source origin in
-  if (not ctx.is_ghost) && not is_spec then check_ruled_out_use vc env location callee;
+  if (not ctx.is_ghost) && not is_spec then Capabilities.check_ruled_out_call vc env location callee;
   let store =
     match callee.target with
     | Intrinsic _ -> store

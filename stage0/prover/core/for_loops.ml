@@ -83,7 +83,7 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
                 if spent = Costs.zero then Costs.zero
                 else Charges.declare_unknown_amount vc symbols counter)
   in
-  let iter_assumptions = Vc.collect_assumptions iter_vc in
+  let iter_assumptions = Vc.export_assumptions ~include_asserts:true iter_vc in
   Vc.emit_assumes vc
     (Loops.lift_bound_assumptions idx_var ~in_bounds
        ~nonempty:(Logic.less (Logic.int 0) total_count)
@@ -163,7 +163,7 @@ let build_range_prefix_facts ~lower_statements builder (ctx : Places.context)
                   let lifted =
                     Loops.lift_bound_assumptions pos_var ~in_bounds:pos_in_bounds
                       ~nonempty:(Logic.less (Logic.int 0) frame.head_len)
-                      (Vc.collect_assumptions lent_vc)
+                      (Vc.export_assumptions ~include_asserts:false lent_vc)
                   in
                   Option.fold ~none:lifted
                     ~some:(fun lent_term ->
@@ -250,7 +250,8 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
               let count_vc, count_out = Vc.build (fun cb -> lower_block cb ctx head_store count) in
               match count_out.Places.value with
               | Some (_, head_stop) ->
-                  Vc.collect_assumptions count_vc @ [ Logic.equal head_stop stop_term ]
+                  Vc.export_assumptions ~include_asserts:true count_vc
+                  @ [ Logic.equal head_stop stop_term ]
               | None -> [])
           | _ -> []
         in
@@ -323,7 +324,8 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
         ~next_visited:frame.next_visited_for_cost appended_item
   in
   let loop_facts =
-    Vc.collect_assumptions (started.before_head_defs_vc @ started.after_head_defs_vc)
+    Vc.export_assumptions ~include_asserts:true
+      (started.before_head_defs_vc @ started.after_head_defs_vc)
   in
   Loops.finish_loop vc ctx ~loop started ~extra_after_head_vc:[] ~iteration_bounds:[ total_count ]
     ~leave_mode:(Counted { total_count; head_count = frame.head_len; loop_facts })

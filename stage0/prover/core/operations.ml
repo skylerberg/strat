@@ -2,19 +2,7 @@ let pure = Vc.pure
 let is_nan value = Logic.Operation (Fp_is_nan, [ value ])
 let find_width (ty : Types.ty) = Option.map fst (Types.find_integer_bits ty)
 let is_numeric (ty : Types.ty) = ty = Types.Integer || Encoding.find_bounds ty <> None
-
-let allows_panic (env : Env.t) =
-  List.exists
-    (function
-      | Types.Built_in Language.Builtin_capability.Panic
-      | Types.Capability_unless { capability = Built_in Panic; _ }
-      | Types.Capability_unless_values (Built_in Panic) ->
-          true
-      | _ -> false)
-    (Types.list_capabilities env.available)
-
-let panic_check env location obligation goal =
-  if allows_panic env then [] else [ Vc.make_check location obligation goal ]
+let panic_check = Capabilities.check_panic
 
 let make_float_of_integer (exponent, significand) rounding_mode integer =
   Logic.Operation

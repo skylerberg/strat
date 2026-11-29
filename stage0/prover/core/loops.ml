@@ -138,28 +138,22 @@ let check_termination_step vc ~lower_statements (ctx : Places.context) ~loop_loc
           Vc.emit_guard inner step_guard;
           let after_terms = eval_measures inner ctx dec_store formulas in
           Vc.emit_assert inner
-            (Vc.make_check loop_location Loop_measure_may_not_decrease
+            (Capabilities.make_termination_check loop_location Loop_measure_may_not_decrease
                (Logic.decreases_lexicographically before_terms after_terms)))
   | Compared (compared, before) -> (
       match eval_compared ~lower_statements ctx next_store compared with
       | Some after ->
           Vc.emit_assert vc
-            (Vc.make_check loop_location Loop_measure_may_not_decrease
+            (Capabilities.make_termination_check loop_location Loop_measure_may_not_decrease
                Logic.(less_equal (int 0) before &&& less after before))
       | None when not allows_forever ->
           Vc.emit_assert vc
-            (Vc.make_check loop_location Loop_measure_may_not_decrease (Logic.Boolean false))
+            (Capabilities.make_termination_check loop_location Loop_measure_may_not_decrease
+               (Logic.Boolean false))
       | None -> ())
   | Terminating -> ()
-  | Unmeasured -> (
-      if not allows_forever then
-        match ctx.runner.env.ruled_out with
-        | Some { capability = Built_in Run_forever; condition } ->
-            Vc.emit_assert vc
-              (Vc.make_check loop_location
-                 (Unmeasured_loop_where_ruled_out { condition })
-                 (Logic.Boolean false))
-        | _ -> ())
+  | Unmeasured ->
+      if not allows_forever then Capabilities.check_unmeasured_loop vc ctx.runner.env loop_location
 
 let make_prefix_equal_axiom label ?(guard = Logic.Boolean true) ~trigger elem seq bound rhs =
   let idx_var = Symbols.make_variable label in
@@ -265,7 +259,7 @@ let finish_loop vc (ctx : Places.context) ~(loop : Mir.loop) (started : _ starte
         in
         let facts =
           has_more
-          :: Vc.collect_assumptions
+          :: Vc.export_assumptions ~include_asserts:true
                (started.before_head_defs_vc @ after_head_defs_vc @ iter_prefix_vc @ body_vc
               @ step_cost_vc)
         in

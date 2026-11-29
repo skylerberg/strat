@@ -11,13 +11,16 @@ let is_written_quantifier = function
   | Logic.Forall ((Logic.Symbol.Variable { label = "written.quant"; _ }, _) :: _, _, _) -> true
   | _ -> false
 
-let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
-  match (obligation, code) with
-  | (Precondition_may_use { capability; _ } | Uses_where_ruled_out { capability; _ }), _ ->
-      Some capability
-  | _, (Diagnostic.Code.Overflow | Division | Shift) -> Some (Types.Built_in Panic)
-  | _, Termination -> Some (Types.Built_in Run_forever)
-  | _ -> None
+let find_guarded_capability (check : Vc.check) code =
+  match check.guarded_by with
+  | Some _ as capability -> capability
+  | None -> (
+      match (check.obligation, code) with
+      | (Precondition_may_use { capability; _ } | Uses_where_ruled_out { capability; _ }), _ ->
+          Some capability
+      | _, (Diagnostic.Code.Overflow | Division | Shift) -> Some (Types.Built_in Panic)
+      | _, Termination -> Some (Types.Built_in Run_forever)
+      | _ -> None)
 
 let sanitize_definition_triggers ~drop_untriggered symbols (term : Logic.term) : Logic.term =
   let has_defined =
@@ -81,7 +84,7 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
     ~path_condition ~facts (check : Vc.check) : check_outcome =
   let env = runner.env in
   let code = Catalog.Prover_description.find_code check.obligation in
-  let guarded = find_guarded_capability check.obligation code in
+  let guarded = find_guarded_capability check code in
   let is_skipped_by_ruled_out =
     match env.ruled_out with
     | Some ruled_out -> guarded <> Some ruled_out.capability
@@ -227,17 +230,27 @@ let rec walk (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_cond
         let obligations =
           match outcome with Emitted obligation -> obligation :: obligations | _ -> obligations
         in
-        let assume_goal =
-          Option.is_none check.isolated && check.goal <> Logic.Boolean true
-          &&
-          match outcome with
-          | Emitted _ -> true
-          | Skipped -> check.goal <> Logic.Boolean false
-          | Inapplicable -> false
+        let assumed_facts =
+          let may_assume =
+            match outcome with
+            | Emitted _ -> true
+            | Skipped -> check.goal <> Logic.Boolean false
+            | Inapplicable -> false
+          in
+          if not may_assume then []
+          else
+            let goal_part =
+              if Option.is_none check.isolated && check.goal <> Logic.Boolean true then
+                [ check.goal ]
+              else []
+            in
+            goal_part @ check.assumed
         in
         let facts, exported =
-          if not assume_goal then (facts, exported)
-          else (check.goal :: facts, add_fact (imply local_condition check.goal) exported)
+          List.fold_left
+            (fun (facts, exported) fact ->
+              (add_fact fact facts, add_fact (imply local_condition fact) exported))
+            (facts, exported) assumed_facts
         in
         step path_condition local_condition facts exported obligations rest
     | Vc.Scope inner :: rest ->

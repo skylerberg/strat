@@ -3,7 +3,9 @@ type check = {
   location : Obligation.location;
   cited : (Resolve.Names.key * Core.origin) option;
   holds_when : Types.condition;
+  guarded_by : Types.capability option;
   goal : Logic.term;
+  assumed : Logic.term list;
   is_proven_by_evaluation : bool;
   is_bit_vector : bool;
   isolated : Logic.term list option;
@@ -59,6 +61,8 @@ val flatten_to_evaluated : block -> Logic.term -> evaluated
 val make_check :
   ?cited:Resolve.Names.key * Core.origin ->
   ?holds_when:Types.condition ->
+  ?guarded_by:Types.capability ->
+  ?assumed:Logic.term list ->
   ?is_proven_by_evaluation:bool ->
   ?is_bit_vector:bool ->
   ?isolated:Logic.term list ->
@@ -73,8 +77,8 @@ val assume_all : Logic.term list -> block
 val assert_check : check -> block
 val assert_all : check list -> block
 val scope : block -> block
-val keep_only_bit_vector_checks : cited_key:Resolve.Names.key -> block -> block
-val collect_assumptions : block -> Logic.term list
+val cite_checks : cited_key:Resolve.Names.key -> block -> block
+val export_assumptions : include_asserts:bool -> block -> Logic.term list
 val top_guards : block -> Logic.term
 val has_hole : block -> bool
 

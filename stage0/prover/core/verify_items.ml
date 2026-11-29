@@ -308,43 +308,45 @@ let verify_type (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
           verify_defaults builder runner ~lambda_costs ~source ~substitution:Types.no_substitution
             ~path ~find_type:(fun ~variant ~name -> Encoding.find_field_type env ty variant name)))
 
-let run_explicit_law_proofs builder runner ~lambda_costs ~bound_values proofs =
+let run_explicit_law_proofs builder runner ~lambda_costs ~bound_values ~check_law proofs =
   let env = runner.Spec.env in
-  let returned_any = ref false in
+  let proof_runner = Capabilities.enter_pure runner in
+  let rec bind_params store params values =
+    match (params, values) with
+    | (local, ty) :: param_rest, (_, term) :: value_rest ->
+        let store = Store.note_valid (Store.bind store (Locals.Core_local local) ty term) ty term in
+        bind_params store param_rest value_rest
+    | _ -> store
+  in
+  let ran_any = ref false in
   List.iter
     (fun ((proof_source : Env.source), renaming) ->
       Option.iter
         (fun (mir : Mir.t) ->
+          ran_any := true;
           let body_parameters =
             List.map
               (fun param_local ->
                 match mir.body.locals.(param_local) with
-                | { kind = Source { local; _ }; type_; _ } -> (local, type_)
+                | { kind = Source { local; _ }; type_; _ } ->
+                    (local, Encoding.substitute_type env renaming type_)
                 | { kind = Temporary | Lent _; _ } ->
                     Env.raise_bug "a parameter of the proof `%s` is a temporary"
                       (Resolve.Names.show_key proof_source.key))
               mir.body.parameters
           in
-          let proof_store =
-            List.fold_left2
-              (fun store (local, param_ty) (_, term) ->
-                let ty = Encoding.substitute_type env renaming param_ty in
-                Store.note_valid (Store.bind store (Locals.Core_local local) ty term) ty term)
-              Store.empty body_parameters
-              (List.take (List.length body_parameters) bound_values)
-          in
+          let proof_store = bind_params Store.empty body_parameters bound_values in
           let raw_vc =
             Vc.build_block (fun proof_builder ->
-                Lower.lower_body proof_builder runner ~lambda_costs ~source:proof_source
+                Lower.lower_body proof_builder proof_runner ~lambda_costs ~source:proof_source
                   ~substitution:renaming ~is_ghost:true ~lambdas:mir.lambdas ~termination:None
-                  ~exits:
-                    { Places.no_exits with on_return = (fun _ _ _ _ _ -> returned_any := true) }
+                  ~exits:{ Places.no_exits with on_return = (fun inner _ _ _ _ -> check_law inner) }
                   (Store.snapshot_old proof_store) mir.body)
           in
-          Vc.emit_block builder (Vc.keep_only_bit_vector_checks ~cited_key:proof_source.key raw_vc))
+          Vc.emit_block builder (Vc.cite_checks ~cited_key:proof_source.key raw_vc))
         (Mir.find_code (env.lookups.mir.read_body_part proof_source.key)))
     proofs;
-  !returned_any
+  !ran_any
 
 let prove_trait_law env ~trait_source ~implements ~for_type ~substitution ~explicit_proofs ~cycle_vc
     (law : Mir.law) is_first =
@@ -368,25 +370,27 @@ let prove_trait_law env ~trait_source ~implements ~for_type ~substitution ~expli
         let runner = Lower.make_runner ?induction_bound env symbols in
         let spec_ctx = Store.to_spec_context runner ~source:trait_source ~substitution store in
         List.iter (fun req -> emit_assumed_eval builder (Spec.eval spec_ctx req)) law.requires;
+        let check_law target_vc =
+          let states_ev = Spec.eval spec_ctx law.states in
+          Vc.emit_evaluated target_vc states_ev;
+          Vc.emit_assert target_vc
+            (Vc.make_check
+               ~cited:(trait_source.key, law.states.origin)
+               Whole_definition
+               (Law_may_fail { trait = implements; law = law.name; for_type })
+               states_ev.term)
+        in
         let matching_proofs =
           List.filter_map
             (fun (name, proof) -> if name = law.name then Some proof else None)
             explicit_proofs
         in
-        let skipped =
+        let ran_proof =
           matching_proofs <> []
-          && not
-               (run_explicit_law_proofs builder runner ~lambda_costs ~bound_values matching_proofs)
+          && run_explicit_law_proofs builder runner ~lambda_costs ~bound_values ~check_law
+               matching_proofs
         in
-        if not skipped then (
-          let states_ev = Spec.eval spec_ctx law.states in
-          Vc.emit_evaluated builder states_ev;
-          Vc.emit_assert builder
-            (Vc.make_check
-               ~cited:(trait_source.key, law.states.origin)
-               Whole_definition
-               (Law_may_fail { trait = implements; law = law.name; for_type })
-               states_ev.term));
+        if not ran_proof then check_law builder;
         runner)
   in
   outcome_of_generated (Vc_gen.generate runner ~lambda_costs vc)

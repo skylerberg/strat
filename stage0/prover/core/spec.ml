@@ -43,9 +43,6 @@ type evaluated = Vc.evaluated = {
 
 type requirement_result = { evaluated : Vc.evaluated; check : Vc.check }
 
-let with_available (runner : runner) available =
-  { runner with env = { runner.env with available; declared_uses = None } }
-
 let bind_clauses (runner : runner) (clauses : Contracts.clauses) ~substitution ~entries ~exits
     ~result ?final_result ?(binders = []) () : context =
   let locals, old_locals, types =

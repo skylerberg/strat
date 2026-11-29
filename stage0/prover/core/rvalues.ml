@@ -62,7 +62,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
       if Types.equal ty Types.unit then (store, Logic.Apply (Logic.Symbol.Unit, []))
       else
         let field_terms = List.map (fun (n, op) -> (n, read op)) fields in
-        let built =
+        let built, shaped_fields =
           match Encoding.find_constructors env ty with
           | Some shape ->
               let shaped = Option.value (List.assoc_opt variant shape) ~default:[] in
@@ -75,20 +75,38 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
                         Env.raise_bug "a construction of %s without its field %s" (Types.show ty) n)
                   shaped
               in
-              Logic.Apply (Encoding.make_constructor_symbol ty variant, args)
-          | None -> Symbols.fresh symbols "built" (Encoding.sort_of ty)
+              (Logic.Apply (Encoding.make_constructor_symbol ty variant, args), Some shaped)
+          | None -> (Symbols.fresh symbols "built" (Encoding.sort_of ty), None)
         in
         if is_spec then (store, built)
         else
+          let fields_known_valid =
+            match shaped_fields with
+            | Some shaped ->
+                List.for_all
+                  (fun (name, field_ty) ->
+                    (not (Contracts.has_deep_validity env field_ty))
+                    ||
+                    match List.assoc_opt name field_terms with
+                    | Some term -> Store.is_known_valid store field_ty term
+                    | None -> false)
+                  shaped
+            | None -> false
+          in
           let goal, assumes =
             Places.expand_validity vc ctx.runner ~includes_ranges:false ~deep:false ty built
           in
+          let valid_fact =
+            if fields_known_valid then [ Validity_theory.make_valid_term env ty built ] else []
+          in
           Vc.emit_assumes vc assumes;
-          if goal <> Logic.Boolean true then (
+          if goal <> Logic.Boolean true then
             Vc.emit_assert vc
-              (Vc.make_check location (Invariant_may_fail { type_ = ty; moment = Built_here }) goal);
-            Vc.emit_assume vc (Validity_theory.make_valid_term env ty built));
-          let store = Store.note_valid store ty built in
+              (Vc.make_check ~assumed:valid_fact location
+                 (Invariant_may_fail { type_ = ty; moment = Built_here })
+                 goal)
+          else Vc.emit_assumes vc valid_fact;
+          let store = if fields_known_valid then Store.note_valid store ty built else store in
           let store =
             match ctx.charges with
             | Some tracker when not ctx.is_ghost ->

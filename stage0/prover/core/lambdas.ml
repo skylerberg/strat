@@ -211,7 +211,8 @@ let generalize_spec_lambda ~lower_statements vc (ctx : Places.context) (enclosin
         Vc.emit_notes vc (Vc.flatten_to_evaluated body_vc (Logic.Boolean true)).notes;
         generalize_lambda vc ctx.runner.symbols ~fn_type ~lam_ty ~lam_term ~start_mark:lam_mark
           ~end_mark:lam_end_mark ~start_decl_mark:lam_decl_mark ~param_entries
-          ~premises:(Vc.collect_assumptions pre_vc) ~body_facts:(Vc.collect_assumptions body_vc)
+          ~premises:(Vc.export_assumptions ~include_asserts:true pre_vc)
+          ~body_facts:(Vc.export_assumptions ~include_asserts:true body_vc)
           ~returns:(List.rev !recorded_returns) ~may_abort:(body_may_abort ctx lambda_body)
     | _ -> ()
 
@@ -224,10 +225,7 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
     let location = Env.locate env ctx.source lam_origin in
     let fn_type_opt = match lam_ty with Types.Function ft -> Some ft | _ -> None in
     let lam_uses = match fn_type_opt with Some ft -> ft.uses | None -> Types.no_capabilities in
-    let lam_available =
-      Conditions.decide_available env.lookups ~current:env.current ~condition:env.condition lam_uses
-    in
-    let lam_runner = Spec.with_available ctx.runner lam_available in
+    let lam_runner = Capabilities.enter_capabilities ctx.runner lam_uses in
     let lam_env = lam_runner.env in
     let may_abort = body_may_abort ctx lambda_body in
     if
@@ -374,8 +372,8 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
     let lam_end_mark = Symbols.mark symbols in
     let return_list = List.rev !recorded_returns in
     let varies = Symbols.mentions_fresh_since lam_mark in
-    let pre_facts = Vc.collect_assumptions pre_vc in
-    let body_facts = Vc.collect_assumptions body_vc in
+    let pre_facts = Vc.export_assumptions ~include_asserts:true pre_vc in
+    let body_facts = Vc.export_assumptions ~include_asserts:true body_vc in
     let all_facts = pre_facts @ body_facts in
     let bounds, bound_checks =
       List.fold_left
