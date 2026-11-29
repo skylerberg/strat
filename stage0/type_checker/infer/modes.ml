@@ -42,9 +42,8 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
     (value : Syntax.expression) =
   match Tables.find_call state.tables value.id with
   | Some
-      ({ callee = Trait_method ({ trait; name; receiver; self_type; _ } as method_); arguments; _ }
-       as call)
-    when Well_known.is_method Index_at (Method { owner = trait.trait; name; receiver }) -> (
+      ({ callee = Trait_method ({ trait; name; self_type; _ } as method_); arguments; _ } as call)
+    when Well_known.is_method Index_at (Method { owner = trait.trait; name }) -> (
       let index_mut_at = Well_known.locate_method Index_mut_at in
       let index_mut =
         Types.make_trait_reference ~arguments:[] (Well_known.make_path index_mut_at.owner)
@@ -55,14 +54,7 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
             (Call
                {
                  call with
-                 callee =
-                   Trait_method
-                     {
-                       method_ with
-                       trait = index_mut;
-                       name = index_mut_at.name;
-                       receiver = index_mut_at.receiver;
-                     };
+                 callee = Trait_method { method_ with trait = index_mut; name = index_mut_at.name };
                  arguments =
                    List.map
                      (fun (argument : Tables.argument) ->

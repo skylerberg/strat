@@ -375,9 +375,7 @@ let describe : Typing.t -> Nodes.description = function
               (Types.show for_type) (Types.show_trait declared)))
   | Undeclared_method { at = origin; trait; name } ->
       make Extra_member (Build.at origin)
-        (say
-           (Printf.sprintf "`%s` declares no method `%s` with this receiver." (Path.show_name trait)
-              name))
+        (say (Printf.sprintf "`%s` declares no method `%s`." (Path.show_name trait) name))
   | Capability_method_receiver { at = origin } ->
       make Wrong_receiver (Build.at origin)
         (say
@@ -642,13 +640,13 @@ let describe : Typing.t -> Nodes.description = function
            (Printf.sprintf
               "`%s` restates `%s.%s`, so it has no body: each type's `impl` of `%s` gives the body."
               name (Path.show declared_by) name (Path.show declared_by)))
-  | Redeclared_method { at = origin; declared_by; name; receiver } ->
+  | Redeclared_method { at = origin; declared_by; name } ->
       make Redeclared_method (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` already declares a `%s` that takes %s, and this restatement adds no `ensures` \
-               or `cost` clause. Add the clauses that the trait promises, or delete the method."
-              (Path.show declared_by) name (Path.show_receiver receiver)))
+              "`%s` already declares `%s`, and this restatement adds no `ensures` or `cost` \
+               clause. Add the clauses that the trait promises, or delete the method."
+              (Path.show declared_by) name))
   | Restated_signature { at = origin; name; declared_by; signature } ->
       make Signature_mismatch (Build.at origin)
         (say

@@ -24,7 +24,6 @@ type 'indirect target =
   | Trait_method of {
       trait : Types.trait_reference;
       name : string;
-      receiver : Path.receiver;
       self_type : Types.ty;
       instantiation : Types.instantiation;
       evidence : Types.evidence;

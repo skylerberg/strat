@@ -553,13 +553,6 @@ let describe : Inference.t -> Nodes.description = function
       make Not_a_type (Build.at origin) (say "A type argument is a type, or a `UInt64` value.")
   | Hidden_member { at = origin; hidden; visibility } ->
       make Member_not_visible (Build.at origin) (say (Build.write_hidden hidden visibility))
-  | No_receiver_overload { at = origin; name } ->
-      make Wrong_receiver (Build.at origin)
-        (say
-           (Printf.sprintf
-              "`%s` has no overload for this receiver's mode; pass the receiver `mut` or `own` as \
-               its overloads take."
-              name))
   | Old_arity { at = origin; given } ->
       make
         (if given = 0 then Missing_argument else Too_many_arguments)
@@ -645,8 +638,7 @@ let describe : Inference.t -> Nodes.description = function
       make Ambiguous_method (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` has more than one method `%s`, and none of them is the only one that takes \
-               `self` read-only, so `%s` cannot tell which one is meant."
+              "`%s` has more than one trait declaring `%s`, so `%s` cannot tell which one is meant."
               (Types.show type_) name (Language.Metric.show metric)))
   | New_on_literal_type { at = origin; type_; literal } ->
       let literal = match literal with Empty_list -> "[]" | Empty_map -> "[:]" in
@@ -672,12 +664,15 @@ let describe : Inference.t -> Nodes.description = function
   | Receiver_missing_in_full_call { at = origin } ->
       make Missing_argument (Build.at origin)
         (say "A method written in full takes its receiver as its first argument, without a label.")
-  | Wrong_receiver_overload { at = origin; name; wanted; overloads } ->
+  | Wrong_receiver { at = origin; name; wanted; expected } ->
+      let show_receiver = function
+        | None -> "no `self`"
+        | Some mode -> "`" ^ Language.Mode.show_prefix mode ^ "self`"
+      in
       make Wrong_receiver (Build.at origin)
         (say
-           (Printf.sprintf "`%s` has no overload that takes %s here; it has %s." name
-              (Path.show_receiver wanted)
-              (String.concat ", " (List.map Path.show_receiver overloads))))
+           (Printf.sprintf "`%s` takes %s, not %s." name (show_receiver expected)
+              (show_receiver wanted)))
   | Missing_receiver_mode { receiver; name } ->
       make Missing_mode (Build.at receiver)
         (say
@@ -726,8 +721,8 @@ let describe : Inference.t -> Nodes.description = function
   | Lent_read_only_assigned { at = origin } ->
       make Not_assignable (Build.at origin)
         (say
-           "This part is lent read-only, so it cannot be mutated. Pass the place it is lent from \
-            `mut`, so that it is lent `mut`.")
+           "This part is lent read-only, so it cannot be mutated. Call a method that lends `mut` \
+            instead.")
   | Mode_on_assignment_target { at = origin; inner; keyword } ->
       make Redundant_mode (Build.at origin)
         [
@@ -752,8 +747,8 @@ let describe : Inference.t -> Nodes.description = function
       make Wrong_mode (Build.at origin)
         (say
            (Printf.sprintf
-              "%s may mutate its argument, and this part is lent read-only. Pass the place it is \
-               lent from `mut`, so that it is lent `mut`."
+              "%s may mutate its argument, and this part is lent read-only. Call a method that \
+               lends `mut` instead."
               (name_recipient recipient)))
   | Temporary_passed_mut { at = origin; recipient } ->
       make Wrong_mode (Build.at origin)
@@ -830,14 +825,14 @@ let describe : Inference.t -> Nodes.description = function
         (say
            "This is a view, and a view is read-only, so it cannot be passed `mut`. Pass the place \
             that it views.")
-  | View_receiver { at = origin; name; receivers } ->
+  | View_receiver { at = origin; name; receiver } ->
       make Wrong_receiver (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` takes %s, and its receiver here is a view, which is read-only. Copy the view \
-               with `copy()` to own a value."
+              "`%s` takes `%sself`, and its receiver here is a view, which is read-only. Copy the \
+               view with `copy()` to own a value."
               name
-              (String.concat " or " (List.map Path.show_receiver receivers))))
+              (Language.Mode.show_prefix receiver)))
   | No_member { at = origin; type_; name; list } ->
       make Unknown_member (Build.at origin)
         (say

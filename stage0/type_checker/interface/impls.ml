@@ -35,6 +35,36 @@ let derived_generics (generics : Types.generic list) (trait_reference : Types.tr
       | Value_generic -> generic)
     generics
 
+<<<<<<< HEAD
+=======
+let derive_interface lookups ~type_ ~trait =
+  match
+    (Definition.find_type_interface lookups type_, Definition.find_trait_interface lookups trait)
+  with
+  | Some type_interface, Some trait_interface ->
+      let trait_reference : Types.trait_reference =
+        { trait; trait_arguments = []; associated = [] }
+      in
+      let impl_generics = derived_generics type_interface.type_generics trait_reference in
+      let for_type =
+        Types.Named
+          { path = type_; arguments = Types.list_generic_arguments type_interface.type_generics }
+      in
+      Some
+        {
+          Types.impl_generics;
+          implements = trait_reference;
+          for_type;
+          impl_uses = Types.no_capabilities;
+          capability_sets = [];
+          impl_methods =
+            List.map
+              (fun (method_ : Types.trait_method) -> method_.method_name)
+              trait_interface.methods;
+        }
+  | _ -> None
+
+>>>>>>> 7e82de75f (Remove receiver-mode method overloading)
 type implementation = {
   impl : Types.impl_interface;
   trait : Types.trait_interface;
@@ -61,26 +91,21 @@ type implemented_method = {
   declaration : Path.t;
 }
 
-let find_method_implemented_by (implementation : implementation) ~name ~receiver =
+let find_method_implemented_by (implementation : implementation) ~name =
   Option.map
     (fun (declared : Types.trait_method) ->
       {
         implementation;
         declared;
         declaration =
-          Method
-            {
-              owner = implementation.impl.implements.trait;
-              name = declared.method_name;
-              receiver = declared.method_receiver;
-            };
+          Method { owner = implementation.impl.implements.trait; name = declared.method_name };
       })
-    (Definition.find_method_of_trait implementation.trait ~name ~receiver)
+    (Definition.find_method_of_trait implementation.trait ~name)
 
 let find_implemented_method lookups (path : Path.t) =
   match path with
-  | Method { owner = Impl _ as owner; name; receiver } ->
-      Option.bind (find_implementation lookups owner) (find_method_implemented_by ~name ~receiver)
+  | Method { owner = Impl _ as owner; name } ->
+      Option.bind (find_implementation lookups owner) (find_method_implemented_by ~name)
   | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
     ->
       None
@@ -149,7 +174,7 @@ type added_clauses = {
 
 let list_added_clauses lookups (path : Path.t) =
   match path with
-  | Method { owner = Impl { module_; for_type = head; _ } as owner; name; receiver } -> (
+  | Method { owner = Impl { module_; for_type = head; _ } as owner; name } -> (
       match Definition.find_impl_interface lookups owner with
       | None -> []
       | Some implementing ->
@@ -157,7 +182,6 @@ let list_added_clauses lookups (path : Path.t) =
             List.exists
               (fun (restated : Types.restated_method) ->
                 restated.restated_name = name
-                && restated.restated_receiver = receiver
                 &&
                 match
                   find_trait_restated_by lookups ~self:implementing.for_type reference restated
@@ -187,7 +211,7 @@ let list_added_clauses lookups (path : Path.t) =
                       if adds_to_this_method trait reference then
                         Some
                           {
-                            restating_method = Method { owner = restating_trait; name; receiver };
+                            restating_method = Method { owner = restating_trait; name };
                             substitution =
                               Types.make_trait_substitution trait.trait_generics
                                 ~self:implementing.for_type reference;
@@ -365,21 +389,21 @@ let check_recursion_depth ~depth type_ trait =
          (Recursion_limit
             { limit = Properties.recursion_limit; recursion = Evidence { type_; trait } }))
 
-let inherits_method (trait : Types.trait_interface) (impl : Types.impl_interface)
+let inherits_method (_trait : Types.trait_interface) (impl : Types.impl_interface)
     (declared : Types.trait_method) =
-  declared.provided && Option.is_none (Types.find_implementing_receiver trait impl declared)
+  declared.provided && not (List.mem declared.method_name impl.impl_methods)
 
 type method_code =
   | Method_of_impl of { impl : Path.t; substitution : Types.substitution }
   | Declaration_for_view
 
-let locate_method lookups (evidence : Types.evidence) ~name ~receiver =
+let locate_method lookups (evidence : Types.evidence) ~name =
   match evidence with
   | Impl { impl; substitution } -> Some (Method_of_impl { impl; substitution })
   | Derived_for_view { viewed; substitution } -> (
       let viewed_impl = Definition.read_impl_interface lookups viewed in
       let trait = Definition.read_trait_interface lookups viewed_impl.implements.trait in
-      match Definition.find_method_of_trait trait ~name ~receiver with
+      match Definition.find_method_of_trait trait ~name with
       | Some declared when inherits_method trait viewed_impl declared -> Some Declaration_for_view
       | Some _ -> Some (Method_of_impl { impl = viewed; substitution })
       | None ->
@@ -865,15 +889,13 @@ and combine_modifies ~(declared : Types.signature option) ~(stated : Types.signa
 and read_signature lookups (path : Path.t) =
   let ( let* ) = Option.bind in
   match path with
-  | Method { owner = Impl _ as owner; name; receiver } ->
+  | Method { owner = Impl _ as owner; name } ->
       let* impl = Definition.find_impl_interface lookups owner in
       let written = Definition.find_declared_signature lookups path in
       let declared =
         Option.map
           (make_expected_signature lookups ?written)
-          (Option.bind
-             (find_implementation_of lookups impl)
-             (find_method_implemented_by ~name ~receiver))
+          (Option.bind (find_implementation_of lookups impl) (find_method_implemented_by ~name))
       in
       let* stated = if Option.is_some written then written else declared in
       let signature =

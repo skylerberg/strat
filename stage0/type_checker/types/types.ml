@@ -1004,13 +1004,14 @@ let list_field_types interface =
   | Todo_type | Builtin_type _ -> []
 
 type associated_type = { associated_name : string; associated_bounds : trait_reference list }
-type trait_method = { method_name : string; method_receiver : Path.receiver; provided : bool }
 
-type restated_method = {
-  restated_name : string;
-  restated_receiver : Path.receiver;
-  declared_by : Path.t;
+type trait_method = {
+  method_name : string;
+  method_receiver : Language.Mode.t option;
+  provided : bool;
 }
+
+type restated_method = { restated_name : string; declared_by : Path.t }
 
 type trait_interface = {
   trait_generics : generic list;
@@ -1030,17 +1031,8 @@ type impl_interface = {
   for_type : ty;
   impl_uses : capability_set;
   capability_sets : (string * capability_set) list;
-  impl_methods : (string * Path.receiver) list;
+  impl_methods : string list;
 }
-
-let is_implemented_by (trait : trait_interface) (declared : trait_method) ~name ~receiver =
-  declared.method_name = name && (trait.is_capability || declared.method_receiver = receiver)
-
-let find_implementing_receiver trait (impl : impl_interface) declared =
-  Option.map snd
-    (List.find_opt
-       (fun (name, receiver) -> is_implemented_by trait declared ~name ~receiver)
-       impl.impl_methods)
 
 type constant_interface = { constant_type : ty }
 

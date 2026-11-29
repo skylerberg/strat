@@ -24,7 +24,6 @@ module Elaborator : sig
     self_type : Types.ty;
     trait : Types.trait_reference;
     name : string;
-    receiver : Path.receiver;
   }
 
   val list_bound_methods : t -> Types.ty -> string -> bound_method list

@@ -33,7 +33,7 @@ let () =
       | _ -> Harness.fail "no signature");
   Harness.test "a method's receiver has its type's generic parameters" (fun () ->
       let packages = Support.setup [ ("app.main", Fixtures.Interface.method_head_with_generics) ] in
-      let path : Path.t = Method { owner = app "Box"; name = "get"; receiver = Instance Read } in
+      let path : Path.t = Method { owner = app "Box"; name = "get" } in
       match Interface.Definition.find_declared_signature (make_interface packages) path with
       | Some { receiver = Some (Read, self); _ } ->
           if Types.show self <> "Box[Value]" then Harness.fail "self: %s" (Types.show self)
@@ -396,8 +396,9 @@ let () =
   Harness.test "a trait cannot redeclare a method of a trait it requires" (fun () ->
       expect_one_diagnostic Fixtures.Interface.subtrait_redeclaring_compare
         "types.redeclared_method");
-  Harness.test "a trait may add an overload of a method of a trait it requires" (fun () ->
-      expect_no_diagnostics [ ("app.main", Fixtures.Interface.subtrait_overloading_element) ]);
+  Harness.test "a trait cannot overload a method of a trait it requires by receiver mode" (fun () ->
+      expect_one_diagnostic Fixtures.Interface.subtrait_overloading_element
+        "types.redeclared_method");
   Harness.test "a trait may restate a method of a trait it requires to promise more" (fun () ->
       expect_no_diagnostics [ ("app.main", Fixtures.Interface.subtrait_restating_next) ]);
   Harness.test "any capability takes a condition on values, apart from bounds and capabilities"
@@ -625,8 +626,7 @@ let () =
         (Types.make_named (app "Reader") [])
         feeds
     with
-    | Some (Evidence (Impl { impl; _ })) ->
-        (interface, Path.Method { owner = impl; name = "feed"; receiver = Instance Read })
+    | Some (Evidence (Impl { impl; _ })) -> (interface, Path.Method { owner = impl; name = "feed" })
     | _ -> failwith "no impl"
   in
   let show_bounds bounds = String.concat " + " (List.map Types.show_trait bounds) in
@@ -960,10 +960,7 @@ let () =
   in
   let read_method_signature packages type_ wanted name : Types.signature =
     let owner = read_impl packages type_ wanted in
-    match
-      Interface.Impls.read_signature (make_interface packages)
-        (Method { owner; name; receiver = Instance Read })
-    with
+    match Interface.Impls.read_signature (make_interface packages) (Method { owner; name }) with
     | Some signature -> signature
     | None -> failwith "no signature"
   in
@@ -1176,7 +1173,7 @@ let () =
          impl Make for Point {\n\
         \  fn make(self) -> Point { todo }\n\
          }\n"
-        [ "types.missing_member"; "types.extra_member" ]);
+        [ "types.signature_mismatch" ]);
   Harness.test "a type is not a bound or the trait of an impl" (fun () ->
       expect_one_diagnostic "fn f[Value: Int64](value: Value) {}\n" "types.not_a_trait"
         ~says:"`Int64` is not a trait.";

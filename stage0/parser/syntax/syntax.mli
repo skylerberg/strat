@@ -131,7 +131,6 @@ and expression_kind =
       metric : Language.Metric.t;
       trait : Path.t;
       method_ : string;
-      receiver : Path.receiver;
       self_type : type_expression;
     }
   | Holds_invariant of { value : expression; self_type : type_expression; index : int }

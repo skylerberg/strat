@@ -26,14 +26,9 @@ and table =
   | Impl_table of { impl : Path.t; type_arguments : Ground.argument list }
   | Locked_table of Path.t
 
-and impl_method = {
-  impl : Path.t;
-  name : string;
-  receiver : Path.receiver;
-  type_arguments : Ground.argument list;
-}
+and impl_method = { impl : Path.t; name : string; type_arguments : Ground.argument list }
 
-let make_method_path { impl; name; receiver; _ } = Path.Method { owner = impl; name; receiver }
+let make_method_path { impl; name; _ } = Path.Method { owner = impl; name }
 let make_code path instantiation = Code { path; instantiation; assumed = [] }
 let make_constant path = Constant { path; arguments = [] }
 

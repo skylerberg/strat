@@ -71,7 +71,7 @@ let find_written_equal (environment : State.environment) (query : Query.t) ty le
   match Encoding.find_impl environment trait ty with
   | Some (((Impl { is_derived = false; _ } : Path.t) as impl), substitution) -> (
       let evidence : Types.evidence = Impl { impl; substitution } in
-      match Contracts.find_method_contract environment trait equal.name equal.receiver evidence with
+      match Contracts.find_method_contract environment trait equal.name evidence with
       | Some contract when contract.is_logic_function ->
           let symbol =
             Logic.Symbol.Function

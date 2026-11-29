@@ -204,12 +204,11 @@ and assigns_through_index state env (written : Syntax.statement) (target : Synta
   | Bracket (_, [ Item { kind = Range _; _ } ]), _ -> false
   | Bracket (base, [ Item key ]), (Some Index | None) -> (
       let base_type = Conversions.read_checked_head state env base in
-      let { Well_known.owner; name; receiver } = Well_known.locate_method Index_assign_assign in
+      let { Well_known.owner; name } = Well_known.locate_method Index_assign_assign in
       let trait = make_trait owner in
       match
         ( State.find_evidence state base_type trait,
-          Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name ~receiver
-        )
+          Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name )
       with
       | Some (Interface.Impls.Evidence (Impl _ | Derived_for_view _ | Bound)), Some _ ->
           let index = make_trait Index in

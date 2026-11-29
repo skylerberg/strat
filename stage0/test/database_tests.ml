@@ -5,9 +5,9 @@ let make_key path : Resolve.Names.key =
   { module_ = Support.parse_module "app.main"; path; ordinal = 0 }
 
 let make_main_key name = make_key (make_main_path name)
-let make_method owner name receiver : Path.t = Method { owner; name; receiver }
+let make_method owner name : Path.t = Method { owner; name }
 
-let make_impl_method ?(module_ = "app.main") ?(is_derived = false) ~trait ~for_type name receiver =
+let make_impl_method ?(module_ = "app.main") ?(is_derived = false) ~trait ~for_type name =
   make_method
     (Impl
        {
@@ -16,7 +16,7 @@ let make_impl_method ?(module_ = "app.main") ?(is_derived = false) ~trait ~for_t
          for_type;
          is_derived;
        })
-    name receiver
+    name
 
 let make_code_item_of path : Lowered.Item.t =
   Code { path; instantiation = { type_arguments = []; capability_arguments = [] }; assumed = [] }
@@ -358,8 +358,7 @@ let stepper =
 let stepper_that_runs =
   stepper ^ "\nimpl Step for Foo {\n  fn step(self) -> Int64 {\n    self.run()\n  }\n}\n"
 
-let run_of_step : Path.t =
-  Method { owner = make_main_path "Step"; name = "run"; receiver = Instance Read }
+let run_of_step : Path.t = Method { owner = make_main_path "Step"; name = "run" }
 
 let make_configured_source construction =
   Printf.sprintf
@@ -407,7 +406,7 @@ let default_trait = Support.make_top_path "standard.core" "Default"
 
 let derived_version_default =
   make_impl_method ~is_derived:true ~trait:default_trait ~for_type:(make_main_path "Version")
-    "default" Static
+    "default"
 
 let expect_recursion_group text ~of_:name ~expected =
   let database = build [ ("app.main", text) ] in
@@ -472,7 +471,6 @@ let make_level_source ~height =
 
 let make_shelf_method name =
   make_impl_method ~trait:(make_main_path "Level") ~for_type:(make_main_path "Shelf") name
-    (Instance Read)
 
 let raised_of_shelf = make_shelf_method "raised"
 
@@ -517,7 +515,7 @@ let raised_of_library_shelf =
   make_impl_method ~module_:"lib.tools"
     ~trait:(Support.make_top_path "lib.tools" "Level")
     ~for_type:(Support.make_top_path "lib.tools" "Shelf")
-    "raised" (Instance Read)
+    "raised"
 
 let make_step_library ~follow =
   Printf.sprintf
@@ -541,7 +539,7 @@ let hop_stepping_through_a_library =
 let step_of_hop =
   make_impl_method
     ~trait:(Support.make_top_path "lib.tools" "Step")
-    ~for_type:(make_main_path "Hop") "step" (Instance Read)
+    ~for_type:(make_main_path "Hop") "step"
 
 let count_termination_obligations database ~of_:path =
   match
@@ -1167,7 +1165,7 @@ let () =
         ~expected:
           [
             make_main_path "check";
-            make_impl_method ~trait:default_trait ~for_type:(make_main_path "Loop") "default" Static;
+            make_impl_method ~trait:default_trait ~for_type:(make_main_path "Loop") "default";
             derived_version_default;
           ];
       expect_included
@@ -1187,8 +1185,7 @@ let () =
         ~expected:
           [
             make_main_path "check";
-            make_impl_method ~trait:default_trait ~for_type:(make_main_path "Version") "default"
-              Static;
+            make_impl_method ~trait:default_trait ~for_type:(make_main_path "Version") "default";
           ];
       expect_included
         (list_propagated
@@ -1205,11 +1202,7 @@ let () =
       expect_reads
         (build [ ("app.main", make_level_source ~height:"self.height") ])
         (Call_edges raised_of_shelf)
-        ~includes:
-          [
-            Stored
-              (Body_mir (make_key (make_method (make_main_path "Level") "raised" (Instance Read))));
-          ]
+        ~includes:[ Stored (Body_mir (make_key (make_method (make_main_path "Level") "raised"))) ]
         ~excludes:[]);
   Harness.test
     "an impl's method that calls the caller of a method the impl inherits joins their recursion \
@@ -1276,12 +1269,7 @@ let () =
         ~parts:
           [
             Call_edges
-              (Method
-                 {
-                   owner = Support.make_top_path "lib.tools" "Step";
-                   name = "follow";
-                   receiver = Instance Read;
-                 });
+              (Method { owner = Support.make_top_path "lib.tools" "Step"; name = "follow" });
             Proof (make_key step_of_hop);
           ];
       if count_termination_obligations (settle fixed) ~of_:step_of_hop <> 1 then

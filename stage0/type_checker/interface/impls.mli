@@ -78,8 +78,7 @@ type method_code =
   | Method_of_impl of { impl : Path.t; substitution : Types.substitution }
   | Declaration_for_view
 
-val locate_method :
-  Lookups.t -> Types.evidence -> name:string -> receiver:Path.receiver -> method_code option
+val locate_method : Lookups.t -> Types.evidence -> name:string -> method_code option
 
 type obligation =
   | Provides of Types.trait_method

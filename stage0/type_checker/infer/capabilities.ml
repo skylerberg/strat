@@ -77,12 +77,9 @@ let check_callee_grants checking (origin : Core.origin) (callee : Core.operand C
           (fun (signature : Types.signature) ->
             check_grant checking origin (Function path) (Path.locate_package path) signature.uses)
           (Signatures.read state.signatures state.lookups.interface path)
-  | Trait_method { trait; name; receiver; evidence; _ } -> (
+  | Trait_method { trait; name; evidence; _ } -> (
       (if needs_grant trait.trait then
-         match
-           Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name
-             ~receiver
-         with
+         match Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name with
          | Some method_ ->
              check_grant checking origin
                (Trait_method { trait = trait.trait; name })
@@ -94,7 +91,7 @@ let check_callee_grants checking (origin : Core.origin) (callee : Core.operand C
       match evidence with
       | (Impl { impl; _ } | Derived_for_view { viewed = impl; _ }) when needs_grant impl -> (
           match Interface.Definition.find_impl_interface state.lookups.interface impl with
-          | Some interface when List.mem (name, receiver) interface.impl_methods ->
+          | Some interface when List.mem name interface.impl_methods ->
               Option.iter
                 (fun (signature : Types.signature) ->
                   check_grant checking origin
@@ -102,7 +99,7 @@ let check_callee_grants checking (origin : Core.origin) (callee : Core.operand C
                        { implements = interface.implements; for_type = interface.for_type })
                     (Path.locate_package impl) signature.uses)
                 (Signatures.read state.signatures state.lookups.interface
-                   (Method { owner = impl; name; receiver }))
+                   (Method { owner = impl; name }))
           | Some _ | None -> ())
       | Impl _ | Derived_for_view _ | Bound -> ())
   | Capability_method _ | Intrinsic _ | Indirect _ -> ()
@@ -403,8 +400,16 @@ and check_provide checking scope implementations body =
              { implementation = implementation.origin; type_ = implementation.type_ });
       let mutates =
         List.exists
-          (fun (_, (interface : Types.impl_interface)) ->
-            List.exists (fun (_, receiver) -> receiver = Path.Instance Mut) interface.impl_methods)
+          (fun ((provided : Core.provided), (interface : Types.impl_interface)) ->
+            List.exists
+              (fun name ->
+                match
+                  Signatures.read state.signatures state.lookups.interface
+                    (Method { owner = provided.impl; name })
+                with
+                | Some { receiver = Some (Mut, _); _ } -> true
+                | Some _ | None -> false)
+              interface.impl_methods)
           impls
       in
       let provided_mut = implementation.mode = Mut in

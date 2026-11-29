@@ -1313,8 +1313,8 @@ let run_synthesize (database : Tracker.t) (impl : Store.definition) =
             List.filter_map
               (fun (member : Resolve.Names.key) ->
                 match member.path with
-                | Method { name; receiver; _ } ->
-                    let method_ = Path.Method { owner = key.path; name; receiver } in
+                | Method { name; _ } ->
+                    let method_ = Path.Method { owner = key.path; name } in
                     if Option.is_some (names.find_key method_) then None
                     else
                       Some

@@ -60,8 +60,8 @@ let rec list_evidence_uses lookups ~list_bounds (evidence : Impls.solution) =
           ( impl,
             interface,
             List.fold_left
-              (fun uses (name, receiver) ->
-                match Impls.read_signature lookups (Method { owner = impl; name; receiver }) with
+              (fun uses name ->
+                match Impls.read_signature lookups (Method { owner = impl; name }) with
                 | Some signature -> Types.union_capabilities uses signature.uses
                 | None -> uses)
               interface.impl_uses interface.impl_methods )

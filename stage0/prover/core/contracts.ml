@@ -214,11 +214,10 @@ let list_added_clauses (environment : State.environment) (path : Path.t) =
     (Interface.Impls.list_added_clauses environment.lookups.interface path)
 
 let restates (lookups : Lookups.t) ~self_type (subtrait : Types.trait_reference)
-    (trait : Types.trait_reference) ~name ~receiver =
+    (trait : Types.trait_reference) ~name =
   List.exists
     (fun (restated : Types.restated_method) ->
       restated.restated_name = name
-      && restated.restated_receiver = receiver
       &&
       match
         Interface.Impls.find_trait_restated_by lookups.interface ~self:self_type subtrait restated
@@ -261,7 +260,7 @@ let list_implemented_traits (lookups : Lookups.t) ~list_bounds (self_type : Type
         (Interface.Properties.list_known_bounds lookups.interface ~list_bounds self_type)
 
 let list_restated_clauses (environment : State.environment) ~packages ~self_type
-    (trait : Types.trait_reference) name receiver =
+    (trait : Types.trait_reference) name =
   let restates_a_method subtrait =
     match Interface.Definition.find_trait_interface environment.lookups.interface subtrait with
     | Some interface -> interface.restated <> []
@@ -269,10 +268,10 @@ let list_restated_clauses (environment : State.environment) ~packages ~self_type
   in
   List.filter_map
     (fun (subtrait : Types.trait_reference) ->
-      if restates environment.lookups ~self_type subtrait trait ~name ~receiver then
+      if restates environment.lookups ~self_type subtrait trait ~name then
         Option.map
           (fun clauses -> (subtrait, clauses))
-          (find_callee_clauses environment (Path.Method { owner = subtrait.trait; name; receiver }))
+          (find_callee_clauses environment (Path.Method { owner = subtrait.trait; name }))
       else None)
     (List.sort_uniq compare
        (list_implemented_traits environment.lookups ~list_bounds:environment.bounds self_type
@@ -286,8 +285,8 @@ let find_capability_contract (environment : State.environment) (capability : Pat
     (find_callee_clauses environment path)
 
 let find_method_contract (environment : State.environment) (trait : Types.trait_reference) name
-    receiver (evidence : Types.evidence) =
-  let declaration = Path.Method { owner = trait.trait; name; receiver } in
+    (evidence : Types.evidence) =
+  let declaration = Path.Method { owner = trait.trait; name } in
   let find_declared_contract path =
     Option.map
       (fun (clauses : State.clauses) ->
@@ -296,7 +295,7 @@ let find_method_contract (environment : State.environment) (trait : Types.trait_
   in
   match evidence with
   | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } -> (
-      let path = Path.Method { owner = impl; name; receiver } in
+      let path = Path.Method { owner = impl; name } in
       match Lazy.force (find_callee environment path).known_clauses with
       | Some (Written _, _) -> find_function_contract environment path
       | Some (Inherited _, _) | None -> find_declared_contract path)

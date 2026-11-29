@@ -1040,20 +1040,19 @@ let () =
     (fun () -> expect_fine Fixtures.Infer.zip_of_an_array_with_a_type_argument);
   Harness.test "a call of a method that takes `mut self` needs the mode keyword" (fun () ->
       expect_one_diagnostic Fixtures.Infer.sort_of_a_list_without_mut "types.missing_mode");
-  Harness.test
-    "the receiver's mode chooses between a `String`'s read-only overload and its `own` overload"
+  Harness.test "a `String` has `to_bytes` taking `self` and `into_bytes` taking `own self`"
     (fun () ->
       let text = Fixtures.Infer.to_bytes_of_a_string_read_and_owned in
-      let find_owner occurrence =
-        match locate_core_call text "name.to_bytes()" occurrence with
-        | { callee = { target = Function { path = Method { owner; receiver; _ }; _ }; _ }; _ }, _ ->
-            (Well_known.of_path owner, receiver)
+      let find_callee snippet =
+        match locate_core_call text snippet 1 with
+        | { callee = { target = Function { path = Method { owner; name }; _ }; _ }; _ }, _ ->
+            (Well_known.of_path owner, name)
         | _ -> failwith "the callee is not a method"
       in
-      if find_owner 1 <> (Some String, Instance Read) then
-        Harness.fail "a read-only receiver does not call the read-only overload";
-      if find_owner 2 <> (Some String, Instance Own) then
-        Harness.fail "an `own` receiver does not call the `String`'s own overload");
+      if find_callee "name.to_bytes()" <> (Some String, "to_bytes") then
+        Harness.fail "a read-only receiver does not call `String.to_bytes`";
+      if find_callee "name.into_bytes()" <> (Some String, "into_bytes") then
+        Harness.fail "an `own` receiver does not call `String.into_bytes`");
   Harness.test "a method of a view takes no `mut` receiver" (fun () ->
       expect_one_diagnostic Fixtures.Infer.push_onto_a_view "types.wrong_receiver");
   Harness.test "an unknown method of a `String` is reported" (fun () ->
@@ -1089,7 +1088,7 @@ let () =
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.own_before_a_lambda_parameter_solved_later_as_an_integer
         "types.redundant_mode");
-  Harness.test "a mut receiver chooses the method's mut overload" (fun () ->
+  Harness.test "a mut receiver satisfies a mut self method" (fun () ->
       expect_fine Fixtures.Infer.mut_push_onto_a_var_list);
   Harness.test "a place calling a method that takes mut self needs the mode keyword" (fun () ->
       expect_one_diagnostic Fixtures.Infer.push_without_mut "types.missing_mode")
@@ -1206,7 +1205,7 @@ let () =
       | [ Trait_method { name = "part"; _ } ] -> ()
       | _ -> Harness.fail "the call in `app` does not reach `Parted.part`");
       match list_callees "tools.kits" "measure" with
-      | [ Function { path = Method { name = "part"; receiver = Instance Read; _ }; _ } ] -> ()
+      | [ Function { path = Method { name = "part"; _ }; _ } ] -> ()
       | _ -> Harness.fail "the call in `tools` does not reach `Kit.part`")
 
 let () =
@@ -1822,18 +1821,23 @@ let () =
   Harness.test "a bitwise compound assignment works on integers only" (fun () ->
       expect_one_diagnostic Fixtures.Infer.bitwise_assignment_to_a_string "types.no_impl");
   Harness.test "a method written in full takes its receiver's mode" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.push_written_in_full "types.wrong_receiver");
+      expect_one_diagnostic Fixtures.Infer.push_written_in_full "types.missing_mode");
   Harness.test
-    "a for loop reads through `Iterable`'s `element` and mutates through `IterableMut`'s overload"
-    (fun () -> expect_fine Fixtures.Infer.loop_over_a_bag_with_an_element_overload);
-  Harness.test "a call picks an overload among a type's own and its family of traits'" (fun () ->
-      expect_fine Fixtures.Infer.overloads_of_label_across_traits);
-  Harness.test "two traits that give one overload of a name are ambiguous at the call" (fun () ->
+    "a for loop reads through `Iterable`'s `element` and mutates through `IterableMut`'s \
+     `element_mut`" (fun () -> expect_fine Fixtures.Infer.loop_over_a_bag_with_an_element_overload);
+  Harness.test "two inherent methods on one type cannot share a name by receiver mode" (fun () ->
+      expect_one_diagnostic
+        "type Counter(count: Int64)\n\n\
+         fn Counter.label(self) -> Int64 { self.count }\n\n\
+         fn Counter.label(mut self) -> Int64 { self.count }\n"
+        "resolve.duplicate_definition");
+  Harness.test "two traits that declare a method of the same name are ambiguous at the call"
+    (fun () ->
       expect_one_diagnostic Fixtures.Infer.traits_giving_one_label "types.ambiguous_method");
   Harness.test "two unrelated traits that share a name are ambiguous however each takes self"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.unrelated_traits_sharing_label "types.ambiguous_method");
-  Harness.test "two bounds that give one overload of a name are ambiguous through the type"
+  Harness.test "two bounds that declare a method of the same name are ambiguous through the type"
     (fun () -> expect_one_diagnostic Fixtures.Infer.bounds_giving_one_make "types.ambiguous_method");
   Harness.test "a method that two traits a bound requires declare is ambiguous" (fun () ->
       expect_one_diagnostic Fixtures.Infer.name_of_a_value_whose_trait_requires_two_namers
@@ -1857,7 +1861,7 @@ let () =
          fn f(point: Point) -> Point {\n\
         \  point.make()\n\
          }\n"
-        "types.wrong_receiver" ~says:"it has no `self`";
+        "types.wrong_receiver" ~says:"takes no `self`";
       expect_one_diagnostic
         "trait Make {\n\
         \  fn make() -> Self\n\
@@ -1865,7 +1869,7 @@ let () =
          fn f[Value: Make](value: Value) -> Value {\n\
         \  value.make()\n\
          }\n"
-        "types.wrong_receiver" ~says:"it has no `self`");
+        "types.wrong_receiver" ~says:"takes no `self`");
   Harness.test "a trait's static method written in full takes `Self` from the expected type"
     (fun () ->
       expect_fine
@@ -1892,13 +1896,12 @@ let () =
   Harness.test "two unrelated bounds that share a name are ambiguous however each takes self"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.unrelated_bounds_sharing_label "types.ambiguous_method");
-  Harness.test "a bound's method is picked from its family by how the call takes self" (fun () ->
-      expect_fine Fixtures.Infer.bound_with_overloads_by_receiver);
   Harness.test "a trait's method written in full takes a temporary or a `Plain` place as `own self`"
     (fun () -> expect_fine Fixtures.Infer.consumed_written_in_full_on_a_temporary_and_a_plain_place);
-  Harness.test "a trait's method written in full has no overload for a mode it lacks" (fun () ->
+  Harness.test "a trait's method written in full rejects a `mut` keyword for a read-only `self`"
+    (fun () ->
       expect_one_diagnostic Fixtures.Infer.label_written_in_full_with_mut_self
-        "types.wrong_receiver");
+        "types.redundant_mode");
   Harness.test "an associated type of an argument is normalized" (fun () ->
       expect_fine Fixtures.Infer.has_key_of_a_list);
   Harness.test "a literal receiver's method of a sealed trait takes the type its use decides"
@@ -2288,8 +2291,6 @@ let () =
         "types.unsatisfied_bound");
   Harness.test "a trait's method is a value through a type, a bound, or the trait" (fun () ->
       expect_fine Fixtures.Infer.sizes_of_points_named_as_values);
-  Harness.test "a method named as a value is the overload whose `self` the expected type takes"
-    (fun () -> expect_fine Fixtures.Infer.labels_of_a_point_by_receiver);
   Harness.test "a method that two traits give a type is an ambiguous value" (fun () ->
       expect_one_diagnostic
         "trait First {\n\
@@ -2708,19 +2709,20 @@ let () =
          }\n"
         "types.unknown_member"
         ~says:"`Inner` has no method `tock`: no trait that bounds it declares one.");
-  Harness.test "the time of a method with two overloads that mutate or take `self` is ambiguous"
-    (fun () ->
+  Harness.test "the time of a method declared by two bounds is ambiguous" (fun () ->
       expect_one_diagnostic
-        "trait Opened {\n\
-        \  fn open(mut self) -> UInt64\n\n\
+        "trait First {\n\
+        \  fn open(mut self) -> UInt64\n\
+         }\n\n\
+         trait Second {\n\
         \  fn open(own self) -> UInt64\n\
          }\n\n\
-         fn f[Door: Opened](door: mut Door) -> UInt64\n\
+         fn f[Door: First + Second](door: mut Door) -> UInt64\n\
         \  cost time O(time(Door.open))\n\
          {\n\
-        \  mut door.open()\n\
+        \  First.open(mut door)\n\
          }\n"
-        "types.ambiguous_method" ~says:"`Door` has more than one method `open`")
+        "types.ambiguous_method" ~says:"`Door` has more than one trait declaring `open`")
 
 let () =
   let make_each_source ?(loop_clause = "") clause =
@@ -2797,8 +2799,7 @@ let () =
       expect_one_diagnostic Fixtures.Infer.cost_naming_allocations_of_an_undeclared_method
         "types.unknown_member"
         ~says:"`Element` has no method `compare`: no trait that bounds it declares one.");
-  Harness.test "the allocations of a method with two overloads that take `self` are ambiguous"
-    (fun () ->
+  Harness.test "the allocations of a method declared by two bounds are ambiguous" (fun () ->
       expect_one_diagnostic Fixtures.Infer.cost_naming_allocations_of_an_overloaded_method
         "types.ambiguous_method" ~says:"so `allocations` cannot tell which one is meant.");
   Harness.test "the time of a method that a bound restates names the one method" (fun () ->

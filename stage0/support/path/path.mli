@@ -18,13 +18,9 @@ val list_file_names : file -> string list
 val show_package_directory : package -> string
 val show_file : file -> string
 
-type receiver = Static | Instance of Language.Mode.t
-
-val show_receiver : receiver -> string
-
 type t =
   | Top of { module_ : module_; name : string }
-  | Method of { owner : t; name : string; receiver : receiver }
+  | Method of { owner : t; name : string }
   | Member_constant of { owner : t; name : string }
   | Default of { owner : t; variant : string option; name : string }
   | Impl of { module_ : module_; trait : reference; for_type : t; is_derived : bool }

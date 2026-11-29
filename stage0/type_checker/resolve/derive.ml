@@ -275,7 +275,7 @@ let bound_variant_places writer ~prefix (variant : variant_info) =
     (Option.value variant.fields ~default:[])
 
 let make_cost_clauses writer (method_ : Well_known.method_) fields : Syntax.clause list =
-  let { Well_known.owner; name; receiver } = Well_known.locate_method method_ in
+  let { Well_known.owner; name } = Well_known.locate_method method_ in
   let trait = Well_known.make_path owner in
   let field_cost metric (field : field_info) =
     expression writer
@@ -284,7 +284,6 @@ let make_cost_clauses writer (method_ : Well_known.method_) fields : Syntax.clau
            metric;
            trait;
            method_ = name;
-           receiver;
            self_type = clone_type_expression writer field.type_;
          })
   in

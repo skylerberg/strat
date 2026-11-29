@@ -54,12 +54,12 @@ let cover_path (path : Syntax.path) = cover_names (path.modules @ [ path.last ])
 let extract_signature_name (signature : Syntax.signature) =
   match signature.name with Plain_name name | Member_name (_, name) -> name
 
-let classify_receiver (parameters : Syntax.parameter list) : Path.receiver =
+let classify_receiver (parameters : Syntax.parameter list) : Language.Mode.t option =
   match parameters with
-  | { kind = Self_parameter None; _ } :: _ -> Instance Read
-  | { kind = Self_parameter (Some Mut); _ } :: _ -> Instance Mut
-  | { kind = Self_parameter (Some Own); _ } :: _ -> Instance Own
-  | _ -> Static
+  | { kind = Self_parameter None; _ } :: _ -> Some Read
+  | { kind = Self_parameter (Some Mut); _ } :: _ -> Some Mut
+  | { kind = Self_parameter (Some Own); _ } :: _ -> Some Own
+  | _ -> None
 
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
 
@@ -267,31 +267,6 @@ let lookup_member lookups ~(from : Path.module_) member =
       if Scope.is_visible ~from declaration.key.module_ declaration.visibility then Visible member
       else Hidden (member, declaration.visibility)
   | None -> Absent
-
-let list_member_lookups lookups ~(from : Path.module_) owner name =
-  List.fold_left
-    (fun members (key : key) ->
-      if
-        List.exists
-          (function
-            | Visible member | Hidden (member, _) -> Path.equal member key.path | Absent -> false)
-          members
-      then members
-      else
-        let declaration = lookups.read_declaration key in
-        members
-        @ [
-            (if Scope.is_visible ~from declaration.key.module_ declaration.visibility then
-               Visible key.path
-             else Hidden (key.path, declaration.visibility));
-          ])
-    [] (lookups.list_members owner name)
-
-let choose_member members (member : Path.t) =
-  Option.value ~default:Absent
-    (List.find_opt
-       (function Visible path | Hidden (path, _) -> Path.equal path member | Absent -> false)
-       members)
 
 let map_visible convert = function
   | Visible visible -> Visible (convert visible)

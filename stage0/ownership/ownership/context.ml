@@ -65,8 +65,7 @@ let list_callee_signatures context (callee : Mir.callee) : Types.signature list 
   in
   match callee.target with
   | Function { path; _ } -> list_signatures path
-  | Trait_method { trait; name; receiver; _ } ->
-      list_signatures (Method { owner = trait.trait; name; receiver })
+  | Trait_method { trait; name; _ } -> list_signatures (Method { owner = trait.trait; name })
   | Capability_method { capability; name } ->
       list_signatures (Path.make_capability_method capability name)
   | Intrinsic _ | Indirect _ -> []

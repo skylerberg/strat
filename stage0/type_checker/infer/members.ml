@@ -1,37 +1,17 @@
 let lookup_member (state : State.state) member =
   Resolve.Names.lookup_member state.lookups.names ~from:state.key.module_ member
 
-let lookup_method state owner name receiver : Path.t Resolve.Names.lookup =
-  lookup_member state (Method { owner; name; receiver })
-
-let list_member_lookups (state : State.state) owner name =
-  Resolve.Names.list_member_lookups state.lookups.names ~from:state.key.module_ owner name
-
-let list_methods owner name : Path.t list =
-  List.map
-    (fun receiver : Path.t -> Method { owner; name; receiver })
-    [ Path.Static; Instance Read; Instance Mut; Instance Own ]
-
-let list_method_lookups state owner name =
-  List.map
-    (Resolve.Names.choose_member (list_member_lookups state owner name))
-    (list_methods owner name)
+let lookup_method state owner name : Path.t Resolve.Names.lookup =
+  lookup_member state (Method { owner; name })
 
 let has_visible_method state owner name =
-  match Resolve.Names.choose_visible (list_method_lookups state owner name) with
-  | Visible _ -> true
-  | Hidden _ | Absent -> false
+  match lookup_method state owner name with Visible _ -> true | Hidden _ | Absent -> false
 
 let make_hidden_error state at (hidden, visibility) =
   State.make_error_type state (Hidden_member { at; hidden; visibility })
 
-let list_trait_methods (lookups : Lookups.t) trait name =
-  match Interface.Definition.find_trait_interface lookups.interface trait with
-  | Some interface ->
-      List.filter
-        (fun (method_ : Types.trait_method) -> method_.method_name = name)
-        interface.methods
-  | None -> []
+let find_trait_method (lookups : Lookups.t) trait name =
+  Interface.Definition.find_trait_method lookups.interface trait ~name
 
 let find_fields (lookups : Lookups.t) path arguments =
   Option.bind (Interface.Definition.find_type_interface lookups.interface path) (fun interface ->

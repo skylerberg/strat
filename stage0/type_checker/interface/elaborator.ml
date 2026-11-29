@@ -838,14 +838,11 @@ let list_requirements_first lookups (requires : Path.t list) =
   in
   List.concat_map visit requires
 
-let restates_required_method (lookups : Lookups.elaboration) trait name receiver =
+let restates_required_method (lookups : Lookups.elaboration) trait name =
   List.exists
     (fun required ->
       List.exists
-        (fun (member : Resolve.Names.key) ->
-          match member.path with
-          | Method { receiver = declared; _ } -> declared = receiver
-          | _ -> false)
+        (fun (member : Resolve.Names.key) -> match member.path with Method _ -> true | _ -> false)
         (lookups.names.list_members required name))
     (list_requirements_first lookups (list_required_traits lookups trait))
 
@@ -921,12 +918,7 @@ let rec find_bounded_type context (written : Syntax.expression) =
   | Parenthesized inner -> find_bounded_type context inner
   | _ -> None
 
-type bound_method = {
-  self_type : Types.ty;
-  trait : Types.trait_reference;
-  name : string;
-  receiver : Path.receiver;
-}
+type bound_method = { self_type : Types.ty; trait : Types.trait_reference; name : string }
 
 let list_bound_methods context (self_type : Types.ty) name =
   List.fold_left
@@ -934,14 +926,13 @@ let list_bound_methods context (self_type : Types.ty) name =
       List.fold_left
         (fun methods (member : Resolve.Names.key) ->
           match member.path with
-          | Method { receiver; _ }
+          | Method _
             when (not
                     (List.exists
-                       (fun (known : bound_method) ->
-                         Path.equal known.trait.trait trait.trait && known.receiver = receiver)
+                       (fun (known : bound_method) -> Path.equal known.trait.trait trait.trait)
                        methods))
-                 && not (restates_required_method context.lookups trait.trait name receiver) ->
-              methods @ [ { self_type; trait = { trait with associated = [] }; name; receiver } ]
+                 && not (restates_required_method context.lookups trait.trait name) ->
+              methods @ [ { self_type; trait = { trait with associated = [] }; name } ]
           | _ -> methods)
         methods
         (context.lookups.names.list_members trait.trait name))
@@ -950,15 +941,8 @@ let list_bound_methods context (self_type : Types.ty) name =
        (list_bound_closure context.lookups ~self:self_type)
        (list_direct_bounds context self_type))
 
-let find_operand_method (overloads : bound_method list) =
-  match overloads with
-  | [ only ] -> Some only
-  | several -> (
-      match
-        List.filter (fun (method_ : bound_method) -> method_.receiver = Instance Read) several
-      with
-      | [ read_only ] -> Some read_only
-      | _ -> None)
+let find_operand_method (methods : bound_method list) =
+  match methods with [ only ] -> Some only | _ -> None
 
 let report_time_of_parameters_that_run_forever context ~(parameters : Types.parameter_info list)
     (clauses : Syntax.clause list) =
@@ -1367,10 +1351,20 @@ let list_methods (lookups : Lookups.elaboration) key =
   List.filter_map
     (fun (member : Resolve.Names.key) ->
       match (member.path, lookups.names.read_definition member) with
-      | Method { name; receiver; _ }, { kind = Function _; _ } ->
-          Some { Types.method_name = name; method_receiver = receiver; provided = true }
-      | Method { name; receiver; _ }, { kind = Method_declaration _; _ } ->
-          Some { Types.method_name = name; method_receiver = receiver; provided = false }
+      | Method { name; _ }, { kind = Function { signature; _ }; _ } ->
+          Some
+            {
+              Types.method_name = name;
+              method_receiver = Resolve.Names.classify_receiver signature.parameters;
+              provided = true;
+            }
+      | Method { name; _ }, { kind = Method_declaration signature; _ } ->
+          Some
+            {
+              Types.method_name = name;
+              method_receiver = Resolve.Names.classify_receiver signature.parameters;
+              provided = false;
+            }
       | _ -> None)
     (lookups.names.list_contained key)
 
@@ -1382,8 +1376,7 @@ let split_restated_methods (lookups : Lookups.elaboration) (requires : Types.tra
         match lookups.names.find_key trait with
         | Some key ->
             List.map
-              (fun (method_ : Types.trait_method) ->
-                ((method_.method_name, method_.method_receiver), trait))
+              (fun (method_ : Types.trait_method) -> (method_.method_name, trait))
               (list_methods lookups key)
         | None -> [])
       (list_requirements_first lookups
@@ -1391,14 +1384,8 @@ let split_restated_methods (lookups : Lookups.elaboration) (requires : Types.tra
   in
   List.partition_map
     (fun (method_ : Types.trait_method) ->
-      match List.assoc_opt (method_.method_name, method_.method_receiver) inherited with
-      | Some declared_by ->
-          Either.Right
-            {
-              Types.restated_name = method_.method_name;
-              restated_receiver = method_.method_receiver;
-              declared_by;
-            }
+      match List.assoc_opt method_.method_name inherited with
+      | Some declared_by -> Either.Right { Types.restated_name = method_.method_name; declared_by }
       | None -> Either.Left method_)
     members
 
@@ -1461,10 +1448,7 @@ let make_container_interface lookups (key : Resolve.Names.key) (header : Environ
             impl_uses;
             capability_sets;
             impl_methods =
-              List.map
-                (fun (method_ : Types.trait_method) ->
-                  (method_.method_name, method_.method_receiver))
-                methods;
+              List.map (fun (method_ : Types.trait_method) -> method_.method_name) methods;
           }
   in
   {

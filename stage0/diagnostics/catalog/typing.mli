@@ -242,12 +242,7 @@ type t =
     }
   | Restated_default of { at : Source.origin; name : string; declared_by : Path.t }
   | Restated_body of { at : Source.origin; name : string; declared_by : Path.t }
-  | Redeclared_method of {
-      at : Source.origin;
-      declared_by : Path.t;
-      name : string;
-      receiver : Path.receiver;
-    }
+  | Redeclared_method of { at : Source.origin; declared_by : Path.t; name : string }
   | Restated_signature of {
       at : Source.origin;
       name : string;

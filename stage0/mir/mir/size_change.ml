@@ -293,13 +293,12 @@ let list_declared_types (signature : Types.signature) =
 
 let find_trait_declaration (interface : Interface.Lookups.t) (method_ : Path.t) =
   match method_ with
-  | Method { owner = Impl { trait = { path = trait; _ }; _ }; name; _ }
-  | Method { owner = Top _ as trait; name; _ } -> (
+  | Method { owner = Impl { trait = { path = trait; _ }; _ }; name }
+  | Method { owner = Top _ as trait; name } -> (
       match Interface.Definition.find_trait_interface interface trait with
       | Some trait_interface ->
           Option.map
-            (fun (declared : Types.trait_method) ->
-              (trait, Path.Method { owner = trait; name; receiver = declared.method_receiver }))
+            (fun (_ : Types.trait_method) -> (trait, Path.Method { owner = trait; name }))
             (List.find_opt
                (fun (declared : Types.trait_method) -> declared.method_name = name)
                trait_interface.methods)
@@ -407,10 +406,7 @@ let find_value_maker_with ~allow_projections (lookups : Call_edges.lookups)
     (generics : Types.generic list) parameter =
   let interface = lookups.interface in
   let makes_values trait (declared : Types.trait_method) =
-    let declaration =
-      Path.Method
-        { owner = trait; name = declared.method_name; receiver = declared.method_receiver }
-    in
+    let declaration = Path.Method { owner = trait; name = declared.method_name } in
     let self = Types.make_self_parameter trait in
     match Interface.Impls.read_signature interface declaration with
     | None -> Some declaration
@@ -558,10 +554,10 @@ let record_dictionary walk ~origin signature arguments (dictionary : Call_edges.
 let find_signature_callee interface instance (callee : _ Core.target)
     (resolution : Call_edges.resolution) =
   match callee with
-  | Trait_method { trait; name; receiver; self_type; evidence; _ } -> (
+  | Trait_method { trait; name; self_type; evidence; _ } -> (
       match Interface.Impls.resolve_evidence interface instance ~self_type ~trait evidence with
       | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } ->
-          Some (Path.Method { owner = impl; name; receiver })
+          Some (Path.Method { owner = impl; name })
       | Bound -> resolution.callee)
   | Function _ | Capability_method _ | Intrinsic _ | Indirect _ -> resolution.callee
 
