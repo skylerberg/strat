@@ -5239,11 +5239,11 @@ From the tightest binding to the loosest:
 - **The exit status** is 0 when the code has no error, 1 when it has one,
   and 2 when the command could not run.
 - **The commands share a background process** that keeps the project's
-  checked state in memory, so a command after a small edit is fast. If a
-  command reports that the database "is open in another process", the
-  `truss` executable was rebuilt while the old process ran. It exits within
-  a minute, or at once with `truss stop`. `--no-server`, or
-  `TRUSS_NO_SERVER=1`, runs a command in its own process.
+  checked state in memory, so a command after a small edit is fast.
+  `--no-server`, or `TRUSS_NO_SERVER=1`, runs a command in its own process,
+  which holds the project's database until it ends. If a command reports
+  that the database "is open in another process", a command run with
+  `--no-server` still holds it; it releases the database when it ends.
 - **A project's checked state is `.truss/database.sqlite`** in its root.
   It holds the proofs and the passing tests, so a new checkout of the
   project, such as a git worktree, proves and tests everything once. Copy
