@@ -195,12 +195,75 @@ and check_owned state env (value : Syntax.expression) expected =
   Conversions.coerce state env value ~actual ~expected;
   Modes.note_owned_value state env value
 
+and is_deferred_element (written : Syntax.expression) =
+  match written.kind with
+  | If _ | Match _ | Block _ | Lambda _ -> true
+  | Parenthesized inner | Mode (_, inner) -> is_deferred_element inner
+  | _ -> false
+
+and could_match_viewable state ~viewed actual =
+  match (State.normalize state viewed, State.normalize state actual) with
+  | _, (Types.Never | Types.Hole | Types.Error _) -> true
+  | _, Types.Variable index -> Option.is_none (Unify.find_domain state.unifier index)
+  | expected, actual -> (
+      let actual =
+        match Types.find_viewed actual with
+        | Some inner -> inner
+        | None -> Option.value (Types.find_list_of_array actual) ~default:actual
+      in
+      match (expected, actual) with
+      | ( Types.Named { path = expected_path; arguments = expected_arguments },
+          Types.Named { path = actual_path; arguments = actual_arguments } )
+        when Path.equal expected_path actual_path
+             && List.length expected_arguments = List.length actual_arguments ->
+          List.for_all2
+            (fun left right ->
+              match (left, right) with
+              | Types.Type left, Types.Type right -> could_match_viewable state ~viewed:left right
+              | Types.Value _, Types.Value _ -> true
+              | _ -> false)
+            expected_arguments actual_arguments
+      | _ -> Types.equal (Types.erase_views expected) (Types.erase_views actual))
+
+and check_owned_elements state env (values : Syntax.expression list) expected =
+  match Conversions.read_expected_head state expected with
+  | Types.Variable undecided when values <> [] ->
+      let deferred, direct = List.partition is_deferred_element values in
+      let checked = List.map (fun item -> (item, Hooks.check_expression state env item)) direct in
+      let find_view_candidate (item, actual) =
+        let actual = State.normalize state actual in
+        if Types.is_view actual then Some actual
+        else Modes.find_view_of_borrowed_place state env item ~actual
+      in
+      (match List.find_map find_view_candidate checked with
+      | Some view
+        when Modes.view_satisfies_goals state undecided view
+             && List.for_all
+                  (fun (_, actual) ->
+                    could_match_viewable state ~viewed:(Types.strip_view view) actual)
+                  checked ->
+          ignore (State.unify state expected view)
+      | _ -> ());
+      List.iter
+        (fun (item, actual) ->
+          Modes.infer_view_of_borrowed_place state env item ~actual ~expected;
+          Conversions.coerce state env item ~actual ~expected;
+          Modes.note_owned_value state env item)
+        checked;
+      List.iter (fun item -> check_owned state env item expected) deferred
+  | _ -> List.iter (fun item -> check_owned state env item expected) values
+
 and check_list_literal state env ?expected (value : Syntax.expression) items =
-  let check_items element = List.iter (fun item -> check_owned state env item element) items in
+  let check_items element = check_owned_elements state env items element in
   let from_elements =
     Types.make_trait_reference ~arguments:[] (Well_known.make_path From_elements)
   in
-  match Option.map (Conversions.read_expected_head state) expected with
+  let expected =
+    Option.map
+      (fun expected -> Types.strip_view (Conversions.read_expected_head state expected))
+      expected
+  in
+  match expected with
   | Some (Types.Named { path; arguments = [ Types.Type element ] } as collection)
     when Well_known.is List path || Well_known.is Sequence path || Well_known.is Finite_set path ->
       check_items element;
@@ -216,6 +279,10 @@ and check_list_literal state env ?expected (value : Syntax.expression) items =
       check_items element;
       array
   | Some collection when takes_literal state collection from_elements ->
+      let collection =
+        if Option.is_some (State.find_evidence state collection from_elements) then collection
+        else Types.erase_views collection
+      in
       let element =
         Solver.resolve_associated_type state collection from_elements From_elements_element
           ~at:(Written value.id)
@@ -231,14 +298,26 @@ and check_list_literal state env ?expected (value : Syntax.expression) items =
 
 and check_map_literal state env ?expected (value : Syntax.expression) entries =
   let check_entries key value_type =
-    List.iter
-      (fun (entry_key, entry_value) ->
-        check_owned state env entry_key key;
-        check_owned state env entry_value value_type)
-      entries
+    match
+      (Conversions.read_expected_head state key, Conversions.read_expected_head state value_type)
+    with
+    | Types.Variable _, _ | _, Types.Variable _ ->
+        check_owned_elements state env (List.map fst entries) key;
+        check_owned_elements state env (List.map snd entries) value_type
+    | _ ->
+        List.iter
+          (fun (entry_key, entry_value) ->
+            check_owned state env entry_key key;
+            check_owned state env entry_value value_type)
+          entries
   in
   let from_entries = Types.make_trait_reference ~arguments:[] (Well_known.make_path From_entries) in
-  match Option.map (Conversions.read_expected_head state) expected with
+  let expected =
+    Option.map
+      (fun expected -> Types.strip_view (Conversions.read_expected_head state expected))
+      expected
+  in
+  match expected with
   | Some (Types.Named { path; arguments = [ Types.Type key; Types.Type value_type ] } as map)
     when Well_known.is Finite_map path ->
       check_entries key value_type;

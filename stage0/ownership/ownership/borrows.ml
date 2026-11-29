@@ -22,6 +22,7 @@ type here = {
   views : Dataflow.held_views;
   loans : Actions.loan list;
   is_live_after : Core.local -> bool;
+  is_temporary_live_after : Mir.local -> bool;
   origin : Core.origin;
 }
 
@@ -76,6 +77,8 @@ let check_body context (actions : Actions.t) moves =
     match Context.Local_table.find_opt mir_local core with
     | Some local -> is_live_after block index local
     | None -> false
+  and is_temporary_live_after ({ block; index } : Actions.position) local =
+    is_live_after block index local
   in
   let resolve = Dataflow.resolve context in
   let list_viewed_places here views =
@@ -94,6 +97,7 @@ let check_body context (actions : Actions.t) moves =
                     views;
                     loans = List.concat_map (fun (_, loans) -> List.rev loans) loans;
                     is_live_after = is_live_after position;
+                    is_temporary_live_after = is_temporary_live_after position;
                     origin = step.origin;
                   }
                   step)
@@ -147,7 +151,8 @@ let check_body context (actions : Actions.t) moves =
               match holder with
               | Local local when not (outlives_function context { root = holder; steps = [] }) ->
                   here.is_live_after local
-              | Local _ | Temporary _ | Constant _ | Environment -> true
+              | Temporary _ -> false
+              | Local _ | Constant _ | Environment -> true
             in
             if
               in_use
@@ -234,7 +239,8 @@ let check_body context (actions : Actions.t) moves =
                   | Local local ->
                       here.is_live_after local
                       && not (outlives_function context { root = holder; steps = [] })
-                  | Temporary _ | Constant _ | Environment -> false)
+                  | Temporary local -> here.is_temporary_live_after local
+                  | Constant _ | Environment -> false)
                 && List.exists (is_borrow_of_root dropped.owner) viewed
               in
               match List.find_opt views_owner here.views with

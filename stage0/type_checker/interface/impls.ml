@@ -1067,6 +1067,32 @@ let is_plain = has_property Plain
 let is_view = has_property View
 let holds_function = has_property Holds_function
 
+let rec holds_array ?(containing = []) lookups (type_ : Types.ty) =
+  match type_ with
+  | Named _ when List.exists (Types.equal type_) containing -> false
+  | Named { path; arguments } -> (
+      Types.is_builtin Array type_
+      ||
+      match Definition.find_type_interface lookups path with
+      | Some interface ->
+          let holds_array_in fields =
+            List.exists
+              (fun (field : Types.field) ->
+                holds_array ~containing:(type_ :: containing) lookups field.field_type)
+              fields
+          in
+          Option.fold ~none:false ~some:holds_array_in
+            (Types.instantiate_fields interface arguments)
+          || List.exists
+               (fun (variant : Types.variant) ->
+                 Option.fold ~none:false ~some:holds_array_in variant.fields)
+               (Option.value ~default:[] (Types.instantiate_variants interface arguments))
+      | None -> false)
+  | Parameter _ | Projection _ -> true
+  | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
+
+let holds_array lookups type_ = holds_array lookups type_
+
 let binding_may_alias lookups ~list_bounds (mode : Language.Mode.t) type_ =
   match mode with
   | Mut -> true

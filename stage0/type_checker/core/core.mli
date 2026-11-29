@@ -47,8 +47,10 @@ and call = {
   arguments : argument list;
   evaluation_order : int list;
   lends : Language.Mode.t option;
+  lending_arguments : lending_argument list;
 }
 
+and lending_argument = { position : int; extends_value : bool }
 and argument = { mode : Language.Mode.t; value : operand }
 and operand = Place of place | Value of expression
 

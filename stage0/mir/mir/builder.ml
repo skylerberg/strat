@@ -117,18 +117,34 @@ let rec list_extended_temporaries (value : Core.operand) =
   | Place base -> list_extended_by_base base
   | Value value -> list_extended_by value
 
+and list_extended_by_block (body : Core.block) =
+  Option.fold ~none:[] ~some:list_extended_by body.value
+
 and list_extended_by (value : Core.expression) =
   match value.kind with
   | Use base -> list_extended_by_base base
   | Construct { fields; _ } ->
       List.concat_map (fun (_, field) -> list_extended_temporaries field) fields
-  | Record_update { updates; _ } ->
-      List.concat_map (fun (_, update) -> list_extended_by update) updates
+  | Record_update { base; updates } ->
+      list_extended_by base @ List.concat_map (fun (_, update) -> list_extended_by update) updates
   | Collection_literal { elements; construction = Array } ->
       List.concat_map list_extended_by elements
   | Convert { conversion = To_view; value = { kind = Use viewed; _ } } ->
       list_extended_by_base viewed
   | Convert { conversion = To_view; value = viewed } -> viewed.id :: list_extended_by viewed
+  | If { then_; else_; _ } ->
+      list_extended_by_block then_ @ Option.fold ~none:[] ~some:list_extended_by_block else_
+  | Match { arms; _ } ->
+      List.concat_map (fun (arm : Core.arm) -> list_extended_by_block arm.body) arms
+  | Block body | Provide { body; _ } -> list_extended_by_block body
+  | Call called ->
+      List.concat_map
+        (fun ({ position; extends_value } : Core.lending_argument) ->
+          match List.nth called.arguments position with
+          | { value = Value expression; _ } when extends_value ->
+              expression.id :: list_extended_by expression
+          | { value; _ } -> list_extended_temporaries value)
+        called.lending_arguments
   | _ -> []
 
 and list_extended_by_base (base : Core.place) =
@@ -136,6 +152,13 @@ and list_extended_by_base (base : Core.place) =
   | Temporary written -> written.id :: list_extended_by written
   | Field { base; _ } | Element { base; _ } | Range { base; _ } -> list_extended_by_base base
   | Local _ | Constant _ | Lent _ -> []
+
+let rec binds_var (pattern : Core.pattern) =
+  match pattern.kind with
+  | Bind { is_var; _ } -> is_var
+  | Variant { fields; _ } | Record fields -> List.exists (fun (_, inner) -> binds_var inner) fields
+  | Alternatives alternatives -> List.exists binds_var alternatives
+  | Wildcard | Literal _ | Range _ | Equal_to _ -> false
 
 let list_names (written : Core.expression) =
   let names = ref [] in
@@ -281,85 +304,106 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Tree.o
         let* value = lower_expression builder converted in
         hold (Convert { conversion; value; converts_function_expression = false })
     | If { condition = tested; then_; else_ } ->
-        let scope = Emitter.make_block_scope () in
-        let* condition = lower_condition builder scope tested in
-        let result = allocate_value_local ?final_return builder node in
-        let lower_branch run (body : Core.block option) =
-          Emitter.build_block builder (fun () ->
-              run (fun () ->
-                  match
-                    (Option.map (lower_branch ?final_return builder ~enclosing:origin) body, result)
-                  with
-                  | Some (Some value), Some local ->
-                      Emitter.assign builder (Emitter.make_local_place local) (Operand value) origin;
-                      Some
-                        (Tree.Use
-                           { place = Emitter.make_local_place local; type_ = node.type_; origin })
-                  | Some None, _ -> None
-                  | (Some (Some _) | None), _ -> Some Emitter.unit_value))
+        let lower () =
+          let scope = Emitter.make_block_scope () in
+          let* condition = lower_condition builder scope tested in
+          let result = allocate_value_local ?final_return builder node in
+          let lower_branch run (body : Core.block option) =
+            Emitter.build_block builder (fun () ->
+                run (fun () ->
+                    match
+                      ( Option.map (lower_branch ?final_return builder ~enclosing:origin) body,
+                        result )
+                    with
+                    | Some (Some value), Some local ->
+                        Emitter.assign builder (Emitter.make_local_place local) (Operand value)
+                          origin;
+                        Some
+                          (Tree.Use
+                             { place = Emitter.make_local_place local; type_ = node.type_; origin })
+                    | Some None, _ -> None
+                    | (Some (Some _) | None), _ -> Some Emitter.unit_value))
+          in
+          let then_ =
+            lower_branch (Emitter.run_in_guarded_block builder scope tested.origin) (Some then_)
+          in
+          let else_ =
+            lower_branch
+              (fun lower ->
+                emit_statements builder (Emitter.list_scope_ends scope tested.origin);
+                Emitter.run_in_scope builder origin lower)
+              else_
+          in
+          lower_choice builder node [ then_; else_ ] (Tree.Conditional { condition; then_; else_ })
         in
-        let then_ =
-          lower_branch (Emitter.run_in_guarded_block builder scope tested.origin) (Some then_)
-        in
-        let else_ =
-          lower_branch
-            (fun lower ->
-              emit_statements builder (Emitter.list_scope_ends scope tested.origin);
-              Emitter.run_in_scope builder origin lower)
-            else_
-        in
-        lower_choice builder node [ then_; else_ ] (Tree.Conditional { condition; then_; else_ })
-    | Match { scrutinees; arms } -> match_ ?final_return builder node scrutinees arms
+        if Option.is_some final_return then lower ()
+        else Emitter.run_extending_to_current_scope builder (list_extended_by node) lower
+    | Match { scrutinees; arms } ->
+        if Option.is_some final_return then match_ ?final_return builder node scrutinees arms
+        else
+          Emitter.run_extending_to_current_scope builder (list_extended_by node) (fun () ->
+              match_ builder node scrutinees arms)
     | Block inner ->
-        Emitter.run_in_value_scope builder origin (fun () ->
-            lower_branch ?final_return builder inner ~enclosing:origin)
+        let lower () =
+          Emitter.run_in_value_scope builder origin (fun () ->
+              lower_branch ?final_return builder inner ~enclosing:origin)
+        in
+        if Option.is_some final_return then lower ()
+        else Emitter.run_extending_to_current_scope builder (list_extended_by node) lower
     | Provide { implementations; body } ->
-        let* provided =
-          In_order.run builder
-            (In_order.all
-               (List.map
-                  (fun (implementation : Core.implementation) ->
-                    In_order.map
-                      (fun value ->
-                        {
-                          Tree.mode = implementation.mode;
-                          value;
-                          type_ = implementation.type_;
-                          provides = implementation.provides;
-                          origin = implementation.origin;
-                        })
-                      (In_order.evaluate_operand builder
-                         (fun () -> lower_operand builder implementation.mode implementation.value)
-                         implementation.type_ implementation.origin))
-                  implementations))
-        in
-        let block =
-          Emitter.build_block builder (fun () ->
-              Emitter.run_in_value_scope builder origin (fun () ->
-                  List.iter
-                    (fun (provided : Tree.provided) ->
-                      match provided.value with
-                      | Borrow _ ->
-                          ignore
-                            (Emitter.start_loan builder provided.value
-                               (if provided.mode = Mut then Mut else Read)
-                               Provide_body provided.origin)
-                      | _ -> ())
-                    provided;
-                  lower_block builder body))
-        in
-        let held =
-          Emitter.hold_in_temporary builder node.type_ origin (fun target ->
-              Emitter.emit builder
-                (Provide
-                   { target; provided; can_use_tasks = Core_walk.can_use_tasks body; body = block })
-                origin)
-        in
-        if Option.is_none block.value then begin
-          Emitter.mark_unreachable builder;
-          None
-        end
-        else held
+        Emitter.run_extending_to_current_scope builder (list_extended_by node) (fun () ->
+            let* provided =
+              In_order.run builder
+                (In_order.all
+                   (List.map
+                      (fun (implementation : Core.implementation) ->
+                        In_order.map
+                          (fun value ->
+                            {
+                              Tree.mode = implementation.mode;
+                              value;
+                              type_ = implementation.type_;
+                              provides = implementation.provides;
+                              origin = implementation.origin;
+                            })
+                          (In_order.evaluate_operand builder
+                             (fun () ->
+                               lower_operand builder implementation.mode implementation.value)
+                             implementation.type_ implementation.origin))
+                      implementations))
+            in
+            let block =
+              Emitter.build_block builder (fun () ->
+                  Emitter.run_in_value_scope builder origin (fun () ->
+                      List.iter
+                        (fun (provided : Tree.provided) ->
+                          match provided.value with
+                          | Borrow _ ->
+                              ignore
+                                (Emitter.start_loan builder provided.value
+                                   (if provided.mode = Mut then Mut else Read)
+                                   Provide_body provided.origin)
+                          | _ -> ())
+                        provided;
+                      lower_block builder body))
+            in
+            let held =
+              Emitter.hold_in_temporary builder node.type_ origin (fun target ->
+                  Emitter.emit builder
+                    (Provide
+                       {
+                         target;
+                         provided;
+                         can_use_tasks = Core_walk.can_use_tasks body;
+                         body = block;
+                       })
+                    origin)
+            in
+            if Option.is_none block.value then begin
+              Emitter.mark_unreachable builder;
+              None
+            end
+            else held)
     | Return returned ->
         (match returned with
         | None -> Emitter.return_ builder None origin
@@ -511,7 +555,12 @@ and lower_operand builder (mode : Language.Mode.t) (passed : Core.operand) =
   | Place written ->
       let* passed = lower_place builder written in
       Some (make_borrow written passed mode)
-  | Value value -> lower_expression builder value
+  | Value value ->
+      let* operand = lower_expression builder value in
+      Some
+        (if mode = Read then
+           Emitter.extend_operand builder ~node:value.id operand value.type_ value.origin
+         else operand)
 
 and make_borrow (written : Core.place) (place : Tree.place) mode =
   Borrow
@@ -1090,8 +1139,10 @@ and lower_statement builder (node : Core.statement) =
       match node.kind with
       | Let { pattern; value; else_ } -> (
           let scrutinee =
-            Emitter.run_extending builder (list_extended_temporaries value) (fun () ->
-                lower_scrutinee builder value)
+            if binds_var pattern then lower_scrutinee builder value
+            else
+              Emitter.run_extending_to_binding_scope builder (list_extended_temporaries value)
+                (fun () -> lower_scrutinee builder value)
           in
           match (scrutinee, else_) with
           | None, _ -> ()

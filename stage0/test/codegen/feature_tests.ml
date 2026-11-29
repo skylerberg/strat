@@ -97,4 +97,89 @@ let () =
         \  }\n\
         \  assert items.length() == 3\n\
          }\n"
+        "test 0 passed\ntest 1 passed\ntest 2 passed\n");
+  Codegen_support.test "extended view temporaries in branches, literals, and calls run cleanly"
+    (fun () ->
+      Codegen_support.expect_output
+        "fn report(message: String) -> UInt64 {\n\
+        \  message.length()\n\
+         }\n\n\
+         fn take_list(items: List[String]) -> UInt64 {\n\
+        \  var total: UInt64 = 0\n\
+        \  for item in items {\n\
+        \    total += item.length()\n\
+        \  }\n\
+        \  total\n\
+         }\n\n\
+         fn take_option(value: Option[String]) -> UInt64 {\n\
+        \  match value {\n\
+        \    Some(text) => text.length()\n\
+        \    None => 0\n\
+        \  }\n\
+         }\n\n\
+         fn make_padded(text: String) -> String {\n\
+        \  \"  ${text}  \"\n\
+         }\n\n\
+         fn strip_spaces(text: String) -> view String {\n\
+        \  text.trim()\n\
+         }\n\n\
+         fn make_numbers() -> List[Int64] {\n\
+        \  [10, 20, 30]\n\
+         }\n\n\
+         fn choose_message(ok: Bool, early: Bool, comment: String) -> UInt64 {\n\
+        \  let message: view String = if ok { comment } else { \"${comment}!\" }\n\
+        \  if early {\n\
+        \    return message.length() + 100\n\
+        \  }\n\
+        \  message.length()\n\
+         }\n\n\
+         test \"conditional branch-tail temporaries in call arguments and annotated let\" {\n\
+        \  let base = \"hello\".copy()\n\
+        \  assert report(if true { base } else { \"${base}!\" }) == 5\n\
+        \  assert report(if false { base } else { \"${base}!\" }) == 6\n\
+        \  assert report(match true {\n\
+        \    true => base\n\
+        \    false => \"${base}!!\"\n\
+        \  }) == 5\n\
+        \  assert report(match false {\n\
+        \    true => base\n\
+        \    false => \"${base}!!\"\n\
+        \  }) == 7\n\
+        \  assert choose_message(true, false, base) == 5\n\
+        \  assert choose_message(false, false, base) == 6\n\
+        \  assert choose_message(true, true, base) == 105\n\
+        \  assert choose_message(false, true, base) == 106\n\
+        \  var sum: UInt64 = 0\n\
+        \  for i in 0..4 {\n\
+        \    let msg: view String = if i % 2 == 0 { base } else { \"${base}-${i}\" }\n\
+        \    sum += msg.length()\n\
+        \  }\n\
+        \  assert sum == 24\n\
+        \  let other = \"world!\".copy()\n\
+        \  assert take_list(if true { [base] } else { [other] }) == 5\n\
+        \  assert take_list(if false { [base] } else { [other] }) == 6\n\
+        \  assert take_option(if true { Some(base) } else { None }) == 5\n\
+        \  assert take_option(if false { Some(base) } else { None }) == 0\n\
+         }\n\n\
+         test \"order-independent list and map literals with temporary views\" {\n\
+        \  let name = \"alice\".copy()\n\
+        \  let other = \"bob\".copy()\n\
+        \  let first = [name, \"${other}!\"]\n\
+        \  let second = [\"${other}!\", name]\n\
+        \  assert first[0] == \"alice\" && first[1] == \"bob!\"\n\
+        \  assert second[0] == \"bob!\" && second[1] == \"alice\"\n\
+        \  let m1 = [name: \"${other}!\", \"${name}!\": other]\n\
+        \  let m2 = [\"${name}!\": other, name: \"${other}!\"]\n\
+        \  assert m1.length() == 2 && m2.length() == 2\n\
+         }\n\n\
+         test \"let extends temporary receivers and arguments of view-returning calls\" {\n\
+        \  let whole = \"12\".copy()\n\
+        \  let fraction = \"34\".copy()\n\
+        \  let trimmed = make_padded(whole).trim()\n\
+        \  let part = make_numbers().split_at(2).first\n\
+        \  let stripped = strip_spaces(\"  ${whole}${fraction}  \")\n\
+        \  assert trimmed == \"12\"\n\
+        \  assert part.length() == 2 && part[0] == 10 && part[1] == 20\n\
+        \  assert stripped == \"1234\"\n\
+         }\n"
         "test 0 passed\ntest 1 passed\ntest 2 passed\n")

@@ -40,7 +40,7 @@ type context = {
 let is_copyable context type_ =
   Interface.Impls.is_copyable context.lookups.interface ~list_bounds:context.list_bounds type_
 
-let rec decide context (type_ : Types.ty) =
+let decide context (type_ : Types.ty) =
   match Type_table.find_opt context.decided_types type_ with
   | Some decided -> decided
   | None ->
@@ -50,38 +50,13 @@ let rec decide context (type_ : Types.ty) =
           plain = lazy (Interface.Impls.is_plain interface ~list_bounds type_);
           view = lazy (Interface.Impls.is_view interface ~list_bounds type_);
           holds_function = lazy (Interface.Impls.holds_function interface ~list_bounds type_);
-          holds_array = lazy (compute_holds_array context type_);
+          holds_array = lazy (Interface.Impls.holds_array interface type_);
         }
       in
       Type_table.replace context.decided_types type_ decided;
       decided
 
-and holds_array context type_ = Lazy.force (decide context type_).holds_array
-
-and compute_holds_array ?(containing = []) context (type_ : Types.ty) =
-  match type_ with
-  | Named _ when List.exists (Types.equal type_) containing -> false
-  | Named { path; arguments } -> (
-      Types.is_builtin Array type_
-      ||
-      match Interface.Definition.find_type_interface context.lookups.interface path with
-      | Some interface ->
-          let holds_array_in fields =
-            List.exists
-              (fun (field : Types.field) ->
-                compute_holds_array ~containing:(type_ :: containing) context field.field_type)
-              fields
-          in
-          Option.fold ~none:false ~some:holds_array_in
-            (Types.instantiate_fields interface arguments)
-          || List.exists
-               (fun (variant : Types.variant) ->
-                 Option.fold ~none:false ~some:holds_array_in variant.fields)
-               (Option.value ~default:[] (Types.instantiate_variants interface arguments))
-      | None -> false)
-  | Parameter _ | Projection _ -> true
-  | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
-
+let holds_array context type_ = Lazy.force (decide context type_).holds_array
 let is_plain context type_ = Lazy.force (decide context type_).plain
 let is_view context type_ = Lazy.force (decide context type_).view
 let holds_function context type_ = Lazy.force (decide context type_).holds_function

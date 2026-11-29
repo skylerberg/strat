@@ -1001,9 +1001,17 @@ let () =
   Harness.test "an element given after an owned argument decided the type is not moved" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.element_given_after_an_owned_argument
         "ownership.not_owned" ~fixed:("names[0]", "names[0].copy()"));
-  Harness.test "a temporary given after a place decided the type is viewed, and dropped too soon"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.temporary_given_after_a_borrowed_argument
+  Harness.test "a temporary given after a place decided the type is kept by `let`" (fun () ->
+      expect_fine Fixtures.Ownership.temporary_given_after_a_borrowed_argument);
+  Harness.test "a temporary given after a place decided the type is dropped for `var`" (fun () ->
+      expect_one_diagnostic
+        "fn pick[Value](first: own Value, second: own Value) -> Value {\n\
+        \  second\n\
+         }\n\n\
+         fn length_of_the_second(names: List[String]) -> UInt64 {\n\
+        \  var chosen = pick(names[0], second: \"fig\".copy())\n\
+        \  chosen.length()\n\
+         }\n"
         "ownership.views_temporary")
 
 let () =
@@ -1050,10 +1058,8 @@ let () =
       expect_fine Fixtures.Ownership.range_of_a_name_bound_to_a_parameter_returned);
   Harness.test "a `let` keeps a temporary that a record field it constructs views" (fun () ->
       expect_fine (make ^ Fixtures.Ownership.let_of_a_record_viewing_a_temporary));
-  Harness.test "a `let` does not keep a temporary that is a method's receiver" (fun () ->
-      expect_one_diagnostic
-        (make ^ Fixtures.Ownership.let_of_a_view_of_a_temporary_receiver)
-        "ownership.views_temporary");
+  Harness.test "a `let` keeps a temporary that is a method's receiver" (fun () ->
+      expect_fine (make ^ Fixtures.Ownership.let_of_a_view_of_a_temporary_receiver));
   Harness.test "a range of a temporary cannot outlive the `let` that keeps the temporary" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.range_of_a_kept_temporary_outliving_its_block
         "ownership.views_temporary");
@@ -1625,3 +1631,178 @@ let () =
         \    entry = None\n\
         \  }\n\
          }\n")
+
+let () =
+  Harness.test "read-only arguments with view parts inside if, match, and blocks pass ownership"
+    (fun () ->
+      expect_fine
+        "fn take_option(value: Option[String]) -> UInt64 {\n\
+        \  match value {\n\
+        \    Some(text) => text.length()\n\
+        \    None => 0\n\
+        \  }\n\
+         }\n\n\
+         fn take_list(items: List[String]) -> UInt64 {\n\
+        \  items.length()\n\
+         }\n\n\
+         fn f(cond: Bool, a: String, b: String, item: Option[String]) -> UInt64 {\n\
+        \  let first = take_option(if cond { Some(a) } else { None })\n\
+        \  let second = take_option(match item {\n\
+        \    Some(text) => Some(text)\n\
+        \    None => None\n\
+        \  })\n\
+        \  let third = take_option({\n\
+        \    let alias = a\n\
+        \    Some(alias)\n\
+        \  })\n\
+        \  let fourth = take_list(if cond { [a] } else { [b] })\n\
+        \  first + second + third + fourth\n\
+         }\n");
+  Harness.test "branch-tail temporaries converted to views stay alive for calls and annotated let"
+    (fun () ->
+      expect_fine
+        "fn report(message: String) -> UInt64 {\n\
+        \  message.length()\n\
+         }\n\n\
+         fn f(ok: Bool, comment: String, items: List[Int64]) -> UInt64 {\n\
+        \  let a = report(if ok { comment } else { \"${comment}!\" })\n\
+        \  let b = report(match ok {\n\
+        \    true => comment\n\
+        \    false => \"${comment}!\"\n\
+        \  })\n\
+        \  let c = report({\n\
+        \    let n = 1\n\
+        \    \"${comment}${n}\"\n\
+        \  })\n\
+        \  let message: view String = if ok { comment } else { \"${comment}!\" }\n\
+        \  let matched: view String = match ok {\n\
+        \    true => comment\n\
+        \    false => \"${comment}!\"\n\
+        \  }\n\
+        \  let list_view: view List[Int64] = if ok { items } else { [1, 2, 3] }\n\
+        \  a + b + c + message.length() + matched.length() + list_view.length()\n\
+         }\n");
+  Harness.test "a local declared inside a branch still cannot be viewed outside the branch"
+    (fun () ->
+      expect_one_diagnostic
+        "fn f(ok: Bool, comment: String) -> UInt64 {\n\
+        \  let message: view String = if ok {\n\
+        \    comment\n\
+        \  } else {\n\
+        \    let local = \"${comment}!\"\n\
+        \    local.trim()\n\
+        \  }\n\
+        \  message.length()\n\
+         }\n"
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        "fn report(message: String) -> UInt64 {\n\
+        \  message.length()\n\
+         }\n\n\
+         fn f(ok: Bool, comment: String) -> UInt64 {\n\
+        \  report(if ok {\n\
+        \    comment\n\
+        \  } else {\n\
+        \    let local = \"${comment}!\"\n\
+        \    local\n\
+        \  })\n\
+         }\n"
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        "fn report(message: String) -> UInt64 {\n\
+        \  message.length()\n\
+         }\n\n\
+         fn f(ok: Bool, comment: String) -> UInt64 {\n\
+        \  report(if ok {\n\
+        \    comment\n\
+        \  } else {\n\
+        \    let inner = \"${comment}!\".trim()\n\
+        \    inner\n\
+        \  })\n\
+         }\n"
+        "ownership.views_temporary";
+      expect_one_diagnostic
+        "fn f(ok: Bool, comment: view String) -> view String {\n\
+        \  if ok { comment } else { \"${comment}!\" }\n\
+         }\n"
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        "fn f(ok: Bool, comment: String) -> UInt64 {\n\
+        \  var message: view String = if ok { comment } else { \"${comment}!\" }\n\
+        \  message.length()\n\
+         }\n"
+        "ownership.views_temporary");
+  Harness.test "list and map literals extend temporary elements in either order for let" (fun () ->
+      expect_fine
+        "fn f(name: String, other: String) -> UInt64 {\n\
+        \  let first = [name, \"${other}!\"]\n\
+        \  let second = [\"${other}!\", name]\n\
+        \  let first_map = [name: \"${other}!\", \"${name}!\": other]\n\
+        \  let second_map = [\"${name}!\": other, name: \"${other}!\"]\n\
+        \  first.length() + second.length() + first_map.length() + second_map.length()\n\
+         }\n";
+      expect_one_diagnostic
+        "fn f(name: String, other: String) -> UInt64 {\n\
+        \  var held: view String = name\n\
+        \  {\n\
+        \    let xs = [\"${other}!\", name]\n\
+        \    held = xs[0]\n\
+        \  }\n\
+        \  held.length()\n\
+         }\n"
+        "ownership.views_temporary");
+  Harness.test "let extends temporary receivers and arguments of view-returning calls" (fun () ->
+      expect_fine
+        "fn make_text(text: String) -> String {\n\
+        \  \"  ${text}  \"\n\
+         }\n\n\
+         fn strip_leading_zeros(text: String) -> view String {\n\
+        \  text.trim()\n\
+         }\n\n\
+         fn make_list() -> List[Int64] {\n\
+        \  [1, 2, 3]\n\
+         }\n\n\
+         fn head(values: List[Int64]) -> view List[Int64] {\n\
+        \  values[..2]\n\
+         }\n\n\
+         fn make_array() -> Array[Int64, 4] {\n\
+        \  [1, 2, 3, 4]\n\
+         }\n\n\
+         fn f(whole: String, fraction: String) -> UInt64 {\n\
+        \  let trimmed = make_text(whole).trim()\n\
+        \  let part = make_list().split_at(1).first\n\
+        \  let stripped = strip_leading_zeros(\"${whole}${fraction}\")\n\
+        \  let viewed = head(make_array())\n\
+        \  trimmed.length() + part.length() + stripped.length() + viewed.length()\n\
+         }\n";
+      expect_one_diagnostic
+        "fn make_text() -> String {\n\
+        \  \"  hi  \".copy()\n\
+         }\n\n\
+         fn f() -> view String {\n\
+        \  let trimmed = make_text().trim()\n\
+        \  trimmed\n\
+         }\n"
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        "fn make_text() -> String {\n\
+        \  \"  hi  \".copy()\n\
+         }\n\n\
+         fn f() -> UInt64 {\n\
+        \  var trimmed = make_text().trim()\n\
+        \  trimmed.length()\n\
+         }\n"
+        "ownership.views_temporary";
+      expect_one_diagnostic
+        "fn make_text() -> String {\n\
+        \  \"  hi  \".copy()\n\
+         }\n\n\
+         fn f(other: String) -> UInt64 {\n\
+        \  var held: view String = other\n\
+        \  {\n\
+        \    let trimmed = make_text().trim()\n\
+        \    held = trimmed\n\
+        \  }\n\
+        \  held.length()\n\
+         }\n"
+        "ownership.views_temporary")
