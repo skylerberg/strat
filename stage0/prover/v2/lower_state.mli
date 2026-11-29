@@ -8,11 +8,24 @@ type on_yield =
   Core.origin ->
   Vc.block
 
+type spec_state = {
+  in_axiom : bool;
+  result : Logic.term option;
+  final_result : Logic.term option;
+  binders : (Logic.symbol * Logic.sort * Logic.term) list;
+  holds_when : Types.condition;
+  expected_sort : Logic.sort;
+  returned : Logic.term option ref;
+  hit_todo : bool ref;
+  hit_unreachable : bool ref;
+}
+
 type context = {
   theory : Theory.t;
   source : Env.source;
   substitution : Types.substitution;
   is_ghost : bool;
+  spec : spec_state option;
   derived_default_for : Types.ty option;
   lambdas : Mir.body array;
   callbacks : (Locals.local * string * Mir.callback) list;

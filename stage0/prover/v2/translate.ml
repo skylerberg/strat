@@ -83,7 +83,7 @@ let eval_initializer theory ~source ~substitution (code : Mir.t) =
   with Env.Unsupported _ -> None
 
 let make_theory env =
-  Theory.create env ~eval_formula:Spec.eval_for_axiom ~eval_body_cost ~eval_initializer ()
+  Theory.create env ~eval_spec:Lower.eval_spec ~eval_body_cost ~eval_initializer ()
 
 let is_capability_impl_method (lookups : Lookups.t) (path : Path.t) =
   match path with

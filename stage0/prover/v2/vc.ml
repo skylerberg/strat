@@ -72,3 +72,48 @@ let rec collect_assumptions (block : block) =
               List.map (fun fact -> Logic.( ==> ) arm.guard fact) (collect_assumptions arm.body))
             arms)
     block
+
+let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
+  let qualify_local local_path fact =
+    match local_path with
+    | [] -> fact
+    | conditions -> Logic.( ==> ) (Logic.conjunction (List.rev conditions)) fact
+  in
+  let rec walk ~path ~facts (stmts : block) =
+    let rec step path local_path facts exported checks = function
+      | [] -> (List.rev exported, List.rev checks)
+      | Assume (Logic.Boolean true) :: rest -> step path local_path facts exported checks rest
+      | Assume fact :: rest ->
+          step path local_path (fact :: facts)
+            (qualify_local local_path fact :: exported)
+            checks rest
+      | Guard (Logic.Boolean true) :: rest -> step path local_path facts exported checks rest
+      | Guard cond :: rest -> step (cond :: path) (cond :: local_path) facts exported checks rest
+      | Assert check :: rest ->
+          let premise = Logic.conjunction (List.rev path @ List.rev facts) in
+          let closed = { check with goal = Logic.( ==> ) premise check.goal } in
+          step path local_path facts exported (closed :: checks) rest
+      | Scope inner :: rest ->
+          let _, inner_checks = walk ~path ~facts inner in
+          step path local_path facts exported (List.rev_append inner_checks checks) rest
+      | Branch arms :: rest ->
+          let incoming_facts = facts in
+          let facts, exported, checks =
+            List.fold_left
+              (fun (facts, exported, checks) ({ guard; body } : arm) ->
+                let arm_assumes, arm_checks =
+                  walk ~path:(guard :: path) ~facts:incoming_facts body
+                in
+                let guarded = List.map (fun fact -> Logic.( ==> ) guard fact) arm_assumes in
+                let exported_guarded = List.map (qualify_local local_path) guarded in
+                ( List.rev_append guarded facts,
+                  List.rev_append exported_guarded exported,
+                  List.rev_append arm_checks checks ))
+              (facts, exported, checks) arms
+          in
+          step path local_path facts exported checks rest
+    in
+    step path [] facts [] [] stmts
+  in
+  let assumptions, checks = walk ~path:[] ~facts:[] block in
+  { term; assumptions; checks }

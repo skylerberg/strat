@@ -1,15 +1,23 @@
 type t
 
-type formula_evaluator =
-  t ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  self:(Types.ty * Logic.term) option ->
-  locals:(Locals.local * Types.ty * Logic.term) list ->
-  result:Logic.term option ->
-  binders:(Logic.symbol * Logic.sort * Logic.term) list ->
-  Mir.formula ->
-  Logic.term * Logic.term list
+type spec_context = {
+  source : Env.source;
+  substitution : Types.substitution;
+  locals : Logic.term Locals.t;
+  types : Types.ty Locals.t;
+  old_locals : Logic.term Locals.t;
+  self : Logic.term option;
+  old_self : Logic.term option;
+  self_type : Types.ty option;
+  result : Logic.term option;
+  final_result : Logic.term option;
+  visited : Logic.term option;
+  lambdas : Mir.body array;
+  binders : (Logic.symbol * Logic.sort * Logic.term) list;
+  holds_when : Types.condition;
+}
+
+type spec_evaluator = t -> in_axiom:bool -> spec_context -> Mir.formula -> Vc.evaluated
 
 type body_cost_evaluator =
   t ->
@@ -28,12 +36,13 @@ type initializer_evaluator =
 
 val create :
   Env.t ->
-  eval_formula:formula_evaluator ->
+  eval_spec:spec_evaluator ->
   ?eval_body_cost:body_cost_evaluator ->
   ?eval_initializer:initializer_evaluator ->
   unit ->
   t
 
+val eval_spec : t -> ?in_axiom:bool -> spec_context -> Mir.formula -> Vc.evaluated
 val with_available : t -> Types.capability_set -> t
 val env : t -> Env.t
 val symbols : t -> Symbols.t

@@ -48,13 +48,6 @@ val eval_requirements :
 
 val eval : context -> Mir.formula -> evaluated
 val with_evaluating_requires : Path.t -> (unit -> 'a) -> 'a
-val eval_for_axiom : Theory.formula_evaluator
+val is_evaluating_requires : Path.t -> bool
 val holds_where_lent : Mir.formula -> bool
 val holds_at_lend_end : Mir.formula -> bool
-
-val eval_functional_lambda :
-  context ->
-  lambda_body:Mir.body ->
-  captures:(Core.local * Types.ty * Logic.term) list ->
-  result_type:Types.ty ->
-  Logic.term option

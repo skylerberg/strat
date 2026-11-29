@@ -32,3 +32,5 @@ val lower_body_for_cost :
   Types.ty ->
   Mir.body ->
   Logic.term option
+
+val eval_spec : Theory.spec_evaluator

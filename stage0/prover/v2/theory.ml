@@ -28,10 +28,27 @@ type lambda_cost_record = {
   bounds : (Language.Metric.t * Logic.term) list;
 }
 
+type spec_context = {
+  source : Env.source;
+  substitution : Types.substitution;
+  locals : Logic.term Locals.t;
+  types : Types.ty Locals.t;
+  old_locals : Logic.term Locals.t;
+  self : Logic.term option;
+  old_self : Logic.term option;
+  self_type : Types.ty option;
+  result : Logic.term option;
+  final_result : Logic.term option;
+  visited : Logic.term option;
+  lambdas : Mir.body array;
+  binders : (Logic.symbol * Logic.sort * Logic.term) list;
+  holds_when : Types.condition;
+}
+
 type t = {
   env : Env.t;
   symbols : Symbols.t;
-  eval_formula : formula_evaluator;
+  eval_spec : spec_evaluator;
   eval_body_cost : body_cost_evaluator;
   eval_initializer : initializer_evaluator;
   axioms : Logic.term list ref;
@@ -67,16 +84,7 @@ and induction_premise_finder =
 and spec_call_checker =
   origin:Core.origin -> Callee.t -> (int * Types.ty * Logic.term) list -> Vc.check list
 
-and formula_evaluator =
-  t ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  self:(Types.ty * Logic.term) option ->
-  locals:(Locals.local * Types.ty * Logic.term) list ->
-  result:Logic.term option ->
-  binders:(Logic.symbol * Logic.sort * Logic.term) list ->
-  Mir.formula ->
-  Logic.term * Logic.term list
+and spec_evaluator = t -> in_axiom:bool -> spec_context -> Mir.formula -> Vc.evaluated
 
 and body_cost_evaluator =
   t ->
@@ -96,12 +104,11 @@ and initializer_evaluator =
 let no_body_cost _ _ _ ~substitution:_ ~self_type:_ = None
 let no_initializer _ ~source:_ ~substitution:_ _ = None
 
-let create env ~eval_formula ?(eval_body_cost = no_body_cost) ?(eval_initializer = no_initializer)
-    () =
+let create env ~eval_spec ?(eval_body_cost = no_body_cost) ?(eval_initializer = no_initializer) () =
   {
     env;
     symbols = Symbols.create ();
-    eval_formula;
+    eval_spec;
     eval_body_cost;
     eval_initializer;
     axioms = ref [];
@@ -129,6 +136,39 @@ let create env ~eval_formula ?(eval_body_cost = no_body_cost) ?(eval_initializer
 
 let with_available theory available =
   { theory with env = { theory.env with available; declared_uses = None } }
+
+let eval_spec theory ?(in_axiom = false) (spec_ctx : spec_context) (formula : Mir.formula) =
+  theory.eval_spec theory ~in_axiom spec_ctx formula
+
+let eval_formula theory ~source ~substitution ~self ~locals ~result ~binders (formula : Mir.formula)
+    =
+  let local_map =
+    List.fold_left (fun map (key, _, term) -> Locals.add key term map) Locals.empty locals
+  in
+  let type_map =
+    List.fold_left (fun map (key, ty, _) -> Locals.add key ty map) Locals.empty locals
+  in
+  let ev =
+    eval_spec theory ~in_axiom:true
+      {
+        source;
+        substitution;
+        locals = local_map;
+        types = type_map;
+        old_locals = local_map;
+        self = Option.map snd self;
+        old_self = Option.map snd self;
+        self_type = Option.map fst self;
+        result;
+        final_result = None;
+        visited = None;
+        lambdas = formula.lambdas;
+        binders;
+        holds_when = formula.holds_when;
+      }
+      formula
+  in
+  (ev.term, ev.assumptions)
 
 let env theory = theory.env
 let symbols theory = theory.symbols
@@ -358,7 +398,7 @@ and compute_validity_body theory ~includes_invariants ~includes_ranges ~deep ~bi
           let results =
             List.map
               (fun (requirement : Mir.requirement) ->
-                theory.eval_formula theory ~source ~substitution
+                eval_formula theory ~source ~substitution
                   ~self:(Some (ty, term))
                   ~locals:[] ~result:None ~binders requirement.clause)
               visible
@@ -506,14 +546,14 @@ let is_model_built_from_contents : Path.t -> bool = function
   | Unresolved _ ->
       false
 
-let make_sequence_length_symbol_early element =
+let make_sequence_length_symbol element =
   Logic.Symbol.Function
     {
       callee = Well_known.make_method_path Sequence_length;
       type_arguments = [ Types.Type element ];
     }
 
-let make_sequence_at_symbol_early element =
+let make_sequence_at_symbol element =
   Logic.Symbol.Function
     { callee = Well_known.make_method_path Index_at; type_arguments = [ Types.Type element ] }
 
@@ -532,8 +572,8 @@ let rec ensure_rank_axioms theory (ty : Types.ty) =
           ensure_rank_axioms theory element;
           let idx_sym = Symbols.make_variable "rank.index" in
           let idx = Logic.Symbol idx_sym in
-          let len = Logic.Apply (make_sequence_length_symbol_early element, [ value_term ]) in
-          let elem = Logic.Apply (make_sequence_at_symbol_early element, [ value_term; idx ]) in
+          let len = Logic.Apply (make_sequence_length_symbol element, [ value_term ]) in
+          let elem = Logic.Apply (make_sequence_at_symbol element, [ value_term; idx ]) in
           let elem_rank = Logic.Apply (Logic.Symbol.Rank element, [ elem ]) in
           add_axiom theory
             (Logic.forall ~trigger:[ elem ]
@@ -772,7 +812,7 @@ let ensure_contract_axiom theory (definition : Callee.definition) (contract : Co
                 | Always | In_run _ -> (
                     try
                       let term, assumptions =
-                        theory.eval_formula theory ~source:entry_clauses.callee
+                        eval_formula theory ~source:entry_clauses.callee
                           ~substitution:req_substitution ~self:req_self ~locals:req_locals
                           ~result:None ~binders requirement.clause
                       in
@@ -823,8 +863,8 @@ let ensure_contract_axiom theory (definition : Callee.definition) (contract : Co
                       | Always | In_run _ -> (
                           try
                             let term, assumptions =
-                              theory.eval_formula theory ~source:clauses.callee ~substitution ~self
-                                ~locals ~result:(Some applied) ~binders ensured
+                              eval_formula theory ~source:clauses.callee ~substitution ~self ~locals
+                                ~result:(Some applied) ~binders ensured
                             in
                             List.iter
                               (fun assume ->
@@ -929,17 +969,6 @@ let rec make_equality theory (ty : Types.ty) left right =
                      ([ (left_sym, sort); (right_sym, sort) ], Logic.equal applied defined)))
         | _ -> ());
         equal
-
-let make_sequence_length_symbol element =
-  Logic.Symbol.Function
-    {
-      callee = Well_known.make_method_path Sequence_length;
-      type_arguments = [ Types.Type element ];
-    }
-
-let make_sequence_at_symbol element =
-  Logic.Symbol.Function
-    { callee = Well_known.make_method_path Index_at; type_arguments = [ Types.Type element ] }
 
 let ensure_sequence_axioms theory (element : Types.ty) =
   let element = Types.erase_views element in
@@ -1385,14 +1414,14 @@ let emit_trait_laws_below theory ?below ~(trait : Types.trait_reference) ~(for_t
                   let req_results =
                     List.map
                       (fun (req : Mir.formula) ->
-                        theory.eval_formula theory ~source:trait_source ~substitution ~self:None
-                          ~locals ~result:None ~binders req)
+                        eval_formula theory ~source:trait_source ~substitution ~self:None ~locals
+                          ~result:None ~binders req)
                       law.requires
                   in
                   let req_terms = List.map fst req_results in
                   let req_assumes = List.concat_map snd req_results in
                   let states_term, states_assumes =
-                    theory.eval_formula theory ~source:trait_source ~substitution ~self:None ~locals
+                    eval_formula theory ~source:trait_source ~substitution ~self:None ~locals
                       ~result:None ~binders law.states
                   in
                   let premise = Logic.conjunction (smaller :: (valid_terms @ req_terms)) in
@@ -1530,9 +1559,6 @@ let ensure_potential_credit theory credit_symbol =
            ( [ (saved, Logic.Int) ],
              Logic.equal applied
                (Logic.ite (Logic.Symbol is_credited) (Logic.Symbol saved) (Logic.int 0)) )))
-
-let eval_formula theory ~source ~substitution ~self ~locals ~result ~binders formula =
-  theory.eval_formula theory ~source ~substitution ~self ~locals ~result ~binders formula
 
 let note_unbounded_method_cost theory symbol method_ ~self_type =
   theory.unbounded_method_costs :=

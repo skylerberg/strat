@@ -283,5 +283,10 @@ let eval_intrinsic_call theory ~source ~is_spec ~origin ~result_type
         arg_terms
   | Runtime runtime ->
       Sequences.eval_runtime_intrinsic theory ~source ~origin runtime result_type arg_terms
-  | _ ->
-      Env.raise_unsupported location (Intrinsic_at_parameter { operation; parameter = result_type })
+  | Lend Storage_at -> (
+      match (arg_types, arg_terms) with
+      | [ storage_ty; _ ], [ storage; index ] ->
+          Sequences.read_element theory ~source ~origin ~is_ghost:is_spec storage_ty storage index
+      | _ ->
+          Env.raise_unsupported location
+            (Intrinsic_at_parameter { operation; parameter = result_type }))

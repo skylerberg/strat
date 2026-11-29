@@ -23,6 +23,7 @@ type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : ch
 
 val pure : Logic.term -> evaluated
 val of_evaluated : evaluated -> block
+val flatten_to_evaluated : block -> Logic.term -> evaluated
 
 val make_check :
   ?cited:Resolve.Names.key * Core.origin ->

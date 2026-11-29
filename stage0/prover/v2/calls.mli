@@ -30,21 +30,13 @@ val havoc_mut :
   list_modified:(int -> Types.modified list option) ->
   Vc.block * (Store.t -> Vc.block * Store.t) * Store.t * (int * Logic.term) list
 
-val bind_clauses_context :
-  Theory.t ->
-  Contracts.clauses ->
-  substitution:Types.substitution ->
-  entries:(int * Logic.term) list ->
-  exits:(int * Logic.term) list ->
-  result:Logic.term option ->
-  ?final_result:Logic.term ->
-  unit ->
-  Spec.context
-
 val apply :
   Theory.t ->
   ?charges:Charges.tracker ->
   ?is_recursive:bool ->
+  ?is_spec:bool ->
+  ?spec_binders:(Logic.symbol * Logic.sort * Logic.term) list ->
+  ?arg_origins:Core.origin option list ->
   source:Env.source ->
   substitution:Types.substitution ->
   is_ghost:bool ->

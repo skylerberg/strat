@@ -128,170 +128,226 @@ let assume_contract_ensures theory (definition : Callee.definition) (contract : 
         clauses.ensures)
     (Contracts.list_clause_sets contract)
 
-let bind_clauses_context theory (clauses : Contracts.clauses) ~substitution ~entries ~exits ~result
-    ?final_result () =
-  Spec.bind_clauses theory clauses ~substitution ~entries ~exits ~result ?final_result ()
-
-let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ~source ~is_ghost
-    (store : Store.t) ~origin ~result_type ~declared_result_type (callee : Callee.t)
-    (definition : Callee.definition) (contract : Contracts.contract) (values : passed list) =
+let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ?(is_spec = false)
+    ?(spec_binders = []) ~source ~is_ghost (store : Store.t) ~origin ~result_type
+    ~declared_result_type (callee : Callee.t) (definition : Callee.definition)
+    (contract : Contracts.contract) (values : passed list) =
   let env = Theory.env theory in
   (match definition.trait_method with
   | Some { trait; self_type; _ } -> Theory.assume_laws_for_bound theory ~trait ~for_type:self_type
   | None -> ());
   let location = Env.locate env source origin in
   let symbols = Theory.symbols theory in
-  let entries = List.map (fun passed -> (passed.position, passed.term)) values in
-  let entry_clauses = Contracts.select_precondition_clauses contract in
-  let entry_sub = definition.substitution_of entry_clauses in
-  let req_ctx =
-    bind_clauses_context theory entry_clauses ~substitution:entry_sub ~entries ~exits:entries
-      ~result:None ()
-  in
-  let req_results, cond_use_results =
-    Spec.eval_requirements theory ~location ~callee_path:definition.path ~entry_clauses ~entry_sub
-      ~req_ctx ~filter_capability:(fun cap ->
-        let base = Types.find_base cap in
-        Types.may_use base callee.uses && not (Types.may_use base env.available))
-  in
-  let emit_req_results =
-    List.concat_map (fun ({ evaluated; check } : Spec.requirement_result) ->
-        Vc.of_evaluated evaluated @ Vc.assert_check check)
-  in
-  let req_vc = emit_req_results req_results in
-  let req_terms =
-    List.rev_map (fun ({ evaluated; _ } : Spec.requirement_result) -> evaluated.term) req_results
-  in
-  let cond_use_vc = emit_req_results cond_use_results in
-  let required = Logic.conjunction (List.rev req_terms) in
   let may_abort = Callee.may_abort env definition in
   let is_unspecified_ghost = may_abort && is_ghost in
   let is_logic =
     contract.is_logic_function && Env.remove_panic callee.uses = Types.no_capabilities
   in
-  let havoc_vc, finalize_havoc, after_store, written =
-    havoc_mut theory store values ~list_modified:(Contracts.list_modified_parts env definition.path)
+  let sequence_at_element =
+    match definition.trait_method with
+    | Some { trait; name = "at"; self_type; _ } when Well_known.is Index trait.trait ->
+        Encoding.find_sequence_type_element self_type
+    | _ -> None
   in
-  let exits =
-    List.map
-      (fun (position, entry) ->
-        (position, Option.value (List.assoc_opt position written) ~default:entry))
-      entries
+  let arg_sorts =
+    if is_spec && is_logic then
+      List.map
+        (fun (parameter : Mir.parameter) ->
+          let sub = definition.substitution_of contract.callee_clauses in
+          Encoding.sort_of (Encoding.substitute_type env sub parameter.type_))
+        contract.callee_clauses.parameters
+    else List.map (fun passed -> Encoding.sort_of passed.type_) values
   in
-  let result_term, call_vc =
-    if is_logic then (
-      let sequence_at_element =
-        match definition.trait_method with
-        | Some { trait; name = "at"; self_type; _ } when Well_known.is Index trait.trait ->
-            Encoding.find_sequence_type_element self_type
-        | _ -> None
-      in
-      let fn_symbol =
-        match sequence_at_element with
-        | Some element ->
-            Theory.ensure_sequence_axioms theory element;
-            Logic.Symbol.Function
-              {
-                callee = Well_known.make_method_path Index_at;
-                type_arguments = [ Types.Type element ];
-              }
-        | None ->
-            Logic.Symbol.Function
-              { callee = definition.path; type_arguments = definition.type_arguments }
-      in
-      let can_call_symbol =
-        Logic.Symbol.Can_call
-          { callee = definition.path; type_arguments = definition.type_arguments }
-      in
-      let arg_sorts = List.map (fun passed -> Encoding.sort_of passed.type_) values in
-      let arg_terms = List.map (fun passed -> passed.term) values in
-      Symbols.declare symbols (Logic.Function (fn_symbol, arg_sorts, Encoding.sort_of result_type));
-      Symbols.declare symbols (Logic.Function (can_call_symbol, arg_sorts, Logic.Bool));
-      let applied = Logic.Apply (fn_symbol, arg_terms) in
-      if is_unspecified_ghost && Option.is_none sequence_at_element then begin
-        Theory.note_withheld theory fn_symbol definition.path;
-        (applied, [])
-      end
-      else if Option.is_some sequence_at_element then (applied, [])
-      else begin
-        Theory.ensure_contract_axiom theory definition contract fn_symbol can_call_symbol;
-        let can_call = Logic.Apply (can_call_symbol, arg_terms) in
-        (applied, Vc.assume can_call)
-      end)
-    else
-      let sym = Symbols.fresh symbols "result" (Encoding.sort_of result_type) in
-      (Logic.Symbol sym, [])
-  in
-  let result_valid_vc, after_store =
-    let range_vc = Vc.assume (Encoding.make_in_range result_type result_term) in
-    if is_unspecified_ghost then (range_vc, after_store)
-    else
-      let valid = Theory.make_validity theory ~includes_ranges:false result_type result_term in
-      let after_store = Store.note_valid after_store result_type result_term in
-      (range_vc @ Vc.assume valid, after_store)
-  in
-  let ensures_vc =
-    if is_unspecified_ghost then []
-    else
-      let arg_terms = List.map (fun passed -> passed.term) values in
-      List.concat_map
-        (fun (clauses : Contracts.clauses) ->
-          let sub = definition.substitution_of clauses in
-          let ind_premise_opt =
-            let law_ind =
-              Theory.find_law_induction_premise theory clauses ~substitution:sub ~inputs:arg_terms
-            in
-            let rec_ind =
-              if Env.is_in_recursion_group env definition.path then
-                Theory.find_induction_premise theory ~callee:definition.path clauses
-                  ~substitution:sub ~inputs:arg_terms
-              else Some (Logic.Boolean true)
-            in
-            match (law_ind, rec_ind) with Some a, Some b -> Some (Logic.( &&& ) a b) | _ -> None
-          in
-          match ind_premise_opt with
-          | None -> []
-          | Some ind_premise ->
-              let guard = Logic.( &&& ) required ind_premise in
-              let ctx =
-                bind_clauses_context theory clauses ~substitution:sub ~entries ~exits
-                  ~result:(Some result_term) ()
+  let arg_terms = List.map (fun passed -> passed.term) values in
+  if is_spec && not is_logic then
+    let term = Logic.Symbol (Symbols.fresh symbols "spec_call" (Encoding.sort_of result_type)) in
+    let valid_vc =
+      if may_abort then [] else Vc.assume (Theory.make_validity theory result_type term)
+    in
+    (valid_vc, store, term)
+  else
+    let logic_symbol =
+      if not is_logic then None
+      else
+        let fn_symbol, is_limited =
+          match sequence_at_element with
+          | Some element ->
+              Theory.ensure_sequence_axioms theory element;
+              let sym =
+                Logic.Symbol.Function
+                  {
+                    callee = Well_known.make_method_path Index_at;
+                    type_arguments = [ Types.Type element ];
+                  }
               in
-              List.concat_map
-                (fun (ensured : Mir.formula) ->
-                  match Conditions.decide env ~substitution:sub ensured.holds_when with
-                  | Elsewhere (Some undecided) ->
-                      Theory.note_undecided_condition theory undecided;
-                      []
-                  | Elsewhere None -> []
-                  | Always | In_run _ -> (
-                      try
-                        let ev = Spec.eval ctx ensured in
-                        Vc.assume_all (List.map (Logic.( ==> ) guard) ev.assumptions)
-                        @ Vc.assume (Logic.( ==> ) guard ev.term)
-                      with Env.Unsupported _ -> []))
-                clauses.ensures)
-        (Contracts.list_clause_sets contract)
-  in
-  let finalize_vc, after_store = finalize_havoc after_store in
-  let cost_vc, after_store =
-    match charges with
-    | Some tracker when not is_ghost ->
-        Charges.spend_contract_call tracker ~before:store ~after:after_store ~source ~origin callee
-          definition contract (to_charge_passed values) ~changed:written ~result:result_term
-          ~result_type:declared_result_type ~final:None ~is_recursive
-          ~eval_clause:(fun clauses formula ->
-            let sub = definition.substitution_of clauses in
-            let ctx =
-              bind_clauses_context theory clauses ~substitution:sub ~entries ~exits
-                ~result:(Some result_term) ()
+              Symbols.declare symbols
+                (Logic.Function (sym, arg_sorts, Encoding.sort_of result_type));
+              (sym, false)
+          | None when is_spec ->
+              Theory.apply_function_or_limited theory ~callee:definition.path
+                ~type_arguments:definition.type_arguments ~sorts:arg_sorts ~result_type
+          | None ->
+              let sym =
+                Logic.Symbol.Function
+                  { callee = definition.path; type_arguments = definition.type_arguments }
+              in
+              Symbols.declare symbols
+                (Logic.Function (sym, arg_sorts, Encoding.sort_of result_type));
+              (sym, false)
+        in
+        let can_call_symbol =
+          Logic.Symbol.Can_call
+            { callee = definition.path; type_arguments = definition.type_arguments }
+        in
+        Symbols.declare symbols (Logic.Function (can_call_symbol, arg_sorts, Logic.Bool));
+        Some (fn_symbol, can_call_symbol, is_limited, Logic.Apply (fn_symbol, arg_terms))
+    in
+    match logic_symbol with
+    | Some (fn_symbol, _, _, applied)
+      when is_spec && may_abort && Option.is_none sequence_at_element ->
+        Theory.note_withheld theory fn_symbol definition.path;
+        ([], store, applied)
+    | Some (_, _, true, applied) when is_spec ->
+        (Vc.assume (Encoding.make_in_range result_type applied), store, applied)
+    | Some (_, _, _, applied) when is_spec && Spec.is_evaluating_requires definition.path ->
+        (Vc.assume (Encoding.make_in_range result_type applied), store, applied)
+    | _ ->
+        let entries = List.map (fun passed -> (passed.position, passed.term)) values in
+        let entry_clauses = Contracts.select_precondition_clauses contract in
+        let entry_sub = definition.substitution_of entry_clauses in
+        let req_ctx =
+          Spec.bind_clauses theory entry_clauses ~substitution:entry_sub ~entries ~exits:entries
+            ~result:None ~binders:spec_binders ()
+        in
+        let filter_capability =
+          if is_spec then fun _ -> true
+          else fun cap ->
+            let base = Types.find_base cap in
+            Types.may_use base callee.uses && not (Types.may_use base env.available)
+        in
+        let req_results, cond_use_results =
+          Spec.eval_requirements theory ~location ~callee_path:definition.path ~entry_clauses
+            ~entry_sub ~req_ctx ~filter_capability
+        in
+        let emit_req_results =
+          List.concat_map (fun ({ evaluated; check } : Spec.requirement_result) ->
+              Vc.of_evaluated evaluated @ Vc.assert_check check)
+        in
+        let req_vc = emit_req_results req_results in
+        let req_terms =
+          List.rev_map
+            (fun ({ evaluated; _ } : Spec.requirement_result) -> evaluated.term)
+            req_results
+        in
+        let cond_use_vc = emit_req_results cond_use_results in
+        let required = Logic.conjunction (List.rev req_terms) in
+        let havoc_vc, finalize_havoc, after_store, written =
+          if is_spec then ([], (fun s -> ([], s)), store, [])
+          else
+            havoc_mut theory store values
+              ~list_modified:(Contracts.list_modified_parts env definition.path)
+        in
+        let exits =
+          List.map
+            (fun (position, entry) ->
+              (position, Option.value (List.assoc_opt position written) ~default:entry))
+            entries
+        in
+        let result_term, call_vc =
+          match logic_symbol with
+          | Some (fn_symbol, can_call_symbol, _, applied) ->
+              if is_unspecified_ghost && Option.is_none sequence_at_element then begin
+                Theory.note_withheld theory fn_symbol definition.path;
+                (applied, [])
+              end
+              else if Option.is_some sequence_at_element then (applied, [])
+              else begin
+                Theory.ensure_contract_axiom theory definition contract fn_symbol can_call_symbol;
+                (applied, Vc.assume (Logic.Apply (can_call_symbol, arg_terms)))
+              end
+          | None ->
+              let sym = Symbols.fresh symbols "result" (Encoding.sort_of result_type) in
+              (Logic.Symbol sym, [])
+        in
+        let result_valid_vc, after_store =
+          let range_vc = Vc.assume (Encoding.make_in_range result_type result_term) in
+          if is_unspecified_ghost || is_spec then (range_vc, after_store)
+          else
+            let valid =
+              Theory.make_validity theory ~includes_ranges:false result_type result_term
             in
-            (Spec.eval ctx formula).term)
-    | _ -> ([], after_store)
-  in
-  ( req_vc @ cond_use_vc @ havoc_vc @ call_vc @ result_valid_vc @ ensures_vc @ finalize_vc @ cost_vc,
-    after_store,
-    result_term )
+            let after_store = Store.note_valid after_store result_type result_term in
+            (range_vc @ Vc.assume valid, after_store)
+        in
+        let ensures_vc =
+          if is_unspecified_ghost || (is_spec && not (Types.equal result_type Types.unit)) then []
+          else
+            List.concat_map
+              (fun (clauses : Contracts.clauses) ->
+                let sub = definition.substitution_of clauses in
+                let ind_premise_opt =
+                  if is_spec then Some (Logic.Boolean true)
+                  else
+                    let law_ind =
+                      Theory.find_law_induction_premise theory clauses ~substitution:sub
+                        ~inputs:arg_terms
+                    in
+                    let rec_ind =
+                      if Env.is_in_recursion_group env definition.path then
+                        Theory.find_induction_premise theory ~callee:definition.path clauses
+                          ~substitution:sub ~inputs:arg_terms
+                      else Some (Logic.Boolean true)
+                    in
+                    match (law_ind, rec_ind) with
+                    | Some a, Some b -> Some (Logic.( &&& ) a b)
+                    | _ -> None
+                in
+                match ind_premise_opt with
+                | None -> []
+                | Some ind_premise ->
+                    let guard =
+                      if is_spec then Logic.Boolean true else Logic.( &&& ) required ind_premise
+                    in
+                    let ctx =
+                      Spec.bind_clauses theory clauses ~substitution:sub ~entries ~exits
+                        ~result:(Some result_term) ~binders:spec_binders ()
+                    in
+                    List.concat_map
+                      (fun (ensured : Mir.formula) ->
+                        match Conditions.decide env ~substitution:sub ensured.holds_when with
+                        | Elsewhere (Some undecided) ->
+                            Theory.note_undecided_condition theory undecided;
+                            []
+                        | Elsewhere None -> []
+                        | Always | In_run _ -> (
+                            try
+                              let ev = Spec.eval ctx ensured in
+                              Vc.assume_all (List.map (Logic.( ==> ) guard) ev.assumptions)
+                              @ Vc.assume (Logic.( ==> ) guard ev.term)
+                            with Env.Unsupported _ -> []))
+                      clauses.ensures)
+              (Contracts.list_clause_sets contract)
+        in
+        let finalize_vc, after_store = finalize_havoc after_store in
+        let cost_vc, after_store =
+          match charges with
+          | Some tracker when not is_ghost ->
+              Charges.spend_contract_call tracker ~before:store ~after:after_store ~source ~origin
+                callee definition contract (to_charge_passed values) ~changed:written
+                ~result:result_term ~result_type:declared_result_type ~final:None ~is_recursive
+                ~eval_clause:(fun clauses formula ->
+                  let sub = definition.substitution_of clauses in
+                  let ctx =
+                    Spec.bind_clauses theory clauses ~substitution:sub ~entries ~exits
+                      ~result:(Some result_term) ()
+                  in
+                  (Spec.eval ctx formula).term)
+          | _ -> ([], after_store)
+        in
+        ( req_vc @ cond_use_vc @ havoc_vc @ call_vc @ result_valid_vc @ ensures_vc @ finalize_vc
+          @ cost_vc,
+          after_store,
+          result_term )
 
 let may_use_unconditionally (env : Env.t) capability uses =
   List.exists
@@ -316,15 +372,17 @@ let check_ruled_out_use (env : Env.t) location (callee : Callee.t) =
            (Logic.Boolean false))
   | Some _ | None -> []
 
-let apply theory ?charges ?(is_recursive = false) ~source ~substitution:_ ~is_ghost store ~origin
-    ~result_type ~declared_result_type (callee : Callee.t) (values : passed list) =
+let apply theory ?charges ?(is_recursive = false) ?(is_spec = false) ?(spec_binders = [])
+    ?(arg_origins = []) ~source ~substitution:_ ~is_ghost store ~origin ~result_type
+    ~declared_result_type (callee : Callee.t) (values : passed list) =
   let env = Theory.env theory in
   let location = Env.locate env source origin in
-  let ruled_out_vc = if is_ghost then [] else check_ruled_out_use env location callee in
+  let ruled_out_vc = if is_ghost || is_spec then [] else check_ruled_out_use env location callee in
   let arg_valid_vc, store =
     match callee.target with
     | Intrinsic _ -> ([], store)
-    | Definition _ | Function_value -> check_argument_invariants theory store ~location values
+    | Definition _ | Function_value ->
+        if is_spec then ([], store) else check_argument_invariants theory store ~location values
   in
   let spend_no_contract store =
     match charges with
@@ -342,19 +400,28 @@ let apply theory ?charges ?(is_recursive = false) ~source ~substitution:_ ~is_gh
   let apply_definition (definition : Callee.definition) =
     match definition.contract with
     | Some contract ->
-        apply_contract theory ?charges ~is_recursive ~source ~is_ghost store ~origin ~result_type
-          ~declared_result_type callee definition contract values
+        apply_contract theory ?charges ~is_recursive ~is_spec ~spec_binders ~source ~is_ghost store
+          ~origin ~result_type ~declared_result_type callee definition contract values
     | None ->
         let havoc_vc, finalize_mut, store, _ =
-          havoc_mut theory store values
-            ~list_modified:(Contracts.list_modified_parts env definition.path)
+          if is_spec then ([], (fun s -> ([], s)), store, [])
+          else
+            havoc_mut theory store values
+              ~list_modified:(Contracts.list_modified_parts env definition.path)
         in
         let finalize_vc, store = finalize_mut store in
-        let sym = Symbols.fresh (Theory.symbols theory) "result" (Encoding.sort_of result_type) in
+        let sym =
+          Symbols.fresh (Theory.symbols theory)
+            (if is_spec then "spec_call" else "result")
+            (Encoding.sort_of result_type)
+        in
         let result = Logic.Symbol sym in
-        let valid = Theory.make_validity theory result_type result in
+        let valid_vc =
+          if is_spec && Callee.may_abort env definition then []
+          else Vc.assume (Theory.make_validity theory result_type result)
+        in
         let cost_vc, store = spend_no_contract store in
-        (havoc_vc @ finalize_vc @ Vc.assume valid @ cost_vc, store, result)
+        (havoc_vc @ finalize_vc @ valid_vc @ cost_vc, store, result)
   in
   let body_vc, store, result =
     match callee.target with
@@ -375,10 +442,10 @@ let apply theory ?charges ?(is_recursive = false) ~source ~substitution:_ ~is_gh
     | Function_value -> Env.raise_unsupported location Unreadable_function_value
     | Intrinsic { operation; type_arguments } ->
         let evaluated =
-          Eval.eval_intrinsic_call theory ~source ~is_spec:false ~origin ~result_type operation
+          Eval.eval_intrinsic_call theory ~source ~is_spec ~origin ~result_type operation
             ~type_arguments
             ~arg_types:(List.map (fun passed -> passed.type_) values)
-            ~arg_origins:[]
+            ~arg_origins
             ~arg_terms:(List.map (fun passed -> passed.term) values)
         in
         let cost_vc, store = spend_intrinsic_call store operation [] evaluated.term in
@@ -436,8 +503,8 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
           let entry_clauses = Contracts.select_precondition_clauses contract in
           let entry_sub = definition.substitution_of entry_clauses in
           let req_ctx =
-            bind_clauses_context theory entry_clauses ~substitution:entry_sub ~entries
-              ~exits:entries ~result:None ()
+            Spec.bind_clauses theory entry_clauses ~substitution:entry_sub ~entries ~exits:entries
+              ~result:None ()
           in
           let req_results, _ =
             Spec.eval_requirements theory ~location ~callee_path:definition.path ~entry_clauses
@@ -505,7 +572,7 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                     ~is_recursive ~eval_clause:(fun clauses formula ->
                       let sub = definition.substitution_of clauses in
                       let ctx =
-                        bind_clauses_context theory clauses ~substitution:sub ~entries ~exits
+                        Spec.bind_clauses theory clauses ~substitution:sub ~entries ~exits
                           ~result:(Some lent_term) ~final_result:final_val ()
                       in
                       (Spec.eval ctx formula).term)
