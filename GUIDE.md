@@ -3,58 +3,52 @@
 ## Introduction
 
 Truss is a programming language in which the compiler proves that a program
-does what its signatures say. When `truss check` accepts a program, no
-integer in it overflows, no index is out of bounds, no value is used after
-it is freed, no two parallel branches race on one value, and every function
-meets the contract it states and terminates. The compiler also knows every
-effect a function can have, such as reading a file, printing, or running
-forever, because each effect is a *capability* that the function declares.
+satisfies its signatures. When `truss check` accepts a program, no integer
+overflows, no index is out of bounds, no value is used after it is freed, no
+two parallel branches race on the same value, and every function satisfies
+its contract and terminates. Every effect a function can perform, such as
+reading a file, printing, or running forever, is an explicit *capability* in
+its signature.
 
-This guide teaches the language from the beginning. It assumes that you
-have programmed before, in any language, but not that you know Truss or
-have proven a program correct. Each chapter builds on the ones before it,
-so read them in order the first time. The appendices at the end are for
-looking things up.
+This guide teaches Truss from scratch. It assumes prior programming
+experience in another language, but not familiarity with Truss or formal
+verification. Chapters build on one another; the appendices serve as a
+reference.
 
 ### What makes Truss different
 
-Four decisions shape the language, and you will meet each of them early.
+Four design rules shape every program:
 
-- **Every definition is checked alone, against the signatures it calls.** A
-  function's signature states its types, the capabilities it uses, its
-  contract, and its cost. The compiler proves the body meets them, and a
-  caller depends only on the signature.
-- **No two names alias a value that either can mutate.** A function can
-  change only the arguments it is given as `mut`. Values are freed when
-  their owner is done with them, with no garbage collector and no lifetimes
-  to write.
+- **Every definition is checked in isolation against the signatures it calls.**
+  A signature states types, capabilities, contracts, and costs. The compiler
+  proves each body satisfies its signature, and callers rely only on
+  signatures.
+- **No two names alias a mutable value.** A function mutates only parameters
+  declared `mut`. Values are freed when their owner goes out of scope, with
+  no garbage collector and no lifetime annotations.
 - **Effects are capabilities.** A function that prints declares
-  `uses Console`. A function with no `uses` clause is pure. Tests replace
-  the real console, file system, and clock with fakes, so every test is
+  `uses Console`; a function with no `uses` clause is pure. Tests provide
+  in-memory fakes for the console, file system, and clock, keeping test runs
   deterministic.
-- **Every operation that can fail is a proof obligation.** When the
-  compiler cannot prove that an addition fits its type, the code does not
-  compile until you show why it fits or handle the overflow. Stopping the
-  program is one option, written explicitly and declared with `uses Panic`.
+- **Every fallible operation is a proof obligation.** When the compiler
+  cannot prove an integer operation or index safe, the code does not compile
+  until you establish the bound or handle failure explicitly. Crashing is
+  allowed only in functions that declare `uses Panic`.
 
-Truss has no comments. A comment can go stale without the compiler
-noticing, so what a comment would say lives in a form the compiler checks:
-a name, a contract, an invariant, or a test.
+Truss has no comments. Comments drift out of date silently, so intent lives
+in forms the compiler checks: names, contracts, invariants, and tests.
 
 ### How to use this guide
 
-The chapters fall into three parts:
-
 | Chapters | Part |
 |---|---|
-| 1 to 3 | Getting a program running, a first project, and the basics every language has |
-| 4 to 11 | What makes Truss Truss: ownership, types, modules, collections, errors, traits, functions as values, and capabilities |
-| 12 to 15 | Testing, contracts and proofs, parallel and concurrent code, and advanced features |
+| 1 to 3 | Toolchain setup, a first program, and core syntax |
+| 4 to 11 | Ownership, types, modules, collections, errors, traits, functions as values, and capabilities |
+| 12 to 15 | Testing, contracts and proofs, parallelism and concurrency, and advanced features |
 
-Code in this guide comes in two kinds. A block of Truss code compiles: it is
-a whole file, or one file of a larger program that the chapter shows in
-pieces. A block of plain text shows a command, its output, or code that the
-compiler rejects, with the error it reports.
+Every `truss` code block in this guide compiles as a standalone file (or as
+part of a multi-file package shown in the chapter). Plain text blocks show
+commands, output, or rejected code with its compiler diagnostic.
 
 ### Contents
 
@@ -139,28 +133,24 @@ Hello, world!
 
 Four things in this program recur in every Truss program:
 
-- **`fn main`** is where a program starts. It takes the command-line
-  arguments as a `List[String]`, whose first element is the program's name,
-  and returns an `ExitCode`, the status the program exits with.
-- **`uses Console`** declares that `main` uses the console. A function can
-  print only if its signature says so. Without the clause, `truss check`
-  rejects the call to `Console.print_line`.
-- **`Console.print_line("Hello, world!")`** calls the `print_line` method
-  of the `Console` capability.
-- **`ExitCode.success`** is the last expression of the body, so it is the
-  value the function returns. Truss has no semicolons: a line break ends a
-  statement.
+- **`fn main`** is the program's entry point. It receives the command-line
+  arguments as a `List[String]` (starting with the program name) and returns
+  an `ExitCode` for the process exit status.
+- **`uses Console`** declares that `main` uses the console. Without this
+  clause, `truss check` rejects `Console.print_line`.
+- **`Console.print_line("Hello, world!")`** calls `print_line` on the
+  `Console` capability.
+- **`ExitCode.success`** is the final expression of the body, so it is the
+  return value. Truss has no semicolons; line breaks terminate statements.
 
 ### The truss command
-
-You will use these commands all the time:
 
 | Command | Effect |
 |---|---|
 | `truss check` | Report every error: syntax, types, ownership, capabilities, and proofs |
 | `truss run` | Build the program for development and run it |
 | `truss test` | Run the package's tests |
-| `truss build` | Build the program for release, into a file named after the package |
+| `truss build` | Build a release binary named after the package |
 
 ```text
 $ truss check
@@ -170,18 +160,11 @@ $ ./hello
 Hello, world!
 ```
 
-`truss check` prints nothing when the code has no errors or warnings. It is
-the command that matters most: **code is finished when `truss check` reports
-no errors.** A warning, such as for a private function nothing uses, points
-at code to clean up, but it does not stop a build.
-`truss run`, `truss test`, and `truss build` stop at any error, a failed
-proof included.
-
-Every command exits with status 0 when the code has no error, 1 when it has
-one, and 2 when it could not run. Each runs in the package's directory, or
-in the directory that `-C DIRECTORY` names, and prints one JSON document in
-place of its report with `--json`. [Appendix C](#appendix-c-the-truss-command)
-lists every command.
+`truss check` prints nothing when the code has no errors or warnings.
+Warnings, such as an unused private function, do not stop a build, while any
+error, including a failed proof, stops `truss run`, `truss test`, and
+`truss build`. [Appendix C](#appendix-c-the-truss-command) lists all commands
+and flags.
 
 ### Reading a diagnostic
 
@@ -219,15 +202,20 @@ Created the package guessing_game in guessing_game.
 $ cd guessing_game
 ```
 
-### Reading a guess
+### Reading a guess and picking a secret
 
-The first version asks for a guess and prints it back:
+The first version generates a random number from 1 to 100 and reads a line
+from standard input:
 
 ```truss
+use standard.random
+
 fn main(arguments: List[String]) -> ExitCode
-  uses Console
+  uses Console, Random
 {
   Console.print_line("Guess the number!")
+  let secret = random.below(100) + 1
+  Console.print_line("The secret number is: ${secret}")
   Console.print_line("Please input your guess.")
   let Some(guess) = Console.read_line() else {
     return ExitCode.failure
@@ -237,71 +225,20 @@ fn main(arguments: List[String]) -> ExitCode
 }
 ```
 
-`Console.read_line()` reads one line of standard input. Its result is an
-`Option[String]`: `Some(line)` when there is a line, or `None` at the end of
-the input. A first attempt that prints the result directly does not compile:
+- **`use standard.random`** imports the `random` module. Truss imports
+  modules rather than individual names, so calls stay qualified as
+  `random.below(100)`.
+- **`uses Console, Random`** declares both effects. Because `random.below`
+  uses `Random`, omitting `Random` from `main` is a capability error.
+- **`Console.read_line()`** returns `Option[String]`: `Some(line)` when a
+  line is available, or `None` at end of input. `let Some(guess) = ... else`
+  unwraps the value and runs the `else` block (which must diverge, here via
+  `return`) when the result is `None`.
+- **`"${guess}"`** interpolates `guess` into the string. Trying to
+  interpolate `Option[String]` directly fails because `Option` does not
+  implement `Display`.
 
-```text
-let guess = Console.read_line()
-Console.print_line("You guessed: ${guess}")
-```
-
-```text
-main.truss:7:38: error[types.no_impl]: `Option[String]` does not implement `Display`, so it cannot be interpolated.
-  |   Console.print_line("You guessed: ${guess}")
-  |                                      ^^^^^
-
-1 error
-```
-
-Truss never lets you forget the case where a value is missing. `let
-Some(guess) = ... else { ... }` takes the line out of the `Some`, binding it
-to `guess`, and runs the `else` block when the result is `None`. The `else`
-block must leave the function, here by returning `ExitCode.failure`.
-
-`"You guessed: ${guess}"` is a string with an *interpolation*: the value
-inside `${...}` is written into the text.
-
-```text
-$ echo 42 | truss run
-Guess the number!
-Please input your guess.
-You guessed: 42
-```
-
-### Generating a secret number
-
-Randomness is an effect, like printing, so it is a capability too:
-
-```truss
-use standard.random
-
-fn main(arguments: List[String]) -> ExitCode
-  uses Console, Random
-{
-  Console.print_line("Guess the number!")
-  let secret = random.below(100) + 1
-  Console.print_line("The secret number is: ${secret}")
-  ExitCode.success
-}
-```
-
-`use standard.random` imports the standard library's `random` module, and
-`random.below(100)` calls its `below` function. Truss imports modules, not
-names, so the module's name stays in front of every name from it.
-
-`below` uses `Random`, so `main` must too. Without `Random` in the `uses`
-clause, the call does not compile:
-
-```text
-main.truss:6:16: error[capabilities.not_available]: This call uses `Random`, which is not available here. Declare it with `uses Random`, or `provide` an implementation.
-  |   let secret = random.below(100) + 1
-  |                ^^^^^^^^^^^^^^^^^^
-
-1 error
-```
-
-`truss show` prints the signature of any definition:
+`truss show` inspects any definition's signature:
 
 ```text
 $ truss show standard.random.below
@@ -311,82 +248,17 @@ public fn below(bound: UInt64) -> UInt64
   ensures result < bound
 ```
 
-The signature is more than types. `Panic unless bound > 0` means a caller
-without `Panic` must prove `bound > 0`, and `ensures result < bound` is a
-postcondition that every caller may rely on. That is why
-`random.below(100) + 1` compiles: the compiler proves that a value below
-100, plus 1, fits in a `UInt64`. An addition the compiler cannot prove safe
-is an error. You will see that happen in [Chapter 3](#integer-overflow).
+`Panic unless bound > 0` requires a caller without `Panic` to prove
+`bound > 0`, and `ensures result < bound` is a postcondition callers rely on.
+That postcondition lets the compiler prove `random.below(100) + 1` fits in a
+`UInt64` without overflowing ([Chapter 3](#integer-overflow)).
 
-### Comparing the guess
+### Parsing, comparing, and looping until right
 
-To compare the guess with the secret, the program first needs the guess as
-a number. Comparing the line with the secret does not compile:
-
-```text
-match guess.compare(secret) {
-```
-
-```text
-main.truss:13:23: error[types.mismatch]: Expected `String`, found `UInt64`.
-  |   match guess.compare(secret) {
-  |                       ^^^^^^
-
-1 error
-```
-
-`UInt64.parse` turns text into a number:
-
-```truss
-use standard.random
-
-fn main(arguments: List[String]) -> ExitCode
-  uses Console, Random
-{
-  Console.print_line("Guess the number!")
-  let secret = random.below(100) + 1
-  Console.print_line("The secret number is: ${secret}")
-  Console.print_line("Please input your guess.")
-  let Some(line) = Console.read_line() else {
-    return ExitCode.failure
-  }
-  let Ok(guess) = UInt64.parse(line.trim()) else {
-    Console.print_line("Please type a number!")
-    return ExitCode.failure
-  }
-  Console.print_line("You guessed: ${guess}")
-  match guess.compare(secret) {
-    Less => Console.print_line("Too small!")
-    Greater => Console.print_line("Too big!")
-    Equal => Console.print_line("You win!")
-  }
-  ExitCode.success
-}
-```
-
-- `line.trim()` removes the spaces and line ending around the text.
-- `UInt64.parse` returns a `Result[UInt64, ParseIntegerError]`: `Ok` of the
-  number, or `Err` of what was wrong with the text. `let Ok(guess) = ...
-  else` takes the number out, as `let Some(...)` did with the line.
-- `guess.compare(secret)` returns an `Ordering`, a type with three values,
-  `Less`, `Equal`, and `Greater`.
-- `match` picks the arm whose pattern matches the value. A `match` must
-  cover every case, so leaving out the `Equal` arm is an error.
-
-```text
-$ echo 50 | truss run
-Guess the number!
-The secret number is: 37
-Please input your guess.
-You guessed: 50
-Too big!
-```
-
-### Guessing until right
-
-A `while true` loop asks again until the guess is right. `break` leaves the
-loop, and `continue` starts the next guess when the text is not a number.
-Written with only `uses Console, Random`, the loop does not compile:
+`Console.read_line()` returns a `String`, so comparing it with `secret`
+requires parsing it as a `UInt64` first. Wrapping the prompt in `while true`
+repeats until the player wins. With only `uses Console, Random`, the compiler
+rejects the loop:
 
 ```text
 main.truss:8:3: error[capabilities.not_available]: This loop has no measure, so it uses `RunForever`, which is not available here. Declare it with `uses RunForever`, or give the loop a `decreases` clause.
@@ -396,11 +268,11 @@ main.truss:8:3: error[capabilities.not_available]: This loop has no measure, so 
 1 error
 ```
 
-Nothing guarantees that the player ever guesses right, so this loop may run
-forever. **In Truss, every function terminates unless it declares `RunForever`**,
-which is a capability like `Console`. A loop that the compiler proves
-terminates, such as a `for` loop over a range, needs no `uses` clause.
-[Chapter 13](#termination) covers termination.
+Nothing guarantees that the player ever guesses right, so the loop may
+diverge. **Every Truss function terminates unless it declares `RunForever`**,
+which is a capability like `Console`. Loops the compiler proves terminate,
+such as `for` loops over ranges, need no `uses` clause
+([Chapter 13](#termination)).
 
 ```truss
 use standard.random
@@ -433,17 +305,21 @@ fn main(arguments: List[String]) -> ExitCode
 }
 ```
 
-The program no longer prints the secret. An arm's body is one statement or
-a block in braces, as the `Equal` arm shows.
+- **`UInt64.parse(line.trim())`** trims whitespace and returns
+  `Result[UInt64, ParseIntegerError]`: `Ok` on success, or `Err` describing
+  the parse failure. `let Ok(guess) = ... else` skips invalid input with
+  `continue`.
+- **`guess.compare(secret)`** returns an `Ordering` (`Less`, `Equal`, or
+  `Greater`). `match` must be exhaustive: omitting any variant is an error.
+  An arm's body is a single expression or statement, or a braced block as in
+  `Equal`.
 
 ### Testing the verdict
 
-Deciding what to say about a guess needs no console, so it can be a pure
-function with tests of its own:
+Computing the verdict needs no capabilities, so extracting it into a pure
+function makes it directly testable:
 
 ```truss
-use standard.random
-
 fn verdict(guess: UInt64, secret: UInt64) -> String {
   match guess.compare(secret) {
     Less => "Too small!"
@@ -459,28 +335,6 @@ test "a guess below the secret is too small" {
 test "the secret itself wins" {
   assert verdict(50, secret: 50) == "You win!"
 }
-
-fn main(arguments: List[String]) -> ExitCode
-  uses Console, Random, RunForever
-{
-  Console.print_line("Guess the number!")
-  let secret = random.below(100) + 1
-  while true {
-    Console.print_line("Please input your guess.")
-    let Some(line) = Console.read_line() else {
-      return ExitCode.failure
-    }
-    let Ok(guess) = UInt64.parse(line.trim()) else {
-      Console.print_line("Please type a number!")
-      continue
-    }
-    Console.print_line(verdict(guess, secret))
-    if guess == secret {
-      break
-    }
-  }
-  ExitCode.success
-}
 ```
 
 ```text
@@ -488,15 +342,18 @@ $ truss test
 2 passed in 0.2s (check 0.0s, build 0.1s, tests 0.0s)
 ```
 
-`verdict` has no `uses` clause, so it is pure: it cannot print, read, pick
-a random number, or run forever, and its tests give the same answer every
-run. Notice
-the call `verdict(10, secret: 50)`. Arguments are passed by position, as in
-`verdict(guess, secret)`, and a label can name an argument's parameter where
-a bare `50` would not say what it is.
+`verdict` has no `uses` clause, so it is pure and deterministic. Arguments
+can be passed by position (`verdict(guess, secret)`) or with a parameter
+label (`secret: 50`) when a bare value would be unclear.
 
-You have now used variables, functions, `match`, loops, options, results,
-capabilities, termination, and tests. The next chapter covers the basics in detail.
+In `main`, the `match` simplifies to:
+
+```text
+Console.print_line(verdict(guess, secret))
+if guess == secret {
+  break
+}
+```
 
 ## 3. Common Programming Concepts
 
@@ -520,56 +377,26 @@ test "variables" {
 }
 ```
 
-Assigning to a `let` is an error:
+Assigning to a `let` is a compile error. A few naming and usage rules hold
+everywhere:
 
-```text
-main.truss:3:3: error[types.not_assignable]: `count` cannot be mutated here: only a `var`, a `mut` parameter, or `mut self`, and their parts, can be assigned.
-  |   count = 1
-  |   ^^^^^
-
-1 error
-```
-
-A few rules about names hold everywhere in Truss:
-
-- Values, functions, fields, and modules are `lower_snake_case`. Types,
-  variants, traits, and capabilities are `UpperCamelCase`.
-- **A name cannot shadow another name in scope.** Writing `let name =
-  name.trim()` inside a function whose parameter is `name` is an error, so a
-  name means one thing throughout its scope:
-
-  ```text
-  main.truss:2:7: error[resolve.shadowed_name]: `name` is already a parameter, and a name cannot shadow another. Choose another name.
-    |   let name = name.trim()
-    |       ^^^^
-
-  1 error
-  ```
-
-- **Unused variables produce a warning.** Write `_` in place of a name you do
-  not need.
-- **Every value is used.** A statement whose value is not `Unit` is an error,
-  so a result cannot be dropped by accident. `let _ = expression` discards
-  a value on purpose.
+- Values, functions, fields, and modules use `lower_snake_case`. Types,
+  variants, traits, and capabilities use `UpperCamelCase`.
+- **Shadowing is forbidden.** Declaring `let name = name.trim()` when `name`
+  is already in scope is an error, so each name refers to a single binding
+  throughout its scope.
+- **Unused variables produce a warning.** Write `_` to ignore a binding.
+- **Unused values are errors.** A statement whose type is not `Unit` cannot
+  be silently discarded; write `let _ = expression` to discard a value
+  explicitly.
 
 ### Constants
 
-A `let` outside any function is a constant. It states its type, and its
-value is computed when the program is compiled:
+A top-level `let` defines a compile-time constant with an explicit type:
 
 ```truss
 let seconds_per_hour: UInt64 = 60 * 60
 
-test "a constant" {
-  assert seconds_per_hour == 3600
-}
-```
-
-A constant's value can call functions. `truss check` evaluates them at
-compile time, and the program stores the result as data, so a lookup table
-costs nothing at startup:
-
-```truss
 fn to_seconds(hours: UInt64) -> UInt64
   requires hours * 60 * 60 <= UInt64.maximum
 {
@@ -579,44 +406,27 @@ fn to_seconds(hours: UInt64) -> UInt64
 let seconds_per_day: UInt64 = to_seconds(24)
 let greeting: String = "A day has ${seconds_per_day} seconds."
 
-test "constants that call functions" {
+test "constants" {
+  assert seconds_per_hour == 3600
   assert seconds_per_day == 86400
   assert greeting.length() == 24
 }
 ```
 
-- **The value is built from literals, other constants, operators, and calls,**
-  and from records, variants, collections, and strings built from them.
-  An `if` or a loop goes in a function that the constant calls.
-- **A constant's calls use no capability.** The compiler has no clock,
-  console, or file to give them, and a constant cannot panic or run forever.
-  Calling `Clock.now()` in a constant is an error:
-
-  ```text
-  main.truss:1:24: error[capabilities.not_available]: This call uses `Clock`, but the value of a constant may use no capability. A constant is computed when the program is compiled, and a build has no capabilities.
-    | let started: Instant = Clock.now()
-    |                        ^^^^^^^^^^^
-
-  1 error
-  ```
-
-- **Proofs know constant values.** Because the compiler evaluates constants
-  when checking the program, contracts and proofs can rely on their values
+- **Constants are evaluated at compile time** and stored as static data, so
+  lookup tables cost nothing at startup and proofs know their values
   ([Chapter 13](#13-contracts-and-proofs)).
-- **A constant is data,** so its type holds no function and nothing that
-  exists only at run time, such as an open file.
-- **A constant cannot depend on itself,** directly or through a function
-  that it calls.
-
-Truss has no mutable global variables: a top-level `let` never changes, and
-`var` appears only inside functions. State that changes lives in variables,
-in the values passed to functions, or behind a capability.
+- **Constant expressions are pure data.** They can call pure functions (no
+  capabilities, `Panic`, or `RunForever`), cannot contain functions or
+  run-time handles, and cannot depend on themselves cyclically.
+- **Truss has no mutable globals.** `var` is allowed only inside functions;
+  mutable state lives in local variables, `mut` parameters, or capabilities.
 
 ### Data types
 
-Every value has a type, and the compiler infers the type of each variable
-from the statement that declares it. You write a type where the statement
-alone does not decide it, as in `let small: UInt8 = 3`.
+Every value has a static type. The compiler infers a variable's type from
+its declaration when unambiguous; write an annotation when needed, as in
+`let small: UInt8 = 3`.
 
 #### Integers
 
@@ -638,28 +448,15 @@ test "integer literals" {
 }
 ```
 
-A literal takes its type from where it is used. `let million = 1_000_000`
-is an `Int64`, the type a literal has when nothing else decides it. Sizes and
-counts, such as the result of `length()`, are `UInt64`.
+An integer literal takes its type from context, defaulting to `Int64`. Sizes
+and counts, such as `length()`, have type `UInt64`.
 
-**Integer types never convert implicitly.** Adding a `UInt8` to a `UInt64`
-is an error, with a fix that converts the narrower one:
-
-```text
-main.truss:2:3: error[types.mismatched_integers]: Integer types never convert implicitly: this compares or combines `UInt8` with `UInt64`.
-  |   small + large
-  |   ^^^^^^^^^^^^^
-  fix: Convert the left side to `UInt64`.
-    replace "small" with "UInt64.from_integer(small)" at main.truss:2:3
-
-1 error. `truss check --fix` fixes it.
-```
-
-A conversion between built-in number types is a method of the target type.
-`from_integer` converts a value that the prover can show fits, which a value
-of a narrower type always does. In code that has `Panic`, it also converts a
-value that may not fit, and panics if the value does not. `try_from_integer`
-returns a `Result` for a value that may not fit:
+**Integer types never convert implicitly.** Combining a `UInt8` with a
+`UInt64` is a compile error. Conversions are explicit methods on the target
+type: `from_integer` converts values proven to fit (always true when
+widening; panics on overflow under `uses Panic`), `try_from_integer` returns
+a `Result` for narrowing conversions, and `to_float64` / `to_float32` /
+`Int64.try_from_float64` convert between integers and floats:
 
 ```truss
 test "conversions" {
@@ -671,9 +468,6 @@ test "conversions" {
   assert wide.to_float64() == 200.0
 }
 ```
-
-`to_float64` and `to_float32` turn an integer into a float, and
-`Int64.try_from_float64` turns a float back into an integer when it fits.
 
 #### Integer overflow
 
@@ -776,10 +570,10 @@ out of bounds is proven even in code that has `Panic`.
 
 #### Floating point
 
-`Float64` and `Float32` follow IEEE 754. A float operation never fails:
-dividing by zero gives an infinity, and `0.0 / 0.0` gives NaN. Float
-literals have a decimal point, `0.5`, or an exponent, `1e-9`, and are
-`Float64` unless the context says otherwise.
+`Float64` and `Float32` follow IEEE 754. Floating-point operations never
+panic: division by zero produces infinity, and `0.0 / 0.0` produces NaN.
+Float literals use a decimal point (`0.5`) or an exponent (`1e-9`) and
+default to `Float64`.
 
 ```truss
 test "floats" {
@@ -792,16 +586,16 @@ test "floats" {
 
 #### Booleans, characters, and strings
 
-`Bool` has two values, `true` and `false`. Conditions are always `Bool`:
-Truss never treats a number or a string as true or false.
+`Bool` has two values, `true` and `false`. Conditions must be `Bool`: Truss
+never coerces numbers or strings to booleans.
 
-`Character` is a Unicode scalar value. A character literal is a string
-tagged with its type, `Character"é"`, which the compiler checks holds
-exactly one character.
+`Character` is a Unicode scalar value. A character literal is a tagged
+string, `Character"é"`, verified at compile time to hold a single scalar
+value.
 
-`String` is UTF-8 text. A string literal is written in double quotes, and
-`${...}` interpolates a value into it. Strings have no `+` operator.
-[Chapter 7](#strings) covers strings.
+`String` is UTF-8 text. String literals use double quotes and support
+`${...}` interpolation. Strings have no `+` operator
+([Chapter 7](#strings)).
 
 ```truss
 test "booleans, characters, and strings" {
@@ -816,16 +610,16 @@ test "booleans, characters, and strings" {
 
 #### Unit and Never
 
-`Unit` is the type with one value, also written `Unit`. A function that
-returns nothing returns `Unit`. `Never` is the type with no values: an
-expression of type `Never`, such as `return` or `break`, never finishes, so
-it can stand where any type is expected.
+`Unit` has a single value, also written `Unit`; functions without a `->`
+return type return `Unit`. `Never` is the uninhabited type: diverging
+expressions such as `return` or `break` have type `Never` and unify with
+any expected type.
 
 #### Arrays
 
-`Array[Element, count]` holds exactly `count` elements, stored in place
-rather than on the heap. An array literal is written like a list literal,
-where an array is expected:
+`Array[Element, count]` stores exactly `count` elements inline rather than
+on the heap. An array literal uses `[...]` syntax when an array type is
+expected:
 
 ```truss
 test "arrays" {
@@ -834,11 +628,9 @@ test "arrays" {
 }
 ```
 
-Most collections are `List`s, which grow; [Chapter 7](#7-collections)
-covers both.
-
-Where another language returns a tuple, a Truss function returns a record
-with named fields, which [Chapter 5](#5-records-and-sum-types) introduces.
+Most collections use growable `List`s ([Chapter 7](#7-collections)). Where
+other languages return anonymous tuples, Truss uses records with named
+fields ([Chapter 5](#5-records-and-sum-types)).
 
 ### Functions
 
@@ -893,24 +685,22 @@ test "calling functions" {
   precondition that every call proves, as the test's calls do.
   [Chapter 13](#13-contracts-and-proofs) covers clauses.
 
-Truss has no overloading by argument types: one name in a scope is one
-function. The order of definitions in a file never matters, so a function
-can call one defined below it.
+Truss has no overloading by argument types: each name in a scope refers to a
+single function. Definition order within a file does not matter.
 
 ### Comments
 
-Truss has no comments. When you want to explain code, put the explanation
-where the compiler checks it:
+Truss has no comments. Put documentation where the compiler checks it:
 
-| What a comment would say | Where it goes in Truss |
+| Intent | Truss form |
 |---|---|
-| What a definition is for | Its name |
-| What a function does | Its signature, `requires`, and `ensures` |
-| A fact that always holds | An invariant or a law |
-| How long a call takes | A `cost` clause |
-| An example of use | A test, named for what it shows |
-| Why a piece of code exists | A name, such as `treat_missing_account_as_empty` |
-| What a package is for | A Markdown file beside the code |
+| Purpose of a definition | Its name |
+| Preconditions and postconditions | Signature, `requires`, and `ensures` |
+| Property that always holds | Type `invariant` or trait `law` |
+| Performance guarantee | `cost` clause |
+| Usage example | A `test` named for the behavior it checks |
+| Rationale for a branch or rule | A descriptive helper name, such as `treat_missing_account_as_empty` |
+| Package overview | A Markdown file beside the code |
 
 ### Control flow
 
@@ -1089,26 +879,12 @@ main.truss:3:22: error[ownership.use_after_move]: `name` is used after it was mo
 1 error. `truss check --fix` fixes it.
 ```
 
-Leaving out `own` is an error too, because a move or a copy is always
-written where it happens:
-
-```text
-main.truss:2:18: error[ownership.needs_owned]: An owned value is needed here, and `name` is a place. Pass it `own` to move it, or copy it.
-  |   mut names.push(name)
-  |                  ^^^^
-  fix: Move it with `own`.
-    insert "own " at main.truss:2:18
-  fix: Copy it.
-    insert ".copy()" at main.truss:2:22
-
-1 error
-```
-
-An owned value is needed wherever a value is stored: in a `var`, an `own`
-parameter, a record field, a collection element, and a function's result. A
-*place*, that is, a variable or a field or element of one, written there
-needs `own` or `.copy()`. A *temporary*, a value that a call or a literal
-just produced, needs neither, since nothing else holds it.
+Leaving out `own` is also an error because moves and copies are always
+explicit. An owned value is required wherever a value is stored: in a `var`,
+an `own` parameter, a record field, a collection element, or a return value.
+A *place* (a variable, field, or element) in one of those positions needs
+`own` or `.copy()`; a *temporary* (a literal or call result) needs neither
+because nothing else aliases it.
 
 ### Parameter modes
 
@@ -1117,9 +893,9 @@ every place it passes:
 
 | Parameter | Call | The function may |
 |---|---|---|
-| `items: List[Int64]` | `has_negative(items)` | Read the caller's value, which it sees without a copy |
-| `items: mut List[Int64]` | `clear(mut items)` | Change the caller's value, which the caller sees afterward |
-| `item: own String` | `keep(own item)` | Keep the value: the caller gives it up |
+| `items: List[Int64]` | `has_negative(items)` | Read the caller's value without copying it |
+| `items: mut List[Int64]` | `clear(mut items)` | Mutate the caller's value in place |
+| `item: own String` | `keep(own item)` | Take ownership of the value |
 
 A read-only parameter copies nothing, so a `List`, a list literal, an
 `Array`, and a slice such as `numbers[1..]` all pass to a parameter declared
@@ -1218,9 +994,10 @@ main.truss:3:7: error[ownership.mutated_while_viewed]: `items` cannot be passed 
 then point into freed memory. Using `middle` before the `push`, and not
 after it, compiles.
 
-**A view never outlives what it views.** A function returns a view only of
-what its parameters view, as `tail` does. Returning a view of a local is an
-error, because the local is freed when the function returns:
+**A view cannot outlive its owner.** A function can return a view only of
+values viewed by its parameters, as `tail` does. Returning a view of a local
+variable is rejected because the local is freed at return, which would leave
+a dangling view:
 
 ```text
 main.truss:3:3: error[ownership.view_escapes]: This returns a view of `items`, which is dropped when the function returns, so the view would dangle. A function returns a view only of its parameters.
@@ -1230,15 +1007,14 @@ main.truss:3:3: error[ownership.view_escapes]: This returns a view of `items`, w
 1 error
 ```
 
-A view cannot be stored where an owned value goes, such as a field declared
-`String` of a type that outlives the function. A field declared
-`view String` holds one, and a view held in a record or a list makes that
-record or list a view too.
+A view cannot be stored in an owned field such as `String`. A field declared
+`view String` holds a view, and any record or list containing a view field
+is itself a view.
 
 ### Lending methods
 
-Some methods hand back a part of their receiver instead of a new value. A
-*lending* method declares `lends` where a result type would go:
+Some methods lend a part of their receiver instead of returning a new value.
+A *lending* method writes `lends` in place of `->`:
 
 ```text
 public fn List[Element].get(self, index: UInt64) lends Option[Element]
@@ -1289,10 +1065,10 @@ does not extend a temporary's lifetime.
 
 ### Moving out of a place
 
-A field can be moved out of a value with `own`, and the value is whole again
-once the field is given a new value. A `mut` parameter can be moved out of
-the same way, as long as it is given a value again before the function
-returns. `Option.take` is written this way, and leaves `None` behind:
+A field can be moved out of a value with `own`, and the value is usable again
+once that field is reinitialized. A `mut` parameter can be moved out of the
+same way, provided it is reinitialized before the function returns.
+`Option.take` works this way, leaving `None` behind:
 
 ```truss
 fn take_first(names: mut List[String]) -> Option[String] {
@@ -1512,9 +1288,15 @@ test "methods" {
   trait ([Chapter 9](#9-generics-traits-and-laws)).
 
 A method can have up to three overloads that differ only in the mode of
-`self`. The mode written at the call site picks one, as `filter` on a list
-copies the elements it keeps when called on a view, and moves them when
-called on an owned list.
+`self`, selected by the mode keyword at the call site:
+
+```text
+fn List[Element: Copyable].filter(self, keep: fn(Element) -> Bool) -> List[Element]
+fn List[Element].filter(own self, keep: fn(Element) -> Bool) -> List[Element]
+```
+
+`names.filter(...)` copies the retained elements, while
+`own names.filter(...)` moves them, working even for non-`Copyable` elements.
 
 ### Sum types
 
@@ -1543,9 +1325,9 @@ test "a sum type" {
 }
 ```
 
-In an expression, a variant is written under its type, `Message.Move`. In a
-pattern, it is written alone, `Move(x, y)`, because the compiler looks it up
-in the type of the value being matched.
+In an expression, a variant is qualified by its type, `Message.Move`. In a
+pattern, it is written unqualified, `Move(x, y)`, because the compiler
+resolves it from the scrutinee's type.
 
 `Move(x, y)` matches by name, not by position: each bare name binds the
 field it names, so `Move(y, x)` means the same. A label binds a field to
@@ -1711,8 +1493,7 @@ main.truss:6:5: warning[patterns.unreachable_arm]: Earlier arms already match ev
 A constant of a type, such as `Config.quiet`, is written with its type, as
 in `Config.quiet => ...`.
 
-Every `match` covers every case, and the compiler warns about an
-unreachable arm:
+Every `match` must be exhaustive, and unreachable arms produce a warning:
 
 ```text
 main.truss:7:3: error[patterns.not_covered]: This `match` does not cover every case: `Empty` is not covered.
@@ -1722,16 +1503,6 @@ main.truss:7:3: error[patterns.not_covered]: This `match` does not cover every c
     insert "\n    Empty => todo" at main.truss:9:32
 
 1 error. `truss check --fix` fixes it.
-```
-
-```text
-main.truss:4:5: warning[patterns.unreachable_arm]: Earlier arms already match everything this arm matches, so it is never reached.
-  |     0 => "none"
-  |     ^^^^^^^^^^^
-  fix: Delete the arm.
-    delete "\n    0 => \"none\"" at main.truss:3:15
-
-1 warning. `truss check --fix` fixes it.
 ```
 
 #### is
@@ -1858,25 +1629,23 @@ fn span(first: UInt32, second: UInt32) -> UInt32 {
 ### Paths and use
 
 `use` imports a module, never a single name. After `use geometry.measure`,
-code writes `measure.manhattan`. The module's last name stays on every name
-from it, so a reader always sees where a name comes from.
+code writes `measure.manhattan`: calls remain qualified by the module's
+final segment so a reader always sees where each name comes from.
 
-- Every path starts with a package's name, even inside that package. Truss
-  has no relative paths, such as Rust's `super` and `self::`.
-- A full path works without a `use`: `geometry.measure.manhattan(...)`.
-- A local named like an imported module hides the module where it is in
-  scope: in `for measure in measures { measure.total() }`, `measure` is the
-  local. Name the local something else to call the module there.
-- There are no import aliases. Importing two modules with the same last name
-  is an error, and so is importing a module named like a definition of the
-  file's module.
-- An unused `use` is a warning, with a fix that deletes it.
-- The modules of a package may use each other in a cycle.
+- Every path starts with a package name, even inside that package; Truss has
+  no relative paths such as `super` or `self::`.
+- A full path works without `use`: `geometry.measure.manhattan(...)`.
+- A local variable with the same name as an imported module shadows that
+  module within its scope.
+- There are no import aliases. Importing two modules with the same final
+  segment, or one matching a definition in the current module, is an error.
+- An unused `use` produces a warning.
+- Modules within a package may depend on each other cyclically.
 
-The *prelude* is in scope everywhere with no `use`. It holds the built-in
-types, `Option`, `Result`, `List`, `Map`, `Set`, `String`, `ExitCode`, `Path`, the core traits such as `Equal` and
-`Ordered`, and the standard capabilities such as `Console`. No definition can
-take a prelude name.
+The *prelude* is in scope everywhere without `use`. It holds built-in types,
+`Option`, `Result`, `List`, `Map`, `Set`, `String`, `ExitCode`, `Path`, core
+traits such as `Equal` and `Ordered`, and standard capabilities such as
+`Console`. No definition can reuse a prelude name.
 
 ### Visibility
 
@@ -1907,20 +1676,10 @@ geometry/point.truss:4:4: warning[usage.unused_function]: Nothing in `geometry` 
 The warning comes with it: a private definition that nothing in its package
 uses is dead code.
 
-An *opaque* type hides its representation outside its package, so the
-package can change the representation without breaking anyone. Other
-packages build such a type only through its public functions:
-
-```text
-app/main.truss:7:16: error[types.private_field]: `Point` is opaque, so only its own package can build it.
-  |   let corner = geometry.Point(x: 3, y: 4)
-  |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-1 error
-```
-
-A public signature cannot mention a private or internal type, since a
-caller could not name it.
+An *opaque* type hides its representation outside its package so the package
+can change its fields without breaking callers. External packages construct
+or inspect an opaque type only through its public functions, and a public
+signature cannot mention a private or internal type.
 
 ### Packages
 
@@ -2007,54 +1766,39 @@ $ truss run
 (3, 4)
 ```
 
-`truss check` in the project's directory checks every package of the
-project. A project's manifest can also set how long each test may run:
+`truss check` in the project directory checks every package in the project.
+A project manifest can also configure the per-test time limit (default 10
+seconds) and the x86-64 target CPU level (`"v1"` through `"v4"`, default
+`"v3"`):
 
 ```toml
 [project]
 
 [test]
 time_limit = 10
-```
 
-It can also set the level of x86-64 CPU that its programs are built for:
-
-```toml
 [build]
 x86_64_level = "v2"
 ```
 
-The levels are `"v1"`, which every x86-64 CPU has, to `"v4"`, and a program
-is built for `"v3"` unless the manifest says otherwise. A higher level gives
-the C compiler more instructions to use and runs on fewer machines. An
-emulator or a virtual machine can provide a lower level than the CPU it runs
-on. A program built for a level that its machine lacks says so when it
-starts:
-
-```text
-This program needs a CPU with AVX, which this machine lacks. To build it for this machine, set x86_64_level = "v2" under [build] in the project's truss.toml.
-```
-
-The level changes no result of a program, so a test's cached result holds
-at every level.
-
-A package that is not inside a project is a project of its own, as every
-package in the earlier chapters was.
+Lower x86-64 levels support older CPUs and virtual machines; a binary built
+for a level the host CPU lacks reports the missing feature at startup and
+exits. A package outside any `[project]` directory is a single-package
+project of its own.
 
 ### The registry
 
-Packages from the registry are named with their owner, as in
-`acme.geometry`. `truss add acme.geometry` adds one to the manifest, with
-no capabilities granted, and records its version in the project's lock
-file, `truss.lock`. `truss upgrade` moves to newer versions, and `truss
-publish 1.4.2` publishes a package that is finished, as version 1.4.2: no
-errors, every proof done, no `todo`, and every deterministic test passing.
+Registry packages are namespaced by owner, such as `acme.geometry`.
+`truss add acme.geometry` adds a dependency with no capabilities granted and
+records its version in `truss.lock`. `truss upgrade` updates dependencies,
+and `truss publish 1.4.2` publishes a package once all proofs pass, no
+`todo` or `echo` remains, and all deterministic tests pass.
 
-Every release under one name is compatible with the ones before it, which its
-author promises: a public definition stays at its path, a `requires` gets no
-stronger, an `ensures` no weaker, and a cost no greater. An incompatible
-change is a new package, named with `_v2` after the old name, so both
-versions can be used in one build.
+Releases under the same package name are backwards compatible: public
+definitions stay at their paths, preconditions never strengthen,
+postconditions never weaken, and costs never increase. Breaking changes use
+a new package name (such as `acme.geometry_v2`), allowing both versions in
+one build.
 
 ## 7. Collections
 
@@ -2085,16 +1829,8 @@ test "building a list" {
 }
 ```
 
-An empty literal does not say what it holds, so its `let` or `var` states the
-type:
-
-```text
-main.truss:2:7: error[types.cannot_infer]: The type of `names` cannot be inferred from this statement alone. Declare `names` with a type.
-  |   var names = []
-  |       ^^^^^
-
-1 error
-```
+An empty list literal does not determine its element type, so declare its
+type explicitly as in `var names: List[String] = []`.
 
 #### Reading elements
 
@@ -2339,21 +2075,11 @@ test "taking text apart" {
 }
 ```
 
-**A string's `length` is its size in bytes.** `ï` takes two bytes in UTF-8,
-so `"naïve"` has length 6 and five characters. Strings cannot be indexed,
-because an index could fall in the middle of a character:
-
-```text
-main.truss:2:3: error[types.not_indexable]: Strings cannot be indexed: say which you mean with `bytes()` or `characters()`.
-  |   text[0]
-  |   ^^^^^^^
-
-1 error
-```
-
-`characters()` gives the characters one at a time, `bytes()` gives the
-bytes, and `graphemes()` gives the units a reader sees as one character.
-`truss show String` lists the rest.
+**A string's `length()` is its byte length.** `ï` takes two bytes in UTF-8,
+so `"naïve"` has length 6 and 5 characters. Indexing a `String` directly
+(`text[0]`) is a compile error because a byte offset could split a UTF-8
+code point. Use `characters()`, `bytes()`, or `graphemes()` instead.
+`truss show String` lists the remaining methods.
 
 #### Parsing
 
@@ -2432,20 +2158,12 @@ test "maps" {
   tuple type, so `name, port` binds each key and value. `ports.keys()` and
   `ports.values()` visit one of the two.
 
-A key type implements `Hash` and `Ordered`, which a record or sum type
-derives. A type without them cannot be a key:
-
-```text
-main.truss:3:16: error[types.unsatisfied_bound]: `Map[Point, UInt64]` needs `Point: Hash`, which does not hold here.
-  | fn visits() -> Map[Point, UInt64] {
-  |                ^^^^^^^^^^^^^^^^^^
-```
-
-`derives Equal, Hash, Ordered` on `Point` makes it a key type.
+A map key type must implement `Hash` and `Ordered` (`derives Equal, Hash,
+Ordered` on a record or sum type).
 
 ### Sets
 
-A `Set` holds distinct elements, in the order they were inserted:
+A `Set` holds distinct elements in insertion order:
 
 ```truss
 test "sets" {
@@ -2458,8 +2176,8 @@ test "sets" {
 }
 ```
 
-A set literal is written like a list literal, where a `Set` is expected.
-Inserting an element twice keeps one.
+A set literal uses `[...]` syntax when a `Set` type is expected. Inserting a
+duplicate element leaves the set unchanged.
 
 ### More collections
 
@@ -2640,17 +2358,9 @@ of stopping the program; the fourth lets callers that prove the condition
 omit `Panic` while callers that cannot declare `uses Panic`, as the next
 section shows.
 
-`unreachable` marks code that should never run. It is a proof obligation
-too, and only the first approach meets it: you must show the point cannot be
-reached.
-
-```text
-main.truss:2:24: error[prover.unreachable]: This `unreachable` may be reached.
-  |   if flag { 1 } else { unreachable }
-  |                        ^^^^^^^^^^^
-
-1 error
-```
+`unreachable` marks code that must never execute. It is also a proof
+obligation: the compiler rejects `unreachable` unless the facts on that path
+prove it cannot be reached.
 
 ### Unrecoverable errors with Panic
 
@@ -2771,20 +2481,20 @@ test "one function for many types" {
 }
 ```
 
-`Ordered` gives `largest` the comparison operators, and `Copyable` gives it
-`copy()`. Inside the function, a value of type `Element` can do only what
-its bounds allow. The compiler infers the type arguments at each call. Where
-it cannot, a call writes them in brackets, as in
-`List[String].with_capacity(8)`.
+`Ordered` provides the comparison operators, and `Copyable` provides
+`copy()`. Inside the function, a value of type `Element` supports only the
+operations its bounds declare. The compiler infers type arguments at each
+call site; when inference cannot determine them, supply them in brackets, as
+in `List[String].with_capacity(8)`.
 
-Generic code is *monomorphized*: it is compiled once for each set of type
-arguments, so a generic function is as fast as one written for a single
-type.
+Generic code is *monomorphized*: compiled separately for each instantiation,
+so a generic function has the same run-time performance as a monomorphic
+one.
 
 #### Value parameters
 
-A lowercase type parameter is a `UInt64` known when the code is compiled. An
-array's length is one:
+A lowercase generic parameter is a compile-time `UInt64`, such as an array's
+length:
 
 ```truss
 fn last_of[count: UInt64](values: Array[Int64, count]) -> Int64
@@ -2799,8 +2509,8 @@ test "a value parameter" {
 }
 ```
 
-`count` is a value in the body and in the contract, so `values[count - 1]`
-is in bounds wherever `count > 0`.
+`count` is available in both the body and the contract, so `values[count - 1]`
+is proven in bounds when `count > 0`.
 
 ### Generic types
 
@@ -2877,13 +2587,12 @@ test "traits" {
 ```
 
 - `impl Summary for Article` implements the trait for a type. `Article`
-  keeps the provided `summarize`, and `Post` replaces it.
-- Every method terminates unless its trait's `uses` names `RunForever`, so
-  neither the trait nor the `impl` writes anything about termination.
-  [Chapter 13](#termination) explains termination.
-- `announce[Item: Summary]` accepts any type that implements `Summary`.
-- No trait is imported: calling `item.summarize()` finds the method through
-  the type's `impl`s.
+  inherits the provided `summarize`, while `Post` overrides it.
+- Termination is the default: every trait method terminates unless its
+  signature declares `uses RunForever` ([Chapter 13](#termination)).
+- `announce[Item: Summary]` accepts any type implementing `Summary`.
+- Traits do not need to be imported to call their methods; method lookup
+  resolves them through the type's `impl`s.
 
 A trait can require others: `trait Ordered: Equal` means every `Ordered`
 type is `Equal` first, and a bound of `Ordered` includes `Equal`.
@@ -2956,7 +2665,7 @@ test "derived implementations" {
   let text = json.encode(account)
   assert text == "{\"owner\":\"Ada\",\"balance\":10}"
   let decoded: Result[Account, json.Error] = json.decode(text)
-  assert own decoded.ok() == Some(own account)
+  assert decoded == Ok(own account)
 }
 ```
 
@@ -2966,22 +2675,15 @@ test "derived implementations" {
 | `Ordered` | Variants in declaration order, then fields in declaration order |
 | `Hash` | A hash of the fields |
 | `Default` | Each field's default, or its type's `default()` |
-| `serialization.Serialize`, `serialization.Deserialize` | The type's form in JSON, TOML, and the other formats of the standard library |
+| `serialization.Serialize`, `serialization.Deserialize` | Serialization for JSON, TOML, and other standard formats |
 
-A derived trait needs every field to have it, and `Ordered` and `Hash` need
-a derived `Equal` too.
-
-A derived method costs what its fields' methods cost, plus a constant. A
-record of numbers compares in constant time, so sorting a list of them
-proves `cost time O(n * log(n))`. A `String` field compares in time that
-grows with its text, so a record that holds one has no constant bound on
-`compare`. `max`, `min`, and `clamp` cost `O(time(Self.compare))`, so they
-take constant time on an integer and on a record of numbers.
+Deriving a trait requires every field's type to implement that trait, and
+deriving `Ordered` or `Hash` also requires `Equal`.
 
 #### Display
 
-`Display` is the trait that interpolation uses. Its one method pushes the
-value's text onto a `String`:
+`Display` formats values for string interpolation by pushing text onto a
+`String`:
 
 ```text
 public trait Display {
@@ -2989,15 +2691,15 @@ public trait Display {
 }
 ```
 
-[Chapter 8](#recoverable-errors-with-result) implemented it for an error
-type. Every type also has *debug output*, which needs no trait:
-[Chapter 12](#echo) shows it.
+[Chapter 8](#recoverable-errors-with-result) implemented `Display` for
+`SettingError`. Every type also has built-in debug output ([Chapter
+12](#echo)).
 
 #### Operators
 
-The arithmetic operators call traits. `a + b` calls `Add.add`, which uses
-`Panic unless add_is_defined`, so a type of your own states where its
-operation is defined, just as the integers do:
+Arithmetic operators dispatch to traits. `a + b` calls `Add.add`, which
+declares `uses Panic unless self.add_is_defined(right)` so custom types
+specify when addition is defined, just as built-in integers do:
 
 ```truss
 type Cents(amount: Int64)
@@ -3074,10 +2776,10 @@ law symmetric(first: Self, second: Self)
 }
 ```
 
-A derived implementation satisfies its trait's laws. A hand-written one must
-prove them, which is what keeps generic code honest: a `Map` can rely on
-`==` being an equality because every key type's `impl` was proven to make it
-one. A trait of your own can have laws:
+A derived implementation automatically satisfies its trait's laws. A
+hand-written `impl` must prove them so generic code can rely on them: `Map`,
+for example, depends on every key type's `Equal` implementation satisfying
+reflexivity, symmetry, and transitivity. Custom traits can declare laws too:
 
 ```truss
 trait Combine: Equal {
@@ -3132,12 +2834,12 @@ main.truss:13:1: error[prover.law]: The law `Combine.left_identity` may not hold
 1 error
 ```
 
-This is a rule you will meet again in [Chapter 13](#13-contracts-and-proofs):
-what other code may rely on is what a signature says.
+This rule recurs in [Chapter 13](#13-contracts-and-proofs): callers rely
+only on a function's signature, never its body.
 
-When the prover cannot prove a law from the contracts alone, a *law proof*
-gives the steps: `proof Combine.left_identity for Maximum { ... }`.
-[Chapter 13](#theorems-and-proof-blocks) shows proofs.
+When the prover cannot deduce a law from the contracts alone, a *law proof*
+supplies the steps: `proof Combine.left_identity for Maximum { ... }`
+([Chapter 13](#theorems-and-proof-blocks)).
 
 ### Values of several types in one list
 
@@ -3232,30 +2934,17 @@ test "lambdas" {
 }
 ```
 
-- **`fn(value) { ... }` is a lambda.** Its body's last expression is its
-  result.
-- **A lambda's types come from where it is used.** `apply_twice` declares
-  `step: fn(Int64) -> Int64`, so `value` is an `Int64`. The types flow from
-  outside in, never from the lambda's body, so a parameter that nothing
-  gives a type is an error:
-
-  ```text
-  main.truss:2:18: error[types.cannot_infer]: The type of `value` cannot be inferred from where this lambda is used. Declare `value` with a type.
-    |   let twice = fn(value) { value * 2 }
-    |                  ^^^^^
-
-  1 error
-  ```
-
-- **A parameter can declare its type,** as a function's parameter does.
-  `halve` is passed nowhere, so its annotation gives it the type
-  `fn(Int64) -> Int64`. When a lambda is passed to a parameter, its
-  annotation must match the parameter's type and mode, as `score: mut Int64`
-  would for `update_each`. A lambda declares no result type: its result is
-  its body's value.
-
-- **A lambda reads the variables around it,** as the lambda in `above` reads
-  `threshold`, but it cannot change them:
+- **`fn(value) { ... }` is a lambda.** Its final expression is its return
+  value.
+- **Parameter types flow from the call site.** `apply_twice` declares
+  `step: fn(Int64) -> Int64`, so `value` is inferred as `Int64`. Type
+  inference never looks inside the lambda body, so a standalone lambda such
+  as `halve` must annotate its parameters (`score: Int64`). When a lambda is
+  passed to a parameter, any annotation must match the parameter's type and
+  mode (for example, `score: mut Int64` for `update_each`). Lambdas do not
+  annotate return types.
+- **A lambda captures variables from its enclosing scope read-only** (as
+  `above` captures `threshold`), and cannot mutate them:
 
   ```text
   main.truss:4:5: error[types.not_assignable]: A lambda cannot mutate its captures, and `total` is from outside it. Return the new value instead, or use a loop.
@@ -3265,14 +2954,13 @@ test "lambdas" {
   1 error
   ```
 
-- **A lambda's parameter can be `mut`** when its function type says so.
-  `update_each` lends each element to the lambda `mut`, so `score = score /
-  2` changes the list.
-- **A lambda's capabilities come from its body.** A lambda that prints uses
-  `Console`, and one with a loop that may never end uses `RunForever`.
-- `return` and `?` in a lambda leave the lambda, not the function around it.
-  `break` and `continue` cannot reach a loop outside it.
-- A lambda is always passed inside the call's parentheses.
+- **A lambda parameter can be `mut`** when the expected function type allows
+  it (`update_each` lends each element `mut`).
+- **A lambda's capabilities are inferred from its body.** Printing requires
+  `Console`; a loop with no measure requires `RunForever`.
+- `return` and `?` exit the lambda, not the enclosing function. `break` and
+  `continue` cannot target an enclosing loop.
+- Lambdas are always passed inside call parentheses.
 
 ### Function types
 
@@ -3305,10 +2993,10 @@ test "a named function as a value" {
 }
 ```
 
-`truss show` tells you what a callback may do and what it is told. `filter`'s
-callback may use whatever its caller can, and may rely on receiving an
-element of the list. The result holds the elements for which it answered
-`true` ([Callback contracts](#callback-contracts)):
+`truss show` displays a callback's capabilities and contracts. `filter`'s
+callback inherits its caller's capabilities, may rely on receiving an element
+of the list, and every retained element satisfies its postcondition
+([Callback contracts](#callback-contracts)):
 
 ```text
 $ truss show List.filter
@@ -3378,32 +3066,22 @@ test "a lambda that may run forever" uses RunForever {
 }
 ```
 
-- **`generic Granted` names a capability parameter,** a set of capabilities
-  that each call fills in from the functions it passes. Nothing declares it
-  but its uses: every `generic Granted` in one signature is the same set.
-- `uses generic Granted` on `visit_all` says it uses exactly what `visit`
-  uses. A pure caller passing a pure lambda needs nothing, and `print_all`,
-  whose lambda prints, needs `uses Console`.
-- **Termination is passed on the same way.** `RunForever` is a capability,
-  so `visit_all` terminates when the lambda passed to it does. In
-  `wait_for_each`, the lambda's loop may never end, so the call to
-  `visit_all` may not either, and `wait_for_each` must say so. Without
-  `RunForever`:
-
-  ```text
-  main.truss:4:3: error[capabilities.not_available]: This call uses `RunForever`, which is not available here. Declare it with `uses RunForever`.
-    |   visit_all(names, visit: fn(name) {
-    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  ```
-
-This is *polymorphic termination*: a higher-order function terminates
-exactly when the functions passed to it do, with no promise written for
-either.
+- **`generic Granted` names a capability parameter**: a capability set filled
+  in at each call site from the callback's effects. Every `generic Granted`
+  in the same signature refers to the same set.
+- `uses generic Granted` on `visit_all` forwards the callback's capabilities
+  to callers: a pure callback needs no capability, while `print_all` requires
+  `uses Console`.
+- **Termination is polymorphic in the same way.** Because `RunForever` is a
+  capability, `visit_all` terminates whenever its callback terminates. In
+  `wait_for_each`, the callback's `while` loop requires `RunForever`, so
+  `wait_for_each` must declare `uses RunForever`.
 
 ### Callback contracts
 
-A parameter's function type can promise its callee something of each
-result, and a callee's contract can say what the function passed returned:
+A function-typed parameter can state a postcondition on its result, and the
+enclosing function's contract can reference a callback's postcondition
+([Chapter 13](#13-contracts-and-proofs)):
 
 ```truss
 fn pick(
@@ -3444,25 +3122,25 @@ test "callback contracts" {
 }
 ```
 
-- **The function passed keeps the `ensures` of its parameter's type.** `pick`
-  indexes with `choose`'s result, which the type promises is below `count`.
-  A lambda passed for `choose` proves that, as `fn(count) { count - 1 }`
-  does, and a named function's own `ensures` must imply it.
-- **`transform.ensures(inner, output)` names the postcondition of the
-  function passed:** it holds where that function may return `output` for
-  `inner`. `mapped` promises it of its result, and `halved` learns
-  `half == inner / 2` from its lambda's body.
-- **It is a relation, not a call.** A callback that reads `Random` may answer
-  differently each time, so a specification writes `transform(inner)` only
-  for a pure `transform`.
-- **A lambda states no `requires` or `ensures`:** its body is its contract.
-  A callback that needs a contract of its own is a named function.
+- **The callback must satisfy its parameter type's `ensures`.** `pick`
+  indexes with `choose`'s result, which the signature guarantees is below
+  `count`. A lambda proves that from its body; a named function proves it
+  from its own `ensures`.
+- **`transform.ensures(inner, output)`** relates a callback's input to any
+  output it may return. `mapped` propagates this relation in its postcondition,
+  so `halved` deduces `half == inner / 2`.
+- **It is a relation, not a function call.** An effectful callback (for
+  example, one using `Random`) can return different values for the same input,
+  so specifications call `transform(inner)` directly only when `transform` is
+  pure.
+- **Lambdas have no explicit `requires` or `ensures`:** their body is their
+  contract. Use a named function when a callback needs its own contract.
 
 ### Returning and storing functions
 
-A lambda that reads variables around it is a view of them, so it follows the
-rules of [views](#views): it cannot outlive the function that made it. A
-lambda that reads nothing from around it can be returned and stored:
+A lambda that captures variables from its enclosing scope is a view of those
+variables, so it follows the rules of [views](#views) and cannot escape the
+enclosing function. A non-capturing lambda can be returned and stored:
 
 ```truss
 fn parity_check() -> fn(Int64) -> Bool {
@@ -3737,21 +3415,9 @@ test "an inventory, and a narrowed one" {
   directory the same way.
 - **An implementation with a `uses` clause** can use those capabilities, and
   providing it requires them.
-- **A capability method always returns to its caller, once,** and keeps no
-  view it is given.
-- **Only the standard capabilities have real implementations from the
-  runtime.** A program provides its own capabilities in `main`, as the test
-  does, with whatever implementation it chooses.
-
-### Why capabilities
-
-| Question | How a capability answers it |
-|---|---|
-| What can this function do? | Its `uses` clause lists every effect |
-| Can a dependency send my data over the network? | Only if its manifest grants `NetworkClient` |
-| Why does this test fail only sometimes? | It cannot: a test without `uses` gets fakes, and its result is cached |
-| How do I test code that reads the clock? | Provide a `FixedClock` |
-| Can I run a plugin with less access? | Provide a narrowing implementation around it |
+- **A capability method returns once** and cannot retain a view passed to it.
+- **Only standard capabilities have runtime implementations.** Custom
+  capabilities are provided explicitly in `main` or in tests.
 
 ## 12. Writing Tests
 
@@ -3856,18 +3522,9 @@ test "a captured console supplies input" {
 }
 ```
 
-Without the `provide`, the test does not compile:
-
-```text
-main.truss:8:3: error[capabilities.not_available]: This call uses `Console`, which is not available here. Declare it with `uses Console`, or `provide` an implementation.
-  |   greet("Ada")
-  |   ^^^^^^^^^^^^
-
-1 error
-```
-
-A test's standard input is empty, so `Console.read_line()` in a test without
-a `CapturedConsole` returns `None`.
+Without `provide`, calling `greet("Ada")` fails with
+`capabilities.not_available`. Standard input in tests is empty unless a
+`CapturedConsole` supplies input.
 
 A test whose `uses` names nothing but `Panic` and `RunForever` gets no real
 capability, so its result depends only on its code: it is *deterministic*.
@@ -3919,43 +3576,21 @@ main.truss:2:3: hole of type UInt64
     blocks: test shop "discounts are coming"
 ```
 
-A test that reaches a `todo` is *incomplete*, not failed:
-
-```text
-shop "discounts are coming": incomplete
-    todo reached
-      at main.truss:2:3
-```
-
-`truss build` refuses a program whose `main` can reach a `todo`, including
-a `todo` in a proof that the program relies on, such as the body of a
-theorem that its code calls. In a development build from `truss run`, a
-`todo` that runs stops the program and reports where.
-
-A constant whose value reaches a `todo` is unfinished too. A test that
-reaches the constant is incomplete, and names the constant:
-
-```text
-shop "discounts are coming": incomplete
-    the constant shop.rates is not computed: todo reached
-      at main.truss:2:3
-```
+A test that reaches a `todo` (directly or through an unfinished constant) is
+reported as *incomplete* rather than failed. `truss build` refuses any
+program whose `main` can reach a `todo`, including one inside a `proof` or
+`theorem`. In a development build from `truss run`, executing a `todo`
+stops the program and reports its source location.
 
 ### echo
 
-`echo expression` records the value's debug output with its position, and
-returns the value, so it can wrap any expression without changing what the
-code does:
+`echo expression` records the expression's debug output with its source
+location and returns the value unchanged:
 
 ```truss
-fn price_with_tax(cents: UInt64) -> UInt64
-  requires cents + cents / 10 <= UInt64.maximum
-{
-  cents + (echo cents / 10)
-}
-
 test "echo shows a value" {
-  assert price_with_tax(1000) == 1100
+  let cents: UInt64 = 1000
+  assert cents + (echo cents / 10) == 1100
 }
 ```
 
@@ -3964,16 +3599,16 @@ In a test, the output is attached to the test's report:
 ```text
 $ truss test
 shop "echo shows a value": passed
-    main.truss:4:12: 100
+    main.truss:3:25: 100
 
 1 passed in 0.1s (check 0.0s, build 0.1s, tests 0.0s)
 ```
 
 Outside a test, `echo` writes to standard error. It needs no `uses` clause,
-and every type has debug output. `truss build` refuses a program whose
-`main` can reach an `echo`, and a package that holds one cannot be
-published, so none is left behind by accident. `echo` takes everything after
-it, so as an operand it goes in parentheses.
+and every type supports debug output. `truss build` refuses programs whose
+`main` reaches an `echo`, and packages containing `echo` cannot be
+published. Because `echo` extends to the end of its expression, wrap it in
+parentheses when used as an operand.
 
 ## 13. Contracts and Proofs
 
@@ -4136,26 +3771,16 @@ test "an invariant" {
 }
 ```
 
-- **Every value is proven to meet the invariant where it is built,** or
-  updated with `with`, so `Percent(self.value + 1)` is an error:
-
-  ```text
-  main.truss:5:3: error[prover.invariant]: The invariant of `Percent` may not hold for the value built here.
-    |   Percent(self.value + 1)
-    |   ^^^^^^^^^^^^^^^^^^^^^^^
-
-  1 error
-  ```
-
+- **Every construction is proven to satisfy the invariant**, including `with`
+  updates, so `Percent(self.value + 1)` is a compile error unless the prover
+  can show `self.value < 100`.
 - **Code may rely on the invariant of every value it receives.** In
   `complement`, the prover knows `self.value <= 100`, so `100 - self.value`
-  cannot go below zero.
-- **Invariants are proven, never checked at run time.** A program pays
-  nothing for them.
+  cannot underflow.
+- **Invariants are proven statically, never checked at run time.**
 
-An invariant with an opaque type is how a package guarantees its values are
-always valid: other packages cannot build the type's fields directly, and
-every function that builds one is proven to keep the invariant.
+Combining an `invariant` with an `opaque` type guarantees that external
+packages can hold only valid values.
 
 ### Specifications
 
@@ -4269,17 +3894,17 @@ proves that every loop and every recursion in such a function ends, so a
 function that may hang says so in its signature. Most code needs nothing
 written for this:
 
-| Code | Its measure |
+| Code | Termination measure |
 |---|---|
-| A `for` loop over a range or a collection | The elements left to visit |
-| A `for` loop over a cursor whose type implements `FiniteCursor`, such as `text.characters()` | `remaining()` |
-| A `while` loop whose condition compares two sides with `<`, `<=`, `>`, or `>=`, or begins with such a comparison joined by `&&` | The distance between the two sides |
-| Recursion that passes a parameter a part of itself on every cycle of calls, such as `Expression.evaluate` in [Chapter 5](#recursive-types), or functions that call each other on parts, or an `equal` that compares its lists of children with `==` | The parameter, which gets smaller |
-| A loop or a function with a `decreases` clause | The clause |
-| A loop or a function with `decreases m when C`, such as `decreases cursor.remaining() when Items: FiniteCursor` | `m` where `C` holds; elsewhere it uses `RunForever unless C` |
+| `for` loop over a range or collection | Remaining elements |
+| `for` loop over a `FiniteCursor` | `remaining()` |
+| `while` loop starting with a `<`, `<=`, `>`, or `>=` comparison | Distance between the two sides |
+| Structural recursion on a subvalue (such as `Expression.evaluate` in [Chapter 5](#recursive-types)) | The shrinking parameter |
+| Loop or recursive function with `decreases` | The `decreases` expression |
+| Generic loop or function with `decreases m when C` | `m` when `C` holds; otherwise requires `RunForever unless C` |
 
-A `decreases` clause names a measure: an integer that every iteration, or
-every recursive call, makes smaller, and that never goes below zero.
+A `decreases` clause gives a non-negative integer measure that strictly
+decreases on every iteration or recursive call:
 
 ```truss
 fn gcd(first: UInt64, second: UInt64) -> UInt64
@@ -4307,32 +3932,13 @@ test "terminating code" {
 }
 ```
 
-A recursion without a measure is an error. A function `countdown` that
-calls itself on `count / 2`, which is not a part of `count`, states none:
+A recursive function that does not shrink a structural parameter requires a
+`decreases` clause, and a `while` loop with no automatic measure requires
+either `decreases` or `uses RunForever`.
 
-```text
-main.truss:2:30: error[prover.termination]: This recursive call may not end: give the function a `decreases` clause for the prover to show that the recursion ends.
-  |   if count == 0 { 0 } else { countdown(count / 2) }
-  |                              ^^^^^^^^^^^^^^^^^^^^
-
-1 error
-```
-
-A loop with no measure at all uses `RunForever`, and so does a call of a
-function that uses it. Without its `decreases`, the loop in
-`halve_until_odd` is rejected:
-
-```text
-main.truss:5:3: error[capabilities.not_available]: This loop has no measure, so it uses `RunForever`, which is not available here. Declare it with `uses RunForever`, or give the loop a `decreases` clause.
-  |   while current % 2 == 0
-  |   ^^^^^^^^^^^^^^^^^^^^^^
-
-1 error
-```
-
-A comparison's measure is proven to decrease like a written one, so the
-loop's invariant must give the prover what it needs. Here `power` must stay
-positive, or doubling it would not bring it closer to `limit`:
+Automatic comparison measures still need loop invariants when the loop's
+progress depends on a property across iterations. Here `power` must stay
+positive so doubling brings it closer to `limit`:
 
 ```truss
 fn first_power_of_two_above(limit: UInt64) -> UInt64
@@ -4446,16 +4052,13 @@ test "a zero undoes the entry before it" {
 }
 ```
 
-- **Without a `cost` clause, the prover counts a loop's cost as its
-  iterations times a bound on one iteration.** The loop's measure bounds
-  the iterations, and the values the loop does not mutate bound one
-  iteration. Here the loop runs `entries.length()` times, and each
-  iteration costs `O(1)`.
-- `recorded_entries` states `cost amortized`, so the prover counts each
-  call at the callee's amortized cost and never reads the potential of
-  `recorded`. A function with a plain `cost` can call `push` too. The
-  prover then counts the potential that `push` may spend, which is none for
-  a list the function creates empty.
+- **Without a loop `cost` clause, the prover multiplies the iteration bound
+  by a single-iteration bound.** Here the loop runs `entries.length()` times
+  and each iteration costs amortized `O(1)`.
+- **`cost amortized` lets the prover bill calls such as `List.push` at their
+  amortized `O(1)` cost** rather than accounting for individual resize
+  spikes. A plain `cost time` function can also call `List.push` on a list
+  it allocates itself, because the total work across all pushes stays linear.
 
 A loop needs a `cost` clause when that estimate fails: when it is too large,
 or when one iteration's cost varies with the element or mutated state. A loop
@@ -4645,25 +4248,10 @@ test "a fact proven by evaluation" {
 - **The two assertions verify the lookup table's length and element bounds**
   at compile time, so `nibble_bits[nibble]` is proven in bounds and
   `ensures result <= 4` holds without writing a bit-counting loop invariant.
-- **The condition is what the value of a constant can be:** literals,
-  constants, operators, calls, and quantifiers over ranges and collections.
-  It names no variable and no parameter, because it is run before the
-  program is. A fact about a variable is a `requires` or an ordinary
-  `assert`.
-- **The condition is code.** It calls only functions that use no
-  capability, as a constant's value does, and each call must meet its
-  callee's `requires`.
-- **It costs nothing when the program runs.** The compiler runs it once, and
-  again only when the code it reaches changes.
-- **A condition that is false is an error:**
-
-  ```text
-  main.truss:28:12: error[prover.assertion]: `nibble_bits.length() == 17` may not hold. This fails every time the code reaches it.
-    |     assert nibble_bits.length() == 17 by evaluation
-    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-  1 error
-  ```
+- **The condition follows the rules of a constant expression:** it must be
+  pure, cannot name local variables or parameters, and runs at compile time
+  with zero run-time cost. If the condition evaluates to `false`, `truss
+  check` reports an error.
 
 ### When the prover needs help
 
@@ -4676,19 +4264,19 @@ test "a fact proven by evaluation" {
 | A `requires` of a callee "may not hold" | Find which fact the caller lacks; the note points at the clause |
 | A `forall` "may not hold", though a theorem proves its body for one value | Call the theorem in the quantifier's body, then state the body, as `powers_exceed` does |
 
-The prover never guesses. It knows the facts in scope: the `requires` of
-the function, the conditions of the `if`s around the code, the `ensures` of
-each call, the invariants of the values, and the loop invariants. When a
-proof fails, ask which of those is missing.
+The prover never guesses. It relies only on the facts in scope: `requires`
+clauses, enclosing `if` conditions, callee `ensures` clauses, type
+invariants, and loop invariants. When a proof fails, check which of those is
+missing.
 
 ## 14. Parallelism and Concurrency
 
-Truss runs code at the same time in two ways:
+Truss runs code concurrently in two ways:
 
-| Form | For | Capabilities |
+| Form | Purpose | Capabilities |
 |---|---|---|
-| `parallel` | Computing faster on several cores | None but `Panic` and `RunForever`: a function with `parallel` stays pure |
-| `concurrent` | Waiting on several things at once, such as files or connections | Those of the code around it, plus `Tasks` |
+| `parallel` | CPU parallelism across cores | None except `Panic` and `RunForever`: a `parallel` block stays pure |
+| `concurrent` | Waiting on I/O, channels, or timers | Capabilities of the enclosing function, plus `Tasks` |
 
 Both follow the ownership rules of [Chapter 4](#4-ownership), which is why
 neither can race.
@@ -4790,8 +4378,8 @@ test "concurrent reads" uses Panic, RunForever {
 }
 ```
 
-- **Branches follow the rules of `parallel` branches,** except that they may
-  use the capabilities of the code around them, and may leave the block.
+- **Branches follow the same aliasing rules as `parallel` branches**, except
+  they may use the enclosing function's capabilities and exit early.
 - **A branch that leaves the block with `?`, `return`, or `break` cancels
   the others,** waits for them to end, and then leaves. Here, if the first
   read fails, the second is cancelled and `same_contents` returns the error.
@@ -5083,7 +4671,7 @@ test "a lent part" {
   place it lends.
 - No code of the method runs after it lends.
 - A clause of a lending method that mentions `result` and not
-  `final(result)` holds where the method lends, and every other clause
+  `final(result)` holds when the method lends, and every other clause
   holds when the lend ends. The `ensures` here promises that the shelf
   keeps its length while the caller changes the item, so the test can still
   index it afterward.
@@ -5137,29 +4725,10 @@ test "tagged templates" {
 - `Character"é"` and `UInt8"\n"` use the same syntax, and are checked to
   hold exactly one character.
 
-A type becomes a tag by implementing the prelude trait `FromTemplate`. Its
-`is_valid_template` method states which literal text is valid, and the
-compiler runs it on each template's text when it checks the code, as it
-runs the condition of an `assert ... by evaluation`. The trait's associated
-type `Interpolation` is the type that each interpolated value is converted
-to. Its `from_template` method builds the value from a
-`Template[Interpolation]`: the literal text and the converted values.
-`from_template` requires `is_valid_template`, so it never receives invalid
-text. `truss show FromTemplate` prints the trait.
-
-### Overloads by receiver mode
-
-A method can have up to three overloads that differ only in the mode of
-`self`. The keyword at the call site picks one:
-
-```text
-fn List[Element: Copyable].filter(self, keep: fn(Element) -> Bool) -> List[Element]
-fn List[Element].filter(own self, keep: fn(Element) -> Bool) -> List[Element]
-```
-
-`names.filter(...)` copies the elements it keeps, and `own
-names.filter(...)` moves them, which works for elements that cannot be
-copied.
+To define a custom template tag, implement the prelude trait `FromTemplate`:
+`is_valid_template` validates the literal segments at compile time, and
+`from_template` constructs the value from the validated template and its
+converted interpolations (`truss show FromTemplate`).
 
 ## Appendix A: Keywords
 
@@ -5274,13 +4843,10 @@ library's, and a prelude name alone:
 | A module's public definitions | `truss show standard.json` |
 | A whole definition, body and all | `truss show standard.console.strip_styles --body` |
 
-The methods of the built-in integer types belong to the traits
-`FixedWidthInteger`, `SignedInteger`, and `UnsignedInteger`: `truss show
-FixedWidthInteger` lists them. `truss show Int64.checked_add` shows one of
-them and names the impl that gives it to `Int64`, and a derived trait's
-method is shown through its type the same way. `truss show standard` prints
-every public definition of the standard library, over ten thousand lines,
-so show one module at a time.
+Built-in integer methods live on `FixedWidthInteger`, `SignedInteger`, and
+`UnsignedInteger` (`truss show FixedWidthInteger` or
+`truss show Int64.checked_add`). Show one standard module at a time rather
+than all of `standard`.
 
 ## Appendix D: The Standard Library
 
