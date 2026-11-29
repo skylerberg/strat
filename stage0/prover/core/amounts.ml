@@ -263,7 +263,7 @@ let compute_callee_amount ?(method_cost : (Language.Metric.t -> Logic.term) opti
 
 let compute_intrinsic_amount (frame : State.frame) operation (values : State.passed list)
     (counter : Costs.counter) =
-  let cost = Intrinsic_signatures.classify_cost operation in
+  let cost = Intrinsic.classify_cost operation in
   let count amount = { Costs.amount; counted = No_potential } in
   let unknown () =
     Costs.make_counted_charge counter (Counters.declare_unknown_amount frame counter)

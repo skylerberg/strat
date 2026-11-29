@@ -1,3 +1,9 @@
+type node_id = int
+type desugaring = Rewrite | For_loop | Quantifier | Try | Derived
+type origin = Written of node_id | Desugared of { construct : node_id; desugaring : desugaring }
+
+val locate_origin : origin -> node_id
+
 type span = private { start : int; stop : int }
 
 val make_span : int -> int -> span

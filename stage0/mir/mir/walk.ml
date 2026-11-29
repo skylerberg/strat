@@ -206,7 +206,7 @@ let list_evaluated_asserts (code : Tree.t) =
     (fun statement ->
       match statement.kind with
       | Basic (Evaluated_assert asserted) ->
-          evaluated := (Core_walk.locate_origin statement.origin, asserted) :: !evaluated
+          evaluated := (Source.locate_origin statement.origin, asserted) :: !evaluated
       | _ -> ())
     code;
   List.rev !evaluated

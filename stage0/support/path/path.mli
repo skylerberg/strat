@@ -52,3 +52,7 @@ val hash : t -> int
 module Map : Map.S with type key = t
 
 type key = { module_ : module_; path : t; ordinal : int }
+
+val show_key : key -> string
+
+type parameter = { owner : t; name : string }

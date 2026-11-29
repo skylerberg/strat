@@ -48,9 +48,9 @@ type 'node t = 'node Description.t = private {
 }
 
 type node = Nodes.node = private
-  | Node of Core.origin
+  | Node of Source.origin
   | Definition
-  | In_definition of Path.key * Core.origin
+  | In_definition of Path.key * Source.origin
 
 type description = node t
 
@@ -72,9 +72,7 @@ type reported = Diagnostic.reported
 
 val make_reported : diagnostic -> reported
 val reported_elsewhere : reported
-val read_entry_siblings : Core.origin range list -> int -> Core.origin siblings
-val cover_names : Syntax.name list -> Core.origin range
-val cover_path : Syntax.path -> Core.origin range
+val read_entry_siblings : Source.origin range list -> int -> Source.origin siblings
 
 module Code = Code
 module Codegen = Codegen

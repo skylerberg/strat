@@ -58,7 +58,7 @@ let list_ambiguous_declarations lookups ~base bounds name (kind : Types.associat
 let list_application_diagnostics lookups ~package ~list_bounds applications =
   List.concat_map
     (fun (id, (application : Types.application)) ->
-      let at : Core.origin = Written id in
+      let at : Source.origin = Written id in
       let list_bound_diagnostics = list_bound_diagnostics lookups ~package ~list_bounds ~at in
       match application with
       | Type_application (Named { path; arguments }) ->
@@ -110,7 +110,7 @@ let find_visibility (state : Checking.state) (path : Path.t) =
       | None -> None)
   | _ -> None
 
-let check_private_in_public state ~visibility paths (span : Core.origin) =
+let check_private_in_public state ~visibility paths (span : Source.origin) =
   if Resolve.Names.is_public visibility then
     List.iter
       (fun path ->
@@ -167,7 +167,7 @@ let check_real_implementations (state : Checking.state) (resolved : Resolve.reso
                     (No_real_implementation
                        {
                          at = Written capability.id;
-                         written = Catalog.cover_path written.path;
+                         written = Resolve.Names.cover_path written.path;
                          recipient;
                        })
               | None -> ())
@@ -176,7 +176,7 @@ let check_real_implementations (state : Checking.state) (resolved : Resolve.reso
     uses
 
 let check_main state resolved (clauses : Syntax.clause list) (signature : Types.signature)
-    (span : Core.origin) =
+    (span : Source.origin) =
   let list_of_strings =
     match signature.parameters with
     | [
@@ -206,7 +206,7 @@ let check_main state resolved (clauses : Syntax.clause list) (signature : Types.
        clauses)
 
 let find_siblings ~(clause : Syntax.type_clause) (elements : Syntax.id list) (removed : Syntax.id) :
-    Core.origin Catalog.siblings =
+    Source.origin Catalog.siblings =
   let rec find_neighbors previous = function
     | element :: next :: _ when element = removed -> (previous, Some next)
     | [ element ] when element = removed -> (previous, None)
@@ -258,8 +258,8 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
   let entries = Definition.list_derives_entries resolved clauses in
   List.iteri
     (fun index ((clause : Syntax.type_clause), (written : Syntax.path_type), trait) ->
-      let shown = Catalog.cover_path written.path in
-      let entry : Core.origin Catalog.range = { covering = [ Written written.id ] } in
+      let shown = Resolve.Names.cover_path written.path in
+      let entry : Source.origin Catalog.range = { covering = [ Written written.id ] } in
       let siblings () =
         find_siblings ~clause
           (match clause.kind with
@@ -518,7 +518,7 @@ let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)
                        (Types.Parameter of_impl.generic)
                        (Types.substitute_trait renaming bound))
                 then
-                  let span : Core.origin =
+                  let span : Source.origin =
                     match List.nth_opt written.generics index with
                     | Some (generic : Syntax.generic_parameter) -> Written generic.id
                     | None -> Written written.id
@@ -579,7 +579,7 @@ let check_modifies (state : Checking.state) (written : Syntax.signature)
             | Error (Hidden_fields type_) ->
                 Checking.report state (Opaque_part { at = Written value.id; type_ })
             | Error (Unknown_field { type_; field; candidates }) ->
-                let at : Core.origin =
+                let at : Source.origin =
                   match List.find_opt (fun (name : Syntax.name) -> name.text = field) names with
                   | Some name -> Written name.id
                   | None -> Written value.id
@@ -640,7 +640,7 @@ let check (state : Checking.state) =
         | Plain_name name ->
             if Path.is_entry_point state.key.path then
               check_main state resolved signature.clauses elaborated (Written name.id));
-        let span : Core.origin =
+        let span : Source.origin =
           match signature.name with Plain_name name | Member_name (_, name) -> Written name.id
         in
         check_private_in_public state ~visibility (list_signature_paths elaborated) span

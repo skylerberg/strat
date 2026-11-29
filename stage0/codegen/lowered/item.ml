@@ -1,6 +1,6 @@
 type t =
   | Code of { path : Path.t; instantiation : Ground.instantiation; assumed : Path.t list }
-  | Constant of { path : Path.t; arguments : (Types.parameter * Ground.argument) list }
+  | Constant of { path : Path.t; arguments : (Path.parameter * Ground.argument) list }
   | Drop of Ground.ty
   | Copy of Ground.ty
   | Debug of Ground.ty

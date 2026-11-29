@@ -5,4 +5,4 @@ type result = {
   must_be_disjoint : (Core.id list * Core.id list) list;
 }
 
-val check : Lookups.t -> Resolve.Names.key -> result
+val check : Lookups.t -> Path.key -> result

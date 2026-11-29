@@ -19,9 +19,9 @@ type target = Walk.target =
   | Binding
   | Local of Syntax.id
   | Law_parameter of int
-  | Type_parameter of Types.parameter
-  | Capability_parameter of Types.parameter
-  | Value_parameter of Types.parameter
+  | Type_parameter of Path.parameter
+  | Capability_parameter of Path.parameter
+  | Value_parameter of Path.parameter
   | Definition of Names.named * Path.t
   | Variant of Path.t * string
   | Module of module_path
@@ -39,7 +39,7 @@ type section = Walk.section = Interface | Contract | Body
 
 type value = Walk.value =
   | Value_local of Syntax.id
-  | Value_generic of Types.parameter
+  | Value_generic of Path.parameter
   | Value_field of string
   | Value_law_parameter of int
 
@@ -146,7 +146,7 @@ let resolve (lookups : Names.lookups) (key : Names.key) =
          {
            name =
              Option.map
-               (fun (name : Syntax.name) -> Core.Written name.id)
+               (fun (name : Syntax.name) -> Source.Written name.id)
                (find_declared_name definition);
            path = key.path;
            first =

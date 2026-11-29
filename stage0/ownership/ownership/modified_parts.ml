@@ -12,7 +12,7 @@ let is_trait_method (interface : Interface.Lookups.t) key =
       Option.is_some (Interface.Definition.find_trait_interface interface container.path)
   | None -> false
 
-let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
+let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
   let interface = context.lookups.interface in
   match Interface.Impls.read_signature interface key.path with
   | None -> ()

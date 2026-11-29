@@ -103,7 +103,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
       | None -> ()
       | Some { implementation; list_impl_bounds; missing_associated } ->
           let trait = implementation.trait in
-          let at : Core.origin = Written trait_path.id in
+          let at : Source.origin = Written trait_path.id in
           let check_evidence_grants evidence =
             state.diagnostics :=
               List.map
@@ -308,7 +308,7 @@ let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trai
                    declaration = key;
                    clauses =
                      List.map
-                       (fun (clause : Syntax.clause) : Core.origin -> Written clause.id)
+                       (fun (clause : Syntax.clause) : Source.origin -> Written clause.id)
                        clauses;
                  }))
         (list_callback_contracts (elaboration.names.read_definition key))

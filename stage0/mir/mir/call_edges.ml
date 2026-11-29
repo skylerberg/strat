@@ -870,7 +870,7 @@ let list_law_proofs (lookups : lookups) package (trait : Types.trait_reference)
     | _ -> []
   in
   List.filter_map
-    (fun (key : Resolve.Names.key) ->
+    (fun (key : Path.key) ->
       match Interface.Definition.find_interface lookups.interface key.path with
       | Some (Interface.Environment.Law_proof_interface proven) -> (
           let variables =
@@ -976,7 +976,7 @@ let list_own_law_proofs (lookups : lookups) path =
   match Interface.Definition.find_impl_interface lookups.interface path with
   | Some impl ->
       List.map
-        (fun (_, (key : Resolve.Names.key), _) -> key.path)
+        (fun (_, (key : Path.key), _) -> key.path)
         (list_law_proofs lookups (Path.locate_package path) impl.implements impl.for_type)
   | None -> []
 

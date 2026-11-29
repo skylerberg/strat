@@ -267,7 +267,7 @@ let () =
                     (fun (node : Core.statement) ->
                       match node.kind with
                       | Compound_assign _ ->
-                          let span = spans.(Core_walk.locate_origin node.origin) in
+                          let span = spans.(Source.locate_origin node.origin) in
                           actual :=
                             String.sub written span.start (span.stop - span.start) :: !actual
                       | _ -> ());
@@ -376,7 +376,7 @@ let () =
           | ( Some { definition = Function { contract = { costs = [ cost ]; _ }; _ }; _ },
               spans,
               written ) ->
-              let span = spans.(Core_walk.locate_origin cost.clause.origin) in
+              let span = spans.(Source.locate_origin cost.clause.origin) in
               let quoted = String.sub written span.start (span.stop - span.start) in
               if quoted <> "cost time O(items.length())" then Harness.fail "found `%s`" quoted
           | _ -> Harness.fail "no core form with exactly one cost")

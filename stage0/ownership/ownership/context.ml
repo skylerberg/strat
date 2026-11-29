@@ -127,10 +127,10 @@ let list_modified_parts context (callee : Mir.callee) position (argument_type : 
         resolve_parts [] parts
 
 let find_mode_keyword context (place : Core.origin) =
-  Hashtbl.find_opt context.mode_keywords (Core_walk.locate_origin place)
+  Hashtbl.find_opt context.mode_keywords (Source.locate_origin place)
 
 let find_place_without_keyword context (place : Core.origin) =
-  Hashtbl.find_opt context.places_without_keyword (Core_walk.locate_origin place)
+  Hashtbl.find_opt context.places_without_keyword (Source.locate_origin place)
 
 let report context diagnostic =
   let description = Catalog.Ownership_description.describe diagnostic in
@@ -195,11 +195,11 @@ let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.p
   | _ -> ()
 
 let is_written_as context (written : Core.origin) (root : Catalog.Ownership.root) =
-  let written = Core_walk.locate_origin written in
+  let written = Source.locate_origin written in
   match root with
   | Self -> Hashtbl.find_opt (Lazy.force context.bare_names) written = Some "self"
   | Named name -> Hashtbl.find_opt (Lazy.force context.bare_names) written = Some name
-  | Unnamed origin -> Core_walk.locate_origin origin = written
+  | Unnamed origin -> Source.locate_origin origin = written
   | Temporary | Constant _ | Environment -> false
 
 let find_owned_scrutinee context (root : Place.root) : Catalog.Ownership.scrutinee option =

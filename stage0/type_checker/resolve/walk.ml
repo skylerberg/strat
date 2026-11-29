@@ -12,9 +12,9 @@ type target =
   | Binding
   | Local of Syntax.id
   | Law_parameter of int
-  | Type_parameter of Types.parameter
-  | Capability_parameter of Types.parameter
-  | Value_parameter of Types.parameter
+  | Type_parameter of Path.parameter
+  | Capability_parameter of Path.parameter
+  | Value_parameter of Path.parameter
   | Definition of Names.named * Path.t
   | Variant of Path.t * string
   | Module of module_path
@@ -31,7 +31,7 @@ type bracket = Index | Type_arguments | Method_bracket
 
 type value =
   | Value_local of Syntax.id
-  | Value_generic of Types.parameter
+  | Value_generic of Path.parameter
   | Value_field of string
   | Value_law_parameter of int
 
@@ -178,7 +178,7 @@ let find_in_module state module_ (name : Syntax.name) ~types =
       None
 
 let report_unresolved_path_start state scope (first : Syntax.name) ~written ~may_start_with_value =
-  let name = Core.Written first.id in
+  let name = Source.Written first.id in
   let module_ = state.key.module_ in
   function
   | Names.Scope.Found_module _ ->
@@ -234,7 +234,7 @@ let resolve_path state scope (first : Syntax.name) (rest : Syntax.name list) ~mo
   | Error ((failure, failure_length), length) ->
       let report =
         report_unresolved_path_start state scope first
-          ~written:(Catalog.cover_names (first :: List.take failure_length rest))
+          ~written:(Names.cover_names (first :: List.take failure_length rest))
           ~may_start_with_value failure
       in
       set_target state first (Unknown report);
@@ -963,7 +963,7 @@ let list_parameter_types (parameters : Syntax.parameter list) =
     parameters
 
 let resolve_generics state scope ~(owner : Path.t) (generics : Syntax.generic_parameter list) =
-  let make_parameter (name : Syntax.name) : Types.parameter = { owner; name = name.text } in
+  let make_parameter (name : Syntax.name) : Path.parameter = { owner; name = name.text } in
   let scope =
     List.fold_left
       (fun scope (generic : Syntax.generic_parameter) ->
@@ -1099,7 +1099,7 @@ let find_law_parameters lookups (trait : Path.t) law =
 let resolve_inherited scope ~(owner : Path.t) (generics : Syntax.generic_parameter list) =
   List.fold_left
     (fun scope (generic : Syntax.generic_parameter) ->
-      let make_parameter (name : Syntax.name) : Types.parameter = { owner; name = name.text } in
+      let make_parameter (name : Syntax.name) : Path.parameter = { owner; name = name.text } in
       let add_type (name : Syntax.name) (target : target) =
         { scope with types = String_map.add name.text target scope.types }
       in

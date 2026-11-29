@@ -136,7 +136,7 @@ let make_infer database recorder : Infer.Lookups.t =
     read_clause_text =
       (fun key origin ->
         Source.Definition_span.quote (source.read_text key)
-          (Source.Definition_span.locate (source.read_spans key) (Core_walk.locate_origin origin)));
+          (Source.Definition_span.locate (source.read_spans key) (Source.locate_origin origin)));
   }
 
 let list_group (database : Tracker.t) recorder (group : Path.t list Tracker.fact) path =

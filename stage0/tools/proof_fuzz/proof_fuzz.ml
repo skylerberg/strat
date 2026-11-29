@@ -84,7 +84,7 @@ let list_runnable database =
                     ((Database.make_source_lookups database).read_text key)
                     (Source.Definition_span.locate
                        ((Database.make_source_lookups database).read_spans key)
-                       (Core_walk.locate_origin requirement.clause.origin))
+                       (Source.locate_origin requirement.clause.origin))
                 ^ ")")
               requires
           in
