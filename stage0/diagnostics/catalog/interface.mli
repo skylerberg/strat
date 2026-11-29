@@ -17,6 +17,12 @@ type member_kind =
   | Capability_set_member
   | Law_member
 
+type granted =
+  | Function of Path.t
+  | Trait_method of { trait : Path.t; name : string }
+  | Implemented_method of { implements : Types.trait_reference; for_type : Types.ty }
+  | Provided_implementation of { capability : Path.t; for_type : Types.ty }
+
 type t =
   | Recursion_limit of { limit : int; recursion : recursion }
   | Misplaced_self_type of { at : Source.origin }
@@ -241,3 +247,9 @@ type t =
   | Proof_bound_unmet of { at : Source.origin; generic : string; bound : Types.trait_reference }
   | Unknown_law of { at : Source.origin; trait : Types.trait_reference; law : string }
   | Law_without_impl of { at : Source.origin; for_type : Types.ty; trait : Types.trait_reference }
+  | Not_granted of {
+      at : Source.origin;
+      granted : granted;
+      package : Path.package;
+      capability : Path.t;
+    }

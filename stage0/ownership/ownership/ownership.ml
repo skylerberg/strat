@@ -85,4 +85,4 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
 let check (lookups : Lookups.t) key =
   try check_definition lookups key
   with Interface.Properties.Recursion_limit diagnostic ->
-    { diagnostics = [ Catalog.Typing diagnostic ]; must_be_disjoint = [] }
+    { diagnostics = [ Catalog.Ownership (Interface diagnostic) ]; must_be_disjoint = [] }

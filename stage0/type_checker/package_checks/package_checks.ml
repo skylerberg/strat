@@ -629,13 +629,13 @@ let find_name (definition : Syntax.definition) : Core.origin =
   | _ -> raise_bug "an unused definition that is neither a function nor a constant"
 
 let report_unused (lookups : Lookups.t) (declaration : Names.declaration) ~is_named =
-  let kind : Catalog.Usage.definition_kind =
+  let kind : Catalog.Unexported.definition_kind =
     match declaration.kind with Constant | Member_constant -> Constant | _ -> Function
   in
   {
     key = declaration.key;
     diagnostic =
-      Catalog.Usage
+      Catalog.Unexported
         (Unused_definition
            {
              name = find_name (read_definition lookups declaration);
@@ -770,7 +770,7 @@ let check_definition (lookups : Lookups.t) key check_declaration =
   let names = lookups.names in
   try check_declaration (names.read_declaration key)
   with Interface.Properties.Recursion_limit diagnostic ->
-    [ { key; diagnostic = Catalog.Typing diagnostic } ]
+    [ { key; diagnostic = Catalog.Package (Interface diagnostic) } ]
 
 let run (lookups : Lookups.t) check =
   let list_contained = memoize (list_contained_types lookups) in

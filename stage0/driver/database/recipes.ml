@@ -302,6 +302,8 @@ let run_constant_value database (row : Store.definition) =
              key.path),
         [] ))
 
+let of_interface diagnostics = List.map (fun diagnostic -> Catalog.Interface diagnostic) diagnostics
+
 let run_header database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   run_fact database Elaborate_header Facts.header row ~id:row.id (fun recorder ->
@@ -312,7 +314,7 @@ let run_header database (row : Store.definition) =
       with
       | Ok header -> (Value header, [])
       | Error [] -> (Blocked, [])
-      | Error descriptions -> (Failed, descriptions))
+      | Error diagnostics -> (Failed, of_interface diagnostics))
 
 let run_elaborate database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
@@ -325,7 +327,7 @@ let run_elaborate database (row : Store.definition) =
       match (elaborated.diagnostics, elaborated.interface) with
       | [], Error_interface _ -> (Blocked, [])
       | [], _ -> (Value elaborated, [])
-      | descriptions, _ -> (Failed, descriptions))
+      | diagnostics, _ -> (Failed, of_interface diagnostics))
 
 let find_type_interface lookups path =
   try Interface.Definition.find_type_interface lookups path with Tracker.Reads_failed_fact -> None
@@ -375,7 +377,7 @@ let run_check_signature database (row : Store.definition) =
               key
           with
           | [] -> (Value (), [])
-          | descriptions -> (Failed, descriptions))
+          | diagnostics -> (Failed, of_interface diagnostics))
       | Failed | Blocked -> (Blocked, []))
 
 let check_types check database recorder key : Infer.checked Tracker.outcome * _ =

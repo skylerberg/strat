@@ -428,13 +428,16 @@ let check (lookups : Lookups.t) (key : Names.key) ~checks_body =
   Solver.run_in_statement state no_output (Written definition.id) (fun () ->
       check_definition state elaborated ~checks_body ~has_syntax_error);
   List.iter (fun check -> check ()) (List.rev state.final_type_checks);
-  state.diagnostics <- List.rev (Interface.Elaborator.list_diagnostics context) @ state.diagnostics;
-  state.diagnostics <-
-    List.rev
-      (Interface.Check.list_application_diagnostics lookups.interface ~package:state.package
-         ~list_bounds:(State.lookup_bounds state)
-         (Interface.Elaborator.list_applications context))
-    @ state.diagnostics;
+  let report_interface_diagnostics diagnostics =
+    state.diagnostics <-
+      List.rev_map (fun diagnostic -> Catalog.Inference (Interface diagnostic)) diagnostics
+      @ state.diagnostics
+  in
+  report_interface_diagnostics (Interface.Elaborator.list_diagnostics context);
+  report_interface_diagnostics
+    (Interface.Check.list_application_diagnostics lookups.interface ~package:state.package
+       ~list_bounds:(State.lookup_bounds state)
+       (Interface.Elaborator.list_applications context));
   let finalize () =
     Tables.map ~map_type:(State.finalize_type state) ~map_argument:(State.finalize_argument state)
       ~map_capabilities:(State.finalize_capabilities state)

@@ -18,7 +18,7 @@ type t = {
   self_associated : (string * Types.ty) list;
   self_capabilities : (string * Types.capability_set) list;
   is_in_capability : bool;
-  diagnostics : Catalog.diagnostic list ref;
+  diagnostics : Catalog.Interface.t list ref;
   applications : (Syntax.id * Types.application) list ref;
 }
 
@@ -125,10 +125,9 @@ let list_trait_closure (lookups : Lookups.elaboration) path =
   visit path;
   List.rev !closure
 
-let record_diagnostic diagnostics (diagnostic : Catalog.Typing.t) =
-  let reported = Catalog.Typing diagnostic in
-  diagnostics := reported :: !diagnostics;
-  Catalog.make_reported reported
+let record_diagnostic diagnostics (diagnostic : Catalog.Interface.t) =
+  diagnostics := diagnostic :: !diagnostics;
+  Catalog.reported_elsewhere
 
 let record_application context id application =
   context.applications := (id, application) :: !(context.applications)

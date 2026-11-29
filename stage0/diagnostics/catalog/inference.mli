@@ -83,6 +83,47 @@ type undetermined =
   | Map_entries
   | Lambda_parameter
 
+type subject =
+  | Call of Source.origin
+  | Unmeasured_loop
+  | Conditionally_measured_loop of Types.condition
+  | Failing_operation
+  | Concurrent_block
+  | Concurrent_for_loop
+  | Implementation
+
+type alternative =
+  | Add_decreases
+  | Add_decreases_or_bound of Types.ty
+  | Add_decreases_or_implement of Types.ty
+
+type restriction =
+  | Parallel_branch
+  | Parallel_for
+  | Proof
+  | Specification
+  | Law
+  | Quantifier_body
+  | Constant_expression
+
+type declaring_clause =
+  | Own_uses
+  | Impl_uses
+  | Associated_capability_set of { name : string; is_defined : bool; is_named : bool }
+
+type declaration =
+  | Declared_by of declaring_clause
+  | Fixed_by_trait of { trait : Types.trait_reference; method_name : string }
+
+type witness =
+  | Any
+  | Boolean of bool
+  | Integers of { low : Z.t; high : Z.t }
+  | Variant of { variant : string; fields : field_witness list }
+  | Record of field_witness list
+
+and field_witness = { field : string; witness : witness }
+
 type t =
   | Mismatch of { at : Source.origin; mismatch : mismatch; decision : decision option }
   | Integer_for_float of {
@@ -358,3 +399,50 @@ type t =
       type_ : Types.ty;
       specification_type : Types.ty;
     }
+  | Lambda_uses of {
+      lambda : Source.origin;
+      capability : Types.capability;
+      use : (Source.origin * subject) option;
+    }
+  | Must_terminate of {
+      at : Source.origin;
+      subject : subject;
+      restriction : restriction;
+      alternative : alternative option;
+    }
+  | Not_in_restriction of {
+      at : Source.origin;
+      subject : subject;
+      capability : Types.capability;
+      restriction : restriction;
+      allowed : Types.capability list;
+    }
+  | Not_available of {
+      at : Source.origin;
+      subject : subject;
+      capability : Types.capability;
+      declaration : declaration option;
+      can_provide : bool;
+      alternative : alternative option;
+    }
+  | Not_an_implementation of { implementation : Source.origin; type_ : Types.ty }
+  | Provide_missing_mut of { implementation : Source.origin }
+  | Provide_needless_mut of { implementation : Source.origin }
+  | Monitor_needs_tasks of { implementation : Source.origin; type_ : Types.ty }
+  | Callback_may_deadlock of {
+      implementation : Source.origin;
+      capability : Path.t;
+      method_name : string;
+      parameter : string;
+    }
+  | Shadowing_arm of { arm : Source.origin; name : string; constant : Path.t }
+  | Unreachable_arm of { arm : Source.origin }
+  | Unreachable_alternative of { alternative : Source.origin; is_after_alternatives : bool }
+  | Not_covered of {
+      match_ : Source.origin;
+      witness : witness list;
+      other_count : int;
+      may_have_more : bool;
+    }
+  | Refutable of { pattern : Source.origin; witness : witness }
+  | Interface of Interface.t

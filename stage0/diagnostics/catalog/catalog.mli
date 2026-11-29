@@ -27,15 +27,14 @@ type node = Nodes.node = private
 type description = node t
 
 type diagnostic =
-  | Usage of Usage.t
-  | Package of Package.t
-  | Typing of Typing.t
   | Resolve of Resolve.t
   | Derive of Derive.t
-  | Patterns of Patterns.t
-  | Capabilities of Capabilities.t
-  | Ownership of Ownership.t
+  | Interface of Interface.t
   | Inference of Inference.t
+  | Usage of Usage.t
+  | Ownership of Ownership.t
+  | Package of Package.t
+  | Unexported of Unexported.t
   | Prover of Prover.t
 
 val describe : diagnostic -> description
@@ -48,23 +47,16 @@ val reported_elsewhere : reported
 
 module Codegen = Codegen
 module Codegen_description = Codegen_description
-module Usage = Usage
-module Usage_description = Usage_description
-module Package = Package
-module Package_description = Package_description
-module Typing = Typing
-module Typing_description = Typing_description
 module Resolve = Resolve
 module Resolve_description = Resolve_description
 module Derive = Derive
-module Derive_description = Derive_description
-module Patterns = Patterns
-module Patterns_description = Patterns_description
-module Capabilities = Capabilities
-module Capabilities_description = Capabilities_description
+module Interface = Interface
+module Interface_description = Interface_description
+module Inference = Inference
+module Usage = Usage
 module Ownership = Ownership
 module Ownership_description = Ownership_description
-module Inference = Inference
-module Inference_description = Inference_description
+module Package = Package
+module Unexported = Unexported
 module Prover = Prover
 module Prover_description = Prover_description

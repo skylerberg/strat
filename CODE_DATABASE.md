@@ -182,10 +182,17 @@ diagnostics reported, in the order reported, so a unit that runs again and
 reports nothing holds no row. `stage` and `unit` name the unit that holds a
 row: a definition's Resolve and Infer units share the definition's id. A
 diagnostic is placed on a definition or on a file, and `package` is the
-package of that definition or file. Only a stage that `Kind.find_checker`
-maps to a checker reports. The listing selects a row by its stage's checker,
-so a row of any other stage would never be listed, and a report from such a
-stage is a compiler bug.
+package of that definition or file. Only a stage for which `Kind.may_report`
+holds reports. The tracker replaces no rows for any other stage, so a unit
+that never reports costs no statement, and a report from such a stage is a
+compiler bug.
+
+The listing selects a row by the checker that reported it, and the catalog
+value names that checker: its family is the pass that reported it, as
+[DIAGNOSTICS.md](DIAGNOSTICS.md#the-catalog) describes. A file's row of
+Parse holds a syntax diagnostic, and a file's row of Check imports holds an
+import diagnostic, which the listing assigns to resolution. The listing
+reads no row's `stage`.
 
 The `detail` is the diagnostic's catalog value, which names nodes and holds
 no spans and no text, so a definition that moves in its file, or is
@@ -305,7 +312,8 @@ the function was stale or not.
 A diagnostic of an unused function, constant, or dependency is listed only
 while every body of its package holds a value, because a body that fails to
 check has no `references` edge. The rows stay as they were computed, and the
-listing asks an index of the bodies that hold no value.
+listing asks an index of the bodies that hold no value. Such a diagnostic is
+a warning, so the question whether a package has an error reads no index.
 
 A command says how far to drain: `check` drains through Decide, and `test`
 and `build` through Key tests, for the packages they name and the packages

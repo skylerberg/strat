@@ -192,7 +192,7 @@ let combine_conditions find_conditions types =
       | _ -> None)
     (Some []) types
 
-exception Recursion_limit of Catalog.Typing.t
+exception Recursion_limit of Catalog.Interface.t
 
 let recursion_limit = 64
 let largest_condition = 64

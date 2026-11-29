@@ -162,12 +162,12 @@ end
 val read_signature : Lookups.t -> Path.t -> Types.signature option
 val read_scope : Lookups.t -> Names.key -> Environment.known_bounds Environment.scope
 
-type declaring_clause = Catalog.Capabilities.declaring_clause =
+type declaring_clause = Catalog.Inference.declaring_clause =
   | Own_uses
   | Impl_uses
   | Associated_capability_set of { name : string; is_defined : bool; is_named : bool }
 
-type capability_declaration = Catalog.Capabilities.declaration =
+type capability_declaration = Catalog.Inference.declaration =
   | Declared_by of declaring_clause
   | Fixed_by_trait of { trait : Types.trait_reference; method_name : string }
 

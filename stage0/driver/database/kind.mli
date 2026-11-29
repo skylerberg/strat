@@ -31,21 +31,7 @@ type stage =
 
 val stages : stage list
 val rank_stage : stage -> int
-
-module Checker : sig
-  type t =
-    | Parse
-    | Resolve
-    | Derive
-    | Interface
-    | Infer
-    | Usage
-    | Ownership
-    | Package_checks
-    | Unexported
-end
-
-val find_checker : stage -> Checker.t option
+val may_report : stage -> bool
 
 type fact =
   | Resolved of Resolve.section

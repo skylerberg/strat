@@ -461,3 +461,27 @@ let describe : Ownership.t -> Nodes.description = function
                     does not name to keep its value."
                    subject parameter);
         ]
+  | Unmodified_part { entry; function_; parameter; part; is_parameter_changed } ->
+      let shown = Types.show_modified_part ~root:parameter part in
+      let function_name = Build.show_callee function_ in
+      {
+        code = Usage Unmodified_part;
+        severity = Warning;
+        location = Build.at entry;
+        message =
+          [
+            Text
+              (if is_parameter_changed then
+                 Printf.sprintf
+                   "`%s` never changes `%s`, so the proofs of its callers do not learn that `%s` \
+                    keeps its value. Remove it from `modifies`."
+                   function_name shown shown
+               else
+                 Printf.sprintf
+                   "`%s` changes no part of `%s` that its `modifies` clause names, nor any other: \
+                    `%s` need not be `mut`."
+                   function_name parameter parameter);
+          ];
+        notes = [];
+      }
+  | Interface diagnostic -> Interface_description.describe diagnostic

@@ -28,7 +28,7 @@ type 'bounds scope = {
 
 type elaborated_interface = {
   interface : interface;
-  diagnostics : Catalog.diagnostic list;
+  diagnostics : Catalog.Interface.t list;
   applications : (Syntax.id * Types.application) list;
   scope : known_bounds scope;
 }

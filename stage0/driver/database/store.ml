@@ -909,36 +909,29 @@ let read_placed row ~first =
     spans = Sql.read_blob row (first + 3);
   }
 
-type located = {
-  stage : int;
-  definition : (string * placed) option;
-  is_in_test : bool;
-  detail : string;
-}
+type located = { definition : (string * placed) option; is_in_test : bool; detail : string }
 
 let list_file_diagnostics store schema ~file ~test_kind =
   let schema = name_schema schema in
   Sql.list_rows store.sql
     (Printf.sprintf
-       "SELECT d.stage, def.key, %s, def.kind = ?2, d.detail FROM %s.definition def CROSS JOIN \
-        %s.diagnostic d ON d.definition = def.id %s WHERE def.file = ?1 UNION ALL SELECT d.stage, \
-        NULL, NULL, NULL, NULL, NULL, 0, d.detail FROM %s.diagnostic d WHERE d.file = ?1"
+       "SELECT def.key, %s, def.kind = ?2, d.detail FROM %s.definition def CROSS JOIN \
+        %s.diagnostic d ON d.definition = def.id %s WHERE def.file = ?1 UNION ALL SELECT NULL, \
+        NULL, NULL, NULL, NULL, 0, d.detail FROM %s.diagnostic d WHERE d.file = ?1"
        placed_columns schema schema (join_placed schema) schema)
     [ Integer file; Integer test_kind ]
     (fun row ->
       {
-        stage = Sql.read_integer row 0;
         definition =
-          (if Sql.is_null row 1 then None else Some (Sql.read_blob row 1, read_placed row ~first:2));
-        is_in_test = Sql.read_integer row 6 <> 0;
-        detail = Sql.read_blob row 7;
+          (if Sql.is_null row 0 then None else Some (Sql.read_blob row 0, read_placed row ~first:1));
+        is_in_test = Sql.read_integer row 5 <> 0;
+        detail = Sql.read_blob row 6;
       })
 
-let has_error store ~package ~hidden_stage =
+let has_error store ~package =
   Sql.has_row store.sql
-    "SELECT 1 FROM main.diagnostic WHERE package = ?1 AND severity = 'error' AND stage IS NOT ?2 \
-     LIMIT 1"
-    [ Text package; encode_optional hidden_stage ]
+    "SELECT 1 FROM main.diagnostic WHERE package = ?1 AND severity = 'error' LIMIT 1"
+    [ Text package ]
 
 type scope = Everything | Packages of string list | Files of int list
 

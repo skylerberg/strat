@@ -9,7 +9,7 @@ module Elaborator : sig
 
   val list_known_bounds : t -> Properties.Bounds.t
   val find_self_type : t -> Types.ty option
-  val list_diagnostics : t -> Catalog.diagnostic list
+  val list_diagnostics : t -> Catalog.Interface.t list
   val list_applications : t -> (Syntax.id * Types.application) list
   val split_part : Syntax.expression -> (string * Syntax.name list * bool) option
   val elaborate_type : t -> Syntax.type_expression -> Types.ty
@@ -43,7 +43,7 @@ module Elaborator : sig
   val list_cost_operands : t -> Syntax.expression -> cost_operand list
 
   val elaborate_header :
-    Lookups.elaboration -> Names.key -> (Environment.header, Catalog.diagnostic list) result
+    Lookups.elaboration -> Names.key -> (Environment.header, Catalog.Interface.t list) result
 
   val elaborate_definition : Lookups.elaboration -> Names.key -> Environment.elaborated_interface
 end
@@ -52,7 +52,7 @@ module Constants = Constants
 module Definition = Definition
 
 module Properties : sig
-  exception Recursion_limit of Catalog.Typing.t
+  exception Recursion_limit of Catalog.Interface.t
 
   module Bounds : sig
     type t = Properties.Bounds.t

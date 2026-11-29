@@ -35,7 +35,8 @@ let check lookups (key : Names.key) ~checks_body =
             let diagnostics = Patterns.check lookups key checked.form in
             if List.exists Catalog.is_error diagnostics then Error diagnostics
             else Ok (checked, diagnostics))
-      with Interface.Properties.Recursion_limit diagnostic -> Error [ Catalog.Typing diagnostic ])
+      with Interface.Properties.Recursion_limit diagnostic ->
+        Error [ Catalog.Inference (Interface diagnostic) ])
 
 let check_contract (lookups : Lookups.t) key =
   check lookups key ~checks_body:(Names.is_constant (lookups.names.read_declaration key).kind)

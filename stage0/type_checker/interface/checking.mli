@@ -4,9 +4,9 @@ type state = {
   key : Names.key;
   definition : Syntax.definition;
   elaborated : Environment.elaborated_interface;
-  diagnostics : Catalog.diagnostic list ref;
+  diagnostics : Catalog.Interface.t list ref;
 }
 
-val report : state -> Catalog.Typing.t -> unit
+val report : state -> Catalog.Interface.t -> unit
 val list_bounds : state -> Impls.bounds
 val find_evidence : state -> Types.ty -> Types.trait_reference -> Impls.solution option

@@ -112,3 +112,4 @@ let describe : Package.t -> Nodes.description = function
   | Duplicate_test { name } ->
       make Duplicate_test (At Definition)
         [ Text (Printf.sprintf "Another test of this package is named %S." name) ]
+  | Interface diagnostic -> Interface_description.describe diagnostic

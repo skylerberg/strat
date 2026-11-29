@@ -165,8 +165,6 @@ let report stage id ~is_changed =
   !observer
     (if is_changed then Written { stage; id; is_removal = false } else Unchanged { stage; id })
 
-let may_report stage = Option.is_some (Kind.find_checker stage)
-
 let encode_diagnostic ~package ~definition ~file (description : _ Description.t) detail :
     Store.diagnostic =
   {
@@ -190,7 +188,7 @@ let encode_reported : diagnostic -> Store.diagnostic = function
         diagnostic
 
 let replace_reported tracker stage units =
-  if may_report stage then
+  if Kind.may_report stage then
     Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
       (List.map
          (fun (unit, reported) : Store.unit_diagnostics ->
@@ -232,9 +230,9 @@ let capture tracker stage ~should_note compute =
         lor Kind.encode_markers [ marker ])
   in
   let report diagnostic =
-    if not (may_report stage) then
+    if not (Kind.may_report stage) then
       Compiler_bug.raise_bug ~stage:"Database"
-        "a unit that computes the %s reports a diagnostic, and no checker lists its stage"
+        "a unit that computes the %s reports a diagnostic, and its stage reports none"
         (Kind.show_stage stage);
     reported := diagnostic :: !reported
   in
@@ -542,7 +540,7 @@ let report_computed stage ids = !observer (Computed { stage; ids; reads = 0; dis
 let forget tracker stage id =
   List.iter (fun (Any fact) -> ignore (write tracker fact ~id None)) (list_facts stage);
   remove_edges tracker stage id;
-  if may_report stage then
+  if Kind.may_report stage then
     ignore
       (Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
          [ { unit = id; diagnostics = [] } ]);

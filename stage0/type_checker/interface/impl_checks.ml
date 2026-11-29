@@ -108,16 +108,15 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
             state.diagnostics :=
               List.map
                 (fun ((interface : Types.impl_interface), package, capability) ->
-                  Catalog.Capabilities
-                    (Not_granted
-                       {
-                         at;
-                         granted =
-                           Implemented_method
-                             { implements = interface.implements; for_type = interface.for_type };
-                         package;
-                         capability;
-                       }))
+                  Catalog.Interface.Not_granted
+                    {
+                      at;
+                      granted =
+                        Implemented_method
+                          { implements = interface.implements; for_type = interface.for_type };
+                      package;
+                      capability;
+                    })
                 (Grants.list_missing_in_impls lookups ~package:state.key.module_.package
                    (Grants.list_evidence_uses lookups ~list_bounds:list_impl_bounds evidence))
               @ !(state.diagnostics)

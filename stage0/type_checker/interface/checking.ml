@@ -4,7 +4,7 @@ type state = {
   key : Names.key;
   definition : Syntax.definition;
   elaborated : Environment.elaborated_interface;
-  diagnostics : Catalog.diagnostic list ref;
+  diagnostics : Catalog.Interface.t list ref;
 }
 
 let report state diagnostic = ignore (Elaborator.record_diagnostic state.diagnostics diagnostic)

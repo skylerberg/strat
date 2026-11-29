@@ -1,4 +1,4 @@
-exception Recursion_limit of Catalog.Typing.t
+exception Recursion_limit of Catalog.Interface.t
 
 val recursion_limit : int
 

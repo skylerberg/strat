@@ -21,6 +21,6 @@ val evaluate_expression :
 
 val evaluate_constant : Lookups.elaboration -> Path.t -> Constant_value.outcome
 
-type count = Count of Z.t | Invalid_count of Catalog.Typing.count_error | Unevaluated_count
+type count = Count of Z.t | Invalid_count of Catalog.Interface.count_error | Unevaluated_count
 
 val evaluate_count : Lookups.elaboration -> Path.t -> count

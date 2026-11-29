@@ -9,16 +9,17 @@ let check_evidence_grants (state : State.state) at evidence =
     (fun ((interface : Types.impl_interface), package, capability) ->
       ignore
         (State.record_diagnostic state
-           (Catalog.Capabilities
-              (Not_granted
-                 {
-                   at;
-                   granted =
-                     Implemented_method
-                       { implements = interface.implements; for_type = interface.for_type };
-                   package;
-                   capability;
-                 }))))
+           (Catalog.Inference
+              (Interface
+                 (Not_granted
+                    {
+                      at;
+                      granted =
+                        Implemented_method
+                          { implements = interface.implements; for_type = interface.for_type };
+                      package;
+                      capability;
+                    })))))
     (Interface.Grants.list_missing_in_impls state.lookups.interface ~package:state.package impls)
 
 type static_ =
@@ -144,7 +145,8 @@ and check_written_arguments state items : (Types.argument list, Types.ty) result
             Some
               (Types.Error
                  (State.record_diagnostic state
-                    (Catalog.Typing (Constraint_in_type_arguments { at = Written name.id })))))
+                    (Catalog.Inference
+                       (Interface (Constraint_in_type_arguments { at = Written name.id }))))))
       items
   in
   match errors with [] -> Ok arguments | error :: _ -> Error error
@@ -160,7 +162,7 @@ and check_type_argument state (value : Syntax.expression) : Types.argument =
           Types.Value
             (Value_error
                (State.record_diagnostic state
-                  (Catalog.Typing (Count_error { at = Written value.id; error }))))
+                  (Catalog.Inference (Interface (Count_error { at = Written value.id; error })))))
       | Unevaluated_count -> Types.Value (Value_error Catalog.reported_elsewhere))
   | _ -> (
       let report_not_a_type () =

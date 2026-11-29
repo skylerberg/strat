@@ -15,27 +15,7 @@ let show_comparison : Language.Comparison.t -> string * bool = function
   | Greater -> (">", false)
   | Greater_equal -> (">=", true)
 
-let describe_unused_definition ~name ~definition ~kind ~is_used_by_unused =
-  let code, noun =
-    match kind with
-    | Usage.Constant -> (Diagnostic.Code.Unused_constant, "constant")
-    | Function -> (Unused_function, "function")
-  in
-  make code (Build.at name)
-    [
-      Text
-        (if is_used_by_unused then
-           Printf.sprintf "Only unused definitions use the %s `%s`. Delete it with them." noun
-             (Path.show definition)
-         else
-           Printf.sprintf "Nothing in `%s` uses the %s `%s`. Delete it."
-             (Path.show_package (Path.locate_package definition))
-             noun (Path.show definition));
-    ]
-
 let describe : Usage.t -> Nodes.description = function
-  | Unused_definition { name; definition; kind; is_used_by_unused } ->
-      describe_unused_definition ~name ~definition ~kind ~is_used_by_unused
   | Unread_variable { binding; name } ->
       make Unused_variable (Build.at binding)
         [
@@ -92,20 +72,3 @@ let describe : Usage.t -> Nodes.description = function
             let shown = Path.show definition in
             (Description.Text (Printf.sprintf "Nothing in `%s` uses " shown) :: capability)
             @ [ Text (Printf.sprintf ", so no caller of `%s` needs it. Remove it." shown) ])
-  | Unmodified_part { entry; function_; parameter; part; is_parameter_changed } ->
-      let shown = Types.show_modified_part ~root:parameter part in
-      let function_name = Build.show_callee function_ in
-      make Unmodified_part (Build.at entry)
-        [
-          Text
-            (if is_parameter_changed then
-               Printf.sprintf
-                 "`%s` never changes `%s`, so the proofs of its callers do not learn that `%s` \
-                  keeps its value. Remove it from `modifies`."
-                 function_name shown shown
-             else
-               Printf.sprintf
-                 "`%s` changes no part of `%s` that its `modifies` clause names, nor any other: \
-                  `%s` need not be `mut`."
-                 function_name parameter parameter);
-        ]
