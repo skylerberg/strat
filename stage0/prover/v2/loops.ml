@@ -183,10 +183,11 @@ let enter_head_costs (ctx : Lower_state.context) loop_costs_opt ~iterations (sto
         ~iterations
   | None -> ([], store)
 
-let finish_loop (ctx : Lower_state.context) ~(loop : Mir.loop) ~loop_costs_opt ~head_clause_store
-    ~iterations ~iteration_bounds ~leave_mode ~has_more ~before_head_defs_vc ~after_head_defs_vc
-    ~iter_prefix_vc ~body_vc ~(body_out : Lower_state.outcome) ~step_cost_vc ~fallthrough_vc
-    ~failed_vc ~normal_exit ~advance_for_cost ~restore_visited : Vc.block * Lower_state.outcome =
+let finish_loop ?(extra_returns = []) ?(extra_yields = []) (ctx : Lower_state.context)
+    ~(loop : Mir.loop) ~loop_costs_opt ~head_clause_store ~iterations ~iteration_bounds ~leave_mode
+    ~has_more ~before_head_defs_vc ~after_head_defs_vc ~iter_prefix_vc ~body_vc
+    ~(body_out : Lower_state.outcome) ~step_cost_vc ~fallthrough_vc ~failed_vc ~normal_exit
+    ~advance_for_cost ~restore_visited : Vc.block * Lower_state.outcome =
   let end_pairs =
     (match body_out.fallthrough with
       | Some (path, s) -> [ (Logic.conjunction (has_more :: path), advance_for_cost s) ]
@@ -277,8 +278,16 @@ let finish_loop (ctx : Lower_state.context) ~(loop : Mir.loop) ~loop_costs_opt ~
   let prefix_vc =
     before_head_defs_vc @ cost_head_defs_vc @ after_head_defs_vc @ iter_vc @ normal_vc @ !leave_vc
   in
+  let head_facts =
+    if body_out.returns = [] && body_out.yields = [] then []
+    else
+      Vc.collect_assumptions
+        (before_head_defs_vc @ cost_head_defs_vc @ after_head_defs_vc @ iter_prefix_vc)
+  in
+  let returns = extra_returns @ Lower_state.scope_returns has_more head_facts body_out.returns in
+  let yields = extra_yields @ Lower_state.scope_yields has_more head_facts body_out.yields in
   match Lower_state.merge_exit_stores all_exits with
-  | None -> (prefix_vc, { Lower_state.terminated with cancels = body_out.cancels })
+  | None -> (prefix_vc, { Lower_state.terminated with returns; yields; cancels = body_out.cancels })
   | Some post_store ->
       let wait_vc, post_store =
         match (loop.schedule, ctx.charges) with
@@ -291,8 +300,24 @@ let finish_loop (ctx : Lower_state.context) ~(loop : Mir.loop) ~loop_costs_opt ~
           fallthrough = Some ([ exit_guard ], post_store);
           breaks = [];
           continues = [];
+          returns;
+          yields;
           cancels = body_out.cancels;
         } )
+
+let check_back_edges check_back_edge (body_out : Lower_state.outcome) =
+  let ft =
+    match body_out.fallthrough with
+    | Some (path, s) -> Vc.scope (Vc.guard (Logic.conjunction path) @ check_back_edge s)
+    | None -> []
+  in
+  let conts =
+    List.concat_map
+      (fun ({ path; store = s } : Lower_state.exit) ->
+        Vc.scope (Vc.guard (Logic.conjunction path) @ check_back_edge s))
+      body_out.continues
+  in
+  ft @ conts
 
 let lower_while ~lower_statements ~lower_block (ctx : Lower_state.context) (store : Store.t)
     ~(loop : Mir.loop) ~(condition : Mir.block) ~(body : Mir.block) ~(failed : Mir.statement list)
@@ -318,11 +343,21 @@ let lower_while ~lower_statements ~lower_block (ctx : Lower_state.context) (stor
   let head_cost_vc, loop_store = enter_head_costs ctx loop_costs_opt ~iterations loop_store in
   let assume_inv_vc = assume_invariants ctx loop_store invariants in
   let cond_vc, (cond_out : Lower_state.block_outcome) = lower_block ctx loop_store condition in
+  let cond_prefix_vc =
+    entry_inv_vc @ cost_enter_vc @ havoc_vc @ iter_decl_vc @ head_cost_vc @ assume_inv_vc
+  in
   match cond_out.value with
   | None ->
-      ( entry_inv_vc @ cost_enter_vc @ havoc_vc @ iter_decl_vc @ head_cost_vc @ assume_inv_vc
-        @ Vc.scope cond_vc,
-        Lower_state.terminated )
+      let cond_facts =
+        if cond_out.returns = [] && cond_out.yields = [] then []
+        else Vc.collect_assumptions cond_prefix_vc
+      in
+      ( cond_prefix_vc @ Vc.scope cond_vc,
+        {
+          Lower_state.terminated with
+          returns = Lower_state.scope_returns (Logic.Boolean true) cond_facts cond_out.returns;
+          yields = Lower_state.scope_yields (Logic.Boolean true) cond_facts cond_out.yields;
+        } )
   | Some (_, after_cond, cond_term) ->
       let entered_store = Charges.spend_step after_cond in
       let head_measure_vc, head_measure =
@@ -346,14 +381,8 @@ let lower_while ~lower_statements ~lower_block (ctx : Lower_state.context) (stor
             ~advance_for_decreases:(fun s -> (Logic.Boolean true, s))
             head_measure next_store
       in
-      let body_vc, body_out =
-        lower_statements
-          { ctx with on_continue = Some check_back_edge }
-          entered_store body.statements
-      in
-      let fallthrough_vc =
-        Option.fold ~none:[] ~some:(fun (_, s) -> check_back_edge s) body_out.fallthrough
-      in
+      let body_vc, body_out = lower_statements ctx entered_store body.statements in
+      let fallthrough_vc = check_back_edges check_back_edge body_out in
       let failed_vc, failed_out = lower_statements ctx after_cond failed in
       let normal_exit =
         Option.map
@@ -361,12 +390,29 @@ let lower_while ~lower_statements ~lower_block (ctx : Lower_state.context) (stor
             (Logic.conjunction (Logic.not_ cond_term :: fail_prefix), after_failed))
           failed_out.fallthrough
       in
+      let after_head_defs_vc = head_cost_vc @ assume_inv_vc @ iter_bound_vc @ cond_vc in
+      let before_head_defs_vc = entry_inv_vc @ cost_enter_vc @ havoc_vc @ iter_decl_vc in
+      let cond_facts =
+        if cond_out.returns = [] && cond_out.yields = [] then []
+        else Vc.collect_assumptions cond_prefix_vc
+      in
+      let fail_facts =
+        if failed_out.returns = [] && failed_out.yields = [] then []
+        else Vc.collect_assumptions (before_head_defs_vc @ after_head_defs_vc)
+      in
+      let extra_returns =
+        Lower_state.scope_returns (Logic.Boolean true) cond_facts cond_out.returns
+        @ Lower_state.scope_returns (Logic.not_ cond_term) fail_facts failed_out.returns
+      in
+      let extra_yields =
+        Lower_state.scope_yields (Logic.Boolean true) cond_facts cond_out.yields
+        @ Lower_state.scope_yields (Logic.not_ cond_term) fail_facts failed_out.yields
+      in
       finish_loop ctx ~loop ~loop_costs_opt ~head_clause_store:loop_store ~iterations
-        ~iteration_bounds ~leave_mode:Uncounted ~has_more:cond_term
-        ~before_head_defs_vc:(entry_inv_vc @ cost_enter_vc @ havoc_vc @ iter_decl_vc)
-        ~after_head_defs_vc:(head_cost_vc @ assume_inv_vc @ iter_bound_vc @ cond_vc)
-        ~iter_prefix_vc:head_measure_vc ~body_vc ~body_out ~step_cost_vc:[] ~fallthrough_vc
-        ~failed_vc ~normal_exit ~advance_for_cost:Fun.id ~restore_visited:Fun.id
+        ~iteration_bounds ~leave_mode:Uncounted ~has_more:cond_term ~before_head_defs_vc
+        ~after_head_defs_vc ~iter_prefix_vc:head_measure_vc ~body_vc ~body_out ~step_cost_vc:[]
+        ~fallthrough_vc ~failed_vc ~normal_exit ~extra_returns ~extra_yields
+        ~advance_for_cost:Fun.id ~restore_visited:Fun.id
 
 let compute_range_layout part_ty ~start_term ~stop_term ~inclusive =
   let raw_count =
@@ -420,13 +466,14 @@ let lower_bindings_and_body ~lower_statements (ctx : Lower_state.context) (iter_
   | None -> (None, bind_vc, bind_out, [], [])
   | Some (bind_prefix, after_bind) ->
       let extra, head_measure_vc, check_back_edge = prepare_body after_bind in
-      let b_vc, (b_out : Lower_state.outcome) =
-        lower_statements { ctx with on_continue = Some check_back_edge } after_bind body.statements
+      let b_vc, (b_out : Lower_state.outcome) = lower_statements ctx after_bind body.statements in
+      let ft_vc = check_back_edges check_back_edge b_out in
+      let prefix_facts =
+        if b_out.returns = [] && b_out.yields = [] then [] else Vc.collect_assumptions bind_vc
       in
-      let ft_vc = Option.fold ~none:[] ~some:(fun (_, s) -> check_back_edge s) b_out.fallthrough in
       ( extra,
         bind_vc @ b_vc,
-        Lower_state.sequence_outcome bind_out bind_prefix b_out,
+        Lower_state.sequence_outcome ~prefix_facts bind_out bind_prefix b_out,
         head_measure_vc,
         ft_vc )
 

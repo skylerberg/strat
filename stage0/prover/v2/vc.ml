@@ -65,6 +65,7 @@ let rec collect_assumptions (block : block) =
   List.concat_map
     (function
       | Assume fact | Guard fact -> [ fact ]
+      | Assert check when not (Logic.is_refuted check.goal) -> [ check.goal ]
       | Assert _ | Scope _ -> []
       | Branch arms ->
           List.concat_map

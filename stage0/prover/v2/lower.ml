@@ -1,6 +1,3 @@
-type on_return = Lower_state.on_return
-type on_yield = Lower_state.on_yield
-
 let close_check_under_binder binder sort guard (check : Vc.check) =
   { check with goal = Logic.forall ([ (binder, sort) ], Logic.( ==> ) guard check.goal) }
 
@@ -37,29 +34,33 @@ let rec lower_statements (ctx : Lower_state.context) (store : Store.t)
       | None -> (vc, out)
       | Some (prefix, next_store) ->
           let rest_vc, rest_out = lower_statements ctx next_store rest in
-          (vc @ rest_vc, Lower_state.sequence_outcome out prefix rest_out))
+          let prefix_facts =
+            if rest_out.returns = [] && rest_out.yields = [] then [] else Vc.collect_assumptions vc
+          in
+          (vc @ rest_vc, Lower_state.sequence_outcome ~prefix_facts out prefix rest_out))
 
 and lower_block (ctx : Lower_state.context) (store : Store.t) (block : Mir.block) :
     Vc.block * Lower_state.block_outcome =
+  let wrap_out (out : Lower_state.outcome) value : Lower_state.block_outcome =
+    {
+      value;
+      breaks = out.breaks;
+      continues = out.continues;
+      returns = out.returns;
+      yields = out.yields;
+      cancels = out.cancels;
+    }
+  in
   match ctx.spec with
   | None -> (
       let vc, out = lower_statements ctx store block.statements in
       match out.fallthrough with
-      | None ->
-          ( vc,
-            { value = None; breaks = out.breaks; continues = out.continues; cancels = out.cancels }
-          )
+      | None -> (vc, wrap_out out None)
       | Some (prefix, next_store) -> (
           match block.value with
           | Some value ->
               let val_vc, term = Lower_state.read_operand ctx next_store value in
-              ( vc @ val_vc,
-                {
-                  value = Some (prefix, next_store, term);
-                  breaks = out.breaks;
-                  continues = out.continues;
-                  cancels = out.cancels;
-                } )
+              (vc @ val_vc, wrap_out out (Some (prefix, next_store, term)))
           | None -> Env.raise_bug "a block with no value, whose end control reaches"))
   | Some spec -> (
       let block_spec =
@@ -67,38 +68,29 @@ and lower_block (ctx : Lower_state.context) (store : Store.t) (block : Mir.block
       in
       let block_ctx = { ctx with spec = Some block_spec } in
       let vc, out = lower_statements block_ctx store block.statements in
-      let finish value : Vc.block * Lower_state.block_outcome =
-        (vc, { value; breaks = out.breaks; continues = out.continues; cancels = out.cancels })
-      in
       match out.fallthrough with
       | Some (prefix, next_store) -> (
           match block.value with
           | Some value ->
               let val_vc, term = Lower_state.read_operand block_ctx next_store value in
-              ( vc @ val_vc,
-                {
-                  value = Some (prefix, next_store, term);
-                  breaks = out.breaks;
-                  continues = out.continues;
-                  cancels = out.cancels;
-                } )
+              (vc @ val_vc, wrap_out out (Some (prefix, next_store, term)))
           | None -> Env.raise_unsupported Whole_definition Nonreturning_specification_call)
       | None -> (
           match !(block_spec.returned) with
-          | Some term -> finish (Some ([], store, term))
+          | Some term -> (vc, wrap_out out (Some ([], store, term)))
           | None when !(block_spec.hit_todo) ->
               let term =
                 match block_spec.expected_sort with
                 | Logic.Bool -> Logic.Boolean true
                 | sort -> Logic.Symbol (Symbols.fresh (Theory.symbols ctx.theory) "spec_todo" sort)
               in
-              finish (Some ([], store, term))
+              (vc, wrap_out out (Some ([], store, term)))
           | None when !(block_spec.hit_unreachable) ->
               let fresh =
                 Logic.Symbol
                   (Symbols.fresh (Theory.symbols ctx.theory) "spec_unreach" block_spec.expected_sort)
               in
-              finish (Some ([], store, fresh))
+              (vc, wrap_out out (Some ([], store, fresh)))
           | None -> Env.raise_unsupported Whole_definition Nonreturning_specification_call))
 
 and merge_two_arms ~condition (then_vc, (then_out : Lower_state.block_outcome))
@@ -111,6 +103,14 @@ and merge_two_arms ~condition (then_vc, (then_out : Lower_state.block_outcome))
   let continues =
     Lower_state.guard_exits condition then_out.continues
     @ Lower_state.guard_exits not_cond else_out.continues
+  in
+  let returns =
+    Lower_state.guard_returns condition then_out.returns
+    @ Lower_state.guard_returns not_cond else_out.returns
+  in
+  let yields =
+    Lower_state.guard_yields condition then_out.yields
+    @ Lower_state.guard_yields not_cond else_out.yields
   in
   let cancels =
     Lower_state.guard_cancels condition then_out.cancels
@@ -143,7 +143,7 @@ and merge_two_arms ~condition (then_vc, (then_out : Lower_state.block_outcome))
               Store.merge ~condition then_store else_store,
               Logic.ite condition then_val else_val ) )
   in
-  (vc, { value; breaks; continues; cancels })
+  (vc, { value; breaks; continues; returns; yields; cancels })
 
 and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.choice) :
     Vc.block * Lower_state.block_outcome =
@@ -152,8 +152,13 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
     match first_out.value with
     | None -> (first_vc, first_out)
     | Some (prefix, next_store, term) ->
-        let next_vc, next_out = continue next_store term in
-        (first_vc @ next_vc, Lower_state.sequence_block_outcome first_out prefix next_out)
+        let next_vc, (next_out : Lower_state.block_outcome) = continue next_store term in
+        let prefix_facts =
+          if next_out.returns = [] && next_out.yields = [] then []
+          else Vc.collect_assumptions first_vc
+        in
+        ( first_vc @ next_vc,
+          Lower_state.sequence_block_outcome ~prefix_facts first_out prefix next_out )
   in
   match choice with
   | Conditional { condition; then_; else_ } ->
@@ -189,15 +194,15 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                       (merged_prefix, Store.merge ~condition:reads_right rs after_left, combine rv);
                   breaks = Lower_state.guard_exits reads_right right_out.breaks;
                   continues = Lower_state.guard_exits reads_right right_out.continues;
+                  returns = Lower_state.guard_returns reads_right right_out.returns;
+                  yields = Lower_state.guard_yields reads_right right_out.yields;
                   cancels = Lower_state.guard_cancels reads_right right_out.cancels;
                 } )
           | None ->
               let short_circuit : Lower_state.block_outcome =
                 {
+                  Lower_state.empty_block_outcome with
                   value = Some ([], after_left, Logic.Boolean (connective <> And));
-                  breaks = [];
-                  continues = [];
-                  cancels = [];
                 }
               in
               merge_two_arms ~condition:reads_right (right_vc, right_out) ([], short_circuit))
@@ -210,23 +215,21 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                 | None ->
                     let val_vc, val_out = lower_block ctx after_test case.value in
                     ( Vc.guard matched @ val_vc,
-                      Lower_state.sequence_block_outcome
-                        { value = None; breaks = []; continues = []; cancels = [] }
-                        [ matched ] val_out )
+                      Lower_state.sequence_block_outcome Lower_state.empty_block_outcome [ matched ]
+                        val_out )
                 | Some guard ->
                     let guard_vc, guard_out = lower_block bool_ctx after_test guard in
-                    let empty_out : Lower_state.block_outcome =
-                      { value = None; breaks = []; continues = []; cancels = [] }
-                    in
                     let guarded_out =
-                      Lower_state.sequence_block_outcome empty_out [ matched ] guard_out
+                      Lower_state.sequence_block_outcome Lower_state.empty_block_outcome [ matched ]
+                        guard_out
                     in
                     bind_block
                       (Vc.guard matched @ guard_vc, guarded_out)
                       (fun after_guard holds ->
                         let val_vc, val_out = lower_block ctx after_guard case.value in
                         ( Vc.guard holds @ val_vc,
-                          Lower_state.sequence_block_outcome empty_out [ holds ] val_out )))
+                          Lower_state.sequence_block_outcome Lower_state.empty_block_outcome
+                            [ holds ] val_out )))
         | (case : Mir.case) :: later ->
             bind_block (lower_block bool_ctx current case.tests) (fun after_test matched ->
                 match case.guard with
@@ -236,11 +239,9 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                       (lower_cases after_test later)
                 | Some guard -> (
                     let guard_vc, guard_out = lower_block bool_ctx after_test guard in
-                    let empty_out : Lower_state.block_outcome =
-                      { value = None; breaks = []; continues = []; cancels = [] }
-                    in
                     let guarded =
-                      Lower_state.sequence_block_outcome empty_out [ matched ] guard_out
+                      Lower_state.sequence_block_outcome Lower_state.empty_block_outcome [ matched ]
+                        guard_out
                     in
                     match guard_out.value with
                     | None ->
@@ -266,32 +267,28 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                             (lower_block ctx after_guard case.value)
                             (lower_cases not_taken_store later)
                         in
+                        let prefix_facts =
+                          if merged.returns = [] && merged.yields = [] then []
+                          else Vc.collect_assumptions guard_branch_vc
+                        in
                         ( guard_branch_vc @ case_vc,
-                          Lower_state.sequence_block_outcome guarded [] merged )))
+                          Lower_state.sequence_block_outcome ~prefix_facts guarded [] merged )))
       in
       lower_cases store cases
 
 and eval_yielded (ctx : Lower_state.context) (store : Store.t) (yielded : Mir.yielded) :
-    Vc.block * Logic.term * (Store.t -> Logic.term -> Vc.block * Store.t) option =
+    Vc.block * Logic.term =
   let env = Theory.env ctx.theory in
   match yielded with
-  | Part operand ->
-      let vc, term = Lower_state.read_operand ctx store operand in
-      let write_back =
-        match operand with
-        | Borrow { place; _ } | Use { place; _ } | Take { place; _ } ->
-            Some (fun end_store final_val -> Lower_state.write_place ctx end_store place final_val)
-        | Immediate _ -> None
-      in
-      (vc, term, write_back)
+  | Part operand -> Lower_state.read_operand ctx store operand
   | Built { variant; fields; type_ } ->
       let ty = Encoding.substitute_type env ctx.substitution type_ in
-      let fields_vc, field_terms, field_wbs =
+      let fields_vc, field_terms =
         List.fold_left
-          (fun (vc, acc, wbs) (name, sub) ->
-            let v, t, wb = eval_yielded ctx store sub in
-            (vc @ v, acc @ [ (name, t) ], wbs @ [ (name, wb) ]))
-          ([], [], []) fields
+          (fun (vc, acc) (name, sub) ->
+            let v, t = eval_yielded ctx store sub in
+            (vc @ v, acc @ [ (name, t) ]))
+          ([], []) fields
       in
       let built =
         match Encoding.find_constructors env ty with
@@ -311,28 +308,7 @@ and eval_yielded (ctx : Lower_state.context) (store : Store.t) (yielded : Mir.yi
         | None ->
             Logic.Symbol (Symbols.fresh (Theory.symbols ctx.theory) "yielded" (Encoding.sort_of ty))
       in
-      let write_backs =
-        List.filter_map
-          (fun (name, sub_wb) ->
-            Option.map
-              (fun wb end_store final_val ->
-                wb end_store (Encoding.select_field env ty variant name final_val))
-              sub_wb)
-          field_wbs
-      in
-      let write_back =
-        match write_backs with
-        | [] -> None
-        | wbs ->
-            Some
-              (fun end_store final_val ->
-                List.fold_left
-                  (fun (vc, acc_store) wb ->
-                    let w_vc, next_store = wb acc_store final_val in
-                    (vc @ w_vc, next_store))
-                  ([], end_store) wbs)
-      in
-      (fields_vc, built, write_back)
+      (fields_vc, built)
 
 and havoc_provided_mut (ctx : Lower_state.context) (store : Store.t) : Vc.block * Store.t =
   if ctx.provided_mut = [] then ([], store)
@@ -885,6 +861,8 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
               fallthrough = Some (prefix, store);
               breaks = choice_out.breaks;
               continues = choice_out.continues;
+              returns = choice_out.returns;
+              yields = choice_out.yields;
               cancels = choice_out.cancels;
             } ))
   | ( Some spec,
@@ -1115,6 +1093,8 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
               fallthrough = None;
               breaks = choice_out.breaks;
               continues = choice_out.continues;
+              returns = choice_out.returns;
+              yields = choice_out.yields;
               cancels = choice_out.cancels;
             } )
       | Some (prefix, next_store, term) ->
@@ -1124,6 +1104,8 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
               fallthrough = Some (prefix, final_store);
               breaks = choice_out.breaks;
               continues = choice_out.continues;
+              returns = choice_out.returns;
+              yields = choice_out.yields;
               cancels = choice_out.cancels;
             } ))
   | None, While { loop; condition; body; failed; compared } ->
@@ -1200,37 +1182,26 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
              (Assertion_may_fail { clause = Env.quote ctx.source statement.origin })
              eval_term)
       in
-      let returned_term = ref None in
-      let eval_ctx =
-        {
-          ctx with
-          is_ghost = true;
-          infos = code.body.locals;
-          on_return =
-            (fun _ returned _ ->
-              returned_term := returned;
-              []);
-        }
+      let eval_ctx = { ctx with is_ghost = true; infos = code.body.locals } in
+      let body_vc, body_out = lower_statements eval_ctx store code.body.code.statements in
+      let learned_vc =
+        match body_out.returns with
+        | [ { value = Some term; _ } ] -> Vc.assume term
+        | returns ->
+            Vc.assume_all
+              (List.filter_map
+                 (fun (ret : Lower_state.return_exit) ->
+                   Option.map
+                     (fun term -> Logic.( ==> ) (Logic.conjunction ret.path) term)
+                     ret.value)
+                 returns)
       in
-      let body_vc, _ = lower_statements eval_ctx store code.body.code.statements in
-      let learned_vc = match !returned_term with Some term -> Vc.assume term | None -> [] in
       ( Vc.scope body_vc @ check_vc @ Vc.assume eval_term @ learned_vc,
         Lower_state.continue_with store )
   | None, Basic (Proof code) ->
-      let returned_any = ref false in
-      let proof_ctx =
-        {
-          ctx with
-          is_ghost = true;
-          infos = code.body.locals;
-          on_return =
-            (fun _ _ _ ->
-              returned_any := true;
-              []);
-        }
-      in
-      let proof_vc, _ = lower_statements proof_ctx store code.body.code.statements in
-      if !returned_any then (proof_vc, Lower_state.continue_with store)
+      let proof_ctx = { ctx with is_ghost = true; infos = code.body.locals } in
+      let proof_vc, proof_out = lower_statements proof_ctx store code.body.code.statements in
+      if proof_out.returns <> [] then (proof_vc, Lower_state.continue_with store)
       else (proof_vc, Lower_state.terminated)
   | None, Basic (Dead locals) ->
       let checks_vc =
@@ -1286,21 +1257,41 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
       in
       let prov_vc, store = havoc_provided_mut ctx store in
       let lend_end_vc, store = Store.finish_all_lends store in
-      ( ret_vc @ prov_vc @ lend_end_vc @ ctx.on_return store ret_term statement.origin,
-        Lower_state.terminated )
+      let exit_vc = ret_vc @ prov_vc @ lend_end_vc in
+      ( exit_vc,
+        {
+          Lower_state.terminated with
+          returns =
+            [
+              {
+                path = [];
+                facts = Vc.collect_assumptions exit_vc;
+                store;
+                value = ret_term;
+                origin = statement.origin;
+              };
+            ];
+        } )
   | None, Yield { mode; part } ->
-      let yield_vc, lent_term, write_back = eval_yielded ctx store part in
-      let on_yield_vc =
-        match ctx.on_yield with
-        | Some on_yield -> on_yield store mode lent_term write_back statement.origin
-        | None -> []
-      in
-      (yield_vc @ on_yield_vc, Lower_state.terminated)
-  | None, Jump Break ->
-      ([], { fallthrough = None; breaks = [ { path = []; store } ]; continues = []; cancels = [] })
-  | None, Jump Continue ->
-      let vc = match ctx.on_continue with Some check -> check store | None -> [] in
-      (vc, { fallthrough = None; breaks = []; continues = [ { path = []; store } ]; cancels = [] })
+      let yield_vc, lent_term = eval_yielded ctx store part in
+      ( yield_vc,
+        {
+          Lower_state.terminated with
+          yields =
+            [
+              {
+                path = [];
+                facts = Vc.collect_assumptions yield_vc;
+                store;
+                mode;
+                value = lent_term;
+                yielded = part;
+                origin = statement.origin;
+              };
+            ];
+        } )
+  | None, Jump Break -> ([], { Lower_state.terminated with breaks = [ { path = []; store } ] })
+  | None, Jump Continue -> ([], { Lower_state.terminated with continues = [ { path = []; store } ] })
   | None, Jump Unreachable -> ([], Lower_state.terminated)
   | None, Jump Written_unreachable ->
       ( Vc.assert_check (Vc.make_check location Unreachable_reached (Logic.Boolean false)),
@@ -1354,6 +1345,22 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
             { cancel with store = pop_provided havocked })
           cancels
       in
+      let provided_facts =
+        if body_out.returns = [] && body_out.yields = [] then []
+        else Vc.collect_assumptions provided_vc
+      in
+      let returns =
+        List.map
+          (fun (ret : Lower_state.return_exit) ->
+            { ret with store = pop_provided ret.store; facts = provided_facts @ ret.facts })
+          body_out.returns
+      in
+      let yields =
+        List.map
+          (fun (y : Lower_state.yield_exit) ->
+            { y with store = pop_provided y.store; facts = provided_facts @ y.facts })
+          body_out.yields
+      in
       match body_out.value with
       | None ->
           ( provided_vc @ body_vc,
@@ -1364,6 +1371,8 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
                 List.map
                   (fun (e : Lower_state.exit) -> { e with store = pop_provided e.store })
                   body_out.continues;
+              returns;
+              yields;
               cancels = havoc_cancels body_out.cancels;
             } )
       | Some (prefix, next_store, term) ->
@@ -1379,6 +1388,8 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
                 List.map
                   (fun (e : Lower_state.exit) -> { e with store = pop_provided e.store })
                   body_out.continues;
+              returns;
+              yields;
               cancels = havoc_cancels body_out.cancels;
             } ))
   | None, Fork { concurrent; branches; _ } -> (
@@ -1606,6 +1617,17 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
           (fun (guard, _, (out : Lower_state.outcome)) -> Lower_state.guard_exits guard out.breaks)
           arm_results
       in
+      let returns =
+        List.concat_map
+          (fun (guard, _, (out : Lower_state.outcome)) ->
+            Lower_state.guard_returns guard out.returns)
+          arm_results
+      in
+      let yields =
+        List.concat_map
+          (fun (guard, _, (out : Lower_state.outcome)) -> Lower_state.guard_yields guard out.yields)
+          arm_results
+      in
       let cancels =
         List.concat_map
           (fun (guard, _, (out : Lower_state.outcome)) ->
@@ -1613,11 +1635,20 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
           arm_results
       in
       match Lower_state.merge_exit_stores live_exits with
-      | None -> (winner_vc @ branch_vc, { fallthrough = None; breaks; continues = []; cancels })
+      | None ->
+          ( winner_vc @ branch_vc,
+            { fallthrough = None; breaks; continues = []; returns; yields; cancels } )
       | Some post_store ->
           let exit_guard = Logic.disjunction (List.map fst live_exits) in
           ( winner_vc @ branch_vc @ Vc.guard exit_guard,
-            { fallthrough = Some ([ exit_guard ], post_store); breaks; continues = []; cancels } ))
+            {
+              fallthrough = Some ([ exit_guard ], post_store);
+              breaks;
+              continues = [];
+              returns;
+              yields;
+              cancels;
+            } ))
   | None, Jump (Cancel { winner; number; returned; _ }) ->
       let ret_vc, cancel_store =
         match returned with
@@ -1634,14 +1665,12 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
       let prov_vc, cancel_store = havoc_provided_mut ctx cancel_store in
       ( ret_vc @ prov_vc,
         {
-          fallthrough = None;
-          breaks = [];
-          continues = [];
+          Lower_state.terminated with
           cancels = [ { path = []; winner; number; store = cancel_store } ];
         } )
 
 let lower_body theory ~source ~substitution ~is_ghost ?derived_default_for ?(lambdas = [||])
-    ?(callbacks = []) ?charges ~termination ~on_return ?on_yield store (body : Mir.body) =
+    ?(callbacks = []) ?charges ~termination store (body : Mir.body) =
   let ctx : Lower_state.context =
     {
       theory;
@@ -1656,14 +1685,11 @@ let lower_body theory ~source ~substitution ~is_ghost ?derived_default_for ?(lam
       termination;
       infos = body.locals;
       provided_mut = [];
-      on_return;
-      on_yield;
-      on_continue = None;
     }
   in
   let vc, out = lower_statements ctx store body.code.statements in
   match out.fallthrough with
-  | None -> vc
+  | None -> (vc, out)
   | Some _ -> Env.raise_bug "a body whose end control reaches"
 
 let lower_body_for_cost theory ~source ~substitution ~counter self_type (body : Mir.body) =
@@ -1671,24 +1697,22 @@ let lower_body_for_cost theory ~source ~substitution ~counter self_type (body : 
     Charges.create_tracker theory ~substitution ~locals:Locals.empty ~promises:[] ~body:(Some body)
   in
   let start = Store.init_costs Store.empty [ (counter, []) ] in
-  let result_ref = ref None in
-  let on_return (exit_store : Store.t) returned _ =
-    (match returned with
-    | Some term -> (
-        match (List.assoc_opt counter exit_store.costs.spent, counter.resource) with
-        | Some spent, Metric Time ->
-            result_ref :=
-              Some (Logic.add spent (Potentials.compute_potential theory self_type term))
-        | Some spent, Metric (Allocations | Allocated_bytes) -> result_ref := Some spent
-        | _ -> ())
-    | None -> ());
-    []
-  in
   try
-    ignore
-      (lower_body theory ~source ~substitution ~is_ghost:false ~charges:tracker ~termination:None
-         ~on_return start body);
-    !result_ref
+    let _, out =
+      lower_body theory ~source ~substitution ~is_ghost:false ~charges:tracker ~termination:None
+        start body
+    in
+    List.fold_left
+      (fun acc (ret : Lower_state.return_exit) ->
+        match ret.value with
+        | Some term -> (
+            match (List.assoc_opt counter ret.store.costs.spent, counter.resource) with
+            | Some spent, Metric Time ->
+                Some (Logic.add spent (Potentials.compute_potential theory self_type term))
+            | Some spent, Metric (Allocations | Allocated_bytes) -> Some spent
+            | _ -> acc)
+        | None -> acc)
+      None out.returns
   with Env.Unsupported _ -> None
 
 let eval_spec (theory : Theory.t) ~in_axiom (spec_ctx : Theory.spec_context) (formula : Mir.formula)
@@ -1736,9 +1760,6 @@ let eval_spec (theory : Theory.t) ~in_axiom (spec_ctx : Theory.spec_context) (fo
       termination = None;
       infos = formula.locals;
       provided_mut = [];
-      on_return = (fun _ _ _ -> []);
-      on_yield = None;
-      on_continue = None;
     }
   in
   snd (eval_spec_block ctx store ~expected_sort formula.value)

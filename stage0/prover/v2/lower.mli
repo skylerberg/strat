@@ -1,13 +1,3 @@
-type on_return = Store.t -> Logic.term option -> Core.origin -> Vc.block
-
-type on_yield =
-  Store.t ->
-  Language.Mode.t ->
-  Logic.term ->
-  (Store.t -> Logic.term -> Vc.block * Store.t) option ->
-  Core.origin ->
-  Vc.block
-
 val lower_body :
   Theory.t ->
   source:Env.source ->
@@ -18,11 +8,9 @@ val lower_body :
   ?callbacks:(Locals.local * string * Mir.callback) list ->
   ?charges:Charges.tracker ->
   termination:Termination.t option ->
-  on_return:on_return ->
-  ?on_yield:on_yield ->
   Store.t ->
   Mir.body ->
-  Vc.block
+  Vc.block * Lower_state.outcome
 
 val lower_body_for_cost :
   Theory.t ->

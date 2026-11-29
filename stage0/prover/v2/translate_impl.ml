@@ -88,12 +88,11 @@ let translate_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligatio
                   match matching_proofs with
                   | [] -> ([], false)
                   | proofs ->
-                      let returned_any = ref false in
-                      let vc =
-                        List.concat_map
-                          (fun ((proof_source : Env.source), renaming) ->
+                      let vc, returned_any =
+                        List.fold_left
+                          (fun (acc_vc, acc_ret) ((proof_source : Env.source), renaming) ->
                             match Mir.find_code (lookups.mir.read_body_part proof_source.key) with
-                            | None -> []
+                            | None -> (acc_vc, acc_ret)
                             | Some mir ->
                                 let body_params =
                                   List.map
@@ -117,19 +116,18 @@ let translate_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligatio
                                     (List.take (List.length body_params) bound_values)
                                 in
                                 let proof_store = Store.snapshot_old proof_store in
-                                let raw_vc =
+                                let raw_vc, proof_out =
                                   Lower.lower_body theory ~source:proof_source
                                     ~substitution:renaming ~is_ghost:true ~lambdas:mir.lambdas
-                                    ~termination:None
-                                    ~on_return:(fun _ _ _ ->
-                                      returned_any := true;
-                                      [])
-                                    proof_store mir.body
+                                    ~termination:None proof_store mir.body
                                 in
-                                Vc.keep_only_bit_vector_checks ~cited_key:proof_source.key raw_vc)
-                          proofs
+                                ( acc_vc
+                                  @ Vc.keep_only_bit_vector_checks ~cited_key:proof_source.key
+                                      raw_vc,
+                                  acc_ret || proof_out.returns <> [] ))
+                          ([], false) proofs
                       in
-                      (vc, not !returned_any)
+                      (vc, not returned_any)
                 in
                 let states_vc =
                   if has_unfinished_return then []

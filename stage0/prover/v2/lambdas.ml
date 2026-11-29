@@ -28,36 +28,6 @@ let bind_captures captures =
       if is_valid then Store.note_valid acc cap_ty cap_term else acc)
     Store.empty captures
 
-let extract_vc_relation ~return_marker (block : Vc.block) : Logic.term option =
-  let rec walk hit_return assumes = function
-    | [] -> if hit_return then Some (Logic.conjunction (List.rev assumes)) else None
-    | Vc.Assume term :: rest ->
-        if term = return_marker then walk true assumes rest
-        else walk hit_return (term :: assumes) rest
-    | Vc.Guard term :: rest -> walk hit_return (term :: assumes) rest
-    | Vc.Assert _ :: rest -> walk hit_return assumes rest
-    | Vc.Scope inner :: rest -> (
-        match walk false [] inner with
-        | Some inner_rel -> (
-            match walk hit_return assumes rest with
-            | Some rest_rel -> Some (Logic.( &&& ) inner_rel rest_rel)
-            | None -> Some (Logic.conjunction (List.rev assumes @ [ inner_rel ])))
-        | None -> walk hit_return assumes rest)
-    | Vc.Branch arms :: rest -> (
-        let arm_rels =
-          List.filter_map
-            (fun (arm : Vc.arm) -> Option.map (Logic.( &&& ) arm.guard) (walk false [] arm.body))
-            arms
-        in
-        match (arm_rels, walk hit_return [] rest) with
-        | [], None -> None
-        | [], Some rest_rel -> Some (Logic.conjunction (List.rev assumes @ [ rest_rel ]))
-        | rels, None -> Some (Logic.conjunction (List.rev assumes @ [ Logic.disjunction rels ]))
-        | rels, Some rest_rel ->
-            Some (Logic.conjunction (List.rev assumes @ [ Logic.disjunction rels; rest_rel ])))
-  in
-  walk false [] block
-
 let make_callback_ensures_term (callee_term : Logic.term) (callee_sort : Logic.sort)
     (arg_modes_and_types : (Language.Mode.t * Types.ty * Logic.term * Logic.term option) list)
     (result_type : Types.ty) (result_term : Logic.term) =
@@ -260,11 +230,23 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
         assume_formulas (bind_callback_inputs base_ctx cb.inputs params ~use_exit:false) cb.requires
     | None -> []
   in
-  let ret_stores = ref [] in
-  let lam_on_return (exit_store : Store.t) returned return_origin =
-    let ret_loc = Env.locate env ctx.source return_origin in
-    let ret_term = Option.value returned ~default:(Logic.Apply (Logic.Symbol.Unit, [])) in
-    ret_stores := exit_store :: !ret_stores;
+  let lam_ctx : Lower_state.context =
+    {
+      ctx with
+      theory = lambda_theory;
+      charges = Some lam_charges;
+      termination = None;
+      infos = lambda_body.locals;
+      provided_mut = [];
+    }
+  in
+  let lam_body_vc, (lam_body_out : Lower_state.outcome) =
+    lower_statements lam_ctx lam_store lambda_body.code.statements
+  in
+  let check_lam_return (ret : Lower_state.return_exit) =
+    let exit_store = ret.store in
+    let ret_loc = Env.locate env ctx.source ret.origin in
+    let ret_term = Option.value ret.value ~default:(Logic.Apply (Logic.Symbol.Unit, [])) in
     let ret_valid_vc, _ =
       Calls.assert_type_invariant lambda_theory exit_store ~location:ret_loc ~moment:Lambda_result
         lambda_output ret_term
@@ -323,24 +305,14 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
           Vc.assert_check (Vc.make_check ret_loc (Lambda_cost { counting; type_ = lam_ty }) goal))
         promised
     in
-    ret_valid_vc @ mut_valid_vc @ cb_ens_vc @ lam_cost_vc
+    Vc.scope
+      (Vc.assume_all ret.facts
+      @ Vc.guard (Logic.conjunction ret.path)
+      @ ret_valid_vc @ mut_valid_vc @ cb_ens_vc @ lam_cost_vc)
   in
-  let lam_ctx =
-    {
-      ctx with
-      theory = lambda_theory;
-      charges = Some lam_charges;
-      termination = None;
-      infos = lambda_body.locals;
-      provided_mut = [];
-      on_return = lam_on_return;
-      on_yield = None;
-      on_continue = None;
-    }
-  in
-  let lam_body_vc, _ = lower_statements lam_ctx lam_store lambda_body.code.statements in
+  let lam_returns_vc = List.concat_map check_lam_return lam_body_out.returns in
   let lam_bound_vc =
-    let exits = List.rev !ret_stores in
+    let exits = List.map (fun (ret : Lower_state.return_exit) -> ret.store) lam_body_out.returns in
     let facts = Vc.collect_assumptions (param_vc @ cb_req_vc @ lam_body_vc) in
     let varies = Symbols.mentions_fresh_since lam_mark in
     let bounds, bound_checks =
@@ -359,12 +331,16 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
               in
               let exit_checks =
                 List.concat_map
-                  (fun spent ->
-                    Vc.assert_check
-                      (Vc.make_check ~holds_when location
-                         (Lambda_call_above_bound { metric })
-                         (Logic.less_equal spent bound)))
-                  spent_list
+                  (fun (ret : Lower_state.return_exit) ->
+                    let spent = Store.lookup_spent ret.store counter in
+                    Vc.scope
+                      (Vc.assume_all ret.facts
+                      @ Vc.guard (Logic.conjunction ret.path)
+                      @ Vc.assert_check
+                          (Vc.make_check ~holds_when location
+                             (Lambda_call_above_bound { metric })
+                             (Logic.less_equal spent bound))))
+                  lam_body_out.returns
               in
               (bounds @ [ (metric, bound) ], checks @ exit_checks)
           | None -> (bounds, checks))
@@ -402,32 +378,40 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
            (fun acc (_, key, ty, _, term) -> Store.note_valid (Store.bind acc key ty term) ty term)
            (bind_captures captures) q_params)
     in
-    let return_marker = Logic.Symbol (Symbols.fresh_name symbols "lam_return_marker") in
-    let rel_on_return (exit_store : Store.t) returned _ =
-      let ret_term = Option.value returned ~default:(Logic.Apply (Logic.Symbol.Unit, [])) in
-      let mut_eqs =
-        List.map
-          (fun (key, _, _, out_term) ->
-            Logic.equal out_term
-              (Option.value (Locals.find_opt key exit_store.locals) ~default:out_term))
-          q_mut_outs
-      in
-      let res_eq =
-        if Types.equal lambda_output Types.unit then [] else [ Logic.equal q_res_term ret_term ]
-      in
-      Vc.assume return_marker @ Vc.assume (Logic.conjunction (mut_eqs @ res_eq))
-    in
-    let rel_body_vc, _ =
-      lower_statements
-        { lam_ctx with charges = None; on_return = rel_on_return }
-        rel_store lambda_body.code.statements
+    let _, (rel_out : Lower_state.outcome) =
+      lower_statements { lam_ctx with charges = None } rel_store lambda_body.code.statements
     in
     let local_constants =
       List.filter_map
         (function Logic.Constant (sym, sort) -> Some (sym, sort) | _ -> None)
         (List.drop decls_before (Symbols.list_declarations symbols))
     in
-    match extract_vc_relation ~return_marker rel_body_vc with
+    let raw_rel_opt =
+      match rel_out.returns with
+      | [] -> None
+      | returns ->
+          Some
+            (Logic.disjunction
+               (List.map
+                  (fun (ret : Lower_state.return_exit) ->
+                    let ret_term =
+                      Option.value ret.value ~default:(Logic.Apply (Logic.Symbol.Unit, []))
+                    in
+                    let mut_eqs =
+                      List.map
+                        (fun (key, _, _, out_term) ->
+                          Logic.equal out_term
+                            (Option.value (Locals.find_opt key ret.store.locals) ~default:out_term))
+                        q_mut_outs
+                    in
+                    let res_eq =
+                      if Types.equal lambda_output Types.unit then []
+                      else [ Logic.equal q_res_term ret_term ]
+                    in
+                    Logic.conjunction (ret.path @ ret.facts @ mut_eqs @ res_eq))
+                  returns))
+    in
+    match raw_rel_opt with
     | None -> []
     | Some raw_rel ->
         let renamed_locals =
@@ -512,7 +496,9 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
         in
         Vc.assume_all (cb_ens_axiom :: apply_axioms)
   in
-  no_alloc_vc @ Vc.scope (param_vc @ cb_req_vc @ lam_body_vc @ lam_bound_vc) @ relation_vc
+  no_alloc_vc
+  @ Vc.scope (param_vc @ cb_req_vc @ Vc.scope lam_body_vc @ lam_returns_vc @ lam_bound_vc)
+  @ relation_vc
 
 let verify_function_ref (ctx : Lower_state.context) ~path ~instantiation ~fn_ty ~fn_val ~cb_opt
     ~origin : Vc.block =

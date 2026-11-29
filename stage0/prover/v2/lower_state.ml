@@ -1,13 +1,3 @@
-type on_return = Store.t -> Logic.term option -> Core.origin -> Vc.block
-
-type on_yield =
-  Store.t ->
-  Language.Mode.t ->
-  Logic.term ->
-  (Store.t -> Logic.term -> Vc.block * Store.t) option ->
-  Core.origin ->
-  Vc.block
-
 type spec_state = {
   in_axiom : bool;
   result : Logic.term option;
@@ -33,18 +23,35 @@ type context = {
   termination : Termination.t option;
   infos : Mir.local_info array;
   provided_mut : Mir.place list;
-  on_return : on_return;
-  on_yield : on_yield option;
-  on_continue : (Store.t -> Vc.block) option;
 }
 
 type exit = { path : Logic.term list; store : Store.t }
 type cancel_exit = { path : Logic.term list; winner : Mir.local; number : int; store : Store.t }
 
+type return_exit = {
+  path : Logic.term list;
+  facts : Logic.term list;
+  store : Store.t;
+  value : Logic.term option;
+  origin : Core.origin;
+}
+
+type yield_exit = {
+  path : Logic.term list;
+  facts : Logic.term list;
+  store : Store.t;
+  mode : Language.Mode.t;
+  value : Logic.term;
+  yielded : Mir.yielded;
+  origin : Core.origin;
+}
+
 type outcome = {
   fallthrough : (Logic.term list * Store.t) option;
   breaks : exit list;
   continues : exit list;
+  returns : return_exit list;
+  yields : yield_exit list;
   cancels : cancel_exit list;
 }
 
@@ -52,13 +59,27 @@ type block_outcome = {
   value : (Logic.term list * Store.t * Logic.term) option;
   breaks : exit list;
   continues : exit list;
+  returns : return_exit list;
+  yields : yield_exit list;
   cancels : cancel_exit list;
 }
 
 let continue_with store =
-  { fallthrough = Some ([], store); breaks = []; continues = []; cancels = [] }
+  {
+    fallthrough = Some ([], store);
+    breaks = [];
+    continues = [];
+    returns = [];
+    yields = [];
+    cancels = [];
+  }
 
-let terminated = { fallthrough = None; breaks = []; continues = []; cancels = [] }
+let terminated =
+  { fallthrough = None; breaks = []; continues = []; returns = []; yields = []; cancels = [] }
+
+let empty_block_outcome =
+  { value = None; breaks = []; continues = []; returns = []; yields = []; cancels = [] }
+
 let prepend_path prefix path = match prefix with [] -> path | _ -> prefix @ path
 
 let prepend_exits prefix (exits : exit list) =
@@ -70,6 +91,41 @@ let guard_exits condition (exits : exit list) =
   match condition with
   | Logic.Boolean true -> exits
   | _ -> List.map (fun (exit : exit) -> { exit with path = condition :: exit.path }) exits
+
+let prepend_returns prefix facts (returns : return_exit list) =
+  if prefix = [] && facts = [] then returns
+  else
+    List.map
+      (fun (ret : return_exit) ->
+        { ret with path = prepend_path prefix ret.path; facts = facts @ ret.facts })
+      returns
+
+let guard_returns condition (returns : return_exit list) =
+  match condition with
+  | Logic.Boolean true -> returns
+  | _ -> List.map (fun (ret : return_exit) -> { ret with path = condition :: ret.path }) returns
+
+let scope_returns condition facts (returns : return_exit list) =
+  let prefix = match condition with Logic.Boolean true -> [] | cond -> [ cond ] in
+  prepend_returns prefix facts returns
+
+let prepend_yields prefix facts (yields : yield_exit list) =
+  if prefix = [] && facts = [] then yields
+  else
+    List.map
+      (fun (yield_ : yield_exit) ->
+        { yield_ with path = prepend_path prefix yield_.path; facts = facts @ yield_.facts })
+      yields
+
+let guard_yields condition (yields : yield_exit list) =
+  match condition with
+  | Logic.Boolean true -> yields
+  | _ ->
+      List.map (fun (yield_ : yield_exit) -> { yield_ with path = condition :: yield_.path }) yields
+
+let scope_yields condition facts (yields : yield_exit list) =
+  let prefix = match condition with Logic.Boolean true -> [] | cond -> [ cond ] in
+  prepend_yields prefix facts yields
 
 let prepend_cancels prefix (cancels : cancel_exit list) =
   match prefix with
@@ -85,7 +141,7 @@ let guard_cancels condition (cancels : cancel_exit list) =
         (fun (cancel : cancel_exit) -> { cancel with path = condition :: cancel.path })
         cancels
 
-let sequence_outcome (first : outcome) prefix (second : outcome) : outcome =
+let sequence_outcome ?(prefix_facts = []) (first : outcome) prefix (second : outcome) : outcome =
   {
     fallthrough =
       Option.map
@@ -93,10 +149,13 @@ let sequence_outcome (first : outcome) prefix (second : outcome) : outcome =
         second.fallthrough;
     breaks = first.breaks @ prepend_exits prefix second.breaks;
     continues = first.continues @ prepend_exits prefix second.continues;
+    returns = first.returns @ prepend_returns prefix prefix_facts second.returns;
+    yields = first.yields @ prepend_yields prefix prefix_facts second.yields;
     cancels = first.cancels @ prepend_cancels prefix second.cancels;
   }
 
-let sequence_block_outcome (first : block_outcome) prefix (second : block_outcome) : block_outcome =
+let sequence_block_outcome ?(prefix_facts = []) (first : block_outcome) prefix
+    (second : block_outcome) : block_outcome =
   {
     value =
       Option.map
@@ -104,6 +163,8 @@ let sequence_block_outcome (first : block_outcome) prefix (second : block_outcom
         second.value;
     breaks = first.breaks @ prepend_exits prefix second.breaks;
     continues = first.continues @ prepend_exits prefix second.continues;
+    returns = first.returns @ prepend_returns prefix prefix_facts second.returns;
+    yields = first.yields @ prepend_yields prefix prefix_facts second.yields;
     cancels = first.cancels @ prepend_cancels prefix second.cancels;
   }
 
@@ -510,6 +571,40 @@ and read_operand (ctx : context) (store : Store.t) (operand : Mir.operand) : Vc.
   | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> read_place ctx store place
   | Immediate { value; type_ } ->
       ([], eval_constant (Encoding.substitute_type env ctx.substitution type_) value)
+
+let write_yielded theory ~source ~substitution ~infos (store : Store.t) (yielded : Mir.yielded)
+    (final_val : Logic.term) : Vc.block * Store.t =
+  let env = Theory.env theory in
+  let ctx : context =
+    {
+      theory;
+      source;
+      substitution;
+      is_ghost = true;
+      spec = None;
+      derived_default_for = None;
+      lambdas = [||];
+      callbacks = [];
+      charges = None;
+      termination = None;
+      infos;
+      provided_mut = [];
+    }
+  in
+  let rec write store value = function
+    | Mir.Part (Borrow { place; _ } | Use { place; _ } | Take { place; _ }) ->
+        write_place ctx store place value
+    | Part (Immediate _) -> ([], store)
+    | Built { variant; fields; type_ } ->
+        let ty = Encoding.substitute_type env substitution type_ in
+        List.fold_left
+          (fun (vc, acc_store) (name, sub) ->
+            let field_val = Encoding.select_field env ty variant name value in
+            let w_vc, next_store = write acc_store field_val sub in
+            (vc @ w_vc, next_store))
+          ([], store) fields
+  in
+  write store final_val yielded
 
 let make_passed_place (ctx : context) (place : Mir.place) : Calls.passed_place =
   {

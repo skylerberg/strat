@@ -69,18 +69,46 @@ let eval_body_cost theory metric path ~substitution ~self_type =
   | _ -> None
 
 let eval_initializer theory ~source ~substitution (code : Mir.t) =
-  let returned_ref = ref None in
-  let on_return _ returned _ =
-    (match returned with Some term -> returned_ref := Some term | None -> ());
-    []
-  in
   try
-    let vc =
+    let vc, out =
       Lower.lower_body theory ~source ~substitution ~is_ghost:true ~lambdas:code.lambdas
-        ~termination:None ~on_return Store.empty code.body
+        ~termination:None Store.empty code.body
     in
-    Option.map (fun term -> (term, Vc.collect_assumptions vc)) !returned_ref
+    match List.filter_map (fun (r : Lower_state.return_exit) -> r.value) out.returns with
+    | [] -> None
+    | values ->
+        let last = List.hd (List.rev values) in
+        Some (last, Vc.collect_assumptions vc)
   with Env.Unsupported _ -> None
+
+let check_return_exits check (returns : Lower_state.return_exit list) =
+  List.concat_map
+    (fun (ret : Lower_state.return_exit) ->
+      Vc.scope (Vc.assume_all ret.facts @ Vc.guard (Logic.conjunction ret.path) @ check ret))
+    returns
+
+let check_yield_exits check (yields : Lower_state.yield_exit list) =
+  List.concat_map
+    (fun (y : Lower_state.yield_exit) ->
+      Vc.scope (Vc.assume_all y.facts @ Vc.guard (Logic.conjunction y.path) @ check y))
+    yields
+
+let check_value_invariant theory ~source ~moment ty_opt (ret : Lower_state.return_exit) =
+  let env = Theory.env theory in
+  match (ret.value, ty_opt) with
+  | Some term, Some ty
+    when Theory.has_invariants theory ty && not (Store.is_known_valid ret.store ty term) -> (
+      let goal, assumes = Theory.make_validity_with_assumptions theory ty term in
+      match goal with
+      | Logic.Boolean true -> []
+      | goal ->
+          Vc.assume_all assumes
+          @ Vc.assert_check
+              (Vc.make_check
+                 (Env.locate env source ret.origin)
+                 (Invariant_may_fail { type_ = ty; moment })
+                 goal))
+  | _ -> []
 
 let make_theory env =
   Theory.create env ~eval_spec:Lower.eval_spec ~eval_body_cost ~eval_initializer ()
@@ -383,21 +411,20 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
               case_promises)
           promise_cases
     in
-    let on_return (exit_store : Store.t) (returned : Logic.term option)
-        (return_origin : Core.origin) =
-      let location = Env.locate env source return_origin in
+    let check_return (ret : Lower_state.return_exit) =
+      let location = Env.locate env source ret.origin in
       let ret_valid_vc =
-        match (returned, output) with
+        match (ret.value, output) with
         | Some term, Some out_ty ->
             fst
-              (Calls.assert_type_invariant ~includes_ranges:true theory exit_store ~location
+              (Calls.assert_type_invariant ~includes_ranges:true theory ret.store ~location
                  ~moment:Returned_value out_ty term)
         | _ -> []
       in
       ret_valid_vc
-      @ check_mut_parameter_invariants ~location exit_store
-      @ check_ensures_clauses ~location ~moment:At_return ~result:returned exit_store
-      @ check_cost_promises ~location ~result:returned exit_store
+      @ check_mut_parameter_invariants ~location ret.store
+      @ check_ensures_clauses ~location ~moment:At_return ~result:ret.value ret.store
+      @ check_cost_promises ~location ~result:ret.value ret.store
     in
     let lend_output =
       match signature with
@@ -405,26 +432,23 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
           Some (mode, Encoding.substitute_type env substitution ty)
       | _ -> None
     in
-    let on_yield (exit_store : Store.t) (mode : Language.Mode.t) (lent_term : Logic.term) write_back
-        (yield_origin : Core.origin) =
-      let location = Env.locate env source yield_origin in
+    let check_yield (y : Lower_state.yield_exit) =
+      let location = Env.locate env source y.origin in
       let lend_ty = match lend_output with Some (_, ty) -> Some ty | None -> output in
       let part_valid_vc =
         match lend_ty with
         | Some ty ->
-            fst
-              (Calls.assert_type_invariant theory exit_store ~location ~moment:Part_lent ty
-                 lent_term)
+            fst (Calls.assert_type_invariant theory y.store ~location ~moment:Part_lent ty y.value)
         | None -> []
       in
       let where_lent_vc =
-        check_ensures_clauses ~location ~moment:Where_lent ~result:(Some lent_term)
+        check_ensures_clauses ~location ~moment:Where_lent ~result:(Some y.value)
           ~predicate:(fun ensured ->
-            mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end ensured))
-          exit_store
+            y.mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end ensured))
+          y.store
       in
       let lend_end_vc =
-        if mode <> Language.Mode.Mut then []
+        if y.mode <> Language.Mode.Mut then []
         else
           let final_ty = Option.value lend_ty ~default:Types.unit in
           let final_term =
@@ -433,18 +457,17 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
           in
           let final_valid = Theory.make_validity theory final_ty final_term in
           let write_vc, final_store =
-            match write_back with
-            | Some write -> write exit_store final_term
-            | None -> ([], exit_store)
+            Lower_state.write_yielded theory ~source ~substitution ~infos:mir.body.locals y.store
+              y.yielded final_term
           in
           let finish_vc, final_store = Store.finish_all_lends final_store in
           Vc.assume final_valid @ write_vc @ finish_vc
           @ check_mut_parameter_invariants ~location final_store
-          @ check_ensures_clauses ~location ~moment:At_lend_end ~result:(Some lent_term)
+          @ check_ensures_clauses ~location ~moment:At_lend_end ~result:(Some y.value)
               ~final_result:final_term ~predicate:Spec.holds_at_lend_end final_store
       in
       part_valid_vc @ where_lent_vc @ lend_end_vc
-      @ check_cost_promises ~location ~result:(Some lent_term) exit_store
+      @ check_cost_promises ~location ~result:(Some y.value) y.store
     in
     let callbacks =
       List.filter_map
@@ -557,39 +580,31 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
                         else None)
                       contract.parameters
                   in
-                  let on_default_return exit_store returned return_origin =
-                    match (returned, param_ty) with
-                    | Some term, Some ty
-                      when Theory.has_invariants theory ty
-                           && not (Store.is_known_valid exit_store ty term) -> (
-                        let goal, assumes = Theory.make_validity_with_assumptions theory ty term in
-                        match goal with
-                        | Logic.Boolean true -> []
-                        | goal ->
-                            Vc.assume_all assumes
-                            @ Vc.assert_check
-                                (Vc.make_check
-                                   (Env.locate env source return_origin)
-                                   (Invariant_may_fail { type_ = ty; moment = Built_here })
-                                   goal))
-                    | _ -> []
+                  let vc, out =
+                    Lower.lower_body theory ~source ~substitution ~is_ghost:false
+                      ~lambdas:tree.lambdas ~termination:None Store.empty tree.body
                   in
                   Vc.scope
-                    (Lower.lower_body theory ~source ~substitution ~is_ghost:false
-                       ~lambdas:tree.lambdas ~termination:None ~on_return:on_default_return
-                       Store.empty tree.body))
+                    (Vc.scope vc
+                    @ check_return_exits
+                        (check_value_invariant theory ~source ~moment:Built_here param_ty)
+                        out.returns))
               defaults
         | None -> []
     in
-    let body_vc =
+    let body_vc, body_out =
       Lower.lower_body theory ~source ~substitution ~is_ghost:is_specification_only
         ~lambdas:mir.lambdas ~callbacks ~charges:cost_tracker ~termination:(Some termination)
-        ~on_return ~on_yield entry_store mir.body
+        entry_store mir.body
+    in
+    let exits_vc =
+      check_return_exits check_return body_out.returns
+      @ check_yield_exits check_yield body_out.yields
     in
     let body_rec_vc = Termination.check_body termination mir.body in
     let full_vc =
       defaults_vc @ param_vc @ pre_vc @ impl_cap_vc @ ruled_out_assumes_vc @ no_alloc_vc
-      @ promise_amounts_vc @ term_entry_vc @ body_vc @ body_rec_vc
+      @ promise_amounts_vc @ term_entry_vc @ Vc.scope body_vc @ exits_vc @ body_rec_vc
     in
     ( {
         Obligation.obligations = Vc_gen.generate ~substitution ~only_conditional theory full_vc;
@@ -774,28 +789,15 @@ let translate_type (lookups : Lookups.t) (source : Env.source) ~path : Obligatio
           List.concat_map
             (fun ({ variant; name; value = { tree; _ } } : Mir.code Mir.default) ->
               let field_ty = Encoding.find_field_type env ty variant name in
-              let on_return exit_store returned return_origin =
-                match (returned, field_ty) with
-                | Some term, Some field_ty
-                  when Theory.has_invariants theory field_ty
-                       && not (Store.is_known_valid exit_store field_ty term) -> (
-                    let goal, assumes =
-                      Theory.make_validity_with_assumptions theory field_ty term
-                    in
-                    match goal with
-                    | Logic.Boolean true -> []
-                    | goal ->
-                        Vc.assume_all assumes
-                        @ Vc.assert_check
-                            (Vc.make_check
-                               (Env.locate env source return_origin)
-                               (Invariant_may_fail { type_ = field_ty; moment = Built_here })
-                               goal))
-                | _ -> []
+              let vc, out =
+                Lower.lower_body theory ~source ~substitution:Types.no_substitution ~is_ghost:false
+                  ~termination:None Store.empty tree.body
               in
               Vc.scope
-                (Lower.lower_body theory ~source ~substitution:Types.no_substitution ~is_ghost:false
-                   ~termination:None ~on_return Store.empty tree.body))
+                (Vc.scope vc
+                @ check_return_exits
+                    (check_value_invariant theory ~source ~moment:Built_here field_ty)
+                    out.returns))
             defaults
       | None -> []
     in
@@ -814,10 +816,10 @@ let translate_type (lookups : Lookups.t) (source : Env.source) ~path : Obligatio
         in
         match Mir.read_code lookups.mir derived_path with
         | Some { form = code; _ } ->
-            let on_return _ _ _ = [] in
             Vc.scope
-              (Lower.lower_body theory ~source ~substitution:Types.no_substitution ~is_ghost:false
-                 ~derived_default_for:ty ~termination:None ~on_return Store.empty code.body)
+              (fst
+                 (Lower.lower_body theory ~source ~substitution:Types.no_substitution
+                    ~is_ghost:false ~derived_default_for:ty ~termination:None Store.empty code.body))
         | None -> []
       else []
     in
@@ -849,26 +851,15 @@ let translate_constant (lookups : Lookups.t) (source : Env.source) ~path : Oblig
           Encoding.substitute_type env Types.no_substitution
             (Interface.Definition.read_constant_type lookups.interface path)
         in
-        let on_return exit_store returned return_origin =
-          match returned with
-          | Some term
-            when Theory.has_invariants theory ty && not (Store.is_known_valid exit_store ty term)
-            -> (
-              let goal, assumes = Theory.make_validity_with_assumptions theory ty term in
-              match goal with
-              | Logic.Boolean true -> []
-              | goal ->
-                  Vc.assume_all assumes
-                  @ Vc.assert_check
-                      (Vc.make_check
-                         (Env.locate env source return_origin)
-                         (Invariant_may_fail { type_ = ty; moment = Returned_value })
-                         goal))
-          | _ -> []
+        let body_vc, out =
+          Lower.lower_body theory ~source ~substitution:Types.no_substitution ~is_ghost:false
+            ~termination:None Store.empty code.body
         in
         let vc =
-          Lower.lower_body theory ~source ~substitution:Types.no_substitution ~is_ghost:false
-            ~termination:None ~on_return Store.empty code.body
+          Vc.scope body_vc
+          @ check_return_exits
+              (check_value_invariant theory ~source ~moment:Returned_value (Some ty))
+              out.returns
         in
         {
           Obligation.obligations = Vc_gen.generate theory vc;
