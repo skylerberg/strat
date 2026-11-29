@@ -627,8 +627,12 @@ let rec list_operands form (value : Syntax.expression) : Syntax.expression list 
       List.concat_map list_checked (base :: (Option.to_list start @ Option.to_list stop))
   | _ ->
       let checked_parts = ref [] in
-      Syntax_walk.visit_expression_parts ~on_statement:ignore value ~on_expression:(fun part ->
-          checked_parts := list_checked part :: !checked_parts);
+      Syntax_walk.walk_expression_children
+        {
+          Syntax_walk.ignore_all with
+          expression = (fun part -> checked_parts := list_checked part :: !checked_parts);
+        }
+        value;
       List.concat (List.rev !checked_parts)
 
 let rec build_expression form env (value : Syntax.expression) : Core.expression =

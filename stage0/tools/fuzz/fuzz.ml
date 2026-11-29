@@ -89,12 +89,12 @@ let check_tree text (item : Syntax.definition Syntax.item) =
     Hashtbl.replace ids value.id ();
     if value.id >= item.value.id then fail "an id is not before its definition's in %s" quoted;
     let previous = ref span.start in
-    Syntax_walk.visit_children
-      (fun (inner : Syntax.expression) ->
-        let inner_start = spans.(inner.id).start in
-        if inner_start < !previous then fail "expressions out of order in %s" quoted;
-        previous := inner_start;
-        visit_expression span inner)
+    Syntax_walk.walk_expression_children
+      (Syntax_walk.make_expression_visitor (fun (inner : Syntax.expression) ->
+           let inner_start = spans.(inner.id).start in
+           if inner_start < !previous then fail "expressions out of order in %s" quoted;
+           previous := inner_start;
+           visit_expression span inner))
       value
   in
   let length = item.stop - item.base in
@@ -107,7 +107,9 @@ let check_tree text (item : Syntax.definition Syntax.item) =
     (fun (span : Source.Definition_span.t) ->
       if span.stop > length then fail "a syntax error is out of bounds in %s" quoted)
     item.positions.syntax_errors;
-  Syntax_walk.visit_definition (visit_expression definition_span) item.value
+  Syntax_walk.walk_definition_children
+    (Syntax_walk.make_expression_visitor (visit_expression definition_span))
+    item.value
 
 let check_parse_robust text =
   match parse text with

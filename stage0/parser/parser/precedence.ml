@@ -91,7 +91,12 @@ let rec check_expression cursor (value : Syntax.expression) =
   | Prefix (_, inner) -> (
       check_expression cursor inner;
       match group inner with Some Lowest -> report cursor inner.id Lowest_operand | _ -> ())
-  | _ -> Syntax_walk.visit_children (check_expression cursor) value
+  | _ ->
+      Syntax_walk.walk_expression_children
+        (Syntax_walk.make_expression_visitor (check_expression cursor))
+        value
 
 let check_definition cursor definition =
-  Syntax_walk.visit_definition (check_expression cursor) definition
+  Syntax_walk.walk_definition_children
+    (Syntax_walk.make_expression_visitor (check_expression cursor))
+    definition

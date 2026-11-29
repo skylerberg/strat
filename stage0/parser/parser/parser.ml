@@ -170,8 +170,8 @@ module For_testing = struct
           | Whole (definition, methods) ->
               (Example_definition, Some (check_definition cursor definition, methods))
           | Signature_alone (_, signature) ->
-              Syntax_walk.visit_signature
-                (fun value -> Precedence.check_expression cursor value)
+              Syntax_walk.walk_signature
+                { Syntax_walk.ignore_all with expression = Precedence.check_expression cursor }
                 signature;
               Check.check_signature cursor signature;
               (Example_signature, None))
@@ -194,8 +194,8 @@ module For_testing = struct
             statement
           with
           | statement ->
-              Syntax_walk.visit_statement
-                (fun value -> Precedence.check_expression cursor value)
+              Syntax_walk.walk_statement_children
+                (Syntax_walk.make_expression_visitor (Precedence.check_expression cursor))
                 statement
           | exception Cursor.Failed -> ())
     in

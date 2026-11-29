@@ -23,20 +23,25 @@ type unfinished = {
 }
 
 let list_unfinished (spans : Source.Definition_span.t array) (definition : Syntax.definition) =
-  let found = ref [] in
-  let add keyword id (span : Source.Definition_span.t) = found := { keyword; id; span } :: !found in
-  let rec visit (value : Syntax.expression) =
-    (match value.kind with
-    | Todo -> add `Todo (Some value.id) spans.(value.id)
-    | Echo _ -> add `Echo (Some value.id) spans.(value.id)
-    | _ -> ());
-    Syntax_walk.visit_children visit value
+  let unfinished = ref [] in
+  let add keyword id (span : Source.Definition_span.t) =
+    unfinished := { keyword; id; span } :: !unfinished
   in
-  Syntax_walk.visit_definition visit definition;
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun value ->
+          match value.kind with
+          | Todo -> add `Todo (Some value.id) spans.(value.id)
+          | Echo _ -> add `Echo (Some value.id) spans.(value.id)
+          | _ -> ());
+    }
+    definition;
   (match definition.kind with
   | Type_definition { name; body = Type_todo; _ } -> add `Todo None spans.(name.id)
   | _ -> ());
-  List.sort (fun left right -> compare left.span.start right.span.start) !found
+  List.sort (fun left right -> compare left.span.start right.span.start) !unfinished
 
 type hole = { offset : int; expected : string option; scope : (string * string) list }
 
@@ -133,10 +138,10 @@ let explain_at ~path (spans : Source.Definition_span.t array) (definition : Synt
       (match value.kind with
       | Name _ | Member _ | Call _ | Bracket _ -> innermost := Some value
       | _ -> if !innermost = None then innermost := Some value);
-      Syntax_walk.visit_children visit value
+      Syntax_walk.walk_expression_children (Syntax_walk.make_expression_visitor visit) value
     end
   in
-  Syntax_walk.visit_definition visit definition;
+  Syntax_walk.walk_definition_children (Syntax_walk.make_expression_visitor visit) definition;
   let name_at =
     List.find_opt
       (fun (name : Syntax.name) -> is_inside spans.(name.id) offset)

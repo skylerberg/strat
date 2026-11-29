@@ -784,42 +784,15 @@ type written_node =
 
 let index_written_nodes (definition : Syntax.definition) =
   let nodes = Hashtbl.create 64 in
-  let rec visit_pattern (pattern : Syntax.pattern) =
-    Hashtbl.replace nodes pattern.id Written_pattern;
-    match pattern.kind with
-    | Variant { fields = Some fields; _ } | Record fields -> List.iter visit_field fields
-    | Tuple patterns | Alternatives patterns -> List.iter visit_pattern patterns
-    | Wildcard | Binding _ | Qualified_constant _ | Literal _ | Pattern_range _
-    | Variant { fields = None; _ }
-    | Pattern_error ->
-        ()
-  and visit_field (field : Syntax.pattern_field) =
-    match field.kind with
-    | Named_field (_, pattern) | Field pattern -> visit_pattern pattern
-    | Rest -> ()
-  in
-  let rec visit_expression (value : Syntax.expression) =
-    Hashtbl.replace nodes value.id (Written_expression value);
-    (match value.kind with
-    | Match { arms; _ } ->
-        List.iter (fun (arm : Syntax.arm) -> List.iter visit_pattern arm.patterns) arms
-    | Lambda { parameters; _ } ->
-        List.iter
-          (fun (parameter : Syntax.lambda_parameter) -> visit_pattern parameter.pattern)
-          parameters
-    | Is { pattern; _ } | Quantified { binder = Binder_in (pattern, _); _ } -> visit_pattern pattern
-    | _ -> ());
-    Syntax_walk.visit_expression_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      value
-  and visit_statement (statement : Syntax.statement) =
-    Hashtbl.replace nodes statement.id (Written_statement statement);
-    (match statement.kind with
-    | Let { pattern; _ } | For { pattern; _ } -> visit_pattern pattern
-    | _ -> ());
-    Syntax_walk.visit_statement_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      statement
-  in
-  Syntax_walk.visit_definition ~on_statement:visit_statement visit_expression definition;
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      expression = (fun value -> Hashtbl.replace nodes value.id (Written_expression value));
+      statement =
+        (fun statement -> Hashtbl.replace nodes statement.id (Written_statement statement));
+      pattern = (fun pattern -> Hashtbl.replace nodes pattern.id Written_pattern);
+    }
+    definition;
   nodes
 
 let check_written_origins (names : Resolve.Names.lookups) (key : Resolve.Names.key) (form : Core.t)
