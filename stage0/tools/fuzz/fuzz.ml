@@ -74,12 +74,13 @@ let parse text =
     List.map (Syntax_catalog.Lexing_description.render ~text) lexer_diagnostics
     @ List.map (Syntax_catalog.Parsing_description.render ~text) parser_diagnostics )
 
-let check_tree text (item : Syntax.definition Syntax.item) =
+let check_unit text ~(root_id : Syntax.id) (positions : Syntax.unit_positions)
+    (walk : Syntax_walk.visit -> unit) =
   let quoted = Diagnostic.quote text in
   let contains_span (outer : Source.Definition_span.t) (inner : Source.Definition_span.t) =
     outer.start <= inner.start && inner.stop <= outer.stop
   in
-  let spans = item.positions.spans in
+  let spans = positions.spans in
   let ids = Hashtbl.create 64 in
   let rec visit_expression (outer : Source.Definition_span.t) (value : Syntax.expression) =
     let span = spans.(value.id) in
@@ -87,7 +88,7 @@ let check_tree text (item : Syntax.definition Syntax.item) =
       fail "an expression's span is outside its parent in %s" quoted;
     if Hashtbl.mem ids value.id then fail "an id repeats in %s" quoted;
     Hashtbl.replace ids value.id ();
-    if value.id >= item.value.id then fail "an id is not before its definition's in %s" quoted;
+    if value.id >= root_id then fail "an id is not before its definition's in %s" quoted;
     let previous = ref span.start in
     Syntax_walk.walk_expression_children
       (Syntax_walk.make_expression_visitor (fun (inner : Syntax.expression) ->
@@ -97,37 +98,70 @@ let check_tree text (item : Syntax.definition Syntax.item) =
            visit_expression span inner))
       value
   in
-  let length = item.stop - item.base in
-  if Array.length spans <> item.value.id + 1 then
+  let length = positions.stop - positions.base in
+  if Array.length spans <> root_id + 1 then
     fail "the span table does not end at the definition's id in %s" quoted;
-  let definition_span = spans.(item.value.id) in
-  if definition_span.start <> 0 || definition_span.stop > length then
+  let root_span = spans.(root_id) in
+  if root_span.start <> 0 || root_span.stop > length then
     fail "a definition's span is out of bounds in %s" quoted;
   List.iter
     (fun (span : Source.Definition_span.t) ->
       if span.stop > length then fail "a syntax error is out of bounds in %s" quoted)
-    item.positions.syntax_errors;
-  Syntax_walk.walk_definition_children
-    (Syntax_walk.make_expression_visitor (visit_expression definition_span))
-    item.value
+    positions.syntax_errors;
+  walk (Syntax_walk.make_expression_visitor (visit_expression root_span))
+
+let check_definition text (definition : Syntax.definition) (positions : Syntax.definition_positions)
+    =
+  match (definition.kind, positions) with
+  | Trait { header; methods }, Container { header = header_positions; methods = method_positions }
+    ->
+      check_unit text ~root_id:definition.id header_positions (fun visit ->
+          Syntax_walk.walk_trait_header visit header);
+      List.iter2
+        (fun (method_ : Syntax.trait_method) unit_positions ->
+          check_unit text ~root_id:method_.id unit_positions (fun visit ->
+              Syntax_walk.walk_trait_method visit method_))
+        methods method_positions
+  | Impl { header; methods }, Container { header = header_positions; methods = method_positions } ->
+      check_unit text ~root_id:definition.id header_positions (fun visit ->
+          Syntax_walk.walk_impl_header visit header);
+      List.iter2
+        (fun (method_ : Syntax.impl_method) unit_positions ->
+          check_unit text ~root_id:method_.id unit_positions (fun visit ->
+              Syntax_walk.walk_impl_method visit method_))
+        methods method_positions
+  | ( Capability { header; methods },
+      Container { header = header_positions; methods = method_positions } ) ->
+      check_unit text ~root_id:definition.id header_positions (fun visit -> visit.name header.name);
+      List.iter2
+        (fun (method_ : Syntax.capability_method) unit_positions ->
+          check_unit text ~root_id:method_.id unit_positions (fun visit ->
+              Syntax_walk.walk_capability_method visit method_))
+        methods method_positions
+  | _, Standalone unit_positions ->
+      check_unit text ~root_id:definition.id unit_positions (fun visit ->
+          Syntax_walk.walk_definition_children visit definition)
+  | _, Container _ -> fail "container positions paired with a standalone definition in %s" text
 
 let check_parse_robust text =
   match parse text with
   | exception exception_ ->
       fail "the parser raised %s on %s" (Printexc.to_string exception_) (Diagnostic.quote text)
-  | _, file, diagnostics ->
-      let items =
-        List.concat_map
-          (fun (top_level : Syntax.top_level) -> top_level.definition :: top_level.methods)
-          file.definitions
-      in
-      List.iter (check_tree text) items;
+  | _, parsed, diagnostics ->
+      List.iter2 (check_definition text) parsed.file.definitions parsed.positions.definitions;
       List.iter (check_diagnostic_spans text) diagnostics;
+      let units =
+        List.concat_map
+          (function
+            | Syntax.Standalone unit_positions -> [ unit_positions ]
+            | Container { header; methods } -> header :: methods)
+          parsed.positions.definitions
+      in
       if
         diagnostics = []
         && List.exists
-             (fun (item : Syntax.definition Syntax.item) -> item.positions.syntax_errors <> [])
-             items
+             (fun (unit_positions : Syntax.unit_positions) -> unit_positions.syntax_errors <> [])
+             units
       then fail "a syntax error has no diagnostic in %s" (Diagnostic.quote text)
 
 type verdict = Grammar_rejects | Grammar_accepts | Unknown

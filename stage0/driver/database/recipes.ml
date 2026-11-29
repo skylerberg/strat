@@ -52,7 +52,7 @@ let replace_builtin_entries database =
 
 let run_parse (database : Tracker.t) id =
   let file, text = read_file database id in
-  let tree, diagnostics =
+  let parsed, diagnostics =
     Tracker.record database Parse id (fun recorder ->
         recorder.note Reads (Lookup Source) id "";
         parse_with_diagnostics file text)
@@ -63,7 +63,7 @@ let run_parse (database : Tracker.t) id =
   in
   let is_named_otherwise =
     replace_entries database ~source:id file.module_ ~file_name:file.name
-      (Resolve.Namespace.list_entries tree)
+      (Resolve.Namespace.list_entries parsed.file)
   in
   Tracker.report Parse id ~is_changed:(is_diagnosed_otherwise || is_named_otherwise)
 
@@ -1381,7 +1381,11 @@ let run_declare (database : Tracker.t) id =
         let declarations =
           Resolve.Namespace.declare
             (Lookups.make_names database recorder)
-            (List.map (fun (file, text) -> (file, fst (parse file text), text)) files)
+            (List.map
+               (fun (file, text) ->
+                 let parsed, _ = parse file text in
+                 (file, parsed.file, parsed.positions, text))
+               files)
         in
         let roots = list_roots declarations in
         List.iter (fun root -> recorder.note Roots (Entity Item) (Ids.of_item root) "") roots;

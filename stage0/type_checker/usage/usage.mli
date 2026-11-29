@@ -3,7 +3,7 @@ val check :
   elaboration:Interface.Lookups.elaboration ->
   names:Resolve.Names.lookups ->
   Resolve.Names.key ->
-  definition:Syntax.definition ->
+  definition:Resolve.Definition_tree.t ->
   resolved:Resolve.resolved ->
   tables:Infer.tables ->
   capability_uses:Types.capability_set ->

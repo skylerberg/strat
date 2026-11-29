@@ -1,7 +1,7 @@
 val read_document : string -> string
 val make_source : string -> Source.t
-val parse : string -> Syntax.file * Diagnostic.t list
-val list_items : Syntax.file -> Syntax.definition Syntax.item list
+val parse : string -> Parser.parsed * Diagnostic.t list
+val list_unit_positions : Syntax.file_positions -> Syntax.unit_positions list
 val expect_no_diagnostics : string -> Diagnostic.t list -> unit
 val expect_definitions : string -> string list -> unit
 val expect_definition : string -> string -> unit

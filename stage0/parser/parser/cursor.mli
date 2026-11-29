@@ -52,4 +52,4 @@ val parse_bracketed :
   t -> parse_item:(t -> 'a) -> recover:(Source.Definition_span.t -> 'a) -> 'a list
 
 val parse_lines : t -> parse_item:(t -> 'a) -> recover:(Source.Definition_span.t -> 'a) -> 'a list
-val collect_positions : t -> Syntax.positions
+val collect_positions : t -> stop:int -> Syntax.unit_positions

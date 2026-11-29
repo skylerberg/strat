@@ -151,9 +151,9 @@ let may_abort (database : Tracker.t) recorder path =
   | Some (Failed | Blocked) -> true
   | None -> false
 
-let collect_bare_names (definition : Syntax.definition) =
+let collect_bare_names (definition : Resolve.Definition_tree.t) =
   let entries = ref [] in
-  Syntax_walk.walk_definition
+  Resolve.Definition_tree.walk
     {
       Syntax_walk.ignore_all with
       expression =
@@ -166,9 +166,15 @@ let collect_bare_names (definition : Syntax.definition) =
     definition;
   List.rev !entries
 
-let find_written_modifies (definition : Syntax.definition) =
-  match definition.kind with
-  | Function { signature; _ } | Method_declaration signature ->
+let find_written_modifies (definition : Resolve.Definition_tree.t) =
+  let clauses =
+    match definition.kind with
+    | Function { signature; _ } -> Some signature.clauses
+    | Method { signature; _ } -> Some signature.clauses
+    | _ -> None
+  in
+  match clauses with
+  | Some clauses ->
       List.find_map
         (fun (clause : Syntax.clause) ->
           match clause.kind with
@@ -190,8 +196,8 @@ let find_written_modifies (definition : Syntax.definition) =
                      })
                    entries)
           | _ -> None)
-        signature.clauses
-  | _ -> None
+        clauses
+  | None -> None
 
 let make_ownership database recorder : Ownership.Lookups.t =
   let names = make_names database recorder in

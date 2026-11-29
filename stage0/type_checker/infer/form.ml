@@ -1970,8 +1970,8 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
       | Parameter_error -> None)
     written
 
-let build_function form ~holds_body (written : Syntax.signature) (body_block : Syntax.block option)
-    (signature : Types.signature) : Core.definition =
+let build_function form ~holds_body (written : _ Syntax.signature)
+    (body_block : Syntax.block option) (signature : Types.signature) : Core.definition =
   let env = { output = Some signature.output; self = Option.map snd signature.receiver } in
   let parameters = build_parameters form env written.parameters signature in
   let contract = build_contract form env written.clauses in
@@ -2089,7 +2089,7 @@ let build_law_proof form ~holds_body (written : Syntax.block) : Core.definition 
          else None);
     }
 
-let build_definition form ~(key : Resolve.Names.key) ~(definition : Syntax.definition)
+let build_definition form ~(key : Resolve.Names.key) ~(definition : Resolve.Definition_tree.t)
     ~(elaborated : Interface.Environment.elaborated_interface) ~checks_body ~has_syntax_error :
     Core.definition =
   let is_broken (part : Resolve.Parts.part) =
@@ -2106,8 +2106,8 @@ let build_definition form ~(key : Resolve.Names.key) ~(definition : Syntax.defin
     match (definition.kind, elaborated.interface) with
     | Function { signature; body = written }, Function_interface _ ->
         build_function form ~holds_body signature (Some written) (read_effective_signature ())
-    | Method_declaration signature, Function_interface _ ->
-        build_function form ~holds_body signature None (read_effective_signature ())
+    | Method { signature; body = written }, Function_interface _ ->
+        build_function form ~holds_body signature written (read_effective_signature ())
     | Type_definition { body = type_body; clauses; _ }, Type_interface interface ->
         build_type form
           ~self:

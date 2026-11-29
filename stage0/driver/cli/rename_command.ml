@@ -213,6 +213,7 @@ let plan_module database snapshot packages (old_module : Path.module_) to_ =
       occurrences
     @ List.concat_map
         (fun (file : Path.file) ->
+          let parsed_file, parsed_positions = Database.read_parsed database file in
           List.filter_map
             (fun (module_, span) ->
               if module_ = old_module then Some (file, { span; replacement = full }) else None)
@@ -221,7 +222,7 @@ let plan_module database snapshot packages (old_module : Path.module_) to_ =
                  (Resolve.Names.resolve_used_module
                     (Database.make_name_lookups database)
                     ~from:file.module_)
-               (Database.read_parsed database file).uses))
+               parsed_file.uses parsed_positions.uses))
         importing_files
   in
   { edits = group_by_file edits; moved = Some (old_module, new_module) }

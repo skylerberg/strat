@@ -47,7 +47,7 @@ let locate_name packages name text occurrence =
               (fun (name : Syntax.name) -> (name, spans, base, resolved))
               (List.find_opt
                  (fun (name : Syntax.name) -> base + spans.(name.id).start = offset)
-                 (Syntax_walk.collect_names spans definition))
+                 (Resolve.Definition_tree.collect_names spans definition))
         | _ -> None)
       ((Support.make_names packages).list_declarations_in file)
   in
@@ -341,7 +341,7 @@ let find_bracket text written occurrence =
       with
       | definition, spans, { base; _ }, Some resolved ->
           let bracket = ref None in
-          Syntax_walk.walk_definition
+          Resolve.Definition_tree.walk
             {
               Syntax_walk.ignore_all with
               expression =

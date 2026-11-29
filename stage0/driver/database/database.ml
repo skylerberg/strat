@@ -472,7 +472,10 @@ let read_resolved database key =
   | sections -> Some (Resolve.merge sections)
 
 let read_checked_body database key = find_value database Facts.checked_body key
-let read_parsed database (file : Path.file) = fst (Parser.parse_source (read_source database file))
+
+let read_parsed database (file : Path.file) =
+  let parsed, _ = Parser.parse_source (read_source database file) in
+  (parsed.file, parsed.positions)
 
 let find_main database package =
   List.find_map

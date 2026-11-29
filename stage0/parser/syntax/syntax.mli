@@ -233,15 +233,15 @@ and parameter_kind =
 
 type result = Returns of type_expression | Lends of mode option * type_expression
 
-type signature = {
-  name : definition_name;
+type 'name signature = {
+  name : 'name;
   generics : generic_parameter list;
   parameters : parameter list;
   result : result option;
   clauses : clause list;
 }
 
-type function_definition = { signature : signature; body : block }
+type function_definition = { signature : definition_name signature; body : block }
 
 type field = field_kind node
 
@@ -274,6 +274,24 @@ type impl_member =
 
 type capability_member = Capability_member_error
 
+type trait_method = trait_method_kind node
+
+and trait_method_kind =
+  | Trait_method of { signature : name signature; body : block option }
+  | Trait_method_error of { name : name option }
+
+type impl_method = impl_method_kind node
+
+and impl_method_kind =
+  | Impl_method of { signature : name signature; body : block }
+  | Impl_method_error of { name : name option }
+
+type capability_method = capability_method_kind node
+
+and capability_method_kind =
+  | Capability_method of name signature
+  | Capability_method_error of { name : name option }
+
 type intended_kind =
   | Intended_function
   | Intended_constant
@@ -282,48 +300,66 @@ type intended_kind =
   | Intended_capability
   | Intended_theorem
 
+type type_definition = {
+  is_tuple : bool;
+  name : name;
+  generics : generic_parameter list;
+  body : type_body;
+  clauses : type_clause list;
+}
+
+type trait_header = {
+  name : name;
+  generics : generic_parameter list;
+  requires : path_type list;
+  members : trait_member node list;
+}
+
+type impl_header = {
+  trait_ : path_type;
+  type_ : type_head;
+  uses : capability_reference list;
+  members : impl_member node list;
+}
+
+type capability_header = { name : name; members : capability_member node list }
+type constant_definition = { name : definition_name; type_ : type_expression; value : expression }
+type test_definition = { name : string_literal; uses : capability_reference list; body : block }
+
+type theorem_definition = {
+  name : name;
+  generics : generic_parameter list;
+  parameters : parameter list;
+  clauses : clause list;
+  body : block;
+}
+
+type law_proof_definition = { trait_ : path_type; law : name; type_ : type_head; body : block }
+
 type definition_kind =
   | Function of function_definition
-  | Method_declaration of signature
-  | Type_definition of {
-      is_tuple : bool;
-      name : name;
-      generics : generic_parameter list;
-      body : type_body;
-      clauses : type_clause list;
-    }
-  | Trait of {
-      name : name;
-      generics : generic_parameter list;
-      requires : path_type list;
-      members : trait_member node list;
-    }
-  | Impl of {
-      trait_ : path_type;
-      type_ : type_head;
-      uses : capability_reference list;
-      members : impl_member node list;
-    }
-  | Capability of { name : name; members : capability_member node list }
-  | Constant of { name : definition_name; type_ : type_expression; value : expression }
-  | Test of { name : string_literal; uses : capability_reference list; body : block }
-  | Theorem of {
-      name : name;
-      generics : generic_parameter list;
-      parameters : parameter list;
-      clauses : clause list;
-      body : block;
-    }
-  | Law_proof of { trait_ : path_type; law : name; type_ : type_head; body : block }
+  | Type_definition of type_definition
+  | Trait of { header : trait_header; methods : trait_method list }
+  | Impl of { header : impl_header; methods : impl_method list }
+  | Capability of { header : capability_header; methods : capability_method list }
+  | Constant of constant_definition
+  | Test of test_definition
+  | Theorem of theorem_definition
+  | Law_proof of law_proof_definition
   | Definition_error of { intended : intended_kind option; name : definition_name option }
 
 type definition = { visibility : visibility option; kind : definition_kind; id : id }
 
-type positions = {
+type unit_positions = {
+  base : int;
+  stop : int;
   spans : Source.Definition_span.t array;
   syntax_errors : Source.Definition_span.t list;
 }
 
-type 'value item = { base : int; stop : int; value : 'value; positions : positions }
-type top_level = { definition : definition item; methods : definition item list }
-type file = { uses : path item list; definitions : top_level list }
+type definition_positions =
+  | Standalone of unit_positions
+  | Container of { header : unit_positions; methods : unit_positions list }
+
+type file_positions = { uses : unit_positions list; definitions : definition_positions list }
+type file = { uses : path list; definitions : definition list }

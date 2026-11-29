@@ -413,9 +413,9 @@ let name_signature_declaring_traits lookups (signature : Types.signature) =
   let signature = Types.map_signature (name_declaring_traits lookups) signature in
   { signature with uses = name_declaring_capability_traits lookups signature.uses }
 
-let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_body
+let check_restated (state : Checking.state) (signature : Syntax.name Syntax.signature) ~has_body
     (written : Types.signature) ~(trait_path : Path.t) (trait : Types.trait_interface) =
-  let name = Resolve.Names.extract_signature_name signature in
+  let name = signature.name in
   match
     List.find_opt
       (fun (restated : Types.restated_method) -> restated.restated_name = name.text)
@@ -489,8 +489,9 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
             (Restated_signature
                { at = Written name.id; name = name.text; declared_by; signature = expected })
 
-let check_defaults_without_body (state : Checking.state) (signature : Syntax.signature) =
-  let name = Resolve.Names.extract_signature_name signature in
+let check_defaults_without_body (state : Checking.state) (signature : Syntax.name Syntax.signature)
+    =
+  let name = signature.name in
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
@@ -542,13 +543,11 @@ let check (state : Checking.state) =
   let resolved = elaboration.read_resolved Interface state.key in
   if not (is_broken Header) then
     match (lookups.find_container state.key, definition.kind, state.elaborated.interface) with
-    | ( Some container,
-        (Function { signature; _ } | Method_declaration signature),
-        Function_interface written ) -> (
-        let name = Resolve.Names.extract_signature_name signature in
+    | Some container, Method { signature; body }, Function_interface written -> (
+        let name = signature.name in
         match (elaboration.names.read_definition container, lookups.read_interface container) with
         | { kind = Trait _; _ }, Trait_interface trait ->
-            let has_body = match definition.kind with Function _ -> true | _ -> false in
+            let has_body = Option.is_some body in
             let is_restated =
               List.exists
                 (fun (restated : Types.restated_method) -> restated.restated_name = name.text)

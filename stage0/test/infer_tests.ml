@@ -40,7 +40,7 @@ let locate_expression text written occurrence =
               span.stop - span.start
             in
             let is_exact value = measure value = String.length written in
-            Syntax_walk.walk_definition
+            Resolve.Definition_tree.walk
               {
                 Syntax_walk.ignore_all with
                 expression =

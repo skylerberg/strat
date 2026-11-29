@@ -58,7 +58,7 @@ val list_holes : proofs -> reached:Path.t list -> (Path.file * int * int * Path.
 val make_interface_lookups : t -> Interface.Lookups.t
 val read_resolved : t -> Resolve.Names.key -> Resolve.resolved option
 val read_checked_body : t -> Resolve.Names.key -> Infer.checked option
-val read_parsed : t -> Path.file -> Syntax.file
+val read_parsed : t -> Path.file -> Syntax.file * Syntax.file_positions
 val find_main : t -> Path.package -> Path.t option
 
 type read = {

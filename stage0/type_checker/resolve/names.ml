@@ -38,7 +38,7 @@ let cover_names names : Source.origin Catalog.range =
 
 let cover_path (path : Syntax.path) = cover_names (path.modules @ [ path.last ])
 
-let extract_signature_name (signature : Syntax.signature) =
+let extract_signature_name (signature : Syntax.definition_name Syntax.signature) =
   match signature.name with Plain_name name | Member_name (_, name) -> name
 
 let classify_receiver (parameters : Syntax.parameter list) : Language.Mode.t option =
@@ -68,7 +68,7 @@ type lookups = {
   list_declarations : Path.module_ -> declaration list;
   list_declarations_in : Path.file -> declaration list;
   list_package_declarations : Path.package -> declaration list;
-  read_definition : key -> Syntax.definition;
+  read_definition : key -> Definition_tree.t;
   read_order : key -> Source.Node_order.t;
   list_broken_parts : key -> Parts.part list;
   read_file_order : key -> file_order;

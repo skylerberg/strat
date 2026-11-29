@@ -19,12 +19,19 @@ let allocate_id builder span =
   builder.spans <- span :: builder.spans;
   id
 
-let finish_item (type_item : Syntax.definition Syntax.item) builder value : _ Syntax.item =
+type derived_unit = { tree : Definition_tree.t; positions : Syntax.unit_positions }
+type derived_impl = { header : derived_unit; methods : derived_unit list }
+
+let finish_unit (type_positions : Syntax.unit_positions) builder tree : derived_unit =
   {
-    base = type_item.base;
-    stop = type_item.stop;
-    value;
-    positions = { spans = Array.of_list (List.rev builder.spans); syntax_errors = [] };
+    tree;
+    positions =
+      {
+        base = type_positions.base;
+        stop = type_positions.stop;
+        spans = Array.of_list (List.rev builder.spans);
+        syntax_errors = [];
+      };
   }
 
 type writer = { builder : builder; span : Source.Definition_span.t }
@@ -840,7 +847,7 @@ let pick_generic_name (generics : Syntax.generic_parameter list) preferred =
   in
   if List.mem preferred used then "Derived" ^ preferred else preferred
 
-let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
+let make_method_unit ~type_positions ~entry_span ~type_path ~generics ~shape kind =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let self_parameter ?mode () : Syntax.parameter = node writer (Syntax.Self_parameter mode) in
@@ -884,9 +891,9 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
               };
             ]
         in
-        let signature : Syntax.signature =
+        let signature : Syntax.name Syntax.signature =
           {
-            name = Plain_name (lower_name writer "equal");
+            name = lower_name writer "equal";
             generics = [];
             parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
             result = Some (Returns (builtin_type writer Bool));
@@ -899,9 +906,9 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
         in
         (signature, body)
     | Hash ->
-        let signature : Syntax.signature =
+        let signature : Syntax.name Syntax.signature =
           {
-            name = Plain_name (lower_name writer "hash");
+            name = lower_name writer "hash";
             generics = [];
             parameters =
               [ self_parameter (); named_parameter "hasher" (well_known_type writer Hasher) ];
@@ -915,9 +922,9 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
         in
         (signature, body)
     | Ordered ->
-        let signature : Syntax.signature =
+        let signature : Syntax.name Syntax.signature =
           {
-            name = Plain_name (lower_name writer "compare");
+            name = lower_name writer "compare";
             generics = [];
             parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
             result = Some (Returns (well_known_type writer Ordering));
@@ -930,9 +937,9 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
         in
         (signature, body)
     | Default ->
-        let signature : Syntax.signature =
+        let signature : Syntax.name Syntax.signature =
           {
-            name = Plain_name (lower_name writer "default");
+            name = lower_name writer "default";
             generics = [];
             parameters = [];
             result = Some (Returns (self_type writer));
@@ -961,9 +968,9 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
                  id = id writer;
                })
         in
-        let signature : Syntax.signature =
+        let signature : Syntax.name Syntax.signature =
           {
-            name = Plain_name (lower_name writer "serialize");
+            name = lower_name writer "serialize";
             generics = [ sink_parameter ];
             parameters = [ self_parameter (); named_parameter ~mode:Mut "sink" sink_type ];
             result = None;
@@ -997,9 +1004,9 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
                 Type_argument (well_known_type writer Serialization_error);
               ]
         in
-        let signature : Syntax.signature =
+        let signature : Syntax.name Syntax.signature =
           {
-            name = Plain_name (lower_name writer "deserialize");
+            name = lower_name writer "deserialize";
             generics = [ source_parameter ];
             parameters = [ named_parameter ~mode:Mut "source" source_type ];
             result = Some (Returns return_type);
@@ -1012,26 +1019,16 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
         in
         (signature, body)
   in
-  let definition : Syntax.definition =
-    {
-      visibility = None;
-      kind =
-        (match body with
-        | Some body -> Function { signature; body }
-        | None -> Method_declaration signature);
-      id = id writer;
-    }
-  in
-  finish_item type_item builder definition
+  let tree : Definition_tree.t = { kind = Method { signature; body }; id = id writer } in
+  finish_unit type_positions builder tree
 
-let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape kind :
-    Syntax.top_level =
+let make_derived_impl ~type_positions ~entry_span ~trait_path ~type_path ~generics ~shape kind :
+    derived_impl =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let impl_generics = List.map (clone_generic writer ~extra_bound:(Some trait_path)) generics in
-  let impl_definition : Syntax.definition =
+  let impl_tree : Definition_tree.t =
     {
-      visibility = None;
       kind =
         Impl
           {
@@ -1044,44 +1041,42 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
       id = id writer;
     }
   in
-  let definition = finish_item type_item builder impl_definition in
-  let method_item = make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind in
-  { Syntax.definition; methods = [ method_item ] }
+  let header = finish_unit type_positions builder impl_tree in
+  let method_unit = make_method_unit ~type_positions ~entry_span ~type_path ~generics ~shape kind in
+  { header; methods = [ method_unit ] }
 
-let expand ~resolve_trait ~type_path (type_item : Syntax.definition Syntax.item) =
-  match type_item.value.kind with
-  | Type_definition { is_tuple; generics; body; clauses; _ } ->
-      let shape = extract_shape ~is_tuple body in
-      let has_invariants =
-        List.exists
-          (fun (clause : Syntax.type_clause) ->
-            match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
-          clauses
-      in
-      let seen = ref [] in
-      List.concat_map
-        (fun (clause : Syntax.type_clause) ->
-          match clause.kind with
-          | Derives traits ->
-              List.filter_map
-                (fun (written : Syntax.path_type) ->
-                  match resolve_trait written.path with
-                  | Some trait_path -> (
-                      match find_kind trait_path with
-                      | Some kind
-                        when (not (List.exists (Path.equal trait_path) !seen))
-                             && not
-                                  ((kind = Default
-                                   && match body with Variants _ -> true | _ -> false)
-                                  || (kind = Deserialize && has_invariants)) ->
-                          seen := trait_path :: !seen;
-                          let entry_span = type_item.positions.spans.(written.id) in
-                          Some
-                            (make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path
-                               ~generics ~shape kind)
-                      | _ -> None)
-                  | None -> None)
-                traits
-          | Type_invariant _ | Potential _ -> [])
-        clauses
-  | _ -> []
+let expand ~resolve_trait ~type_path
+    ({ is_tuple; generics; body; clauses; _ } : Syntax.type_definition)
+    (type_positions : Syntax.unit_positions) =
+  let shape = extract_shape ~is_tuple body in
+  let has_invariants =
+    List.exists
+      (fun (clause : Syntax.type_clause) ->
+        match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
+      clauses
+  in
+  let seen = ref [] in
+  List.concat_map
+    (fun (clause : Syntax.type_clause) ->
+      match clause.kind with
+      | Derives traits ->
+          List.filter_map
+            (fun (written : Syntax.path_type) ->
+              match resolve_trait written.path with
+              | Some trait_path -> (
+                  match find_kind trait_path with
+                  | Some kind
+                    when (not (List.exists (Path.equal trait_path) !seen))
+                         && not
+                              ((kind = Default && match body with Variants _ -> true | _ -> false)
+                              || (kind = Deserialize && has_invariants)) ->
+                      seen := trait_path :: !seen;
+                      let entry_span = type_positions.spans.(written.id) in
+                      Some
+                        (make_derived_impl ~type_positions ~entry_span ~trait_path ~type_path
+                           ~generics ~shape kind)
+                  | _ -> None)
+              | None -> None)
+            traits
+      | Type_invariant _ | Potential _ -> [])
+    clauses

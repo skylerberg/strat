@@ -1030,7 +1030,7 @@ let resolve_clauses state scope (clauses_ : Syntax.clause list) =
       | Uses _ | Modifies _ | Cost _ | Clause_error -> resolve_clause state scope clause_)
     clauses_
 
-let resolve_signature state scope ~owner ~(broken : bool) (signature_ : Syntax.signature) =
+let resolve_signature state scope ~owner ~(broken : bool) (signature_ : _ Syntax.signature) =
   if broken then None
   else begin
     let scope = resolve_generics state scope ~owner signature_.generics in
@@ -1112,8 +1112,8 @@ let resolve_inherited scope ~(owner : Path.t) (generics : Syntax.generic_paramet
       | Generic_error -> scope)
     scope generics
 
-let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.definition) option)
-    (definition_ : Syntax.definition) =
+let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Definition_tree.t) option)
+    (definition_ : Definition_tree.t) =
   let is_broken part = List.mem part state.broken_parts in
   let header_broken = is_broken Header and body_broken = is_broken Body in
   let scope =
@@ -1134,9 +1134,17 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
               run_in_section state Body (fun () -> resolve_block state scope body)
         | None -> ()
       end
-  | Method_declaration signature_ ->
+  | Method { signature = signature_; body } ->
       if not header_broken then
-        ignore (resolve_signature state scope ~owner:path ~broken:false signature_)
+        begin match resolve_signature state scope ~owner:path ~broken:false signature_ with
+        | Some scope ->
+            if not body_broken then
+              Option.iter
+                (fun body -> run_in_section state Body (fun () -> resolve_block state scope body))
+                body
+        | None -> ()
+        end
+  | Method_error _ -> ()
   | Type_definition { generics = generics_; body; clauses; _ } ->
       if not header_broken then begin
         let scope = resolve_generics state scope ~owner:path generics_ in

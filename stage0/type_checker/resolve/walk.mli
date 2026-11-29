@@ -49,4 +49,4 @@ val lookup_section_names : state -> section -> section_names
 val report : state -> Catalog.Resolve.t -> unit
 
 val resolve_definition :
-  state -> path:Path.t -> ?container:Path.t * Syntax.definition -> Syntax.definition -> unit
+  state -> path:Path.t -> ?container:Path.t * Definition_tree.t -> Definition_tree.t -> unit

@@ -1,3 +1,4 @@
+module Definition_tree = Definition_tree
 module Names = Names
 module Namespace = Namespace
 module Parts = Parts
@@ -86,10 +87,10 @@ let rec find_head resolved (value : Syntax.expression) =
         (find_head resolved base)
   | _ -> None
 
-let find_declared_name (definition : Syntax.definition) : Syntax.name option =
+let find_declared_name (definition : Definition_tree.t) : Syntax.name option =
   match definition.kind with
   | Function { signature = { name = Plain_name name | Member_name (_, name); _ }; _ }
-  | Method_declaration { name = Plain_name name | Member_name (_, name); _ }
+  | Method { signature = { name; _ }; _ }
   | Constant { name = Plain_name name | Member_name (_, name); _ }
   | Type_definition { name; _ }
   | Trait { name; _ }
@@ -97,12 +98,12 @@ let find_declared_name (definition : Syntax.definition) : Syntax.name option =
   | Theorem { name; _ }
   | Law_proof { law = name; _ } ->
       Some name
-  | Impl _ | Test _ | Definition_error _ -> None
+  | Impl _ | Test _ | Method_error _ | Definition_error _ -> None
 
-let find_value_name (definition : Syntax.definition) : Syntax.name option =
+let find_value_name (definition : Definition_tree.t) : Syntax.name option =
   match definition.kind with
   | Function { signature = { name = Plain_name name; _ }; _ }
-  | Method_declaration { name = Plain_name name; _ }
+  | Method { signature = { name; _ }; _ }
   | Constant { name = Plain_name name; _ }
   | Theorem { name; _ } ->
       Some name
@@ -231,7 +232,7 @@ type trait_header = {
   laws : string list;
 }
 
-let make_trait_header (definition : Syntax.definition) (resolved : resolved) =
+let make_trait_header (definition : Definition_tree.t) (resolved : resolved) =
   match definition.kind with
   | Trait { requires; members; _ } ->
       let list_member_names select =

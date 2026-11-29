@@ -340,8 +340,10 @@ let parse_lines cursor ~parse_item ~recover =
   skip_to cursor (closer_index + 1);
   items
 
-let collect_positions cursor : Syntax.positions =
+let collect_positions cursor ~stop : Syntax.unit_positions =
   {
+    base = cursor.base;
+    stop;
     spans = Dynarray.to_array cursor.spans;
     syntax_errors =
       List.sort_uniq compare (List.map (make_definition_span cursor) !(cursor.syntax_errors));

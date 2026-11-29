@@ -388,7 +388,7 @@ let encode_definition ~text (declared : Resolve.Namespace.declared_definition) :
     | Method { name; _ } | Member_constant { name; _ } | Test { name; _ } -> Some name
     | Top _ | Default _ | Impl _ | Law_proof _ | Unresolved _ -> None
   in
-  let item = declared.item in
+  let positions = declared.positions in
   ( {
       id = Ids.of_key key;
       key = Ids.encode key;
@@ -406,14 +406,15 @@ let encode_definition ~text (declared : Resolve.Namespace.declared_definition) :
       container = Option.map Ids.of_key declared.container;
       file = Some (Ids.of_file declared.file);
       position = Some declared.position;
-      base = Some item.base;
-      stop = Some item.stop;
-      text_hash = Some (Store.identify (String.sub text item.base (item.stop - item.base)));
+      base = Some positions.base;
+      stop = Some positions.stop;
+      text_hash =
+        Some (Store.identify (String.sub text positions.base (positions.stop - positions.base)));
     },
     {
-      tree = marshal item.value;
-      spans = marshal item.positions.spans;
-      syntax_errors = marshal item.positions.syntax_errors;
+      tree = marshal declared.tree;
+      spans = marshal positions.spans;
+      syntax_errors = marshal positions.syntax_errors;
     } )
 
 let encode_synthesized ~origin ~(kind : Resolve.Names.kind) (key : Resolve.Names.key)

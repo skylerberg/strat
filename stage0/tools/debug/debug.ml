@@ -83,7 +83,7 @@ let run_tokens_command ~file ~json =
 
 let run_tree_command ~file ~json =
   let source = read file in
-  let file, diagnostics = Parser.parse_source source in
+  let parsed, diagnostics = Parser.parse_source source in
   let diagnostics =
     List.map (Syntax_catalog.Syntax_diagnostic.render ~text:(Source.text source)) diagnostics
   in
@@ -92,7 +92,7 @@ let run_tree_command ~file ~json =
       (fun (left : Diagnostic.t) (right : Diagnostic.t) -> compare left.span.start right.span.start)
       diagnostics
   in
-  if not json then print_endline (Syntax_print.show_file file);
+  if not json then print_endline (Syntax_print.show_file parsed.file);
   show_diagnostics ~json source diagnostics
 
 let () =

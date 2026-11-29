@@ -53,7 +53,8 @@ let check_clauses (state : State.state) (name : Syntax.name) clauses =
 
 let check (state : State.state) =
   match state.definition.kind with
-  | Syntax.Function { signature; _ } | Method_declaration signature ->
+  | Function { signature; _ } ->
       check_clauses state (Resolve.Names.extract_signature_name signature) signature.clauses
+  | Method { signature; _ } -> check_clauses state signature.name signature.clauses
   | Theorem { name; clauses; _ } -> check_clauses state name clauses
   | _ -> ()

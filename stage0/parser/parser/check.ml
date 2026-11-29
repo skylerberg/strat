@@ -225,14 +225,11 @@ let check_clauses cursor clauses =
 let check_generic_parameters cursor generics =
   List.iter (Syntax_walk.walk_generic_parameter (make_specification_visitor cursor)) generics
 
-let check_function_name cursor (name : Syntax.definition_name) =
-  let name = match name with Plain_name name | Member_name (_, name) -> name in
+let check_plain_function_name cursor (name : Syntax.name) =
   if name.text = "old" then report cursor name.id Function_named_old
   else if name.text = "identical" then report cursor name.id Function_named_identical
 
-let check_signature cursor (signature : Syntax.signature) =
-  check_function_name cursor signature.name;
-  Syntax_walk.walk_definition_name (make_specification_visitor cursor) signature.name;
+let check_signature_parts cursor (signature : _ Syntax.signature) =
   check_generic_parameters cursor signature.generics;
   let lends = match signature.result with Some (Lends _) -> true | _ -> false in
   check_parameters ~lends cursor signature.parameters;
@@ -241,8 +238,18 @@ let check_signature cursor (signature : Syntax.signature) =
   | None -> ());
   check_clauses cursor signature.clauses
 
+let check_function_signature cursor (signature : Syntax.definition_name Syntax.signature) =
+  let name = match signature.name with Plain_name name | Member_name (_, name) -> name in
+  check_plain_function_name cursor name;
+  Syntax_walk.walk_definition_name (make_specification_visitor cursor) signature.name;
+  check_signature_parts cursor signature
+
+let check_method_signature cursor (signature : Syntax.name Syntax.signature) =
+  check_plain_function_name cursor signature.name;
+  check_signature_parts cursor signature
+
 let check_function_definition cursor (definition : Syntax.function_definition) =
-  check_signature cursor definition.signature;
+  check_function_signature cursor definition.signature;
   check_block cursor { plain with is_function_body = true } definition.body
 
 let check_fields cursor (fields : Syntax.field list) =
@@ -255,10 +262,50 @@ let check_fields cursor (fields : Syntax.field list) =
       | Field_error -> ())
     fields
 
+let check_trait_header cursor ({ generics; members; _ } : Syntax.trait_header) =
+  check_generic_parameters cursor generics;
+  List.iter
+    (fun (member : Syntax.trait_member Syntax.node) ->
+      match member.kind with
+      | Law law ->
+          check_parameters cursor law.parameters;
+          List.iter (check_expression cursor (enter_specification plain)) law.requires;
+          check_block cursor (enter_specification plain) law.body
+      | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
+    members
+
+let check_impl_header cursor ({ trait_; type_; members; _ } : Syntax.impl_header) =
+  check_header_trait cursor ~is_law_proof:false trait_;
+  check_generic_parameters cursor type_.generics;
+  List.iter
+    (fun (member : Syntax.impl_member Syntax.node) ->
+      match member.kind with
+      | Associated_definition (_, type_) -> check_types cursor plain type_
+      | Capability_definition _ | Impl_member_error -> ())
+    members
+
+let check_trait_method cursor (method_ : Syntax.trait_method) =
+  match method_.kind with
+  | Trait_method { signature; body } ->
+      check_method_signature cursor signature;
+      Option.iter (check_block cursor { plain with is_function_body = true }) body
+  | Trait_method_error _ -> ()
+
+let check_impl_method cursor (method_ : Syntax.impl_method) =
+  match method_.kind with
+  | Impl_method { signature; body } ->
+      check_method_signature cursor signature;
+      check_block cursor { plain with is_function_body = true } body
+  | Impl_method_error _ -> ()
+
+let check_capability_method cursor (method_ : Syntax.capability_method) =
+  match method_.kind with
+  | Capability_method signature -> check_method_signature cursor signature
+  | Capability_method_error _ -> ()
+
 let check_definition cursor (definition : Syntax.definition) =
   match definition.kind with
   | Function function_ -> check_function_definition cursor function_
-  | Method_declaration declared -> check_signature cursor declared
   | Type_definition { generics; body; clauses; _ } ->
       check_generic_parameters cursor generics;
       (match body with
@@ -275,26 +322,8 @@ let check_definition cursor (definition : Syntax.definition) =
               check_expression cursor (enter_specification plain) value
           | Derives _ -> ())
         clauses
-  | Trait { generics; members; _ } ->
-      check_generic_parameters cursor generics;
-      List.iter
-        (fun (member : Syntax.trait_member Syntax.node) ->
-          match member.kind with
-          | Law law ->
-              check_parameters cursor law.parameters;
-              List.iter (check_expression cursor (enter_specification plain)) law.requires;
-              check_block cursor (enter_specification plain) law.body
-          | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
-        members
-  | Impl { trait_; type_; members; _ } ->
-      check_header_trait cursor ~is_law_proof:false trait_;
-      check_generic_parameters cursor type_.generics;
-      List.iter
-        (fun (member : Syntax.impl_member Syntax.node) ->
-          match member.kind with
-          | Associated_definition (_, type_) -> check_types cursor plain type_
-          | Capability_definition _ | Impl_member_error -> ())
-        members
+  | Trait { header; _ } -> check_trait_header cursor header
+  | Impl { header; _ } -> check_impl_header cursor header
   | Capability _ -> ()
   | Constant { type_; value; _ } ->
       check_types cursor plain type_;

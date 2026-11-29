@@ -279,14 +279,21 @@ let walk_parameter visit (parameter : Syntax.parameter) =
       Option.iter visit.expression default
   | Self_parameter _ | Parameter_error -> ()
 
-let walk_signature visit (signature : Syntax.signature) =
-  walk_definition_name visit signature.name;
+let walk_signature_parts visit (signature : _ Syntax.signature) =
   List.iter (walk_generic_parameter visit) signature.generics;
   List.iter (walk_parameter visit) signature.parameters;
   (match signature.result with
   | Some (Returns type_ | Lends (_, type_)) -> walk_type_expression visit type_
   | None -> ());
   List.iter (walk_clause visit) signature.clauses
+
+let walk_function_signature visit (signature : Syntax.definition_name Syntax.signature) =
+  walk_definition_name visit signature.name;
+  walk_signature_parts visit signature
+
+let walk_method_signature visit (signature : Syntax.name Syntax.signature) =
+  visit.name signature.name;
+  walk_signature_parts visit signature
 
 let walk_field visit (field : Syntax.field) =
   match field.kind with
@@ -296,83 +303,122 @@ let walk_field visit (field : Syntax.field) =
       Option.iter visit.expression default
   | Field_error -> ()
 
+let walk_type_definition visit ({ name; generics; body; clauses; _ } : Syntax.type_definition) =
+  visit.name name;
+  List.iter (walk_generic_parameter visit) generics;
+  (match body with
+  | Fields fields -> List.iter (walk_field visit) fields
+  | Variants variants ->
+      List.iter
+        (fun (variant : Syntax.variant) ->
+          visit.name variant.name;
+          Option.iter (List.iter (walk_field visit)) variant.fields)
+        variants
+  | Type_todo -> ());
+  List.iter
+    (fun (clause : Syntax.type_clause) ->
+      match clause.kind with
+      | Type_invariant value | Potential value -> visit.expression value
+      | Derives traits -> List.iter (walk_path_type visit) traits)
+    clauses
+
+let walk_trait_header visit ({ name; generics; requires; members } : Syntax.trait_header) =
+  visit.name name;
+  List.iter (walk_generic_parameter visit) generics;
+  List.iter (walk_path_type visit) requires;
+  List.iter
+    (fun (member : Syntax.trait_member Syntax.node) ->
+      match member.kind with
+      | Associated_type (name, bounds) ->
+          visit.name name;
+          List.iter (walk_path_type visit) bounds
+      | Associated_capability name -> visit.name name
+      | Law law ->
+          visit.name law.name;
+          List.iter (walk_parameter visit) law.parameters;
+          List.iter visit.expression law.requires;
+          walk_block visit law.body
+      | Trait_member_error -> ())
+    members
+
+let walk_impl_header visit ({ trait_; type_; uses; members } : Syntax.impl_header) =
+  walk_path_type visit trait_;
+  walk_type_head visit type_;
+  List.iter (walk_capability_reference visit) uses;
+  List.iter
+    (fun (member : Syntax.impl_member Syntax.node) ->
+      match member.kind with
+      | Associated_definition (name, type_) ->
+          visit.name name;
+          walk_type_expression visit type_
+      | Capability_definition (name, capabilities) ->
+          visit.name name;
+          List.iter (walk_capability_use visit) capabilities
+      | Impl_member_error -> ())
+    members
+
+let walk_trait_method visit (method_ : Syntax.trait_method) =
+  match method_.kind with
+  | Trait_method { signature; body } ->
+      walk_method_signature visit signature;
+      Option.iter (walk_block visit) body
+  | Trait_method_error { name } -> Option.iter visit.name name
+
+let walk_impl_method visit (method_ : Syntax.impl_method) =
+  match method_.kind with
+  | Impl_method { signature; body } ->
+      walk_method_signature visit signature;
+      walk_block visit body
+  | Impl_method_error { name } -> Option.iter visit.name name
+
+let walk_capability_method visit (method_ : Syntax.capability_method) =
+  match method_.kind with
+  | Capability_method signature -> walk_method_signature visit signature
+  | Capability_method_error { name } -> Option.iter visit.name name
+
+let walk_constant_definition visit ({ name; type_; value } : Syntax.constant_definition) =
+  walk_definition_name visit name;
+  walk_type_expression visit type_;
+  visit.expression value
+
+let walk_test_definition visit ({ name; uses; body } : Syntax.test_definition) =
+  walk_string_literal visit name;
+  List.iter (walk_capability_reference visit) uses;
+  walk_block visit body
+
+let walk_theorem_definition visit
+    ({ name; generics; parameters; clauses; body } : Syntax.theorem_definition) =
+  visit.name name;
+  List.iter (walk_generic_parameter visit) generics;
+  List.iter (walk_parameter visit) parameters;
+  List.iter (walk_clause visit) clauses;
+  walk_block visit body
+
+let walk_law_proof_definition visit ({ trait_; law; type_; body } : Syntax.law_proof_definition) =
+  walk_path_type visit trait_;
+  visit.name law;
+  walk_type_head visit type_;
+  walk_block visit body
+
 let walk_definition_children visit (definition : Syntax.definition) =
   match definition.kind with
   | Function { signature; body } ->
-      walk_signature visit signature;
+      walk_function_signature visit signature;
       walk_block visit body
-  | Method_declaration signature -> walk_signature visit signature
-  | Type_definition { name; generics; body; clauses; _ } ->
-      visit.name name;
-      List.iter (walk_generic_parameter visit) generics;
-      (match body with
-      | Fields fields -> List.iter (walk_field visit) fields
-      | Variants variants ->
-          List.iter
-            (fun (variant : Syntax.variant) ->
-              visit.name variant.name;
-              Option.iter (List.iter (walk_field visit)) variant.fields)
-            variants
-      | Type_todo -> ());
-      List.iter
-        (fun (clause : Syntax.type_clause) ->
-          match clause.kind with
-          | Type_invariant value | Potential value -> visit.expression value
-          | Derives traits -> List.iter (walk_path_type visit) traits)
-        clauses
-  | Trait { name; generics; requires; members } ->
-      visit.name name;
-      List.iter (walk_generic_parameter visit) generics;
-      List.iter (walk_path_type visit) requires;
-      List.iter
-        (fun (member : Syntax.trait_member Syntax.node) ->
-          match member.kind with
-          | Associated_type (name, bounds) ->
-              visit.name name;
-              List.iter (walk_path_type visit) bounds
-          | Associated_capability name -> visit.name name
-          | Law law ->
-              visit.name law.name;
-              List.iter (walk_parameter visit) law.parameters;
-              List.iter visit.expression law.requires;
-              walk_block visit law.body
-          | Trait_member_error -> ())
-        members
-  | Impl { trait_; type_; uses; members; _ } ->
-      walk_path_type visit trait_;
-      walk_type_head visit type_;
-      List.iter (walk_capability_reference visit) uses;
-      List.iter
-        (fun (member : Syntax.impl_member Syntax.node) ->
-          match member.kind with
-          | Associated_definition (name, type_) ->
-              visit.name name;
-              walk_type_expression visit type_
-          | Capability_definition (name, capabilities) ->
-              visit.name name;
-              List.iter (walk_capability_use visit) capabilities
-          | Impl_member_error -> ())
-        members
-  | Capability { name; _ } -> visit.name name
-  | Constant { name; type_; value } ->
-      walk_definition_name visit name;
-      walk_type_expression visit type_;
-      visit.expression value
-  | Test { name; uses; body } ->
-      walk_string_literal visit name;
-      List.iter (walk_capability_reference visit) uses;
-      walk_block visit body
-  | Theorem { name; generics; parameters; clauses; body } ->
-      visit.name name;
-      List.iter (walk_generic_parameter visit) generics;
-      List.iter (walk_parameter visit) parameters;
-      List.iter (walk_clause visit) clauses;
-      walk_block visit body
-  | Law_proof { trait_; law; type_; body } ->
-      walk_path_type visit trait_;
-      visit.name law;
-      walk_type_head visit type_;
-      walk_block visit body
+  | Type_definition type_definition -> walk_type_definition visit type_definition
+  | Trait { header; methods } ->
+      walk_trait_header visit header;
+      List.iter (walk_trait_method visit) methods
+  | Impl { header; methods } ->
+      walk_impl_header visit header;
+      List.iter (walk_impl_method visit) methods
+  | Capability { header; methods } ->
+      visit.name header.name;
+      List.iter (walk_capability_method visit) methods
+  | Constant constant -> walk_constant_definition visit constant
+  | Test test -> walk_test_definition visit test
+  | Theorem theorem -> walk_theorem_definition visit theorem
+  | Law_proof proof -> walk_law_proof_definition visit proof
   | Definition_error { name; _ } -> Option.iter (walk_definition_name visit) name
 
 let make_deep_visitor visit =
@@ -406,7 +452,6 @@ let make_expression_visitor on_expression =
   visit
 
 let walk_expression visit value = (make_deep_visitor visit).expression value
-let walk_definition visit definition = walk_definition_children (make_deep_visitor visit) definition
 
 let contains_break (body : Syntax.block) =
   let has_break = ref false in
@@ -429,10 +474,8 @@ let contains_break (body : Syntax.block) =
   walk_block visit body;
   !has_break
 
-let collect_names (spans : Source.Definition_span.t array) (definition : Syntax.definition) =
-  let names = ref [] in
-  walk_definition { ignore_all with name = (fun name -> names := name :: !names) } definition;
+let sort_names (spans : Source.Definition_span.t array) names =
   List.stable_sort
     (fun (left : Syntax.name) (right : Syntax.name) ->
       compare spans.(left.id).start spans.(right.id).start)
-    !names
+    names

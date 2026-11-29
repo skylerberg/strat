@@ -22,12 +22,13 @@ type unfinished = {
   span : Source.Definition_span.t;
 }
 
-let list_unfinished (spans : Source.Definition_span.t array) (definition : Syntax.definition) =
+let list_unfinished (spans : Source.Definition_span.t array)
+    (definition : Resolve.Definition_tree.t) =
   let unfinished = ref [] in
   let add keyword id (span : Source.Definition_span.t) =
     unfinished := { keyword; id; span } :: !unfinished
   in
-  Syntax_walk.walk_definition
+  Resolve.Definition_tree.walk
     {
       Syntax_walk.ignore_all with
       expression =
@@ -110,8 +111,8 @@ let is_inside (span : Source.Definition_span.t) offset = span.start <= offset &&
 let find_known_type (tables : Infer.tables) id =
   Option.map (fun _ -> show_type tables id) (find_at tables.types id)
 
-let explain_name ~(path : Path.t) (definition : Syntax.definition) (resolved : Resolve.resolved)
-    (tables : Infer.tables option) (name : Syntax.name) =
+let explain_name ~(path : Path.t) (definition : Resolve.Definition_tree.t)
+    (resolved : Resolve.resolved) (tables : Infer.tables option) (name : Syntax.name) =
   let is_declared =
     match References.find_declared_name definition with
     | Some declared -> declared.id = name.id
@@ -126,8 +127,9 @@ let explain_name ~(path : Path.t) (definition : Syntax.definition) (resolved : R
   in
   { text = name.text; meaning; refers_to; type_ }
 
-let explain_at ~path (spans : Source.Definition_span.t array) (definition : Syntax.definition)
-    (resolved : Resolve.resolved) (tables : Infer.tables option) ~text offset =
+let explain_at ~path (spans : Source.Definition_span.t array)
+    (definition : Resolve.Definition_tree.t) (resolved : Resolve.resolved)
+    (tables : Infer.tables option) ~text offset =
   let innermost = ref None in
   let calls = Hashtbl.create 8 in
   let rec visit (value : Syntax.expression) =
@@ -141,11 +143,11 @@ let explain_at ~path (spans : Source.Definition_span.t array) (definition : Synt
       Syntax_walk.walk_expression_children (Syntax_walk.make_expression_visitor visit) value
     end
   in
-  Syntax_walk.walk_definition_children (Syntax_walk.make_expression_visitor visit) definition;
+  Resolve.Definition_tree.walk_children (Syntax_walk.make_expression_visitor visit) definition;
   let name_at =
     List.find_opt
       (fun (name : Syntax.name) -> is_inside spans.(name.id) offset)
-      (Syntax_walk.collect_names spans definition)
+      (Resolve.Definition_tree.collect_names spans definition)
   in
   let is_written_in (value : Syntax.expression) (name : Syntax.name) =
     match value.kind with Name written | Member (_, written) -> written.id = name.id | _ -> false

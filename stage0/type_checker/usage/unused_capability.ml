@@ -13,7 +13,7 @@ let cover_use (use : Syntax.capability_use) : Source.origin Catalog.range =
       @ List.map (fun (value : Syntax.expression) -> Source.Written value.id) use.unless_values;
   }
 
-let list_signature_entries (signature : Syntax.signature) =
+let list_signature_entries (signature : _ Syntax.signature) =
   List.concat_map
     (fun (clause : Syntax.clause) ->
       match clause.kind with
@@ -37,10 +37,11 @@ let is_checked (interface : Interface.Lookups.t) (key : Resolve.Names.key) =
 let list_bases capabilities = List.map Types.find_base (Types.list_capabilities capabilities)
 
 let find (interface : Interface.Lookups.t) ~elaboration (key : Resolve.Names.key)
-    ~(definition : Syntax.definition) ~resolved ~capability_uses =
+    ~(definition : Resolve.Definition_tree.t) ~resolved ~capability_uses =
   let entries =
     match definition.kind with
     | Function { signature; _ } -> list_signature_entries signature
+    | Method { signature; _ } -> list_signature_entries signature
     | Test { uses; _ } -> list_test_entries uses
     | _ -> []
   in

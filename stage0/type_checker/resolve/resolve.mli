@@ -1,3 +1,5 @@
+module Definition_tree = Definition_tree
+
 module Names : module type of struct
   include Names
 end
@@ -11,7 +13,7 @@ module Parts : sig
   val list_broken_parts :
     spans:Source.Definition_span.t array ->
     syntax_errors:Source.Definition_span.t list ->
-    Syntax.definition ->
+    Definition_tree.t ->
     part list
 end
 
@@ -102,4 +104,4 @@ type trait_header = {
   laws : string list;
 }
 
-val make_trait_header : Syntax.definition -> resolved -> trait_header option
+val make_trait_header : Definition_tree.t -> resolved -> trait_header option

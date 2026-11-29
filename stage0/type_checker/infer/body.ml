@@ -157,7 +157,7 @@ let check_defaults state env (written : Syntax.parameter list) (signature : Type
       | Self_parameter _ | Parameter_error -> ())
     written
 
-let check_function state ~broken_body (written : Syntax.signature)
+let check_function state ~broken_body (written : _ Syntax.signature)
     (body_block : Syntax.block option) (signature : Types.signature) =
   let env : State.env =
     {
@@ -221,7 +221,10 @@ let check_definition (state : State.state) (elaborated : Interface.Environment.e
     | Function { signature; body = written }, Function_interface _ ->
         check_function state ~broken_body:(is_broken Body) signature (Some written)
           (read_effective_signature ())
-    | Method_declaration signature, Function_interface _ ->
+    | Method { signature; body = Some written }, Function_interface _ ->
+        check_function state ~broken_body:(is_broken Body) signature (Some written)
+          (read_effective_signature ())
+    | Method { signature; body = None }, Function_interface _ ->
         check_function state ~broken_body:true signature None (read_effective_signature ())
     | Type_definition { body = type_body; clauses; _ }, Type_interface interface -> (
         let self =

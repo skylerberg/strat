@@ -84,7 +84,7 @@ type state = {
   lookups : Lookups.t;
   key : Resolve.Names.key;
   package : Path.package;
-  definition : Syntax.definition;
+  definition : Resolve.Definition_tree.t;
   resolved : Resolve.resolved;
   order : Source.Node_order.t;
   signatures : Signatures.t;

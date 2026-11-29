@@ -100,3 +100,28 @@ let check_definition cursor definition =
   Syntax_walk.walk_definition_children
     (Syntax_walk.make_expression_visitor (check_expression cursor))
     definition
+
+let check_trait_header cursor header =
+  Syntax_walk.walk_trait_header
+    (Syntax_walk.make_expression_visitor (check_expression cursor))
+    header
+
+let check_impl_header cursor header =
+  Syntax_walk.walk_impl_header
+    (Syntax_walk.make_expression_visitor (check_expression cursor))
+    header
+
+let check_trait_method cursor method_ =
+  Syntax_walk.walk_trait_method
+    (Syntax_walk.make_expression_visitor (check_expression cursor))
+    method_
+
+let check_impl_method cursor method_ =
+  Syntax_walk.walk_impl_method
+    (Syntax_walk.make_expression_visitor (check_expression cursor))
+    method_
+
+let check_capability_method cursor method_ =
+  Syntax_walk.walk_capability_method
+    (Syntax_walk.make_expression_visitor (check_expression cursor))
+    method_

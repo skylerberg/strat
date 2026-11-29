@@ -963,7 +963,7 @@ let report_time_of_parameters_that_run_forever context ~(parameters : Types.para
       | _ -> ())
     clauses
 
-let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signature) :
+let elaborate_signature context ~owner ~head ~self_type (written : _ Syntax.signature) :
     Types.signature =
   let own = elaborate_generics context owner written.generics in
   let generics_ = head @ own in
@@ -1088,7 +1088,7 @@ let elaborate_fields context (written : Syntax.field list) =
       | Field_error -> None)
     written
 
-let elaborate_container (context : t) (path : Path.t) (definition : Syntax.definition) :
+let elaborate_container (context : t) (path : Path.t) (definition : Resolve.Definition_tree.t) :
     (Environment.container, Catalog.reported) Stdlib.result * t =
   match definition.kind with
   | Trait { generics; requires; members; _ } ->
@@ -1286,7 +1286,7 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
   | _ -> (Ok Capability_parts, context)
 
 let has_broken_elaborated_member (lookups : Lookups.elaboration) (key : Resolve.Names.key)
-    (definition : Syntax.definition) =
+    (definition : Resolve.Definition_tree.t) =
   let has_broken_member is_elaborated members =
     List.exists Fun.id
       (List.mapi
@@ -1308,7 +1308,7 @@ let has_broken_elaborated_member (lookups : Lookups.elaboration) (key : Resolve.
           | Syntax.Associated_definition _ | Capability_definition _ -> true
           | Impl_member_error -> false)
         members
-  | Capability _ | Function _ | Method_declaration _ | Type_definition _ | Constant _ | Test _
+  | Capability _ | Function _ | Method _ | Method_error _ | Type_definition _ | Constant _ | Test _
   | Theorem _ | Law_proof _ | Definition_error _ ->
       false
 
@@ -1345,19 +1345,12 @@ let list_methods (lookups : Lookups.elaboration) key =
   List.filter_map
     (fun (member : Resolve.Names.key) ->
       match (member.path, lookups.names.read_definition member) with
-      | Method { name; _ }, { kind = Function { signature; _ }; _ } ->
+      | Method { name; _ }, { kind = Method { signature; body }; _ } ->
           Some
             {
               Types.method_name = name;
               method_receiver = Resolve.Names.classify_receiver signature.parameters;
-              provided = true;
-            }
-      | Method { name; _ }, { kind = Method_declaration signature; _ } ->
-          Some
-            {
-              Types.method_name = name;
-              method_receiver = Resolve.Names.classify_receiver signature.parameters;
-              provided = false;
+              provided = Option.is_some body;
             }
       | _ -> None)
     (lookups.names.list_contained key)
@@ -1452,11 +1445,11 @@ let make_container_interface lookups (key : Resolve.Names.key) (header : Environ
     scope = close_scope lookups header.container_scope;
   }
 
-let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition : Syntax.definition)
-    (header : Environment.header) =
+let elaborate_member (lookups : Lookups.elaboration) ~path resolved
+    (definition : Resolve.Definition_tree.t) (header : Environment.header) =
   let context = create_declared lookups resolved header.container_scope in
   match definition.kind with
-  | Function { signature; _ } | Method_declaration signature ->
+  | Method { signature; _ } ->
       let is_in_capability =
         match header.container with
         | Capability_parts -> true
@@ -1493,7 +1486,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Resolve.Names.ke
               match lookups.find_header key with
               | Some header -> make_container_interface lookups key header
               | None -> raise_bug "`%s` has no header" (Resolve.Names.show_key key))
-          | Method_declaration _ | Definition_error _ -> make_error_interface ()
+          | Method _ | Method_error _ | Definition_error _ -> make_error_interface ()
           | Function { signature; _ } ->
               let head, self_type =
                 match signature.name with
@@ -1573,8 +1566,8 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Resolve.Names.ke
                      capture_free_parameters = [];
                    })
           | Theorem { name; generics; parameters; clauses; _ } ->
-              let signature : Syntax.signature =
-                { name = Plain_name name; generics; parameters; result = None; clauses }
+              let signature : Syntax.name Syntax.signature =
+                { name; generics; parameters; result = None; clauses }
               in
               let elaborated =
                 elaborate_signature context ~owner:path ~head:[] ~self_type:None signature

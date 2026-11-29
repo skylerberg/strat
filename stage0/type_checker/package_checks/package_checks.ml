@@ -22,7 +22,7 @@ let place (key : Resolve.Names.key) diagnostic = { key; diagnostic = Catalog.Pac
 let read_definition (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
   lookups.names.read_definition declaration.key
 
-let find_header (definition : Syntax.definition) : Core.origin =
+let find_header (definition : Resolve.Definition_tree.t) : Core.origin =
   match definition.kind with
   | Impl { trait_; _ } -> Written trait_.id
   | Type_definition { name; _ } -> Written name.id
@@ -36,8 +36,8 @@ let list_outer_packages (impl : Types.impl_interface) =
         | Types.Type (Types.Named { path; _ }) -> Some (Path.locate_package path) | _ -> None)
       impl.implements.trait_arguments
 
-let check_location (declaration : Resolve.Names.declaration) (definition : Syntax.definition)
-    (impl : Types.impl_interface) =
+let check_location (declaration : Resolve.Names.declaration)
+    (definition : Resolve.Definition_tree.t) (impl : Types.impl_interface) =
   let key = declaration.key in
   let package = key.module_.package in
   if List.mem package (list_outer_packages impl) then None
@@ -122,7 +122,7 @@ let impls_overlap (first : Types.impl_interface) (second : Types.impl_interface)
        second.implements.trait_arguments
 
 let check_method_names (lookups : Lookups.t) (declaration : Resolve.Names.declaration)
-    (definition : Syntax.definition) (impl : Types.impl_interface) =
+    (definition : Resolve.Definition_tree.t) (impl : Types.impl_interface) =
   match
     ( impl.for_type,
       Interface.Definition.find_trait_interface lookups.interface impl.implements.trait )
@@ -336,7 +336,7 @@ let find_field (body : Syntax.type_body) ((variant : Types.variant option), (fie
   | _ -> raise_missing ()
 
 let check_recursion lookups ~list_contained (declaration : Resolve.Names.declaration)
-    (definition : Syntax.definition) =
+    (definition : Resolve.Definition_tree.t) =
   match definition.kind with
   | Type_definition _ when grows lookups declaration.key.path ->
       [ place declaration.key (Growing_type { header = find_header definition }) ]
@@ -374,7 +374,7 @@ let check_recursion lookups ~list_contained (declaration : Resolve.Names.declara
   | _ -> []
 
 let check_associated_types (lookups : Lookups.t) ~list_contained
-    (declaration : Resolve.Names.declaration) (definition : Syntax.definition)
+    (declaration : Resolve.Names.declaration) (definition : Resolve.Definition_tree.t)
     (impl : Types.impl_interface) =
   let key = declaration.key in
   let list_bounds =
@@ -621,10 +621,11 @@ let list_uses (form : Core.t) =
     form.definition;
   !used
 
-let find_name (definition : Syntax.definition) : Core.origin =
+let find_name (definition : Resolve.Definition_tree.t) : Core.origin =
   match definition.kind with
-  | Function { signature; _ } | Method_declaration signature ->
-      Written (Resolve.Names.extract_signature_name signature).id
+  | Function { signature; _ } -> Written (Resolve.Names.extract_signature_name signature).id
+  | Method { signature; _ } -> Written signature.name.id
+  | Method_error { name = Some name } -> Written name.id
   | Constant { name = Plain_name name | Member_name (_, name); _ }
   | Definition_error { name = Some (Plain_name name | Member_name (_, name)); _ } ->
       Written name.id

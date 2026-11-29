@@ -1,6 +1,6 @@
 type part = Header | Body | Member_header of int | Member_body of int
 
-let list_part_spans (spans : Source.Definition_span.t array) (definition : Syntax.definition) =
+let list_part_spans (spans : Source.Definition_span.t array) (definition : Definition_tree.t) =
   let split header body (whole : Source.Definition_span.t) (body_span : Source.Definition_span.t) =
     [ (header, Source.Definition_span.make whole.start body_span.start); (body, body_span) ]
   in
@@ -24,10 +24,14 @@ let list_part_spans (spans : Source.Definition_span.t array) (definition : Synta
     (Header, header) :: list_members lines body_of
   in
   match definition.kind with
-  | Function { body; _ } | Test { body; _ } | Theorem { body; _ } | Law_proof { body; _ } ->
+  | Function { body; _ }
+  | Method { body = Some body; _ }
+  | Test { body; _ }
+  | Theorem { body; _ }
+  | Law_proof { body; _ } ->
       split Header Body spans.(definition.id) spans.(body.id)
   | Constant { value; _ } -> split Header Body spans.(definition.id) spans.(value.id)
-  | Method_declaration _ | Type_definition _ | Definition_error _ ->
+  | Method { body = None; _ } | Method_error _ | Type_definition _ | Definition_error _ ->
       [ (Header, spans.(definition.id)) ]
   | Trait { members; _ } ->
       with_members members (function

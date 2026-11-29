@@ -1,24 +1,23 @@
 let read_document name = File_system.read (Harness.make_workspace_path name)
 let make_source text = Source.create ~path:"test.truss" text
 
+let list_unit_positions (positions : Syntax.file_positions) =
+  List.concat_map
+    (function
+      | Syntax.Standalone unit_positions -> [ unit_positions ]
+      | Container { header; methods } -> header :: methods)
+    positions.definitions
+
 let parse text =
-  let file, diagnostics = Parser.parse_source (make_source text) in
+  let parsed, diagnostics = Parser.parse_source (make_source text) in
   let diagnostics = List.map (Syntax_catalog.Syntax_diagnostic.render ~text) diagnostics in
   if
     diagnostics = []
     && List.exists
-         (fun (top_level : Syntax.top_level) ->
-           List.exists
-             (fun (item : Syntax.definition Syntax.item) -> item.positions.syntax_errors <> [])
-             (top_level.definition :: top_level.methods))
-         file.definitions
+         (fun (unit_positions : Syntax.unit_positions) -> unit_positions.syntax_errors <> [])
+         (list_unit_positions parsed.positions)
   then Harness.fail "a syntax error in %S has no diagnostic" text;
-  (file, diagnostics)
-
-let list_items (file : Syntax.file) =
-  List.concat_map
-    (fun (top_level : Syntax.top_level) -> top_level.definition :: top_level.methods)
-    file.definitions
+  (parsed, diagnostics)
 
 let expect_no_diagnostics text diagnostics =
   List.iter
@@ -29,18 +28,17 @@ let expect_no_diagnostics text diagnostics =
     diagnostics
 
 let expect_definitions text expected =
-  let file, diagnostics = parse text in
+  let parsed, diagnostics = parse text in
   expect_no_diagnostics text diagnostics;
-  let actual = Syntax_print.show_definitions file.definitions in
+  let actual = Syntax_print.show_definitions parsed.file.definitions in
   Harness.expect_strings ~expected actual
 
 let expect_definition text expected = expect_definitions text [ expected ]
 
 let parse_body text =
-  let file, diagnostics = parse ("fn example() {\n" ^ text ^ "\n}") in
-  match file.definitions with
-  | [ { definition = { value = { kind = Function { body; _ }; _ }; _ }; _ } ] ->
-      (body.statements, diagnostics)
+  let parsed, diagnostics = parse ("fn example() {\n" ^ text ^ "\n}") in
+  match parsed.file.definitions with
+  | [ { kind = Function { body; _ }; _ } ] -> (body.statements, diagnostics)
   | _ -> ([], diagnostics)
 
 let expect_statements text expected =
@@ -67,9 +65,9 @@ let expect_codes expected diagnostics =
     expected
 
 let expect_recovered_definitions ?codes:expected_codes text expected =
-  let file, diagnostics = parse text in
+  let parsed, diagnostics = parse text in
   expect_codes expected_codes diagnostics;
-  Harness.expect_strings ~expected (Syntax_print.show_definitions file.definitions)
+  Harness.expect_strings ~expected (Syntax_print.show_definitions parsed.file.definitions)
 
 let expect_recovered_statements ?codes:expected_codes text expected =
   let statements, diagnostics = parse_body text in

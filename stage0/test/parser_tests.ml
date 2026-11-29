@@ -6,14 +6,12 @@ let () =
       Parse_support.expect_definition "fn first()\n  uses Clock\n{\n  todo\n}"
         "(fn first () (uses Clock) (block todo))");
   Harness.test "use lines are kept apart from definitions" (fun () ->
-      let file, diagnostics =
+      let parsed, diagnostics =
         Parse_support.parse "use standard.json\nuse weather.forecast.hourly\nfn f() {}"
       in
       Parse_support.expect_no_diagnostics "" diagnostics;
       if
-        List.map
-          (fun (item : Syntax.path Syntax.item) -> Syntax_print.show_path item.value)
-          file.uses
+        List.map Syntax_print.show_path parsed.file.uses
         <> [ "standard.json"; "weather.forecast.hourly" ]
       then Harness.fail "wrong use lines");
   Harness.test "a use line after a definition is an error" (fun () ->
@@ -25,12 +23,12 @@ let () =
       Parse_support.expect_error "fn f() {}\nx = 1\nfn g() {}" ~code:Statement_at_top_level ~at:"x");
   Harness.test "a definition records where its syntax errors are" (fun () ->
       let list_syntax_errors text =
-        match Parse_support.list_items (fst (Parse_support.parse text)) with
-        | [ item ] ->
+        match Parse_support.list_unit_positions (fst (Parse_support.parse text)).positions with
+        | [ positions ] ->
             List.map
               (fun (span : Source.Definition_span.t) ->
-                String.sub text (item.base + span.start) (span.stop - span.start))
-              item.positions.syntax_errors
+                String.sub text (positions.base + span.start) (span.stop - span.start))
+              positions.syntax_errors
         | _ -> [ "wrong definitions" ]
       in
       if list_syntax_errors "fn f() {\n  x as Int64\n}" <> [ "as" ] then
@@ -45,26 +43,17 @@ let () =
         Harness.fail "the missing body is not recorded");
   Harness.test "a lexer error in a method is recorded in the method alone" (fun () ->
       let text = "impl Clock for Fixed {\n  fn now(self) -> Instant {\n    0755\n  }\n}" in
-      match Parse_support.list_items (fst (Parse_support.parse text)) with
+      match Parse_support.list_unit_positions (fst (Parse_support.parse text)).positions with
       | [ container; method_ ] ->
-          if container.positions.syntax_errors <> [] then Harness.fail "recorded in the container";
-          if method_.positions.syntax_errors = [] then Harness.fail "not recorded in the method"
+          if container.syntax_errors <> [] then Harness.fail "recorded in the container";
+          if method_.syntax_errors = [] then Harness.fail "not recorded in the method"
       | items -> Harness.fail "expected a container and a method, got %d items" (List.length items));
   Harness.test "a missing body's syntax error is where the body starts" (fun () ->
       let tokens, _ = Lexer.lex (Parse_support.make_source "fn f(x: Int64) -> Int64\nfn g() {}") in
       match
         Parser.For_testing.parse_definition tokens (List.hd (Parser.For_testing.split tokens))
       with
-      | ( {
-            definition =
-              {
-                value = { kind = Function { body; _ }; _ };
-                positions = { spans; syntax_errors };
-                _;
-              };
-            _;
-          },
-          _ ) ->
+      | ({ kind = Function { body; _ }; _ }, Standalone { spans; syntax_errors; _ }), _ ->
           let body_start = spans.(body.id).start in
           if
             List.map
@@ -74,11 +63,9 @@ let () =
           then Harness.fail "the syntax error is at the wrong place"
       | _ -> Harness.fail "the signature was not kept");
   Harness.test "a syntax error at the end of a body lies in the body" (fun () ->
-      match
-        Parse_support.list_items (fst (Parse_support.parse "fn f() {\n  let x = (1 +\nfn g() {}\n"))
-      with
-      | { value = { kind = Function { body; _ }; _ }; positions = { spans; syntax_errors }; _ } :: _
-        ->
+      let parsed, _ = Parse_support.parse "fn f() {\n  let x = (1 +\nfn g() {}\n" in
+      match (parsed.file.definitions, parsed.positions.definitions) with
+      | { kind = Function { body; _ }; _ } :: _, Standalone { spans; syntax_errors; _ } :: _ ->
           let body_span = spans.(body.id) in
           if
             not
@@ -90,9 +77,9 @@ let () =
           then Harness.fail "no syntax error inside the body"
       | _ -> Harness.fail "wrong definitions");
   Harness.test "a failed clause at the end lies in the signature" (fun () ->
-      match Parse_support.list_items (fst (Parse_support.parse "fn f() requires")) with
-      | { value = { kind = Function { body; _ }; _ }; positions = { spans; syntax_errors }; _ } :: _
-        ->
+      let parsed, _ = Parse_support.parse "fn f() requires" in
+      match (parsed.file.definitions, parsed.positions.definitions) with
+      | { kind = Function { body; _ }; _ } :: _, Standalone { spans; syntax_errors; _ } :: _ ->
           if
             not
               (List.exists
@@ -106,10 +93,10 @@ let () =
         [ "(error fn List[Element].sort)"; "(error type Point)"; "(fn f () (block))" ]);
   Harness.test "a failed const keeps its name" (fun () ->
       let tokens, _ = Lexer.lex (Parse_support.make_source "const pi: Float64 = 1 +") in
-      let top_level, _ =
+      let (definition, _), _ =
         Parser.For_testing.parse_definition tokens (List.hd (Parser.For_testing.split tokens))
       in
-      let printed = Syntax_print.show_definition top_level.definition.value in
+      let printed = Syntax_print.show_definition definition in
       if printed <> "(error let pi)" then Harness.fail "got %s" printed);
   Harness.test "a failed definition keeps its visibility" (fun () ->
       Parse_support.expect_recovered_definitions "public fn f() -> {\n}\nfn g() {}"
@@ -118,25 +105,26 @@ let () =
       Parse_support.expect_recovered_definitions "fn f(x: Int64) -> Int64\nfn g() {}"
         [ "(fn f ((x: Int64)) -> Int64 (block error))"; "(fn g () (block))" ]);
   Harness.test "the definition after a broken one parses" (fun () ->
-      let file, diagnostics = Parse_support.parse "fn f() -> {\n}\nfn g() {}" in
+      let parsed, diagnostics = Parse_support.parse "fn f() -> {\n}\nfn g() {}" in
       if List.length diagnostics <> 1 then
         Harness.fail "expected one diagnostic, got [%s]"
           (String.concat "; " (Support.list_codes diagnostics));
-      match Parse_support.list_items file with
-      | [ _; { value = { kind = Function _; _ }; _ } ] -> ()
+      match parsed.file.definitions with
+      | [ _; { kind = Function _; _ } ] -> ()
       | _ -> Harness.fail "g did not parse");
   Harness.test "a missing } does not swallow the next definition" (fun () ->
-      let file, diagnostics = Parse_support.parse "fn f() {\n  todo\nfn g() {}" in
+      let parsed, diagnostics = Parse_support.parse "fn f() {\n  todo\nfn g() {}" in
       if Support.list_codes diagnostics <> [ "lexer.unclosed_bracket" ] then
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics));
-      if List.length file.definitions <> 2 then Harness.fail "expected two definitions")
+      if List.length parsed.file.definitions <> 2 then Harness.fail "expected two definitions")
 
 let () =
   Harness.test "spans are relative to the definition" (fun () ->
-      match Parse_support.list_items (fst (Parse_support.parse "fn f() {}\n\nfn g() {}")) with
-      | [ _; second ] ->
+      let parsed, _ = Parse_support.parse "fn f() {}\n\nfn g() {}" in
+      match (parsed.file.definitions, parsed.positions.definitions) with
+      | [ _; second_definition ], [ _; Standalone second ] ->
           if second.base <> 11 then Harness.fail "base %d" second.base;
-          let span = second.positions.spans.(second.value.id) in
+          let span = second.spans.(second_definition.id) in
           if span.start <> 0 || span.stop <> 9 then Harness.fail "span";
           if second.stop <> 20 then Harness.fail "stop %d" second.stop
       | _ -> Harness.fail "expected two definitions");
@@ -147,45 +135,46 @@ let () =
         \  items[0] + 1\n\
          }"
       in
+      let alone, _ = Parse_support.parse text in
+      let moved, _ = Parse_support.parse ("fn g() {}\n\n\n" ^ text) in
       match
-        ( Parse_support.list_items (fst (Parse_support.parse text)),
-          Parse_support.list_items (fst (Parse_support.parse ("fn g() {}\n\n\n" ^ text))) )
+        ( alone.file.definitions,
+          alone.positions.definitions,
+          moved.file.definitions,
+          moved.positions.definitions )
       with
-      | [ alone ], [ _; moved ] ->
-          if alone.value <> moved.value then Harness.fail "the trees differ";
-          if alone.positions <> moved.positions then Harness.fail "the positions differ"
+      | [ alone_def ], [ Standalone alone_pos ], [ _; moved_def ], [ _; Standalone moved_pos ] ->
+          if alone_def <> moved_def then Harness.fail "the trees differ";
+          if
+            alone_pos.spans <> moved_pos.spans || alone_pos.syntax_errors <> moved_pos.syntax_errors
+          then Harness.fail "the positions differ"
       | _ -> Harness.fail "wrong definitions");
   Harness.test "interpolations are parsed with the definition's base" (fun () ->
-      match
-        Parse_support.list_items (fst (Parse_support.parse "fn g() {}\nfn f() { \"${x + 1}\" }"))
-      with
-      | [
-       _;
-       {
-         value =
-           {
-             kind =
-               Function
-                 {
-                   body =
-                     {
-                       statements =
-                         [
-                           {
-                             kind = Expression { kind = String { rest = [ (value, _) ]; _ }; _ };
-                             _;
-                           };
-                         ];
-                       _;
-                     };
-                   _;
-                 };
-             _;
-           };
-         positions = { spans; _ };
-         _;
-       };
-      ] ->
+      let parsed, _ = Parse_support.parse "fn g() {}\nfn f() { \"${x + 1}\" }" in
+      match (parsed.file.definitions, parsed.positions.definitions) with
+      | ( [
+            _;
+            {
+              kind =
+                Function
+                  {
+                    body =
+                      {
+                        statements =
+                          [
+                            {
+                              kind = Expression { kind = String { rest = [ (value, _) ]; _ }; _ };
+                              _;
+                            };
+                          ];
+                        _;
+                      };
+                    _;
+                  };
+              _;
+            };
+          ],
+          [ _; Standalone { spans; _ } ] ) ->
           let start = spans.(value.id).start in
           if start <> 12 then Harness.fail "interpolation span %d" start
       | _ -> Harness.fail "wrong tree");
@@ -281,9 +270,9 @@ let () =
   in
   Harness.test "a method is a definition of its own, inside its impl" (fun () ->
       let text = "impl Clock for Fixed {\n  fn now(self) -> Instant {\n    todo\n  }\n}" in
-      let file, _ = Parse_support.parse text in
-      match file.definitions with
-      | [ { methods = [ method_ ]; _ } ] ->
+      let parsed, _ = Parse_support.parse text in
+      match parsed.positions.definitions with
+      | [ Container { methods = [ method_ ]; _ } ] ->
           let method_text = String.sub text method_.base (method_.stop - method_.base) in
           if method_text <> "fn now(self) -> Instant {\n    todo\n  }" then
             Harness.fail "the method's text is %S" method_text;
@@ -291,8 +280,8 @@ let () =
       | _ -> Harness.fail "expected an impl holding one method");
   Harness.test "a method's tree does not depend on its surroundings" (fun () ->
       let parse_method text =
-        match Parse_support.list_items (fst (Parse_support.parse text)) with
-        | [ _; method_ ] -> method_.value
+        match (fst (Parse_support.parse text)).file.definitions with
+        | [ { kind = Impl { methods = [ method_ ]; _ }; _ } ] -> method_
         | _ -> failwith "expected an impl and its method"
       in
       let method_text = "  fn now(self) -> Instant {\n    todo\n  }\n" in
@@ -315,7 +304,7 @@ let () =
       let parse_tree text =
         let _, tokens, pieces = split_pieces text in
         let last = List.nth pieces (List.length pieces - 1) in
-        (fst (Parser.For_testing.parse_definition tokens last)).definition.value
+        fst (fst (Parser.For_testing.parse_definition tokens last))
       in
       if parse_tree text <> parse_tree ("fn g() {}\n\n\n" ^ text) then
         Harness.fail "the trees differ");
@@ -325,14 +314,16 @@ let () =
           split_pieces ("impl Clock for Fixed {\n" ^ indentation ^ "fn now(self) -> Instant\n}")
         in
         match Parser.For_testing.parse_definition tokens (List.hd pieces) with
-        | { methods = [ method_ ]; _ }, diagnostics ->
+        | ( ( { kind = Impl { methods = [ method_ ]; _ }; _ },
+              Container { methods = [ positions ]; _ } ),
+            diagnostics ) ->
             if diagnostics = [] then Harness.fail "the method has no diagnostic";
-            ( method_.value,
-              String.sub (Source.text source) method_.base (method_.stop - method_.base),
+            ( method_,
+              String.sub (Source.text source) positions.base (positions.stop - positions.base),
               List.map
                 (fun (diagnostic : Syntax_catalog.Parsing.t) ->
                   ( (Syntax_catalog.Parsing_description.describe diagnostic).code,
-                    diagnostic.at.start - method_.base ))
+                    diagnostic.at.start - positions.base ))
                 diagnostics )
         | _ -> failwith "expected one method"
       in
@@ -422,30 +413,24 @@ let list_ids (definition : Syntax.definition) =
 let () =
   Harness.test "ids are unique within a definition, children first" (fun () ->
       match
-        Parse_support.list_items
-          (fst
-             (Parse_support.parse
-                "fn f(items: List[Int64]) -> Int64 {\n\
-                \  let x = items[0] + \"${items.length()}\"\n\
-                \  if x > 0 { x } else { 0 }\n\
-                 }"))
+        (fst
+           (Parse_support.parse
+              "fn f(items: List[Int64]) -> Int64 {\n\
+              \  let x = items[0] + \"${items.length()}\"\n\
+              \  if x > 0 { x } else { 0 }\n\
+               }"))
+          .file
+          .definitions
       with
-      | [ { value; _ } ] ->
-          let ids = list_ids value in
+      | [ definition ] ->
+          let ids = list_ids definition in
           if List.length (List.sort_uniq compare ids) <> List.length ids then
             Harness.fail "ids repeat";
           if ids = [] then Harness.fail "no ids"
       | _ -> Harness.fail "wrong definitions");
   Harness.test "a definition whose header was read again has an id of its own" (fun () ->
-      match
-        Parse_support.list_items (fst (Parse_support.parse "fn List[Element].sort[](mut self) {}"))
-      with
-      | [
-       {
-         value = { kind = Definition_error { name = Some (Member_name (head, name)); _ }; id; _ };
-         _;
-       };
-      ] ->
+      match (fst (Parse_support.parse "fn List[Element].sort[](mut self) {}")).file.definitions with
+      | [ { kind = Definition_error { name = Some (Member_name (head, name)); _ }; id; _ } ] ->
           if List.length (List.sort_uniq compare [ id; head.id; name.id ]) <> 3 then
             Harness.fail "ids repeat"
       | _ -> Harness.fail "wrong definitions")

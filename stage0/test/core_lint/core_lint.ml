@@ -782,9 +782,9 @@ type written_node =
   | Written_statement of Syntax.statement
   | Written_pattern
 
-let index_written_nodes (definition : Syntax.definition) =
+let index_written_nodes (definition : Resolve.Definition_tree.t) =
   let nodes = Hashtbl.create 64 in
-  Syntax_walk.walk_definition
+  Resolve.Definition_tree.walk
     {
       Syntax_walk.ignore_all with
       expression = (fun value -> Hashtbl.replace nodes value.id (Written_expression value));

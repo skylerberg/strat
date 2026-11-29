@@ -13,7 +13,7 @@ let report context diagnostic =
 type site = { is_var : bool; is_refutable_position : bool }
 type binding = { name : Syntax.name; removal : Catalog.Usage.removal; site : site }
 
-let collect_bindings (definition : Syntax.definition) =
+let collect_bindings (definition : Resolve.Definition_tree.t) =
   let bindings = ref [] and assigned = ref [] in
   let bind ~site (name : Syntax.name) removal = bindings := { name; removal; site } :: !bindings in
   let rec visit_pattern ~site (written : Syntax.pattern) =
@@ -43,7 +43,7 @@ let collect_bindings (definition : Syntax.definition) =
   in
   let refutable = { is_var = false; is_refutable_position = true }
   and irrefutable = { is_var = false; is_refutable_position = false } in
-  Syntax_walk.walk_definition
+  Resolve.Definition_tree.walk
     {
       Syntax_walk.ignore_all with
       expression =
@@ -92,7 +92,7 @@ let find_shadowed_constant context (occurrences : binding list) =
             context.module_ ~name:first.name.text ~type_)
   | _ -> None
 
-let check_unused context (definition : Syntax.definition) =
+let check_unused context (definition : Resolve.Definition_tree.t) =
   let targets = context.resolved.names in
   let bindings, assigned = collect_bindings definition in
   let is_binding = Array.make (Array.length targets) false in
@@ -161,7 +161,7 @@ let check_block context (written : Syntax.block) =
   in
   check_statements written.statements
 
-let check_unreachable context (definition : Syntax.definition) =
+let check_unreachable context (definition : Resolve.Definition_tree.t) =
   let bodies =
     match definition.kind with
     | Function { body; _ } | Test { body; _ } | Theorem { body; _ } | Law_proof { body; _ } ->
@@ -174,7 +174,7 @@ let check_unreachable context (definition : Syntax.definition) =
     | _ -> []
   in
   List.iter (check_block context) bodies;
-  Syntax_walk.walk_definition
+  Resolve.Definition_tree.walk
     {
       Syntax_walk.ignore_all with
       expression =
@@ -270,7 +270,7 @@ let check_comparison context (value : Syntax.expression) comparison (left : Synt
            })
   | _ -> ()
 
-let check_self_comparisons context (definition : Syntax.definition) =
+let check_self_comparisons context (definition : Resolve.Definition_tree.t) =
   let rec visit =
     {
       Syntax_walk.ignore_all with

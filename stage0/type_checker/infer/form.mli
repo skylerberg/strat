@@ -6,7 +6,7 @@ val build :
   context:Interface.Elaborator.t ->
   package:Path.package ->
   key:Resolve.Names.key ->
-  definition:Syntax.definition ->
+  definition:Resolve.Definition_tree.t ->
   elaborated:Interface.Environment.elaborated_interface ->
   law_parameters:(string * Types.ty) list ->
   checks_body:bool ->

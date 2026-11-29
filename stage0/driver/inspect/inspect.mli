@@ -5,19 +5,20 @@ module References : sig
 
   type occurrence = References.occurrence = { span : Source.Definition_span.t; target : target }
 
-  val list_named_members : Infer.tables -> Syntax.definition -> Path.t list
+  val list_named_members : Infer.tables -> Resolve.Definition_tree.t -> Path.t list
 
   val list_occurrences :
     path:Path.t ->
     Source.Definition_span.t array ->
-    Syntax.definition ->
+    Resolve.Definition_tree.t ->
     Resolve.resolved ->
     Infer.tables option ->
     occurrence list
 
   val list_uses :
     resolve_module:(Syntax.path -> Path.module_) ->
-    Syntax.path Syntax.item list ->
+    Syntax.path list ->
+    Syntax.unit_positions list ->
     (Path.module_ * Source.span) list
 
   val is_named_by : Path.t -> target -> bool
@@ -29,13 +30,13 @@ type unfinished = {
   span : Source.Definition_span.t;
 }
 
-val list_unfinished : Source.Definition_span.t array -> Syntax.definition -> unfinished list
+val list_unfinished : Source.Definition_span.t array -> Resolve.Definition_tree.t -> unfinished list
 
 type hole = { offset : int; expected : string option; scope : (string * string) list }
 
 val list_holes :
   Source.Definition_span.t array ->
-  Syntax.definition ->
+  Resolve.Definition_tree.t ->
   Resolve.resolved ->
   Infer.tables option ->
   hole list
@@ -50,7 +51,7 @@ type explanation = {
 val explain_at :
   path:Path.t ->
   Source.Definition_span.t array ->
-  Syntax.definition ->
+  Resolve.Definition_tree.t ->
   Resolve.resolved ->
   Infer.tables option ->
   text:string ->

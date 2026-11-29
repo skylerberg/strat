@@ -82,10 +82,10 @@ let print_tokens path =
 
 let print_file path =
   let text = read_file path in
-  let file, diagnostics = Parser.parse_source (Source.create ~path text) in
+  let parsed, diagnostics = Parser.parse_source (Source.create ~path text) in
   let diagnostics = List.map (Syntax_catalog.Syntax_diagnostic.render ~text) diagnostics in
   print_string ("== " ^ path ^ "\n");
-  let tree = Syntax_print.show_file file in
+  let tree = Syntax_print.show_file parsed.file in
   if tree <> "" then print_string (tree ^ "\n");
   List.iter (fun diagnostic -> print_string (show_diagnostic diagnostic ^ "\n")) diagnostics
 

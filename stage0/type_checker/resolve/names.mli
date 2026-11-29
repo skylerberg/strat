@@ -25,7 +25,7 @@ type file_order = { file : Path.file; index : int }
 val show_key : key -> string
 val cover_names : Syntax.name list -> Source.origin Catalog.range
 val cover_path : Syntax.path -> Source.origin Catalog.range
-val extract_signature_name : Syntax.signature -> Syntax.name
+val extract_signature_name : Syntax.definition_name Syntax.signature -> Syntax.name
 val classify_receiver : Syntax.parameter list -> Language.Mode.t option
 
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
@@ -48,7 +48,7 @@ type lookups = {
   list_declarations : Path.module_ -> declaration list;
   list_declarations_in : Path.file -> declaration list;
   list_package_declarations : Path.package -> declaration list;
-  read_definition : key -> Syntax.definition;
+  read_definition : key -> Definition_tree.t;
   read_order : key -> Source.Node_order.t;
   list_broken_parts : key -> Parts.part list;
   read_file_order : key -> file_order;
@@ -72,7 +72,7 @@ val list_package_roots : Path.package list -> string list
 val list_transitive_dependencies : lookups -> Path.package -> Path.package list
 val is_package_visible : from:Path.module_ -> dependencies:Path.package list -> Path.package -> bool
 val is_visible_module : lookups -> from:Path.module_ -> Path.module_ -> bool
-val find_definition : lookups -> Path.t -> (key * Syntax.definition) option
+val find_definition : lookups -> Path.t -> (key * Definition_tree.t) option
 
 type generic_kind = Type_kind | Value_kind
 

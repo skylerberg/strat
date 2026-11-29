@@ -712,7 +712,7 @@ let check (state : State.state) (elaborated : Interface.Environment.elaborated_i
         laws
   | Constant _ | Test _ | Law_proof _ | Empty -> ());
   (match (form.definition, state.definition.kind, elaborated.interface) with
-  | Function { body = Some body; _ }, (Function _ | Method_declaration _), Function_interface _
+  | Function { body = Some body; _ }, (Function _ | Method _), Function_interface _
   | Test (Some body), _, Test_interface _ ->
       let signature =
         match Signatures.read state.signatures state.lookups.interface state.key.path with

@@ -393,9 +393,9 @@ let show_parameter (parameter : Syntax.parameter) =
         ]
   | Parameter_error -> "error"
 
-let show_signature (signature : Syntax.signature) =
+let show_signature show_name (signature : _ Syntax.signature) =
   [
-    show_definition_name signature.name ^ show_generics signature.generics;
+    show_name signature.name ^ show_generics signature.generics;
     make_form "" (list show_parameter signature.parameters);
     (match signature.result with
     | Some (Returns type_) -> "-> " ^ show_type_expression type_
@@ -404,6 +404,30 @@ let show_signature (signature : Syntax.signature) =
   ]
   @ list show_clause signature.clauses
 
+let show_method_name (name : Syntax.name) = name.text
+
+let show_method_error (name : Syntax.name option) =
+  make_form "error" [ "fn"; show_optional show_method_name name ]
+
+let show_trait_method (method_ : Syntax.trait_method) =
+  match method_.kind with
+  | Trait_method { signature; body = Some body } ->
+      make_form "fn" (show_signature show_method_name signature @ [ show_block body ])
+  | Trait_method { signature; body = None } ->
+      make_form "fn" (show_signature show_method_name signature)
+  | Trait_method_error { name } -> show_method_error name
+
+let show_impl_method (method_ : Syntax.impl_method) =
+  match method_.kind with
+  | Impl_method { signature; body } ->
+      make_form "fn" (show_signature show_method_name signature @ [ show_block body ])
+  | Impl_method_error { name } -> show_method_error name
+
+let show_capability_method (method_ : Syntax.capability_method) =
+  match method_.kind with
+  | Capability_method signature -> make_form "fn" (show_signature show_method_name signature)
+  | Capability_method_error { name } -> show_method_error name
+
 let show_law ({ name; parameters; requires; body } : Syntax.law) =
   make_form "law"
     ([ name.text; make_form "" (list show_parameter parameters) ]
@@ -411,7 +435,8 @@ let show_law ({ name; parameters; requires; body } : Syntax.law) =
     @ [ show_block body ])
 
 let show_function_definition (definition : Syntax.function_definition) =
-  make_form "fn" (show_signature definition.signature @ [ show_block definition.body ])
+  make_form "fn"
+    (show_signature show_definition_name definition.signature @ [ show_block definition.body ])
 
 let show_field (field : Syntax.field) =
   match field.kind with
@@ -428,11 +453,10 @@ let show_fields list_ = make_form "" (list show_field list_)
 let show_members print (members : _ Syntax.node list) =
   list (fun (member : _ Syntax.node) -> print member.kind) members
 
-let show_definition ?(methods = []) (definition : Syntax.definition) =
+let show_definition (definition : Syntax.definition) =
   let body =
     match definition.kind with
     | Function function_ -> show_function_definition function_
-    | Method_declaration declared -> make_form "fn" (show_signature declared)
     | Type_definition { is_tuple; name; generics = parameters; body; clauses } ->
         let body =
           match body with
@@ -462,7 +486,8 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
         make_form
           (if is_tuple then "tuple type" else "type")
           ([ name.text ^ show_generics parameters; body ] @ clauses)
-    | Trait { name; generics = parameters; requires; members = trait_members } ->
+    | Trait { header = { name; generics = parameters; requires; members = trait_members }; methods }
+      ->
         make_form "trait"
           ([
              name.text ^ show_generics parameters;
@@ -480,8 +505,8 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
                 | Law written -> show_law written
                 | Trait_member_error -> "error")
               trait_members
-          @ methods)
-    | Impl { trait_; type_; uses; members = impl_members; _ } ->
+          @ list show_trait_method methods)
+    | Impl { header = { trait_; type_; uses; members = impl_members }; methods } ->
         make_form "impl"
           ([
              show_path_type trait_;
@@ -500,12 +525,12 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
                       (name.text :: "=" :: list show_capability_use capabilities)
                 | Impl_member_error -> "error")
               impl_members
-          @ methods)
-    | Capability { name; members = capability_members } ->
+          @ list show_impl_method methods)
+    | Capability { header = { name; members = capability_members }; methods } ->
         make_form "capability"
           (name.text
            :: show_members (function Syntax.Capability_member_error -> "error") capability_members
-          @ methods)
+          @ list show_capability_method methods)
     | Constant { name; type_; value } ->
         make_form "let"
           [ show_definition_name name; ": " ^ show_type_expression type_; show_expression value ]
@@ -537,20 +562,9 @@ let show_definition ?(methods = []) (definition : Syntax.definition) =
   | "" -> body
   | written -> make_form written [ body ]
 
-let show_definitions (top_levels : Syntax.top_level list) =
-  List.map
-    (fun (top_level : Syntax.top_level) ->
-      show_definition
-        ~methods:
-          (List.map
-             (fun (method_ : Syntax.definition Syntax.item) -> show_definition method_.value)
-             top_level.methods)
-        top_level.definition.value)
-    top_levels
+let show_definitions (definitions : Syntax.definition list) = List.map show_definition definitions
 
 let show_file (file : Syntax.file) =
   String.concat "\n"
-    (List.map
-       (fun (item : Syntax.path Syntax.item) -> make_form "use" [ show_path item.value ])
-       file.uses
+    (List.map (fun (path : Syntax.path) -> make_form "use" [ show_path path ]) file.uses
     @ show_definitions file.definitions)
