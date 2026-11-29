@@ -283,3 +283,26 @@ let rec compute_place_type ?from (env : Env.t) substitution (locals : Mir.local_
 
 let list_method_type_arguments (trait : Types.trait_reference) ~self_type arguments =
   Types.Type self_type :: (trait.trait_arguments @ arguments)
+
+let make_sequence_length_symbol element =
+  Logic.Symbol.Function
+    {
+      callee = Well_known.make_method_path Sequence_length;
+      type_arguments = [ Types.Type element ];
+    }
+
+let make_sequence_at_symbol element =
+  Logic.Symbol.Function
+    { callee = Well_known.make_method_path Index_at; type_arguments = [ Types.Type element ] }
+
+let make_rank_term (ty : Types.ty) term =
+  let ty = Types.erase_views ty in
+  match sort_of ty with
+  | Logic.Int -> term
+  | Logic.Bool -> Logic.ite term (Logic.int 1) (Logic.int 0)
+  | Logic.Type_sort _ | Logic.Float _ | Logic.Function_sort _ ->
+      Logic.Apply (Logic.Symbol.Rank ty, [ term ])
+
+let make_float_equal left right =
+  let is_nan value = Logic.Operation (Fp_is_nan, [ value ]) in
+  Logic.(Operation (Fp_eq, [ left; right ]) ||| (is_nan left &&& is_nan right))

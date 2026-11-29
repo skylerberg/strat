@@ -1,0 +1,451 @@
+let axioms_for_limited_link fn_symbol limited_symbol sorts =
+  let parameters =
+    List.mapi (fun index sort -> (Symbols.make_variable "linked" ~numbers:[ index ], sort)) sorts
+  in
+  let inputs = List.map (fun (sym, _) -> Logic.Symbol sym) parameters in
+  let applied = Logic.Apply (fn_symbol, inputs) in
+  Logic.forall ~trigger:[ applied ]
+    (parameters, Logic.equal applied (Logic.Apply (limited_symbol, inputs)))
+
+let holds_inductive_type (env : Env.t) ty =
+  env.inductive_heads <> []
+  &&
+  match Mir.Size_change.classify_holding env.lookups.interface ~heads:env.inductive_heads ty with
+  | Whole | Within -> true
+  | Absent | Consumed | Out_of_reach _ -> false
+
+let makes_inductive_values (env : Env.t) ~generics ~substitution
+    (assumptions : Mir.Call_edges.assumption list) =
+  let lookups : Mir.Call_edges.lookups =
+    { interface = env.lookups.interface; mir = env.lookups.mir }
+  in
+  let holds = holds_inductive_type env in
+  List.exists
+    (fun (generic : Types.generic) ->
+      match Types.find_argument generic.generic substitution with
+      | Some (Type argument) when holds argument ->
+          Option.is_some (Mir.Size_change.find_value_maker lookups generics generic.generic)
+      | Some _ | None -> false)
+    generics
+  || List.exists
+       (fun (assumption : Mir.Call_edges.assumption) ->
+         holds (fst assumption.assumed)
+         &&
+         match
+           ( assumption.parameter,
+             Interface.Definition.find_impl_interface env.lookups.interface assumption.assumer )
+         with
+         | Some parameter, Some impl ->
+             Option.is_some (Mir.Size_change.find_value_maker lookups impl.impl_generics parameter)
+         | None, _ | _, None -> true)
+       assumptions
+
+let find_law_induction_premise (env : Env.t) ~induction_bound ~make_rank
+    (clauses : Contracts.clauses) ~substitution ~inputs =
+  if env.inductive_heads = [] then Some (Logic.Boolean true)
+  else
+    let interface = env.lookups.interface in
+    let generics =
+      match Interface.Impls.read_signature interface clauses.callee.definition with
+      | Some signature -> signature.generics
+      | None -> []
+    in
+    let impls, assumptions =
+      Mir.Call_edges.list_impls_of_bounds interface
+        (Interface.Impls.list_required_bounds generics substitution)
+    in
+    let assumes_group_laws = List.exists (Env.is_in_proof_cycle env) impls in
+    let in_proof_group =
+      List.exists (Path.equal clauses.callee.definition) (env.lookups.list_proof_group env.node)
+    in
+    if not (assumes_group_laws || in_proof_group) then Some (Logic.Boolean true)
+    else if assumes_group_laws && makes_inductive_values env ~generics ~substitution assumptions
+    then None
+    else
+      Option.bind induction_bound (fun bound ->
+          let paired =
+            List.combine
+              (List.take
+                 (min (List.length clauses.parameters) (List.length inputs))
+                 clauses.parameters)
+              (List.take (min (List.length clauses.parameters) (List.length inputs)) inputs)
+          in
+          let compared =
+            List.map
+              (fun ((parameter : Mir.parameter), input) ->
+                let ty = Encoding.substitute_type env substitution parameter.type_ in
+                match
+                  ( Mir.Size_change.classify_holding interface ~heads:env.inductive_heads ty,
+                    assumes_group_laws )
+                with
+                | Whole, true -> Some (Logic.less (make_rank ty input) bound)
+                | (Whole | Within), _ -> Some (Logic.less_equal (make_rank ty input) bound)
+                | Out_of_reach _, true -> None
+                | (Absent | Consumed), _ | Out_of_reach _, false -> Some (Logic.Boolean true))
+              paired
+          in
+          if List.mem None compared then None
+          else Some (Logic.conjunction (List.filter_map Fun.id compared)))
+
+let axioms_for_contract (env : Env.t) ~eval_formula ~make_validity ~make_rank ~induction_bound
+    ~find_induction_premise ~note_undecided (definition : Callee.definition)
+    (contract : Contracts.contract) (function_symbol : Logic.symbol)
+    (can_call_symbol : Logic.symbol) : Logic.term list =
+  let clauses_list = Contracts.list_clause_sets contract in
+  let entry_clauses = Contracts.select_precondition_clauses contract in
+  let entry_substitution = definition.substitution_of entry_clauses in
+  let parameters = entry_clauses.parameters in
+  let parameter_types =
+    List.map
+      (fun (parameter : Mir.parameter) ->
+        Encoding.substitute_type env entry_substitution parameter.type_)
+      parameters
+  in
+  let binders =
+    List.mapi
+      (fun index ty ->
+        let symbol = Symbols.make_variable "argument" ~numbers:[ index ] in
+        (symbol, Encoding.sort_of ty, make_validity ty (Logic.Symbol symbol)))
+      parameter_types
+  in
+  let binder_sorts = List.map (fun (symbol, sort, _) -> (symbol, sort)) binders in
+  let argument_terms = List.map (fun (symbol, _, _) -> Logic.Symbol symbol) binders in
+  let applied = Logic.Apply (function_symbol, argument_terms) in
+  let can_call = Logic.Apply (can_call_symbol, argument_terms) in
+  let result_type =
+    match Env.read_signature env definition.declaration with
+    | Some { output = Returns ty; _ } ->
+        Some (Encoding.substitute_type env definition.declaration_substitution ty)
+    | Some { output = Lends (_, ty); _ } ->
+        Some (Encoding.substitute_type env definition.declaration_substitution ty)
+    | None -> None
+  in
+  let bind_for_clauses (clauses : Contracts.clauses) =
+    let substitution = definition.substitution_of clauses in
+    let matched_args =
+      match (parameters, argument_terms) with
+      | { local = Self; _ } :: _, _ :: rest
+        when not
+               (List.exists
+                  (fun (parameter : Mir.parameter) -> parameter.local = Self)
+                  clauses.parameters) ->
+          rest
+      | _ -> argument_terms
+    in
+    let self, locals =
+      List.fold_left
+        (fun (self, locals) ((parameter : Mir.parameter), term) ->
+          let ty = Encoding.substitute_type env substitution parameter.type_ in
+          match parameter.local with
+          | Self -> (Some (ty, term), locals)
+          | local -> (self, (Locals.Core_local local, ty, term) :: locals))
+        (None, [])
+        (List.combine clauses.parameters (List.take (List.length clauses.parameters) matched_args))
+    in
+    (substitution, matched_args, self, List.rev locals)
+  in
+  let req_substitution, _, req_self, req_locals = bind_for_clauses entry_clauses in
+  let requires_terms =
+    List.filter_map
+      (fun (requirement : Mir.requirement) ->
+        match
+          Conditions.decide env ~substitution:req_substitution requirement.clause.holds_when
+        with
+        | Elsewhere (Some undecided) ->
+            note_undecided undecided;
+            None
+        | Elsewhere None -> None
+        | Always | In_run _ -> (
+            try
+              let term, assumptions =
+                eval_formula ~source:entry_clauses.callee ~substitution:req_substitution
+                  ~self:req_self ~locals:req_locals ~result:None ~binders requirement.clause
+              in
+              Some
+                (match assumptions with
+                | [] -> term
+                | _ -> Logic.( ==> ) (Logic.conjunction assumptions) term)
+            with Env.Unsupported _ -> None))
+      entry_clauses.requires
+  in
+  let base_premise = Logic.conjunction (can_call :: requires_terms) in
+  let result_valid_axioms =
+    match result_type with
+    | Some ty -> (
+        match make_validity ty applied with
+        | Logic.Boolean true -> []
+        | valid_result ->
+            [
+              Logic.forall ~trigger:[ can_call ]
+                (binder_sorts, Logic.( ==> ) base_premise valid_result);
+            ])
+    | None -> []
+  in
+  let recursion_group = env.lookups.list_recursion_group definition.path in
+  let ensures_axioms =
+    List.concat_map
+      (fun (clauses : Contracts.clauses) ->
+        let substitution, matched_args, self, locals = bind_for_clauses clauses in
+        let ind_premise_opt =
+          let law_ind =
+            find_law_induction_premise env ~induction_bound ~make_rank clauses ~substitution
+              ~inputs:matched_args
+          in
+          let rec_ind =
+            if Env.is_in_recursion_group env definition.path then
+              find_induction_premise ~callee:definition.path clauses ~substitution
+                ~inputs:matched_args
+            else Some (Logic.Boolean true)
+          in
+          match (law_ind, rec_ind) with Some a, Some b -> Some (Logic.( &&& ) a b) | _ -> None
+        in
+        match ind_premise_opt with
+        | None -> []
+        | Some ind_premise ->
+            let premise = Logic.( &&& ) base_premise ind_premise in
+            List.concat_map
+              (fun (ensured : Mir.formula) ->
+                match Conditions.decide env ~substitution ensured.holds_when with
+                | Elsewhere (Some undecided) ->
+                    note_undecided undecided;
+                    []
+                | Elsewhere None -> []
+                | Always | In_run _ -> (
+                    try
+                      let term, assumptions =
+                        eval_formula ~source:clauses.callee ~substitution ~self ~locals
+                          ~result:(Some applied) ~binders ensured
+                      in
+                      let assume_axioms =
+                        List.filter_map
+                          (fun assume ->
+                            let is_recursive_trigger =
+                              match assume with
+                              | Logic.Apply (Logic.Symbol.Can_call { callee; _ }, _) ->
+                                  List.exists (Path.equal callee) recursion_group
+                              | _ -> false
+                            in
+                            if is_recursive_trigger then None
+                            else
+                              Some
+                                (Logic.forall ~trigger:[ can_call ]
+                                   (binder_sorts, Logic.( ==> ) premise assume)))
+                          assumptions
+                      in
+                      assume_axioms
+                      @ [
+                          Logic.forall ~trigger:[ can_call ]
+                            (binder_sorts, Logic.( ==> ) premise term);
+                        ]
+                    with Env.Unsupported _ -> []))
+              clauses.ensures)
+      clauses_list
+  in
+  result_valid_axioms @ ensures_axioms
+
+let read_trait_laws (env : Env.t) (trait : Path.t) : (Env.source * Mir.law list) option =
+  match Env.find_source env.lookups trait with
+  | Some (source, _, _) ->
+      let contract_part = env.lookups.mir.read_contract_part source.key in
+      if contract_part.laws = [] then None else Some (source, contract_part.laws)
+  | None -> None
+
+let bound_law_parameters (env : Env.t) ~make_rank symbols types ~below =
+  match below with
+  | None -> Some (Logic.Boolean true)
+  | Some bound ->
+      let compared =
+        List.map2
+          (fun symbol ty ->
+            match
+              Mir.Size_change.classify_holding env.lookups.interface ~heads:env.inductive_heads ty
+            with
+            | Whole | Within -> Some (Logic.less (make_rank ty (Logic.Symbol symbol)) bound)
+            | Out_of_reach _ -> None
+            | Absent | Consumed -> Some (Logic.Boolean true))
+          symbols types
+      in
+      if List.mem None compared then None
+      else Some (Logic.conjunction (List.filter_map Fun.id compared))
+
+let list_group_functions (env : Env.t) term =
+  let applied = ref [] in
+  let group = env.lookups.list_proof_group env.node in
+  Logic.iter_subterms
+    (fun ~bound:_ -> function
+      | Logic.Apply ((Logic.Symbol.Function { callee; _ } as sym), _)
+        when List.exists (Path.equal callee) group ->
+          applied := sym :: !applied
+      | _ -> ())
+    term;
+  List.sort_uniq compare !applied
+
+let axioms_for_trait_laws (env : Env.t) ~eval_formula ~with_limiting ~make_validity ~make_rank
+    ?below ~(trait : Types.trait_reference) ~(for_type : Types.ty) () : Logic.term list =
+  let for_type = Types.erase_views for_type in
+  match read_trait_laws env trait.trait with
+  | None -> []
+  | Some (trait_source, laws) ->
+      let substitution = Contracts.make_trait_substitution env.lookups trait for_type in
+      let build_one_law (law : Mir.law) =
+        try
+          let bound_params =
+            List.mapi
+              (fun index (local, param_ty) ->
+                let ty = Encoding.substitute_type env substitution param_ty in
+                let label =
+                  match Mir.find_local_name local with Some name -> name | None -> "law"
+                in
+                let symbol = Symbols.make_variable label ~numbers:[ index ] in
+                (local, symbol, ty, Encoding.sort_of ty, make_validity ty (Logic.Symbol symbol)))
+              law.parameters
+          in
+          let param_syms = List.map (fun (_, sym, _, _, _) -> sym) bound_params in
+          let param_types = List.map (fun (_, _, ty, _, _) -> ty) bound_params in
+          match bound_law_parameters env ~make_rank param_syms param_types ~below with
+          | None -> (None, [])
+          | Some smaller ->
+              let binders =
+                List.map (fun (_, sym, _, sort, valid) -> (sym, sort, valid)) bound_params
+              in
+              let binder_sorts = List.map (fun (_, sym, _, sort, _) -> (sym, sort)) bound_params in
+              let locals =
+                List.map
+                  (fun (local, sym, ty, _, _) -> (Locals.Core_local local, ty, Logic.Symbol sym))
+                  bound_params
+              in
+              let valid_terms = List.map (fun (_, _, _, _, valid) -> valid) bound_params in
+              let req_results =
+                List.map
+                  (fun (req : Mir.formula) ->
+                    eval_formula ~source:trait_source ~substitution ~self:None ~locals ~result:None
+                      ~binders req)
+                  law.requires
+              in
+              let req_terms = List.map fst req_results in
+              let req_assumes = List.concat_map snd req_results in
+              let states_term, states_assumes =
+                eval_formula ~source:trait_source ~substitution ~self:None ~locals ~result:None
+                  ~binders law.states
+              in
+              let premise = Logic.conjunction (smaller :: (valid_terms @ req_terms)) in
+              let all_assumes = req_assumes @ states_assumes in
+              let trigger_axioms =
+                List.filter_map
+                  (function
+                    | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) as assume
+                      ->
+                        let fn_trigger =
+                          Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args)
+                        in
+                        if
+                          List.for_all
+                            (fun (sym, _) -> Logic.mentions [ sym ] fn_trigger)
+                            binder_sorts
+                        then
+                          Some
+                            (Logic.forall ~trigger:[ fn_trigger ]
+                               (binder_sorts, Logic.( ==> ) premise assume))
+                        else None
+                    | _ -> None)
+                  all_assumes
+              in
+              let fact = Logic.forall (binder_sorts, Logic.( ==> ) premise states_term) in
+              (Some fact, trigger_axioms @ [ fact ])
+        with Env.Unsupported _ -> (None, [])
+      in
+      List.concat_map
+        (fun (law : Mir.law) ->
+          let fact_opt, axioms = build_one_law law in
+          let limited_axioms =
+            match fact_opt with
+            | Some fact when Option.is_some below -> (
+                match list_group_functions env fact with
+                | [] -> []
+                | fns -> snd (with_limiting fns (fun () -> build_one_law law)))
+            | _ -> []
+          in
+          axioms @ limited_axioms)
+        laws
+
+let list_law_holes_for_bound (env : Env.t) ~(trait : Types.trait_reference) ~(for_type : Types.ty) =
+  match
+    (Option.map fst (Encoding.find_impl env trait for_type), read_trait_laws env trait.trait)
+  with
+  | Some impl, Some (_, laws) ->
+      List.concat_map
+        (fun (law : Mir.law) -> Contracts.list_law_holes env.lookups impl trait for_type law.name)
+        laws
+  | _ -> []
+
+let list_bound_law_requests (env : Env.t) ~induction_bound ~(trait : Types.trait_reference)
+    ~(for_type : Types.ty) =
+  let for_type = Types.erase_views for_type in
+  let is_self_proven required ty =
+    match env.proven_laws with
+    | Some (proven_trait, proven_type) ->
+        Interface.Impls.is_same_trait proven_trait required
+        && Types.equal (Types.erase_views proven_type) (Types.erase_views ty)
+    | None -> false
+  in
+  List.filter_map
+    (fun (required : Types.trait_reference) ->
+      let impls, assumptions =
+        Mir.Call_edges.list_impls_of_bounds env.lookups.interface [ (for_type, required) ]
+      in
+      if not (is_self_proven required for_type || List.exists (Env.is_in_proof_cycle env) impls)
+      then Some (required, for_type, None, true)
+      else
+        match induction_bound with
+        | Some bound
+          when not
+                 (makes_inductive_values env ~generics:[] ~substitution:Types.no_substitution
+                    assumptions) ->
+            Some (required, for_type, Some bound, false)
+        | _ -> None)
+    (Interface.Properties.list_bound_closure env.lookups.interface ~self:for_type trait)
+
+let list_assumed_bounds (env : Env.t) =
+  let call_lookups : Mir.Call_edges.lookups =
+    { interface = env.lookups.interface; mir = env.lookups.mir }
+  in
+  let proven = Option.to_list env.proven_laws in
+  let assumed =
+    List.map
+      (fun (a : Mir.Call_edges.assumed_laws) -> (a.trait, a.type_))
+      (Mir.Call_edges.list_assumed_laws call_lookups env.node)
+  in
+  let generics =
+    let impl_generics path =
+      match Interface.Definition.find_impl_interface env.lookups.interface path with
+      | Some interface -> interface.impl_generics
+      | None -> []
+    in
+    match env.current with
+    | Method { owner; _ } -> (
+        impl_generics owner
+        @
+        match Interface.Impls.read_signature env.lookups.interface env.current with
+        | Some signature -> signature.generics
+        | None -> [])
+    | _ -> (
+        match Interface.Definition.find_interface env.lookups.interface env.current with
+        | Some
+            (Function_interface signature | Test_interface signature | Theorem_interface signature)
+          ->
+            signature.generics
+        | Some (Impl_interface interface) -> interface.impl_generics
+        | Some (Law_proof_interface { generics; _ }) -> generics
+        | Some (Type_interface interface) -> interface.type_generics
+        | _ -> [])
+  in
+  let generic_bounds =
+    List.concat_map
+      (fun (generic : Types.generic) ->
+        let param_ty = Types.Parameter generic.generic in
+        List.map
+          (fun trait -> (trait, param_ty))
+          (Interface.Properties.Bounds.list env.bounds generic.generic))
+      generics
+  in
+  proven @ assumed @ generic_bounds

@@ -49,7 +49,6 @@ val raise_bug : ('a, unit, string, 'b) format4 -> 'a
 val raise_unsupported :
   ?foreign_definition:Path.t -> Obligation.location -> Catalog.Prover.construct -> 'a
 
-val make_source : Resolve.Names.key -> source
 val read_source_at_key : Lookups.t -> Resolve.Names.key -> source
 
 val find_source :

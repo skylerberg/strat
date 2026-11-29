@@ -46,7 +46,8 @@ val find_method_contract :
 val find_promiser : Env.source -> Path.t
 val list_impl_packages : Env.t -> Types.ty -> Path.package list
 val list_type_clauses : Env.t -> Types.ty -> (Env.source * Mir.type_clauses) option
-val list_todo_origins : Lookups.t -> Resolve.Names.key -> Core.origin list
+val has_invariants : Env.t -> Types.ty -> bool
+val has_deep_validity : Env.t -> Types.ty -> bool
 
 val list_law_proofs :
   Lookups.t ->

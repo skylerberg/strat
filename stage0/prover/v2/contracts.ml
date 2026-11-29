@@ -339,3 +339,69 @@ let list_law_holes (lookups : Lookups.t) (impl : Path.t) (trait : Types.trait_re
             else [])
           (list_law_proofs lookups (Path.locate_package impl) trait for_type)
   | None -> []
+
+let rec has_invariants_in (env : Env.t) ~seen (ty : Types.ty) =
+  let ty = Types.erase_views ty in
+  if List.exists (Types.equal ty) seen then false
+  else
+    let seen = ty :: seen in
+    let has_own =
+      match list_type_clauses env ty with
+      | Some (_, { invariants = _ :: _; _ }) -> true
+      | Some _ | None -> false
+    in
+    has_own
+    ||
+    match Encoding.find_array_shape ty with
+    | Some (element, _) -> has_invariants_in env ~seen element
+    | None -> (
+        match Encoding.find_storage_element ty with
+        | Some element -> has_invariants_in env ~seen element
+        | None -> (
+            match Encoding.find_sequence_type_element ty with
+            | Some element -> has_invariants_in env ~seen element
+            | None -> (
+                match Encoding.find_constructors env ty with
+                | Some shape ->
+                    List.exists
+                      (fun (_, fields) ->
+                        List.exists
+                          (fun (_, field_type) -> has_invariants_in env ~seen field_type)
+                          fields)
+                      shape
+                | None -> (
+                    match ty with
+                    | Types.Named _ when Types.find_builtin ty = None -> (
+                        match Encoding.find_type_interface env ty with
+                        | Some (interface, _) when interface.opaque -> true
+                        | Some _ | None -> false)
+                    | _ -> false))))
+
+let has_invariants env ty = has_invariants_in env ~seen:[] ty
+
+let rec has_deep_validity_in (env : Env.t) ~seen (ty : Types.ty) =
+  let ty = Types.erase_views ty in
+  if Encoding.find_bounds ty <> None || has_invariants env ty then true
+  else if List.exists (Types.equal ty) seen then false
+  else
+    let seen = ty :: seen in
+    match Encoding.find_array_shape ty with
+    | Some (element, _) -> has_deep_validity_in env ~seen element
+    | None -> (
+        match Encoding.find_storage_element ty with
+        | Some element -> has_deep_validity_in env ~seen element
+        | None -> (
+            match Encoding.find_sequence_type_element ty with
+            | Some element -> has_deep_validity_in env ~seen element
+            | None -> (
+                match Encoding.find_constructors env ty with
+                | Some shape ->
+                    List.exists
+                      (fun (_, fields) ->
+                        List.exists
+                          (fun (_, field_type) -> has_deep_validity_in env ~seen field_type)
+                          fields)
+                      shape
+                | None -> false)))
+
+let has_deep_validity env ty = has_deep_validity_in env ~seen:[] ty

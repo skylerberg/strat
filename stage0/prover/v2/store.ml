@@ -85,8 +85,6 @@ let init_costs store sources =
       };
   }
 
-let stop_counting store = { store with costs = empty_costs }
-
 let spend store amount_of =
   if store.costs.spent = [] then store
   else

@@ -1,11 +1,7 @@
 val find_bounds : Types.ty -> (Z.t * Z.t) option
-val is_numeric : Types.ty -> bool
 val find_float_format : Types.ty -> (int * int) option
-val is_bool : Types.ty -> bool
 val make_constructor_symbol : Types.ty -> string option -> Logic.symbol
-val make_selector_symbol : Types.ty -> string option -> string -> Logic.symbol
 val is_standard_equal : Path.t -> bool
-val sequence_path : Path.t
 val make_sequence_type : Types.ty -> Types.ty
 val find_type_interface : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
 
@@ -59,7 +55,6 @@ val replace_part :
   (Types.ty -> Logic.term -> Logic.term) ->
   Logic.term option
 
-val find_sequence_element : Env.t -> Types.substitution -> Types.ty -> Types.ty
 val find_array_shape : Types.ty -> (Types.ty * Logic.term option) option
 val find_storage_element : Types.ty -> Types.ty option
 val find_sequence_type_element : Types.ty -> Types.ty option
@@ -69,3 +64,8 @@ val compute_place_type :
 
 val list_method_type_arguments :
   Types.trait_reference -> self_type:Types.ty -> Types.argument list -> Types.argument list
+
+val make_sequence_length_symbol : Types.ty -> Logic.symbol
+val make_sequence_at_symbol : Types.ty -> Logic.symbol
+val make_rank_term : Types.ty -> Logic.term -> Logic.term
+val make_float_equal : Logic.term -> Logic.term -> Logic.term

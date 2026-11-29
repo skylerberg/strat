@@ -1,7 +1,5 @@
 type decision = Always | In_run of Types.condition | Elsewhere of Types.condition option
 
-val implies : Lookups.t -> current:Path.t -> Types.condition -> Types.condition -> bool
-
 val decide_available :
   Lookups.t ->
   current:Path.t ->

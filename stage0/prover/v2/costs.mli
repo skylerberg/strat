@@ -1,5 +1,4 @@
 val zero : Logic.term
-val credit_symbol : Logic.symbol
 val whole_values : string
 
 type target = Through of Logic.term | Capability of Path.t | Capability_method of Path.t * string

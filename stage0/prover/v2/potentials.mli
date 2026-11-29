@@ -4,9 +4,6 @@ type buffer = {
   model_of : Logic.term -> Logic.term;
 }
 
-val make_held_potential : Types.ty -> Logic.term -> Logic.term
-val make_buffer_slack : Types.ty -> Logic.term -> Logic.term
-val make_sequence_sum : Types.ty -> Logic.term -> Logic.term -> Logic.term
 val find_buffer : Theory.t -> Types.ty -> buffer option
 val find_declared_element : Types.ty -> erased:Types.ty -> Types.ty
 val has_declared_potential : Env.t -> Types.ty -> bool

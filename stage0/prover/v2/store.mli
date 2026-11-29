@@ -48,9 +48,7 @@ and t = {
 }
 
 val empty : t
-val empty_costs : cost_state
 val init_costs : t -> (Costs.counter * Types.condition) list -> t
-val stop_counting : t -> t
 val spend : t -> (Costs.counter -> Logic.term) -> t
 val lookup_spent : t -> Costs.counter -> Logic.term
 val set_spent : t -> (Costs.counter * Logic.term) list -> t

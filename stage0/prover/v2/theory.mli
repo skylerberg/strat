@@ -74,8 +74,6 @@ val make_validity_with_assumptions :
   Logic.term ->
   Logic.term * Logic.term list
 
-val ensure_validity_predicate : t -> Types.ty -> Logic.symbol
-
 val ensure_contract_axiom :
   t -> Callee.definition -> Contracts.contract -> Logic.symbol -> Logic.symbol -> unit
 
@@ -87,7 +85,6 @@ val make_sequence_extensionality : t -> Types.ty -> Logic.term -> Logic.term -> 
 val make_power : t -> Logic.term -> Logic.term -> Logic.term
 val make_log : t -> Logic.term -> Logic.term
 val evaluate_constant : t -> Path.t -> Types.substitution -> Logic.term
-val add_evaluated_constant : t -> Path.t -> unit
 val list_evaluated_constants : t -> Path.t list
 val ensure_assumed_laws : t -> unit
 val assume_laws_for_bound : t -> trait:Types.trait_reference -> for_type:Types.ty -> unit
@@ -126,7 +123,6 @@ val note_lambda_cost :
 val find_lambda_cost : t -> Logic.term -> Language.Metric.t -> Logic.term option
 val find_lambda_captures : t -> Logic.term -> Core.local list option
 val lambda_assumes_recursive_costs : t -> Logic.term -> bool
-val with_limiting : t -> Logic.symbol list -> (unit -> 'a) -> 'a
 
 val apply_function_or_limited :
   t ->
@@ -137,7 +133,6 @@ val apply_function_or_limited :
   Logic.symbol * bool
 
 val set_induction_bound : t -> Logic.term option -> unit
-val induction_bound : t -> Logic.term option
 
 val find_law_induction_premise :
   t ->
