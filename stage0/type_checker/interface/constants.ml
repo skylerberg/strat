@@ -85,7 +85,7 @@ let stop_at_operator = function
   | Text _ | Constructed _ -> Calls_function
   | Integer _ | Boolean _ -> Unevaluated
 
-type scope = { lookups : Lookups.t; visiting : Path.t list; resolved : Resolve.resolved }
+type scope = { lookups : Lookups.elaboration; visiting : Path.t list; resolved : Resolve.resolved }
 
 let rec evaluate scope ~integer (expression : Syntax.expression) : outcome =
   match expression.kind with
@@ -244,7 +244,7 @@ and construct scope type_ variant (arguments : Syntax.argument list) =
       in
       build 0 [] declared
 
-and find_constructor_fields (lookups : Lookups.t) type_ variant =
+and find_constructor_fields (lookups : Lookups.elaboration) type_ variant =
   match Resolve.Names.find_definition lookups.names type_ with
   | Some (key, { kind = Type_definition { body; _ }; _ }) -> (
       let list_declared (fields : Syntax.field list) =
@@ -286,7 +286,7 @@ let evaluate_expression lookups resolved ~integer expression =
 
 let evaluate_constant lookups path = evaluate_path lookups ~visiting:[] path
 
-let is_uint64 (lookups : Lookups.t) path =
+let is_uint64 (lookups : Lookups.elaboration) path =
   match Resolve.Names.find_definition lookups.names path with
   | Some (key, { kind = Constant { type_ = { kind = Path_type written; _ }; _ }; _ }) ->
       (lookups.read_resolved Interface key).names.(written.path.last.id)
@@ -295,7 +295,7 @@ let is_uint64 (lookups : Lookups.t) path =
 
 type count = Count of Z.t | Invalid_count of Catalog.Typing.count_error | Unevaluated_count
 
-let evaluate_count (lookups : Lookups.t) path =
+let evaluate_count (lookups : Lookups.elaboration) path =
   if not (is_uint64 lookups path) then Invalid_count Not_uint64
   else
     match lookups.find_constant_value path with

@@ -116,7 +116,7 @@ and check_named_type state (value : Syntax.expression) path type_arguments =
       match check_written_arguments state items with
       | Error error -> error
       | Ok arguments -> (
-          match Resolve.Names.find_generics state.lookups.interface.names path with
+          match Resolve.Names.find_generics state.lookups.names path with
           | Some expected when List.length expected <> List.length arguments ->
               State.make_error_type state
                 (Type_arity
@@ -159,7 +159,7 @@ and check_type_argument state (value : Syntax.expression) : Types.argument =
   | Integer value, _ -> Types.Value (Known value)
   | _, Some { target = Value_parameter parameter; _ } -> Types.Value (Value_parameter parameter)
   | _, Some { target = Definition (Constant, path); _ } -> (
-      match Interface.Constants.evaluate_count state.lookups.interface path with
+      match Interface.Constants.evaluate_count state.lookups.elaboration path with
       | Count value -> Types.Value (Known value)
       | Invalid_count error ->
           Types.Value

@@ -125,7 +125,7 @@ let find_real_implementation (lookups : Lookups.t) capability =
   match
     List.filter
       (function Path.Impl { module_; _ } -> Well_known.is_system_module module_ | _ -> false)
-      (lookups.names.list_impls_of_trait Path.standard_package capability)
+      (lookups.list_impls_of_trait Path.standard_package capability)
   with
   | [] -> None
   | [ impl ] -> Some impl
@@ -169,8 +169,9 @@ let read_constant_type lookups path =
   | Some ty -> ty
   | None -> Compiler_bug.raise_bug ~stage:"Interface" "%s is not a constant" (Path.show path)
 
-let find_shadowed_constant (lookups : Lookups.t) module_ ~name ~type_ =
-  match lookups.names.find module_ name with
+let find_shadowed_constant (lookups : Lookups.t) ~(names : Resolve.Names.lookups) module_ ~name
+    ~type_ =
+  match names.find module_ name with
   | Some ({ kind = Constant; _ } : Resolve.Names.entry) -> (
       let path : Path.t = Top { module_; name } in
       match find_constant_type lookups path with

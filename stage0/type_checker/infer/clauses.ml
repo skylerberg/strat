@@ -26,7 +26,7 @@ let check_resource state (resource : Syntax.resource) =
         match method_ with
         | Some method_
           when Option.is_none
-                 (state.lookups.interface.names.find_key
+                 (state.lookups.names.find_key
                     (Path.make_capability_method capability method_.text)) ->
             State.report state
               (No_method

@@ -410,7 +410,7 @@ and list_implemented_trait_lookups ?checks_conditions (state : State.state) self
             Some (Resolve.Names.map_visible (fun _ -> reference) lookup)
           else None
       | Absent -> None)
-    (Resolve.Names.list_declaring_trait_lookups state.lookups.interface.names
+    (Resolve.Names.list_declaring_trait_lookups state.lookups.names
        ~visible_packages:(Lazy.force state.visible_packages)
        ~from:state.key.module_ name)
 

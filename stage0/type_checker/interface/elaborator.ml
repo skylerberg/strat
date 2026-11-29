@@ -3,7 +3,7 @@ module Parameter_table = Hashtbl.Make (Structural_key.Make (struct
 end))
 
 type t = {
-  lookups : Lookups.t;
+  lookups : Lookups.elaboration;
   resolved : Resolve.resolved;
   bounds : Types.trait_reference list Parameter_table.t;
   known_bounds : Properties.Bounds.t;
@@ -64,7 +64,7 @@ let list_bounds context parameter =
 
 let list_known_bounds context =
   Properties.Bounds.append context.known_bounds
-    (Properties.Bounds.close context.lookups (fun parameter ->
+    (Properties.Bounds.close context.lookups.interface (fun parameter ->
          List.filter_map
            (fun (bound : Types.bound_condition) ->
              match bound.subject with
@@ -108,7 +108,7 @@ let empty_scope : Environment.declared_bounds Environment.scope =
     broken_parameters = [];
   }
 
-let list_trait_closure (lookups : Lookups.t) path =
+let list_trait_closure (lookups : Lookups.elaboration) path =
   let closure = ref [] in
   let rec visit path =
     if not (List.exists (Path.equal path) !closure) then begin
@@ -823,7 +823,7 @@ let list_cost_operands context (bound : Syntax.expression) =
   visit bound;
   List.rev !operands
 
-let find_trait_parts (lookups : Lookups.t) trait =
+let find_trait_parts (lookups : Lookups.elaboration) trait =
   match Option.bind (lookups.names.find_key trait) lookups.find_header with
   | Some { container = Trait_parts { trait_generics; requires; associated_types; _ }; _ } ->
       Some (trait_generics, requires, associated_types)
@@ -849,7 +849,7 @@ let list_requirements_first lookups (requires : Path.t list) =
   in
   List.concat_map visit requires
 
-let restates_required_method (lookups : Lookups.t) trait name receiver =
+let restates_required_method (lookups : Lookups.elaboration) trait name receiver =
   List.exists
     (fun required ->
       List.exists
@@ -1318,7 +1318,7 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
             context ))
   | _ -> (Ok Capability_parts, context)
 
-let has_broken_elaborated_member (lookups : Lookups.t) (key : Resolve.Names.key)
+let has_broken_elaborated_member (lookups : Lookups.elaboration) (key : Resolve.Names.key)
     (definition : Syntax.definition) =
   let has_broken_member is_elaborated members =
     List.exists Fun.id
@@ -1345,7 +1345,7 @@ let has_broken_elaborated_member (lookups : Lookups.t) (key : Resolve.Names.key)
   | Theorem _ | Law_proof _ | Definition_error _ ->
       false
 
-let elaborate_header (lookups : Lookups.t) (key : Resolve.Names.key) =
+let elaborate_header (lookups : Lookups.elaboration) (key : Resolve.Names.key) =
   let resolved = lookups.read_resolved Interface key in
   let definition = lookups.names.read_definition key in
   if
@@ -1374,7 +1374,7 @@ let make_elaborated_interface context interface : Environment.elaborated_interfa
     scope = close_scope context.lookups (make_scope context);
   }
 
-let list_methods (lookups : Lookups.t) key =
+let list_methods (lookups : Lookups.elaboration) key =
   List.filter_map
     (fun (member : Resolve.Names.key) ->
       match (member.path, lookups.names.read_definition member) with
@@ -1385,7 +1385,8 @@ let list_methods (lookups : Lookups.t) key =
       | _ -> None)
     (lookups.names.list_contained key)
 
-let split_restated_methods (lookups : Lookups.t) (requires : Types.trait_reference list) members =
+let split_restated_methods (lookups : Lookups.elaboration) (requires : Types.trait_reference list)
+    members =
   let inherited =
     List.concat_map
       (fun trait ->
@@ -1412,7 +1413,7 @@ let split_restated_methods (lookups : Lookups.t) (requires : Types.trait_referen
       | None -> Either.Left method_)
     members
 
-let list_supertraits (lookups : Lookups.t) (key : Resolve.Names.key) trait_generics =
+let list_supertraits (lookups : Lookups.elaboration) (key : Resolve.Names.key) trait_generics =
   match
     Properties.list_bound_closure_over
       ~find_requirements:(fun trait ->
@@ -1484,7 +1485,7 @@ let make_container_interface lookups (key : Resolve.Names.key) (header : Environ
     scope = close_scope lookups header.container_scope;
   }
 
-let elaborate_member (lookups : Lookups.t) ~path resolved (definition : Syntax.definition)
+let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition : Syntax.definition)
     (header : Environment.header) =
   let context = create_declared lookups resolved header.container_scope in
   match definition.kind with
@@ -1501,7 +1502,7 @@ let elaborate_member (lookups : Lookups.t) ~path resolved (definition : Syntax.d
               ~owner:path ~head:[] ~self_type:header.container_scope.self_type signature))
   | _ -> make_elaborated_interface context (Error_interface Catalog.reported_elsewhere)
 
-let elaborate_definition (lookups : Lookups.t) (key : Resolve.Names.key) =
+let elaborate_definition (lookups : Lookups.elaboration) (key : Resolve.Names.key) =
   let resolved = lookups.read_resolved Interface key in
   let definition = lookups.names.read_definition key in
   let path = key.path in

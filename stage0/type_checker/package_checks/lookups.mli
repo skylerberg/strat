@@ -1,5 +1,6 @@
 type t = {
   interface : Interface.Lookups.t;
+  names : Resolve.Names.lookups;
   list_tests : Path.package -> string -> Resolve.Names.key list;
   list_instantiations : Resolve.Names.key -> (Resolve.Names.key * bool) list;
   list_users : Path.t -> Resolve.Names.declaration Seq.t;

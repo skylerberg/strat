@@ -96,21 +96,21 @@ let translate_derived_default (lookups : Lookups.t) (key : Resolve.Names.key)
   else []
 
 let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
-  let declaration = lookups.interface.names.read_declaration key
+  let interface = lookups.interface.read_interface key
   and source = Contracts.read_source_at_key lookups key in
   try
-    match
-      (declaration.kind, lazy (Translate.find_circular_proof lookups source ~path:key.path))
-    with
-    | (Function | Method | Test), _ when Mir.find_code (lookups.mir.read_body_part key) = None -> (
+    match (interface, lazy (Translate.find_circular_proof lookups source ~path:key.path)) with
+    | (Function_interface _ | Test_interface _), _
+      when Mir.find_code (lookups.mir.read_body_part key) = None -> (
         match Mir.read_defaults lookups.mir key.path with
         | Some { form = _ :: _; _ } ->
             Obligations (Translate.translate_defaults lookups source ~path:key.path)
         | Some { form = []; _ } | None -> Not_proven_here)
-    | (Trait | Capability), _ -> Not_proven_here
+    | Trait_interface _, _ -> Not_proven_here
     | _, (lazy (Some circular)) -> Obligations circular
-    | Theorem, _ -> Obligations (Translate.translate_function lookups source ~path:key.path)
-    | (Function | Method | Test), _ -> (
+    | Theorem_interface _, _ ->
+        Obligations (Translate.translate_function lookups source ~path:key.path)
+    | (Function_interface _ | Test_interface _), _ -> (
         let prove_with substitution =
           Translate.translate_function ~substitution lookups source ~path:key.path
         in
@@ -134,13 +134,13 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
                 instances
             in
             Obligations (Translate.merge_outcomes (outcomes @ [ defaults ])))
-    | (Constant | Member_constant), _ ->
+    | Constant_interface _, _ ->
         Obligations (Translate.translate_constant lookups source ~path:key.path)
-    | Impl, _ ->
+    | Impl_interface _, _ ->
         let outcomes = translate_impl lookups key source in
         Obligations (Translate.merge_outcomes outcomes)
-    | Law_proof, _ -> Not_proven_here
-    | Type, _ -> (
+    | (Law_proof_interface _ | Error_interface _), _ -> Not_proven_here
+    | Type_interface _, _ -> (
         let has_defaults () =
           match Mir.read_defaults lookups.mir key.path with
           | Some { form = _ :: _; _ } -> true

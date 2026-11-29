@@ -134,7 +134,7 @@ let list_trait_paths (trait : Types.trait_reference) =
 let find_visibility (state : Checking.state) (path : Path.t) =
   match path with
   | Top { module_; name } -> (
-      match state.lookups.names.find module_ name with
+      match state.elaboration.names.find module_ name with
       | Some entry -> Some entry.visibility
       | None -> None)
   | _ -> None
@@ -156,7 +156,7 @@ let check_method_location (state : Checking.state) (head : Syntax.type_head) =
   in
   match owner with
   | Some (Top { module_ = owner_module; name } as owner) -> (
-      match state.lookups.names.find owner_module name with
+      match state.elaboration.names.find owner_module name with
       | Some { kind = Type; visibility; _ } ->
           if owner_module.package <> state.key.module_.package then
             Checking.report state
@@ -367,9 +367,10 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
 
 let check_trait_cycle (state : Checking.state) (requires : Syntax.path_type list) =
   let is_required_by required =
-    List.exists (Path.equal state.key.path) (Elaborator.list_trait_closure state.lookups required)
+    List.exists (Path.equal state.key.path)
+      (Elaborator.list_trait_closure state.elaboration required)
   in
-  match state.lookups.find_trait_header state.key.path with
+  match state.elaboration.find_trait_header state.key.path with
   | Some header when List.exists is_required_by header.required -> (
       match requires with
       | first :: _ -> Checking.report state (Trait_cycle { at = Written first.id })
@@ -560,18 +561,19 @@ let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)
 
 let check (state : Checking.state) =
   let lookups = state.lookups in
+  let elaboration = state.elaboration in
   let definition = state.definition in
-  let visibility = (lookups.names.read_declaration state.key).visibility in
-  let is_broken part = Resolve.Names.is_broken lookups.names state.key part in
+  let visibility = (elaboration.names.read_declaration state.key).visibility in
+  let is_broken part = Resolve.Names.is_broken elaboration.names state.key part in
   check_bounds state;
-  let resolved = lookups.read_resolved Interface state.key in
+  let resolved = elaboration.read_resolved Interface state.key in
   if not (is_broken Header) then
-    match (lookups.names.find_container state.key, definition.kind, state.elaborated.interface) with
+    match (lookups.find_container state.key, definition.kind, state.elaborated.interface) with
     | ( Some container,
         (Function { signature; _ } | Method_declaration signature),
         Function_interface written ) -> (
         let name = Resolve.Names.extract_signature_name signature in
-        match (lookups.names.read_definition container, lookups.read_interface container) with
+        match (elaboration.names.read_definition container, lookups.read_interface container) with
         | { kind = Trait _; _ }, Trait_interface trait ->
             let has_body = match definition.kind with Function _ -> true | _ -> false in
             let is_restated =
@@ -603,14 +605,14 @@ let check (state : Checking.state) =
         in
         check_private_in_public state ~visibility (list_signature_paths elaborated) span
     | None, Law_proof { law; type_; _ }, Law_proof_interface { generics; trait; for_type; _ } -> (
-        (match lookups.find_trait_header trait.trait with
+        (match elaboration.find_trait_header trait.trait with
         | Some header when not (List.mem law.text header.laws) ->
             Checking.report state (Unknown_law { at = Written law.id; trait; law = law.text })
         | _ -> ());
         let arity_matches =
           match for_type with
           | Types.Named { path; _ } -> (
-              match Resolve.Names.find_generics lookups.names path with
+              match Resolve.Names.find_generics elaboration.names path with
               | Some expected -> List.length expected = List.length generics
               | None -> true)
           | _ -> true
@@ -661,13 +663,14 @@ let check (state : Checking.state) =
         check_real_implementations state resolved ~recipient:Catalog.Typing.Test uses
     | None, _, _ -> ()
 
-let list_diagnostics (lookups : Lookups.t) key =
+let list_diagnostics (elaboration : Lookups.elaboration) key =
   let state =
     {
-      Checking.lookups;
+      Checking.lookups = elaboration.interface;
+      elaboration;
       key;
-      definition = lookups.names.read_definition key;
-      elaborated = lookups.read_elaborated_interface key;
+      definition = elaboration.names.read_definition key;
+      elaborated = elaboration.read_elaborated_interface key;
       diagnostics = ref [];
     }
   in

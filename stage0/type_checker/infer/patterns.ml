@@ -103,7 +103,7 @@ and evaluate_pattern_constant context (value : Core.pattern_constant) : space =
         ~default:(Constructed (Opaque_constant path, []))
 
 and evaluate_named_constant context path : space option =
-  match context.lookups.interface.find_constant_value path with
+  match context.lookups.find_constant_value path with
   | Known value -> Some (build_value_space value)
   | Calls_function | Depends_on_itself | Unevaluated -> None
 
@@ -372,8 +372,8 @@ let list_shadowings context (patterns : Core.pattern list) =
       | (first : Core.pattern) :: _ as named ->
           Option.map
             (fun constant -> { name; constant; bindings = named })
-            (Interface.Definition.find_shadowed_constant context.lookups.interface context.module_
-               ~name ~type_:first.type_)
+            (Interface.Definition.find_shadowed_constant context.lookups.interface
+               ~names:context.lookups.names context.module_ ~name ~type_:first.type_)
       | [] -> None)
     names
 
@@ -415,7 +415,7 @@ let witness_limit = 8
 
 let rec names_unevaluated_constant context (written : Core.pattern) =
   let is_unevaluated path =
-    match context.lookups.interface.find_constant_value path with
+    match context.lookups.find_constant_value path with
     | Unevaluated | Depends_on_itself -> true
     | Known _ | Calls_function -> false
   in

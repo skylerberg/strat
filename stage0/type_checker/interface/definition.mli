@@ -27,7 +27,12 @@ val find_constant_type : Lookups.t -> Path.t -> Types.ty option
 val read_constant_type : Lookups.t -> Path.t -> Types.ty
 
 val find_shadowed_constant :
-  Lookups.t -> Path.module_ -> name:string -> type_:Types.ty -> Path.t option
+  Lookups.t ->
+  names:Resolve.Names.lookups ->
+  Path.module_ ->
+  name:string ->
+  type_:Types.ty ->
+  Path.t option
 
 val is_external_test : Lookups.t -> Path.t -> bool
 val find_real_implementation : Lookups.t -> Path.t -> Path.t option

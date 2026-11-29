@@ -4,7 +4,9 @@ module Lookups = Lookups
 module Elaborator : sig
   type t = Elaborator.t
 
-  val create : Lookups.t -> Resolve.resolved -> Environment.known_bounds Environment.scope -> t
+  val create :
+    Lookups.elaboration -> Resolve.resolved -> Environment.known_bounds Environment.scope -> t
+
   val list_known_bounds : t -> Properties.Bounds.t
   val find_self_type : t -> Types.ty option
   val list_diagnostics : t -> Catalog.diagnostic list
@@ -43,9 +45,10 @@ module Elaborator : sig
   val list_cost_operands : t -> Syntax.expression -> cost_operand list
 
   val elaborate_header :
-    Lookups.t -> Resolve.Names.key -> (Environment.header, Catalog.diagnostic list) result
+    Lookups.elaboration -> Resolve.Names.key -> (Environment.header, Catalog.diagnostic list) result
 
-  val elaborate_definition : Lookups.t -> Resolve.Names.key -> Environment.elaborated_interface
+  val elaborate_definition :
+    Lookups.elaboration -> Resolve.Names.key -> Environment.elaborated_interface
 end
 
 module Constants = Constants

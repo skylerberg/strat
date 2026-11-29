@@ -39,7 +39,7 @@ let check lookups (key : Resolve.Names.key) ~checks_body =
 
 let check_contract (lookups : Lookups.t) key =
   check lookups key
-    ~checks_body:(Resolve.Names.is_constant (lookups.interface.names.read_declaration key).kind)
+    ~checks_body:(Resolve.Names.is_constant (lookups.names.read_declaration key).kind)
 
 let check_body (lookups : Lookups.t) key =
   ignore (lookups.read_contract key);

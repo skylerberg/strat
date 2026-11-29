@@ -1,11 +1,11 @@
 let lookup_member (state : State.state) member =
-  Resolve.Names.lookup_member state.lookups.interface.names ~from:state.key.module_ member
+  Resolve.Names.lookup_member state.lookups.names ~from:state.key.module_ member
 
 let lookup_method state owner name receiver : Path.t Resolve.Names.lookup =
   lookup_member state (Method { owner; name; receiver })
 
 let list_member_lookups (state : State.state) owner name =
-  Resolve.Names.list_member_lookups state.lookups.interface.names ~from:state.key.module_ owner name
+  Resolve.Names.list_member_lookups state.lookups.names ~from:state.key.module_ owner name
 
 let list_methods owner name : Path.t list =
   List.map

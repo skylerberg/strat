@@ -1,12 +1,3 @@
-let find_written_entries (definition : Syntax.definition) =
-  match definition.kind with
-  | Function { signature; _ } | Method_declaration signature ->
-      List.find_map
-        (fun (clause : Syntax.clause) ->
-          match clause.kind with Modifies entries -> Some entries | _ -> None)
-        signature.clauses
-  | _ -> None
-
 let has_todo (tree : Mir.t) =
   let has_todo = ref false in
   Mir.iter_code
@@ -16,9 +7,9 @@ let has_todo (tree : Mir.t) =
   !has_todo
 
 let is_trait_method (interface : Interface.Lookups.t) key =
-  match interface.names.find_container key with
-  | Some container -> (
-      match (interface.names.read_definition container).kind with Trait _ -> true | _ -> false)
+  match interface.find_container key with
+  | Some container ->
+      Option.is_some (Interface.Definition.find_trait_interface interface container.path)
   | None -> false
 
 let check_body (context : Context.context) ~package ~function_ ~(modifies : Types.modified list)
@@ -105,8 +96,8 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
               | Some (entries, read_written_part) -> (
                   let ranges =
                     List.map
-                      (fun (entry : Syntax.expression) ->
-                        { Catalog.covering = [ Core.Written entry.id ] })
+                      (fun (entry : Lookups.written_modifies_entry) ->
+                        { Catalog.covering = [ entry.origin ] })
                       entries
                   in
                   let contained =
@@ -118,16 +109,16 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
                       (List.mapi (fun index entry -> (index, entry)) entries)
                   in
                   ( Option.map
-                      (fun (last : Syntax.expression) -> Core.Written last.id)
+                      (fun (last : Lookups.written_modifies_entry) -> last.origin)
                       (List.nth_opt entries (List.length entries - 1)),
                     (match contained with
-                    | (index, _) :: _ -> Some (Core.Written (List.nth entries index).id)
+                    | (index, _) :: _ -> Some (List.nth entries index).origin
                     | [] -> None),
                     match contained with
                     | _ :: rest ->
                         List.map
-                          (fun (index, (entry : Syntax.expression)) ->
-                            (Core.Written entry.id, Catalog.read_entry_siblings ranges index))
+                          (fun (index, (entry : Lookups.written_modifies_entry)) ->
+                            (entry.origin, Catalog.read_entry_siblings ranges index))
                           rest
                     | [] -> [] ))
               | None -> (None, None, [])
@@ -175,8 +166,8 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
                       Named_part_changed
                         (Catalog.read_entry_siblings
                            (List.map
-                              (fun (entry : Syntax.expression) ->
-                                { Catalog.covering = [ Core.Written entry.id ] })
+                              (fun (entry : Lookups.written_modifies_entry) ->
+                                { Catalog.covering = [ entry.origin ] })
                               entries)
                            index)
                     else if
@@ -190,7 +181,7 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
                     Catalog.Usage
                       (Unmodified_part
                          {
-                           entry = Written (List.nth entries index).id;
+                           entry = (List.nth entries index).origin;
                            function_;
                            parameter = root;
                            part = written;
@@ -215,22 +206,16 @@ let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
   let package = Path.locate_package key.path in
   Option.iter
     (fun (signature : Types.signature) ->
-      let read_written_part (entry : Syntax.expression) =
-        Option.bind (Interface.Elaborator.split_part entry) (fun (root, names, is_elements) ->
+      let read_written_part (entry : Lookups.written_modifies_entry) =
+        Option.bind entry.part (fun { root; field_path; is_elements } ->
             Option.map
-              (fun position ->
-                ( {
-                    Types.position;
-                    field_path = List.map (fun (name : Syntax.name) -> name.text) names;
-                    is_elements;
-                  },
-                  root ))
+              (fun position -> ({ Types.position; field_path; is_elements }, root))
               (Types.find_parameter_position signature root))
       in
       let written_entries =
         Option.map
           (fun entries -> (entries, read_written_part))
-          (find_written_entries (interface.names.read_definition key))
+          (context.lookups.find_written_modifies key)
       in
       check_body context ~package ~function_:(Some key.path) ~modifies:signature.modifies
         ~parameter_type:(fun position -> (Types.read_parameter_at signature position).type_)

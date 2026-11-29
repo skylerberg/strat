@@ -188,16 +188,17 @@ let find_type_declaration (environment : State.environment) (ty : Types.ty) =
       | Some declaration -> declaration
       | None ->
           let declaration =
-            if Resolve.Names.find_kind environment.lookups.interface.names path = Some Type then
-              Option.map
-                (fun (source, _, _) ->
-                  ( source,
-                    lazy
-                      (Option.map
-                         (fun ({ form; _ } : Mir.type_clauses Mir.sourced) -> form)
-                         (Mir.read_type_clauses environment.lookups.mir path)) ))
-                (Contracts.find_source environment.lookups path)
-            else None
+            match environment.lookups.interface.find_interface path with
+            | Some (Type_interface _) ->
+                Option.map
+                  (fun (source, _, _) ->
+                    ( source,
+                      lazy
+                        (Option.map
+                           (fun ({ form; _ } : Mir.type_clauses Mir.sourced) -> form)
+                           (Mir.read_type_clauses environment.lookups.mir path)) ))
+                  (Contracts.find_source environment.lookups path)
+            | _ -> None
           in
           Tables.Path_table.replace type_declarations path declaration;
           declaration)
@@ -219,13 +220,11 @@ let find_invariants (environment : State.environment) (ty : Types.ty) =
 let find_module (environment : State.environment) path =
   Option.map
     (fun (key : Resolve.Names.key) -> key.module_)
-    (environment.lookups.interface.names.find_key path)
+    (environment.lookups.interface.find_key path)
 
 let is_private_to_another_module (environment : State.environment) ~current path =
-  match environment.lookups.interface.names.find_key path with
-  | Some key ->
-      (environment.lookups.interface.names.read_declaration key).visibility = Resolve.Names.Private
-      && Some key.module_ <> current
+  match environment.lookups.interface.find_key path with
+  | Some key -> environment.lookups.is_private key && Some key.module_ <> current
   | None -> false
 
 let names_private_definition (environment : State.environment) ~current (clause : Mir.formula) =

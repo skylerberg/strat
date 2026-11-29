@@ -93,7 +93,7 @@ let make_definition_form text (path : Path.t) =
   | Some (key, core) ->
       Core_lint.check
         (Database.make_interface_lookups (Support.make_database packages))
-        (Support.make_source packages) key core;
+        ~names:(Support.make_names packages) (Support.make_source packages) key core;
       core
   | None -> failwith (Printf.sprintf "`%s` has no core form" (Path.show path))
 
@@ -586,6 +586,7 @@ let () =
       | Some { form; _ } ->
           Core_lint.check
             (Database.make_interface_lookups database)
+            ~names:(Database.make_name_lookups database)
             (Database.make_source_lookups database)
             key form;
           expect_observed

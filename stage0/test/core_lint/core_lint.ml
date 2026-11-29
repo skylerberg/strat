@@ -337,13 +337,13 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
     ~(path : Path.t) ~(key : Resolve.Names.key option) (form : Core.t) =
   let list_bounds =
     let of_key key =
-      Interface.Properties.Bounds.of_known (interface.read_elaborated_interface key).scope.bounds
+      Interface.Properties.Bounds.of_known (Interface.Impls.read_scope interface key).bounds
     in
     match key with
     | Some key ->
         Interface.Properties.Bounds.append (of_key key)
           (Option.fold ~none:Interface.Properties.Bounds.none ~some:of_key
-             (interface.names.find_container key))
+             (interface.find_container key))
     | None -> Interface.Properties.Bounds.none
   in
   let normalize = Interface.Impls.normalize interface ~list_bounds in
@@ -381,7 +381,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
       | Some signature -> of_generics signature.generics
       | None -> [])
     @
-    match Option.bind key interface.names.find_container with
+    match Option.bind key interface.find_container with
     | Some container -> list_declared container.path
     | None -> []
   in
@@ -822,9 +822,9 @@ let index_written_nodes (definition : Syntax.definition) =
   Syntax_walk.visit_definition ~on_statement:visit_statement visit_expression definition;
   nodes
 
-let check_written_origins (interface : Interface.Lookups.t) (key : Resolve.Names.key)
-    (form : Core.t) =
-  let nodes = index_written_nodes (interface.names.read_definition key) in
+let check_written_origins (names : Resolve.Names.lookups) (key : Resolve.Names.key) (form : Core.t)
+    =
+  let nodes = index_written_nodes (names.read_definition key) in
   let fail subject node =
     Harness.fail "%s: %s has the written origin %d, which is not the construct written there"
       (Resolve.Names.show_key key) subject node
@@ -862,9 +862,9 @@ let check_written_origins (interface : Interface.Lookups.t) (key : Resolve.Names
     }
     form.definition
 
-let check interface source_lookups (key : Resolve.Names.key) form =
+let check interface ~names source_lookups (key : Resolve.Names.key) form =
   check_form interface source_lookups ~path:key.path ~key:(Some key) form;
-  check_written_origins interface key form
+  check_written_origins names key form
 
 let check_derived_origins path (form : Core.t) =
   let check subject (origin : Core.origin) =
@@ -896,7 +896,7 @@ let list_provided_methods interface (impl : Types.impl_interface) =
         trait.methods
   | None -> []
 
-let check_derived_impls database interface (type_ : Path.t) =
+let check_derived_impls database interface (names : Resolve.Names.lookups) (type_ : Path.t) =
   let is_todo =
     match Interface.Definition.find_type_interface interface type_ with
     | Some { shape = Todo_type; _ } -> true
@@ -928,20 +928,20 @@ let check_derived_impls database interface (type_ : Path.t) =
         | Derived { type_ = derived; _ } when Path.equal derived type_ -> check_impl count impl
         | _ -> count)
       0
-      (interface.names.list_impls_of_type (Path.locate_package type_) type_)
+      (names.list_impls_of_type (Path.locate_package type_) type_)
 
 let check_file database (file : Path.file) =
   let interface = Database.make_interface_lookups database in
+  let names = Database.make_name_lookups database in
   List.fold_left
     (fun count (declaration : Resolve.Names.declaration) ->
       let key = declaration.key in
       let written =
         match Database.read_checked_body database key with
         | Some checked ->
-            check interface (Database.make_source_lookups database) key checked.form;
+            check interface ~names (Database.make_source_lookups database) key checked.form;
             1
         | None -> 0
       in
-      count + written + check_derived_impls database interface key.path)
-    0
-    (interface.names.list_declarations_in file)
+      count + written + check_derived_impls database interface names key.path)
+    0 (names.list_declarations_in file)

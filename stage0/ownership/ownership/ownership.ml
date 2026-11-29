@@ -6,7 +6,7 @@ type result = {
 }
 
 let implements_capability (lookups : Lookups.t) key =
-  match lookups.interface.names.find_container key with
+  match lookups.interface.find_container key with
   | Some (container : Path.key) -> (
       match Interface.Definition.find_impl_interface lookups.interface container.path with
       | Some impl ->
@@ -15,37 +15,13 @@ let implements_capability (lookups : Lookups.t) key =
       | None -> false)
   | None -> false
 
-let collect_bare_names (definition : Syntax.definition) =
-  let names = Hashtbl.create 16 in
-  let rec visit_expression (value : Syntax.expression) =
-    (match value.kind with
-    | Name name -> Hashtbl.replace names value.id name.text
-    | Self_value -> Hashtbl.replace names value.id "self"
-    | _ -> ());
-    Syntax_walk.visit_expression_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      value
-  and visit_statement statement =
-    Syntax_walk.visit_statement_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      statement
-  in
-  Syntax_walk.visit_definition ~on_statement:visit_statement visit_expression definition;
-  names
-
-let collect_parameter_types (definition : Syntax.definition) =
-  let types = Hashtbl.create 4 in
-  (match definition.kind with
-  | Function { signature; _ } ->
-      List.iter
-        (fun (parameter : Syntax.parameter) ->
-          match parameter.kind with
-          | Named_parameter { name; type_; _ } -> Hashtbl.replace types name.id type_.id
-          | Self_parameter _ | Parameter_error -> ())
-        signature.parameters
-  | _ -> ());
-  types
+let make_table entries =
+  let table = Hashtbl.create (List.length entries) in
+  List.iter (fun (key, value) -> Hashtbl.replace table key value) entries;
+  table
 
 let check_definition (lookups : Lookups.t) (key : Path.key) : result =
-  let elaborated = lookups.interface.read_elaborated_interface key in
+  let interface = lookups.interface.read_interface key in
   let scope = Interface.Impls.read_scope lookups.interface key in
   let context : Context.context =
     {
@@ -53,8 +29,8 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
       package = Path.locate_package key.path;
       list_bounds = Interface.Properties.Bounds.of_known scope.bounds;
       mode_keywords = Hashtbl.create 8;
-      bare_names = lazy (collect_bare_names (lookups.interface.names.read_definition key));
-      parameter_types = lazy (collect_parameter_types (lookups.interface.names.read_definition key));
+      bare_names = lazy (make_table (lookups.list_bare_names key));
+      parameter_types = lazy (make_table (lookups.list_parameter_types key));
       places_without_keyword = Hashtbl.create 8;
       names = Context.Local_table.create 32;
       origins = Context.Local_table.create 32;
@@ -65,7 +41,7 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
       decided_types = Context.Type_table.create 16;
       parameters = [];
       implements_capability = implements_capability lookups key;
-      is_constant = (match elaborated.interface with Constant_interface _ -> true | _ -> false);
+      is_constant = (match interface with Constant_interface _ -> true | _ -> false);
       mutable_locals = [];
       diagnostics = [];
       must_be_disjoint = [];
@@ -89,10 +65,10 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
       List.iter
         (fun (origin, needs) -> Hashtbl.replace context.places_without_keyword origin needs)
         (lookups.list_places_without_keyword key);
-      if not (Interface.Definition.is_specification elaborated.interface) then begin
+      if not (Interface.Definition.is_specification interface) then begin
         check_graph code.graph
           ~returns_to_caller:
-            (match elaborated.interface with
+            (match interface with
             | Function_interface _ | Constant_interface _ -> true
             | _ -> false);
         Modified_parts.check context key code.tree;
