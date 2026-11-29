@@ -52,8 +52,13 @@ let rec check_expression cursor context (value : Syntax.expression) =
   | _ -> check_parts cursor context value
 
 and check_parts cursor context value =
-  Syntax_walk.visit_expression_parts ~on_expression:(check_expression cursor context)
-    ~on_statement:(check_statement cursor context) value
+  Syntax_walk.walk_expression_children
+    {
+      Syntax_walk.ignore_all with
+      expression = check_expression cursor context;
+      statement = check_statement cursor context;
+    }
+    value
 
 and check_loop_exit cursor context (value : Syntax.expression) =
   let word : Syntax_catalog.Parsing.loop_exit =
@@ -71,7 +76,12 @@ and check_block cursor context (body : Syntax.block) =
 
 and check_types ?(parameter = false) cursor context type_ =
   check_placement cursor ~top:parameter type_;
-  Syntax_walk.visit_type_expression (check_expression cursor (enter_specification context)) type_
+  Syntax_walk.walk_type_expression
+    {
+      Syntax_walk.ignore_all with
+      expression = check_expression cursor (enter_specification context);
+    }
+    type_
 
 and check_placement cursor ~top (type_ : Syntax.type_expression) =
   match type_.kind with
@@ -101,9 +111,13 @@ and check_path_placement cursor (path : Syntax.path_type) =
     path.arguments
 
 and check_loop_clauses cursor context clauses =
-  List.iter
-    (Syntax_walk.visit_loop_clause (check_expression cursor (enter_specification context)))
-    clauses
+  let visit =
+    {
+      Syntax_walk.ignore_all with
+      expression = check_expression cursor (enter_specification context);
+    }
+  in
+  List.iter (Syntax_walk.walk_loop_clause visit) clauses
 
 and check_statement cursor context (statement : Syntax.statement) =
   match statement.kind with
@@ -141,8 +155,13 @@ and check_statement cursor context (statement : Syntax.statement) =
   | Expression _ | Assignment _ | Statement_error -> check_statement_parts cursor context statement
 
 and check_statement_parts cursor context (parent : Syntax.statement) =
-  Syntax_walk.visit_statement_parts ~on_expression:(check_expression cursor context)
-    ~on_statement:(check_statement cursor context) parent
+  Syntax_walk.walk_statement_children
+    {
+      Syntax_walk.ignore_all with
+      expression = check_expression cursor context;
+      statement = check_statement cursor context;
+    }
+    parent
 
 let check_parameters ?(lends = false) cursor (parameters : Syntax.parameter list) =
   List.iter
@@ -197,13 +216,14 @@ let check_header_trait cursor ~is_law_proof (trait_ : Syntax.path_type) =
     trait_.arguments;
   check_trait_arguments cursor ~is_law_proof trait_
 
+let make_specification_visitor cursor =
+  { Syntax_walk.ignore_all with expression = check_expression cursor (enter_specification plain) }
+
 let check_clauses cursor clauses =
-  List.iter (Syntax_walk.visit_clause (check_expression cursor (enter_specification plain))) clauses
+  List.iter (Syntax_walk.walk_clause (make_specification_visitor cursor)) clauses
 
 let check_generic_parameters cursor generics =
-  List.iter
-    (Syntax_walk.visit_generic_parameter (check_expression cursor (enter_specification plain)))
-    generics
+  List.iter (Syntax_walk.walk_generic_parameter (make_specification_visitor cursor)) generics
 
 let check_function_name cursor (name : Syntax.definition_name) =
   let name = match name with Plain_name name | Member_name (_, name) -> name in
@@ -212,9 +232,7 @@ let check_function_name cursor (name : Syntax.definition_name) =
 
 let check_signature cursor (signature : Syntax.signature) =
   check_function_name cursor signature.name;
-  Syntax_walk.visit_definition_name
-    (check_expression cursor (enter_specification plain))
-    signature.name;
+  Syntax_walk.walk_definition_name (make_specification_visitor cursor) signature.name;
   check_generic_parameters cursor signature.generics;
   let lends = match signature.result with Some (Lends _) -> true | _ -> false in
   check_parameters ~lends cursor signature.parameters;

@@ -343,15 +343,16 @@ let find_bracket text written occurrence =
       with
       | definition, spans, { base; _ }, Some resolved ->
           let bracket = ref None in
-          Syntax_walk.visit_definition
-            (let rec visit (value : Syntax.expression) =
-               (match value.kind with
-               | Bracket _ when base + spans.(value.id).start = offset ->
-                   bracket := resolved.brackets.(value.id)
-               | _ -> ());
-               Syntax_walk.visit_children visit value
-             in
-             visit)
+          Syntax_walk.walk_definition
+            {
+              Syntax_walk.ignore_all with
+              expression =
+                (fun value ->
+                  match value.kind with
+                  | Bracket _ when base + spans.(value.id).start = offset ->
+                      bracket := resolved.brackets.(value.id)
+                  | _ -> ());
+            }
             definition;
           !bracket
       | _ -> None)

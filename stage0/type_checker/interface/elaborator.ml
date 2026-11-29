@@ -803,24 +803,27 @@ type cost_operand = {
 
 let list_cost_operands context (bound : Syntax.expression) =
   let operands = ref [] in
-  let rec visit (value : Syntax.expression) =
-    (match value.kind with
-    | Call ({ kind = Name cost_function; _ }, arguments) -> (
-        match find_target context cost_function with
-        | Some (Specification_function (Call_cost metric)) ->
-            let callee =
-              match arguments with
-              | [ { value = { kind = Name last; _ }; _ } ] -> Function_parameter last
-              | [ { value = { kind = Member (type_, method_); _ }; _ } ] ->
-                  Bound_method { type_; method_ }
-              | _ -> Not_a_callee
-            in
-            operands := { written = value; cost_function; metric; callee } :: !operands
-        | _ -> ())
-    | _ -> ());
-    Syntax_walk.visit_children visit value
-  in
-  visit bound;
+  Syntax_walk.walk_expression
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun value ->
+          match value.kind with
+          | Call ({ kind = Name cost_function; _ }, arguments) -> (
+              match find_target context cost_function with
+              | Some (Specification_function (Call_cost metric)) ->
+                  let callee =
+                    match arguments with
+                    | [ { value = { kind = Name last; _ }; _ } ] -> Function_parameter last
+                    | [ { value = { kind = Member (type_, method_); _ }; _ } ] ->
+                        Bound_method { type_; method_ }
+                    | _ -> Not_a_callee
+                  in
+                  operands := { written = value; cost_function; metric; callee } :: !operands
+              | _ -> ())
+          | _ -> ());
+    }
+    bound;
   List.rev !operands
 
 let find_trait_parts (lookups : Lookups.elaboration) trait =

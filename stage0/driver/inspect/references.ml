@@ -20,20 +20,23 @@ let list_member_targets (tables : Infer.tables) (definition : Syntax.definition)
   let members = ref [] in
   let add (name : Syntax.name) path = members := (name, path) :: !members in
   let find_at table id = if id < Array.length table then table.(id) else None in
-  let rec visit (expression : Syntax.expression) =
-    (match expression.kind with
-    | Call ({ kind = Member (_, name); _ }, _) -> (
-        match find_at tables.callees expression.id with
-        | Some ((Method _ | Member_constant _) as path) -> add name path
-        | _ -> ())
-    | Member (_, name) -> (
-        match find_at tables.resolutions expression.id with
-        | Some (Global { path = (Method _ | Member_constant _) as path; _ }) -> add name path
-        | _ -> ())
-    | _ -> ());
-    Syntax_walk.visit_children visit expression
-  in
-  Syntax_walk.visit_definition visit definition;
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun expression ->
+          match expression.kind with
+          | Call ({ kind = Member (_, name); _ }, _) -> (
+              match find_at tables.callees expression.id with
+              | Some ((Method _ | Member_constant _) as path) -> add name path
+              | _ -> ())
+          | Member (_, name) -> (
+              match find_at tables.resolutions expression.id with
+              | Some (Global { path = (Method _ | Member_constant _) as path; _ }) -> add name path
+              | _ -> ())
+          | _ -> ());
+    }
+    definition;
   !members
 
 let list_named_members tables definition =
