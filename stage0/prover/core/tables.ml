@@ -11,7 +11,6 @@ type stated =
   | Method_cost_bound of Logic.symbol
   | Laws_of of Types.trait_reference * Types.ty
   | Laws_of_smaller_values of Types.trait_reference * Types.ty
-  | Derived_equality of Logic.term
   | Potential_of of Logic.term
 
 module Symbol_table = Hashtbl.Make (Structural_key.Make (struct

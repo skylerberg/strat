@@ -272,6 +272,12 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
             { Types.trait; trait_arguments = []; associated = [] }))
   in
   let entries = Definition.list_derives_entries resolved clauses in
+  let has_invariants =
+    List.exists
+      (fun (clause : Syntax.type_clause) ->
+        match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
+      clauses
+  in
   List.iteri
     (fun index (_, (written : Syntax.path_type), trait) ->
       let shown = Resolve.Names.cover_path written.path in
@@ -313,6 +319,8 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
            match interface.shape with
            | Sum _ -> Checking.report state (Default_of_sum { at = Written written.id })
            | Record _ | Todo_type | Builtin_type _ -> ());
+        if Well_known.is Deserialize trait && has_invariants then
+          Checking.report state (Deserialize_with_invariant { at = Written written.id });
         if Well_known.is Ordered trait || Well_known.is Hash trait then
           if not (List.exists (Well_known.is Equal) interface.derives) then
             Checking.report state

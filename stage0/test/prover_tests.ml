@@ -311,7 +311,7 @@ let () =
   Harness.test "a law is not proven through a helper that compares a type deriving from its field"
     (fun () ->
       expect_codes Fixtures.Prover.law_proven_through_a_helper_comparing_a_type_that_derives_from_it
-        [ "prover.law"; "prover.circular_proof" ]);
+        [ "prover.law"; "prover.law" ]);
   Harness.test
     "a law and a recursion that reach an impl through an associated type's bound are found"
     (fun () ->
@@ -2514,6 +2514,113 @@ let () =
     (fun () ->
       expect_not_proven Fixtures.Prover.trait_method_lambda_breaking_its_callback_ensures
         "prover.ensures");
+  Harness.test "an impl omitting its trait's callback contract inherits it" (fun () ->
+      let inherited =
+        Support.apply_edit Fixtures.Prover.trait_method_lambda_breaking_its_callback_ensures
+          ( "pick: (fn(limit: UInt64) -> UInt64 ensures result < limit)) -> UInt64 {",
+            "pick: fn(UInt64) -> UInt64) -> UInt64 {" )
+      in
+      let with_requires =
+        Support.apply_edit inherited
+          ("ensures result < limit", "requires limit > 0 ensures result < limit")
+      in
+      expect_proven (Support.apply_edit with_requires ("fn(limit) { limit }", "fn(_) { 0 }"));
+      expect_not_proven inherited "prover.ensures");
+  Harness.test "an impl inherits its trait's callback precondition" (fun () ->
+      let trait_with_requires =
+        "trait Chooses {\n\
+        \  fn choose(self, pick: (fn(limit: UInt64) -> UInt64 requires limit > 0)) -> UInt64\n\
+         }\n\
+         type Picker()\n\
+         impl Chooses for Picker {\n\
+        \  fn choose(self, pick: fn(UInt64) -> UInt64) -> UInt64 {\n\
+        \    pick(0)\n\
+        \  }\n\
+         }\n"
+      in
+      expect_not_proven trait_with_requires "prover.requires";
+      expect_proven (Support.apply_edit trait_with_requires ("pick(0)", "pick(1)")));
+  Harness.test "an impl cannot strengthen its trait's callback postcondition" (fun () ->
+      let strengthened =
+        Support.apply_edit Fixtures.Prover.impl_stating_another_callback_contract
+          ("ensures result < limit", "requires limit > 0 ensures result < limit")
+      in
+      let strengthened =
+        Support.apply_edit strengthened
+          ("ensures result == 0", "requires limit > 0 ensures result == 0")
+      in
+      expect_not_proven strengthened "prover.ensures"
+        ~says:"`result == 0` for `pick` may not follow from the trait's callback postcondition");
+  Harness.test "an impl's callback contract must be equivalent to its trait's across modules"
+    (fun () ->
+      let others =
+        [ ("app.choosing", Fixtures.Prover.trait_whose_callback_ensures_its_own_predicate) ]
+      in
+      expect_codes ~others Fixtures.Prover.impl_restating_a_callback_contract_with_another_predicate
+        [ "prover.ensures"; "prover.ensures" ];
+      Support.expect_no_diagnostics ~check
+        (others
+        @ [
+            ( "app.main",
+              Support.apply_edit
+                Fixtures.Prover.impl_restating_a_callback_contract_with_another_predicate
+                ("ensures is_small(result)", "ensures choosing.is_small(result)") );
+          ]);
+      let specified_choosing =
+        Support.apply_edit Fixtures.Prover.trait_whose_callback_ensures_its_own_predicate
+          ( "public fn is_small(value: UInt64) -> Bool {",
+            "public fn is_small(value: UInt64) -> Bool\n  ensures result == (value < 10)\n{" )
+      in
+      Support.expect_no_diagnostics ~check
+        [
+          ("app.choosing", specified_choosing);
+          ( "app.main",
+            Support.apply_edit
+              Fixtures.Prover.impl_restating_a_callback_contract_with_another_predicate
+              ("ensures is_small(result)", "ensures result < 10") );
+        ]);
+  Harness.test "an impl's callback precondition must be equivalent to its trait's" (fun () ->
+      let make impl_clause =
+        Printf.sprintf
+          "trait Chooses {\n\
+          \  fn choose(self, count: UInt64, pick: (fn(limit: UInt64) -> UInt64 requires limit > \
+           0)) -> UInt64\n\
+          \    requires count > 10\n\
+           }\n\
+           type Picker()\n\
+           impl Chooses for Picker {\n\
+          \  fn choose(self, count: UInt64, pick: (fn(limit: UInt64) -> UInt64 %s)) -> UInt64 {\n\
+          \    pick(count)\n\
+          \  }\n\
+           }\n"
+          impl_clause
+      in
+      expect_proven (make "requires 0 < limit");
+      expect_not_proven (make "requires limit > 10") "prover.requires"
+        ~says:"`limit > 10` for `pick` may not follow from the trait's callback precondition";
+      expect_not_proven (make "requires limit >= 0") "prover.requires"
+        ~says:
+          "The trait's callback precondition `limit > 0` for `pick` may not follow from the \
+           method's own");
+  Harness.test "an impl cannot add a callback contract when its trait declares none" (fun () ->
+      let make impl_clause =
+        Printf.sprintf
+          "trait Chooses {\n\
+          \  fn choose(self, count: UInt64, pick: fn(UInt64) -> UInt64) -> UInt64\n\
+          \    requires count > 0\n\
+           }\n\
+           type Picker()\n\
+           impl Chooses for Picker {\n\
+          \  fn choose(self, count: UInt64, pick: (fn(limit: UInt64) -> UInt64 %s)) -> UInt64 {\n\
+          \    pick(count)\n\
+          \  }\n\
+           }\n"
+          impl_clause
+      in
+      expect_not_proven (make "ensures result < limit") "prover.ensures"
+        ~says:"`result < limit` for `pick` may not follow from the trait's callback postcondition";
+      expect_not_proven (make "requires limit > 0") "prover.requires"
+        ~says:"`limit > 0` for `pick` may not follow from the trait's callback precondition");
   Harness.test "a caller reads the postcondition of the function it passes from its body" (fun () ->
       expect_proven Fixtures.Prover.halved_through_a_callback_relation);
   Harness.test "a named function passed as a measure in a requires and an invariant proves"
@@ -2650,18 +2757,15 @@ let () =
         "prover.termination");
   Harness.test "a call of a derived method that calls back is recursion through derived code"
     (fun () ->
-      Support.expect_one_diagnostic ~check
-        ~says:
-          "This call to `Holder.default` reaches back here through code that its `impl` derives. \
-           No measure can be stated for that code, so the recursion cannot be shown to end."
-        Fixtures.Prover.default_calling_a_derived_default_that_calls_it_back "prover.termination");
+      expect_codes Fixtures.Prover.default_calling_a_derived_default_that_calls_it_back
+        [ "prover.termination"; "prover.termination" ]);
   Harness.test "an equal that compares its receiver with the operator is recursion" (fun () ->
       expect_one_termination_failure ~says:"give the function a `decreases` clause"
         Fixtures.Prover.equal_comparing_its_receiver_with_the_operator);
   Harness.test "an equal that compares its receiver in a derived wrapper assumes its own laws"
     (fun () ->
       expect_codes Fixtures.Prover.equal_comparing_its_receiver_through_a_derived_wrapper
-        (laws_of_equal @ [ "prover.circular_proof" ]));
+        (laws_of_equal @ [ "prover.termination" ] @ laws_of_equal @ [ "prover.termination" ]));
   Harness.test "an equal that compares lists of its own type passes its impl to the list's equal"
     (fun () ->
       expect_codes Fixtures.Prover.tree_equal_comparing_its_lists_of_children laws_of_equal);
@@ -4637,4 +4741,15 @@ let () =
         \  ensures counter.limit == old(counter.limit)\n\
          {\n\
         \  require_limit_kept(mut counter, bump)\n\
-         }\n")
+         }\n");
+  Harness.test "a 16-variant enum deriving Equal, Hash, and Ordered proves" (fun () ->
+      let variants =
+        List.init 16 (fun index ->
+            if index mod 4 = 0 then
+              Printf.sprintf "  | Payload%d(value: Int64, label: String)" index
+            else Printf.sprintf "  | Tag%d" index)
+      in
+      let source =
+        "type Token =\n" ^ String.concat "\n" variants ^ "\n  derives Equal, Hash, Ordered\n"
+      in
+      expect_proven source)

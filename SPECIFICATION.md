@@ -1531,8 +1531,10 @@ function type, plus the terms `time(visit)`, `allocations(visit)`,
   accept all inputs allowed by `requires` and satisfy `ensures` on them; a
   caller's own function parameter is accepted if its clauses imply the
   callee's. Other function values guarantee nothing.
-- **An `impl` method must repeat its trait method's callback contracts
-  clause for clause.**
+- **An `impl` method keeps its trait method's callback contracts.** A
+  parameter with no callback clauses inherits the trait's; if the `impl`
+  restates them, its `requires` and `ensures` must be equivalent to the
+  trait's under the method's precondition.
 - **`visit.ensures(...)` is a specification-only relation** stating that the
   function passed for parameter `visit` may produce the given result for the
   given inputs (a `mut` input passes its entry value followed by its exit
@@ -2870,29 +2872,20 @@ type Priority =
 | `Ordered` | Variants in declaration order, then fields in declaration order |
 | `Default` | For a record, each field's written default, or its type's `default()` for a field without one. The value must meet the type's invariant |
 | `serialization.Serialize` | A record as its fields by name, in declaration order. A variant with no fields as its name, and a variant with fields as a record of them under its name |
-| `serialization.Deserialize` | The same form, read back. A missing field takes its default if it has one, and a missing field of type `Option` is `None`. A value that breaks an `invariant` clause of its type is an error |
+| `serialization.Deserialize` | The same form, read back. A missing field takes its default if it has one, and a missing field of type `Option` is `None`. Cannot be derived for a type with an `invariant` clause |
 | `Copyable`, `Plain` | Nothing: an opaque type declares that it copies (see [Copying](#copying)) |
 
 - Every field has the trait, and a derived trait's required traits are
   derived too: `Ordered` and `Hash` need a derived `Equal`.
 - A type derives each trait once.
 - A generic type has a derived trait only where its parameters do.
-- A derived implementation satisfies the trait's laws; a hand-written one
-  proves them.
-- A derived `Equal`, `Ordered`, or `Hash` states a cost on each resource:
-  the sum of the method's cost for the type of every field of every
-  variant, plus 1 for `time`. For
-  `type Score(points: Int64, rank: UInt8)`, the derived `compare` states
-  `cost time O(1 + time(Int64.compare) + time(UInt8.compare))` and
-  `cost allocations <= allocations(Int64.compare) + allocations(UInt8.compare)`.
-- A derived `Default` takes no arguments, so its cost is the cost of its
-  body: the `default()` of each field without a written default, and the
-  evaluation of each written default.
-- `serialization.Deserialize` is derived only for a type whose `invariant`
-  clauses can be evaluated at run time: none quantifies over a type, names
-  `identical`, holds a value of a type that exists only in specifications,
-  or calls a function for specifications only. Data then cannot make a value
-  that breaks its type's invariant, which every proof assumes.
+- A derived implementation satisfies the trait's laws and is verified by
+  the prover like a hand-written one.
+- A derived `Equal`, `Ordered`, `Hash`, or `Default` whose body has a
+  static cost bound exposes that cost to callers.
+- `serialization.Deserialize` cannot be derived for a type with an
+  `invariant` clause: write the `impl`, which checks the invariant before
+  constructing the value.
 - Every type has debug output, which needs no derive.
 
 ### Method lookup

@@ -9,16 +9,6 @@ let find_kind (trait : Path.t) =
   else if Well_known.is Deserialize trait then Some Deserialize
   else None
 
-let collapse_spaces text =
-  let is_space = function ' ' | '\t' | '\n' | '\r' -> true | _ -> false in
-  let buffer = Buffer.create (String.length text) in
-  String.iteri
-    (fun index character ->
-      if not (is_space character) then Buffer.add_char buffer character
-      else if index = 0 || not (is_space text.[index - 1]) then Buffer.add_char buffer ' ')
-    text;
-  Buffer.contents buffer
-
 type builder = { mutable spans : Source.Definition_span.t list; mutable count : int }
 
 let make_builder () = { spans = []; count = 0 }
@@ -237,12 +227,6 @@ let extract_shape ~is_tuple (body : Syntax.type_body) =
       in
       match collect [] variants with Some variants -> Sum variants | None -> No_body)
 
-let all_fields_of_shape = function
-  | Record { fields; _ } -> fields
-  | Sum variants ->
-      List.concat_map (fun variant -> Option.value variant.fields ~default:[]) variants
-  | No_body -> []
-
 let variant_pattern writer ~prefix (variant : variant_info) : Syntax.pattern =
   pattern writer
     (Variant
@@ -274,36 +258,70 @@ let bound_variant_places writer ~prefix (variant : variant_info) =
     (fun index (field : field_info) -> (field, local writer (Printf.sprintf "%s%d" prefix index)))
     (Option.value variant.fields ~default:[])
 
-let make_cost_clauses writer (method_ : Well_known.method_) fields : Syntax.clause list =
-  let { Well_known.owner; name } = Well_known.locate_method method_ in
-  let trait = Well_known.make_path owner in
-  let field_cost metric (field : field_info) =
-    expression writer
-      (Method_cost_of
-         { metric; trait; method_ = name; self_type = clone_type_expression writer field.type_ })
+let is_fieldless (variant : variant_info) =
+  match variant.fields with None | Some [] -> true | Some _ -> false
+
+let is_fieldless_sum (variants : variant_info list) = List.for_all is_fieldless variants
+
+let build_tag_expression writer scrutinee (variants : variant_info list) =
+  match_on writer scrutinee
+    (List.mapi
+       (fun index variant ->
+         arm writer
+           [ any_variant_pattern writer variant ]
+           (expression writer (Integer (Z.of_int index))))
+       variants)
+
+let build_pair_variant_arm writer ~combine ~mismatch (variant : variant_info) =
+  let mine = bound_variant_places writer ~prefix:"__derived_mine_" variant in
+  let theirs = bound_variant_places writer ~prefix:"__derived_theirs_" variant in
+  let pairs = List.map2 (fun (field, left) (_, right) -> (field, left, right)) mine theirs in
+  arm writer
+    [ variant_pattern writer ~prefix:"__derived_mine_" variant ]
+    (match_on writer (local writer "other")
+       (arm writer [ variant_pattern writer ~prefix:"__derived_theirs_" variant ] (combine pairs)
+       ::
+       (match mismatch with
+       | Some make_fallback -> [ arm writer [ pattern writer Wildcard ] (make_fallback ()) ]
+       | None -> [])))
+
+let build_same_tag_match writer variants ~combine ~make_fieldless ~make_mismatch =
+  let payload_arms =
+    List.filter_map
+      (fun variant ->
+        if is_fieldless variant then None
+        else Some (build_pair_variant_arm writer ~combine ~mismatch:(Some make_mismatch) variant))
+      variants
   in
-  let sum_costs metric ~start =
-    List.fold_left
-      (fun total field ->
-        binary writer (Operation (Arithmetic Add)) total (field_cost metric field))
-      (expression writer (Integer start))
-      fields
+  let wildcard =
+    if List.exists is_fieldless variants then
+      [ arm writer [ pattern writer Wildcard ] (make_fieldless ()) ]
+    else []
   in
-  let make_clause metric bound : Syntax.clause =
-    {
-      kind = Cost { amortized = false; resource = Metric metric; bound };
-      condition = None;
-      id = id writer;
-    }
-  in
-  [
-    make_clause Time (Big_o (sum_costs Time ~start:Z.one));
-    make_clause Allocations (At_most (sum_costs Allocations ~start:Z.zero));
-    make_clause Allocated_bytes (At_most (sum_costs Allocated_bytes ~start:Z.zero));
-  ]
+  match_on writer (expression writer Self_value) (payload_arms @ wildcard)
+
+let with_tag_bindings writer variants ~body =
+  let mine_tag = "__derived_mine_tag" and theirs_tag = "__derived_theirs_tag" in
+  expression writer
+    (Block
+       (block writer
+          [
+            let_statement writer ~annotation:(builtin_type writer UInt32) mine_tag
+              (build_tag_expression writer (expression writer Self_value) variants);
+            let_statement writer ~annotation:(builtin_type writer UInt32) theirs_tag
+              (build_tag_expression writer (local writer "other") variants);
+            statement writer (Expression (body (local writer mine_tag) (local writer theirs_tag)));
+          ]))
+
+let record_field_pairs writer fields =
+  List.map
+    (fun field ->
+      ( field,
+        record_field_place writer (expression writer Self_value) field,
+        record_field_place writer (local writer "other") field ))
+    fields
 
 let build_equal_body writer shape =
-  let other () = local writer "other" in
   let compare_pairs pairs =
     match
       List.map
@@ -316,52 +334,28 @@ let build_equal_body writer shape =
   in
   match shape with
   | No_body -> expression writer True
-  | Record { fields; _ } ->
-      let pairs =
-        List.map
-          (fun field ->
-            ( field,
-              record_field_place writer (expression writer Self_value) field,
-              record_field_place writer (other ()) field ))
-          fields
-      in
-      compare_pairs pairs
-  | Sum variants ->
-      let alone = List.length variants = 1 in
+  | Record { fields; _ } -> compare_pairs (record_field_pairs writer fields)
+  | Sum [ variant ] ->
       match_on writer (expression writer Self_value)
-        (List.map
-           (fun (variant : variant_info) ->
-             arm writer
-               [ variant_pattern writer ~prefix:"__derived_mine_" variant ]
-               (match variant.fields with
-               | None | Some [] ->
-                   expression writer
-                     (Is
-                        {
-                          value = other ();
-                          operator_id = id writer;
-                          pattern = any_variant_pattern writer variant;
-                        })
-               | Some _ ->
-                   let mine = bound_variant_places writer ~prefix:"__derived_mine_" variant in
-                   let theirs = bound_variant_places writer ~prefix:"__derived_theirs_" variant in
-                   let pairs =
-                     List.map2 (fun (field, left) (_, right) -> (field, left, right)) mine theirs
-                   in
-                   match_on writer (other ())
-                     (arm writer
-                        [ variant_pattern writer ~prefix:"__derived_theirs_" variant ]
-                        (compare_pairs pairs)
-                     ::
-                     (if alone then []
-                      else [ arm writer [ pattern writer Wildcard ] (expression writer False) ]))))
-           variants)
+        [ build_pair_variant_arm writer ~combine:compare_pairs ~mismatch:None variant ]
+  | Sum variants ->
+      with_tag_bindings writer variants ~body:(fun mine_tag theirs_tag ->
+          if is_fieldless_sum variants then binary writer (Comparison Equal) mine_tag theirs_tag
+          else
+            let same_tag =
+              build_same_tag_match writer variants ~combine:compare_pairs
+                ~make_fieldless:(fun () -> expression writer True)
+                ~make_mismatch:(fun () -> expression writer False)
+            in
+            expression writer
+              (If
+                 {
+                   condition = binary writer (Comparison Not_equal) mine_tag theirs_tag;
+                   then_ = expression_block writer (expression writer False);
+                   else_ = Some (Else (expression_block writer same_tag));
+                 }))
 
 let build_hash_body writer shape =
-  let write_index state index =
-    call writer (member writer state "write")
-      [ argument (expression writer (Integer (Z.of_int index))) ]
-  in
   let fold_fields start places =
     List.fold_left
       (fun state (_, place) ->
@@ -378,113 +372,103 @@ let build_hash_body writer shape =
       in
       fold_fields (local writer "hasher") places
   | Sum variants ->
-      match_on writer (expression writer Self_value)
-        (List.mapi
-           (fun index variant ->
-             arm writer
-               [ variant_pattern writer ~prefix:"__derived_mine_" variant ]
-               (fold_fields
-                  (write_index (local writer "hasher") index)
-                  (bound_variant_places writer ~prefix:"__derived_mine_" variant)))
-           variants)
+      let tag_name = "__derived_mine_tag" and state_name = "__derived_hasher" in
+      let write_tag =
+        call writer
+          (member writer (local writer "hasher") "write")
+          [ argument (local writer tag_name) ]
+      in
+      let tag_statement =
+        let_statement writer ~annotation:(builtin_type writer UInt64) tag_name
+          (build_tag_expression writer (expression writer Self_value) variants)
+      in
+      if is_fieldless_sum variants then
+        expression writer
+          (Block (block writer [ tag_statement; statement writer (Expression write_tag) ]))
+      else
+        let payload_arms =
+          List.filter_map
+            (fun variant ->
+              if is_fieldless variant then None
+              else
+                Some
+                  (arm writer
+                     [ variant_pattern writer ~prefix:"__derived_mine_" variant ]
+                     (fold_fields (local writer state_name)
+                        (bound_variant_places writer ~prefix:"__derived_mine_" variant))))
+            variants
+        in
+        let wildcard =
+          if List.exists is_fieldless variants then
+            [ arm writer [ pattern writer Wildcard ] (local writer state_name) ]
+          else []
+        in
+        let match_payload =
+          match_on writer (expression writer Self_value) (payload_arms @ wildcard)
+        in
+        expression writer
+          (Block
+             (block writer
+                [
+                  tag_statement;
+                  let_statement writer state_name write_tag;
+                  statement writer (Expression match_payload);
+                ]))
 
-let build_compare_body writer shape =
-  let other () = local writer "other" in
+let build_compare_body ?(uses_then = false) writer shape =
   let ordering variant = well_known_variant writer variant in
   let rec compare_pairs = function
     | [] -> ordering Ordering_equal
     | [ (_, left, right) ] ->
         call_trait_method writer Ordered "compare" [ argument left; argument right ]
     | (_, left, right) :: rest ->
-        match_on writer
-          (call_trait_method writer Ordered "compare" [ argument left; argument right ])
-          [
-            arm writer
-              [ pattern writer (Variant { name = upper_name writer "Equal"; fields = None }) ]
-              (compare_pairs rest);
-            arm writer
-              [ pattern writer (Binding (lower_name writer "__derived_order")) ]
-              (local writer "__derived_order");
-          ]
+        let head = call_trait_method writer Ordered "compare" [ argument left; argument right ] in
+        if uses_then then call writer (member writer head "then") [ argument (compare_pairs rest) ]
+        else
+          match_on writer head
+            [
+              arm writer
+                [ pattern writer (Variant { name = upper_name writer "Equal"; fields = None }) ]
+                (compare_pairs rest);
+              arm writer
+                [ pattern writer (Binding (lower_name writer "__derived_order")) ]
+                (local writer "__derived_order");
+            ]
   in
   match shape with
   | No_body -> ordering Ordering_equal
-  | Record { fields; _ } ->
-      let pairs =
-        List.map
-          (fun field ->
-            ( field,
-              record_field_place writer (expression writer Self_value) field,
-              record_field_place writer (other ()) field ))
-          fields
-      in
-      compare_pairs pairs
+  | Record { fields; _ } -> compare_pairs (record_field_pairs writer fields)
   | Sum [ variant ] ->
-      let mine = bound_variant_places writer ~prefix:"__derived_mine_" variant in
-      let theirs = bound_variant_places writer ~prefix:"__derived_theirs_" variant in
-      let pairs = List.map2 (fun (field, left) (_, right) -> (field, left, right)) mine theirs in
       match_on writer (expression writer Self_value)
-        [
-          arm writer
-            [ variant_pattern writer ~prefix:"__derived_mine_" variant ]
-            (match_on writer (other ())
-               [
-                 arm writer
-                   [ variant_pattern writer ~prefix:"__derived_theirs_" variant ]
-                   (compare_pairs pairs);
-               ]);
-        ]
+        [ build_pair_variant_arm writer ~combine:compare_pairs ~mismatch:None variant ]
   | Sum variants ->
-      let tag_name = "__derived_theirs_tag" in
-      let tag_expression =
-        match_on writer (other ())
-          (List.mapi
-             (fun index variant ->
-               arm writer
-                 [ any_variant_pattern writer variant ]
-                 (expression writer (Integer (Z.of_int index))))
-             variants)
-      in
-      let compare_by_tag index =
-        expression writer
-          (If
-             {
-               condition =
-                 binary writer (Comparison Less)
-                   (expression writer (Integer (Z.of_int index)))
-                   (local writer tag_name);
-               then_ = expression_block writer (ordering Ordering_less);
-               else_ = Some (Else (expression_block writer (ordering Ordering_greater)));
-             })
-      in
-      let match_self =
-        match_on writer (expression writer Self_value)
-          (List.mapi
-             (fun index variant ->
-               let mine = bound_variant_places writer ~prefix:"__derived_mine_" variant in
-               let theirs = bound_variant_places writer ~prefix:"__derived_theirs_" variant in
-               let pairs =
-                 List.map2 (fun (field, left) (_, right) -> (field, left, right)) mine theirs
-               in
-               arm writer
-                 [ variant_pattern writer ~prefix:"__derived_mine_" variant ]
-                 (match_on writer (other ())
-                    [
-                      arm writer
-                        [ variant_pattern writer ~prefix:"__derived_theirs_" variant ]
-                        (compare_pairs pairs);
-                      arm writer [ pattern writer Wildcard ] (compare_by_tag index);
-                    ]))
-             variants)
-      in
-      expression writer
-        (Block
-           (block writer
-              [
-                let_statement writer ~annotation:(builtin_type writer UInt32) tag_name
-                  tag_expression;
-                statement writer (Expression match_self);
-              ]))
+      with_tag_bindings writer variants ~body:(fun mine_tag theirs_tag ->
+          let same_tag =
+            if is_fieldless_sum variants then ordering Ordering_equal
+            else
+              build_same_tag_match writer variants ~combine:compare_pairs
+                ~make_fieldless:(fun () -> ordering Ordering_equal)
+                ~make_mismatch:(fun () -> ordering Ordering_equal)
+          in
+          expression writer
+            (If
+               {
+                 condition = binary writer (Comparison Less) mine_tag theirs_tag;
+                 then_ = expression_block writer (ordering Ordering_less);
+                 else_ =
+                   Some
+                     (Else_if
+                        (expression writer
+                           (If
+                              {
+                                condition =
+                                  binary writer (Comparison Greater)
+                                    (local writer "__derived_mine_tag")
+                                    (local writer "__derived_theirs_tag");
+                                then_ = expression_block writer (ordering Ordering_greater);
+                                else_ = Some (Else (expression_block writer same_tag));
+                              })));
+               }))
 
 let make_type_constructor writer ~type_path ~(generics : Syntax.generic_parameter list) ?variant ()
     =
@@ -592,7 +576,7 @@ let build_serialize_body writer shape =
                      variants)));
         ]
 
-let build_deserialize_body writer ~type_path ~generics ~source_generic ~invariants shape =
+let build_deserialize_body writer ~type_path ~generics ~source_generic shape =
   let source_mut () = mut_expression writer (local writer "source") in
   let source_type () =
     node writer
@@ -624,38 +608,6 @@ let build_deserialize_body writer ~type_path ~generics ~source_generic ~invarian
            argument (source_mut ());
            argument ~label:(lower_name writer "name") (string_literal writer field.name);
          ])
-  in
-  let invariant_checks built_name =
-    List.mapi
-      (fun index quoted ->
-        let holds =
-          expression writer
-            (Holds_invariant
-               { value = local writer built_name; self_type = self_type writer; index })
-        in
-        let error_call =
-          call writer
-            (member writer (local writer "source") "error")
-            [ argument (string_literal writer ("breaks the invariant `" ^ quoted ^ "`")) ]
-        in
-        let return_error =
-          statement writer
-            (Expression
-               (expression writer
-                  (Return
-                     (Some
-                        (call writer (well_known_variant writer Result_err) [ argument error_call ])))))
-        in
-        statement writer
-          (Expression
-             (expression writer
-                (If
-                   {
-                     condition = expression writer (Prefix (Not, holds));
-                     then_ = block writer [ return_error ];
-                     else_ = None;
-                   }))))
-      invariants
   in
   let build_fields_then_return ~is_tuple ?variant ?(needs_wildcard = false) ~end_method
       (fields : field_info list) =
@@ -801,9 +753,7 @@ let build_deserialize_body writer ~type_path ~generics ~source_generic ~invarian
     in
     block writer
       (read_statements
-      @ [ built_statement; end_statement ]
-      @ invariant_checks built_name
-      @ [ statement writer (Expression ok_expression) ])
+      @ [ built_statement; end_statement; statement writer (Expression ok_expression) ])
   in
   match shape with
   | No_body -> block writer []
@@ -863,9 +813,7 @@ let build_deserialize_body writer ~type_path ~generics ~source_generic ~invarian
                       [ argument (own_expression writer (local writer built_name)) ]
                   in
                   block writer
-                    ([ built_statement; end_statement ]
-                    @ invariant_checks built_name
-                    @ [ statement writer (Expression ok_expression) ])
+                    [ built_statement; end_statement; statement writer (Expression ok_expression) ]
               | Some fields ->
                   build_fields_then_return ~is_tuple:false ~variant:variant.variant_name
                     ~needs_wildcard:(List.length variants > 1)
@@ -892,7 +840,7 @@ let pick_generic_name (generics : Syntax.generic_parameter list) preferred =
   in
   if List.mem preferred used then "Derived" ^ preferred else preferred
 
-let make_method_item ~type_item ~entry_span ~type_path ~generics ~invariants ~shape kind =
+let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let self_parameter ?mode () : Syntax.parameter = node writer (Syntax.Self_parameter mode) in
@@ -900,17 +848,49 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~invariants ~sh
     node writer
       (Syntax.Named_parameter { name = lower_name writer name; mode; type_; default = None })
   in
-  let fields = all_fields_of_shape shape in
+  let make_ensures_identical body_expression : Syntax.clause list =
+    if shape = No_body then []
+    else
+      [
+        {
+          kind =
+            Ensures
+              (call writer (local writer "identical")
+                 [ argument (local writer "result"); argument body_expression ]);
+          condition = None;
+          id = id writer;
+        };
+      ]
+  in
   let signature, body =
     match kind with
     | Equal ->
+        let ensures_clause : Syntax.clause list =
+          if shape = No_body then []
+          else
+            let specification =
+              match shape with
+              | Sum variants when is_fieldless_sum variants ->
+                  call writer (local writer "identical")
+                    [ argument (expression writer Self_value); argument (local writer "other") ]
+              | _ -> build_equal_body writer shape
+            in
+            [
+              {
+                kind =
+                  Ensures (binary writer (Comparison Equal) (local writer "result") specification);
+                condition = None;
+                id = id writer;
+              };
+            ]
+        in
         let signature : Syntax.signature =
           {
             name = Plain_name (lower_name writer "equal");
             generics = [];
             parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
             result = Some (Returns (builtin_type writer Bool));
-            clauses = make_cost_clauses writer Equal_equal fields;
+            clauses = ensures_clause;
           }
         in
         let body =
@@ -926,7 +906,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~invariants ~sh
             parameters =
               [ self_parameter (); named_parameter "hasher" (well_known_type writer Hasher) ];
             result = Some (Returns (well_known_type writer Hasher));
-            clauses = make_cost_clauses writer Hash_hash fields;
+            clauses = make_ensures_identical (build_hash_body writer shape);
           }
         in
         let body =
@@ -935,30 +915,13 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~invariants ~sh
         in
         (signature, body)
     | Ordered ->
-        let ensures_clause : Syntax.clause list =
-          if shape = No_body then []
-          else
-            [
-              {
-                kind =
-                  Ensures
-                    (call writer (local writer "identical")
-                       [
-                         argument (local writer "result");
-                         argument (build_compare_body writer shape);
-                       ]);
-                condition = None;
-                id = id writer;
-              };
-            ]
-        in
         let signature : Syntax.signature =
           {
             name = Plain_name (lower_name writer "compare");
             generics = [];
             parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
             result = Some (Returns (well_known_type writer Ordering));
-            clauses = ensures_clause @ make_cost_clauses writer Ordered_compare fields;
+            clauses = make_ensures_identical (build_compare_body ~uses_then:true writer shape);
           }
         in
         let body =
@@ -1045,9 +1008,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~invariants ~sh
         in
         let body =
           if shape = No_body then None
-          else
-            Some
-              (build_deserialize_body writer ~type_path ~generics ~source_generic ~invariants shape)
+          else Some (build_deserialize_body writer ~type_path ~generics ~source_generic shape)
         in
         (signature, body)
   in
@@ -1063,8 +1024,8 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~invariants ~sh
   in
   finish_item type_item builder definition
 
-let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics ~invariants ~shape
-    kind : Syntax.top_level =
+let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape kind :
+    Syntax.top_level =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let impl_generics = List.map (clone_generic writer ~extra_bound:(Some trait_path)) generics in
@@ -1074,7 +1035,6 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
       kind =
         Impl
           {
-            is_derived = true;
             trait_ = resolved_path_type writer trait_path;
             type_ =
               { path = resolved_path writer type_path; generics = impl_generics; id = id writer };
@@ -1085,24 +1045,17 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
     }
   in
   let definition = finish_item type_item builder impl_definition in
-  let method_item =
-    make_method_item ~type_item ~entry_span ~type_path ~generics ~invariants ~shape kind
-  in
+  let method_item = make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind in
   { Syntax.definition; methods = [ method_item ] }
 
-let expand ~resolve_trait ~type_path ~text (type_item : Syntax.definition Syntax.item) =
+let expand ~resolve_trait ~type_path (type_item : Syntax.definition Syntax.item) =
   match type_item.value.kind with
   | Type_definition { is_tuple; generics; body; clauses; _ } ->
       let shape = extract_shape ~is_tuple body in
-      let invariants =
-        List.filter_map
+      let has_invariants =
+        List.exists
           (fun (clause : Syntax.type_clause) ->
-            match clause.kind with
-            | Type_invariant expr ->
-                let span = type_item.positions.spans.(expr.id) in
-                let raw = String.sub text (type_item.base + span.start) (span.stop - span.start) in
-                Some (collapse_spaces raw)
-            | Derives _ | Potential _ -> None)
+            match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
           clauses
       in
       let seen = ref [] in
@@ -1118,13 +1071,14 @@ let expand ~resolve_trait ~type_path ~text (type_item : Syntax.definition Syntax
                       | Some kind
                         when (not (List.exists (Path.equal trait_path) !seen))
                              && not
-                                  (kind = Default
-                                  && match body with Variants _ -> true | _ -> false) ->
+                                  ((kind = Default
+                                   && match body with Variants _ -> true | _ -> false)
+                                  || (kind = Deserialize && has_invariants)) ->
                           seen := trait_path :: !seen;
                           let entry_span = type_item.positions.spans.(written.id) in
                           Some
                             (make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path
-                               ~generics ~invariants ~shape kind)
+                               ~generics ~shape kind)
                       | _ -> None)
                   | None -> None)
                 traits

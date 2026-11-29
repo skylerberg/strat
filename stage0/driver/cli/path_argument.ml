@@ -25,8 +25,8 @@ let is_visible packages (module_ : Path.module_) visibility =
        (fun package -> Resolve.Names.is_visible_to_package ~package module_ visibility)
        packages
 
-let is_shown packages (declaration : Resolve.Names.declaration) =
-  (not (Path.is_derived_impl declaration.key.path || Path.is_derived_method declaration.key.path))
+let is_shown (names : Resolve.Names.lookups) packages (declaration : Resolve.Names.declaration) =
+  (not (Source.Node_order.is_synthetic (names.read_order declaration.key)))
   && is_visible packages declaration.key.module_ declaration.visibility
 
 let list_shown_packages (names : Resolve.Names.lookups) packages =
@@ -37,7 +37,7 @@ let list_shown_declarations (names : Resolve.Names.lookups) packages =
   list_shown_packages names packages
   |> List.concat_map names.list_package_declarations
   |> List.filter (fun (declaration : Resolve.Names.declaration) ->
-      declaration.key.ordinal = 0 && is_shown packages declaration)
+      declaration.key.ordinal = 0 && is_shown names packages declaration)
 
 let find_module (names : Resolve.Names.lookups) written =
   match names.split_module written with

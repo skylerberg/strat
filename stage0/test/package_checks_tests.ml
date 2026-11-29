@@ -75,12 +75,20 @@ let () =
          impl Join[Second] for Pair[First, Second: Hash] {}\n"
         "package.overlapping_impls");
   Harness.test "a written impl overlaps a derived impl of its trait" (fun () ->
-      expect_one_diagnostic
-        "type Point(x: Int64) derives Equal\n\n\
-         impl Equal for Point {\n\
-        \  fn equal(self, other: Point) -> Bool { todo }\n\
-         }\n"
-        "package.overlapping_impls");
+      let packages =
+        Support.setup
+          [
+            ("app.alpha", "public type Point(x: Int64) derives Equal\n");
+            ( "app.main",
+              "use app.alpha\n\n\
+               impl Equal for alpha.Point {\n\
+              \  fn equal(self, other: alpha.Point) -> Bool { todo }\n\
+               }\n" );
+          ]
+      in
+      match Support.list_codes (check packages (Support.parse_file "app.main")) with
+      | [ "package.overlapping_impls" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "two impls of a trait for one type constructor overlap when their arguments unify"
     (fun () ->
       let packages =

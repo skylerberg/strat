@@ -482,9 +482,8 @@ let call_definition_without_a_contract (frame : State.frame) location (callee : 
       let frame = havoc_and_spend frame in
       Without_contract (Some (frame, Encoding.arrive frame "result" result_type))
 
-let find_compiler_given_result (frame : State.frame) (callee : Callee.t)
-    ({ trait; self_type; evidence; name } : Callee.trait_method) (values : State.passed list)
-    ~declared_result_type =
+let find_compiler_given_result (frame : State.frame)
+    ({ trait; self_type; evidence; name } : Callee.trait_method) (values : State.passed list) =
   let operands = List.map (fun (passed : State.passed) -> passed.term) values in
   let method_ = Well_known.find_method (Path.Method { owner = trait.trait; name }) in
   match (method_, evidence, operands) with
@@ -508,15 +507,6 @@ let find_compiler_given_result (frame : State.frame) (callee : Callee.t)
   | Some Equal_equal, _, [ left; right ]
     when Encoding.is_equality_identity frame.environment self_type ->
       Some (Without_contract (Some (frame, Logic.equal left right)))
-  | ( Some Equal_equal,
-      ( Impl { impl = Path.Impl { is_derived = true; _ }; _ }
-      | Derived_for_view { viewed = Path.Impl { is_derived = true; _ }; _ } ),
-      [ left; right ] ) ->
-      let spent =
-        Amounts.spend_derived_equality frame callee values ~result_type:declared_result_type
-          ~result:(Logic.equal left right)
-      in
-      Some (Without_contract (Some (spent, Operations.make_equality frame self_type left right)))
   | _ -> None
 
 let call_function_value (frame : State.frame) (site : Invocation.site) ~through
@@ -618,7 +608,7 @@ let apply_lend (frame : State.frame) (site : Invocation.site) (callee : Callee.t
     match callee.target with
     | Definition ({ trait_method = Some trait_method; _ } as definition) -> (
         Laws.assume_laws frame trait_method.trait trait_method.self_type;
-        match find_compiler_given_result frame callee trait_method values ~declared_result_type with
+        match find_compiler_given_result frame trait_method values with
         | Some given -> given
         | None -> call_definition definition)
     | Definition definition -> call_definition definition

@@ -18,6 +18,7 @@ module Definition_span : sig
   val of_file : base:int -> span -> t
   val locate : t array -> int -> t
   val quote : string -> t -> string
+  val is_synthetic : t array -> bool
 end
 
 module Node_order : sig
@@ -27,6 +28,7 @@ module Node_order : sig
   val count : t -> int
   val compare : t -> int -> int -> int
   val contains : t -> outer:int -> inner:int -> bool
+  val is_synthetic : t -> bool
 end
 
 type t

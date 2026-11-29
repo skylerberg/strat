@@ -388,10 +388,6 @@ and lower_call_into state (call : Mir.call) destination ~origin =
             ~site:(Some (Mir_places.locate_site state origin))
             ()
       | Lends _ -> Definitions.raise_bug "a lending call that lends no part")
-  | Intrinsic { operation = Runtime Holds_invariant; _ } -> (
-      match call.arguments with
-      | [ value; clause ] -> check_invariant state ~value ~clause ~destination
-      | _ -> Definitions.raise_bug "holds_invariant takes a value and a clause")
   | Intrinsic { operation; type_arguments } -> (
       match
         Mir_calls.lower_intrinsic state operation ~type_arguments call.arguments
@@ -456,33 +452,6 @@ and lower_call_into state (call : Mir.call) destination ~origin =
              place)
            call.arguments)
         destination
-
-and check_invariant state ~value ~clause ~destination =
-  let _, value_ty, value_place = Mir_calls.lower_argument_place state value in
-  let index =
-    match clause with
-    | { value = Immediate { value = Integer index; _ }; _ } -> Z.to_int index
-    | _ -> Definitions.raise_bug "holds_invariant with a clause that is not a literal"
-  in
-  let path =
-    match value_ty with
-    | Named { path; _ } -> path
-    | ty ->
-        Definitions.raise_bug "holds_invariant of %s, which has no invariant" (Ground.to_string ty)
-  in
-  let ({ source; form = clauses } : Mir.type_clauses Mir.sourced) =
-    match Mir.read_type_clauses state.context.lookups.mir path with
-    | Some clauses -> clauses
-    | None -> Definitions.raise_bug "%s has no clauses" (Path.show path)
-  in
-  let invariant =
-    match List.nth_opt clauses.invariants index with
-    | Some { clause; is_executable = true; _ } -> Mir.expand_formula clause
-    | Some { is_executable = false; _ } | None ->
-        Definitions.raise_bug "%s has no clause %d that runs" (Path.show path) index
-  in
-  Targets.run_in_type_definition state ~source value_ty (fun () ->
-      lower_mir_into ~arguments:[ value_place ] state invariant destination)
 
 and lend ?(forwards = 0) state part (call : Mir.call) ~origin =
   match

@@ -10,18 +10,20 @@ let list_top_level (names : Resolve.Names.lookups) declarations =
   List.filter
     (fun (declaration : Resolve.Names.declaration) ->
       declaration.key.ordinal = 0
-      && (not (Path.is_derived_impl declaration.key.path))
+      && (not (Source.Node_order.is_synthetic (names.read_order declaration.key)))
       && names.find_container declaration.key = None)
     declarations
 
-let list_type_parts names declarations (type_ : Path.t) =
+let list_type_parts (names : Resolve.Names.lookups) declarations (type_ : Path.t) =
   let is_member (declaration : Resolve.Names.declaration) =
     match declaration.key.path with
     | Method { owner; _ } | Member_constant { owner; _ } -> Path.equal owner type_
     | _ -> false
   and is_impl (declaration : Resolve.Names.declaration) =
     match declaration.key.path with
-    | Impl { for_type; is_derived = false; _ } -> Path.equal for_type type_
+    | Impl { for_type; _ } ->
+        Path.equal for_type type_
+        && not (Source.Node_order.is_synthetic (names.read_order declaration.key))
     | _ -> false
   in
   List.filter is_member declarations
@@ -36,7 +38,8 @@ let list_target_declarations (names : Resolve.Names.lookups) packages :
           Resolve.Names.is_public declaration.visibility)
         (list_top_level names (names.list_package_declarations package))
   | Module module_ ->
-      List.filter (Path_argument.is_shown packages)
+      List.filter
+        (Path_argument.is_shown names packages)
         (list_top_level names (names.list_declarations module_))
   | Definition path -> (
       let declared = Option.to_list (Option.map names.read_declaration (names.find_key path)) in
@@ -82,17 +85,23 @@ let find snapshot database names packages ~body text =
                (list_target_declarations names packages target))
            targets)
 
-let describe_impl (definition : shown_definition) =
+let describe_impl (names : Resolve.Names.lookups) (definition : shown_definition) =
   let member = Path.show_name definition.declaration.key.path in
   match definition.impl with
-  | Some (Impl { trait; for_type; is_derived = true; _ }) ->
-      Some
-        (Printf.sprintf "`%s` has `%s` because it derives `%s`." (Path.show_name for_type) member
-           (Path.show_name trait.path))
-  | Some (Impl { trait; for_type; is_derived = false; _ }) ->
-      Some
-        (Printf.sprintf "`%s` has `%s` from its impl of `%s`." (Path.show_name for_type) member
-           (Path.show_name trait.path))
+  | Some (Impl { trait; for_type; _ } as impl_path) ->
+      let is_synthetic =
+        match names.find_key impl_path with
+        | Some key -> Source.Node_order.is_synthetic (names.read_order key)
+        | None -> false
+      in
+      if is_synthetic then
+        Some
+          (Printf.sprintf "`%s` has `%s` because it derives `%s`." (Path.show_name for_type) member
+             (Path.show_name trait.path))
+      else
+        Some
+          (Printf.sprintf "`%s` has `%s` from its impl of `%s`." (Path.show_name for_type) member
+             (Path.show_name trait.path))
   | Some _ | None -> None
 
 let run ~paths ~body =
@@ -132,7 +141,7 @@ let run ~paths ~body =
       (fun definition ->
         if not !first then Output.print_line "";
         first := false;
-        Option.iter Output.print_line (describe_impl definition);
+        Option.iter Output.print_line (describe_impl names definition);
         Output.printf "%s:%d\n%s\n" definition.file definition.line definition.text)
       (List.concat_map list_definitions results);
     List.iter

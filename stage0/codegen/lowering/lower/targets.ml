@@ -309,32 +309,6 @@ let lower_indirect_call state ~(function_type : Ground.function_type) ~(value : 
          });
     if function_type.result = Never then Lowering.emit_unreachable_block state
 
-let run_in_type_definition (state : Lowering.state) ~(source : Resolve.Names.key) (ty : Ground.ty)
-    nested_function =
-  let path, arguments =
-    match ty with
-    | Named { path; arguments } -> (path, arguments)
-    | _ -> Definitions.raise_bug "defaults of %s" (Ground.to_string ty)
-  in
-  let interface = Interface.Definition.read_type_interface state.context.lookups.interface path in
-  let caller = state.frame in
-  state.frame <-
-    {
-      caller with
-      code =
-        {
-          caller.code with
-          definition = source.path;
-          written = Some (Definitions.read_written state.context source);
-          enclosing_impl = None;
-          substitution = Definitions.bind interface.type_generics arguments;
-        };
-      self_place = None;
-    };
-  let result = nested_function () in
-  state.frame <- caller;
-  result
-
 let begin_output state =
   let output = Lowering.allocate_temporary state Writing.output_ty in
   Emit_c.Ir_builder.emit state.builder (Assign (output, Storage.build_empty Writing.output_ty));

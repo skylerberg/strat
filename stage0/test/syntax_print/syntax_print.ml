@@ -245,10 +245,6 @@ and show_expression (value : Syntax.expression) =
   | Block body -> show_block body
   | Resolved { path; variant = None; _ } -> Path.show path
   | Resolved { path; variant = Some variant; _ } -> Path.show path ^ "." ^ variant
-  | Method_cost_of { metric; method_; self_type; _ } ->
-      make_form (Language.Metric.show metric) [ show_type_expression self_type ^ "." ^ method_ ]
-  | Holds_invariant { value; index; _ } ->
-      make_form "holds_invariant" [ show_expression value; string_of_int index ]
   | Expression_error -> "error"
 
 and show_bracket_item = function

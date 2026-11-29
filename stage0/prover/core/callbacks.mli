@@ -1,4 +1,8 @@
-val bind_own : State.frame -> (Core.local * string * Mir.callback) list -> State.frame
+val bind_own :
+  State.frame ->
+  (Core.local * string * Mir.callback * State.callback_context option) list ->
+  State.frame
+
 val apply_function : Types.function_type -> Logic.term -> Logic.term list -> Logic.term
 val returns_value : Types.function_type -> bool
 val is_in_the_logic : Types.function_type -> bool
@@ -54,6 +58,15 @@ val check_passed :
   Callee.t ->
   State.passed ->
   arguments:(int * Logic.term) list ->
+  unit
+
+val check_impl_contract :
+  State.frame ->
+  havoc_modified:(State.frame -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option) ->
+  parameter:string ->
+  function_type:Types.function_type ->
+  own:Mir.callback ->
+  trait:parameter_contract ->
   unit
 
 val oblige_requires : State.frame -> Invocation.site -> Logic.term -> Logic.term list -> Logic.term

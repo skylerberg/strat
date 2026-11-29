@@ -315,7 +315,7 @@ let parse_impl cursor =
   let members, methods =
     parse_members cursor ~parse_member:parse_impl_member ~error:Impl_member_error
   in
-  (Syntax.Impl { is_derived = false; trait_; type_; uses; members }, methods)
+  (Syntax.Impl { trait_; type_; uses; members }, methods)
 
 let parse_capability cursor ~name =
   let members, methods =

@@ -127,13 +127,6 @@ and expression_kind =
   | Provide of { implementations : expression list; body : block }
   | Block of block
   | Resolved of { name : name; path : Path.t; variant : string option }
-  | Method_cost_of of {
-      metric : Language.Metric.t;
-      trait : Path.t;
-      method_ : string;
-      self_type : type_expression;
-    }
-  | Holds_invariant of { value : expression; self_type : type_expression; index : int }
   | Expression_error
 
 and lambda_parameter = { pattern : pattern; annotation : parameter_annotation option }
@@ -306,7 +299,6 @@ type definition_kind =
       members : trait_member node list;
     }
   | Impl of {
-      is_derived : bool;
       trait_ : path_type;
       type_ : type_head;
       uses : capability_reference list;

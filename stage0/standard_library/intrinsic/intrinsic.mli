@@ -82,7 +82,6 @@ type runtime =
   | Tasks_spawn
   | Shared_new
   | Shared_update
-  | Holds_invariant
   | Shared_key
   | System_is_os of Libc.os
   | System_is_architecture of Libc.architecture

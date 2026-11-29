@@ -132,14 +132,6 @@ type t =
       for_type : Types.ty;
     }
   | Uses_on_trait_impl of { at : Source.origin }
-  | Callback_contract_mismatch of {
-      at : Source.origin;
-      name : string;
-      trait : Path.t;
-      parameter : string;
-      declaration : Path.key;
-      clauses : Source.origin list;
-    }
   | Restated_without_own of {
       at : Source.origin;
       trait : Path.t;
@@ -195,6 +187,7 @@ type t =
   | Field_not_derivable of { at : Source.origin; written : Source.origin Description.range }
   | Potential_not_plain of { at : Source.origin }
   | Default_of_sum of { at : Source.origin }
+  | Deserialize_with_invariant of { at : Source.origin }
   | Derived_without_equal of { at : Source.origin; written : Source.origin Description.range }
   | Field_lacks_impl of {
       at : Source.origin;

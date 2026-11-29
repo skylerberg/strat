@@ -27,7 +27,7 @@ type requirement =
   | Ends_with_zero
   | Element_at_index
 
-type recursion_impl = Derives | Inherits
+type recursion_impl = Inherits
 
 type incomparable =
   | Makes_values of { parameter : string; maker : Path.t }
@@ -108,7 +108,6 @@ type obligation =
   | Intrinsic_requirement of { at : quoted; requirement : requirement }
   | Invariant_may_fail of { type_ : Types.ty; moment : invariant_moment }
   | Preserved_invariant of { type_ : Types.ty; value : value }
-  | Derived_default_invariant
   | Loop_invariant of { clause : quoted; moment : moment }
   | Lambda_promise of { promise : quoted }
   | Lambda_cost of { counting : counting; type_ : Types.ty }
@@ -132,6 +131,10 @@ type obligation =
   | Cost_promise of { promise : promise; unstated : (Path.t * Types.ty) list }
   | Impl_precondition of { clause : quoted }
   | Trait_precondition of { clause : quoted }
+  | Impl_callback_requires of { parameter : string; clause : quoted }
+  | Trait_callback_requires of { parameter : string; clause : quoted }
+  | Impl_callback_ensures of { parameter : string; clause : quoted }
+  | Trait_callback_ensures of { parameter : string; clause : quoted }
   | Impl_capability_condition of { capability : Types.capability; clause : quoted }
   | Postcondition of { clause : quoted; promiser : Path.t option; moment : postcondition_moment }
   | Law_may_fail of { trait : Types.trait_reference; law : string; for_type : Types.ty }

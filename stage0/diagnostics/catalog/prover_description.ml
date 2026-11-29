@@ -314,14 +314,12 @@ let describe_obligation = function
       @ Description.Text " may not decrease `"
         :: join ", " (List.map (fun measure -> [ quote_in measure ]) measures)
       @ [ Text "`." ]
-  | Recursion_through_impl { call; impl } ->
+  | Recursion_through_impl { call; impl = Inherits } ->
       capitalize (describe_call call)
       @ [
           Text
-            (Printf.sprintf
-               " reaches back here through code that its `impl` %s. No measure can be stated for \
-                that code, so the recursion cannot be shown to end."
-               (match impl with Derives -> "derives" | Inherits -> "inherits from its trait"));
+            " reaches back here through code that its `impl` inherits from its trait. No measure \
+             can be stated for that code, so the recursion cannot be shown to end.";
         ]
   | Recursion_through_argument (Function_value path) ->
       say
@@ -393,10 +391,6 @@ let describe_obligation = function
       Description.Text (Printf.sprintf "The invariant of `%s` may not hold for " (Types.show type_))
       :: describe_value value
       @ [ Text " after an iteration." ]
-  | Derived_default_invariant ->
-      say
-        "The value that the derived `Default` builds from the fields' defaults may not meet this \
-         type's invariant."
   | Loop_invariant { clause; moment } ->
       [
         Text "The loop invariant `";
@@ -511,6 +505,46 @@ let describe_obligation = function
           "` may not follow from the method's own. An `impl` restates its trait's precondition in \
            its own terms and does not widen it.";
       ]
+  | Impl_callback_requires { parameter; clause } ->
+      tick clause
+      @ [
+          Text
+            (Printf.sprintf
+               " for `%s` may not follow from the trait's callback precondition. An `impl` \
+                restates its trait's callback contract as an equivalent one."
+               parameter);
+        ]
+  | Trait_callback_requires { parameter; clause } ->
+      [
+        Description.Text "The trait's callback precondition `";
+        quote_in clause;
+        Text
+          (Printf.sprintf
+             "` for `%s` may not follow from the method's own. A caller through the trait passes a \
+              callback that assumes it, so this `impl` could call `%s` on an input that violates \
+              its precondition."
+             parameter parameter);
+      ]
+  | Impl_callback_ensures { parameter; clause } ->
+      tick clause
+      @ [
+          Text
+            (Printf.sprintf
+               " for `%s` may not follow from the trait's callback postcondition. A caller through \
+                the trait proves only the trait's postcondition, so this `impl` cannot assume a \
+                stronger one."
+               parameter);
+        ]
+  | Trait_callback_ensures { parameter; clause } ->
+      [
+        Description.Text "The trait's callback postcondition `";
+        quote_in clause;
+        Text
+          (Printf.sprintf
+             "` for `%s` may not follow from the method's own. An `impl` restates its trait's \
+              callback contract as an equivalent one."
+             parameter);
+      ]
   | Impl_capability_condition { capability; clause } ->
       let shown = Types.show_capability capability in
       tick clause
@@ -602,8 +636,8 @@ let find_code : Prover.obligation -> Diagnostic.Code.prover = function
   | Constant_cycle _ -> Constant_cycle
   | Circular_proof _ -> Circular_proof
   | Precondition_may_fail _ | Intrinsic_requirement _ | Callback_precondition _ | Float_conversion _
-  | Not_a_scalar_value _ | Impl_precondition _ | Trait_precondition _ | Impl_capability_condition _
-  | Function_requirement _ ->
+  | Not_a_scalar_value _ | Impl_precondition _ | Trait_precondition _ | Impl_callback_requires _
+  | Trait_callback_requires _ | Impl_capability_condition _ | Function_requirement _ ->
       Requires
   | Precondition_may_use _ | Uses_where_ruled_out _ -> Capability_condition
   | Upper_bound_in_exact_cost _ | Lambda_cost _ | Lambda_call_above_bound _ | Loop_cost_clause _
@@ -611,10 +645,12 @@ let find_code : Prover.obligation -> Diagnostic.Code.prover = function
   | Unbounded_iteration_cost _ | Cost_promise _ | Negative_potential _ ->
       Cost
   | Out_of_bounds _ -> Out_of_bounds
-  | Invariant_may_fail _ | Preserved_invariant _ | Derived_default_invariant | Loop_invariant _
-  | Visited_out_of_order | Element_count_changes ->
+  | Invariant_may_fail _ | Preserved_invariant _ | Loop_invariant _ | Visited_out_of_order
+  | Element_count_changes ->
       Invariant
-  | Lambda_promise _ | Postcondition _ | Callback_promise _ -> Ensures
+  | Lambda_promise _ | Postcondition _ | Callback_promise _ | Impl_callback_ensures _
+  | Trait_callback_ensures _ ->
+      Ensures
   | Out_of_range _ -> Out_of_range
   | Divisor_may_be_zero _ -> Division
   | Division_overflow _ | Overflow _ -> Overflow

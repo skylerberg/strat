@@ -313,10 +313,6 @@ let () =
         "types.literal_out_of_range")
 
 let () =
-  Harness.test "deriving Deserialize rejects an invariant whose literal does not fit the field"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Infer.deserialize_of_a_level_with_an_invariant_beyond_its_type
-        "types.cannot_derive");
   Harness.test
     "a literal in a specification's arithmetic that does not fit the other operand is an Integer"
     (fun () ->
@@ -1729,16 +1725,9 @@ let () =
         ~says:"The literal `[]` is an empty `List[String]`.")
 
 let () =
-  Harness.test "deriving Deserialize needs every invariant clause to run" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.deserialize_of_digits_with_an_invariant_over_a_type
+  Harness.test "deriving Deserialize rejects a type with an invariant" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.deserialize_of_bounds_with_an_invariant
         "types.cannot_derive");
-  Harness.test "deriving Deserialize needs an invariant that names no `identical`" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.deserialize_of_rivals_with_an_invariant_naming_identical
-        "types.cannot_derive");
-  Harness.test "deriving Deserialize accepts an invariant that runs" (fun () ->
-      expect_fine Fixtures.Infer.deserialize_of_bounds_with_an_invariant);
-  Harness.test "deriving Deserialize accepts an invariant that quantifies over a range" (fun () ->
-      expect_fine Fixtures.Infer.deserialize_of_scores_with_an_invariant_over_a_range);
   Harness.test "integer arithmetic in a specification is exact" (fun () ->
       expect_type Fixtures.Infer.ensures_of_a_sum "a + b" "Integer");
   Harness.test "comparisons in a specification may mix integer types" (fun () ->

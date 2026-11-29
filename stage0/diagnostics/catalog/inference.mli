@@ -113,7 +113,6 @@ type t =
   | Body_ends_without_value of { body : Source.origin; output : Types.ty }
   | Last_statement_without_value of { statement : Source.origin; output : Types.ty }
   | Not_bit_vector of { at : Source.origin; type_ : Types.ty }
-  | Unchecked_invariant of { at : Source.origin }
   | Argument_count of { at : Source.origin; callee : counted_callee; expected : int; given : int }
   | Label_in_indirect_call of { label : Source.origin }
   | Not_callable of { at : Source.origin; callee : shown }

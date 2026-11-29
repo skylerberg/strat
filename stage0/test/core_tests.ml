@@ -394,7 +394,6 @@ let () =
                  module_;
                  trait = { path = Well_known.make_path Equal; arguments = []; associated = [] };
                  for_type = Top { module_; name = "Later" };
-                 is_derived = true;
                })
       in
       match Database.For_testing.read_core (Support.make_database packages) path with
@@ -469,7 +468,6 @@ let () =
             module_ = Support.parse_module "app.main";
             trait = { path = Well_known.make_path Equal; arguments = []; associated = [] };
             for_type = both;
-            is_derived = true;
           }
       in
       match

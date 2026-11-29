@@ -40,10 +40,13 @@ module Definition_span = struct
         (Printf.sprintf "Source.Definition_span.quote: %d..%d is past a text of %d" span.start
            span.stop (String.length text));
     String.sub text span.start (span.stop - span.start)
+
+  let is_synthetic (spans : t array) =
+    Array.length spans >= 2 && Array.for_all (( = ) spans.(0)) spans
 end
 
 module Node_order = struct
-  type t = { ranks : int array; last_contained : int array }
+  type t = { ranks : int array; last_contained : int array; is_synthetic : bool }
 
   let compute (spans : Definition_span.t array) =
     let count = Array.length spans in
@@ -69,7 +72,7 @@ module Node_order = struct
         enclosing := id :: close !enclosing)
       ordered;
     List.iter (fun id -> last_contained.(id) <- count - 1) !enclosing;
-    { ranks; last_contained }
+    { ranks; last_contained; is_synthetic = Definition_span.is_synthetic spans }
 
   let count order = Array.length order.ranks
   let compare order left right = Int.compare order.ranks.(left) order.ranks.(right)
@@ -77,6 +80,8 @@ module Node_order = struct
   let contains order ~outer ~inner =
     order.ranks.(outer) <= order.ranks.(inner)
     && order.ranks.(inner) <= order.last_contained.(outer)
+
+  let is_synthetic order = order.is_synthetic
 end
 
 type t = { path : string; text : string; line_starts : int array }

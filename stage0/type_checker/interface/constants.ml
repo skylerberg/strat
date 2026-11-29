@@ -109,7 +109,7 @@ let rec evaluate scope ~integer (expression : Syntax.expression) : outcome =
   | Bracket _ | Quantified _ | Range _ | List _ | Map _ -> Calls_function
   | Float _ | Todo | Unreachable | Break | Continue | Self_value | Self_type_value | Try _ | With _
   | Mode _ | Is _ | Echo _ | Return _ | Lambda _ | If _ | Match _ | Provide _ | Block _ | Resolved _
-  | Method_cost_of _ | Holds_invariant _ | Expression_error ->
+  | Expression_error ->
       Unevaluated
 
 and evaluate_string scope (literal : Syntax.string_literal) =
