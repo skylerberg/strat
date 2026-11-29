@@ -1,622 +1,437 @@
-let rec visit_type_expression on_expression (type_ : Syntax.type_expression) =
+type visit = {
+  expression : Syntax.expression -> unit;
+  statement : Syntax.statement -> unit;
+  pattern : Syntax.pattern -> unit;
+  name : Syntax.name -> unit;
+}
+
+let ignore_all = { expression = ignore; statement = ignore; pattern = ignore; name = ignore }
+
+let walk_path visit (path : Syntax.path) =
+  List.iter visit.name path.modules;
+  visit.name path.last
+
+let walk_block visit (block : Syntax.block) = List.iter visit.statement block.statements
+
+let rec walk_type_expression visit (type_ : Syntax.type_expression) =
   match type_.kind with
-  | Path_type path -> visit_path_type on_expression path
-  | Function_type { inputs; output; clauses; _ } ->
+  | Path_type path -> walk_path_type visit path
+  | Self_type key -> Option.iter visit.name key
+  | Associated (base, key) ->
+      visit.name base;
+      visit.name key
+  | Function_type { inputs; output; clauses } ->
       List.iter
-        (fun (input : Syntax.function_input) -> visit_type_expression on_expression input.type_)
+        (fun (input : Syntax.function_input) ->
+          Option.iter visit.name input.name;
+          walk_type_expression visit input.type_)
         inputs;
-      Option.iter (visit_type_expression on_expression) output;
-      List.iter (visit_clause on_expression) clauses
-  | View_type viewed -> visit_type_expression on_expression viewed
-  | Self_type _ | Associated _ | Type_error -> ()
+      Option.iter (walk_type_expression visit) output;
+      List.iter (walk_clause visit) clauses
+  | View_type viewed -> walk_type_expression visit viewed
+  | Type_error -> ()
 
-and visit_path_type on_expression (path : Syntax.path_type) =
-  List.iter (visit_type_argument on_expression) path.arguments
+and walk_path_type visit (path_type : Syntax.path_type) =
+  walk_path visit path_type.path;
+  List.iter (walk_type_argument visit) path_type.arguments
 
-and visit_type_argument on_expression = function
-  | Type_argument type_ | Constraint (_, type_) -> visit_type_expression on_expression type_
-  | Count _ | Count_name _ -> ()
+and walk_type_argument visit = function
+  | Syntax.Type_argument type_ -> walk_type_expression visit type_
+  | Count _ -> ()
+  | Count_name name -> visit.name name
+  | Constraint (name, type_) ->
+      visit.name name;
+      walk_type_expression visit type_
 
-and visit_capability_reference on_expression (reference : Syntax.capability_reference) =
+and walk_capability_reference visit (reference : Syntax.capability_reference) =
   match reference.kind with
-  | Capability_path path -> visit_path_type on_expression path
-  | Self_capabilities _ | Associated_capabilities _ | Generic_capability _ -> ()
+  | Capability_path path -> walk_path_type visit path
+  | Self_capabilities name | Generic_capability name -> visit.name name
+  | Associated_capabilities (base, name) ->
+      visit.name base;
+      visit.name name
 
-and visit_condition on_expression (condition : Syntax.condition) =
+and walk_condition visit (condition : Syntax.condition) =
   List.iter
     (fun (bound : Syntax.bound_condition) ->
-      visit_type_expression on_expression bound.subject;
-      List.iter (visit_path_type on_expression) bound.bounds)
+      walk_type_expression visit bound.subject;
+      List.iter (walk_path_type visit) bound.bounds)
     condition
 
-and visit_capability_use on_expression (use : Syntax.capability_use) =
-  visit_capability_reference on_expression use.capability;
-  Option.iter (visit_condition on_expression) use.unless;
-  List.iter on_expression use.unless_values
+and walk_capability_use visit (use : Syntax.capability_use) =
+  walk_capability_reference visit use.capability;
+  Option.iter (walk_condition visit) use.unless;
+  List.iter visit.expression use.unless_values
 
-and visit_clause on_expression (clause : Syntax.clause) =
-  Option.iter (visit_condition on_expression) clause.condition;
-  match clause.kind with
-  | Uses uses -> List.iter (visit_capability_use on_expression) uses
-  | Requires value | Ensures value -> on_expression value
-  | Decreases measures -> List.iter on_expression measures
-  | Modifies parts -> List.iter on_expression parts
-  | Cost cost -> (
-      match cost.bound with Big_o value | At_most value | Exactly value -> on_expression value)
-  | Clause_error -> ()
+and walk_cost visit (cost : Syntax.cost) =
+  (match cost.resource with
+  | Calls (Call_parameter name) -> visit.name name
+  | Calls (Call_capability capability) -> walk_path_type visit capability
+  | Calls (Call_method (capability, name)) ->
+      walk_path_type visit capability;
+      visit.name name
+  | Metric _ -> ());
+  match cost.bound with Big_o value | At_most value | Exactly value -> visit.expression value
 
-and visit_loop_clause on_expression (clause : Syntax.loop_clause) =
-  Option.iter (visit_condition on_expression) clause.condition;
-  match clause.kind with
-  | Invariant value -> on_expression value
-  | Loop_decreases measures -> List.iter on_expression measures
-  | Loop_cost cost -> (
-      match cost.bound with Big_o value | At_most value | Exactly value -> on_expression value)
+and walk_clause visit (clause : Syntax.clause) =
+  (match clause.kind with
+  | Uses uses -> List.iter (walk_capability_use visit) uses
+  | Requires value | Ensures value -> visit.expression value
+  | Decreases measures -> List.iter visit.expression measures
+  | Modifies parts -> List.iter visit.expression parts
+  | Cost cost -> walk_cost visit cost
+  | Clause_error -> ());
+  Option.iter (walk_condition visit) clause.condition
 
-and visit_string_literal on_expression (literal : Syntax.string_literal) =
-  List.iter (fun (value, _) -> on_expression value) literal.rest
+and walk_loop_clause visit (clause : Syntax.loop_clause) =
+  (match clause.kind with
+  | Invariant value -> visit.expression value
+  | Loop_decreases measures -> List.iter visit.expression measures
+  | Loop_cost cost -> walk_cost visit cost);
+  Option.iter (walk_condition visit) clause.condition
 
-let visit_expression_parts ~on_expression ~on_statement (value : Syntax.expression) =
-  let visit_block (block : Syntax.block) = List.iter on_statement block.statements in
+and walk_string_literal visit (literal : Syntax.string_literal) =
+  Option.iter (walk_path visit) literal.tag;
+  List.iter (fun (value, _) -> visit.expression value) literal.rest
+
+let walk_expression_children visit (value : Syntax.expression) =
   match value.kind with
   | Integer _ | Float _ | True | False | Todo | Unreachable | Break | Continue | Self_value
-  | Self_type_value | Name _ | Expression_error ->
+  | Self_type_value | Expression_error ->
       ()
-  | String literal -> visit_string_literal on_expression literal
-  | Member (inner, _)
-  | Try inner
-  | Prefix (_, inner)
-  | Mode (_, inner)
-  | Echo inner
-  | Parenthesized inner ->
-      on_expression inner
-  | Is { value = inner; _ } -> on_expression inner
-  | Bracket (inner, items) ->
-      on_expression inner;
+  | Name name -> visit.name name
+  | String literal -> walk_string_literal visit literal
+  | Member (base, name) ->
+      visit.expression base;
+      visit.name name
+  | Try inner | Prefix (_, inner) | Mode (_, inner) | Echo inner | Parenthesized inner ->
+      visit.expression inner
+  | Is { value = tested; pattern; _ } ->
+      visit.expression tested;
+      visit.pattern pattern
+  | Bracket (base, items) ->
+      visit.expression base;
       List.iter
         (function
-          | Syntax.Item item -> on_expression item
-          | Item_constraint (_, type_) | Item_type type_ ->
-              visit_type_expression on_expression type_)
+          | Syntax.Item item -> visit.expression item
+          | Item_constraint (name, type_) ->
+              visit.name name;
+              walk_type_expression visit type_
+          | Item_type type_ -> walk_type_expression visit type_)
         items
   | Call (callee, arguments) ->
-      on_expression callee;
-      List.iter (fun (argument : Syntax.argument) -> on_expression argument.value) arguments
+      visit.expression callee;
+      List.iter
+        (fun (argument : Syntax.argument) ->
+          Option.iter visit.name argument.label;
+          visit.expression argument.value)
+        arguments
   | With (base, updates) ->
-      on_expression base;
+      visit.expression base;
       List.iter
         (fun (update : Syntax.update) ->
-          match update.kind with Update { value; _ } -> on_expression value | Update_error -> ())
+          match update.kind with
+          | Update { path; value } ->
+              List.iter visit.name path;
+              visit.expression value
+          | Update_error -> ())
         updates
   | Binary { left; right; _ } ->
-      on_expression left;
-      on_expression right
+      visit.expression left;
+      visit.expression right
   | Range { start; stop; _ } ->
-      Option.iter on_expression start;
-      Option.iter on_expression stop
+      Option.iter visit.expression start;
+      Option.iter visit.expression stop
   | Quantified { binder; body; _ } ->
       (match binder with
-      | Binder_in (_, collection) -> on_expression collection
-      | Binder_type (_, type_) -> visit_type_expression on_expression type_);
-      on_expression body
-  | Return value -> Option.iter on_expression value
-  | List items -> List.iter on_expression items
+      | Binder_in (bound, collection) ->
+          visit.pattern bound;
+          visit.expression collection
+      | Binder_type (name, type_) ->
+          visit.name name;
+          walk_type_expression visit type_);
+      visit.expression body
+  | Return value -> Option.iter visit.expression value
+  | List items -> List.iter visit.expression items
   | Map entries ->
       List.iter
         (fun (key, value) ->
-          on_expression key;
-          on_expression value)
+          visit.expression key;
+          visit.expression value)
         entries
   | Lambda { parameters; body } ->
       List.iter
         (fun (parameter : Syntax.lambda_parameter) ->
+          visit.pattern parameter.pattern;
           Option.iter
             (fun (annotation : Syntax.parameter_annotation) ->
-              visit_type_expression on_expression annotation.type_)
+              walk_type_expression visit annotation.type_)
             parameter.annotation)
         parameters;
-      visit_block body
+      walk_block visit body
   | If { condition; then_; else_ } -> (
-      on_expression condition;
-      visit_block then_;
+      visit.expression condition;
+      walk_block visit then_;
       match else_ with
-      | Some (Else body) -> visit_block body
-      | Some (Else_if value) -> on_expression value
+      | Some (Else body) -> walk_block visit body
+      | Some (Else_if value) -> visit.expression value
       | None -> ())
   | Match { scrutinees; arms } ->
-      List.iter on_expression scrutinees;
+      List.iter visit.expression scrutinees;
       List.iter
         (fun (arm : Syntax.arm) ->
-          Option.iter on_expression arm.guard;
-          on_statement arm.body)
+          List.iter visit.pattern arm.patterns;
+          Option.iter visit.expression arm.guard;
+          visit.statement arm.body)
         arms
   | Provide { implementations; body } ->
-      List.iter on_expression implementations;
-      visit_block body
-  | Block body -> visit_block body
+      List.iter visit.expression implementations;
+      walk_block visit body
+  | Block body -> walk_block visit body
 
-let visit_statement_parts ~on_expression ~on_statement (parent : Syntax.statement) =
-  let visit_block (block : Syntax.block) = List.iter on_statement block.statements in
-  match parent.kind with
-  | Let { annotation; value; else_; _ } ->
-      Option.iter (visit_type_expression on_expression) annotation;
-      on_expression value;
-      Option.iter visit_block else_
-  | Expression value | Assert { value; _ } -> on_expression value
+let walk_statement_children visit (statement : Syntax.statement) =
+  match statement.kind with
+  | Let { pattern; annotation; value; else_; _ } ->
+      visit.pattern pattern;
+      Option.iter (walk_type_expression visit) annotation;
+      visit.expression value;
+      Option.iter (walk_block visit) else_
+  | Expression value | Assert { value; _ } -> visit.expression value
   | Assignment { target; value; _ } ->
-      on_expression target;
-      on_expression value
-  | For { annotation; iterable; clauses; body; _ } ->
-      Option.iter (visit_type_expression on_expression) annotation;
-      on_expression iterable;
-      List.iter (visit_loop_clause on_expression) clauses;
-      visit_block body
+      visit.expression target;
+      visit.expression value
+  | For { pattern; annotation; iterable; clauses; body; _ } ->
+      visit.pattern pattern;
+      Option.iter (walk_type_expression visit) annotation;
+      visit.expression iterable;
+      List.iter (walk_loop_clause visit) clauses;
+      walk_block visit body
   | While { condition; clauses; body } ->
-      on_expression condition;
-      List.iter (visit_loop_clause on_expression) clauses;
-      visit_block body
-  | Parallel body | Concurrent body | Proof body -> visit_block body
+      visit.expression condition;
+      List.iter (walk_loop_clause visit) clauses;
+      walk_block visit body
+  | Parallel body | Concurrent body | Proof body -> walk_block visit body
   | Statement_error -> ()
 
-let rec visit_statement on_expression (parent : Syntax.statement) =
-  visit_statement_parts ~on_expression ~on_statement:(visit_statement on_expression) parent
+let walk_constant visit = function
+  | Syntax.Module_constant path -> walk_path visit path
+  | Type_constant (path, name) ->
+      walk_path visit path;
+      visit.name name
 
-let visit_block on_expression (block : Syntax.block) =
-  List.iter (visit_statement on_expression) block.statements
+let walk_literal visit = function
+  | Syntax.Literal_string literal -> walk_string_literal visit literal
+  | Literal_integer _ | Literal_true | Literal_false -> ()
 
-let visit_children on_expression value =
-  visit_expression_parts ~on_expression ~on_statement:(visit_statement on_expression) value
+let walk_range_end visit (range_end : Syntax.range_end) =
+  match range_end.kind with
+  | End_literal literal -> walk_literal visit literal
+  | End_constant constant -> walk_constant visit constant
 
-let contains_break (body : Syntax.block) =
-  let has_break = ref false in
-  let rec search_statement (statement : Syntax.statement) =
-    match statement.kind with
-    | For _ | While _ -> ()
-    | _ ->
-        visit_statement_parts ~on_expression:search_expression ~on_statement:search_statement
-          statement
-  and search_expression (value : Syntax.expression) =
-    match value.kind with
-    | Break -> has_break := true
-    | Lambda _ -> ()
-    | _ ->
-        visit_expression_parts ~on_expression:search_expression ~on_statement:search_statement value
-  in
-  List.iter search_statement body.statements;
-  !has_break
+let walk_pattern_field visit (field : Syntax.pattern_field) =
+  match field.kind with
+  | Named_field (name, inner) ->
+      visit.name name;
+      visit.pattern inner
+  | Field inner -> visit.pattern inner
+  | Rest -> ()
 
-let visit_generic_parameter on_expression (parameter : Syntax.generic_parameter) =
+let walk_pattern_children visit (pattern : Syntax.pattern) =
+  match pattern.kind with
+  | Wildcard | Pattern_error -> ()
+  | Binding name -> visit.name name
+  | Qualified_constant constant -> walk_constant visit constant
+  | Literal literal -> walk_literal visit literal
+  | Pattern_range { start; stop; _ } ->
+      walk_range_end visit start;
+      walk_range_end visit stop
+  | Variant { name; fields } ->
+      visit.name name;
+      Option.iter (List.iter (walk_pattern_field visit)) fields
+  | Record fields -> List.iter (walk_pattern_field visit) fields
+  | Tuple patterns | Alternatives patterns -> List.iter visit.pattern patterns
+
+let walk_generic_parameter visit (parameter : Syntax.generic_parameter) =
   match parameter.kind with
-  | Type_parameter (_, bounds) -> List.iter (visit_path_type on_expression) bounds
-  | Value_parameter (_, type_) -> visit_type_expression on_expression type_
+  | Type_parameter (name, bounds) ->
+      visit.name name;
+      List.iter (walk_path_type visit) bounds
+  | Value_parameter (name, type_) ->
+      visit.name name;
+      walk_type_expression visit type_
   | Generic_error -> ()
 
-let visit_type_head on_expression (head : Syntax.type_head) =
-  List.iter (visit_generic_parameter on_expression) head.generics
+let walk_type_head visit (head : Syntax.type_head) =
+  walk_path visit head.path;
+  List.iter (walk_generic_parameter visit) head.generics
 
-let visit_definition_name on_expression = function
-  | Syntax.Plain_name _ -> ()
-  | Member_name (head, _) -> visit_type_head on_expression head
+let walk_definition_name visit = function
+  | Syntax.Plain_name name -> visit.name name
+  | Member_name (head, name) ->
+      walk_type_head visit head;
+      visit.name name
 
-let visit_parameter on_expression (parameter : Syntax.parameter) =
+let walk_parameter visit (parameter : Syntax.parameter) =
   match parameter.kind with
-  | Named_parameter { type_; default; _ } ->
-      visit_type_expression on_expression type_;
-      Option.iter on_expression default
+  | Named_parameter { name; type_; default; _ } ->
+      visit.name name;
+      walk_type_expression visit type_;
+      Option.iter visit.expression default
   | Self_parameter _ | Parameter_error -> ()
 
-let visit_signature on_expression (signature : Syntax.signature) =
-  visit_definition_name on_expression signature.name;
-  List.iter (visit_generic_parameter on_expression) signature.generics;
-  List.iter (visit_parameter on_expression) signature.parameters;
+let walk_signature visit (signature : Syntax.signature) =
+  walk_definition_name visit signature.name;
+  List.iter (walk_generic_parameter visit) signature.generics;
+  List.iter (walk_parameter visit) signature.parameters;
   (match signature.result with
-  | Some (Returns type_ | Lends (_, type_)) -> visit_type_expression on_expression type_
+  | Some (Returns type_ | Lends (_, type_)) -> walk_type_expression visit type_
   | None -> ());
-  List.iter (visit_clause on_expression) signature.clauses
+  List.iter (walk_clause visit) signature.clauses
 
-let visit_function_definition ?on_statement:visit on_expression
-    (definition : Syntax.function_definition) =
-  visit_signature on_expression definition.signature;
-  match visit with
-  | Some visit -> List.iter visit definition.body.statements
-  | None -> visit_block on_expression definition.body
-
-let visit_field on_expression (field : Syntax.field) =
+let walk_field visit (field : Syntax.field) =
   match field.kind with
-  | Field_declaration { type_; default; _ } ->
-      visit_type_expression on_expression type_;
-      Option.iter on_expression default
+  | Field_declaration { name; type_; default } ->
+      visit.name name;
+      walk_type_expression visit type_;
+      Option.iter visit.expression default
   | Field_error -> ()
 
-let visit_definition ?on_statement:visit on_expression (definition : Syntax.definition) =
-  let walk_block (body : Syntax.block) =
-    match visit with
-    | Some visit -> List.iter visit body.statements
-    | None -> visit_block on_expression body
-  in
-  match definition.kind with
-  | Function function_ -> visit_function_definition ?on_statement:visit on_expression function_
-  | Method_declaration declared -> visit_signature on_expression declared
-  | Type_definition { generics; body; clauses; _ } ->
-      List.iter (visit_generic_parameter on_expression) generics;
-      (match body with
-      | Fields fields -> List.iter (visit_field on_expression) fields
-      | Variants variants ->
-          List.iter
-            (fun (variant : Syntax.variant) ->
-              Option.iter (List.iter (visit_field on_expression)) variant.fields)
-            variants
-      | Type_todo -> ());
-      List.iter
-        (fun (clause : Syntax.type_clause) ->
-          match clause.kind with
-          | Type_invariant value | Potential value -> on_expression value
-          | Derives traits -> List.iter (visit_path_type on_expression) traits)
-        clauses
-  | Trait { generics; requires; members; _ } ->
-      List.iter (visit_generic_parameter on_expression) generics;
-      List.iter (visit_path_type on_expression) requires;
-      List.iter
-        (fun (member : Syntax.trait_member Syntax.node) ->
-          match member.kind with
-          | Associated_type (_, bounds) -> List.iter (visit_path_type on_expression) bounds
-          | Law law ->
-              List.iter (visit_parameter on_expression) law.parameters;
-              List.iter on_expression law.requires;
-              walk_block law.body
-          | Associated_capability _ | Trait_member_error -> ())
-        members
-  | Impl { trait_; type_; uses; members } ->
-      visit_path_type on_expression trait_;
-      visit_type_head on_expression type_;
-      List.iter (visit_capability_reference on_expression) uses;
-      List.iter
-        (fun (member : Syntax.impl_member Syntax.node) ->
-          match member.kind with
-          | Associated_definition (_, type_) -> visit_type_expression on_expression type_
-          | Capability_definition (_, capabilities) ->
-              List.iter (visit_capability_use on_expression) capabilities
-          | Impl_member_error -> ())
-        members
-  | Capability _ -> ()
-  | Constant { name; type_; value } ->
-      visit_definition_name on_expression name;
-      visit_type_expression on_expression type_;
-      on_expression value
-  | Test { uses; body; _ } ->
-      List.iter (visit_capability_reference on_expression) uses;
-      walk_block body
-  | Theorem { generics; parameters; clauses; body; _ } ->
-      List.iter (visit_generic_parameter on_expression) generics;
-      List.iter (visit_parameter on_expression) parameters;
-      List.iter (visit_clause on_expression) clauses;
-      walk_block body
-  | Law_proof { trait_; type_; body; _ } ->
-      visit_path_type on_expression trait_;
-      visit_type_head on_expression type_;
-      walk_block body
-  | Definition_error _ -> ()
-
-let walk_names ~on_name (definition : Syntax.definition) =
-  let walk_path (path : Syntax.path) =
-    List.iter on_name path.modules;
-    on_name path.last
-  in
-  let rec walk_type (type_ : Syntax.type_expression) =
-    match type_.kind with
-    | Path_type path -> walk_path_type path
-    | Self_type key -> Option.iter on_name key
-    | Associated (base, key) ->
-        on_name base;
-        on_name key
-    | Function_type { inputs; output; clauses; _ } ->
-        List.iter
-          (fun (input : Syntax.function_input) ->
-            Option.iter on_name input.name;
-            walk_type input.type_)
-          inputs;
-        Option.iter walk_type output;
-        List.iter walk_clause clauses
-    | View_type viewed -> walk_type viewed
-    | Type_error -> ()
-  and walk_path_type (path_type : Syntax.path_type) =
-    walk_path path_type.path;
-    List.iter
-      (function
-        | Syntax.Type_argument argument -> walk_type argument
-        | Count _ -> ()
-        | Count_name name -> on_name name
-        | Constraint (name, argument) ->
-            on_name name;
-            walk_type argument)
-      path_type.arguments
-  and walk_capability (reference : Syntax.capability_reference) =
-    match reference.kind with
-    | Capability_path path -> walk_path_type path
-    | Self_capabilities name | Generic_capability name -> on_name name
-    | Associated_capabilities (base, name) ->
-        on_name base;
-        on_name name
-  and walk_condition (condition : Syntax.condition) =
-    List.iter
-      (fun (bound : Syntax.bound_condition) ->
-        walk_type bound.subject;
-        List.iter walk_path_type bound.bounds)
-      condition
-  and walk_capability_use (use : Syntax.capability_use) =
-    walk_capability use.capability;
-    Option.iter walk_condition use.unless;
-    List.iter walk_expression use.unless_values
-  and walk_loop_clause (clause : Syntax.loop_clause) =
-    Option.iter walk_condition clause.condition;
-    visit_loop_clause walk_expression { clause with condition = None }
-  and walk_clause (clause : Syntax.clause) =
-    Option.iter walk_condition clause.condition;
-    match clause.kind with
-    | Uses uses -> List.iter walk_capability_use uses
-    | Requires value | Ensures value -> walk_expression value
-    | Decreases measures -> List.iter walk_expression measures
-    | Modifies parts -> List.iter walk_expression parts
-    | Cost cost -> (
-        (match cost.resource with
-        | Calls (Call_parameter name) -> on_name name
-        | Calls (Call_capability capability) -> walk_path_type capability
-        | Calls (Call_method (capability, name)) ->
-            walk_path_type capability;
-            on_name name
-        | Metric _ -> ());
-        match cost.bound with Big_o value | At_most value | Exactly value -> walk_expression value)
-    | Clause_error -> ()
-  and walk_string_literal (literal : Syntax.string_literal) =
-    Option.iter walk_path literal.tag;
-    List.iter (fun (value, _) -> walk_expression value) literal.rest
-  and walk_expression (value : Syntax.expression) =
-    match value.kind with
-    | Name name -> on_name name
-    | Member (base, name) ->
-        walk_expression base;
-        on_name name
-    | String literal -> walk_string_literal literal
-    | Call (callee, arguments) ->
-        walk_expression callee;
-        List.iter
-          (fun (argument : Syntax.argument) ->
-            Option.iter on_name argument.label;
-            walk_expression argument.value)
-          arguments
-    | With (base, updates) ->
-        walk_expression base;
-        List.iter
-          (fun (update : Syntax.update) ->
-            match update.kind with
-            | Update { path; value } ->
-                List.iter on_name path;
-                walk_expression value
-            | Update_error -> ())
-          updates
-    | Is { value = tested; pattern; _ } ->
-        walk_expression tested;
-        walk_pattern pattern
-    | Quantified { binder; body; _ } ->
-        (match binder with
-        | Binder_in (bound, collection) ->
-            walk_pattern bound;
-            walk_expression collection
-        | Binder_type (name, type_) ->
-            on_name name;
-            walk_type type_);
-        walk_expression body
-    | Lambda { parameters; body } ->
-        List.iter
-          (fun ({ pattern; annotation } : Syntax.lambda_parameter) ->
-            walk_pattern pattern;
-            Option.iter
-              (fun (annotation : Syntax.parameter_annotation) -> walk_type annotation.type_)
-              annotation)
-          parameters;
-        walk_block body
-    | Match { scrutinees; arms } ->
-        List.iter walk_expression scrutinees;
-        List.iter
-          (fun (arm : Syntax.arm) ->
-            List.iter walk_pattern arm.patterns;
-            Option.iter walk_expression arm.guard;
-            walk_statement arm.body)
-          arms
-    | Bracket (base, items) ->
-        walk_expression base;
-        List.iter
-          (function
-            | Syntax.Item item -> walk_expression item
-            | Item_constraint (name, type_) ->
-                on_name name;
-                walk_type type_
-            | Item_type type_ -> walk_type type_)
-          items
-    | _ -> visit_expression_parts ~on_expression:walk_expression ~on_statement:walk_statement value
-  and walk_statement (statement : Syntax.statement) =
-    match statement.kind with
-    | Let { pattern = bound; annotation; value; else_; _ } ->
-        Option.iter walk_type annotation;
-        walk_expression value;
-        Option.iter walk_block else_;
-        walk_pattern bound
-    | For { pattern = bound; annotation; iterable; clauses; body; _ } ->
-        Option.iter walk_type annotation;
-        walk_expression iterable;
-        walk_pattern bound;
-        List.iter walk_loop_clause clauses;
-        walk_block body
-    | While { condition; clauses; body } ->
-        walk_expression condition;
-        List.iter walk_loop_clause clauses;
-        walk_block body
-    | _ ->
-        visit_statement_parts ~on_expression:walk_expression ~on_statement:walk_statement statement
-  and walk_block (block : Syntax.block) = List.iter walk_statement block.statements
-  and walk_pattern (pattern : Syntax.pattern) =
-    match pattern.kind with
-    | Wildcard | Pattern_error -> ()
-    | Binding name -> on_name name
-    | Qualified_constant constant -> walk_constant constant
-    | Literal literal -> walk_literal literal
-    | Pattern_range { start; stop; _ } ->
-        walk_range_end start;
-        walk_range_end stop
-    | Variant { name; fields } ->
-        on_name name;
-        Option.iter (List.iter walk_pattern_field) fields
-    | Record fields -> List.iter walk_pattern_field fields
-    | Tuple patterns | Alternatives patterns -> List.iter walk_pattern patterns
-  and walk_pattern_field (field : Syntax.pattern_field) =
-    match field.kind with
-    | Named_field (name, inner) ->
-        on_name name;
-        walk_pattern inner
-    | Field inner -> walk_pattern inner
-    | Rest -> ()
-  and walk_literal = function
-    | Literal_string literal -> walk_string_literal literal
-    | Literal_integer _ | Literal_true | Literal_false -> ()
-  and walk_constant = function
-    | Module_constant path -> walk_path path
-    | Type_constant (path, name) ->
-        walk_path path;
-        on_name name
-  and walk_range_end (range_end : Syntax.range_end) =
-    match range_end.kind with
-    | End_literal literal -> walk_literal literal
-    | End_constant constant -> walk_constant constant
-  in
-  let walk_generic (parameter : Syntax.generic_parameter) =
-    match parameter.kind with
-    | Type_parameter (name, bounds) ->
-        on_name name;
-        List.iter walk_path_type bounds
-    | Value_parameter (name, type_) ->
-        on_name name;
-        walk_type type_
-    | Generic_error -> ()
-  in
-  let walk_head (head : Syntax.type_head) =
-    walk_path head.path;
-    List.iter walk_generic head.generics
-  in
-  let walk_definition_name = function
-    | Syntax.Plain_name name -> on_name name
-    | Member_name (head, name) ->
-        walk_head head;
-        on_name name
-  in
-  let walk_parameter (parameter : Syntax.parameter) =
-    match parameter.kind with
-    | Named_parameter { name; type_; default; _ } ->
-        on_name name;
-        walk_type type_;
-        Option.iter walk_expression default
-    | Self_parameter _ | Parameter_error -> ()
-  in
-  let walk_signature (signature : Syntax.signature) =
-    walk_definition_name signature.name;
-    List.iter walk_generic signature.generics;
-    List.iter walk_parameter signature.parameters;
-    (match signature.result with
-    | Some (Returns result | Lends (_, result)) -> walk_type result
-    | None -> ());
-    List.iter walk_clause signature.clauses
-  in
-  let walk_fields (fields : Syntax.field list) =
-    List.iter
-      (fun (field : Syntax.field) ->
-        match field.kind with
-        | Field_declaration { name; type_; default } ->
-            on_name name;
-            walk_type type_;
-            Option.iter walk_expression default
-        | Field_error -> ())
-      fields
-  in
+let walk_definition_children visit (definition : Syntax.definition) =
   match definition.kind with
   | Function { signature; body } ->
-      walk_signature signature;
-      walk_block body
-  | Method_declaration signature -> walk_signature signature
+      walk_signature visit signature;
+      walk_block visit body
+  | Method_declaration signature -> walk_signature visit signature
   | Type_definition { name; generics; body; clauses; _ } ->
-      on_name name;
-      List.iter walk_generic generics;
+      visit.name name;
+      List.iter (walk_generic_parameter visit) generics;
       (match body with
-      | Fields fields -> walk_fields fields
+      | Fields fields -> List.iter (walk_field visit) fields
       | Variants variants ->
           List.iter
             (fun (variant : Syntax.variant) ->
-              on_name variant.name;
-              Option.iter walk_fields variant.fields)
+              visit.name variant.name;
+              Option.iter (List.iter (walk_field visit)) variant.fields)
             variants
       | Type_todo -> ());
       List.iter
         (fun (clause : Syntax.type_clause) ->
           match clause.kind with
-          | Type_invariant value | Potential value -> walk_expression value
-          | Derives traits -> List.iter walk_path_type traits)
+          | Type_invariant value | Potential value -> visit.expression value
+          | Derives traits -> List.iter (walk_path_type visit) traits)
         clauses
   | Trait { name; generics; requires; members } ->
-      on_name name;
-      List.iter walk_generic generics;
-      List.iter walk_path_type requires;
+      visit.name name;
+      List.iter (walk_generic_parameter visit) generics;
+      List.iter (walk_path_type visit) requires;
       List.iter
         (fun (member : Syntax.trait_member Syntax.node) ->
           match member.kind with
           | Associated_type (name, bounds) ->
-              on_name name;
-              List.iter walk_path_type bounds
-          | Associated_capability name -> on_name name
+              visit.name name;
+              List.iter (walk_path_type visit) bounds
+          | Associated_capability name -> visit.name name
           | Law law ->
-              on_name law.name;
-              List.iter walk_parameter law.parameters;
-              List.iter walk_expression law.requires;
-              walk_block law.body
+              visit.name law.name;
+              List.iter (walk_parameter visit) law.parameters;
+              List.iter visit.expression law.requires;
+              walk_block visit law.body
           | Trait_member_error -> ())
         members
-  | Impl { trait_; type_ = head; uses; members } ->
-      walk_path_type trait_;
-      walk_head head;
-      List.iter walk_capability uses;
+  | Impl { trait_; type_; uses; members } ->
+      walk_path_type visit trait_;
+      walk_type_head visit type_;
+      List.iter (walk_capability_reference visit) uses;
       List.iter
         (fun (member : Syntax.impl_member Syntax.node) ->
           match member.kind with
           | Associated_definition (name, type_) ->
-              on_name name;
-              walk_type type_
+              visit.name name;
+              walk_type_expression visit type_
           | Capability_definition (name, capabilities) ->
-              on_name name;
-              List.iter walk_capability_use capabilities
+              visit.name name;
+              List.iter (walk_capability_use visit) capabilities
           | Impl_member_error -> ())
         members
-  | Capability { name; _ } -> on_name name
+  | Capability { name; _ } -> visit.name name
   | Constant { name; type_; value } ->
-      walk_definition_name name;
-      walk_type type_;
-      walk_expression value
+      walk_definition_name visit name;
+      walk_type_expression visit type_;
+      visit.expression value
   | Test { name; uses; body } ->
-      walk_string_literal name;
-      List.iter walk_capability uses;
-      walk_block body
+      walk_string_literal visit name;
+      List.iter (walk_capability_reference visit) uses;
+      walk_block visit body
   | Theorem { name; generics; parameters; clauses; body } ->
-      on_name name;
-      List.iter walk_generic generics;
-      List.iter walk_parameter parameters;
-      List.iter walk_clause clauses;
-      walk_block body
-  | Law_proof { trait_; law; type_ = head; body } ->
-      walk_path_type trait_;
-      on_name law;
-      walk_head head;
-      walk_block body
-  | Definition_error { name; _ } -> Option.iter walk_definition_name name
+      visit.name name;
+      List.iter (walk_generic_parameter visit) generics;
+      List.iter (walk_parameter visit) parameters;
+      List.iter (walk_clause visit) clauses;
+      walk_block visit body
+  | Law_proof { trait_; law; type_; body } ->
+      walk_path_type visit trait_;
+      visit.name law;
+      walk_type_head visit type_;
+      walk_block visit body
+  | Definition_error { name; _ } -> Option.iter (walk_definition_name visit) name
+
+let make_deep_visitor visit =
+  let rec deep =
+    {
+      expression =
+        (fun value ->
+          visit.expression value;
+          walk_expression_children deep value);
+      statement =
+        (fun statement ->
+          visit.statement statement;
+          walk_statement_children deep statement);
+      pattern =
+        (fun pattern ->
+          visit.pattern pattern;
+          walk_pattern_children deep pattern);
+      name = visit.name;
+    }
+  in
+  deep
+
+let make_expression_visitor on_expression =
+  let rec visit =
+    {
+      ignore_all with
+      expression = on_expression;
+      statement = (fun statement -> walk_statement_children visit statement);
+    }
+  in
+  visit
+
+let walk_expression visit value = (make_deep_visitor visit).expression value
+let walk_definition visit definition = walk_definition_children (make_deep_visitor visit) definition
+
+let contains_break (body : Syntax.block) =
+  let has_break = ref false in
+  let rec visit =
+    {
+      ignore_all with
+      statement =
+        (fun statement ->
+          match statement.kind with
+          | For _ | While _ -> ()
+          | _ -> walk_statement_children visit statement);
+      expression =
+        (fun value ->
+          match value.kind with
+          | Break -> has_break := true
+          | Lambda _ -> ()
+          | _ -> walk_expression_children visit value);
+    }
+  in
+  walk_block visit body;
+  !has_break
 
 let collect_names (spans : Source.Definition_span.t array) (definition : Syntax.definition) =
   let names = ref [] in
-  walk_names ~on_name:(fun name -> names := name :: !names) definition;
+  walk_definition { ignore_all with name = (fun name -> names := name :: !names) } definition;
   List.stable_sort
     (fun (left : Syntax.name) (right : Syntax.name) ->
       compare spans.(left.id).start spans.(right.id).start)

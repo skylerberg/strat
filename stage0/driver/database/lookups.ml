@@ -157,18 +157,17 @@ let may_abort (database : Tracker.t) recorder path =
 
 let collect_bare_names (definition : Syntax.definition) =
   let entries = ref [] in
-  let rec visit_expression (value : Syntax.expression) =
-    (match value.kind with
-    | Name name -> entries := (value.id, name.text) :: !entries
-    | Self_value -> entries := (value.id, "self") :: !entries
-    | _ -> ());
-    Syntax_walk.visit_expression_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      value
-  and visit_statement statement =
-    Syntax_walk.visit_statement_parts ~on_expression:visit_expression ~on_statement:visit_statement
-      statement
-  in
-  Syntax_walk.visit_definition ~on_statement:visit_statement visit_expression definition;
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      expression =
+        (fun value ->
+          match value.kind with
+          | Name name -> entries := (value.id, name.text) :: !entries
+          | Self_value -> entries := (value.id, "self") :: !entries
+          | _ -> ());
+    }
+    definition;
   List.rev !entries
 
 let collect_parameter_types (definition : Syntax.definition) =

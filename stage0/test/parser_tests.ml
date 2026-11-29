@@ -416,20 +416,32 @@ let list_ids (definition : Syntax.definition) =
     if value.id >= parent then
       Harness.fail "an expression's id %d is not before its parent's %d" value.id parent;
     ids := value.id :: !ids;
-    Syntax_walk.visit_expression_parts
-      ~on_expression:(check_expression ~parent:value.id)
-      ~on_statement:(check_statement ~parent:value.id)
+    Syntax_walk.walk_expression_children
+      {
+        Syntax_walk.ignore_all with
+        expression = check_expression ~parent:value.id;
+        statement = check_statement ~parent:value.id;
+      }
       value
   and check_statement ~parent (written : Syntax.statement) =
     if written.id >= parent then
       Harness.fail "a statement's id %d is not before its parent's %d" written.id parent;
     ids := written.id :: !ids;
-    Syntax_walk.visit_statement_parts
-      ~on_expression:(check_expression ~parent:written.id)
-      ~on_statement:(check_statement ~parent:written.id)
+    Syntax_walk.walk_statement_children
+      {
+        Syntax_walk.ignore_all with
+        expression = check_expression ~parent:written.id;
+        statement = check_statement ~parent:written.id;
+      }
       written
   in
-  Syntax_walk.visit_definition (check_expression ~parent:definition.id) definition;
+  Syntax_walk.walk_definition_children
+    {
+      Syntax_walk.ignore_all with
+      expression = check_expression ~parent:definition.id;
+      statement = check_statement ~parent:definition.id;
+    }
+    definition;
   !ids
 
 let () =

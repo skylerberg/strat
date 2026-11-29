@@ -253,9 +253,15 @@ let rec check_expression_with_context ?context cursor (value : Syntax.expression
       match group inner with
       | Some Lowest -> report_problem cursor value inner ~right:true Lowest_operand
       | _ -> ())
-  | _ -> Syntax_walk.visit_children (fun inner -> check_expression_with_context cursor inner) value
+  | _ ->
+      Syntax_walk.walk_expression_children
+        (Syntax_walk.make_expression_visitor (fun inner ->
+             check_expression_with_context cursor inner))
+        value
 
 let check_expression cursor value = check_expression_with_context cursor value
 
 let check_definition cursor definition =
-  Syntax_walk.visit_definition (check_expression cursor) definition
+  Syntax_walk.walk_definition_children
+    (Syntax_walk.make_expression_visitor (check_expression cursor))
+    definition

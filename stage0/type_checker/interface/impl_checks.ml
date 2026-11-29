@@ -269,16 +269,22 @@ let list_callback_contracts (definition : Syntax.definition) =
 
 let list_named_definitions (resolved : Resolve.resolved) clauses =
   let targets = ref [] in
-  let rec visit (expression : Syntax.expression) =
-    (match expression.kind with
-    | Name name | Member (_, name) -> (
-        match resolved.names.(name.id) with
-        | Some ((Definition _ | Variant _ | Module _) as target) -> targets := target :: !targets
-        | _ -> ())
-    | _ -> ());
-    Syntax_walk.visit_children visit expression
+  let visit =
+    Syntax_walk.make_deep_visitor
+      {
+        Syntax_walk.ignore_all with
+        expression =
+          (fun expression ->
+            match expression.kind with
+            | Name name | Member (_, name) -> (
+                match resolved.names.(name.id) with
+                | Some ((Definition _ | Variant _ | Module _) as target) ->
+                    targets := target :: !targets
+                | _ -> ())
+            | _ -> ());
+      }
   in
-  List.iter (Syntax_walk.visit_clause visit) clauses;
+  List.iter (Syntax_walk.walk_clause visit) clauses;
   List.rev !targets
 
 let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trait declaration =

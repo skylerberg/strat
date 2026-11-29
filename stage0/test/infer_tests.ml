@@ -40,17 +40,20 @@ let locate_expression text written occurrence =
               span.stop - span.start
             in
             let is_exact value = measure value = String.length written in
-            let rec visit (value : Syntax.expression) =
-              (if base + spans.(value.id).start = offset then
-                 match !best with
-                 | Some (other : Syntax.expression)
-                   when is_exact other || ((not (is_exact value)) && measure other <= measure value)
-                   ->
-                     ()
-                 | _ -> best := Some value);
-              Syntax_walk.visit_children visit value
-            in
-            Syntax_walk.visit_definition visit definition;
+            Syntax_walk.walk_definition
+              {
+                Syntax_walk.ignore_all with
+                expression =
+                  (fun value ->
+                    if base + spans.(value.id).start = offset then
+                      match !best with
+                      | Some (other : Syntax.expression)
+                        when is_exact other
+                             || ((not (is_exact value)) && measure other <= measure value) ->
+                          ()
+                      | _ -> best := Some value);
+              }
+              definition;
             Option.map (fun value -> (value, result)) !best
         | _ -> None)
       ((Support.make_names packages).list_declarations_in file)
