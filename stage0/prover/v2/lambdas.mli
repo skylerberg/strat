@@ -1,3 +1,10 @@
+val bind_callback_inputs :
+  Spec.context ->
+  Core.local list ->
+  (Types.ty * Logic.term * Logic.term option) list ->
+  use_exit:bool ->
+  Spec.context
+
 val make_callback_ensures_term :
   Logic.term ->
   Logic.sort ->

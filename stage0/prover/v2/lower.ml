@@ -416,23 +416,10 @@ and havoc_provided_mut (ctx : Lower_state.context) (store : Store.t) : Vc.block 
         (vc @ Vc.assume valid @ write_vc, Store.note_valid store ty fresh))
       ([], store) ctx.provided_mut
 
-and lower_lend (ctx : Lower_state.context) (store : Store.t) ~(part : Mir.local) (call : Mir.call) :
-    Vc.block * Lower_state.outcome =
+and prepare_call (ctx : Lower_state.context) (store : Store.t) ~lends (call : Mir.call) =
   let env = Theory.env ctx.theory in
-  let part_key = Locals.make_key ctx.infos part in
-  let part_declared_type =
-    Encoding.substitute_declared_type env ctx.substitution ctx.infos.(part).type_
-  in
-  let part_type = Types.erase_views part_declared_type in
-  let lend_mode =
-    match ctx.infos.(part).kind with
-    | Lent mode -> mode
-    | Source { mode; _ } -> mode
-    | Temporary -> Language.Mode.Read
-  in
   let callee =
-    Callee.resolve env ctx.substitution call.callee.target ~lends:(Some lend_mode)
-      ~uses:call.callee.uses
+    Callee.resolve env ctx.substitution call.callee.target ~lends ~uses:call.callee.uses
   in
   let is_recursive =
     match callee.target with
@@ -469,6 +456,29 @@ and lower_lend (ctx : Lower_state.context) (store : Store.t) ~(part : Mir.local)
     match ctx.termination with
     | Some termination -> Termination.check_call termination ~origin:call.origin callee values
     | None -> []
+  in
+  (callee, is_recursive, args_vc @ callback_args_vc @ term_vc, store, values)
+
+and finish_provided_mut (ctx : Lower_state.context) (store : Store.t) (callee : Callee.t) =
+  if ctx.provided_mut <> [] && Env.remove_panic callee.uses <> Types.no_capabilities then
+    havoc_provided_mut ctx store
+  else ([], store)
+
+and lower_lend (ctx : Lower_state.context) (store : Store.t) ~(part : Mir.local) (call : Mir.call) :
+    Vc.block * Lower_state.outcome =
+  let env = Theory.env ctx.theory in
+  let part_key = Locals.make_key ctx.infos part in
+  let part_declared_type =
+    Encoding.substitute_declared_type env ctx.substitution ctx.infos.(part).type_
+  in
+  let part_type = Types.erase_views part_declared_type in
+  let lend_mode =
+    match ctx.infos.(part).kind with
+    | Lent mode | Source { mode; _ } -> mode
+    | Temporary -> Language.Mode.Read
+  in
+  let callee, is_recursive, prefix_vc, store, values =
+    prepare_call ctx store ~lends:(Some lend_mode) call
   in
   let lend_vc, store, lent_term =
     Calls.apply_lend ctx.theory ?charges:ctx.charges ~is_recursive ~source:ctx.source
@@ -484,70 +494,22 @@ and lower_lend (ctx : Lower_state.context) (store : Store.t) ~(part : Mir.local)
           (Store.Single idx_term)
     | _ -> ([], store)
   in
-  let prov_vc, store =
-    if ctx.provided_mut <> [] && Env.remove_panic callee.uses <> Types.no_capabilities then
-      havoc_provided_mut ctx store
-    else ([], store)
-  in
+  let prov_vc, store = finish_provided_mut ctx store callee in
   let store = Store.bind store part_key part_type lent_term in
-  ( args_vc @ callback_args_vc @ term_vc @ lend_vc @ alias_vc @ prov_vc,
-    Lower_state.continue_with store )
+  (prefix_vc @ lend_vc @ alias_vc @ prov_vc, Lower_state.continue_with store)
 
 and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call : Mir.call) :
     Vc.block * Lower_state.outcome =
   let env = Theory.env ctx.theory in
   let declared_result_type =
-    match destination with
-    | Some (target : Mir.place) -> (
-        match target.projections with
-        | [] -> (
-            match target.root with
-            | Local local ->
-                Encoding.substitute_declared_type env ctx.substitution ctx.infos.(local).type_
-            | _ -> Encoding.compute_place_type env ctx.substitution ctx.infos target)
-        | _ -> Encoding.compute_place_type env ctx.substitution ctx.infos target)
+    match (destination : Mir.place option) with
+    | Some { root = Local local; projections = [] } ->
+        Encoding.substitute_declared_type env ctx.substitution ctx.infos.(local).type_
+    | Some target -> Encoding.compute_place_type env ctx.substitution ctx.infos target
     | None -> Types.unit
   in
   let result_type = Types.erase_views declared_result_type in
-  let callee =
-    Callee.resolve env ctx.substitution call.callee.target ~lends:None ~uses:call.callee.uses
-  in
-  let is_recursive =
-    match callee.target with
-    | Definition def ->
-        List.exists (Path.equal def.path) (env.lookups.list_recursion_group env.current)
-    | _ -> false
-  in
-  let args_vc, store, values =
-    List.fold_left
-      (fun (vc, store, acc) (position, (argument : Mir.argument)) ->
-        let arg_vc, term = Lower_state.read_operand ctx store argument.value in
-        let acc_vc, store = Lower_state.record_operand_accesses ctx store argument.value in
-        let passed_place =
-          match (argument.mode, argument.value) with
-          | Mut, Borrow { place; _ } -> Some (Lower_state.make_passed_place ctx place)
-          | _ -> None
-        in
-        let declared_type =
-          Encoding.substitute_declared_type env ctx.substitution
-            (Mir.extract_operand_type argument.value)
-        in
-        let ty = Types.erase_views declared_type in
-        let passed : Calls.passed =
-          { position; mode = argument.mode; passed_place; type_ = ty; declared_type; term }
-        in
-        (vc @ arg_vc @ acc_vc, store, acc @ [ passed ]))
-      ([], store, [])
-      (List.mapi (fun i a -> (i, a)) call.arguments)
-  in
-  let callback_args_vc =
-    Lambdas.verify_callback_arguments ~lower_statements ctx store callee call values
-  in
-  let term_vc =
-    match ctx.termination with
-    | Some termination -> Termination.check_call termination ~origin:call.origin callee values
-    | None -> []
-  in
+  let callee, is_recursive, prefix_vc, store, values = prepare_call ctx store ~lends:None call in
   let call_vc, store, result =
     match (callee.target, call.callee.target) with
     | Callee.Function_value, Core.Indirect callee_op ->
@@ -565,45 +527,18 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
               List.find_opt (fun (cb_key, _, _) -> cb_key = key) ctx.callbacks
           | _ -> None
         in
-        let bind_cb (cb : Mir.callback) entry_vals exit_vals result_opt =
-          let count = min (List.length cb.inputs) (List.length entry_vals) in
-          let locals, old_locals, types =
-            List.fold_left
-              (fun (locals, old_locals, types) (input_local, ((entry_p : Calls.passed), exit_t)) ->
-                let key = Locals.Core_local input_local in
-                ( Locals.add key exit_t locals,
-                  Locals.add key entry_p.term old_locals,
-                  Locals.add key entry_p.type_ types ))
-              (store.locals, store.old_locals, store.types)
-              (List.combine (List.take count cb.inputs)
-                 (List.combine (List.take count entry_vals) (List.take count exit_vals)))
-          in
-          {
-            Spec.theory = ctx.theory;
-            source = ctx.source;
-            substitution = ctx.substitution;
-            locals;
-            types;
-            old_locals;
-            self = store.self;
-            old_self = store.old_self;
-            self_type = store.self_type;
-            result = result_opt;
-            final_result = None;
-            visited = store.visited;
-            lambdas = [||];
-            binders = [];
-            holds_when = [];
-          }
+        let cb_base =
+          Store.to_spec_context ctx.theory ~source:ctx.source ~substitution:ctx.substitution store
         in
         let cb_req_vc =
           match callback_entry with
           | Some (_, cb_name, cb) ->
-              let entry_terms = List.map (fun (p : Calls.passed) -> p.term) values in
+              let params = List.map (fun (p : Calls.passed) -> (p.type_, p.term, None)) values in
+              let req_ctx = Lambdas.bind_callback_inputs cb_base cb.inputs params ~use_exit:false in
               List.concat_map
                 (fun (req : Mir.formula) ->
-                  let ev = Spec.eval (bind_cb cb values entry_terms None) req in
-                  Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions
+                  let ev = Spec.eval req_ctx req in
+                  Vc.of_evaluated ev
                   @ Vc.assert_check
                       (Vc.make_check location
                          (Callback_precondition
@@ -619,45 +554,15 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
         let has_mut =
           List.exists (fun (passed : Calls.passed) -> passed.mode = Language.Mode.Mut) values
         in
-        let havoc_vc, finalize_muts, store, exit_values =
-          if not has_mut then
-            ( [],
-              (fun s -> ([], s)),
-              store,
-              List.map (fun (p : Calls.passed) -> (p.position, p.term)) values )
-          else
-            let vc, fins, store, exits =
-              List.fold_left
-                (fun (vc, fins, store, exits) (passed : Calls.passed) ->
-                  if passed.mode <> Language.Mode.Mut then
-                    (vc, fins, store, exits @ [ (passed.position, passed.term) ])
-                  else
-                    match passed.passed_place with
-                    | Some place ->
-                        let fresh =
-                          Logic.Symbol
-                            (Symbols.fresh (Theory.symbols ctx.theory) "cb_mut"
-                               (Encoding.sort_of passed.type_))
-                        in
-                        let valid = Theory.make_validity ctx.theory passed.type_ fresh in
-                        let stage = place.write store fresh in
-                        ( vc @ Vc.assume valid @ stage.setup,
-                          stage.finalize :: fins,
-                          Store.note_valid stage.store passed.type_ fresh,
-                          exits @ [ (passed.position, fresh) ] )
-                    | None -> (vc, fins, store, exits @ [ (passed.position, passed.term) ]))
-                ([], [], store, []) values
-            in
-            let finalize_all end_store =
-              List.fold_left
-                (fun (acc_vc, acc_s) fin ->
-                  let f_vc, next_s = fin acc_s in
-                  (acc_vc @ f_vc, next_s))
-                ([], end_store) (List.rev fins)
-            in
-            (vc, finalize_all, store, exits)
+        let havoc_vc, finalize_muts, store, written =
+          Calls.havoc_mut ctx.theory store values ~list_modified:(fun _ -> None)
         in
-        let exit_terms = List.map snd exit_values in
+        let exit_values =
+          List.map
+            (fun (p : Calls.passed) ->
+              (p.position, Option.value (List.assoc_opt p.position written) ~default:p.term))
+            values
+        in
         let result =
           if has_mut || Env.remove_panic callee.uses <> Types.no_capabilities then
             Logic.Symbol
@@ -671,9 +576,19 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
         let cb_ens_vc =
           match callback_entry with
           | Some (_, _, cb) ->
+              let params =
+                List.map2
+                  (fun (p : Calls.passed) (_, exit_t) -> (p.type_, p.term, Some exit_t))
+                  values exit_values
+              in
+              let ens_ctx =
+                Lambdas.bind_callback_inputs
+                  { cb_base with result = Some result }
+                  cb.inputs params ~use_exit:true
+              in
               List.concat_map
                 (fun (ens : Mir.formula) ->
-                  let ev = Spec.eval (bind_cb cb values exit_terms (Some result)) ens in
+                  let ev = Spec.eval ens_ctx ens in
                   Vc.assume_all ev.assumptions @ Vc.assume ev.term)
                 cb.ensures
           | None -> []
@@ -694,20 +609,8 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
         let cost_vc, after_cb_store =
           match (ctx.charges, callee_ty) with
           | Some tracker, Types.Function fn_ty when not ctx.is_ghost ->
-              let charge_values =
-                List.map
-                  (fun (p : Calls.passed) : Charges.passed ->
-                    {
-                      position = p.position;
-                      mode = p.mode;
-                      type_ = p.type_;
-                      declared_type = p.declared_type;
-                      term = p.term;
-                    })
-                  values
-              in
               Charges.spend_indirect_call tracker ~before:store ~after:after_cb_store ~location
-                fn_ty callee_term charge_values ~changed:exit_values
+                fn_ty callee_term (Calls.to_charge_passed values) ~changed:exit_values
                 ~result_type:declared_result_type ~result
           | _ -> ([], after_cb_store)
         in
@@ -720,18 +623,12 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
           ~substitution:ctx.substitution ~is_ghost:ctx.is_ghost store ~origin:call.origin
           ~result_type ~declared_result_type callee values
   in
-  let prov_vc, store =
-    if ctx.provided_mut <> [] && Env.remove_panic callee.uses <> Types.no_capabilities then
-      havoc_provided_mut ctx store
-    else ([], store)
-  in
+  let prov_vc, store = finish_provided_mut ctx store callee in
   match destination with
   | Some target ->
       let write_vc, store = Lower_state.write_place ctx store target result in
-      ( args_vc @ callback_args_vc @ term_vc @ call_vc @ prov_vc @ write_vc,
-        Lower_state.continue_with store )
-  | None ->
-      (args_vc @ callback_args_vc @ term_vc @ call_vc @ prov_vc, Lower_state.continue_with store)
+      (prefix_vc @ call_vc @ prov_vc @ write_vc, Lower_state.continue_with store)
+  | None -> (prefix_vc @ call_vc @ prov_vc, Lower_state.continue_with store)
 
 and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : Mir.statement) :
     Vc.block * Lower_state.outcome =

@@ -320,113 +320,84 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
               Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions @ Vc.assume ev.term)
             own_reqs
     in
-    let on_return (exit_store : Store.t) (returned : Logic.term option)
-        (return_origin : Core.origin) =
-      let exit_location = Env.locate env source return_origin in
-      let ret_valid_vc =
-        match (returned, output) with
-        | Some term, Some out_ty
-          when Theory.has_invariants theory out_ty
-               && not (Store.is_known_valid exit_store out_ty term) -> (
-            let goal, assumes = Theory.make_validity_with_assumptions theory out_ty term in
-            match goal with
-            | Logic.Boolean true -> []
-            | goal ->
-                Vc.assume_all assumes
-                @ Vc.assert_check
-                    (Vc.make_check exit_location
-                       (Invariant_may_fail { type_ = out_ty; moment = Returned_value })
-                       goal))
-        | _ -> []
-      in
-      let mut_valid_vc =
-        List.concat_map
-          (fun (parameter : Mir.parameter) ->
-            if parameter.mode <> Language.Mode.Mut then []
-            else
-              let ty = Encoding.substitute_type env substitution parameter.type_ in
-              if not (Theory.has_invariants theory ty) then []
+    let check_mut_parameter_invariants ~location store =
+      List.concat_map
+        (fun (parameter : Mir.parameter) ->
+          if parameter.mode <> Language.Mode.Mut then []
+          else
+            let ty = Encoding.substitute_type env substitution parameter.type_ in
+            match read_parameter_value store parameter with
+            | Some term ->
+                let moment : Catalog.Prover.invariant_moment =
+                  match parameter.local with
+                  | Self -> Self_at_return
+                  | _ -> Mut_parameter_at_return (Env.read_parameter_name parameter)
+                in
+                fst (Calls.assert_type_invariant theory store ~location ~moment ty term)
+            | None -> [])
+        contract.parameters
+    in
+    let check_ensures_clauses ~location ~moment ~result ?final_result ?(predicate = fun _ -> true)
+        store =
+      List.concat_map
+        (fun ((clauses : Contracts.clauses), clause_sub) ->
+          let ctx =
+            make_clause_context theory clauses ~substitution:clause_sub
+              ~entry_parameters:contract.parameters ~entry_store ~exit_store:store ~result
+              ?final_result ()
+          in
+          List.concat_map
+            (fun (ensured : Mir.formula) ->
+              if not (predicate ensured) then []
               else
-                match (parameter.local, read_parameter_value exit_store parameter) with
-                | Self, Some term -> (
-                    if Store.is_known_valid exit_store ty term then []
-                    else
-                      let goal, assumes =
-                        Theory.make_validity_with_assumptions theory ~includes_ranges:false ty term
-                      in
-                      match goal with
-                      | Logic.Boolean true -> []
-                      | goal ->
-                          Vc.assume_all assumes
-                          @ Vc.assert_check
-                              (Vc.make_check exit_location
-                                 (Invariant_may_fail { type_ = ty; moment = Self_at_return })
-                                 goal))
-                | _, Some term -> (
-                    if Store.is_known_valid exit_store ty term then []
-                    else
-                      let goal, assumes =
-                        Theory.make_validity_with_assumptions theory ~includes_ranges:false ty term
-                      in
-                      match goal with
-                      | Logic.Boolean true -> []
-                      | goal ->
-                          Vc.assume_all assumes
-                          @ Vc.assert_check
-                              (Vc.make_check exit_location
-                                 (Invariant_may_fail
-                                    {
-                                      type_ = ty;
-                                      moment =
-                                        Mut_parameter_at_return (Env.read_parameter_name parameter);
-                                    })
-                                 goal))
-                | _, None -> [])
-          contract.parameters
-      in
-      let ensures_vc =
-        List.concat_map
-          (fun ((clauses : Contracts.clauses), clause_sub) ->
-            let ctx =
-              make_clause_context theory clauses ~substitution:clause_sub
-                ~entry_parameters:contract.parameters ~entry_store ~exit_store ~result:returned ()
-            in
-            List.concat_map
-              (fun (ensured : Mir.formula) ->
                 let ev = Spec.eval ctx ensured in
                 let check =
                   Vc.make_check ~holds_when:ensured.holds_when
                     ~cited:(clauses.callee.key, ensured.origin)
-                    exit_location
+                    location
                     (Postcondition
                        {
                          clause = Env.quote clauses.callee ensured.origin;
                          promiser =
                            (if clauses.inherited then Some (Contracts.find_promiser clauses.callee)
                             else None);
-                         moment = At_return;
+                         moment;
                        })
                     ev.term
                 in
-                Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions @ Vc.assert_check check)
-              clauses.ensures)
-          all_cases
+                Vc.of_evaluated ev @ Vc.assert_check check)
+            clauses.ensures)
+        all_cases
+    in
+    let check_cost_promises ~location ~result store =
+      if is_specification_only then []
+      else
+        List.concat_map
+          (fun (clause_sub, clause_entry_store, case_promises) ->
+            List.concat_map
+              (fun (promise : Charges.promise) ->
+                Charges.check_promise
+                  ~cited:(promise.written_in.key, promise.clause.origin)
+                  theory ~substitution:clause_sub store promise ~at:clause_entry_store ~result
+                  ~final_result:None ~location)
+              case_promises)
+          promise_cases
+    in
+    let on_return (exit_store : Store.t) (returned : Logic.term option)
+        (return_origin : Core.origin) =
+      let location = Env.locate env source return_origin in
+      let ret_valid_vc =
+        match (returned, output) with
+        | Some term, Some out_ty ->
+            fst
+              (Calls.assert_type_invariant ~includes_ranges:true theory exit_store ~location
+                 ~moment:Returned_value out_ty term)
+        | _ -> []
       in
-      let cost_promises_vc =
-        if is_specification_only then []
-        else
-          List.concat_map
-            (fun (clause_sub, clause_entry_store, case_promises) ->
-              List.concat_map
-                (fun (promise : Charges.promise) ->
-                  Charges.check_promise
-                    ~cited:(promise.written_in.key, promise.clause.origin)
-                    theory ~substitution:clause_sub exit_store promise ~at:clause_entry_store
-                    ~result:returned ~final_result:None ~location:exit_location)
-                case_promises)
-            promise_cases
-      in
-      ret_valid_vc @ mut_valid_vc @ ensures_vc @ cost_promises_vc
+      ret_valid_vc
+      @ check_mut_parameter_invariants ~location exit_store
+      @ check_ensures_clauses ~location ~moment:At_return ~result:returned exit_store
+      @ check_cost_promises ~location ~result:returned exit_store
     in
     let lend_output =
       match signature with
@@ -436,60 +407,18 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
     in
     let on_yield (exit_store : Store.t) (mode : Language.Mode.t) (lent_term : Logic.term) write_back
         (yield_origin : Core.origin) =
-      let exit_location = Env.locate env source yield_origin in
+      let location = Env.locate env source yield_origin in
       let lend_ty = match lend_output with Some (_, ty) -> Some ty | None -> output in
       let part_valid_vc =
         match lend_ty with
-        | Some ty
-          when Theory.has_invariants theory ty && not (Store.is_known_valid exit_store ty lent_term)
-          -> (
-            let goal, assumes =
-              Theory.make_validity_with_assumptions theory ~includes_ranges:false ty lent_term
-            in
-            match goal with
-            | Logic.Boolean true -> []
-            | goal ->
-                Vc.assume_all assumes
-                @ Vc.assert_check
-                    (Vc.make_check exit_location
-                       (Invariant_may_fail { type_ = ty; moment = Part_lent })
-                       goal))
-        | _ -> []
-      in
-      let check_ensures_for ~moment ~final_result ~predicate store =
-        List.concat_map
-          (fun ((clauses : Contracts.clauses), clause_sub) ->
-            let ctx =
-              make_clause_context theory clauses ~substitution:clause_sub
-                ~entry_parameters:contract.parameters ~entry_store ~exit_store:store
-                ~result:(Some lent_term) ?final_result ()
-            in
-            List.concat_map
-              (fun (ensured : Mir.formula) ->
-                if not (predicate ensured) then []
-                else
-                  let ev = Spec.eval ctx ensured in
-                  let check =
-                    Vc.make_check ~holds_when:ensured.holds_when
-                      ~cited:(clauses.callee.key, ensured.origin)
-                      exit_location
-                      (Postcondition
-                         {
-                           clause = Env.quote clauses.callee ensured.origin;
-                           promiser =
-                             (if clauses.inherited then
-                                Some (Contracts.find_promiser clauses.callee)
-                              else None);
-                           moment;
-                         })
-                      ev.term
-                  in
-                  Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions @ Vc.assert_check check)
-              clauses.ensures)
-          all_cases
+        | Some ty ->
+            fst
+              (Calls.assert_type_invariant theory exit_store ~location ~moment:Part_lent ty
+                 lent_term)
+        | None -> []
       in
       let where_lent_vc =
-        check_ensures_for ~moment:Where_lent ~final_result:None
+        check_ensures_clauses ~location ~moment:Where_lent ~result:(Some lent_term)
           ~predicate:(fun ensured ->
             mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end ensured))
           exit_store
@@ -509,75 +438,13 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
             | None -> ([], exit_store)
           in
           let finish_vc, final_store = Store.finish_all_lends final_store in
-          let mut_valid_vc =
-            List.concat_map
-              (fun (parameter : Mir.parameter) ->
-                if parameter.mode <> Language.Mode.Mut then []
-                else
-                  let ty = Encoding.substitute_type env substitution parameter.type_ in
-                  if not (Theory.has_invariants theory ty) then []
-                  else
-                    match (parameter.local, read_parameter_value final_store parameter) with
-                    | Self, Some term -> (
-                        if Store.is_known_valid final_store ty term then []
-                        else
-                          let goal, assumes =
-                            Theory.make_validity_with_assumptions theory ~includes_ranges:false ty
-                              term
-                          in
-                          match goal with
-                          | Logic.Boolean true -> []
-                          | goal ->
-                              Vc.assume_all assumes
-                              @ Vc.assert_check
-                                  (Vc.make_check exit_location
-                                     (Invariant_may_fail { type_ = ty; moment = Self_at_return })
-                                     goal))
-                    | _, Some term -> (
-                        if Store.is_known_valid final_store ty term then []
-                        else
-                          let goal, assumes =
-                            Theory.make_validity_with_assumptions theory ~includes_ranges:false ty
-                              term
-                          in
-                          match goal with
-                          | Logic.Boolean true -> []
-                          | goal ->
-                              Vc.assume_all assumes
-                              @ Vc.assert_check
-                                  (Vc.make_check exit_location
-                                     (Invariant_may_fail
-                                        {
-                                          type_ = ty;
-                                          moment =
-                                            Mut_parameter_at_return
-                                              (Env.read_parameter_name parameter);
-                                        })
-                                     goal))
-                    | _, None -> [])
-              contract.parameters
-          in
-          let at_lend_end_vc =
-            check_ensures_for ~moment:At_lend_end ~final_result:(Some final_term)
-              ~predicate:Spec.holds_at_lend_end final_store
-          in
-          Vc.assume final_valid @ write_vc @ finish_vc @ mut_valid_vc @ at_lend_end_vc
+          Vc.assume final_valid @ write_vc @ finish_vc
+          @ check_mut_parameter_invariants ~location final_store
+          @ check_ensures_clauses ~location ~moment:At_lend_end ~result:(Some lent_term)
+              ~final_result:final_term ~predicate:Spec.holds_at_lend_end final_store
       in
-      let yield_cost_vc =
-        if is_specification_only then []
-        else
-          List.concat_map
-            (fun (clause_sub, clause_entry_store, case_promises) ->
-              List.concat_map
-                (fun (promise : Charges.promise) ->
-                  Charges.check_promise
-                    ~cited:(promise.written_in.key, promise.clause.origin)
-                    theory ~substitution:clause_sub exit_store promise ~at:clause_entry_store
-                    ~result:(Some lent_term) ~final_result:None ~location:exit_location)
-                case_promises)
-            promise_cases
-      in
-      part_valid_vc @ where_lent_vc @ lend_end_vc @ yield_cost_vc
+      part_valid_vc @ where_lent_vc @ lend_end_vc
+      @ check_cost_promises ~location ~result:(Some lent_term) exit_store
     in
     let callbacks =
       List.filter_map

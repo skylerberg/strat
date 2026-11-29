@@ -82,6 +82,52 @@ let havoc_mut (theory : Theory.t) (store : Store.t) (values : passed list) ~list
   in
   (vc, finalize_all, store, written)
 
+let assert_type_invariant ?(includes_ranges = false) ?(assume_valid = false) (theory : Theory.t)
+    (store : Store.t) ~location ~moment ty term =
+  if (not (Theory.has_invariants theory ty)) || Store.is_known_valid store ty term then ([], store)
+  else
+    let goal, assumes = Theory.make_validity_with_assumptions theory ~includes_ranges ty term in
+    match goal with
+    | Logic.Boolean true -> ([], Store.note_valid store ty term)
+    | goal ->
+        let assumed = if assume_valid then Vc.assume goal else [] in
+        ( Vc.assume_all assumes
+          @ Vc.assert_check
+              (Vc.make_check location (Invariant_may_fail { type_ = ty; moment }) goal)
+          @ assumed,
+          Store.note_valid store ty term )
+
+let check_argument_invariants theory store ~location (values : passed list) =
+  List.fold_left
+    (fun (vc, store) (passed : passed) ->
+      let check_vc, store =
+        assert_type_invariant ~includes_ranges:true ~assume_valid:true theory store ~location
+          ~moment:(When_passed { at = location; callee = None })
+          passed.type_ passed.term
+      in
+      (vc @ check_vc, store))
+    ([], store) values
+
+let assume_contract_ensures theory (definition : Callee.definition) (contract : Contracts.contract)
+    ~entries ~exits ~result ?final_result ~required ?(predicate = fun _ -> true) () =
+  List.concat_map
+    (fun (clauses : Contracts.clauses) ->
+      let sub = definition.substitution_of clauses in
+      let ctx =
+        Spec.bind_clauses theory clauses ~substitution:sub ~entries ~exits ~result ?final_result ()
+      in
+      List.concat_map
+        (fun (ensured : Mir.formula) ->
+          if not (predicate ensured) then []
+          else
+            try
+              let ev = Spec.eval ctx ensured in
+              Vc.assume_all (List.map (Logic.( ==> ) required) ev.assumptions)
+              @ Vc.assume (Logic.( ==> ) required ev.term)
+            with Env.Unsupported _ -> [])
+        clauses.ensures)
+    (Contracts.list_clause_sets contract)
+
 let bind_clauses_context theory (clauses : Contracts.clauses) ~substitution ~entries ~exits ~result
     ?final_result () =
   Spec.bind_clauses theory clauses ~substitution ~entries ~exits ~result ?final_result ()
@@ -278,32 +324,7 @@ let apply theory ?charges ?(is_recursive = false) ~source ~substitution:_ ~is_gh
   let arg_valid_vc, store =
     match callee.target with
     | Intrinsic _ -> ([], store)
-    | Definition _ | Function_value ->
-        List.fold_left
-          (fun (vc, store) (passed : passed) ->
-            if
-              (not (Theory.has_invariants theory passed.type_))
-              || Store.is_known_valid store passed.type_ passed.term
-            then (vc, store)
-            else
-              let goal, assumes =
-                Theory.make_validity_with_assumptions theory passed.type_ passed.term
-              in
-              match goal with
-              | Logic.Boolean true -> (vc, Store.note_valid store passed.type_ passed.term)
-              | goal ->
-                  ( vc @ Vc.assume_all assumes
-                    @ Vc.assert_check
-                        (Vc.make_check location
-                           (Invariant_may_fail
-                              {
-                                type_ = passed.type_;
-                                moment = When_passed { at = location; callee = None };
-                              })
-                           goal)
-                    @ Vc.assume goal,
-                    Store.note_valid store passed.type_ passed.term ))
-          ([], store) values
+    | Definition _ | Function_value -> check_argument_invariants theory store ~location values
   in
   let spend_no_contract store =
     match charges with
@@ -382,23 +403,9 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
           match storage.passed_place with
           | Some storage_place ->
               let finish end_store final_val =
-                let valid_vc =
-                  if
-                    Theory.has_invariants theory part_type
-                    && not (Store.is_known_valid end_store part_type final_val)
-                  then
-                    let goal, assumes =
-                      Theory.make_validity_with_assumptions theory part_type final_val
-                    in
-                    match goal with
-                    | Logic.Boolean true -> []
-                    | goal ->
-                        Vc.assume_all assumes
-                        @ Vc.assert_check
-                            (Vc.make_check location
-                               (Invariant_may_fail { type_ = part_type; moment = When_lend_ends })
-                               goal)
-                  else []
+                let valid_vc, _ =
+                  assert_type_invariant ~includes_ranges:true theory end_store ~location
+                    ~moment:When_lend_ends part_type final_val
                 in
                 let write_ev =
                   Sequences.write_element theory ~source ~origin storage.type_ storage.term
@@ -420,37 +427,11 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
           | None -> store
         else store
       in
-      (Vc.assert_all read_ev.checks @ Vc.assume_all read_ev.assumptions, store, lent_term)
+      (Vc.of_evaluated read_ev, store, lent_term)
   | Definition definition, _ -> (
       match (mode, definition.contract) with
       | Language.Mode.Mut, Some contract ->
-          let arg_valid_vc, store =
-            List.fold_left
-              (fun (vc, store) (passed : passed) ->
-                if
-                  (not (Theory.has_invariants theory passed.type_))
-                  || Store.is_known_valid store passed.type_ passed.term
-                then (vc, store)
-                else
-                  let goal, assumes =
-                    Theory.make_validity_with_assumptions theory passed.type_ passed.term
-                  in
-                  match goal with
-                  | Logic.Boolean true -> (vc, Store.note_valid store passed.type_ passed.term)
-                  | goal ->
-                      ( vc @ Vc.assume_all assumes
-                        @ Vc.assert_check
-                            (Vc.make_check location
-                               (Invariant_may_fail
-                                  {
-                                    type_ = passed.type_;
-                                    moment = When_passed { at = location; callee = None };
-                                  })
-                               goal)
-                        @ Vc.assume goal,
-                        Store.note_valid store passed.type_ passed.term ))
-              ([], store) values
-          in
+          let arg_valid_vc, store = check_argument_invariants theory store ~location values in
           let entries = List.map (fun passed -> (passed.position, passed.term)) values in
           let entry_clauses = Contracts.select_precondition_clauses contract in
           let entry_sub = definition.substitution_of entry_clauses in
@@ -468,12 +449,12 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                 Vc.of_evaluated evaluated @ Vc.assert_check check)
               req_results
           in
-          let req_terms =
-            List.rev_map
-              (fun ({ evaluated; _ } : Spec.requirement_result) -> evaluated.term)
-              req_results
+          let required =
+            Logic.conjunction
+              (List.rev_map
+                 (fun ({ evaluated; _ } : Spec.requirement_result) -> evaluated.term)
+                 req_results)
           in
-          let required = Logic.conjunction req_terms in
           let at_lend_havoc_vc, finalize_at_lend, store, at_lend_written =
             havoc_mut theory store values
               ~list_modified:(Contracts.list_modified_parts env definition.path)
@@ -489,44 +470,14 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
           in
           let lent_valid = Theory.make_validity theory part_type lent_term in
           let where_lent_vc =
-            List.concat_map
-              (fun (clauses : Contracts.clauses) ->
-                let sub = definition.substitution_of clauses in
-                let ctx =
-                  bind_clauses_context theory clauses ~substitution:sub ~entries
-                    ~exits:at_lend_exits ~result:(Some lent_term) ()
-                in
-                List.concat_map
-                  (fun (ensured : Mir.formula) ->
-                    if not (Spec.holds_where_lent ensured) then []
-                    else
-                      try
-                        let ev = Spec.eval ctx ensured in
-                        Vc.assume_all (List.map (Logic.( ==> ) required) ev.assumptions)
-                        @ Vc.assume (Logic.( ==> ) required ev.term)
-                      with Env.Unsupported _ -> [])
-                  clauses.ensures)
-              (Contracts.list_clause_sets contract)
+            assume_contract_ensures theory definition contract ~entries ~exits:at_lend_exits
+              ~result:(Some lent_term) ~required ~predicate:Spec.holds_where_lent ()
           in
           let lender_values = List.filter (fun passed -> passed.position = 0) values in
           let finish end_store final_val =
-            let valid_vc =
-              if
-                Theory.has_invariants theory part_type
-                && not (Store.is_known_valid end_store part_type final_val)
-              then
-                let goal, assumes =
-                  Theory.make_validity_with_assumptions theory part_type final_val
-                in
-                match goal with
-                | Logic.Boolean true -> []
-                | goal ->
-                    Vc.assume_all assumes
-                    @ Vc.assert_check
-                        (Vc.make_check location
-                           (Invariant_may_fail { type_ = part_type; moment = When_lend_ends })
-                           goal)
-              else []
+            let valid_vc, _ =
+              assert_type_invariant ~includes_ranges:true theory end_store ~location
+                ~moment:When_lend_ends part_type final_val
             in
             let havoc_vc, finalize_end, end_store, lender_written =
               havoc_mut theory end_store lender_values
@@ -540,24 +491,9 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                 at_lend_exits
             in
             let end_ensures_vc =
-              List.concat_map
-                (fun (clauses : Contracts.clauses) ->
-                  let sub = definition.substitution_of clauses in
-                  let ctx =
-                    bind_clauses_context theory clauses ~substitution:sub ~entries ~exits
-                      ~result:(Some lent_term) ~final_result:final_val ()
-                  in
-                  List.concat_map
-                    (fun (ensured : Mir.formula) ->
-                      if not (Spec.holds_at_lend_end ensured) then []
-                      else
-                        try
-                          let ev = Spec.eval ctx ensured in
-                          Vc.assume_all (List.map (Logic.( ==> ) required) ev.assumptions)
-                          @ Vc.assume (Logic.( ==> ) required ev.term)
-                        with Env.Unsupported _ -> [])
-                    clauses.ensures)
-                (Contracts.list_clause_sets contract)
+              assume_contract_ensures theory definition contract ~entries ~exits
+                ~result:(Some lent_term) ~final_result:final_val ~required
+                ~predicate:Spec.holds_at_lend_end ()
             in
             let fin_end_vc, end_store = finalize_end end_store in
             let cost_vc, end_store =

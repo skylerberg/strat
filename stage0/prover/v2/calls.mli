@@ -10,6 +10,26 @@ type passed = {
   term : Logic.term;
 }
 
+val to_charge_passed : passed list -> Charges.passed list
+
+val assert_type_invariant :
+  ?includes_ranges:bool ->
+  ?assume_valid:bool ->
+  Theory.t ->
+  Store.t ->
+  location:Obligation.location ->
+  moment:Catalog.Prover.invariant_moment ->
+  Types.ty ->
+  Logic.term ->
+  Vc.block * Store.t
+
+val havoc_mut :
+  Theory.t ->
+  Store.t ->
+  passed list ->
+  list_modified:(int -> Types.modified list option) ->
+  Vc.block * (Store.t -> Vc.block * Store.t) * Store.t * (int * Logic.term) list
+
 val bind_clauses_context :
   Theory.t ->
   Contracts.clauses ->

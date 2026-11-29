@@ -1,3 +1,33 @@
+let bind_callback_inputs (base : Spec.context) (target_inputs : Core.local list)
+    (params : (Types.ty * Logic.term * Logic.term option) list) ~use_exit : Spec.context =
+  let count = min (List.length target_inputs) (List.length params) in
+  let locals, old_locals, types =
+    List.fold_left
+      (fun (locals, old_locals, types) (cb_local, (ty, entry_term, exit_opt)) ->
+        let key = Locals.Core_local cb_local in
+        let current = if use_exit then Option.value exit_opt ~default:entry_term else entry_term in
+        ( Locals.add key current locals,
+          Locals.add key entry_term old_locals,
+          Locals.add key ty types ))
+      (base.locals, base.old_locals, base.types)
+      (List.combine (List.take count target_inputs) (List.take count params))
+  in
+  { base with locals; old_locals; types }
+
+let assume_formulas ctx (formulas : Mir.formula list) =
+  List.concat_map
+    (fun (formula : Mir.formula) ->
+      let ev = Spec.eval ctx formula in
+      Vc.assume_all ev.assumptions @ Vc.assume ev.term)
+    formulas
+
+let bind_captures captures =
+  List.fold_left
+    (fun acc (cap_local, cap_ty, cap_term, is_valid) ->
+      let acc = Store.bind acc (Locals.Core_local cap_local) cap_ty cap_term in
+      if is_valid then Store.note_valid acc cap_ty cap_term else acc)
+    Store.empty captures
+
 let extract_vc_relation ~return_marker (block : Vc.block) : Logic.term option =
   let rec walk hit_return assumes = function
     | [] -> if hit_return then Some (Logic.conjunction (List.rev assumes)) else None
@@ -16,10 +46,7 @@ let extract_vc_relation ~return_marker (block : Vc.block) : Logic.term option =
     | Vc.Branch arms :: rest -> (
         let arm_rels =
           List.filter_map
-            (fun (arm : Vc.arm) ->
-              match walk false [] arm.body with
-              | Some body_rel -> Some (Logic.( &&& ) arm.guard body_rel)
-              | None -> None)
+            (fun (arm : Vc.arm) -> Option.map (Logic.( &&& ) arm.guard) (walk false [] arm.body))
             arms
         in
         match (arm_rels, walk hit_return [] rest) with
@@ -53,6 +80,72 @@ let make_callback_ensures_term (callee_term : Logic.term) (callee_sort : Logic.s
   in
   Logic.Apply (Logic.Symbol.Callback_ensures sorts, terms)
 
+let check_contract_subtyping (ctx : Lower_state.context) ~location ~inputs ~output ~expected_cb
+    ~check_actual_requires ~assume_actual_ensures ~unpromised : Vc.block =
+  let symbols = Theory.symbols ctx.theory in
+  let check_params =
+    List.mapi
+      (fun idx (mode, ty) ->
+        let entry =
+          Logic.Symbol (Symbols.fresh symbols ("cb_chk_" ^ string_of_int idx) (Encoding.sort_of ty))
+        in
+        let exit_opt =
+          if mode = Language.Mode.Mut then
+            Some
+              (Logic.Symbol
+                 (Symbols.fresh symbols ("cb_chk_out_" ^ string_of_int idx) (Encoding.sort_of ty)))
+          else None
+        in
+        (idx, ty, entry, exit_opt))
+      inputs
+  in
+  let chk_res = Logic.Symbol (Symbols.fresh symbols "cb_chk_res" (Encoding.sort_of output)) in
+  let bound_params =
+    List.map (fun (_, ty, entry, exit_opt) -> (ty, entry, exit_opt)) check_params
+  in
+  let valid_inputs_vc =
+    List.concat_map
+      (fun (_, ty, entry, _) -> Vc.assume (Theory.make_validity ctx.theory ty entry))
+      check_params
+  in
+  let expected_req_vc =
+    match expected_cb with
+    | Some ((clauses : Contracts.clauses), clause_sub, call_entries, (cb : Mir.callback)) ->
+        let base_ctx =
+          Spec.bind_clauses ctx.theory clauses ~substitution:clause_sub ~entries:call_entries
+            ~exits:call_entries ~result:None ()
+        in
+        assume_formulas
+          (bind_callback_inputs base_ctx cb.inputs bound_params ~use_exit:false)
+          cb.requires
+    | None -> []
+  in
+  let req_checks_vc = check_actual_requires check_params in
+  let ens_checks_vc =
+    match expected_cb with
+    | Some ((clauses : Contracts.clauses), clause_sub, call_entries, (cb : Mir.callback))
+      when cb.ensures <> [] ->
+        let base_ctx =
+          Spec.bind_clauses ctx.theory clauses ~substitution:clause_sub ~entries:call_entries
+            ~exits:call_entries ~result:(Some chk_res) ()
+        in
+        let ens_ctx = bind_callback_inputs base_ctx cb.inputs bound_params ~use_exit:true in
+        Vc.assume (Theory.make_validity ctx.theory output chk_res)
+        @ assume_actual_ensures check_params chk_res
+        @ List.concat_map
+            (fun (ens : Mir.formula) ->
+              let ev = Spec.eval ens_ctx ens in
+              Vc.of_evaluated ev
+              @ Vc.assert_check
+                  (Vc.make_check ~cited:(clauses.callee.key, ens.origin) location
+                     (Callback_promise { promise = Env.quote clauses.callee ens.origin; unpromised })
+                     ev.term))
+            cb.ensures
+    | _ -> []
+  in
+  if req_checks_vc = [] && ens_checks_vc = [] then []
+  else Vc.scope (valid_inputs_vc @ expected_req_vc @ req_checks_vc @ ens_checks_vc)
+
 let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store : Store.t)
     ~body_index ~captures ~lam_ty ~lam_term ~cb_opt ~lam_origin : Vc.block =
   let env = Theory.env ctx.theory in
@@ -67,17 +160,16 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
     | _ -> (env.available, [], Option.value lambda_body.value_type ~default:Types.unit, [])
   in
   let no_alloc_vc =
-    if (not ctx.is_ghost) && Types.states_no_allocation lambda_costs then
-      let may_abort =
-        Mir.Call_edges.body_may_abort
-          { interface = env.lookups.interface; mir = env.lookups.mir }
-          ctx.substitution ~lambdas:ctx.lambdas lambda_body ~may_abort:env.lookups.may_abort
-      in
-      if may_abort then
-        Vc.assert_check
-          (Vc.make_check location (May_not_return_under_no_allocation This_lambda)
-             (Logic.Boolean false))
-      else []
+    if
+      (not ctx.is_ghost)
+      && Types.states_no_allocation lambda_costs
+      && Mir.Call_edges.body_may_abort
+           { interface = env.lookups.interface; mir = env.lookups.mir }
+           ctx.substitution ~lambdas:ctx.lambdas lambda_body ~may_abort:env.lookups.may_abort
+    then
+      Vc.assert_check
+        (Vc.make_check location (May_not_return_under_no_allocation This_lambda)
+           (Logic.Boolean false))
     else []
   in
   let lambda_theory = Theory.with_available ctx.theory lambda_uses in
@@ -111,14 +203,6 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
         else None)
       Language.Metric.all
   in
-  let lam_store =
-    List.fold_left
-      (fun acc (cap_local, cap_ty, cap_term, is_valid) ->
-        let key = Locals.Core_local cap_local in
-        let acc = Store.bind acc key cap_ty cap_term in
-        if is_valid then Store.note_valid acc cap_ty cap_term else acc)
-      Store.empty captures
-  in
   let param_entries =
     List.mapi
       (fun index param_local ->
@@ -130,17 +214,17 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
           | None -> ( match info.kind with Source { mode; _ } -> mode | _ -> Language.Mode.Read)
         in
         let key = Locals.make_key lambda_body.locals param_local in
-        let sym = Symbols.fresh symbols "lam_param" (Encoding.sort_of ty) in
-        let term = Logic.Symbol sym in
-        (param_local, mode, key, ty, sym, term))
+        let term = Logic.Symbol (Symbols.fresh symbols "lam_param" (Encoding.sort_of ty)) in
+        (mode, key, ty, term))
       lambda_body.parameters
   in
   let param_vc, lam_store =
     List.fold_left
-      (fun (vc, acc) (_, _, key, ty, _, term) ->
-        let valid = Theory.make_validity lambda_theory ty term in
-        (vc @ Vc.assume valid, Store.note_valid (Store.bind acc key ty term) ty term))
-      ([], lam_store) param_entries
+      (fun (vc, acc) (_, key, ty, term) ->
+        ( vc @ Vc.assume (Theory.make_validity lambda_theory ty term),
+          Store.note_valid (Store.bind acc key ty term) ty term ))
+      ([], bind_captures captures)
+      param_entries
   in
   let lam_store = Store.snapshot_old lam_store in
   let lam_counter_sources =
@@ -169,112 +253,53 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
     match cb_opt with
     | Some ((clauses : Contracts.clauses), clause_sub, call_entries, (cb : Mir.callback)) ->
         let base_ctx =
-          Calls.bind_clauses_context lambda_theory clauses ~substitution:clause_sub
-            ~entries:call_entries ~exits:call_entries ~result:None ()
+          Spec.bind_clauses lambda_theory clauses ~substitution:clause_sub ~entries:call_entries
+            ~exits:call_entries ~result:None ()
         in
-        let locals, types =
-          List.fold_left
-            (fun (locals, types) (cb_local, (_, _, _, ty, _, term)) ->
-              let key = Locals.Core_local cb_local in
-              (Locals.add key term locals, Locals.add key ty types))
-            (base_ctx.locals, base_ctx.types)
-            (List.combine
-               (List.take (min (List.length cb.inputs) (List.length param_entries)) cb.inputs)
-               (List.take (min (List.length cb.inputs) (List.length param_entries)) param_entries))
-        in
-        let req_ctx = { base_ctx with locals; types; old_locals = locals } in
-        List.concat_map
-          (fun (req : Mir.formula) ->
-            let ev = Spec.eval req_ctx req in
-            Vc.assume_all ev.assumptions @ Vc.assume ev.term)
-          cb.requires
+        let params = List.map (fun (_, _, ty, term) -> (ty, term, None)) param_entries in
+        assume_formulas (bind_callback_inputs base_ctx cb.inputs params ~use_exit:false) cb.requires
     | None -> []
   in
-  let ret_paths = ref [] in
   let ret_stores = ref [] in
   let lam_on_return (exit_store : Store.t) returned return_origin =
     let ret_loc = Env.locate env ctx.source return_origin in
     let ret_term = Option.value returned ~default:(Logic.Apply (Logic.Symbol.Unit, [])) in
-    let exit_muts =
-      List.filter_map
-        (fun (_, mode, key, ty, _, entry_term) ->
-          if mode <> Language.Mode.Mut then None
-          else
-            let exit_term =
-              Option.value (Locals.find_opt key exit_store.locals) ~default:entry_term
-            in
-            Some (key, ty, exit_term))
-        param_entries
-    in
-    ret_paths := (exit_muts, ret_term) :: !ret_paths;
     ret_stores := exit_store :: !ret_stores;
-    let ret_valid_vc =
-      if
-        Theory.has_invariants lambda_theory lambda_output
-        && not (Store.is_known_valid exit_store lambda_output ret_term)
-      then
-        let goal, assumes =
-          Theory.make_validity_with_assumptions lambda_theory ~includes_ranges:false lambda_output
-            ret_term
-        in
-        match goal with
-        | Logic.Boolean true -> []
-        | goal ->
-            Vc.assume_all assumes
-            @ Vc.assert_check
-                (Vc.make_check ret_loc
-                   (Invariant_may_fail { type_ = lambda_output; moment = Lambda_result })
-                   goal)
-      else []
+    let ret_valid_vc, _ =
+      Calls.assert_type_invariant lambda_theory exit_store ~location:ret_loc ~moment:Lambda_result
+        lambda_output ret_term
     in
     let mut_valid_vc =
       List.concat_map
-        (fun (_, mode, key, ty, _, _) ->
-          if mode <> Language.Mode.Mut || not (Theory.has_invariants lambda_theory ty) then []
+        (fun (mode, key, ty, _) ->
+          if mode <> Language.Mode.Mut then []
           else
             match Locals.find_opt key exit_store.locals with
-            | Some term when not (Store.is_known_valid exit_store ty term) -> (
-                let goal, assumes =
-                  Theory.make_validity_with_assumptions lambda_theory ~includes_ranges:false ty term
-                in
-                match goal with
-                | Logic.Boolean true -> []
-                | goal ->
-                    Vc.assume_all assumes
-                    @ Vc.assert_check
-                        (Vc.make_check ret_loc
-                           (Invariant_may_fail { type_ = ty; moment = Lambda_mut_parameter })
-                           goal))
-            | _ -> [])
+            | Some term ->
+                fst
+                  (Calls.assert_type_invariant lambda_theory exit_store ~location:ret_loc
+                     ~moment:Lambda_mut_parameter ty term)
+            | None -> [])
         param_entries
     in
     let cb_ens_vc =
       match cb_opt with
       | Some ((clauses : Contracts.clauses), clause_sub, call_entries, (cb : Mir.callback)) ->
           let base_ctx =
-            Calls.bind_clauses_context lambda_theory clauses ~substitution:clause_sub
-              ~entries:call_entries ~exits:call_entries ~result:(Some ret_term) ()
+            Spec.bind_clauses lambda_theory clauses ~substitution:clause_sub ~entries:call_entries
+              ~exits:call_entries ~result:(Some ret_term) ()
           in
-          let locals, old_locals, types =
-            List.fold_left
-              (fun (locals, old_locals, types) (cb_local, (_, _, key, ty, _, entry_term)) ->
-                let cb_key = Locals.Core_local cb_local in
-                let exit_term =
-                  Option.value (Locals.find_opt key exit_store.locals) ~default:entry_term
-                in
-                ( Locals.add cb_key exit_term locals,
-                  Locals.add cb_key entry_term old_locals,
-                  Locals.add cb_key ty types ))
-              (base_ctx.locals, base_ctx.old_locals, base_ctx.types)
-              (List.combine
-                 (List.take (min (List.length cb.inputs) (List.length param_entries)) cb.inputs)
-                 (List.take (min (List.length cb.inputs) (List.length param_entries)) param_entries))
+          let params =
+            List.map
+              (fun (_, key, ty, entry_term) ->
+                (ty, entry_term, Locals.find_opt key exit_store.locals))
+              param_entries
           in
-          let ens_ctx = { base_ctx with locals; old_locals; types } in
+          let ens_ctx = bind_callback_inputs base_ctx cb.inputs params ~use_exit:true in
           List.concat_map
             (fun (ens : Mir.formula) ->
               let ev = Spec.eval ens_ctx ens in
-              Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions
+              Vc.of_evaluated ev
               @ Vc.assert_check
                   (Vc.make_check ~cited:(clauses.callee.key, ens.origin) ret_loc
                      (Lambda_promise { promise = Env.quote clauses.callee ens.origin })
@@ -292,17 +317,10 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
             | No_more_than limit -> Logic.less_equal spent (Logic.Integer limit)
             | Exactly_cost limit -> Logic.equal spent (Logic.Integer limit)
           in
-          Vc.assert_check
-            (Vc.make_check ret_loc
-               (Lambda_cost
-                  {
-                    counting =
-                      (match counter.counting with
-                      | Units | At_most -> Upper_bound
-                      | Exactly -> Exact);
-                    type_ = lam_ty;
-                  })
-               goal))
+          let counting : Catalog.Prover.counting =
+            match counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
+          in
+          Vc.assert_check (Vc.make_check ret_loc (Lambda_cost { counting; type_ = lam_ty }) goal))
         promised
     in
     ret_valid_vc @ mut_valid_vc @ cb_ens_vc @ lam_cost_vc
@@ -361,7 +379,7 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
   let relation_vc =
     let q_params =
       List.mapi
-        (fun idx (_, mode, key, ty, _, _) ->
+        (fun idx (mode, key, ty, _) ->
           let var = Symbols.fresh_name symbols ("lam_in_" ^ string_of_int idx) in
           (mode, key, ty, var, Logic.Symbol var))
         param_entries
@@ -379,27 +397,19 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
     let q_res_term = Logic.Symbol q_res_var in
     let decls_before = List.length (Symbols.list_declarations symbols) in
     let rel_store =
-      List.fold_left
-        (fun acc (cap_local, cap_ty, cap_term, is_valid) ->
-          let key = Locals.Core_local cap_local in
-          let acc = Store.bind acc key cap_ty cap_term in
-          if is_valid then Store.note_valid acc cap_ty cap_term else acc)
-        Store.empty captures
+      Store.snapshot_old
+        (List.fold_left
+           (fun acc (_, key, ty, _, term) -> Store.note_valid (Store.bind acc key ty term) ty term)
+           (bind_captures captures) q_params)
     in
-    let rel_store =
-      List.fold_left
-        (fun acc (_, key, ty, _, term) -> Store.note_valid (Store.bind acc key ty term) ty term)
-        rel_store q_params
-    in
-    let rel_store = Store.snapshot_old rel_store in
     let return_marker = Logic.Symbol (Symbols.fresh_name symbols "lam_return_marker") in
     let rel_on_return (exit_store : Store.t) returned _ =
       let ret_term = Option.value returned ~default:(Logic.Apply (Logic.Symbol.Unit, [])) in
       let mut_eqs =
         List.map
           (fun (key, _, _, out_term) ->
-            let actual = Option.value (Locals.find_opt key exit_store.locals) ~default:out_term in
-            Logic.equal out_term actual)
+            Logic.equal out_term
+              (Option.value (Locals.find_opt key exit_store.locals) ~default:out_term))
           q_mut_outs
       in
       let res_eq =
@@ -407,16 +417,15 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
       in
       Vc.assume return_marker @ Vc.assume (Logic.conjunction (mut_eqs @ res_eq))
     in
-    let rel_ctx = { lam_ctx with charges = None; on_return = rel_on_return } in
-    let rel_body_vc, _ = lower_statements rel_ctx rel_store lambda_body.code.statements in
-    let new_decls =
-      let all = Symbols.list_declarations symbols in
-      List.drop decls_before all
+    let rel_body_vc, _ =
+      lower_statements
+        { lam_ctx with charges = None; on_return = rel_on_return }
+        rel_store lambda_body.code.statements
     in
     let local_constants =
       List.filter_map
         (function Logic.Constant (sym, sort) -> Some (sym, sort) | _ -> None)
-        new_decls
+        (List.drop decls_before (Symbols.list_declarations symbols))
     in
     match extract_vc_relation ~return_marker rel_body_vc with
     | None -> []
@@ -430,13 +439,12 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
           if renamed_locals = [] then raw_rel
           else
             Logic.map_bottom_up
-              (fun term ->
-                match term with
-                | Logic.Symbol sym -> (
+              (function
+                | Logic.Symbol sym as term -> (
                     match List.find_opt (fun (orig, _, _) -> orig = sym) renamed_locals with
                     | Some (_, replacement, _) -> Logic.Symbol replacement
                     | None -> term)
-                | _ -> term)
+                | term -> term)
               raw_rel
         in
         let closed_rel =
@@ -467,26 +475,20 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
           if Types.equal lambda_output Types.unit then []
           else [ (q_res_var, Encoding.sort_of lambda_output) ]
         in
-        let is_deterministic =
-          renamed_locals = [] && Env.remove_panic lambda_uses = Types.no_capabilities
+        let valid_inputs =
+          Logic.conjunction
+            (List.map (fun (_, _, ty, _, t) -> Theory.make_validity lambda_theory ty t) q_params)
         in
         let cb_ens_axiom =
           let body =
-            if is_deterministic then
-              let valid_inputs =
-                Logic.conjunction
-                  (List.map
-                     (fun (_, _, ty, _, t) -> Theory.make_validity lambda_theory ty t)
-                     q_params)
-              in
+            if renamed_locals = [] && Env.remove_panic lambda_uses = Types.no_capabilities then
               Logic.(valid_inputs ==> equal cb_ens_app closed_rel)
             else Logic.( ==> ) cb_ens_app closed_rel
           in
           Logic.forall ~trigger:[ cb_ens_app ] (all_binders, body)
         in
         let apply_axioms =
-          let has_mut = q_mut_outs <> [] in
-          if has_mut || Env.remove_panic lambda_uses <> Types.no_capabilities then []
+          if q_mut_outs <> [] || Env.remove_panic lambda_uses <> Types.no_capabilities then []
           else
             let in_sorts = List.map (fun (_, _, ty, _, _) -> Encoding.sort_of ty) q_params in
             let out_sort = Encoding.sort_of lambda_output in
@@ -502,12 +504,6 @@ let verify_lambda ~lower_statements (ctx : Lower_state.context) (enclosing_store
               Logic.map_bottom_up
                 (fun term -> if term = q_res_term then applied else term)
                 closed_rel
-            in
-            let valid_inputs =
-              Logic.conjunction
-                (List.map
-                   (fun (_, _, ty, _, t) -> Theory.make_validity lambda_theory ty t)
-                   q_params)
             in
             [
               Logic.forall ~trigger:[ applied ]
@@ -546,6 +542,54 @@ let verify_function_ref (ctx : Lower_state.context) ~path ~instantiation ~fn_ty 
       Types.Function { inputs; output; _ } ) ->
       let entry_clauses = Contracts.select_precondition_clauses contract in
       let entry_sub = definition.substitution_of entry_clauses in
+      let check_vc =
+        check_contract_subtyping ctx ~location ~inputs ~output ~expected_cb:cb_opt
+          ~unpromised:(Ensures_may_not_promise definition.path)
+          ~check_actual_requires:(fun check_params ->
+            let chk_entries = List.map (fun (idx, _, t, _) -> (idx, t)) check_params in
+            let req_ctx =
+              Spec.bind_clauses ctx.theory entry_clauses ~substitution:entry_sub
+                ~entries:chk_entries ~exits:chk_entries ~result:None ()
+            in
+            let use : Catalog.Prover.function_use =
+              if Option.is_some cb_opt then Passed_for_parameter else Used_as_value fn_ty
+            in
+            List.concat_map
+              (fun (req : Mir.requirement) ->
+                let ev = Spec.eval req_ctx req.clause in
+                Vc.of_evaluated ev
+                @ Vc.assert_check
+                    (Vc.make_check
+                       ~cited:(entry_clauses.callee.key, req.clause.origin)
+                       location
+                       (Function_requirement
+                          {
+                            function_ = Named_function definition.path;
+                            use;
+                            clause = Env.quote entry_clauses.callee req.clause.origin;
+                          })
+                       ev.term))
+              entry_clauses.requires)
+          ~assume_actual_ensures:(fun check_params chk_res ->
+            let chk_entries = List.map (fun (idx, _, t, _) -> (idx, t)) check_params in
+            let chk_exits =
+              List.map (fun (idx, _, t, out) -> (idx, Option.value out ~default:t)) check_params
+            in
+            List.concat_map
+              (fun (cls : Contracts.clauses) ->
+                let ens_ctx =
+                  Spec.bind_clauses ctx.theory cls ~substitution:(definition.substitution_of cls)
+                    ~entries:chk_entries ~exits:chk_exits ~result:(Some chk_res) ()
+                in
+                List.concat_map
+                  (fun (ens : Mir.formula) ->
+                    try
+                      let ev = Spec.eval ens_ctx ens in
+                      Vc.assume_all ev.assumptions @ Vc.assume ev.term
+                    with Env.Unsupported _ -> [])
+                  cls.ensures)
+              (Contracts.list_clause_sets contract))
+      in
       let param_vars =
         List.mapi
           (fun idx (mode, ty) ->
@@ -564,20 +608,16 @@ let verify_function_ref (ctx : Lower_state.context) ~path ~instantiation ~fn_ty 
       let exits =
         List.map
           (fun (idx, _, _, _, term, mut_out) ->
-            (idx, match mut_out with Some v -> Logic.Symbol v | None -> term))
+            (idx, Option.fold ~none:term ~some:(fun v -> Logic.Symbol v) mut_out))
           param_vars
-      in
-      let fn_req_ctx =
-        Calls.bind_clauses_context ctx.theory entry_clauses ~substitution:entry_sub ~entries
-          ~exits:entries ~result:None ()
       in
       let fn_ens_terms =
         List.concat_map
           (fun (clauses : Contracts.clauses) ->
-            let sub = definition.substitution_of clauses in
             let ens_ctx =
-              Calls.bind_clauses_context ctx.theory clauses ~substitution:sub ~entries ~exits
-                ~result:(Some res_term) ()
+              Spec.bind_clauses ctx.theory clauses
+                ~substitution:(definition.substitution_of clauses)
+                ~entries ~exits ~result:(Some res_term) ()
             in
             List.filter_map
               (fun (ens : Mir.formula) ->
@@ -588,329 +628,70 @@ let verify_function_ref (ctx : Lower_state.context) ~path ~instantiation ~fn_ty 
               clauses.ensures)
           (Contracts.list_clause_sets contract)
       in
-      let check_vc =
-        let check_params =
-          List.mapi
-            (fun idx (mode, ty) ->
-              let sym =
-                Symbols.fresh symbols ("fn_chk_" ^ string_of_int idx) (Encoding.sort_of ty)
-              in
-              let out_sym =
-                if mode = Language.Mode.Mut then
-                  Some
-                    (Symbols.fresh symbols
-                       ("fn_chk_out_" ^ string_of_int idx)
-                       (Encoding.sort_of ty))
-                else None
-              in
-              (idx, mode, ty, Logic.Symbol sym, Option.map (fun s -> Logic.Symbol s) out_sym))
-            inputs
-        in
-        let chk_res = Logic.Symbol (Symbols.fresh symbols "fn_chk_res" (Encoding.sort_of output)) in
-        let chk_entries = List.map (fun (idx, _, _, t, _) -> (idx, t)) check_params in
-        let chk_exits =
-          List.map (fun (idx, _, _, t, out) -> (idx, Option.value out ~default:t)) check_params
-        in
-        let valid_inputs_vc =
-          List.concat_map
-            (fun (_, _, ty, t, _) -> Vc.assume (Theory.make_validity ctx.theory ty t))
-            check_params
-        in
-        let cb_req_vc =
-          match cb_opt with
-          | Some ((clauses : Contracts.clauses), clause_sub, call_entries, (cb : Mir.callback)) ->
-              let base_ctx =
-                Calls.bind_clauses_context ctx.theory clauses ~substitution:clause_sub
-                  ~entries:call_entries ~exits:call_entries ~result:None ()
-              in
-              let locals, types =
-                List.fold_left
-                  (fun (locals, types) (cb_local, (_, _, ty, t, _)) ->
-                    let key = Locals.Core_local cb_local in
-                    (Locals.add key t locals, Locals.add key ty types))
-                  (base_ctx.locals, base_ctx.types)
-                  (List.combine
-                     (List.take (min (List.length cb.inputs) (List.length check_params)) cb.inputs)
-                     (List.take
-                        (min (List.length cb.inputs) (List.length check_params))
-                        check_params))
-              in
-              let r_ctx = { base_ctx with locals; types; old_locals = locals } in
-              List.concat_map
-                (fun (req : Mir.formula) ->
-                  let ev = Spec.eval r_ctx req in
-                  Vc.assume_all ev.assumptions @ Vc.assume ev.term)
-                cb.requires
-          | None -> []
-        in
-        let chk_fn_req_ctx =
-          Calls.bind_clauses_context ctx.theory entry_clauses ~substitution:entry_sub
-            ~entries:chk_entries ~exits:chk_entries ~result:None ()
-        in
-        let req_checks_vc =
-          List.concat_map
-            (fun (req : Mir.requirement) ->
-              let ev = Spec.eval chk_fn_req_ctx req.clause in
-              Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions
-              @ Vc.assert_check
-                  (Vc.make_check
-                     ~cited:(entry_clauses.callee.key, req.clause.origin)
-                     location
-                     (Function_requirement
-                        {
-                          function_ = Named_function definition.path;
-                          use =
-                            (if Option.is_some cb_opt then Passed_for_parameter
-                             else Used_as_value fn_ty);
-                          clause = Env.quote entry_clauses.callee req.clause.origin;
-                        })
-                     ev.term))
-            entry_clauses.requires
-        in
-        let cb_ens_checks_vc =
-          match cb_opt with
-          | Some ((clauses : Contracts.clauses), clause_sub, call_entries, (cb : Mir.callback))
-            when cb.ensures <> [] ->
-              let fn_ens_assumes =
-                List.concat_map
-                  (fun (cls : Contracts.clauses) ->
-                    let sub = definition.substitution_of cls in
-                    let e_ctx =
-                      Calls.bind_clauses_context ctx.theory cls ~substitution:sub
-                        ~entries:chk_entries ~exits:chk_exits ~result:(Some chk_res) ()
-                    in
-                    List.concat_map
-                      (fun (ens : Mir.formula) ->
-                        try
-                          let ev = Spec.eval e_ctx ens in
-                          Vc.assume_all ev.assumptions @ Vc.assume ev.term
-                        with Env.Unsupported _ -> [])
-                      cls.ensures)
-                  (Contracts.list_clause_sets contract)
-              in
-              let base_ctx =
-                Calls.bind_clauses_context ctx.theory clauses ~substitution:clause_sub
-                  ~entries:call_entries ~exits:call_entries ~result:(Some chk_res) ()
-              in
-              let locals, old_locals, types =
-                List.fold_left
-                  (fun (locals, old_locals, types) (cb_local, (_, _, ty, entry_t, exit_opt)) ->
-                    let key = Locals.Core_local cb_local in
-                    ( Locals.add key (Option.value exit_opt ~default:entry_t) locals,
-                      Locals.add key entry_t old_locals,
-                      Locals.add key ty types ))
-                  (base_ctx.locals, base_ctx.old_locals, base_ctx.types)
-                  (List.combine
-                     (List.take (min (List.length cb.inputs) (List.length check_params)) cb.inputs)
-                     (List.take
-                        (min (List.length cb.inputs) (List.length check_params))
-                        check_params))
-              in
-              let cb_ens_ctx = { base_ctx with locals; old_locals; types } in
-              let ens_checks =
-                List.concat_map
-                  (fun (ens : Mir.formula) ->
-                    let ev = Spec.eval cb_ens_ctx ens in
-                    Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions
-                    @ Vc.assert_check
-                        (Vc.make_check ~cited:(clauses.callee.key, ens.origin) location
-                           (Callback_promise
-                              {
-                                promise = Env.quote clauses.callee ens.origin;
-                                unpromised = Ensures_may_not_promise definition.path;
-                              })
-                           ev.term))
-                  cb.ensures
-              in
-              Vc.assume (Theory.make_validity ctx.theory output chk_res)
-              @ fn_ens_assumes @ ens_checks
-          | _ -> []
-        in
-        if req_checks_vc = [] && cb_ens_checks_vc = [] then []
-        else Vc.scope (valid_inputs_vc @ cb_req_vc @ req_checks_vc @ cb_ens_checks_vc)
+      let arg_specs =
+        List.map
+          (fun (_, mode, ty, _, term, mut_out) ->
+            (mode, ty, term, Option.map (fun v -> Logic.Symbol v) mut_out))
+          param_vars
       in
-      let axioms_vc =
-        let arg_specs =
-          List.map
-            (fun (_, mode, ty, _, term, mut_out) ->
-              (mode, ty, term, Option.map (fun v -> Logic.Symbol v) mut_out))
-            param_vars
-        in
-        let cb_ens_app =
-          make_callback_ensures_term fn_val (Encoding.sort_of fn_ty) arg_specs output res_term
-        in
-        let all_binders =
-          List.concat_map
-            (fun (_, _, ty, var, _, mut_out) ->
-              let sort = Encoding.sort_of ty in
-              match mut_out with Some mv -> [ (var, sort); (mv, sort) ] | None -> [ (var, sort) ])
-            param_vars
-          @ if Types.equal output Types.unit then [] else [ (res_var, Encoding.sort_of output) ]
-        in
-        let cb_ens_axiom =
-          if fn_ens_terms = [] then []
-          else
-            [
-              Logic.forall ~trigger:[ cb_ens_app ]
-                (all_binders, Logic.( ==> ) cb_ens_app (Logic.conjunction fn_ens_terms));
-            ]
-        in
-        let apply_axiom =
-          if not contract.is_logic_function then []
-          else
-            let fn_sym =
-              Logic.Symbol.Function
-                { callee = definition.path; type_arguments = definition.type_arguments }
-            in
-            let can_call_sym =
-              Logic.Symbol.Can_call
-                { callee = definition.path; type_arguments = definition.type_arguments }
-            in
-            let in_sorts = List.map (fun (_, _, ty, _, _, _) -> Encoding.sort_of ty) param_vars in
-            let out_sort = Encoding.sort_of output in
-            Symbols.declare symbols (Logic.Function (fn_sym, in_sorts, out_sort));
-            Symbols.declare symbols (Logic.Function (can_call_sym, in_sorts, Logic.Bool));
-            Theory.ensure_contract_axiom ctx.theory definition contract fn_sym can_call_sym;
-            let arg_terms = List.map (fun (_, _, _, _, t, _) -> t) param_vars in
-            let applied =
-              Logic.Apply (Logic.Symbol.Apply (in_sorts @ [ out_sort ]), fn_val :: arg_terms)
-            in
-            let direct = Logic.Apply (fn_sym, arg_terms) in
-            let binders =
-              List.map (fun (_, _, ty, var, _, _) -> (var, Encoding.sort_of ty)) param_vars
-            in
-            let valid_inputs =
-              Logic.conjunction
-                (List.map
-                   (fun (_, _, ty, _, t, _) -> Theory.make_validity ctx.theory ty t)
-                   param_vars)
-            in
-            let _ = fn_req_ctx in
-            [
-              Logic.forall ~trigger:[ applied ]
-                ( binders,
-                  Logic.(
-                    valid_inputs ==> (equal applied direct &&& Apply (can_call_sym, arg_terms))) );
-            ]
-        in
-        Vc.assume_all (cb_ens_axiom @ apply_axiom)
+      let cb_ens_app =
+        make_callback_ensures_term fn_val (Encoding.sort_of fn_ty) arg_specs output res_term
       in
-      check_vc @ axioms_vc
-  | _ -> []
-
-let check_callback_contract_subtyping (ctx : Lower_state.context) (store : Store.t) ~origin ~fn_ty
-    ~arg_cb_opt ~expected_cb:(clauses, clause_sub, call_entries, (cb : Mir.callback)) : Vc.block =
-  let env = Theory.env ctx.theory in
-  let symbols = Theory.symbols ctx.theory in
-  let location = Env.locate env ctx.source origin in
-  match fn_ty with
-  | Types.Function { inputs; output; _ } ->
-      let check_params =
-        List.mapi
-          (fun idx (mode, ty) ->
-            let sym = Symbols.fresh symbols ("cb_sub_" ^ string_of_int idx) (Encoding.sort_of ty) in
-            let out_sym =
-              if mode = Language.Mode.Mut then
-                Some
-                  (Symbols.fresh symbols ("cb_sub_out_" ^ string_of_int idx) (Encoding.sort_of ty))
-              else None
-            in
-            (mode, ty, Logic.Symbol sym, Option.map (fun s -> Logic.Symbol s) out_sym))
-          inputs
-      in
-      let chk_res = Logic.Symbol (Symbols.fresh symbols "cb_sub_res" (Encoding.sort_of output)) in
-      let valid_inputs_vc =
+      let all_binders =
         List.concat_map
-          (fun (_, ty, t, _) -> Vc.assume (Theory.make_validity ctx.theory ty t))
-          check_params
+          (fun (_, _, ty, var, _, mut_out) ->
+            let sort = Encoding.sort_of ty in
+            match mut_out with Some mv -> [ (var, sort); (mv, sort) ] | None -> [ (var, sort) ])
+          param_vars
+        @ if Types.equal output Types.unit then [] else [ (res_var, Encoding.sort_of output) ]
       in
-      let base_req_ctx =
-        Calls.bind_clauses_context ctx.theory clauses ~substitution:clause_sub ~entries:call_entries
-          ~exits:call_entries ~result:None ()
-      in
-      let bind_inputs base (target_inputs : Core.local list) ~use_exit =
-        let count = min (List.length target_inputs) (List.length check_params) in
-        let locals, old_locals, types =
-          List.fold_left
-            (fun (locals, old_locals, types) (cb_local, (_, ty, entry_t, exit_opt)) ->
-              let key = Locals.Core_local cb_local in
-              let cur_t = if use_exit then Option.value exit_opt ~default:entry_t else entry_t in
-              ( Locals.add key cur_t locals,
-                Locals.add key entry_t old_locals,
-                Locals.add key ty types ))
-            (base.Spec.locals, base.old_locals, base.types)
-            (List.combine (List.take count target_inputs) (List.take count check_params))
-        in
-        { base with locals; old_locals; types }
-      in
-      let expected_req_ctx = bind_inputs base_req_ctx cb.inputs ~use_exit:false in
-      let expected_req_vc =
-        List.concat_map
-          (fun (req : Mir.formula) ->
-            let ev = Spec.eval expected_req_ctx req in
-            Vc.assume_all ev.assumptions @ Vc.assume ev.term)
-          cb.requires
-      in
-      let arg_req_checks_vc, arg_ens_assumes_vc, unpromised =
-        match arg_cb_opt with
-        | Some (arg_name, (arg_cb : Mir.callback)) ->
-            let arg_base =
-              Store.to_spec_context ctx.theory ~source:ctx.source ~substitution:ctx.substitution
-                store
-            in
-            let arg_req_ctx = bind_inputs arg_base arg_cb.inputs ~use_exit:false in
-            let req_checks =
-              List.concat_map
-                (fun (req : Mir.formula) ->
-                  let ev = Spec.eval arg_req_ctx req in
-                  Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions
-                  @ Vc.assert_check
-                      (Vc.make_check location
-                         (Function_requirement
-                            {
-                              function_ = Callback_parameter arg_name;
-                              use = Passed_for_parameter;
-                              clause = Env.quote ctx.source req.origin;
-                            })
-                         ev.term))
-                arg_cb.requires
-            in
-            let arg_ens_ctx =
-              bind_inputs { arg_base with result = Some chk_res } arg_cb.inputs ~use_exit:true
-            in
-            let ens_assumes =
-              List.concat_map
-                (fun (ens : Mir.formula) ->
-                  let ev = Spec.eval arg_ens_ctx ens in
-                  Vc.assume_all ev.assumptions @ Vc.assume ev.term)
-                arg_cb.ensures
-            in
-            (req_checks, ens_assumes, Catalog.Prover.Type_may_not_promise arg_name)
-        | None -> ([], [], Catalog.Prover.Nothing_promises)
-      in
-      let expected_ens_checks_vc =
-        if cb.ensures = [] then []
+      let cb_ens_axiom =
+        if fn_ens_terms = [] then []
         else
-          let base_ens_ctx =
-            Calls.bind_clauses_context ctx.theory clauses ~substitution:clause_sub
-              ~entries:call_entries ~exits:call_entries ~result:(Some chk_res) ()
-          in
-          let expected_ens_ctx = bind_inputs base_ens_ctx cb.inputs ~use_exit:true in
-          Vc.assume (Theory.make_validity ctx.theory output chk_res)
-          @ arg_ens_assumes_vc
-          @ List.concat_map
-              (fun (ens : Mir.formula) ->
-                let ev = Spec.eval expected_ens_ctx ens in
-                Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions
-                @ Vc.assert_check
-                    (Vc.make_check ~cited:(clauses.callee.key, ens.origin) location
-                       (Callback_promise
-                          { promise = Env.quote clauses.callee ens.origin; unpromised })
-                       ev.term))
-              cb.ensures
+          [
+            Logic.forall ~trigger:[ cb_ens_app ]
+              (all_binders, Logic.( ==> ) cb_ens_app (Logic.conjunction fn_ens_terms));
+          ]
       in
-      if arg_req_checks_vc = [] && expected_ens_checks_vc = [] then []
-      else Vc.scope (valid_inputs_vc @ expected_req_vc @ arg_req_checks_vc @ expected_ens_checks_vc)
+      let apply_axiom =
+        if not contract.is_logic_function then []
+        else
+          let fn_sym =
+            Logic.Symbol.Function
+              { callee = definition.path; type_arguments = definition.type_arguments }
+          in
+          let can_call_sym =
+            Logic.Symbol.Can_call
+              { callee = definition.path; type_arguments = definition.type_arguments }
+          in
+          let in_sorts = List.map (fun (_, _, ty, _, _, _) -> Encoding.sort_of ty) param_vars in
+          let out_sort = Encoding.sort_of output in
+          Symbols.declare symbols (Logic.Function (fn_sym, in_sorts, out_sort));
+          Symbols.declare symbols (Logic.Function (can_call_sym, in_sorts, Logic.Bool));
+          Theory.ensure_contract_axiom ctx.theory definition contract fn_sym can_call_sym;
+          let arg_terms = List.map (fun (_, _, _, _, t, _) -> t) param_vars in
+          let applied =
+            Logic.Apply (Logic.Symbol.Apply (in_sorts @ [ out_sort ]), fn_val :: arg_terms)
+          in
+          let binders =
+            List.map (fun (_, _, ty, var, _, _) -> (var, Encoding.sort_of ty)) param_vars
+          in
+          let valid_inputs =
+            Logic.conjunction
+              (List.map
+                 (fun (_, _, ty, _, t, _) -> Theory.make_validity ctx.theory ty t)
+                 param_vars)
+          in
+          [
+            Logic.forall ~trigger:[ applied ]
+              ( binders,
+                Logic.(
+                  valid_inputs
+                  ==> (equal applied (Logic.Apply (fn_sym, arg_terms))
+                      &&& Apply (can_call_sym, arg_terms))) );
+          ]
+      in
+      check_vc @ Vc.assume_all (cb_ens_axiom @ apply_axiom)
   | _ -> []
 
 let verify_callback_arguments ~lower_statements (ctx : Lower_state.context) (store : Store.t)
@@ -939,41 +720,79 @@ let verify_callback_arguments ~lower_statements (ctx : Lower_state.context) (sto
           in
           let cb_opt = find_cb_for position in
           match (argument.function_, knowledge) with
-          | Some (Lambda_expression { body; origin; type_ }), Some (Lambda_body { captures; _ }) ->
+          | Some (Lambda_expression { body; origin; type_ }), knowledge ->
+              let captures =
+                match knowledge with Some (Lambda_body { captures; _ }) -> captures | _ -> []
+              in
               let lam_ty = Encoding.substitute_type env ctx.substitution type_ in
               verify_lambda ~lower_statements ctx store ~body_index:body ~captures ~lam_ty
                 ~lam_term:passed.term ~cb_opt ~lam_origin:origin
-          | Some (Lambda_expression { body; origin; type_ }), _ ->
-              let lam_ty = Encoding.substitute_type env ctx.substitution type_ in
-              verify_lambda ~lower_statements ctx store ~body_index:body ~captures:[] ~lam_ty
-                ~lam_term:passed.term ~cb_opt ~lam_origin:origin
-          | ( Some (Function_reference { path; origin }),
-              Some (Named_function { instantiation; type_; _ }) ) ->
-              verify_function_ref ctx ~path ~instantiation ~fn_ty:type_ ~fn_val:passed.term ~cb_opt
+          | Some (Function_reference { path; origin }), knowledge ->
+              let instantiation, fn_ty =
+                match knowledge with
+                | Some (Named_function { instantiation; type_; _ }) -> (instantiation, type_)
+                | _ -> ({ type_arguments = []; capability_arguments = [] }, passed.type_)
+              in
+              verify_function_ref ctx ~path ~instantiation ~fn_ty ~fn_val:passed.term ~cb_opt
                 ~origin
-          | Some (Function_reference { path; origin }), _ ->
-              verify_function_ref ctx ~path
-                ~instantiation:{ type_arguments = []; capability_arguments = [] }
-                ~fn_ty:passed.type_ ~fn_val:passed.term ~cb_opt ~origin
           | None, Some (Lambda_body { body; captures; type_ }) ->
               verify_lambda ~lower_statements ctx store ~body_index:body ~captures ~lam_ty:type_
                 ~lam_term:passed.term ~cb_opt ~lam_origin:call.origin
           | None, Some (Named_function { path; instantiation; type_ }) ->
               verify_function_ref ctx ~path ~instantiation ~fn_ty:type_ ~fn_val:passed.term ~cb_opt
                 ~origin:call.origin
-          | None, Some (Callback_parameter { name; contract = arg_cb }) -> (
-              match cb_opt with
-              | Some expected_cb ->
-                  check_callback_contract_subtyping ctx store ~origin:call.origin
-                    ~fn_ty:passed.type_
-                    ~arg_cb_opt:(Some (name, arg_cb))
-                    ~expected_cb
-              | None -> [])
-          | None, (Some Unknown_callable | None) -> (
-              match cb_opt with
-              | Some expected_cb ->
-                  check_callback_contract_subtyping ctx store ~origin:call.origin
-                    ~fn_ty:passed.type_ ~arg_cb_opt:None ~expected_cb
-              | None -> []))
+          | None, knowledge -> (
+              match (cb_opt, passed.type_) with
+              | Some expected_cb, Types.Function { inputs; output; _ } ->
+                  let location = Env.locate env ctx.source call.origin in
+                  let arg_cb_opt =
+                    match knowledge with
+                    | Some (Callback_parameter { name; contract = arg_cb }) -> Some (name, arg_cb)
+                    | _ -> None
+                  in
+                  let arg_base =
+                    Store.to_spec_context ctx.theory ~source:ctx.source
+                      ~substitution:ctx.substitution store
+                  in
+                  let to_bound params = List.map (fun (_, ty, e, o) -> (ty, e, o)) params in
+                  check_contract_subtyping ctx ~location ~inputs ~output
+                    ~expected_cb:(Some expected_cb)
+                    ~unpromised:
+                      (match arg_cb_opt with
+                      | Some (arg_name, _) -> Type_may_not_promise arg_name
+                      | None -> Nothing_promises)
+                    ~check_actual_requires:(fun check_params ->
+                      match arg_cb_opt with
+                      | None -> []
+                      | Some (arg_name, arg_cb) ->
+                          let arg_req_ctx =
+                            bind_callback_inputs arg_base arg_cb.inputs (to_bound check_params)
+                              ~use_exit:false
+                          in
+                          List.concat_map
+                            (fun (req : Mir.formula) ->
+                              let ev = Spec.eval arg_req_ctx req in
+                              Vc.of_evaluated ev
+                              @ Vc.assert_check
+                                  (Vc.make_check location
+                                     (Function_requirement
+                                        {
+                                          function_ = Callback_parameter arg_name;
+                                          use = Passed_for_parameter;
+                                          clause = Env.quote ctx.source req.origin;
+                                        })
+                                     ev.term))
+                            arg_cb.requires)
+                    ~assume_actual_ensures:(fun check_params chk_res ->
+                      match arg_cb_opt with
+                      | None -> []
+                      | Some (_, arg_cb) ->
+                          let arg_ens_ctx =
+                            bind_callback_inputs
+                              { arg_base with result = Some chk_res }
+                              arg_cb.inputs (to_bound check_params) ~use_exit:true
+                          in
+                          assume_formulas arg_ens_ctx arg_cb.ensures)
+              | _ -> []))
         (List.combine (List.mapi (fun i a -> (i, a)) call.arguments) values)
   | _ -> []
