@@ -8,15 +8,22 @@ val make_log_order : Logic.term -> Logic.term -> Logic.term
 val axioms_for_potential_credit : Symbols.t -> Logic.symbol -> Logic.term list
 
 val constant_term :
-  Env.t -> Symbols.t -> Path.t -> Types.substitution -> Logic.term * Logic.term list * Vc.note list
+  Env.t ->
+  Symbols.t ->
+  Path.t ->
+  Types.substitution ->
+  Logic.term * Logic.term list * Check.note list
 
 val axioms_for_constant :
   Env.t ->
   Symbols.t ->
   eval_initializer:
-    (source:Env.source -> substitution:Types.substitution -> Mir.t -> Vc.evaluated option) ->
+    (source:Env.source ->
+    substitution:Types.substitution ->
+    Mir.t ->
+    (Logic.term * Logic.term list) option) ->
   path:Path.t ->
   substitution:Types.substitution ->
   try_inline:bool ->
   Logic.symbol ->
-  Logic.term list * Vc.note list
+  Logic.term list

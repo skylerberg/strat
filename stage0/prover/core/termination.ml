@@ -1,7 +1,11 @@
 type ranked_value = { position : int; type_ : Types.ty; value : Logic.term }
 
 type t = {
-  runner : Spec.runner;
+  env : Env.t;
+  symbols : Symbols.t;
+  axioms : Axioms.t;
+  hooks : State.lower_hooks;
+  lambda_costs : State.lambda_costs;
   source : Env.source;
   substitution : Types.substitution;
   allows_run_forever : bool;
@@ -25,9 +29,9 @@ let rec pair_measures before after =
 
 let find_decreases_clauses (env : Env.t) (definition : Callee.definition)
     (contract : Contracts.contract) =
-  let keep_decreases (clauses : Contracts.clauses) =
+  let filter_active (clauses : Contracts.clauses) =
     let sub = definition.substitution_of clauses in
-    let kept =
+    let active =
       List.filter_map
         (fun (formula : Mir.formula) ->
           match Conditions.decide env ~substitution:sub formula.holds_when with
@@ -35,11 +39,11 @@ let find_decreases_clauses (env : Env.t) (definition : Callee.definition)
           | Elsewhere _ -> None)
         clauses.decreases
     in
-    if kept = [] then None else Some ({ clauses with decreases = kept }, sub)
+    if active = [] then None else Some ({ clauses with decreases = active }, sub)
   in
-  match keep_decreases contract.callee_clauses with
+  match filter_active contract.callee_clauses with
   | Some result -> Some result
-  | None -> Option.bind contract.trait_clauses keep_decreases
+  | None -> Option.bind contract.trait_clauses filter_active
 
 let compute_rank (ranks : ranked_value list) (component : Mir.Size_change.component) =
   match component with
@@ -72,7 +76,7 @@ let rec compare_ranks before after =
   | before, after -> Some (Logic.decreases_lexicographically before after)
 
 let find_ranked_premise termination (clauses : Contracts.clauses) ~callee ~substitution ~inputs =
-  let env = termination.runner.env in
+  let env = termination.env in
   let compute path ranks ranking =
     Option.bind
       (Option.map snd (List.find_opt (fun (member, _) -> Path.equal member path) ranking))
@@ -99,7 +103,7 @@ let find_ranked_premise termination (clauses : Contracts.clauses) ~callee ~subst
 
 let find_induction_premise_for termination ~callee (clauses : Contracts.clauses) ~substitution
     ~inputs =
-  let env = termination.runner.env in
+  let env = termination.env in
   let callee_decreases =
     List.filter
       (fun (formula : Mir.formula) ->
@@ -113,17 +117,23 @@ let find_induction_premise_for termination ~callee (clauses : Contracts.clauses)
       find_ranked_premise termination clauses ~callee ~substitution ~inputs
   | Some (before_terms, _), (_ :: _ as after_formulas) -> (
       let entries = List.mapi (fun position term -> (position, term)) inputs in
-      let ctx =
-        Spec.bind_clauses termination.runner clauses ~substitution ~entries ~exits:[] ~result:None
-          ()
+      let sink = Obligations.create_collector env termination.symbols termination.axioms in
+      let base_state =
+        State.create ~sink ~hooks:termination.hooks ~lambda_costs:termination.lambda_costs
+          ~source:termination.source ~substitution:termination.substitution ()
+      in
+      let clause_state =
+        State.bind_clauses base_state clauses ~substitution ~entries ~exits:[] ~result:None ()
       in
       try
         let after_terms =
           List.map
             (fun (formula : Mir.formula) ->
-              let ev = Spec.eval ctx formula in
+              let term =
+                State.eval_formula clause_state ~emit_checks:false ~in_axiom:true formula
+              in
               let ty = Encoding.substitute_type env substitution formula.type_ in
-              Encoding.make_rank_term ty ev.term)
+              Encoding.make_rank_term ty term)
             after_formulas
         in
         let before, after = pair_measures before_terms after_terms in
@@ -131,19 +141,20 @@ let find_induction_premise_for termination ~callee (clauses : Contracts.clauses)
       with Env.Unsupported _ -> None)
   | None, _ | Some _, [] -> None
 
-let oblige_call_without_decrease location (termination : t) (unproved : Mir.Size_change.call) =
+let emit_call_without_decrease (state : State.t) location (termination : t)
+    (unproved : Mir.Size_change.call) =
   let callee =
     match unproved.passage with
     | Direct_call | Function_value _ -> Some unproved.callee
     | Dictionary _ -> None
   in
-  Vc.assert_check
-    (Vc.make_check location
+  State.assert_ state
+    (Check.make location
        (Recursion_without_smaller_part
           {
             call = { at = location; callee };
             passage = unproved.passage;
-            is_self_call = Path.equal unproved.callee termination.runner.env.node;
+            is_self_call = Path.equal unproved.callee termination.env.node;
           })
        (Logic.Boolean false))
 
@@ -152,31 +163,33 @@ let is_rejected_at_its_call (env : Env.t) (call : Mir.Size_change.call) =
   | Some (Inherited _, _) -> true
   | Some (Written _, _) | None -> false
 
-let check_size_change termination location ~origin ~callee =
-  let env = termination.runner.env in
-  if
-    env.terminates
-    && Option.is_none termination.entry_measures
-    && not (List.mem (origin, callee) !(termination.reached_calls))
-  then
+let check_size_change ?fallback_origin termination (state : State.t) location ~origin ~callee =
+  let env = termination.env in
+  let matches_origin unproved_origin =
+    unproved_origin = origin
+    || match fallback_origin with Some fallback -> unproved_origin = fallback | None -> false
+  in
+  if env.terminates && Option.is_none termination.entry_measures then
     let verdict = Lazy.force termination.verdict in
+    let reached = !(termination.reached_calls) in
     match
       List.find_opt
         (fun (unproved : Mir.Size_change.call) ->
           Path.equal unproved.caller env.node
-          && unproved.origin = origin && Path.equal unproved.callee callee
+          && matches_origin unproved.origin && Path.equal unproved.callee callee
+          && (not (List.mem (unproved.origin, callee) reached))
           && not (is_rejected_at_its_call env unproved))
         verdict.calls_without_decrease
     with
     | Some unproved ->
-        termination.reached_calls := (origin, callee) :: !(termination.reached_calls);
-        oblige_call_without_decrease location termination unproved
-    | None -> []
-  else []
+        termination.reached_calls := (unproved.origin, callee) :: reached;
+        emit_call_without_decrease state location termination unproved
+    | None -> ()
 
-let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.term) list) =
-  let env = termination.runner.env in
-  let location = Env.locate env termination.source origin in
+let check_call termination (state : State.t) ~origin ?fallback_origin (callee : Callee.t)
+    (entries : (int * Logic.term) list) =
+  let env = termination.env in
+  let location = Env.locate env state.source origin in
   let callee_path =
     match callee.target with Callee.Definition definition -> Some definition.path | _ -> None
   in
@@ -192,8 +205,8 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
       in
       match impl_rejection with
       | Some impl ->
-          Vc.assert_check
-            (Vc.make_check location
+          State.assert_ state
+            (Check.make location
                (Recursion_through_impl
                   { call = { at = location; callee = Some definition.path }; impl })
                (Logic.Boolean false))
@@ -204,102 +217,85 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
           let is_self_call = Path.equal env.node definition.path in
           match (termination.entry_measures, callee_decreases) with
           | Some (before_terms, before_quotes), Some (callee_clauses, callee_sub) ->
-              let ctx =
-                Spec.bind_clauses termination.runner callee_clauses ~substitution:callee_sub
-                  ~entries ~exits:[] ~result:None ()
+              let clause_state =
+                State.bind_clauses { state with termination = None } callee_clauses
+                  ~substitution:callee_sub ~entries ~exits:[] ~result:None ()
               in
-              let evals =
+              let after_terms =
                 List.map
                   (fun (formula : Mir.formula) ->
-                    let ev = Spec.eval ctx formula in
+                    let term = State.eval_formula clause_state ~emit_checks:true formula in
                     let ty = Encoding.substitute_type env callee_sub formula.type_ in
-                    (ev, Encoding.make_rank_term ty ev.term))
+                    Encoding.make_rank_term ty term)
                   callee_clauses.decreases
               in
-              let prep_vc =
-                Vc.build_block (fun b ->
-                    List.iter
-                      (fun (ev, _) -> Vc.emit_evaluated b ~under:(Logic.Boolean true) ev)
-                      evals)
-              in
-              let after_terms = List.map snd evals in
               let before, after = pair_measures before_terms after_terms in
               let goal = Logic.decreases_lexicographically before after in
-              prep_vc
-              @ Vc.assert_check
-                  (Vc.make_check location
-                     (Measure_may_not_decrease
-                        { call = { at = location; callee = None }; measures = before_quotes })
-                     goal)
+              State.assert_ state
+                (Check.make location
+                   (Measure_may_not_decrease
+                      { call = { at = location; callee = None }; measures = before_quotes })
+                   goal)
           | Some _, None ->
               if env.terminates || not (Types.may_use (Built_in Run_forever) callee.uses) then
-                Vc.assert_check
-                  (Vc.make_check location
+                State.assert_ state
+                  (Check.make location
                      (Recursion_may_not_end { call = call_info; is_self_call })
                      (Logic.Boolean false))
-              else []
           | None, Some _ ->
               if env.terminates then
-                Vc.assert_check
-                  (Vc.make_check location
+                State.assert_ state
+                  (Check.make location
                      (Recursion_may_not_end { call = call_info; is_self_call })
                      (Logic.Boolean false))
-              else []
           | None, None ->
-              if termination.allows_run_forever then []
-              else check_size_change termination location ~origin ~callee:definition.path))
-  | _ -> []
+              if not termination.allows_run_forever then
+                check_size_change ?fallback_origin termination state location ~origin
+                  ~callee:definition.path))
+  | _ -> ()
 
-let collect_vc_checks block =
-  List.filter_map
-    (function
-      | Vc.Assert { check; _ } -> Some check
-      | Vc.Assume _ | Vc.Note _ | Vc.Enter_scope | Vc.Leave_scope -> None)
-    block
-
-let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store ~decreases =
-  let env = runner.env in
-  let spec_ctx = Store.to_spec_context runner ~source ~substitution entry_store in
+let create (entry_state : State.t) ~parameters ~decreases =
+  let env = entry_state.env in
   let allows_run_forever = not env.terminates in
-  let undecided_vc, active_decreases =
-    List.fold_left
-      (fun (vc, kept) (formula : Mir.formula) ->
-        match Conditions.decide env ~substitution formula.holds_when with
-        | Always | In_run _ -> (vc, formula :: kept)
-        | Elsewhere (Some undecided) -> (vc @ [ Vc.Note (Undecided undecided) ], kept)
-        | Elsewhere None -> (vc, kept))
-      ([], []) decreases
+  let active_decreases =
+    List.filter_map
+      (fun (formula : Mir.formula) ->
+        match Conditions.decide env ~substitution:entry_state.substitution formula.holds_when with
+        | Always | In_run _ -> Some formula
+        | Elsewhere (Some undecided) ->
+            State.note entry_state (Check.Undecided undecided);
+            None
+        | Elsewhere None -> None)
+      decreases
   in
-  let active_decreases = List.rev active_decreases in
-  let measure_vc, entry_measures =
+  let entry_assumes, entry_checks, entry_measures =
     match active_decreases with
-    | [] -> ([], None)
+    | [] -> ([], [], None)
     | formulas ->
-        let evals =
-          List.map
-            (fun (formula : Mir.formula) ->
-              let ev = Spec.eval spec_ctx formula in
-              let ty = Encoding.substitute_type env substitution formula.type_ in
-              let ranked = Encoding.make_rank_term ty ev.term in
-              (ev, ranked, Env.quote source formula.origin))
-            formulas
+        let assumes, checks, pairs =
+          State.collect entry_state ~assume_asserts:false (fun collected ->
+              List.map
+                (fun (formula : Mir.formula) ->
+                  let term = State.eval_formula collected ~emit_checks:true formula in
+                  let ty = Encoding.substitute_type env entry_state.substitution formula.type_ in
+                  let ranked = Encoding.make_rank_term ty term in
+                  (ranked, Env.quote entry_state.source formula.origin))
+                formulas)
         in
-        let vc =
-          Vc.build_block (fun b ->
-              List.iter (fun (ev, _, _) -> Vc.emit_evaluated b ~under:(Logic.Boolean true) ev) evals)
-        in
-        let terms = List.map (fun (_, ranked, _) -> ranked) evals in
-        let quotes = List.map (fun (_, _, quote) -> quote) evals in
-        (vc, Some (terms, quotes))
+        (assumes, checks, Some (List.map fst pairs, List.map snd pairs))
+  in
+  let emit_entry_checks (target_state : State.t) =
+    State.assumes target_state entry_assumes;
+    State.asserts target_state entry_checks
   in
   let entry_ranks =
     List.concat
       (List.mapi
          (fun position (parameter : Mir.parameter) ->
-           let ty = Encoding.substitute_type env substitution parameter.type_ in
+           let ty = Encoding.substitute_type env entry_state.substitution parameter.type_ in
            if not (is_datatype ty) then []
            else
-             match Locals.find_opt (Locals.Core_local parameter.local) entry_store.old_locals with
+             match Locals.find_opt (Locals.Core_local parameter.local) entry_state.old_locals with
              | Some value -> [ { position; type_ = ty; value } ]
              | None -> [])
          parameters)
@@ -307,9 +303,13 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
   let verdict = lazy (env.lookups.find_termination env.node) in
   let termination =
     {
-      runner;
-      source;
-      substitution;
+      env;
+      symbols = Obligations.symbols entry_state.sink;
+      axioms = Obligations.axioms entry_state.sink;
+      hooks = entry_state.hooks;
+      lambda_costs = entry_state.lambda_costs;
+      source = entry_state.source;
+      substitution = entry_state.substitution;
       allows_run_forever;
       entry_measures;
       entry_ranks;
@@ -317,21 +317,15 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
       reached_calls = ref [];
     }
   in
-  let find_induction_premise = find_induction_premise_for termination in
-  let check_spec_call ~origin callee args =
-    let entries = List.map (fun (position, _, term) -> (position, term)) args in
-    collect_vc_checks (check_call termination ~origin callee entries)
+  let termination_hooks : State.termination_hooks =
+    { allows_run_forever; check_call = check_call termination }
   in
-  (undecided_vc @ measure_vc, termination, find_induction_premise, check_spec_call)
+  let find_induction_premise = find_induction_premise_for termination in
+  (termination, termination_hooks, find_induction_premise, emit_entry_checks)
 
-let allows_run_forever termination = termination.allows_run_forever
-
-let check_body termination (code : Mir.t) =
-  let env = termination.runner.env in
-  if not env.terminates then []
-  else
-    let checks = ref [] in
-    let add_vc vc = if vc <> [] then checks := vc @ !checks in
+let check_body termination (state : State.t) (code : Mir.t) =
+  let env = termination.env in
+  if env.terminates then (
     Mir.iter_code
       (fun (statement : Mir.statement) ->
         let location = Env.locate env termination.source statement.origin in
@@ -358,15 +352,14 @@ let check_body termination (code : Mir.t) =
                     let call_origin = Mir.Call_edges.locate_call statement in
                     List.iter
                       (fun callee ->
-                        add_vc (check_size_change termination location ~origin:call_origin ~callee))
+                        check_size_change termination state location ~origin:call_origin ~callee)
                       code
                 | Handler -> ());
                 (match argument with
                 | Function_value path when List.exists (Path.equal path) recursive ->
-                    add_vc
-                      (Vc.assert_check
-                         (Vc.make_check location (Recursion_through_argument (Function_value path))
-                            (Logic.Boolean false)))
+                    State.assert_ state
+                      (Check.make location (Recursion_through_argument (Function_value path))
+                         (Logic.Boolean false))
                 | Function_value _ | Dictionary | Handler -> ());
                 List.iter
                   (fun owner ->
@@ -377,10 +370,8 @@ let check_body termination (code : Mir.t) =
                       | Function_value path -> Dictionary_through_name { path; owner }
                       | Handler -> Handler owner
                     in
-                    add_vc
-                      (Vc.assert_check
-                         (Vc.make_check location (Recursion_through_argument reason)
-                            (Logic.Boolean false))))
+                    State.assert_ state
+                      (Check.make location (Recursion_through_argument reason) (Logic.Boolean false)))
                   (List.sort_uniq Path.compare
                      (List.filter_map
                         (fun (node : Path.t) ->
@@ -388,24 +379,19 @@ let check_body termination (code : Mir.t) =
                         recursive)))
           edges)
       code;
-    let unreached_vc =
-      if Option.is_some termination.entry_measures then []
-      else
-        let verdict = Lazy.force termination.verdict in
-        let reached = !(termination.reached_calls) in
-        List.concat_map
-          (fun (unproved : Mir.Size_change.call) ->
-            if
-              (not (Path.equal unproved.caller env.node))
-              || List.mem (unproved.origin, unproved.callee) reached
-              || is_rejected_at_its_call env unproved
-            then []
-            else
-              let location = Env.locate env termination.source unproved.origin in
-              oblige_call_without_decrease location termination unproved)
-          verdict.calls_without_decrease
-    in
-    !checks @ unreached_vc
+    if Option.is_none termination.entry_measures then
+      let verdict = Lazy.force termination.verdict in
+      let reached = !(termination.reached_calls) in
+      List.iter
+        (fun (unproved : Mir.Size_change.call) ->
+          if
+            Path.equal unproved.caller env.node
+            && (not (List.mem (unproved.origin, unproved.callee) reached))
+            && not (is_rejected_at_its_call env unproved)
+          then
+            let location = Env.locate env termination.source unproved.origin in
+            emit_call_without_decrease state location termination unproved)
+        verdict.calls_without_decrease)
 
 let make_compared_measure (comparison : Language.Comparison.t) left right =
   match comparison with

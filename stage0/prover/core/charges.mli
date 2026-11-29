@@ -1,76 +1,100 @@
-type call_amount = {
-  call : Catalog.Prover.quoted;
-  callee : Path.t;
-  states_cost : bool;
-  counts_potential : bool;
+type promise = {
   counter : Costs.counter;
-  amount : Logic.term;
+  clause : Mir.cost;
+  written_in : Env.source;
+  inherited : bool;
 }
 
-type lambda_costs
+type call_kind =
+  | Contract_call of {
+      source : Env.source;
+      origin : Core.origin;
+      definition : Callee.definition;
+      contract : Contracts.contract;
+      changed : (int * Logic.term) list;
+      result : Logic.term;
+      result_type : Types.ty;
+      final : Logic.term option;
+      is_recursive : bool;
+      eval_clause : Contracts.clauses -> Mir.formula -> Logic.term;
+    }
+  | Without_contract
 
-val create_lambda_costs : unit -> lambda_costs
+val list_promises :
+  Env.t ->
+  Env.source ->
+  Logic.term Locals.t ->
+  Mir.cost list ->
+  inherited:bool ->
+  counts_provider_potential:bool ->
+  promise list
 
-val note_lambda_cost :
-  lambda_costs ->
-  Logic.term ->
-  captures:Core.local list ->
-  assumes_recursive_costs:bool ->
-  bounds:(Language.Metric.t * Logic.term) list ->
-  unit
-
-val find_lambda_cost : lambda_costs -> Logic.term -> Language.Metric.t -> Logic.term option
-
-type tracker
+val list_loop_counters :
+  Env.t -> Logic.term Locals.t -> Mir.body -> (Costs.counter * Types.condition) list
 
 val create_tracker :
-  ?enclosing:tracker ->
-  Spec.runner ->
-  lambda_costs:lambda_costs ->
+  ?enclosing:State.cost_tracker ->
+  Env.t ->
+  Symbols.t ->
   substitution:Types.substitution ->
-  promises:Cost_promises.promise list ->
+  promises:promise list ->
   body:Mir.body option ->
-  tracker
+  State.cost_tracker
 
-val list_call_amounts : tracker -> call_amount list
-val record_call_amount : tracker -> call_amount -> unit
-val runner : tracker -> Spec.runner
-val count_recursive_costs_assumed : tracker -> int
-val note_recursive_cost_assumed : tracker -> unit
-val is_bounded_counter : tracker -> Costs.counter -> bool
-val make_may_be_target : tracker -> Store.t -> Logic.term -> Types.ty -> Logic.term -> Logic.term
-val lambda_captures_target : tracker -> Logic.term -> Logic.term -> bool
-val passes_recursive_lambda : tracker -> Store.passed_arg list -> bool
-val declare_bounded_amount : Store.t -> Symbols.t -> Logic.term -> Logic.term
-val declare_unknown_amount : Store.t -> Symbols.t -> Costs.counter -> Logic.term
+val check_promise_amounts : State.t -> promise list -> output:Types.ty option -> unit
 
-val spend_operation :
-  tracker ->
-  after:Store.t ->
-  ?note:(Costs.counter -> Logic.term -> unit) ->
-  potential_change:(unit -> Logic.term) option ->
-  (Costs.counter -> Costs.charge) ->
-  Store.t
+val check_promise :
+  ?cited:Resolve.Names.key * Core.origin ->
+  substitution:Types.substitution ->
+  State.t ->
+  promise ->
+  at:State.t ->
+  result:Logic.term option ->
+  final_result:Logic.term option ->
+  location:Obligation.location ->
+  unit
 
-val spend_step : Store.t -> Store.t
-val spend_construction : tracker -> Store.t -> Types.ty -> string option -> Store.t
-val spend_declared_potential : tracker -> Store.t -> Types.ty -> Logic.term -> Store.t
+val list_call_amounts : State.cost_tracker -> State.call_amount list
+val count_recursive_costs_assumed : State.cost_tracker -> int
+val declare_bounded_amount : State.t -> Logic.term -> Logic.term
+val declare_unknown_amount : State.t -> Costs.counter -> Logic.term
+val spend_step : State.t -> State.t
+val spend_construction : State.t -> Types.ty -> string option -> State.t
+val spend_declared_potential : State.t -> Types.ty -> Logic.term -> State.t
 
 val spend_enclosing_change :
-  tracker ->
-  before:Store.t ->
-  after:Store.t ->
+  before:State.t ->
+  after:State.t ->
   (Logic.term * Mir.place) list ->
-  place_type:(Store.t -> Mir.place -> Types.ty) ->
-  read:(Store.t -> Mir.place -> Logic.term) ->
-  Store.t
+  place_type:(State.t -> Mir.place -> Types.ty) ->
+  read:(State.t -> Mir.place -> Logic.term) ->
+  State.t
 
-val spend_forgotten :
-  tracker -> (Locals.local * Types.ty) list -> before:Store.t -> after:Store.t -> Store.t
-
-val spend_provided : Store.t -> Logic.term Lazy.t -> Store.t
+val spend_forgotten : (Locals.local * Types.ty) list -> before:State.t -> after:State.t -> State.t
+val spend_provided : State.t -> Logic.term Lazy.t -> State.t
 
 val spend_copy :
-  ?literal:Language.Literal.t -> tracker -> Store.t -> declared:Types.ty -> Logic.term -> Store.t
+  ?literal:Language.Literal.t -> State.t -> declared:Types.ty -> Logic.term -> State.t
 
-val spend_wait_for_tasks : tracker -> Store.t -> Store.t
+val spend_wait_for_tasks : State.t -> State.t
+val spend_call : State.t -> Callee.t -> State.passed_arg list -> call_kind -> State.t
+
+val spend_indirect_call :
+  State.t ->
+  location:Obligation.location ->
+  Types.function_type ->
+  Logic.term ->
+  State.passed_arg list ->
+  changed:(int * Logic.term) list ->
+  result_type:Types.ty ->
+  result:Logic.term ->
+  State.t
+
+val spend_intrinsic :
+  State.t ->
+  Intrinsic.operation ->
+  State.passed_arg list ->
+  changed:(int * Logic.term) list ->
+  result_type:Types.ty ->
+  result:Logic.term ->
+  State.t

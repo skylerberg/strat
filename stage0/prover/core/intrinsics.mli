@@ -10,7 +10,7 @@ val eval_call :
   arg_types:Types.ty list ->
   arg_origins:Core.origin option list ->
   arg_terms:Logic.term list ->
-  Vc.evaluated
+  Check.evaluated
 
 val eval_libc_call :
   Env.t ->
@@ -22,4 +22,4 @@ val eval_libc_call :
   Types.ty ->
   Logic.term list ->
   changed:Logic.term list ->
-  Vc.evaluated
+  Check.evaluated

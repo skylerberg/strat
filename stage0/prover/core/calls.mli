@@ -1,89 +1,50 @@
-val entries_of : Store.passed_arg list -> (int * Logic.term) list
-val exits_of : (int * Logic.term) list -> (int * Logic.term) list -> (int * Logic.term) list
-val register_trait_laws : Store.t -> Callee.definition -> unit
+val entries_of : State.passed_arg list -> (int * Logic.term) list
 
 val assert_type_invariant :
   ?deep:bool ->
-  Spec.runner ->
-  Store.t ->
+  State.t ->
   location:Obligation.location ->
   moment:Catalog.Prover.invariant_moment ->
   Types.ty ->
   Logic.term ->
-  Store.t
+  State.t
 
 val check_argument_invariants :
-  Spec.runner -> Store.t -> location:Obligation.location -> Store.passed_arg list -> Store.t
+  State.t -> location:Obligation.location -> State.passed_arg list -> State.t
 
 val havoc_term :
-  Store.t ->
-  Env.t ->
-  Symbols.t ->
-  label:string ->
-  Types.modified list option ->
-  Types.ty ->
-  Logic.term ->
-  Logic.term
+  State.t -> label:string -> Types.modified list option -> Types.ty -> Logic.term -> Logic.term
 
 val havoc_mut :
-  Places.context ->
-  Store.t ->
-  Store.passed_arg list ->
+  State.t ->
+  State.passed_arg list ->
   list_modified:(int -> Types.modified list option) ->
-  Store.t * Places.pending_write * (int * Logic.term) list
-
-val eval_contract_requirements :
-  Store.t ->
-  Spec.runner ->
-  location:Obligation.location ->
-  callee_path:Path.t ->
-  evaluating_requires:Path.t list ->
-  spec_binders:(Logic.symbol * Logic.sort * Logic.term) list ->
-  filter_capability:(Types.capability -> bool) ->
-  Callee.definition ->
-  Contracts.contract ->
-  (int * Logic.term) list ->
-  unit
-
-val assume_contract_ensures :
-  Store.t ->
-  Spec.runner ->
-  Callee.definition ->
-  Contracts.contract ->
-  spec_binders:(Logic.symbol * Logic.sort * Logic.term) list ->
-  entries:(int * Logic.term) list ->
-  exits:(int * Logic.term) list ->
-  result:Logic.term option ->
-  ?final_result:Logic.term ->
-  ?logic_applied:Logic.symbol * Logic.term ->
-  ?predicate:(Mir.formula -> bool) ->
-  unit ->
-  Logic.term option
-
-val spend_contract_call :
-  Places.context ->
-  Store.t ->
-  Callee.t ->
-  Store.passed_arg list ->
-  origin:Core.origin ->
-  definition:Callee.definition ->
-  contract:Contracts.contract ->
-  entries:(int * Logic.term) list ->
-  changed:(int * Logic.term) list ->
-  result:Logic.term ->
-  result_type:Types.ty ->
-  final:Logic.term option ->
-  is_recursive:bool ->
-  Store.t
+  State.t * Places.pending_write * (int * Logic.term) list
 
 val apply :
-  Places.context ->
+  State.t ->
   ?is_recursive:bool ->
   ?arg_origins:Core.origin option list ->
-  Store.t ->
   origin:Core.origin ->
   result_type:Types.ty ->
   declared_result_type:Types.ty ->
   Callee.t ->
-  Store.passed_arg list ->
-  Store.t * Logic.term
+  State.passed_arg list ->
+  State.t * Logic.term
+
+val apply_lend :
+  State.t ->
+  ?is_recursive:bool ->
+  origin:Core.origin ->
+  part_key:Locals.local ->
+  part_type:Types.ty ->
+  declared_part_type:Types.ty ->
+  mode:Language.Mode.t ->
+  Callee.t ->
+  State.passed_arg list ->
+  State.t * Logic.term
+
+val finish_lends : State.t -> State.active_lend list -> State.t
+val lower_dead_locals : State.t -> Mir.local list -> State.t
+val eval_yielded : State.t -> Mir.yielded -> Logic.term
+val write_yielded : State.t -> Mir.yielded -> Logic.term -> State.t

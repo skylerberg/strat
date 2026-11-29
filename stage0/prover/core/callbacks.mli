@@ -1,79 +1,46 @@
-type expected = Contracts.clauses * Types.substitution * (int * Logic.term) list * Mir.callback
-
-type relation_binders = {
-  inputs : (int * Language.Mode.t * Types.ty * Logic.symbol) list;
-  muts : (int * (Logic.symbol * Logic.sort)) list;
-  result_binder : (Logic.symbol * Logic.sort) option;
-  entries : (int * Logic.term) list;
-  exits : (int * Logic.term) list;
-  result_term : Logic.term;
-  all_binders : (Logic.symbol * Logic.sort) list;
-}
-
-val is_in_the_logic : Types.function_type -> bool
-val apply_function : Types.function_type -> Logic.term -> Logic.term list -> Logic.term
-val make_relation_binders : Symbols.t -> string -> Types.function_type -> relation_binders
-
-val make_callback_ensures_term :
-  Types.function_type ->
-  Logic.term ->
-  Logic.sort ->
-  (Language.Mode.t * Types.ty * Logic.term * Logic.term option) list ->
-  Logic.term ->
-  Logic.term
-
-val emit_logic_link : Store.t -> Symbols.t -> Types.function_type -> Types.ty -> Logic.term -> unit
-
-val bind_expected :
-  Spec.runner ->
-  ?result:Logic.term ->
-  expected ->
-  (Types.ty * Logic.term * Logic.term option) list ->
-  use_exit:bool ->
-  Spec.context
-
-val assume_formulas : Store.t -> Spec.context -> Mir.formula list -> unit
-val fresh_valid_term : Store.t -> Env.t -> Symbols.t -> string -> Types.ty -> Types.ty * Logic.term
-
 val check_impl_contract :
-  Spec.runner ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  store:Store.t ->
+  State.t ->
   parameter:string ->
   function_type:Types.function_type ->
   own:Mir.callback ->
-  trait:(Store.callback_context * Mir.callback) option ->
+  trait:(State.callback_context * Mir.callback) option ->
   unit
 
-val check_escaping_callback : Places.context -> Store.t -> term:Logic.term -> fn_ty:Types.ty -> unit
-
-val verify_callable_argument :
-  Places.context ->
-  Store.t ->
-  arg:Store.passed_arg ->
-  cb_opt:expected option ->
-  origin:Core.origin ->
-  unit
+val check_escaping_callback : State.t -> term:Logic.term -> fn_ty:Types.ty -> unit
 
 val lower_function_value_assign :
-  Places.context ->
-  Store.t ->
+  State.t ->
   target:Mir.place ->
   path:Path.t ->
   instantiation:Types.instantiation ->
   is_argument:bool ->
   rvalue:Mir.rvalue ->
   origin:Core.origin ->
-  Places.outcome
+  State.outcome
+
+val lower_lambda_assign :
+  State.t ->
+  target:Mir.place ->
+  body_index:int ->
+  captures:Mir.capture list ->
+  is_argument:bool ->
+  origin:Core.origin ->
+  State.outcome
+
+val verify_callback_arguments :
+  State.t ->
+  Callee.t ->
+  State.passed_arg list ->
+  arg_origins:Core.origin option list ->
+  call_origin:Core.origin ->
+  unit
 
 val apply_indirect :
-  Places.context ->
-  Store.t ->
+  State.t ->
   callee_term:Logic.term ->
   fn_ty:Types.ty ->
-  values:Store.passed_arg list ->
+  values:State.passed_arg list ->
   origin:Core.origin ->
   result_type:Types.ty ->
   declared_result_type:Types.ty ->
-  Store.t * Logic.term
+  State.t * Logic.term

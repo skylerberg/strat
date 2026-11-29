@@ -46,7 +46,7 @@ val assume_element_potential_change :
   after:Logic.term ->
   replaced:Logic.term ->
   written:Logic.term ->
-  Vc.block
+  Logic.term list
 
 val axioms_for_potential_measure : Env.t -> Symbols.t -> Types.ty -> Logic.term list
 

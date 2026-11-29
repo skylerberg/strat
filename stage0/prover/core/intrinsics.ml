@@ -1,4 +1,4 @@
-let pure = Vc.pure
+let pure = Check.pure
 
 let make_length_in_range value =
   Logic.(less_equal (int 0) value &&& Encoding.make_in_range (Types.make_builtin Int64) value)
@@ -13,17 +13,17 @@ let check_value_invariant env location moment ty value =
   if Contracts.has_invariants env ty then
     match Validity_theory.make_valid_term env ty value with
     | Logic.Boolean true -> []
-    | goal -> [ Vc.make_check location (Invariant_may_fail { type_ = ty; moment }) goal ]
+    | goal -> [ Check.make location (Invariant_may_fail { type_ = ty; moment }) goal ]
   else []
 
 let eval_buffer (env : Env.t) (symbols : Symbols.t) ~source ~origin (operation : Intrinsic.buffer)
-    type_arguments result_type operands : Vc.evaluated =
+    type_arguments result_type operands : Check.evaluated =
   let location = Env.locate env source origin in
   let element_from_args () =
     List.find_map (function Types.Type ty -> Some ty | Types.Value _ -> None) type_arguments
   in
   let in_range_result ?(extra = []) term =
-    Vc.make_evaluated ~assumptions:(Encoding.make_in_range result_type term :: extra) term
+    Check.make_evaluated ~assumptions:(Encoding.make_in_range result_type term :: extra) term
   in
   let fresh_symbol label = Symbols.fresh symbols label (Encoding.sort_of result_type) in
   match (operation, operands) with
@@ -33,7 +33,7 @@ let eval_buffer (env : Env.t) (symbols : Symbols.t) ~source ~origin (operation :
           let model = make_storage_model element storage in
           let len = Sequences.make_length element model in
           let cap = make_storage_capacity element storage in
-          Vc.make_evaluated
+          Check.make_evaluated
             ~assumptions:
               [
                 Logic.(make_length_in_range len &&& less_equal len cap &&& make_length_in_range cap);
@@ -51,7 +51,7 @@ let eval_buffer (env : Env.t) (symbols : Symbols.t) ~source ~origin (operation :
               }
           in
           let model = Logic.Apply (Logic.Symbol.Model array_ty, [ array ]) in
-          Vc.make_evaluated
+          Check.make_evaluated
             ~assumptions:[ make_length_in_range (Sequences.make_length element model) ]
             model
       | _ -> pure (fresh_symbol "array_model"))
@@ -79,7 +79,7 @@ let eval_buffer (env : Env.t) (symbols : Symbols.t) ~source ~origin (operation :
              [ make_storage_model byte left; make_storage_model byte right ] ))
   | Storage_as, [ storage ] ->
       let built = Logic.Apply (Encoding.make_constructor_symbol result_type None, [ storage ]) in
-      Vc.make_evaluated
+      Check.make_evaluated
         ~assumptions:[ Validity_theory.make_valid_term env result_type built ]
         ~checks:(check_value_invariant env location Built_here result_type built)
         built
@@ -104,7 +104,7 @@ let eval_buffer (env : Env.t) (symbols : Symbols.t) ~source ~origin (operation :
             ]
         | None -> []
       in
-      Vc.make_evaluated
+      Check.make_evaluated
         ~assumptions:(Validity_theory.make_valid_term env result_type term :: address_facts)
         term
   | _ ->
@@ -112,7 +112,7 @@ let eval_buffer (env : Env.t) (symbols : Symbols.t) ~source ~origin (operation :
         (Intrinsic_at_parameter { operation = Buffer operation; parameter = result_type })
 
 let eval_runtime (env : Env.t) (symbols : Symbols.t) (operation : Intrinsic.runtime) result_type :
-    Vc.evaluated =
+    Check.evaluated =
   match operation with
   | System_is_os _ | System_is_architecture _ -> pure (Logic.Symbol (Logic.Symbol.System operation))
   | Libc_number number -> pure (Logic.Symbol (Logic.Symbol.Libc_number number))
@@ -131,16 +131,18 @@ let eval_runtime (env : Env.t) (symbols : Symbols.t) (operation : Intrinsic.runt
               &&& less (Symbol index) len
               ==> not_ (equal at (int 0))) )
       in
-      Vc.make_evaluated
+      Check.make_evaluated
         ~assumptions:[ Validity_theory.make_valid_term env result_type term; nonzero ]
         term
   | _ ->
       let term = Symbols.fresh symbols "runtime" (Encoding.sort_of result_type) in
-      Vc.make_evaluated ~assumptions:[ Validity_theory.make_valid_term env result_type term ] term
+      Check.make_evaluated
+        ~assumptions:[ Validity_theory.make_valid_term env result_type term ]
+        term
 
 let eval_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~origin ~result_type
     (operation : Intrinsic.operation) ~type_arguments ~arg_types ~arg_origins ~arg_terms :
-    Vc.evaluated =
+    Check.evaluated =
   let location = Env.locate env source origin in
   match operation with
   | Scalar scalar ->
@@ -167,7 +169,7 @@ let eval_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~origin ~resu
             (Intrinsic_at_parameter { operation; parameter = result_type }))
 
 let eval_libc_call (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost
-    (function_ : Libc.function_) result_type operands ~changed : Vc.evaluated =
+    (function_ : Libc.function_) result_type operands ~changed : Check.evaluated =
   let location = Env.locate env source origin in
   let { Libc.parameters; at_most; _ } = Libc.make_signature function_ in
   let arguments =
@@ -199,7 +201,7 @@ let eval_libc_call (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost
   let require requirement condition =
     if not is_ghost then
       checks :=
-        Vc.make_check location
+        Check.make location
           (Intrinsic_requirement { at = Env.quote source origin; requirement })
           condition
         :: !checks;
@@ -242,7 +244,7 @@ let eval_libc_call (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost
           match count extent with
           | Some counted -> require Elements_read (Logic.less_equal counted len)
           | None ->
-              notes := Vc.Register_sequence_elements element :: !notes;
+              notes := Check.Register_sequence_elements element :: !notes;
               let last = Logic.subtract len (Logic.int 1) in
               let last_element = Sequences.make_at element elements last in
               require Ends_with_zero
@@ -255,5 +257,5 @@ let eval_libc_call (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost
   (match Option.bind at_most find_value with
   | Some bound -> add_assume Logic.(greater_equal result (int 0) ==> less_equal result bound)
   | None -> ());
-  Vc.make_evaluated ~assumptions:(List.rev !assumptions) ~checks:(List.rev !checks)
+  Check.make_evaluated ~assumptions:(List.rev !assumptions) ~checks:(List.rev !checks)
     ~notes:(List.rev !notes) result

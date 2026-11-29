@@ -1,9 +1,9 @@
 type element_write = {
   term : Logic.term;
-  bounds_checks : Vc.check list;
+  bounds_checks : Check.t list;
   frame_assumptions : Logic.term list;
   commit_assumptions : Logic.term list;
-  invariant_checks : Vc.check list;
+  invariant_checks : Check.t list;
 }
 
 val make_length : Types.ty -> Logic.term -> Logic.term
@@ -20,7 +20,7 @@ val read_element :
   Types.ty ->
   Logic.term ->
   Logic.term ->
-  Vc.evaluated
+  Check.evaluated
 
 val read_storage_element :
   Env.t ->
@@ -30,7 +30,7 @@ val read_storage_element :
   Types.ty ->
   Logic.term ->
   Logic.term ->
-  Vc.evaluated
+  Check.evaluated
 
 val write_element :
   Env.t ->
@@ -53,7 +53,7 @@ val read_range :
   Logic.term ->
   Logic.term ->
   Logic.term option ->
-  Vc.evaluated
+  Check.evaluated
 
 val write_range :
   Env.t ->
@@ -65,7 +65,7 @@ val write_range :
   Logic.term ->
   Logic.term option ->
   Logic.term ->
-  Vc.evaluated
+  Check.evaluated
 
 val make_empty_sum_axiom : Symbols.t -> Types.ty -> Logic.term -> Logic.term
 
@@ -84,4 +84,4 @@ val eval_map :
   origin:Core.origin ->
   Types.ty ->
   (Logic.term * Logic.term * Core.origin) list ->
-  Vc.evaluated
+  Check.evaluated

@@ -75,7 +75,7 @@ let prove_for_instances lookups path prove_with =
             })
           instances
       in
-      Verify_items.merge_outcomes outcomes
+      Verify.merge_outcomes outcomes
 
 let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
   try
@@ -87,7 +87,7 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
         Not_proven_here
     | Trait_interface _ | Error_interface _ -> Not_proven_here
     | Law_proof_interface _ -> (
-        match Verify_items.verify_law_proof lookups source ~path:key.path with
+        match Verify.verify_law_proof lookups source ~path:key.path with
         | Some outcome -> Obligations outcome
         | None -> Not_proven_here)
     | Impl_interface _ -> (
@@ -104,20 +104,19 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
                           { obligation with instance = { obligation.instance with builtins } })
                         outcome.obligations;
                   })
-                (Verify_items.verify_impl ~substitution lookups source ~path:key.path))
+                (Verify.verify_impl ~substitution lookups source ~path:key.path))
             (match list_integer_instances lookups key.path with
             | [] -> [ ([], Types.no_substitution) ]
             | instances -> instances)
         in
         match outcomes with
         | [] -> Not_proven_here
-        | _ -> Obligations (Verify_items.merge_outcomes outcomes))
+        | _ -> Obligations (Verify.merge_outcomes outcomes))
     | Function_interface _ | Test_interface _ | Theorem_interface _ ->
         Obligations
           (prove_for_instances lookups key.path (fun substitution ->
                Verify.verify_function ~substitution lookups source ~path:key.path))
-    | Constant_interface _ ->
-        Obligations (Verify_items.verify_constant lookups source ~path:key.path)
+    | Constant_interface _ -> Obligations (Verify.verify_constant lookups source ~path:key.path)
     | Type_interface _ ->
         let has_clauses =
           match Mir.read_type_clauses lookups.mir key.path with
@@ -132,7 +131,7 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
           | Some _ | None -> false
         in
         if has_clauses || has_defaults then
-          Obligations (Verify_items.verify_type lookups source ~path:key.path)
+          Obligations (Verify.verify_type lookups source ~path:key.path)
         else Not_proven_here
   with Env.Unsupported { location; construct; foreign_definition } ->
     Unsupported { location; construct; foreign = foreign_definition }

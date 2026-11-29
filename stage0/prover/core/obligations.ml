@@ -1,17 +1,67 @@
-type generated = {
-  obligations : Obligation.t list;
-  holes : (Resolve.Names.key * Obligation.location) list;
-  evaluated_constants : Path.t list;
-  undecided : Types.condition list;
+type check_outcome = Emitted of Obligation.t | Skipped | Inapplicable
+
+type collector = {
+  assume_asserts : bool;
+  mutable checks : Check.t list;
+  mutable assumptions : Logic.term list;
 }
 
-type check_outcome = Emitted of Obligation.t | Skipped | Inapplicable
+type mode =
+  | Emit of {
+      substitution : Types.substitution;
+      only_conditional : bool;
+      mutable obligations : Obligation.t list;
+    }
+  | Collect of collector
+
+type sink = {
+  env : Env.t;
+  symbols : Symbols.t;
+  axioms : Axioms.t;
+  mutable facts : Logic.term list;
+  mutable guard : Logic.term;
+  mutable mode : mode;
+  mutable cited_key : Resolve.Names.key option;
+  mutable saw_hole : bool;
+}
+
+type mark = int
+
+let create ?(substitution = Types.no_substitution) ?(only_conditional = false) (env : Env.t)
+    (symbols : Symbols.t) (axioms : Axioms.t) : sink =
+  {
+    env;
+    symbols;
+    axioms;
+    facts = [];
+    guard = Logic.Boolean true;
+    mode = Emit { substitution; only_conditional; obligations = [] };
+    cited_key = None;
+    saw_hole = false;
+  }
+
+let create_collector ?(assume_asserts = false) (env : Env.t) (symbols : Symbols.t)
+    (axioms : Axioms.t) : sink =
+  {
+    env;
+    symbols;
+    axioms;
+    facts = [];
+    guard = Logic.Boolean true;
+    mode = Collect { assume_asserts; checks = []; assumptions = [] };
+    cited_key = None;
+    saw_hole = false;
+  }
+
+let env sink = sink.env
+let symbols sink = sink.symbols
+let axioms sink = sink.axioms
 
 let is_written_quantifier = function
   | Logic.Forall ((Logic.Symbol.Variable { label = "written.quant"; _ }, _) :: _, _, _) -> true
   | _ -> false
 
-let find_guarded_capability (check : Vc.check) code =
+let find_guarded_capability (check : Check.t) code =
   match check.guarded_by with
   | Some _ as capability -> capability
   | None -> (
@@ -69,12 +119,9 @@ let is_trivially_valid = function
       true
   | _ -> false
 
-let imply = Vc.imply
-let add_fact fact facts = match fact with Logic.Boolean true -> facts | _ -> fact :: facts
-
-let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_conditional
-    ~path_condition ~facts (check : Vc.check) : check_outcome =
-  let env = runner.env in
+let build_obligation (sink : sink) ~substitution ~only_conditional ~path_condition (check : Check.t)
+    : check_outcome =
+  let env = sink.env and symbols = sink.symbols and axioms = sink.axioms in
   let code = Catalog.Prover_description.find_code check.obligation in
   let guarded = find_guarded_capability check code in
   let is_skipped_by_ruled_out =
@@ -105,12 +152,12 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
       let condition, local_facts =
         match check.isolated with
         | Some iso_facts -> (Logic.Boolean true, iso_facts)
-        | None -> (path_condition, List.rev facts)
+        | None -> (path_condition, List.rev sink.facts)
       in
       let has_evaluated_assertion =
         List.exists
           (function Logic.Constant (Logic.Symbol.Evaluated (Assertion _), _) -> true | _ -> false)
-          (Symbols.list_declarations runner.symbols)
+          (Symbols.list_declarations symbols)
       in
       let can_skip_trivial =
         code <> Diagnostic.Code.Ensures
@@ -145,12 +192,10 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
         let goal = Logic.( ==> ) condition effective_check_goal in
         if can_skip_trivial && is_trivially_valid goal then Skipped
         else
-          let sanitize ~drop_untriggered =
-            sanitize_definition_triggers ~drop_untriggered runner.symbols
-          in
+          let sanitize ~drop_untriggered = sanitize_definition_triggers ~drop_untriggered symbols in
           let raw_query : Logic.query =
             {
-              declarations = Symbols.list_declarations runner.symbols;
+              declarations = Symbols.list_declarations symbols;
               facts =
                 List.filter_map
                   (fun axiom ->
@@ -198,60 +243,161 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
                     Some (if check.is_bit_vector then Bit_vector.expand_term refuted else refuted));
             }
 
-let generate ?(substitution = Types.no_substitution) ?(only_conditional = false)
-    (runner : Spec.runner) ~lambda_costs (block : Vc.block) =
-  let axioms = Axioms.create runner ~lambda_costs in
-  let _, _, obligations =
-    List.fold_left
-      (fun (facts, stack, obligations) -> function
-        | Vc.Enter_scope -> (facts, facts :: stack, obligations)
-        | Vc.Leave_scope -> (
-            match stack with
-            | prev :: rest -> (prev, rest, obligations)
-            | [] -> (facts, [], obligations))
-        | Vc.Note note ->
-            Axioms.register_note axioms note;
-            (facts, stack, obligations)
-        | Vc.Assume fact -> (add_fact fact facts, stack, obligations)
-        | Vc.Assert { condition; check } ->
-            let outcome =
-              build_obligation runner axioms ~substitution ~only_conditional
-                ~path_condition:condition ~facts check
-            in
-            let obligations =
-              match outcome with
-              | Emitted obligation -> obligation :: obligations
-              | Skipped | Inapplicable -> obligations
-            in
-            let may_assume =
-              match outcome with
-              | Emitted _ -> true
-              | Skipped -> check.goal <> Logic.Boolean false
-              | Inapplicable -> false
-            in
-            let assumed_facts =
-              if not may_assume then []
-              else
-                let goal_part =
-                  if
-                    Option.is_none check.isolated && check.goal <> Logic.Boolean true
-                    && check.goal <> Logic.Boolean false
-                  then [ check.goal ]
-                  else []
-                in
-                goal_part @ check.assumed
-            in
-            let facts =
-              List.fold_left
-                (fun facts fact -> add_fact (imply condition fact) facts)
-                facts assumed_facts
-            in
-            (facts, stack, obligations))
-      ([], [], []) block
+let assume_raw sink = function
+  | Logic.Boolean true -> ()
+  | fact -> (
+      sink.facts <- fact :: sink.facts;
+      match sink.mode with
+      | Collect collector -> collector.assumptions <- fact :: collector.assumptions
+      | Emit _ -> ())
+
+let assume sink ~under fact = assume_raw sink (Check.imply under fact)
+let assumes sink ~under facts = List.iter (assume sink ~under) facts
+
+let note sink (item : Check.note) =
+  (match item with Check.Hole _ -> sink.saw_hole <- true | _ -> ());
+  Axioms.register_note sink.axioms item
+
+let notes sink items = List.iter (note sink) items
+
+let rewrite_cited sink (check : Check.t) =
+  match sink.cited_key with
+  | None -> Some check
+  | Some cited_key -> (
+      match check with
+      | { obligation = Assertion_may_fail _; is_bit_vector = false; _ } -> None
+      | _ ->
+          let cited =
+            match (check.cited, check.location) with
+            | Some _, _ -> check.cited
+            | None, Obligation.Node origin -> Some (cited_key, origin)
+            | None, Whole_definition -> None
+          in
+          Some { check with cited; location = Whole_definition })
+
+let assumed_after_check (check : Check.t) =
+  let goal_part =
+    if
+      Option.is_none check.isolated && check.goal <> Logic.Boolean true
+      && check.goal <> Logic.Boolean false
+    then [ check.goal ]
+    else []
   in
-  {
-    obligations = List.rev obligations;
-    holes = Axioms.list_holes axioms;
-    evaluated_constants = Axioms.list_evaluated_constants axioms;
-    undecided = Axioms.list_undecided axioms;
-  }
+  goal_part @ check.assumed
+
+let assert_ sink ~under check =
+  match rewrite_cited sink check with
+  | None -> ()
+  | Some check -> (
+      let effective_under = Check.conjoin sink.guard under in
+      match sink.mode with
+      | Emit state -> (
+          let outcome =
+            build_obligation sink ~substitution:state.substitution
+              ~only_conditional:state.only_conditional ~path_condition:effective_under check
+          in
+          (match outcome with
+          | Emitted obligation -> state.obligations <- obligation :: state.obligations
+          | Skipped | Inapplicable -> ());
+          match outcome with
+          | Emitted _ -> assumes sink ~under (assumed_after_check check)
+          | Skipped when check.goal <> Logic.Boolean false ->
+              assumes sink ~under (assumed_after_check check)
+          | Skipped | Inapplicable -> ())
+      | Collect collector ->
+          let closed =
+            if Option.is_some check.isolated then check
+            else
+              let premise =
+                Logic.conjunction
+                  (List.rev
+                     (if effective_under = Logic.Boolean true then sink.facts
+                      else effective_under :: sink.facts))
+              in
+              { check with goal = Check.imply premise check.goal }
+          in
+          collector.checks <- closed :: collector.checks;
+          if collector.assume_asserts && check.holds_when = [] then
+            assumes sink ~under (assumed_after_check check))
+
+let asserts sink ~under checks = List.iter (assert_ sink ~under) checks
+
+let emit_evaluated sink ~under (ev : Check.evaluated) =
+  notes sink ev.notes;
+  asserts sink ~under ev.checks;
+  assumes sink ~under ev.assumptions
+
+let scoped_under sink guard fn =
+  let saved_facts = sink.facts and saved_guard = sink.guard in
+  let saved_assumptions =
+    match sink.mode with Collect collector -> Some collector.assumptions | Emit _ -> None
+  in
+  sink.guard <- Check.conjoin sink.guard guard;
+  Fun.protect
+    ~finally:(fun () ->
+      sink.facts <- saved_facts;
+      sink.guard <- saved_guard;
+      match (sink.mode, saved_assumptions) with
+      | Collect collector, Some saved -> collector.assumptions <- saved
+      | _ -> ())
+    fn
+
+let scoped sink fn = scoped_under sink (Logic.Boolean true) fn
+
+let collect sink ?(assume_asserts = false) fn =
+  let saved_mode = sink.mode and saved_facts = sink.facts and saved_guard = sink.guard in
+  let collector = { assume_asserts; checks = []; assumptions = [] } in
+  sink.mode <- Collect collector;
+  sink.facts <- [];
+  sink.guard <- Logic.Boolean true;
+  let result =
+    Fun.protect
+      ~finally:(fun () ->
+        sink.mode <- saved_mode;
+        sink.facts <- saved_facts;
+        sink.guard <- saved_guard)
+      fn
+  in
+  (List.rev collector.assumptions, List.rev collector.checks, result)
+
+let with_cited_key sink key fn =
+  let saved = sink.cited_key in
+  sink.cited_key <- Some key;
+  Fun.protect ~finally:(fun () -> sink.cited_key <- saved) fn
+
+let with_hole_check sink fn =
+  let saved = sink.saw_hole in
+  sink.saw_hole <- false;
+  let result =
+    Fun.protect
+      ~finally:(fun () -> sink.saw_hole <- saved || sink.saw_hole)
+      (fun () ->
+        let value = fn () in
+        (sink.saw_hole, value))
+  in
+  result
+
+let mark sink = List.length sink.facts
+
+let facts_since sink start =
+  let count = List.length sink.facts - start in
+  let rec take acc remaining = function
+    | _ when remaining <= 0 -> acc
+    | [] -> acc
+    | fact :: rest -> take (fact :: acc) (remaining - 1) rest
+  in
+  take [] count sink.facts
+
+let collected_assumptions sink =
+  match sink.mode with Collect collector -> List.rev collector.assumptions | Emit _ -> []
+
+let finish sink =
+  let obligations =
+    match sink.mode with Emit state -> List.rev state.obligations | Collect _ -> []
+  in
+  ( {
+      Obligation.obligations;
+      holes = Axioms.list_holes sink.axioms;
+      evaluated_constants = Axioms.list_evaluated_constants sink.axioms;
+    },
+    Axioms.list_undecided sink.axioms )

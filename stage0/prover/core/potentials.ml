@@ -292,11 +292,12 @@ let assume_element_potential_change env symbols (sequence : Types.ty) ~before ~a
       try
         if has_potential env symbols element then
           let sum term = sum_element_potentials element (model_of term) in
-          Vc.assume
-            (Logic.equal (sum after)
-               (Logic.add
-                  (Logic.subtract (sum before) (compute_potential env symbols element replaced))
-                  (compute_potential env symbols element written)))
+          [
+            Logic.equal (sum after)
+              (Logic.add
+                 (Logic.subtract (sum before) (compute_potential env symbols element replaced))
+                 (compute_potential env symbols element written));
+          ]
         else []
       with Env.Unsupported _ -> [])
   | None -> []

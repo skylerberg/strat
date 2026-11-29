@@ -1,9 +1,9 @@
 type element_write = {
   term : Logic.term;
-  bounds_checks : Vc.check list;
+  bounds_checks : Check.t list;
   frame_assumptions : Logic.term list;
   commit_assumptions : Logic.term list;
-  invariant_checks : Vc.check list;
+  invariant_checks : Check.t list;
 }
 
 let make_length (element : Types.ty) seq =
@@ -90,7 +90,7 @@ let check_value_invariant env location moment ty value =
   if Contracts.has_invariants env ty then
     match Validity_theory.make_valid_term env ty value with
     | Logic.Boolean true -> []
-    | goal -> [ Vc.make_check location (Invariant_may_fail { type_ = ty; moment }) goal ]
+    | goal -> [ Check.make location (Invariant_may_fail { type_ = ty; moment }) goal ]
   else []
 
 let is_whole_range start_term stop_term_opt =
@@ -109,12 +109,12 @@ let make_range_check location source origin len start_term stop_term_opt =
           less_equal (int 0) start_term
           &&& less_equal start_term stop_term &&& less_equal stop_term len)
       in
-      [ Vc.make_check location (Out_of_bounds { at = Env.quote source origin }) in_bounds ]
+      [ Check.make location (Out_of_bounds { at = Env.quote source origin }) in_bounds ]
   in
   (is_whole, stop_term, checks)
 
 let read_element_checked (env : Env.t) ~source ~origin ~is_ghost ~assume_valid ~make_check seq_ty
-    seq_term index_term : Vc.evaluated =
+    seq_term index_term : Check.evaluated =
   let location = Env.locate env source origin in
   match model_of env seq_ty seq_term with
   | None -> Env.raise_unsupported location (Elements_of seq_ty)
@@ -135,20 +135,20 @@ let read_element_checked (env : Env.t) ~source ~origin ~is_ghost ~assume_valid ~
           | valid -> [ Logic.( ==> ) in_bounds valid ]
       in
       let assumptions = range_assumptions @ valid_assumptions in
-      Vc.make_evaluated ~assumptions ~checks ~notes:[ Register_sequence_elements element ] elem
+      Check.make_evaluated ~assumptions ~checks ~notes:[ Register_sequence_elements element ] elem
 
 let read_element (env : Env.t) ~source ~origin ~is_ghost ?(assume_valid = not is_ghost) seq_ty
-    seq_term index_term : Vc.evaluated =
+    seq_term index_term : Check.evaluated =
   read_element_checked env ~source ~origin ~is_ghost ~assume_valid
     ~make_check:(fun location in_bounds ->
-      Vc.make_check location (Out_of_bounds { at = Env.quote source origin }) in_bounds)
+      Check.make location (Out_of_bounds { at = Env.quote source origin }) in_bounds)
     seq_ty seq_term index_term
 
 let read_storage_element (env : Env.t) ~source ~origin ~is_ghost seq_ty seq_term index_term :
-    Vc.evaluated =
+    Check.evaluated =
   read_element_checked env ~source ~origin ~is_ghost ~assume_valid:(not is_ghost)
     ~make_check:(fun location in_bounds ->
-      Vc.make_check location
+      Check.make location
         (Intrinsic_requirement { at = Env.quote source origin; requirement = Element_at_index })
         in_bounds)
     seq_ty seq_term index_term
@@ -162,7 +162,7 @@ let write_element (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq
   | Some (element, old_model) ->
       let len = make_length element old_model in
       let bounds_check =
-        Vc.make_check location
+        Check.make location
           (Out_of_bounds { at = Env.quote source origin })
           Logic.(less_equal (int 0) index_term &&& less index_term len)
       in
@@ -202,7 +202,7 @@ let write_element (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq
       }
 
 let read_range (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost seq_ty seq_term
-    start_term stop_term_opt : Vc.evaluated =
+    start_term stop_term_opt : Check.evaluated =
   let location = Env.locate env source origin in
   let seq_ty = Types.erase_views seq_ty in
   match model_of env seq_ty seq_term with
@@ -220,7 +220,7 @@ let read_range (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost seq
         if is_whole then model else make_range element model start_term stop_term
       in
       if Encoding.find_sequence_type_element seq_ty <> None then
-        Vc.make_evaluated ~assumptions:len_nonneg ~checks sliced_model
+        Check.make_evaluated ~assumptions:len_nonneg ~checks sliced_model
       else
         let result_ty =
           if Types.is_well_known String seq_ty then seq_ty
@@ -239,10 +239,10 @@ let read_range (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost seq
           | Some (_, model) -> [ result_valid; Logic.equal model sliced_model ]
           | None -> [ result_valid ]
         in
-        Vc.make_evaluated ~assumptions ~checks result
+        Check.make_evaluated ~assumptions ~checks result
 
 let write_range (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq_term start_term
-    stop_term_opt new_slice : Vc.evaluated =
+    stop_term_opt new_slice : Check.evaluated =
   let location = Env.locate env source origin in
   let seq_ty = Types.erase_views seq_ty in
   match model_of env seq_ty seq_term with
@@ -302,7 +302,7 @@ let write_range (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq_t
         ]
         @ inside_updated
       in
-      Vc.make_evaluated ~assumptions ~checks:bounds_checks updated_term
+      Check.make_evaluated ~assumptions ~checks:bounds_checks updated_term
 
 let make_empty_sum_axiom symbols element empty =
   make_each_sum symbols element (fun sum _ -> Logic.equal (sum empty) (Logic.int 0))
@@ -433,7 +433,7 @@ let rec eval_literal (env : Env.t) (symbols : Symbols.t) (literal : Language.Lit
   in
   (term, valid :: assumes)
 
-let eval_map (env : Env.t) (symbols : Symbols.t) ~source ~origin map_ty entries : Vc.evaluated =
+let eval_map (env : Env.t) (symbols : Symbols.t) ~source ~origin map_ty entries : Check.evaluated =
   let map_ty = Types.erase_views map_ty in
   match map_ty with
   | Types.Named { arguments = [ Types.Type key_ty; Types.Type value_ty ]; _ } ->
@@ -454,7 +454,7 @@ let eval_map (env : Env.t) (symbols : Symbols.t) ~source ~origin map_ty entries 
             let checks =
               List.map
                 (fun (earlier_key, _, _) ->
-                  Vc.make_check
+                  Check.make
                     (Env.locate env source key_origin)
                     (Duplicate_key { key = Some (Env.quote source key_origin) })
                     (Logic.not_ (Validity_theory.make_equality env symbols key_ty key earlier_key)))
@@ -488,7 +488,7 @@ let eval_map (env : Env.t) (symbols : Symbols.t) ~source ~origin map_ty entries 
       let size_fact =
         Logic.equal (Logic.Apply (size_sym, [ map_term ])) (Logic.int (List.length entries))
       in
-      Vc.make_evaluated
+      Check.make_evaluated
         ~assumptions:(size_fact :: contains_iff :: entry_facts)
         ~checks:(build_dup_checks [] entries) map_term
   | _ -> Env.raise_unsupported (Env.locate env source origin) (Literal_of map_ty)

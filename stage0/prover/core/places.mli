@@ -1,106 +1,45 @@
-type spec_state = {
-  in_axiom : bool;
-  result : Logic.term option;
-  final_result : Logic.term option;
-  binders : (Logic.symbol * Logic.sort * Logic.term) list;
-  holds_when : Types.condition;
-  evaluating_requires : Path.t list;
-  limiting : Logic.symbol list;
-  expected_sort : Logic.sort;
-}
-
-type context = {
-  runner : Spec.runner;
-  lambda_costs : Charges.lambda_costs;
-  source : Env.source;
-  substitution : Types.substitution;
-  is_ghost : bool;
-  spec : spec_state option;
-  lambdas : Mir.body array;
-  charges : Charges.tracker option;
-  termination : Termination.t option;
-  infos : Mir.local_info array;
-  provided_mut : Mir.place list;
-  bound_vars : Logic.symbol list;
-}
-
-type return_exit = { store : Store.t; value : Logic.term option; origin : Core.origin }
-
-type yield_exit = {
-  store : Store.t;
-  mode : Language.Mode.t;
-  value : Logic.term;
-  yielded : Mir.yielded;
-  origin : Core.origin;
-}
-
-type cancel_exit = {
-  store : Store.t;
-  winner : Mir.local;
-  number : int;
-  returned_key : Locals.local option;
-}
-
-type exits = {
-  breaks : Store.t list;
-  continues : Store.t list;
-  returns : return_exit list;
-  yields : yield_exit list;
-  cancels : cancel_exit list;
-}
-
-type outcome = { fallthrough : Store.t option; exits : exits }
-type block_outcome = { value : (Store.t * Logic.term) option; exits : exits }
 type pending_write
 
-val make_context :
-  ?lambda_costs:Charges.lambda_costs ->
-  ?is_ghost:bool ->
-  ?spec:spec_state ->
-  ?lambdas:Mir.body array ->
-  ?charges:Charges.tracker ->
-  ?termination:Termination.t ->
-  Spec.runner ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  infos:Mir.local_info array ->
-  context
-
-val empty_pending_write : pending_write
 val combine_pending_writes : pending_write list -> pending_write
-val finalize_write : Store.t -> pending_write -> Store.t
-val empty_exits : exits
-val has_exits : exits -> bool
-val continue_with : Store.t -> outcome
-val terminated : outcome
-val empty_block_outcome : block_outcome
-val append_exits : exits -> exits -> exits
-val map_exit_stores : (Store.t -> Store.t) -> exits -> exits
-val merge_return_values : return_exit list -> Logic.term option
-val resolve_aliases : context -> Store.t -> Mir.place -> (Logic.term * Mir.place) list
-
-val note_element_access :
-  context ->
-  Store.t ->
-  node:Core.id ->
-  origin:Core.origin ->
-  ?guard:Logic.term ->
-  Store.access_region ->
-  Store.t
-
+val finalize_write : State.t -> pending_write -> State.t
+val resolve_aliases : State.t -> Mir.place -> (Logic.term * Mir.place) list
 val find_operand_origin : Mir.operand -> Core.origin option
-val read_place : context -> Store.t -> Mir.place -> Logic.term
-val read_operand : context -> Store.t -> Mir.operand -> Logic.term
-val read_operand_recording : context -> Store.t -> Mir.operand -> Store.t * Logic.term
-val write_place_staged : context -> Store.t -> Mir.place -> Logic.term -> Store.t * pending_write
-val write_place : context -> Store.t -> Mir.place -> Logic.term -> Store.t
-val record_place_accesses : context -> Store.t -> Mir.place -> Store.t
+val read_place : State.t -> Mir.place -> Logic.term
+val read_place_pure : State.t -> Mir.place -> Logic.term
+val read_operand : State.t -> Mir.operand -> Logic.term
+val read_operand_pure : State.t -> Mir.operand -> Logic.term
+val read_operand_recording : State.t -> Mir.operand -> State.t * Logic.term
+val record_place_accesses : State.t -> Mir.place -> State.t
 
 val expand_validity :
-  Store.t ->
-  Spec.runner ->
+  State.t ->
   includes_ranges:bool ->
   deep:bool ->
   Types.ty ->
   Logic.term ->
   Logic.term * Logic.term list
+
+val write_place_staged : State.t -> Mir.place -> Logic.term -> State.t * pending_write
+val write_place : State.t -> Mir.place -> Logic.term -> State.t
+
+val lower_rvalue :
+  State.t -> Mir.rvalue -> origin:Core.origin -> result_type:Types.ty -> State.t * Logic.term
+
+val collect_modified_parts : State.t -> Mir.block list -> (Locals.local * string list) list
+
+val build_changed_parts :
+  State.t -> (Locals.local * string list) list -> Loop_costs.changed_part list
+
+val collect_preserved_invariants :
+  State.t ->
+  (Locals.local * string list) list ->
+  (Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list
+
+val assume_preserved_invariants :
+  State.t -> (Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list -> unit
+
+val assert_preserved_invariants :
+  State.t ->
+  Obligation.location ->
+  (Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list ->
+  unit

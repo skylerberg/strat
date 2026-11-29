@@ -16,12 +16,12 @@ val axioms_for_method_cost :
     Types.signature ->
     substitution:Types.substitution ->
     self_type:Types.ty ->
-    Vc.evaluated option) ->
+    (Logic.term * Logic.term list) option) ->
   Language.Metric.t ->
   Path.t ->
   trait_arguments:Types.argument list ->
   Types.ty ->
-  Logic.term list * Vc.note list * bool
+  Logic.term list * bool
 
 val axioms_for_callback_cost :
   Env.t ->

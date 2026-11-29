@@ -212,7 +212,7 @@ let read_constant_type (env : Env.t) substitution path =
     (Interface.Definition.read_constant_type env.lookups.interface path)
 
 let constant_term (env : Env.t) (symbols : Symbols.t) path substitution :
-    Logic.term * Logic.term list * Vc.note list =
+    Logic.term * Logic.term list * Check.note list =
   let ty = read_constant_type env substitution path in
   let is_evaluated =
     Types.is_empty_substitution substitution
@@ -233,23 +233,21 @@ let constant_term (env : Env.t) (symbols : Symbols.t) path substitution :
   Symbols.declare symbols (Logic.Constant (symbol, Encoding.sort_of ty));
   ( Logic.Symbol symbol,
     [],
-    [ Vc.Register_constant { symbol; path; substitution; try_inline = true } ] )
+    [ Check.Register_constant { symbol; path; substitution; try_inline = true } ] )
 
 let axioms_for_constant (env : Env.t) (symbols : Symbols.t) ~eval_initializer ~path ~substitution
-    ~try_inline symbol : Logic.term list * Vc.note list =
+    ~try_inline symbol : Logic.term list =
   let ty = read_constant_type env substitution path in
   Symbols.declare symbols (Logic.Constant (symbol, Encoding.sort_of ty));
   let valid = Validity_theory.make_valid_term env ty (Logic.Symbol symbol) in
-  let inline_axioms, notes =
-    if not try_inline then ([], [])
+  let inline_axioms =
+    if not try_inline then []
     else
       match find_constant_initializer env path with
       | Some (Some source, code) -> (
           match eval_initializer ~source ~substitution code with
-          | Some (evaluated : Vc.evaluated) ->
-              ( evaluated.assumptions @ [ Logic.equal (Logic.Symbol symbol) evaluated.term ],
-                evaluated.notes )
-          | None -> ([], []))
-      | _ -> ([], [])
+          | Some (term, assumptions) -> assumptions @ [ Logic.equal (Logic.Symbol symbol) term ]
+          | None -> [])
+      | _ -> []
   in
-  (valid :: inline_axioms, notes)
+  valid :: inline_axioms

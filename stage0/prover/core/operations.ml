@@ -1,4 +1,4 @@
-let pure = Vc.pure
+let pure = Check.pure
 let is_nan value = Logic.Operation (Fp_is_nan, [ value ])
 let find_width (ty : Types.ty) = Option.map fst (Types.find_integer_bits ty)
 let is_numeric (ty : Types.ty) = ty = Types.Integer || Encoding.find_bounds ty <> None
@@ -49,18 +49,18 @@ let compare_terms ty (compared : Language.Comparison.t) left right =
     | Greater -> Logic.greater left right
     | Greater_equal -> Logic.greater_equal left right
 
-let convert_from_integer ?(is_spec = false) env ~source ~origin ty term : Vc.evaluated =
+let convert_from_integer ?(is_spec = false) env ~source ~origin ty term : Check.evaluated =
   let in_range = Encoding.make_in_range ty term in
   let checks =
     panic_check env (Env.locate env source origin)
       (Out_of_range { at = Env.quote source origin; type_ = ty })
       in_range
   in
-  Vc.make_evaluated
+  Check.make_evaluated
     ~assumptions:(if (not is_spec) && checks = [] then [ in_range ] else [])
     ~checks term
 
-let declare_opaque symbols ty operation arguments : Vc.evaluated =
+let declare_opaque symbols ty operation arguments : Check.evaluated =
   let integer =
     Option.map
       (fun bits ->
@@ -71,7 +71,7 @@ let declare_opaque symbols ty operation arguments : Vc.evaluated =
   Symbols.declare symbols
     (Logic.Function (symbol, List.map (fun _ -> Logic.Int) arguments, Encoding.sort_of ty));
   let term = Logic.Apply (symbol, arguments) in
-  Vc.make_evaluated ~assumptions:[ Encoding.make_in_range ty term ] term
+  Check.make_evaluated ~assumptions:[ Encoding.make_in_range ty term ] term
 
 let make_float_fits format (low, high) value =
   let cut = Logic.Operation (Fp_round_to_integral Toward_zero, [ value ]) in
@@ -89,7 +89,7 @@ let find_exact_integer_result (operation : Intrinsic.scalar) left right =
   | _ -> None
 
 let eval_arithmetic ~is_spec env ~source ~origin ty operation exact is_division left right :
-    Vc.evaluated =
+    Check.evaluated =
   let location = Env.locate env source origin and at = Env.quote source origin in
   let zero_checks =
     if is_division then
@@ -119,10 +119,10 @@ let eval_arithmetic ~is_spec env ~source ~origin ty operation exact is_division 
     if (not is_spec) && Encoding.find_bounds ty <> None then [ Encoding.make_in_range ty exact ]
     else []
   in
-  Vc.make_evaluated ~assumptions ~checks:(zero_checks @ bound_checks) exact
+  Check.make_evaluated ~assumptions ~checks:(zero_checks @ bound_checks) exact
 
 let eval_shift env symbols ~source ~origin ~amount_origin (operation : Intrinsic.scalar) ty left
-    right : Vc.evaluated =
+    right : Check.evaluated =
   let location = Env.locate env source origin in
   let bits =
     match find_width ty with
@@ -159,9 +159,9 @@ let eval_shift env symbols ~source ~origin ~amount_origin (operation : Intrinsic
         ]
     | None -> []
   in
-  Vc.make_evaluated ~assumptions:(opaque.assumptions @ extra) ~checks opaque.term
+  Check.make_evaluated ~assumptions:(opaque.assumptions @ extra) ~checks opaque.term
 
-let eval_bitwise symbols (operation : Intrinsic.scalar) ty left right : Vc.evaluated =
+let eval_bitwise symbols (operation : Intrinsic.scalar) ty left right : Check.evaluated =
   let opaque = declare_opaque symbols ty operation [ left; right ] in
   let term = opaque.term in
   let extra =
@@ -193,9 +193,9 @@ let eval_bitwise symbols (operation : Intrinsic.scalar) ty left right : Vc.evalu
               ])
     | _ -> []
   in
-  Vc.make_evaluated ~assumptions:(opaque.assumptions @ extra) term
+  Check.make_evaluated ~assumptions:(opaque.assumptions @ extra) term
 
-let eval_bit_count (operation : Intrinsic.scalar) ty value ~fallback : Vc.evaluated =
+let eval_bit_count (operation : Intrinsic.scalar) ty value ~fallback : Check.evaluated =
   match (Encoding.find_bounds ty, find_width ty) with
   | Some (low, _), Some bits when bits > 0 ->
       let count counted =
@@ -227,11 +227,11 @@ let eval_bit_count (operation : Intrinsic.scalar) ty value ~fallback : Vc.evalua
               equal value (int 0) ==> (equal trailing width &&& equal leading width);
             ]
       in
-      Vc.make_evaluated ~assumptions:(in_width term :: extra) term
+      Check.make_evaluated ~assumptions:(in_width term :: extra) term
   | _ -> pure (fallback ())
 
 let eval_convert ~is_spec env symbols ~source ~origin source_ty target value ~fallback :
-    Vc.evaluated =
+    Check.evaluated =
   let location = Env.locate env source origin and at = Env.quote source origin in
   match
     ( Encoding.find_float_format source_ty,
@@ -252,7 +252,7 @@ let eval_convert ~is_spec env symbols ~source ~origin source_ty target value ~fa
         else Fp_to_ubv { width; rounding_mode = Toward_zero }
       in
       let term = Logic.integer_of_bits ~is_signed ~width (Logic.Operation (operator, [ value ])) in
-      Vc.make_evaluated ~assumptions:[ Encoding.make_in_range target term ] ~checks term
+      Check.make_evaluated ~assumptions:[ Encoding.make_in_range target term ] ~checks term
   | None, Some format, _, _, _ when is_numeric source_ty ->
       pure (make_float_of_integer format Nearest_ties_to_even value)
   | Some _, Some (exponent, significand), _, _, _ ->
@@ -262,12 +262,12 @@ let eval_convert ~is_spec env symbols ~source ~origin source_ty target value ~fa
   | None, None, Some _, Some _, _ when Types.is_builtin Character target ->
       let in_range = Encoding.make_in_range target value in
       let checks = panic_check env location (Not_a_scalar_value { at }) in_range in
-      Vc.make_evaluated
+      Check.make_evaluated
         ~assumptions:(if (not is_spec) && checks = [] then [ in_range ] else [])
         ~checks value
   | None, None, Some _, Some _, Some _ ->
       let opaque = declare_opaque symbols target Convert [ value ] in
-      Vc.make_evaluated ~assumptions:opaque.assumptions
+      Check.make_evaluated ~assumptions:opaque.assumptions
         (Logic.ite (Encoding.make_in_range target value) value opaque.term)
   | _ -> pure (fallback ())
 
@@ -294,7 +294,7 @@ let eval_float (operation : Intrinsic.scalar) operands =
   | _ -> None
 
 let eval_primitive ?(is_spec = false) env symbols ~source ~origin (operation : Intrinsic.scalar)
-    types operands ~arguments ~fallback : Vc.evaluated =
+    types operands ~arguments ~fallback : Check.evaluated =
   let location = Env.locate env source origin in
   Option.iter
     (fun parameter ->
@@ -324,7 +324,7 @@ let eval_primitive ?(is_spec = false) env symbols ~source ~origin (operation : I
                 (Overflow { at = Env.quote source origin; type_ = ty })
                 in_range
             in
-            Vc.make_evaluated
+            Check.make_evaluated
               ~assumptions:(if (not is_spec) && checks = [] then [ in_range ] else [])
               ~checks negated
           else if ty <> Types.Integer then Env.raise_unsupported location (Negation_of ty)
@@ -396,7 +396,7 @@ let eval_primitive ?(is_spec = false) env symbols ~source ~origin (operation : I
               Symbols.declare symbols
                 (Logic.Function (symbol, [ Encoding.sort_of source_ty ], Encoding.sort_of bits));
               let term = Logic.Apply (symbol, [ value ]) in
-              Vc.make_evaluated
+              Check.make_evaluated
                 ~assumptions:
                   [
                     Encoding.make_in_range bits term;

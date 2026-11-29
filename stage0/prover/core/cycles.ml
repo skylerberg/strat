@@ -43,27 +43,28 @@ let proves_laws (env : Env.t) =
   | Some _ | None ->
       Option.is_some (Interface.Definition.find_impl_interface env.lookups.interface env.node)
 
-let check_constant (env : Env.t) (source : Env.source) (path : Path.t) (code : Mir.t) : Vc.block =
+let check_constant (env : Env.t) (source : Env.source) (path : Path.t) (code : Mir.t) : Check.t list
+    =
   if env.lookups.list_recursion_group env.node = [] then []
   else
     let dependencies =
       Mir.Call_edges.list_dependencies (make_call_edges_lookups env) Types.no_substitution code
     in
-    List.concat_map
+    List.filter_map
       (fun (dep : Mir.Call_edges.dependency) ->
-        if not (Env.is_in_recursion_group env dep.path) then []
+        if not (Env.is_in_recursion_group env dep.path) then None
         else
           let location = Env.locate env source dep.origin in
-          Vc.assert_check
-            (Vc.make_check location
+          Some
+            (Check.make location
                (Constant_cycle { cyclic = path; dependency = make_dependency env dep })
                (Logic.Boolean false)))
       dependencies
 
-let check_instance_uses (env : Env.t) (source : Env.source) (path : Path.t) : Vc.block =
+let check_instance_uses (env : Env.t) (source : Env.source) (path : Path.t) : Check.t list =
   let uses = Mir.Call_edges.list_instance_uses (make_call_edges_lookups env) env.node in
   let reported = ref [] in
-  List.concat_map
+  List.filter_map
     (fun ({ used; dependencies } : Mir.Call_edges.instance_use) ->
       match List.find_opt (Env.is_in_proof_cycle env) dependencies with
       | Some dependency when not (List.exists (Path.equal dependency) !reported) ->
@@ -73,18 +74,18 @@ let check_instance_uses (env : Env.t) (source : Env.source) (path : Path.t) : Vc
             | Some origin -> Env.locate env source origin
             | None -> Obligation.Whole_definition
           in
-          Vc.assert_check
-            (Vc.make_check location
+          Some
+            (Check.make location
                (Circular_proof (Circular_instance { type_ = used.type_; dependency; cyclic = path }))
                (Logic.Boolean false))
-      | Some _ | None -> [])
+      | Some _ | None -> None)
     uses
 
-let check_assumed_laws (env : Env.t) (source : Env.source) : Vc.block =
+let check_assumed_laws (env : Env.t) (source : Env.source) : Check.t list =
   let required = list_impls_of_required_traits env in
   let assumes_its_own = proves_laws env in
   let laws = Mir.Call_edges.list_assumed_laws (make_call_edges_lookups env) env.node in
-  List.concat_map
+  List.filter_map
     (fun (assumed : Mir.Call_edges.assumed_laws) ->
       if
         Env.is_in_proof_cycle env assumed.impl
@@ -97,11 +98,11 @@ let check_assumed_laws (env : Env.t) (source : Env.source) : Vc.block =
           | Some origin -> Env.locate env source origin
           | None -> Obligation.Whole_definition
         in
-        Vc.assert_check
-          (Vc.make_check location
+        Some
+          (Check.make location
              (Circular_proof (Circular_laws { trait = assumed.trait; type_ = assumed.type_ }))
              (Logic.Boolean false))
-      else [])
+      else None)
     laws
 
 let has_circular_clause lookups group member =
@@ -110,7 +111,7 @@ let has_circular_clause lookups group member =
     (Mir.Call_edges.list_invariant_dependencies lookups member
     @ Mir.Call_edges.list_potential_dependencies lookups member)
 
-let check_function (env : Env.t) (source : Env.source) (path : Path.t) : Vc.block =
+let check_function (env : Env.t) (source : Env.source) (path : Path.t) : Check.t list =
   let laws = check_assumed_laws env source in
   let default_cycles =
     if env.lookups.list_recursion_group env.node = [] then []
@@ -122,15 +123,15 @@ let check_function (env : Env.t) (source : Env.source) (path : Path.t) : Vc.bloc
             Mir.Call_edges.list_dependencies (make_call_edges_lookups env) Types.no_substitution
               code
           in
-          List.concat_map
+          List.filter_map
             (fun (dep : Mir.Call_edges.dependency) ->
               if Option.is_some dep.default && Env.is_in_recursion_group env dep.path then
                 let location = Env.locate env source dep.origin in
-                Vc.assert_check
-                  (Vc.make_check location
+                Some
+                  (Check.make location
                      (Constant_cycle { cyclic = path; dependency = make_dependency env dep })
                      (Logic.Boolean false))
-              else [])
+              else None)
             dependencies
   in
   let contracts =
@@ -144,25 +145,25 @@ let check_function (env : Env.t) (source : Env.source) (path : Path.t) : Vc.bloc
           written
       in
       let own_contract =
-        List.concat_map
+        List.filter_map
           (fun (dep : Mir.Call_edges.dependency) ->
-            if not (Env.is_in_proof_cycle env dep.path) then []
+            if not (Env.is_in_proof_cycle env dep.path) then None
             else
               let location = Env.locate env source dep.origin in
-              Vc.assert_check
-                (Vc.make_check location
+              Some
+                (Check.make location
                    (Circular_proof
                       (Circular_contract { cyclic = path; dependency = make_dependency env dep }))
                    (Logic.Boolean false)))
           written
       in
       let inherited_contract =
-        List.concat_map
+        List.filter_map
           (fun (dep : Mir.Call_edges.dependency) ->
-            if (not (Env.is_in_proof_cycle env dep.path)) || is_written dep then []
+            if (not (Env.is_in_proof_cycle env dep.path)) || is_written dep then None
             else
-              Vc.assert_check
-                (Vc.make_check Obligation.Whole_definition
+              Some
+                (Check.make Obligation.Whole_definition
                    (Circular_proof
                       (Circular_inherited_contract
                          { cyclic = path; dependency = make_dependency env dep }))
@@ -178,18 +179,18 @@ let check_function (env : Env.t) (source : Env.source) (path : Path.t) : Vc.bloc
   in
   laws @ default_cycles @ contracts
 
-let check_type (env : Env.t) (source : Env.source) (path : Path.t) (ty : Types.ty) : Vc.block =
+let check_type (env : Env.t) (source : Env.source) (path : Path.t) (ty : Types.ty) : Check.t list =
   if not (has_proof_cycle env) then []
   else
     let lookups = make_call_edges_lookups env in
     let check_deps clause deps =
-      List.concat_map
+      List.filter_map
         (fun (dep : Mir.Call_edges.dependency) ->
-          if not (Env.is_in_proof_cycle env dep.path) then []
+          if not (Env.is_in_proof_cycle env dep.path) then None
           else
             let location = Env.locate env source dep.origin in
-            Vc.assert_check
-              (Vc.make_check location
+            Some
+              (Check.make location
                  (Circular_proof
                     (Circular_clause { clause; type_ = ty; dependency = make_dependency env dep }))
                  (Logic.Boolean false)))
@@ -199,5 +200,5 @@ let check_type (env : Env.t) (source : Env.source) (path : Path.t) (ty : Types.t
     @ check_deps Potential_clause (Mir.Call_edges.list_potential_dependencies lookups env.node)
     @ check_instance_uses env source path
 
-let check_impl (env : Env.t) (source : Env.source) (_path : Path.t) : Vc.block =
+let check_impl (env : Env.t) (source : Env.source) (_path : Path.t) : Check.t list =
   check_assumed_laws env source

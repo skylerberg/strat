@@ -9,62 +9,46 @@ type t
 type resolved
 
 val enter :
-  Charges.tracker ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  Store.t ->
-  entry:Store.t ->
+  State.cost_tracker ->
+  State.t ->
+  entry:State.t ->
   Mir.loop_clause list ->
   holds:changed_part list ->
   changed:changed_part list ->
   t
 
-val declare_iterations : Store.t -> Spec.runner -> t -> Logic.term option
-
-val enter_head :
-  Spec.runner ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  Store.t ->
-  t ->
-  iterations:Logic.term option ->
-  Store.t
+val declare_iterations : State.t -> t -> Logic.term option
+val enter_head : State.t -> t -> iterations:Logic.term option -> State.t
 
 val check_iterations :
   under:Logic.term ->
-  Charges.tracker ->
-  source:Env.source ->
-  substitution:Types.substitution ->
+  State.cost_tracker ->
   Core.origin ->
-  Store.t ->
+  State.t ->
   t ->
   iterations:Logic.term option ->
   iteration_bounds:Logic.term list ->
   facts:Logic.term list ->
-  ends:Store.t list ->
-  breaks:Store.t list ->
+  ends:State.t list ->
+  breaks:State.t list ->
   resolved
 
 val leave :
-  Charges.tracker ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  clause_at:Store.t ->
-  Store.t ->
+  State.cost_tracker ->
+  clause_at:State.t ->
+  State.t ->
   resolved ->
   iterations:Logic.term option ->
   most:Logic.term list ->
-  Store.t
+  State.t
 
 val leave_counted :
-  Charges.tracker ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  clause_at:Store.t ->
-  Store.t ->
+  State.cost_tracker ->
+  clause_at:State.t ->
+  State.t ->
   resolved ->
   iterations:Logic.term option ->
   most:Logic.term list ->
   count:Logic.term ->
   facts:Logic.term list ->
-  Store.t
+  State.t

@@ -1,16 +1,18 @@
 type t
 
 val create :
-  Spec.runner ->
-  source:Env.source ->
-  substitution:Types.substitution ->
+  State.t ->
   parameters:Mir.parameter list ->
-  entry_store:Store.t ->
   decreases:Mir.formula list ->
-  Vc.block * t * Spec.induction_premise_finder * Spec.spec_call_checker
+  t
+  * State.termination_hooks
+  * (callee:Path.t ->
+    Contracts.clauses ->
+    substitution:Types.substitution ->
+    inputs:Logic.term list ->
+    Logic.term option)
+  * (State.t -> unit)
 
-val allows_run_forever : t -> bool
-val check_call : t -> origin:Core.origin -> Callee.t -> (int * Logic.term) list -> Vc.block
-val check_body : t -> Mir.t -> Vc.block
+val check_body : t -> State.t -> Mir.t -> unit
 val make_compared_measure : Language.Comparison.t -> Logic.term -> Logic.term -> Logic.term option
 val find_induction_bound : Env.t -> (Types.ty * Logic.term) list -> Logic.term option

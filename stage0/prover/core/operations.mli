@@ -8,7 +8,7 @@ val convert_from_integer :
   origin:Core.origin ->
   Types.ty ->
   Logic.term ->
-  Vc.evaluated
+  Check.evaluated
 
 val eval_primitive :
   ?is_spec:bool ->
@@ -21,4 +21,4 @@ val eval_primitive :
   Logic.term list ->
   arguments:Core.origin option list ->
   fallback:(unit -> Logic.term) ->
-  Vc.evaluated
+  Check.evaluated
