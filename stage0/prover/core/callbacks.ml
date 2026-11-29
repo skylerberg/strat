@@ -1,548 +1,345 @@
-type state = { mutable named : (Logic.term * (Types.function_type * State.known_function)) list }
+type expected = Contracts.clauses * Types.substitution * (int * Logic.term) list * Mir.callback
 
-let state = Private_state.make_key (fun () -> { named = [] })
-
-let note_named (query : Query.t) term function_type known =
-  let state = Query.read_state query state in
-  if not (List.mem_assoc term state.named) then
-    state.named <- (term, (function_type, known)) :: state.named
-
-let find_typed (frame : State.frame) term =
-  match List.assoc_opt term frame.callbacks with
-  | Some _ as own -> own
-  | None -> List.assoc_opt term (Query.read_state frame.query state).named
-
-let find_known (frame : State.frame) term = Option.map snd (find_typed frame term)
-
-let bind_own (frame : State.frame) own =
-  List.fold_left
-    (fun (frame : State.frame) (local, name, callback, inherited) ->
-      match
-        ( Locals.find_opt (Core_local local) frame.locals,
-          Encoding.find_local_type frame (Core_local local) )
-      with
-      | Some term, Some (Types.Function function_type) ->
-          {
-            frame with
-            callbacks =
-              (term, (function_type, State.Own { name; callback; inherited })) :: frame.callbacks;
-          }
-      | _ -> Facts.raise_bug "the callback parameter `%s` is not a function bound at entry" name)
-    frame own
-
-let apply_function (function_type : Types.function_type) callee arguments =
-  let inputs = List.map (fun (_, input) -> Encoding.sort_of input) function_type.inputs in
-  let output = Encoding.sort_of function_type.output in
-  let value_sort = Encoding.sort_of (Types.Function function_type) in
-  let symbol = Logic.Symbol.Apply ((value_sort :: inputs) @ [ output ]) in
-  Logic.Apply (symbol, callee :: arguments)
-
-let returns_value (function_type : Types.function_type) =
-  not (Types.equal function_type.output Types.unit)
-
-let make_input_variables (function_type : Types.function_type) ~label ~numbers =
-  List.mapi
-    (fun index (_, input) ->
-      ( Query.make_variable (label ^ ".argument") ~numbers:(numbers @ [ index ]),
-        Encoding.sort_of input ))
-    function_type.inputs
-
-type relation_variables = {
-  inputs : (Logic.symbol * Logic.sort) list;
-  changed : (int * (Logic.symbol * Logic.sort)) list;
-  returned : (Logic.symbol * Logic.sort) list;
-  entries : Logic.term list;
-  exits : Logic.term list;
-  result : Logic.term;
+type relation_binders = {
+  inputs : (int * Language.Mode.t * Types.ty * Logic.symbol) list;
+  muts : (int * (Logic.symbol * Logic.sort)) list;
+  result_binder : (Logic.symbol * Logic.sort) option;
+  entries : (int * Logic.term) list;
+  exits : (int * Logic.term) list;
+  result_term : Logic.term;
+  all_binders : (Logic.symbol * Logic.sort) list;
 }
 
-let make_relation_variables (function_type : Types.function_type) ~label ~numbers =
-  let inputs = make_input_variables function_type ~label ~numbers in
-  let changed =
-    List.filter_map
-      (fun (index, ((mode : Language.Mode.t), input)) ->
-        match mode with
-        | Mut ->
-            Some
-              ( index,
-                ( Query.make_variable (label ^ ".changed") ~numbers:(numbers @ [ index ]),
-                  Encoding.sort_of input ) )
-        | Read | Own -> None)
-      (List.mapi (fun index input -> (index, input)) function_type.inputs)
-  in
-  let returned =
-    if returns_value function_type then
-      [ (Query.make_variable (label ^ ".result") ~numbers, Encoding.sort_of function_type.output) ]
-    else []
-  in
-  let entries = List.map (fun (name, _) -> Logic.Symbol name) inputs in
-  let exits =
-    List.mapi
-      (fun index entry ->
-        match List.assoc_opt index changed with
-        | Some (name, _) -> Logic.Symbol name
-        | None -> entry)
-      entries
-  in
-  let result =
-    match returned with
-    | [ (name, _) ] -> Logic.Symbol name
-    | _ -> Logic.Apply (Logic.Symbol.Unit, [])
-  in
-  { inputs; changed; returned; entries; exits; result }
+let returns_value (fn_type : Types.function_type) = not (Types.equal fn_type.output Types.unit)
 
-let make_callback_ensures (function_type : Types.function_type) callee ~entries ~exits ~result =
+let is_in_the_logic (fn_type : Types.function_type) =
+  fn_type.uses = Types.no_capabilities
+  && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) fn_type.inputs
+
+let apply_function (fn_type : Types.function_type) callee args =
   let sorts =
-    Encoding.sort_of (Types.Function function_type)
-    :: List.concat_map
-         (fun ((mode : Language.Mode.t), input) ->
-           let sort = Encoding.sort_of input in
-           match mode with Mut -> [ sort; sort ] | Read | Own -> [ sort ])
-         function_type.inputs
-    @ if returns_value function_type then [ Encoding.sort_of function_type.output ] else []
+    List.map (fun (_, ty) -> Encoding.sort_of ty) fn_type.inputs
+    @ [ Encoding.sort_of fn_type.output ]
   in
-  let arguments =
-    List.concat
-      (List.map2
-         (fun ((mode : Language.Mode.t), _) (entry, exit_) ->
-           match mode with Mut -> [ entry; exit_ ] | Read | Own -> [ entry ])
-         function_type.inputs (List.combine entries exits))
-    @ if returns_value function_type then [ result ] else []
-  in
-  let symbol = Logic.Symbol.Callback_ensures sorts in
-  Logic.Apply (symbol, callee :: arguments)
+  Logic.Apply (Logic.Symbol.Apply sorts, callee :: args)
 
-let apply_callback_ensures (function_type : Types.function_type) values =
-  let rec split inputs arguments ~entries ~exits =
-    match (inputs, arguments) with
-    | [], rest -> (List.rev entries, List.rev exits, rest)
-    | (Language.Mode.Mut, _) :: inputs, entry :: exit_ :: rest ->
-        split inputs rest ~entries:(entry :: entries) ~exits:(exit_ :: exits)
-    | ((Language.Mode.Read | Own), _) :: inputs, value :: rest ->
-        split inputs rest ~entries:(value :: entries) ~exits:(value :: exits)
-    | _ :: _, _ ->
-        Facts.raise_bug "`.ensures` with fewer arguments than its function type has inputs"
-  in
-  match values with
-  | callee :: arguments -> (
-      let entries, exits, rest = split function_type.inputs arguments ~entries:[] ~exits:[] in
-      match rest with
-      | [ result ] -> make_callback_ensures function_type callee ~entries ~exits ~result
-      | [] when not (returns_value function_type) ->
-          make_callback_ensures function_type callee ~entries ~exits
-            ~result:(Logic.Apply (Logic.Symbol.Unit, []))
-      | _ -> Facts.raise_bug "`.ensures` with arguments that do not match its function type")
-  | [] -> Facts.raise_bug "`.ensures` without the function it describes"
-
-let is_in_the_logic (function_type : Types.function_type) =
-  function_type.uses = Types.no_capabilities
-  && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) function_type.inputs
-
-let declare_arguments (frame : State.frame) inputs =
-  List.map
-    (fun (_, input) ->
-      let input = Encoding.substitute_type frame input in
-      let term = Encoding.arrive frame "argument" input in
-      Validity.assume_valid frame input term;
-      term)
-    inputs
-
-let declare_results (frame : State.frame) (function_type : Types.function_type) ~havoc_modified
-    ~list_modified entries =
-  let exits =
+let make_relation_binders symbols prefix (fn_type : Types.function_type) =
+  let inputs =
     List.mapi
-      (fun position (((mode : Language.Mode.t), input), entry) ->
-        match mode with
-        | Mut ->
-            let input = Encoding.substitute_type frame input in
-            let exit_ =
-              match Option.bind (list_modified position) (havoc_modified frame input entry) with
-              | Some term -> term
-              | None -> Encoding.arrive frame "changed" input
-            in
-            Validity.assume_valid frame input exit_;
-            exit_
-        | Read | Own -> entry)
-      (List.combine function_type.inputs entries)
+      (fun index (mode, ty) ->
+        ( index,
+          mode,
+          Types.erase_views ty,
+          Symbols.fresh_name symbols (prefix ^ "_in_" ^ string_of_int index) ))
+      fn_type.inputs
   in
-  let output = Encoding.substitute_type frame function_type.output in
-  let result = Encoding.arrive frame "result" output in
-  Validity.assume_valid frame output result;
-  (exits, result)
-
-type parameter_contract = (State.source * State.frame * Mir.callback) option
-
-let bind_inputs (frame : State.frame) inputs terms =
-  List.fold_left2
-    (fun locals input term -> Locals.add (Core_local input) term locals)
-    frame.old_locals inputs terms
-
-let read_clauses (source : State.source) inside clauses =
-  List.map
-    (fun (clause : Mir.formula) ->
-      (Facts.quote source clause.origin, snd (Validity.read_specification inside clause)))
-    clauses
-
-let read_requires (stated : parameter_contract) arguments =
-  match stated with
-  | Some (source, inside, { inputs; requires; _ }) ->
-      read_clauses source
-        {
-          inside with
-          locals = bind_inputs inside inputs arguments;
-          self = inside.old_self;
-          makes_obligations = false;
-        }
-        requires
-  | None -> []
-
-let read_ensures (stated : parameter_contract) ~entries ~exits ~result =
-  match stated with
-  | Some (source, inside, { inputs; ensures; _ }) ->
-      read_clauses source
-        {
-          inside with
-          locals = bind_inputs inside inputs exits;
-          old_locals = bind_inputs inside inputs entries;
-          self = inside.old_self;
-          result = Some result;
-          makes_obligations = false;
-        }
-        ensures
-  | None -> []
-
-let find_named (frame : State.frame) path instantiation : State.known_function option =
-  let callee =
-    Callee.resolve frame
-      (Core.Function { path; instantiation })
-      ~lends:None ~uses:Types.no_capabilities
+  let muts =
+    List.filter_map
+      (fun (index, mode, ty, _) ->
+        if mode = Language.Mode.Mut then
+          Some
+            ( index,
+              ( Symbols.fresh_name symbols (prefix ^ "_out_" ^ string_of_int index),
+                Encoding.sort_of ty ) )
+        else None)
+      inputs
   in
-  match callee.target with
-  | Definition ({ contract = Some contract; substitution_of; type_arguments; _ } as definition) ->
-      Some
-        (Named
-           {
-             path;
-             contract;
-             substitution_of;
-             type_arguments;
-             group_member = callee.group_member;
-             may_abort = Callee.may_abort frame.environment definition;
-           })
-  | Definition { contract = None; _ } | Function_value | Intrinsic _ -> None
+  let result_binder =
+    if returns_value fn_type then
+      Some (Symbols.fresh_name symbols (prefix ^ "_res"), Encoding.sort_of fn_type.output)
+    else None
+  in
+  let entries = List.map (fun (index, _, _, sym) -> (index, Logic.Symbol sym)) inputs in
+  let exits =
+    List.map
+      (fun (index, _, _, sym) ->
+        ( index,
+          Option.fold ~none:(Logic.Symbol sym)
+            ~some:(fun (out, _) -> Logic.Symbol out)
+            (List.assoc_opt index muts) ))
+      inputs
+  in
+  let result_term =
+    Option.fold
+      ~none:(Logic.Apply (Logic.Symbol.Unit, []))
+      ~some:(fun (sym, _) -> Logic.Symbol sym)
+      result_binder
+  in
+  let all_binders =
+    List.map (fun (_, _, ty, sym) -> (sym, Encoding.sort_of ty)) inputs
+    @ List.map snd muts @ Option.to_list result_binder
+  in
+  { inputs; muts; result_binder; entries; exits; result_term; all_binders }
 
-let number terms = List.mapi (fun position term -> (position, term)) terms
+let make_callback_ensures_term (fn_type : Types.function_type) callee_term callee_sort arg_specs
+    result_term =
+  let interleaved_sorts, interleaved_terms =
+    List.fold_right
+      (fun (mode, ty, entry, exit_opt) (sorts, terms) ->
+        let sort = Encoding.sort_of ty in
+        match (mode, exit_opt) with
+        | Language.Mode.Mut, Some exit_term -> (sort :: sort :: sorts, entry :: exit_term :: terms)
+        | Language.Mode.Mut, None -> (sort :: sort :: sorts, entry :: entry :: terms)
+        | (Read | Own), _ -> (sort :: sorts, entry :: terms))
+      arg_specs ([], [])
+  in
+  let out_sorts, out_terms =
+    if returns_value fn_type then ([ Encoding.sort_of fn_type.output ], [ result_term ])
+    else ([], [])
+  in
+  Logic.Apply
+    ( Logic.Symbol.Callback_ensures (callee_sort :: (interleaved_sorts @ out_sorts)),
+      callee_term :: (interleaved_terms @ out_terms) )
 
-let make_own_contract (frame : State.frame) (inherited : State.callback_context option) callback =
+let emit_logic_link vc symbols (fn_type : Types.function_type) fn_ty callee_term =
+  if is_in_the_logic fn_type && returns_value fn_type then
+    let rb = make_relation_binders symbols "rel" fn_type in
+    let holds =
+      make_callback_ensures_term fn_type callee_term (Encoding.sort_of fn_ty)
+        (List.map (fun (_, mode, ty, sym) -> (mode, ty, Logic.Symbol sym, None)) rb.inputs)
+        rb.result_term
+    in
+    let applied = apply_function fn_type callee_term (List.map snd rb.entries) in
+    Vc.emit_assume vc
+      (Logic.forall ~trigger:[ holds ]
+         (rb.all_binders, Logic.equal holds (Logic.equal rb.result_term applied)))
+
+let bind_callback_inputs (base : Spec.context) (target_inputs : Core.local list)
+    (params : (Types.ty * Logic.term * Logic.term option) list) ~use_exit : Spec.context =
+  let count = min (List.length target_inputs) (List.length params) in
+  let locals, old_locals, types =
+    List.fold_left
+      (fun (locals, old_locals, types) (cb_local, (ty, entry_term, exit_opt)) ->
+        let key = Locals.Core_local cb_local in
+        let current = if use_exit then Option.value exit_opt ~default:entry_term else entry_term in
+        ( Locals.add key current locals,
+          Locals.add key entry_term old_locals,
+          Locals.add key ty types ))
+      (base.locals, base.old_locals, base.types)
+      (List.combine (List.take count target_inputs) (List.take count params))
+  in
+  { base with locals; old_locals; types }
+
+let bind_expected runner ?result (clauses, sub, outer_entries, (cb : Mir.callback)) params ~use_exit
+    =
+  let base =
+    Spec.bind_clauses runner clauses ~substitution:sub ~entries:outer_entries ~exits:outer_entries
+      ~result ()
+  in
+  bind_callback_inputs base cb.inputs params ~use_exit
+
+let make_callback_base runner ~source ~substitution ?result (store : Store.t)
+    (inherited : Store.callback_context option) =
   match inherited with
-  | None -> Some (frame.source, frame, callback)
-  | Some { source; locals; types; self; self_type; substitution } ->
-      Some
-        ( source,
-          Facts.make_clause_frame frame source ~locals ~types ~old_locals:locals ~self
-            ~old_self:self ~self_type ~substitution,
-          callback )
-
-let list_requires (frame : State.frame) (known : State.known_function) arguments =
-  match known with
-  | Named { substitution_of; contract; _ } ->
-      let clauses = Contracts.select_precondition_clauses contract in
-      let substitution = substitution_of clauses in
-      read_clauses clauses.callee
-        (Contracts.make_entry_frame frame clauses ~arguments:(number arguments) ~substitution)
-        (Facts.list_clauses clauses.requires)
-  | Own { callback; inherited; _ } ->
-      read_requires (make_own_contract frame inherited callback) arguments
-
-let list_ensures (frame : State.frame) (known : State.known_function) ~entries ~exits ~result =
-  match known with
-  | Named { substitution_of; contract; _ } ->
-      let clauses = contract.callee_clauses in
-      let substitution = substitution_of clauses in
-      read_clauses clauses.callee
-        (Contracts.make_exit_frame frame clauses ~entries:(number entries) ~exits:(number exits)
-           ~result:(Some result) ~substitution)
-        clauses.ensures
-  | Own { callback; inherited; _ } ->
-      read_ensures (make_own_contract frame inherited callback) ~entries ~exits ~result
-
-let specify_parameter (stated : parameter_contract) : Specification.t =
-  {
-    list_requires = read_requires stated;
-    list_ensures = read_ensures stated;
-    has_ensures =
-      (match stated with Some (_, _, { ensures = _ :: _; _ }) -> true | Some _ | None -> false);
-  }
-
-let specify_known (known : State.known_function) (frame : State.frame) : Specification.t =
-  {
-    list_requires = list_requires frame known;
-    list_ensures = list_ensures frame known;
-    has_ensures = true;
-  }
-
-let has_requires : State.known_function -> bool = function
-  | Named { contract; _ } -> (Contracts.select_precondition_clauses contract).requires <> []
-  | Own { callback; _ } -> callback.requires <> []
-
-type use = Called | Not_called of Catalog.Prover.function_use
-
-let describe_requirement location (known : State.known_function) ~use clause :
-    Catalog.Prover.obligation =
-  match (use, known) with
-  | Called, Named { path; _ } ->
-      Precondition_may_fail { clause; call = { at = location; callee = Some path } }
-  | Called, Own { name; _ } ->
-      Callback_precondition { clause; call = { at = location; callee = None }; name }
-  | Not_called use, Named { path; _ } ->
-      Function_requirement { function_ = Named_function path; use; clause }
-  | Not_called use, Own { name; _ } ->
-      Function_requirement { function_ = Callback_parameter name; use; clause }
-
-let oblige_known_requires (frame : State.frame) location (known : State.known_function) ~use
-    arguments =
-  Specification.oblige_requires frame location (specify_known known frame) arguments
-    ~describe:(describe_requirement location known ~use)
-
-let check_escaping (frame : State.frame) location known (function_type : Types.function_type) =
-  if has_requires known then
-    let _, supposed = Facts.suppose frame "called" in
-    ignore
-      (oblige_known_requires supposed location known
-         ~use:(Not_called (Used_as_value (Types.Function function_type)))
-         (declare_arguments supposed function_type.inputs))
-
-let check_read (frame : State.frame) term =
-  if frame.makes_obligations && not frame.reading.is_reading_callback then
-    match find_typed frame term with
-    | Some (function_type, (Own { callback = { requires = first :: _; _ }; inherited; _ } as known))
-      ->
-        let source =
-          Option.fold ~none:frame.source
-            ~some:(fun (context : State.callback_context) -> context.source)
-            inherited
-        in
-        check_escaping frame
-          (Facts.locate_source frame.environment source first.origin)
-          known function_type
-    | Some (_, (Own _ | Named _)) | None -> ()
-
-let check_passed (frame : State.frame) ~at ~havoc_modified (callee : Callee.t)
-    (passed : State.passed) ~arguments =
-  let known = find_known frame passed.term in
-  let location = Facts.locate frame (Option.value passed.origin ~default:at) in
-  match (Callee.find_parameter_type frame.environment callee passed.position, passed.type_) with
-  | Some (Types.Function expected), _ ->
-      let stated =
-        specify_parameter (Callee.find_callback frame callee passed.position ~known:arguments)
+  | None ->
+      ( source,
+        Store.to_spec_context runner ~source ~substitution ?result
+          { store with locals = store.old_locals } )
+  | Some ic ->
+      let base_store =
+        { Store.empty with locals = ic.cb_locals; old_locals = ic.cb_locals; types = ic.cb_types }
       in
-      if stated.has_ensures || Option.fold ~none:false ~some:has_requires known then begin
-        let _, supposed = Facts.suppose frame "called" in
-        let unpromised : Catalog.Prover.unpromised =
-          match known with
-          | Some (Named { path; _ }) -> Ensures_may_not_promise path
-          | Some (Own { name; _ }) -> Type_may_not_promise name
-          | None -> Nothing_promises
-        in
-        let list_modified position =
-          match known with
-          | Some (Named { path; _ }) ->
-              Contracts.list_modified_parts frame.environment path position
-          | Some (Own _) -> (
-              match find_typed frame passed.term with
-              | Some (known_type, _) -> Types.list_function_modified_parts known_type position
-              | None -> Types.list_function_modified_parts expected position)
-          | None -> (
-              match passed.type_ with
-              | Types.Function passed_type -> (
-                  match Types.list_function_modified_parts passed_type position with
-                  | Some _ as parts -> parts
-                  | None -> Types.list_function_modified_parts expected position)
-              | _ -> Types.list_function_modified_parts expected position)
-        in
-        let entries = declare_arguments supposed expected.inputs in
-        Specification.refine supposed location
-          ~by:
-            (Option.map
-               (fun known ->
-                 ( specify_known known,
-                   describe_requirement location known ~use:(Not_called Passed_for_parameter) ))
-               known)
-          stated entries
-          ~havoc:(fun () ->
-            declare_results supposed expected ~havoc_modified ~list_modified entries)
-          ~describe_ensures:(fun promise -> Callback_promise { promise; unpromised })
-      end
-  | _, Types.Function passed_type ->
-      Option.iter (fun known -> check_escaping frame location known passed_type) known
-  | _, _ -> ()
+      ( ic.cb_source,
+        Store.to_spec_context runner ~source:ic.cb_source ~substitution:ic.cb_substitution ?result
+          base_store )
 
-let check_impl_contract (frame : State.frame) ~havoc_modified ~parameter ~function_type
-    ~(own : Mir.callback) ~(trait : parameter_contract) =
+let assume_formulas vc spec_ctx (formulas : Mir.formula list) =
+  List.iter
+    (fun (formula : Mir.formula) ->
+      let ev = Spec.eval spec_ctx formula in
+      Vc.emit_notes vc ev.notes;
+      Vc.emit_assumes vc ev.assumptions;
+      Vc.emit_assume vc ev.term)
+    formulas
+
+let assert_formulas ?(assume = false) vc spec_ctx ~make_check (formulas : Mir.formula list) =
+  List.iter
+    (fun (formula : Mir.formula) ->
+      let ev = Spec.eval spec_ctx formula in
+      Vc.emit_evaluated vc ev;
+      Vc.emit_assert vc (make_check formula ev.term);
+      if assume then Vc.emit_assume vc ev.term)
+    formulas
+
+let fresh_valid_term vc env symbols label ty =
+  let ty = Types.erase_views ty in
+  let term = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of ty)) in
+  Vc.emit_assume vc (Encoding.make_in_range ty term);
+  Vc.emit_assume vc (Validity_theory.make_valid_term env ty term);
+  (ty, term)
+
+let havoc_mut_inputs vc env symbols ~list_modified fresh_inputs =
+  List.mapi
+    (fun pos (mode, ty, entry) ->
+      match mode with
+      | Language.Mode.Mut ->
+          let exit_term =
+            Calls.havoc_term vc env symbols ~label:"cb_out" (list_modified pos) ty entry
+          in
+          Vc.emit_assume vc (Encoding.make_in_range ty exit_term);
+          Vc.emit_assume vc (Validity_theory.make_valid_term env ty exit_term);
+          (mode, ty, entry, Some exit_term)
+      | Read | Own -> (mode, ty, entry, None))
+    fresh_inputs
+
+let check_subtyping_frame vc env symbols ~prefix ~inputs ~output ~list_modified ~has_ensures
+    ~assume_expected_requires ~check_actual_requires ~assume_actual_ensures ~check_expected_ensures
+    =
+  Vc.emit_scope vc (fun inner ->
+      let fresh_inputs =
+        List.mapi
+          (fun index (mode, ty) ->
+            let ty, term = fresh_valid_term inner env symbols (prefix ^ string_of_int index) ty in
+            (mode, ty, term))
+          inputs
+      in
+      assume_expected_requires inner fresh_inputs;
+      check_actual_requires inner fresh_inputs;
+      if has_ensures then (
+        let exit_params = havoc_mut_inputs inner env symbols ~list_modified fresh_inputs in
+        let res_ty, res_term = fresh_valid_term inner env symbols (prefix ^ "res") output in
+        assume_actual_ensures inner exit_params res_ty res_term;
+        check_expected_ensures inner exit_params res_term))
+
+let check_contract_subtyping vc (ctx : Places.context) ~location ~inputs ~output ~expected_cb
+    ~list_modified ~check_actual_requires ~assume_actual_ensures ~unpromised =
+  let has_ensures =
+    match expected_cb with Some (_, _, _, (cb : Mir.callback)) -> cb.ensures <> [] | None -> false
+  in
+  check_subtyping_frame vc ctx.runner.env ctx.runner.symbols ~prefix:"cb_in_" ~inputs ~output
+    ~list_modified ~has_ensures
+    ~assume_expected_requires:(fun inner fresh_inputs ->
+      let entry_params = List.map (fun (_, ty, term) -> (ty, term, None)) fresh_inputs in
+      Option.iter
+        (fun ((_, _, _, (cb : Mir.callback)) as exp) ->
+          assume_formulas inner
+            (bind_expected ctx.runner exp entry_params ~use_exit:false)
+            cb.requires)
+        expected_cb)
+    ~check_actual_requires ~assume_actual_ensures
+    ~check_expected_ensures:(fun inner exit_params res_term ->
+      Option.iter
+        (fun ((clauses, _, _, (cb : Mir.callback)) as exp) ->
+          let params = List.map (fun (_, ty, entry, ex) -> (ty, entry, ex)) exit_params in
+          let ens_ctx = bind_expected ctx.runner ~result:res_term exp params ~use_exit:true in
+          assert_formulas inner ens_ctx cb.ensures ~make_check:(fun ens term ->
+              Vc.make_check ~cited:(clauses.callee.key, ens.origin) location
+                (Callback_promise { promise = Env.quote clauses.callee ens.origin; unpromised })
+                term))
+        expected_cb)
+
+let check_impl_contract vc runner ~source ~substitution ~store ~parameter
+    ~(function_type : Types.function_type) ~(own : Mir.callback)
+    ~(trait : (Store.callback_context * Mir.callback) option) =
+  let env = runner.Spec.env and symbols = runner.Spec.symbols in
   let first_origin =
     match own.requires @ own.ensures with
     | first :: _ -> first.origin
-    | [] -> Facts.raise_bug "a callback contract for `%s` has no clauses" parameter
+    | [] -> Env.raise_bug "a callback contract for `%s` has no clauses" parameter
   in
-  let impl_location = Facts.locate frame first_origin in
+  let impl_location = Env.locate env source first_origin in
   let list_modified = Types.list_function_modified_parts function_type in
-  let make_trait_specification (supposed : State.frame) =
-    specify_parameter
-      (Option.map
-         (fun (trait_source, trait_inside, trait_callback) ->
-           ( trait_source,
-             {
-               trait_inside with
-               State.condition = supposed.condition;
-               bound = supposed.bound;
-               binders = supposed.binders;
-               guards = supposed.guards;
-               query = supposed.query;
-             },
-             trait_callback ))
-         trait)
+  let subst_inputs =
+    List.map (fun (m, ty) -> (m, Encoding.substitute_type env substitution ty)) function_type.inputs
+  and subst_output = Encoding.substitute_type env substitution function_type.output in
+  let own_spec = Some (make_callback_base runner ~source ~substitution store None, own) in
+  let trait_spec =
+    Option.map
+      (fun (ic, cb) -> (make_callback_base runner ~source ~substitution store (Some ic), cb))
+      trait
   in
-  let check_direction ~label ~refined ~by ~locate_requires ~describe_requires ~locate_ensures
+  let with_spec spec ~use_exit ~result params select fn =
+    Option.iter
+      (fun ((cb_source, base), (cb : Mir.callback)) ->
+        fn cb_source
+          (bind_callback_inputs { base with Spec.result } cb.inputs params ~use_exit)
+          (select cb))
+      spec
+  in
+  let check_direction ~refined ~by ~locate_requires ~describe_requires ~locate_ensures
       ~describe_ensures =
-    let _, supposed = Facts.suppose frame label in
-    let entries = declare_arguments supposed function_type.inputs in
-    let (refined : Specification.t) = refined supposed in
-    let at_call =
-      Facts.restrict supposed (Logic.conjunction (List.map snd (refined.list_requires entries)))
-    in
-    let (by : Specification.t) = by at_call in
-    let required = by.list_requires entries in
-    List.iter
-      (fun (clause, term) ->
-        Obligations.oblige at_call (locate_requires clause) (describe_requires clause) term)
-      required;
-    let returned =
-      Facts.restrict_unless_proven at_call (Logic.conjunction (List.map snd required))
-    in
-    if refined.has_ensures then begin
-      let exits, result =
-        declare_results supposed function_type ~havoc_modified ~list_modified entries
-      in
-      Specification.assume_ensures returned by ~entries ~exits ~result;
-      List.iter
-        (fun (clause, term) ->
-          Obligations.oblige at_call (locate_ensures clause) (describe_ensures clause) term)
-        (refined.list_ensures ~entries ~exits ~result)
-    end
+    check_subtyping_frame vc env symbols ~prefix:"impl_cb_in_" ~inputs:subst_inputs
+      ~output:subst_output ~list_modified
+      ~has_ensures:
+        (match refined with Some (_, (cb : Mir.callback)) -> cb.ensures <> [] | None -> false)
+      ~assume_expected_requires:(fun inner fresh_inputs ->
+        let params = List.map (fun (_, ty, term) -> (ty, term, None)) fresh_inputs in
+        with_spec refined ~use_exit:false ~result:None params
+          (fun cb -> cb.requires)
+          (fun _ -> assume_formulas inner))
+      ~check_actual_requires:(fun inner fresh_inputs ->
+        let params = List.map (fun (_, ty, term) -> (ty, term, None)) fresh_inputs in
+        with_spec by ~use_exit:false ~result:None params
+          (fun cb -> cb.requires)
+          (fun cb_source spec_ctx ->
+            assert_formulas ~assume:true inner spec_ctx ~make_check:(fun formula term ->
+                Vc.make_check (locate_requires formula.origin)
+                  (describe_requires (Env.quote cb_source formula.origin))
+                  term)))
+      ~assume_actual_ensures:(fun inner exit_params _ res_term ->
+        let params = List.map (fun (_, ty, entry, ex) -> (ty, entry, ex)) exit_params in
+        with_spec by ~use_exit:true ~result:(Some res_term) params
+          (fun cb -> cb.ensures)
+          (fun _ -> assume_formulas inner))
+      ~check_expected_ensures:(fun inner exit_params res_term ->
+        let params = List.map (fun (_, ty, entry, ex) -> (ty, entry, ex)) exit_params in
+        with_spec refined ~use_exit:true ~result:(Some res_term) params
+          (fun cb -> cb.ensures)
+          (fun cb_source spec_ctx ->
+            assert_formulas inner spec_ctx ~make_check:(fun formula term ->
+                Vc.make_check (locate_ensures formula.origin)
+                  (describe_ensures (Env.quote cb_source formula.origin))
+                  term)))
   in
-  check_direction ~label:"callback.impl"
-    ~refined:(fun supposed -> specify_parameter (Some (frame.source, supposed, own)))
-    ~by:make_trait_specification
+  check_direction ~refined:own_spec ~by:trait_spec
     ~locate_requires:(fun _ -> impl_location)
     ~describe_requires:(fun clause -> Trait_callback_requires { parameter; clause })
-    ~locate_ensures:(fun clause -> Facts.locate frame clause.origin)
+    ~locate_ensures:(fun origin -> Env.locate env source origin)
     ~describe_ensures:(fun clause -> Impl_callback_ensures { parameter; clause });
-  check_direction ~label:"callback.trait" ~refined:make_trait_specification
-    ~by:(fun supposed -> specify_parameter (Some (frame.source, supposed, own)))
-    ~locate_requires:(fun clause -> Facts.locate frame clause.origin)
+  check_direction ~refined:trait_spec ~by:own_spec
+    ~locate_requires:(fun origin -> Env.locate env source origin)
     ~describe_requires:(fun clause -> Impl_callback_requires { parameter; clause })
     ~locate_ensures:(fun _ -> impl_location)
     ~describe_ensures:(fun clause -> Trait_callback_ensures { parameter; clause })
 
-let oblige_requires (frame : State.frame) (site : Invocation.site) called arguments =
-  match find_known frame called with
-  | Some known ->
-      oblige_known_requires frame (Facts.locate frame site.origin) known ~use:Called arguments
-  | None -> Logic.Boolean true
-
-let assume_returned (frame : State.frame) (function_type : Types.function_type) called ~entries
-    ~exits ~result =
-  Facts.assume frame (make_callback_ensures function_type called ~entries ~exits ~result);
-  Option.iter
-    (fun known ->
-      Specification.assume_ensures frame (specify_known known frame) ~entries ~exits ~result)
-    (find_known frame called)
-
-let find_logic_link (function_type : Types.function_type) term =
-  if is_in_the_logic function_type && returns_value function_type then
-    let { inputs; returned; entries; result; _ } =
-      make_relation_variables function_type ~label:"relation" ~numbers:[]
-    in
-    let holds = make_callback_ensures function_type term ~entries ~exits:entries ~result in
-    Some
-      (Logic.forall ~trigger:[ holds ]
-         ( inputs @ returned,
-           Logic.equal holds (Logic.equal result (apply_function function_type term entries)) ))
-  else None
-
-let state_relation (frame : State.frame) (function_type : Types.function_type) term known ~proven_by
-    =
-  let { inputs; changed; returned; entries; exits; result } =
-    make_relation_variables function_type ~label:"named" ~numbers:[]
+let check_callback_param_subtyping vc (ctx : Places.context) store ~location ~fn_type ~arg_name
+    ~arg_cb ~inherited ~expected_cb ~use =
+  let cb_source, base =
+    make_callback_base ctx.runner ~source:ctx.source ~substitution:ctx.substitution store inherited
   in
-  let parameters = inputs @ List.map snd changed @ returned in
-  let holds = make_callback_ensures function_type term ~entries ~exits ~result in
-  let mark = Query.mark frame.query in
-  let bound = List.map fst parameters in
-  let (premise, ensures), _ =
-    Facts.run_in_axiom_scope frame bound (fun inside ->
-        ( Logic.conjunction
-            (List.map2
-               (fun (_, input) entry ->
-                 Logic.( &&& )
-                   (Encoding.make_in_range input entry)
-                   (Validity.make_validity inside ~assuming:true input entry))
-               function_type.inputs entries
-            @ List.map snd (list_requires inside known entries)),
-          List.map snd (list_ensures inside known ~entries ~exits ~result) ))
-  in
-  if
-    ensures <> []
-    && not (List.exists (Query.mentions_fresh_since frame.query mark) (premise :: ensures))
-  then
-    Query.add_theorem frame.query ~because:(Proven_by proven_by)
-      (Logic.forall ~trigger:[ holds ]
-         (parameters, Logic.( ==> ) holds (Logic.( ==> ) premise (Logic.conjunction ensures))))
+  check_contract_subtyping vc ctx ~location ~inputs:fn_type.Types.inputs ~output:fn_type.output
+    ~expected_cb
+    ~list_modified:(Types.list_function_modified_parts fn_type)
+    ~check_actual_requires:(fun inner fresh_inputs ->
+      let params = List.map (fun (_, ty, term) -> (ty, term, None)) fresh_inputs in
+      assert_formulas inner (bind_callback_inputs base arg_cb.Mir.inputs params ~use_exit:false)
+        arg_cb.requires ~make_check:(fun req term ->
+          Vc.make_check location
+            (Function_requirement
+               {
+                 function_ = Callback_parameter arg_name;
+                 clause = Env.quote cb_source req.origin;
+                 use;
+               })
+            term))
+    ~assume_actual_ensures:(fun inner exit_params _ res_term ->
+      let _, ens_base =
+        make_callback_base ctx.runner ~source:ctx.source ~substitution:ctx.substitution
+          ~result:res_term store inherited
+      in
+      let params = List.map (fun (_, ty, entry, ex) -> (ty, entry, ex)) exit_params in
+      assume_formulas inner
+        (bind_callback_inputs ens_base arg_cb.inputs params ~use_exit:true)
+        arg_cb.ensures)
+    ~unpromised:(Type_may_not_promise arg_name)
 
-let state_definition (frame : State.frame) (function_type : Types.function_type) term ~path
-    ~contract ~substitution_of ~type_arguments ~group_member =
-  let parameters =
-    make_input_variables function_type ~label:"parameter" ~numbers:[ List.length frame.bound ]
-  in
-  let inputs = List.map (fun (name, _) -> Logic.Symbol name) parameters in
-  let sorts = List.map snd parameters in
-  let symbol =
-    Contract_axioms.declare_function frame.query ~path ~type_arguments ~sorts
-      ~result_type:function_type.output
-  in
-  let value = Logic.Apply (symbol, inputs) in
-  Contract_axioms.state frame
-    { symbol; sorts; term = value; is_limited = false }
-    contract ~substitution_of ~result_type:function_type.output ~group_member
-    ~is_on_bound_values:true;
-  Facts.add_theorem frame ~because:(Defines term)
-    (Logic.forall (parameters, Logic.equal (apply_function function_type term inputs) value))
-
-let read_named_function (frame : State.frame) (site : Invocation.site) path instantiation
-    ~is_argument =
-  let location = Facts.locate frame site.origin in
-  let type_ = Encoding.substitute_type frame site.type_ in
-  match (find_named frame path instantiation, type_) with
-  | ( Some (Named { contract; substitution_of; type_arguments; group_member; may_abort; _ } as known),
-      Types.Function function_type ) ->
-      if frame.makes_obligations && not is_argument then
-        check_escaping frame location known function_type;
-      if frame.makes_obligations && Types.states_no_allocation function_type.costs && may_abort then
-        Obligations.oblige frame location (May_not_return_under_no_allocation (Named_function path))
-          (Logic.Boolean false);
-      let symbol = Logic.Symbol.Function_value { callee = path; type_arguments } in
-      Query.declare frame.query (Logic.Constant (symbol, Encoding.sort_of type_));
-      let term = Logic.Symbol symbol in
-      note_named frame.query term function_type known;
-      Facts.run_once_at_top_level frame (Value_of symbol) (fun top_level ->
-          if not may_abort then begin
-            if is_in_the_logic function_type && contract.is_logic_function then
-              state_definition top_level function_type term ~path ~contract ~substitution_of
-                ~type_arguments ~group_member;
-            Option.iter
-              (Query.add_theorem top_level.query ~because:Lemma)
-              (find_logic_link function_type term)
-          end;
-          state_relation top_level function_type term known ~proven_by:path);
-      term
-  | _ -> Facts.raise_unsupported location Unreadable_function_value
+let check_escaping_callback vc (ctx : Places.context) (store : Store.t) ~term ~fn_ty =
+  match (Store.find_callable store term, fn_ty) with
+  | ( Some
+        (Callback_parameter { name; contract = { requires = first :: _; _ } as arg_cb; inherited }),
+      Types.Function fn_type ) ->
+      let cb_source = match inherited with Some ic -> ic.cb_source | None -> ctx.source in
+      let location = Env.locate ctx.runner.env cb_source first.origin in
+      check_callback_param_subtyping vc ctx store ~location ~fn_type ~arg_name:name ~arg_cb
+        ~inherited ~expected_cb:None ~use:(Used_as_value fn_ty)
+  | _ -> ()

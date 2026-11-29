@@ -1,4 +1,18 @@
+let pure = Vc.pure
 let is_nan value = Logic.Operation (Fp_is_nan, [ value ])
+
+let allows_panic (env : Env.t) =
+  List.exists
+    (function
+      | Types.Built_in Language.Builtin_capability.Panic
+      | Types.Capability_unless { capability = Built_in Panic; _ }
+      | Types.Capability_unless_values (Built_in Panic) ->
+          true
+      | _ -> false)
+    (Types.list_capabilities env.available)
+
+let panic_check ?(is_spec = false) env location obligation goal =
+  if (not is_spec) && allows_panic env then [] else [ Vc.make_check location obligation goal ]
 
 let make_float_of_integer (exponent, significand) rounding_mode integer =
   Logic.Operation
@@ -19,8 +33,7 @@ let make_float_literal (exponent, significand) value =
         Logic.Bits (fraction, Z.extract bits 0 fraction);
       ] )
 
-let make_float_equal left right =
-  Logic.(Operation (Fp_eq, [ left; right ]) ||| (is_nan left &&& is_nan right))
+let make_float_equal left right = Encoding.make_float_equal left right
 
 let make_float_less left right =
   Logic.(not_ (is_nan left) &&& is_nan right ||| Operation (Fp_lt, [ left; right ]))
@@ -43,60 +56,18 @@ let compare_terms ty (compared : Language.Comparison.t) left right =
     | Greater -> Logic.greater left right
     | Greater_equal -> Logic.greater_equal left right
 
-let check_widened location ~is_written actual expected =
-  match (actual, expected) with
-  | Types.Function actual, Types.Function expected
-    when (not is_written)
-         && not (List.for_all (fun cost -> List.mem cost actual.costs) expected.costs) ->
-      Facts.raise_unsupported location Function_value_costs
-  | _ -> ()
-
-let convert_from_integer frame (site : Invocation.site) term =
-  let ty = Encoding.substitute_type frame site.type_ in
-  Obligations.oblige frame (Facts.locate frame site.origin)
-    (Out_of_range { at = Facts.quote frame.source site.origin; type_ = ty })
-    (Encoding.make_in_range ty term);
-  term
-
-let list_impl_packages (environment : State.environment) (ty : Types.ty) =
-  List.sort_uniq compare
-    ((match ty with Types.Named { path; _ } -> [ Path.locate_package path ] | _ -> [])
-    @ [ Path.locate_package environment.current; Path.standard_package ])
-
-let find_equal (environment : State.environment) (query : Query.t) ty left right =
-  let equal = Well_known.locate_method Equal_equal in
-  let trait : Types.trait_reference =
-    { trait = Well_known.make_path equal.owner; trait_arguments = []; associated = [] }
+let convert_from_integer ?(is_spec = false) env ~source ~origin ty term : Vc.evaluated =
+  let location = Env.locate env source origin in
+  let checks =
+    panic_check ~is_spec env location
+      (Out_of_range { at = Env.quote source origin; type_ = ty })
+      (Encoding.make_in_range ty term)
   in
-  match Encoding.find_impl environment trait ty with
-  | Some (((Impl _ : Path.t) as impl), substitution) -> (
-      let evidence : Types.evidence = Impl { impl; substitution } in
-      match Contracts.find_method_contract environment trait equal.name evidence with
-      | Some contract when contract.is_logic_function ->
-          let symbol =
-            Logic.Symbol.Function
-              {
-                callee = Well_known.make_impl_method_path Equal_equal ~impl;
-                type_arguments = [ Types.Type ty ];
-              }
-          in
-          let sort = Encoding.sort_of ty in
-          Query.declare query (Logic.Function (symbol, [ sort; sort ], Logic.Bool));
-          Some (Logic.Apply (symbol, [ left; right ]))
-      | _ -> None)
-  | _ -> None
-
-let make_equality (frame : State.frame) (ty : Types.ty) left right =
-  if Encoding.is_equality_identity frame.environment ty then Logic.equal left right
-  else if Encoding.find_float_format ty <> None then make_float_equal left right
-  else
-    match find_equal frame.environment frame.query ty left right with
-    | Some equal -> equal
-    | None -> Logic.Apply (Logic.Symbol.Equal ty, [ left; right ])
+  Vc.make_evaluated ~assumptions:[ Encoding.make_in_range ty term ] ~checks term
 
 let find_width (ty : Types.ty) = Option.map fst (Types.find_integer_bits ty)
 
-let declare_opaque_operation (frame : State.frame) ty operation arguments =
+let declare_opaque symbols ty operation arguments : Vc.evaluated =
   let sorts = List.map (fun _ -> Logic.Int) arguments in
   let integer =
     Option.map
@@ -105,15 +76,13 @@ let declare_opaque_operation (frame : State.frame) ty operation arguments =
       (find_width ty)
   in
   let symbol = Logic.Symbol.Opaque_operation { operation; type_ = ty; integer } in
-  Query.declare frame.query (Logic.Function (symbol, sorts, Encoding.sort_of ty));
+  Symbols.declare symbols (Logic.Function (symbol, sorts, Encoding.sort_of ty));
   let term = Logic.Apply (symbol, arguments) in
-  Facts.assume frame (Encoding.make_in_range ty term);
-  term
+  Vc.make_evaluated ~assumptions:[ Encoding.make_in_range ty term ] term
 
-let translate_arithmetic (frame : State.frame) (site : Invocation.site) ty
-    (operation : Intrinsic.scalar) left right =
-  let source = frame.source in
-  let location = Facts.locate frame site.origin in
+let eval_arithmetic ~is_spec env ~source ~origin ty (operation : Intrinsic.scalar) left right :
+    Vc.evaluated =
+  let location = Env.locate env source origin in
   let exact, is_division =
     match operation with
     | Add -> (Logic.add left right, false)
@@ -121,28 +90,40 @@ let translate_arithmetic (frame : State.frame) (site : Invocation.site) ty
     | Multiply -> (Logic.multiply left right, false)
     | Divide -> (Logic.truncated_divide left right, true)
     | Remainder -> (Logic.truncated_remainder left right, true)
-    | _ -> Facts.raise_bug "`%s` is not arithmetic" (Intrinsic.show_operation (Scalar operation))
+    | _ -> Env.raise_bug "`%s` is not arithmetic" (Intrinsic.show_operation (Scalar operation))
   in
-  if is_division then
-    Obligations.oblige frame location
-      (Divisor_may_be_zero { at = Facts.quote source site.origin })
-      (Logic.not_ (Logic.equal right (Logic.int 0)));
-  (match Encoding.find_bounds ty with
-  | Some (low, _) when is_division ->
-      if Z.sign low < 0 then
-        Obligations.oblige frame location
-          (Division_overflow { at = Facts.quote source site.origin; type_ = ty })
-          (Logic.not_ Logic.(equal left (Integer low) &&& equal right (int (-1))))
-  | Some (low, high) ->
-      let unsigned = Z.sign low = 0 && not (Types.is_builtin Character ty) in
-      Obligations.oblige frame location
-        (Overflow { at = Facts.quote source site.origin; type_ = ty })
-        (match operation with
-        | (Add | Multiply) when unsigned -> Logic.less_equal exact (Integer high)
-        | Subtract when unsigned -> Logic.less_equal (Integer low) exact
-        | _ -> Encoding.make_in_range ty exact)
-  | None -> ());
-  exact
+  let zero_checks =
+    if is_division then
+      panic_check ~is_spec env location
+        (Divisor_may_be_zero { at = Env.quote source origin })
+        (Logic.not_ (Logic.equal right (Logic.int 0)))
+    else []
+  in
+  let bound_checks =
+    match Encoding.find_bounds ty with
+    | Some (low, _) when is_division ->
+        if Z.sign low < 0 then
+          panic_check ~is_spec env location
+            (Division_overflow { at = Env.quote source origin; type_ = ty })
+            (Logic.not_ Logic.(equal left (Integer low) &&& equal right (int (-1))))
+        else []
+    | Some (low, high) ->
+        let unsigned = Z.sign low = 0 && not (Types.is_builtin Character ty) in
+        let goal =
+          match operation with
+          | (Add | Multiply) when unsigned -> Logic.less_equal exact (Integer high)
+          | Subtract when unsigned -> Logic.less_equal (Integer low) exact
+          | _ -> Encoding.make_in_range ty exact
+        in
+        panic_check ~is_spec env location
+          (Overflow { at = Env.quote source origin; type_ = ty })
+          goal
+    | None -> []
+  in
+  let assumptions =
+    if Encoding.find_bounds ty <> None then [ Encoding.make_in_range ty exact ] else []
+  in
+  Vc.make_evaluated ~assumptions ~checks:(zero_checks @ bound_checks) exact
 
 let make_float_fits source target value =
   match (Encoding.find_float_format source, Encoding.find_bounds target) with
@@ -152,299 +133,267 @@ let make_float_fits source target value =
         Operation (Fp_leq, [ make_float_of_integer format Toward_positive (Integer low); cut ])
         &&& Operation (Fp_leq, [ cut; make_float_of_integer format Toward_negative (Integer high) ]))
   | _ ->
-      Facts.raise_bug "a float check from `%s` to `%s` needs a float source and a bounded target"
+      Env.raise_bug "a float check from `%s` to `%s` needs a float source and a bounded target"
         (Types.show source) (Types.show target)
 
-let make_power_facts base exponent =
-  let power exponent = Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ]) in
-  let previous = Logic.subtract exponent (Logic.int 1) in
-  ( Logic.
-      [
-        equal exponent (int 0) ==> equal (power exponent) (int 1);
-        greater_equal base (int 1)
-        &&& greater_equal exponent (int 0)
-        ==> greater_equal (power exponent) (int 1);
-        greater_equal base (int 2)
-        &&& greater_equal exponent (int 0)
-        ==> greater (power exponent) exponent;
-      ],
-    ( Logic.(
-        greater_equal exponent (int 1) ==> equal (power exponent) (multiply base (power previous))),
-      previous ) )
-
-let make_power_order base left right =
-  let power exponent = Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ]) in
-  Logic.(
-    greater_equal base (int 1)
-    ==> (less_equal left right
-        ==> less_equal (power left) (power right)
-        &&& (less_equal right left ==> less_equal (power right) (power left))))
-
-type state = { mutable powers : (Logic.term * Logic.term) list }
-
-let state = Private_state.make_key (fun () -> { powers = [] })
-
-let make_power (frame : State.frame) base exponent =
-  let state = Query.read_state frame.query state in
-  let add exponent =
-    if not (List.mem (base, exponent) state.powers) then begin
-      List.iter
-        (fun (other_base, other) ->
-          if other_base = base then
-            Facts.add_theorem frame ~because:Lemma (make_power_order base exponent other))
-        state.powers;
-      state.powers <- (base, exponent) :: state.powers;
-      let facts, step = make_power_facts base exponent in
-      List.iter (Facts.add_theorem frame ~because:Lemma) facts;
-      Some step
-    end
-    else None
-  in
-  (if not (Logic.mentions frame.bound base || Logic.mentions frame.bound exponent) then
-     match add exponent with
-     | Some (step, previous) ->
-         Facts.add_theorem frame ~because:Lemma step;
-         ignore (add previous)
-     | None -> ());
-  (match (base, exponent) with
-  | Logic.Integer base_value, Logic.Integer exponent_value
-    when Z.sign exponent_value >= 0 && Z.leq exponent_value (Z.of_int 256) ->
-      Facts.define frame
-        (Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ]))
-        (Logic.Integer (Z.pow base_value (Z.to_int exponent_value)))
-  | _ -> ());
-  Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ])
-
 let compute_exactly (operation : Intrinsic.scalar) left right =
-  match (operation : Intrinsic.scalar) with
+  match operation with
   | Wrapping_add | Add_overflows -> Logic.add left right
   | Wrapping_subtract | Subtract_overflows -> Logic.subtract left right
   | Wrapping_multiply | Multiply_overflows -> Logic.multiply left right
   | _ ->
-      Facts.raise_bug "`%s` has no exact integer result"
-        (Intrinsic.show_operation (Scalar operation))
+      Env.raise_bug "`%s` has no exact integer result" (Intrinsic.show_operation (Scalar operation))
 
-let translate_shift (frame : State.frame) ~(site : Invocation.site) ~amount_origin
-    (operation : Intrinsic.scalar) ty left right =
-  let source = frame.source and location = Facts.locate frame site.origin in
-  (match find_width ty with
-  | Some bits ->
-      let at_amount, (amount, is_operand) =
-        match amount_origin with
-        | Some amount -> (Facts.locate frame amount, (Facts.quote source amount, true))
-        | None -> (location, (Facts.quote source site.origin, false))
-      in
-      Obligations.oblige frame at_amount
-        (Shift_amount { amount; is_operand; bits })
-        Logic.(less right (int bits))
-  | None -> Facts.raise_unsupported location (Shift_of ty));
-  let shifted = declare_opaque_operation frame ty operation [ left; right ] in
-  (match (Encoding.find_bounds ty, find_width ty) with
-  | Some (low, high), Some bits when Z.equal low Z.zero && not (Logic.mentions frame.bound right) ->
-      let scale = make_power frame (Logic.int 2) right in
-      Facts.assume frame
-        Logic.(
-          less_equal (int 0) right
-          &&& less right (int bits)
-          ==> (less_equal (int 1) scale
-              &&& less_equal scale (Integer (Z.shift_left Z.one (bits - 1)))));
-      Facts.assume frame
-        (match operation with
-        | Shift_left ->
-            Logic.(
-              less_equal (multiply left scale) (Integer high)
-              ==> equal shifted (multiply left scale))
-        | _ -> Logic.equal shifted (Logic.truncated_divide left scale))
-  | _ -> ());
-  shifted
+let eval_shift ~is_spec env symbols ~source ~origin ~amount_origin (operation : Intrinsic.scalar) ty
+    left right : Vc.evaluated =
+  let location = Env.locate env source origin in
+  let checks =
+    match find_width ty with
+    | Some bits ->
+        let at_amount, amount, is_operand =
+          match amount_origin with
+          | Some amount -> (Env.locate env source amount, Env.quote source amount, true)
+          | None -> (location, Env.quote source origin, false)
+        in
+        panic_check ~is_spec env at_amount
+          (Shift_amount { amount; is_operand; bits })
+          Logic.(less right (int bits))
+    | None -> Env.raise_unsupported location (Shift_of ty)
+  in
+  let opaque = declare_opaque symbols ty operation [ left; right ] in
+  let extra =
+    match (Encoding.find_bounds ty, find_width ty) with
+    | Some (low, high), Some bits when Z.equal low Z.zero ->
+        let scale = Encoding.make_power_term (Logic.int 2) right in
+        [
+          Logic.(
+            less_equal (int 0) right
+            &&& less right (int bits)
+            ==> (less_equal (int 1) scale
+                &&& less_equal scale (Integer (Z.shift_left Z.one (bits - 1)))));
+          (match operation with
+          | Shift_left ->
+              Logic.(
+                less_equal (multiply left scale) (Integer high)
+                ==> equal opaque.term (multiply left scale))
+          | _ -> Logic.equal opaque.term (Logic.truncated_divide left scale));
+        ]
+    | _ -> []
+  in
+  Vc.make_evaluated ~assumptions:(opaque.assumptions @ extra) ~checks opaque.term
 
-let translate_bitwise (frame : State.frame) (operation : Intrinsic.scalar) ty left right =
-  let term = declare_opaque_operation frame ty operation [ left; right ] in
-  (match Encoding.find_bounds ty with
-  | Some (low, _) when Z.sign low < 0 && operation = Bit_and ->
-      let masked_by operand =
-        Logic.(less_equal (int 0) operand ==> (less_equal (int 0) term &&& less_equal term operand))
-      in
-      Facts.assume frame Logic.(masked_by left &&& masked_by right)
-  | Some (low, _) when Z.equal low Z.zero -> (
-      let at_most bound = Logic.less_equal term bound in
-      match operation with
-      | Bit_and -> Facts.assume frame Logic.(at_most left &&& at_most right)
-      | _ ->
-          let sum = Logic.add left right in
-          if operation = Bit_or then
-            Facts.assume frame Logic.(less_equal left term &&& less_equal right term);
-          Facts.assume frame (at_most sum);
-          let exponent = Logic.Symbol (Query.make_variable "exponent") in
-          let below value =
-            Logic.less value (Logic.Apply (Logic.Symbol.Integer_power, [ Logic.int 2; exponent ]))
-          in
-          Facts.assume frame
-            (Logic.forall
-               ( [ (Query.make_variable "exponent", Logic.Int) ],
-                 Logic.(less_equal (int 0) exponent &&& below left &&& below right ==> below term)
-               )))
-  | _ -> ());
-  term
+let eval_bitwise symbols (operation : Intrinsic.scalar) ty left right : Vc.evaluated =
+  let opaque = declare_opaque symbols ty operation [ left; right ] in
+  let term = opaque.term in
+  let extra =
+    match Encoding.find_bounds ty with
+    | Some (low, _) when Z.sign low < 0 && operation = Bit_and ->
+        let masked_by operand =
+          Logic.(
+            less_equal (int 0) operand ==> (less_equal (int 0) term &&& less_equal term operand))
+        in
+        [ Logic.(masked_by left &&& masked_by right) ]
+    | Some (low, _) when Z.equal low Z.zero -> (
+        let at_most bound = Logic.less_equal term bound in
+        match operation with
+        | Bit_and -> [ Logic.(at_most left &&& at_most right) ]
+        | _ ->
+            let sum = Logic.add left right in
+            let lower =
+              if operation = Bit_or then [ Logic.(less_equal left term &&& less_equal right term) ]
+              else []
+            in
+            let exponent_var = Symbols.make_variable "exponent" in
+            let exponent = Logic.Symbol exponent_var in
+            let below value = Logic.less value (Encoding.make_power_term (Logic.int 2) exponent) in
+            lower
+            @ [
+                at_most sum;
+                Logic.forall
+                  ( [ (exponent_var, Logic.Int) ],
+                    Logic.(
+                      less_equal (int 0) exponent &&& below left &&& below right ==> below term) );
+              ])
+    | _ -> []
+  in
+  Vc.make_evaluated ~assumptions:(opaque.assumptions @ extra) term
 
-let translate_bit_count (frame : State.frame) (operation : Intrinsic.scalar) ty value ~fallback =
+let eval_bit_count (operation : Intrinsic.scalar) ty value ~fallback : Vc.evaluated =
   let low, _ = Option.get (Encoding.find_bounds ty) in
   match find_width ty with
   | Some bits ->
       let count counted value =
-        let symbol = Logic.Symbol.Bit_count { count = counted; width = bits } in
-        Logic.Apply (symbol, [ value ])
+        Logic.Apply (Logic.Symbol.Bit_count { count = counted; width = bits }, [ value ])
       in
       let term = count operation value in
-      Facts.assume frame Logic.(less_equal (int 0) term &&& less_equal term (int bits));
-      (if Z.equal low Z.zero then
-         Contract_axioms.assume_ground_facts frame value @@ fun () ->
-         let leading = count Leading_zeros value
-         and trailing = count Trailing_zeros value
-         and ones = count Count_ones value in
-         let power exponent = make_power frame (Logic.int 2) exponent in
-         let width = Logic.int bits in
-         let nonzero = Logic.not_ (Logic.equal value (Logic.int 0)) in
-         let below_highest = Logic.subtract width leading in
-         Logic.
-           [
-             less_equal (int 0) leading
-             &&& less_equal leading width
-             &&& less_equal (int 0) trailing
-             &&& less_equal trailing width
-             &&& less_equal (int 0) ones
-             &&& less_equal ones width;
-             nonzero
-             ==> (less_equal (power (subtract (int (bits - 1)) leading)) value
-                 &&& less value (power below_highest));
-             equal (equal ones (int 0)) (equal value (int 0));
-             nonzero ==> less_equal ones below_highest;
-             nonzero
-             &&& equal (add value (int 1)) (power below_highest)
-             ==> equal ones below_highest;
-             nonzero ==> less_equal (add trailing leading) (int (bits - 1));
-             equal value (int 0) ==> (equal trailing width &&& equal leading width);
-           ]);
-      term
-  | None -> fallback ()
+      let range = Logic.(less_equal (int 0) term &&& less_equal term (int bits)) in
+      let extra =
+        if Z.equal low Z.zero then
+          let leading = count Leading_zeros value
+          and trailing = count Trailing_zeros value
+          and ones = count Count_ones value in
+          let power exponent = Encoding.make_power_term (Logic.int 2) exponent in
+          let width = Logic.int bits in
+          let nonzero = Logic.not_ (Logic.equal value (Logic.int 0)) in
+          let below_highest = Logic.subtract width leading in
+          Logic.
+            [
+              less_equal (int 0) leading
+              &&& less_equal leading width
+              &&& less_equal (int 0) trailing
+              &&& less_equal trailing width
+              &&& less_equal (int 0) ones
+              &&& less_equal ones width;
+              nonzero
+              ==> (less_equal (power (subtract (int (bits - 1)) leading)) value
+                  &&& less value (power below_highest));
+              equal (equal ones (int 0)) (equal value (int 0));
+              nonzero ==> less_equal ones below_highest;
+              nonzero
+              &&& equal (add value (int 1)) (power below_highest)
+              ==> equal ones below_highest;
+              nonzero ==> less_equal (add trailing leading) (int (bits - 1));
+              equal value (int 0) ==> (equal trailing width &&& equal leading width);
+            ]
+        else []
+      in
+      Vc.make_evaluated ~assumptions:(range :: extra) term
+  | None -> pure (fallback ())
 
-let translate_conversion (frame : State.frame) ~(site : Invocation.site)
-    (operation : Intrinsic.scalar) types operands ~fallback =
+let eval_conversion ~is_spec env ~source ~origin (operation : Intrinsic.scalar) types operands
+    ~fallback : Vc.evaluated =
+  let location = Env.locate env source origin in
   match (operation, types) with
-  | Convert, [ source; target ]
-    when Encoding.find_float_format source <> None && Types.is_builtin Character target ->
-      Facts.raise_bug "a conversion from `%s` to `Character`, which the language does not have"
-        (Types.show source)
-  | Convert, [ source; target ]
-    when Encoding.find_float_format source <> None && Encoding.find_bounds target <> None -> (
+  | Convert, [ source_ty; target ]
+    when Encoding.find_float_format source_ty <> None && Types.is_builtin Character target ->
+      Env.raise_bug "a conversion from `%s` to `Character`, which the language does not have"
+        (Types.show source_ty)
+  | Convert, [ source_ty; target ]
+    when Encoding.find_float_format source_ty <> None && Encoding.find_bounds target <> None -> (
       match operands with
       | [ value ] -> (
-          Obligations.oblige frame (Facts.locate frame site.origin)
-            (Float_conversion { at = Facts.quote frame.source site.origin; target })
-            (make_float_fits source target value);
+          let checks =
+            panic_check ~is_spec env location
+              (Float_conversion { at = Env.quote source origin; target })
+              (make_float_fits source_ty target value)
+          in
           match (find_width target, Encoding.find_bounds target) with
           | Some width, Some (low, _) ->
               let is_signed = Z.lt low Z.zero in
-              Logic.integer_of_bits ~is_signed ~width
-                (Logic.Operation
-                   ( (if is_signed then Fp_to_sbv { width; rounding_mode = Toward_zero }
-                      else Fp_to_ubv { width; rounding_mode = Toward_zero }),
-                     [ value ] ))
-          | _ -> fallback ())
-      | _ -> fallback ())
-  | Convert, [ source; target ]
-    when Encoding.find_bounds source <> None && Encoding.find_float_format target <> None -> (
+              let term =
+                Logic.integer_of_bits ~is_signed ~width
+                  (Logic.Operation
+                     ( (if is_signed then Fp_to_sbv { width; rounding_mode = Toward_zero }
+                        else Fp_to_ubv { width; rounding_mode = Toward_zero }),
+                       [ value ] ))
+              in
+              Vc.make_evaluated ~assumptions:[ Encoding.make_in_range target term ] ~checks term
+          | _ -> Vc.make_evaluated ~checks (fallback ()))
+      | _ -> pure (fallback ()))
+  | Convert, [ source_ty; target ]
+    when Encoding.find_bounds source_ty <> None && Encoding.find_float_format target <> None -> (
       match (operands, Encoding.find_float_format target) with
-      | [ value ], Some format -> make_float_of_integer format Nearest_ties_to_even value
-      | _ -> fallback ())
-  | Convert, [ source; target ]
-    when Encoding.find_float_format source <> None && Encoding.find_float_format target <> None -> (
+      | [ value ], Some format -> pure (make_float_of_integer format Nearest_ties_to_even value)
+      | _ -> pure (fallback ()))
+  | Convert, [ source_ty; target ]
+    when Encoding.find_float_format source_ty <> None && Encoding.find_float_format target <> None
+    -> (
       match (operands, Encoding.find_float_format target) with
       | [ value ], Some (exponent, significand) ->
-          Logic.Operation
-            (To_fp { exponent; significand; rounding_mode = Some Nearest_ties_to_even }, [ value ])
-      | _ -> fallback ())
+          pure
+            (Logic.Operation
+               ( To_fp { exponent; significand; rounding_mode = Some Nearest_ties_to_even },
+                 [ value ] ))
+      | _ -> pure (fallback ()))
   | Convert, [ _; target ] when Types.is_builtin Character target -> (
       match operands with
       | [ value ] ->
-          Obligations.oblige frame (Facts.locate frame site.origin)
-            (Not_a_scalar_value { at = Facts.quote frame.source site.origin })
-            (Encoding.make_in_range target value);
-          value
-      | _ -> fallback ())
-  | _ -> fallback ()
+          let checks =
+            panic_check ~is_spec env location
+              (Not_a_scalar_value { at = Env.quote source origin })
+              (Encoding.make_in_range target value)
+          in
+          Vc.make_evaluated ~assumptions:[ Encoding.make_in_range target value ] ~checks value
+      | _ -> pure (fallback ()))
+  | _ -> pure (fallback ())
 
-let translate_float_or_bit_operation (frame : State.frame) ~(site : Invocation.site)
-    (operation : Intrinsic.scalar) types operands ~fallback =
+let eval_float_or_bit ~is_spec env symbols ~source ~origin (operation : Intrinsic.scalar) types
+    operands ~fallback : Vc.evaluated =
   match (operation, types) with
   | (Ieee_equal | Ieee_less), ty :: _ when Encoding.find_float_format ty <> None -> (
       match operands with
       | [ left; right ] ->
-          Logic.Operation ((if operation = Ieee_equal then Fp_eq else Fp_lt), [ left; right ])
-      | _ -> fallback ())
+          pure
+            (Logic.Operation ((if operation = Ieee_equal then Fp_eq else Fp_lt), [ left; right ]))
+      | _ -> pure (fallback ()))
   | (Square_root | Floor | Ceiling | Truncate | Round_to_even), ty :: _
     when Encoding.find_float_format ty <> None -> (
       match operands with
-      | [ value ] -> (
-          match operation with
-          | Square_root -> Logic.Operation (Fp_sqrt Nearest_ties_to_even, [ value ])
-          | Floor -> Logic.Operation (Fp_round_to_integral Toward_negative, [ value ])
-          | Ceiling -> Logic.Operation (Fp_round_to_integral Toward_positive, [ value ])
-          | Truncate -> Logic.Operation (Fp_round_to_integral Toward_zero, [ value ])
-          | _ -> Logic.Operation (Fp_round_to_integral Nearest_ties_to_even, [ value ]))
-      | _ -> fallback ())
+      | [ value ] ->
+          pure
+            (match operation with
+            | Square_root -> Logic.Operation (Fp_sqrt Nearest_ties_to_even, [ value ])
+            | Floor -> Logic.Operation (Fp_round_to_integral Toward_negative, [ value ])
+            | Ceiling -> Logic.Operation (Fp_round_to_integral Toward_positive, [ value ])
+            | Truncate -> Logic.Operation (Fp_round_to_integral Toward_zero, [ value ])
+            | _ -> Logic.Operation (Fp_round_to_integral Nearest_ties_to_even, [ value ]))
+      | _ -> pure (fallback ()))
   | Fused_multiply_add, ty :: _ when Encoding.find_float_format ty <> None -> (
       match operands with
       | [ value; multiplier; addend ] ->
-          Logic.Operation (Fp_fma Nearest_ties_to_even, [ value; multiplier; addend ])
-      | _ -> fallback ())
+          pure (Logic.Operation (Fp_fma Nearest_ties_to_even, [ value; multiplier; addend ]))
+      | _ -> pure (fallback ()))
   | Is_nan, ty :: _ when Encoding.find_float_format ty <> None -> (
-      match operands with [ value ] -> is_nan value | _ -> fallback ())
+      match operands with [ value ] -> pure (is_nan value) | _ -> pure (fallback ()))
   | From_bits, [ bits; target ] when Encoding.find_bounds bits <> None -> (
       match (operands, Encoding.find_float_format target, find_width bits) with
       | [ value ], Some (exponent, significand), Some width ->
-          Logic.Operation
-            ( To_fp { exponent; significand; rounding_mode = None },
-              [ Logic.Operation (Int2bv { width }, [ value ]) ] )
-      | _ -> fallback ())
-  | To_bits, [ source; bits ] when Encoding.find_bounds bits <> None -> (
-      match (operands, Encoding.find_float_format source, find_width bits) with
+          pure
+            (Logic.Operation
+               ( To_fp { exponent; significand; rounding_mode = None },
+                 [ Logic.Operation (Int2bv { width }, [ value ]) ] ))
+      | _ -> pure (fallback ()))
+  | To_bits, [ source_ty; bits ] when Encoding.find_bounds bits <> None -> (
+      match (operands, Encoding.find_float_format source_ty, find_width bits) with
       | [ value ], Some (exponent, significand), Some width ->
           let symbol =
             Logic.Symbol.Opaque_operation
               { operation = To_bits; type_ = bits; integer = Some (width, false) }
           in
-          Query.declare frame.query
-            (Logic.Function (symbol, [ Encoding.sort_of source ], Encoding.sort_of bits));
+          Symbols.declare symbols
+            (Logic.Function (symbol, [ Encoding.sort_of source_ty ], Encoding.sort_of bits));
           let term = Logic.Apply (symbol, [ value ]) in
-          Facts.assume frame (Encoding.make_in_range bits term);
-          Facts.assume frame
-            Logic.(
-              not_ (is_nan value)
-              ==> equal
-                    (Operation
-                       ( To_fp { exponent; significand; rounding_mode = None },
-                         [ Operation (Int2bv { width }, [ term ]) ] ))
-                    value);
-          term
-      | _ -> fallback ())
+          Vc.make_evaluated
+            ~assumptions:
+              [
+                Encoding.make_in_range bits term;
+                Logic.(
+                  not_ (is_nan value)
+                  ==> equal
+                        (Operation
+                           ( To_fp { exponent; significand; rounding_mode = None },
+                             [ Operation (Int2bv { width }, [ term ]) ] ))
+                        value);
+              ]
+            term
+      | _ -> pure (fallback ()))
   | Multiply_high, ty :: _ when Encoding.find_bounds ty <> None -> (
       match (operands, find_width ty) with
       | [ left; right ], Some bits ->
-          Logic.Operation
-            (Div, [ Logic.multiply left right; Logic.Integer (Z.shift_left Z.one bits) ])
-      | _ -> fallback ())
+          pure
+            (Logic.Operation
+               (Div, [ Logic.multiply left right; Logic.Integer (Z.shift_left Z.one bits) ]))
+      | _ -> pure (fallback ()))
   | (Rotate_left | Rotate_right | Swap_bytes), ty :: _ when Encoding.find_bounds ty <> None ->
-      declare_opaque_operation frame ty operation operands
-  | _ -> translate_conversion frame ~site operation types operands ~fallback
+      declare_opaque symbols ty operation operands
+  | _ -> eval_conversion ~is_spec env ~source ~origin operation types operands ~fallback
 
-let translate_primitive_operation (frame : State.frame) ~(site : Invocation.site)
-    (operation : Intrinsic.scalar) types operands ~(arguments : Core.origin option list) ~fallback =
-  let source = frame.source in
-  let location = Facts.locate frame site.origin in
+let eval_primitive ?(is_spec = false) env symbols ~source ~origin (operation : Intrinsic.scalar)
+    types operands ~arguments ~fallback : Vc.evaluated =
+  let location = Env.locate env source origin in
   (match List.find_opt (function Types.Parameter _ | Projection _ -> true | _ -> false) types with
   | Some parameter ->
-      Facts.raise_unsupported location
+      Env.raise_unsupported location
         (Intrinsic_at_parameter { operation = Scalar operation; parameter })
   | None -> ());
   let find_argument index = Option.join (List.nth_opt arguments index) in
@@ -453,64 +402,68 @@ let translate_primitive_operation (frame : State.frame) ~(site : Invocation.site
   in
   match (operation, types, operands) with
   | Add, _ :: _, [ left; right ] when is_float ->
-      Logic.Operation (Fp_add Nearest_ties_to_even, [ left; right ])
+      pure (Logic.Operation (Fp_add Nearest_ties_to_even, [ left; right ]))
   | Subtract, _ :: _, [ left; right ] when is_float ->
-      Logic.Operation (Fp_sub Nearest_ties_to_even, [ left; right ])
+      pure (Logic.Operation (Fp_sub Nearest_ties_to_even, [ left; right ]))
   | Multiply, _ :: _, [ left; right ] when is_float ->
-      Logic.Operation (Fp_mul Nearest_ties_to_even, [ left; right ])
+      pure (Logic.Operation (Fp_mul Nearest_ties_to_even, [ left; right ]))
   | Divide, _ :: _, [ left; right ] when is_float ->
-      Logic.Operation (Fp_div Nearest_ties_to_even, [ left; right ])
-  | Negate, _ :: _, [ value ] when is_float -> Logic.Operation (Fp_neg, [ value ])
+      pure (Logic.Operation (Fp_div Nearest_ties_to_even, [ left; right ]))
+  | Negate, _ :: _, [ value ] when is_float -> pure (Logic.Operation (Fp_neg, [ value ]))
   | (Add | Subtract | Multiply | Divide | Remainder), ty :: _, [ left; right ] when not is_float ->
-      let result = translate_arithmetic frame site ty operation left right in
-      if Encoding.find_bounds ty <> None then Facts.assume frame (Encoding.make_in_range ty result);
-      result
+      eval_arithmetic ~is_spec env ~source ~origin ty operation left right
   | Negate, ty :: _, [ inner ] when not is_float ->
       let negated = Logic.negate inner in
       if Encoding.find_bounds ty <> None then
-        Obligations.oblige frame location
-          (Overflow { at = Facts.quote source site.origin; type_ = ty })
-          (Encoding.make_in_range ty negated)
-      else if ty <> Types.Integer then Facts.raise_unsupported location (Negation_of ty);
-      negated
-  | Complement, ty :: _, [ inner ] -> declare_opaque_operation frame ty Complement [ inner ]
+        let checks =
+          panic_check ~is_spec env location
+            (Overflow { at = Env.quote source origin; type_ = ty })
+            (Encoding.make_in_range ty negated)
+        in
+        Vc.make_evaluated ~assumptions:[ Encoding.make_in_range ty negated ] ~checks negated
+      else if ty <> Types.Integer then Env.raise_unsupported location (Negation_of ty)
+      else pure negated
+  | Complement, ty :: _, [ inner ] -> declare_opaque symbols ty Complement [ inner ]
   | (Shift_left | Shift_right), ty :: _, [ left; right ] ->
-      translate_shift frame ~site ~amount_origin:(find_argument 1) operation ty left right
+      eval_shift ~is_spec env symbols ~source ~origin ~amount_origin:(find_argument 1) operation ty
+        left right
   | (Bit_and | Bit_or | Bit_xor), ty :: _, [ left; right ] ->
-      translate_bitwise frame operation ty left right
+      eval_bitwise symbols operation ty left right
   | (Wrapping_add | Wrapping_subtract | Wrapping_multiply), ty :: _, [ left; right ]
     when Encoding.find_bounds ty <> None ->
       let low, high = Option.get (Encoding.find_bounds ty) in
       let modulus = Z.succ (Z.sub high low) in
-      Logic.add (Logic.Integer low)
-        (Logic.Operation
-           ( Mod,
-             [
-               Logic.subtract (compute_exactly operation left right) (Logic.Integer low);
-               Logic.Integer modulus;
-             ] ))
+      pure
+        (Logic.add (Logic.Integer low)
+           (Logic.Operation
+              ( Mod,
+                [
+                  Logic.subtract (compute_exactly operation left right) (Logic.Integer low);
+                  Logic.Integer modulus;
+                ] )))
   | (Add_overflows | Subtract_overflows | Multiply_overflows), ty :: _, [ left; right ]
     when Encoding.find_bounds ty <> None ->
-      Logic.not_ (Encoding.make_in_range ty (compute_exactly operation left right))
-  | Equal, _ :: _, [ left; right ] when is_float -> make_float_equal left right
-  | Less, _ :: _, [ left; right ] when is_float -> make_float_less left right
-  | Equal, ty :: _, [ left; right ] when Encoding.find_bounds ty <> None -> Logic.equal left right
-  | Less, ty :: _, [ left; right ] when Encoding.find_bounds ty <> None -> Logic.less left right
-  | Fits, [ source; target ], [ value ]
-    when Encoding.find_bounds source <> None && Encoding.find_bounds target <> None ->
-      Encoding.make_in_range target value
-  | Fits, [ source; target ], [ value ]
-    when Encoding.find_float_format source <> None && Encoding.find_bounds target <> None ->
-      make_float_fits source target value
-  | Convert, [ source; target ], [ value ]
-    when Encoding.find_bounds source <> None
+      pure (Logic.not_ (Encoding.make_in_range ty (compute_exactly operation left right)))
+  | Equal, _ :: _, [ left; right ] when is_float -> pure (make_float_equal left right)
+  | Less, _ :: _, [ left; right ] when is_float -> pure (make_float_less left right)
+  | Equal, ty :: _, [ left; right ] when Encoding.find_bounds ty <> None ->
+      pure (Logic.equal left right)
+  | Less, ty :: _, [ left; right ] when Encoding.find_bounds ty <> None ->
+      pure (Logic.less left right)
+  | Fits, [ source_ty; target ], [ value ]
+    when Encoding.find_bounds source_ty <> None && Encoding.find_bounds target <> None ->
+      pure (Encoding.make_in_range target value)
+  | Fits, [ source_ty; target ], [ value ]
+    when Encoding.find_float_format source_ty <> None && Encoding.find_bounds target <> None ->
+      pure (make_float_fits source_ty target value)
+  | Convert, [ source_ty; target ], [ value ]
+    when Encoding.find_bounds source_ty <> None
          && Encoding.find_bounds target <> None
          && not (Types.is_builtin Character target) ->
-      Logic.ite
-        (Encoding.make_in_range target value)
-        value
-        (declare_opaque_operation frame target Convert [ value ])
+      let opaque = declare_opaque symbols target Convert [ value ] in
+      Vc.make_evaluated ~assumptions:opaque.assumptions
+        (Logic.ite (Encoding.make_in_range target value) value opaque.term)
   | (Leading_zeros | Trailing_zeros | Count_ones), ty :: _, [ value ]
     when Encoding.find_bounds ty <> None ->
-      translate_bit_count frame operation ty value ~fallback
-  | _ -> translate_float_or_bit_operation frame ~site operation types operands ~fallback
+      eval_bit_count operation ty value ~fallback
+  | _ -> eval_float_or_bit ~is_spec env symbols ~source ~origin operation types operands ~fallback
