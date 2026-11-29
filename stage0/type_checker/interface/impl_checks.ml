@@ -129,7 +129,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
             missing_associated;
           let written_methods =
             List.filter_map
-              (fun (member : Resolve.Names.key) ->
+              (fun (member : Names.key) ->
                 match member.path with Method { name; _ } -> Some name | _ -> None)
               (state.elaboration.names.list_contained state.key)
           in

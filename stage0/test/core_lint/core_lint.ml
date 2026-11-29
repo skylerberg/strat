@@ -333,8 +333,8 @@ let check_semantics context (form : Core.t) =
        })
     form.definition
 
-let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names.source)
-    ~(path : Path.t) ~(key : Resolve.Names.key option) (form : Core.t) =
+let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source) ~(path : Path.t)
+    ~(key : Names.key option) (form : Core.t) =
   let list_bounds =
     let of_key key =
       Interface.Properties.Bounds.of_known (Interface.Impls.read_scope interface key).bounds
@@ -348,7 +348,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
   in
   let normalize = Interface.Impls.normalize interface ~list_bounds in
   let at = ref None in
-  let name = match key with Some key -> Resolve.Names.show_key key | None -> Path.show path in
+  let name = match key with Some key -> Names.show_key key | None -> Path.show path in
   let source =
     lazy (Option.map (fun key -> (source_lookups.read_spans key, source_lookups.read_text key)) key)
   in
@@ -795,12 +795,11 @@ let index_written_nodes (definition : Syntax.definition) =
     definition;
   nodes
 
-let check_written_origins (names : Resolve.Names.lookups) (key : Resolve.Names.key) (form : Core.t)
-    =
+let check_written_origins (names : Names.lookups) (key : Names.key) (form : Core.t) =
   let nodes = index_written_nodes (names.read_definition key) in
   let fail subject node =
     Harness.fail "%s: %s has the written origin %d, which is not the construct written there"
-      (Resolve.Names.show_key key) subject node
+      (Names.show_key key) subject node
   in
   Core_walk.walk_definition
     {
@@ -835,7 +834,7 @@ let check_written_origins (names : Resolve.Names.lookups) (key : Resolve.Names.k
     }
     form.definition
 
-let check interface ~names source_lookups (key : Resolve.Names.key) form =
+let check interface ~names source_lookups (key : Names.key) form =
   check_form interface source_lookups ~path:key.path ~key:(Some key) form;
   check_written_origins names key form
 
@@ -843,7 +842,7 @@ let check_file database (file : Path.file) =
   let interface = Database.make_interface_lookups database in
   let names = Database.make_name_lookups database in
   List.fold_left
-    (fun count (declaration : Resolve.Names.declaration) ->
+    (fun count (declaration : Names.declaration) ->
       let key = declaration.key in
       if declaration.kind = Impl && Source.Node_order.is_synthetic (names.read_order key) then count
       else

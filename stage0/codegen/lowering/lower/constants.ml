@@ -121,8 +121,7 @@ let fold_literal state ty (constant : Mir.constant) =
   | Boolean boolean -> make_static_bool boolean
   | Unit -> None
 
-let enter_evaluated (context : Definitions.context) ~item ~(source : Resolve.Names.key)
-    ~substitution =
+let enter_evaluated (context : Definitions.context) ~item ~(source : Names.key) ~substitution =
   Lowering.enter_item context ~item
     {
       (Definitions.make_unwritten_code ~definition:source.path ~substitution

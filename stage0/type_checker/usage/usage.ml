@@ -1,6 +1,6 @@
 type context = {
   interface : Interface.Lookups.t;
-  names : Resolve.Names.lookups;
+  names : Names.lookups;
   module_ : Path.module_;
   resolved : Resolve.resolved;
   tables : Infer.tables;
@@ -296,7 +296,7 @@ let check_self_comparisons context (definition : Syntax.definition) =
   and visit_block (block : Syntax.block) = List.iter visit.statement block.statements in
   match definition.kind with Function { body; _ } | Test { body; _ } -> visit_block body | _ -> ()
 
-let check interface ~elaboration ~names (key : Resolve.Names.key) ~definition ~resolved ~tables
+let check interface ~elaboration ~names (key : Names.key) ~definition ~resolved ~tables
     ~capability_uses =
   let context = { interface; names; module_ = key.module_; resolved; tables; diagnostics = [] } in
   check_unused context definition;

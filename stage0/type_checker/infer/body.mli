@@ -7,5 +7,4 @@ type checked = {
   capability_uses : Types.capability_set;
 }
 
-val check :
-  Lookups.t -> Resolve.Names.key -> checks_body:bool -> (checked, Catalog.diagnostic list) result
+val check : Lookups.t -> Names.key -> checks_body:bool -> (checked, Catalog.diagnostic list) result

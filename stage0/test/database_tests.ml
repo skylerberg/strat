@@ -1,9 +1,6 @@
 let app : Path.package = { owner = None; name = "app" }
 let make_main_path name = Support.make_top_path "app.main" name
-
-let make_key path : Resolve.Names.key =
-  { module_ = Support.parse_module "app.main"; path; ordinal = 0 }
-
+let make_key path : Names.key = { module_ = Support.parse_module "app.main"; path; ordinal = 0 }
 let make_main_key name = make_key (make_main_path name)
 let make_method owner name : Path.t = Method { owner; name }
 
@@ -25,29 +22,29 @@ let make_code_item name = make_code_item_of (make_main_path name)
 type part =
   | Parsed of Path.file
   | Declared of Path.module_
-  | Resolved of Resolve.Names.key * Resolve.section
+  | Resolved of Names.key * Resolve.section
   | Import_check of Path.file
-  | Interface of Resolve.Names.key
+  | Interface of Names.key
   | Type_facts of Path.t
-  | Signature_check of Resolve.Names.key
-  | Contract of Resolve.Names.key
-  | Checked_body of Resolve.Names.key
-  | Body_mir of Resolve.Names.key
+  | Signature_check of Names.key
+  | Contract of Names.key
+  | Checked_body of Names.key
+  | Body_mir of Names.key
   | Call_edges of Path.t
   | Recursion_group of Path.t
   | Abort_sites of Path.t
-  | Type_check of Resolve.Names.key
-  | Proof of Resolve.Names.key
-  | Verdicts of Resolve.Names.key
+  | Type_check of Names.key
+  | Proof of Names.key
+  | Verdicts of Names.key
   | Lowered of Lowered.Item.t
   | Test_key of Lowered.Item.t
   | Unit of Profile.t * Lowered.Item.t
 
 type name =
   | Source of Path.file
-  | Tree of Resolve.Names.key
-  | Text of Resolve.Names.key
-  | Place of Resolve.Names.key
+  | Tree of Names.key
+  | Text of Names.key
+  | Place of Names.key
   | Impls_of_type of Path.package * Path.t
   | Dependencies of Path.package
 
@@ -134,7 +131,7 @@ let rec locate_module : Path.t -> Path.module_ = function
 let list_units_of definitions : Database.For_testing.computed list =
   List.concat_map
     (fun path ->
-      let key : Resolve.Names.key = { module_ = locate_module path; path; ordinal = 0 } in
+      let key : Names.key = { module_ = locate_module path; path; ordinal = 0 } in
       List.concat_map
         (fun stage : Database.For_testing.computed list ->
           [
@@ -996,7 +993,7 @@ let () =
       let database = check_text version_deriving_over_a_key in
       let file = Support.parse_file "app.main" in
       List.iter
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           match Database.For_testing.find_proof (Support.prove database file) declaration.key with
           | Some (Value _) -> ()
           | Some (Failed | Blocked) | None ->
@@ -2395,7 +2392,7 @@ let () =
         Database.list_readers_of_module database (Support.parse_file "app.util").module_
       in
       let names path =
-        List.exists (fun (key : Resolve.Names.key) -> Path.equal key.path path) definitions
+        List.exists (fun (key : Names.key) -> Path.equal key.path path) definitions
       in
       if not (names (Support.make_top_path "app.full" "by_path")) then
         Harness.fail "the definition that names the module by its full path is not listed";
@@ -2698,19 +2695,19 @@ let () =
       let proofs = Database.prove (Support.make_database packages) (In_packages [ app ]) in
       let declarations = Support.list_declarations packages (Support.parse_module "app.main") in
       List.iter
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           match Database.For_testing.find_proof proofs declaration.key with
           | Some (Value _) -> ()
           | Some (Failed | Blocked) ->
-              Harness.fail "the proof of %s is blocked" (Resolve.Names.show_key declaration.key)
-          | None -> Harness.fail "%s has no proof" (Resolve.Names.show_key declaration.key))
+              Harness.fail "the proof of %s is blocked" (Names.show_key declaration.key)
+          | None -> Harness.fail "%s has no proof" (Names.show_key declaration.key))
         declarations;
       List.iter
-        (fun ((kind : Resolve.Names.kind), label) ->
+        (fun ((kind : Names.kind), label) ->
           if
             not
               (List.exists
-                 (fun (declaration : Resolve.Names.declaration) -> declaration.kind = kind)
+                 (fun (declaration : Names.declaration) -> declaration.kind = kind)
                  declarations)
           then Harness.fail "the package lacks %s" label)
         [

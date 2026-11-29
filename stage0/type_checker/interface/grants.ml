@@ -1,11 +1,11 @@
-let resolve_capability (names : Resolve.Names.lookups) ~package (capability : Grant.capability) :
+let resolve_capability (names : Names.lookups) ~package (capability : Grant.capability) :
     Path.t option =
   let find_visible_capability (module_ : Path.module_) name =
-    if not (Resolve.Names.is_visible_module names ~from:{ package; modules = [] } module_) then None
+    if not (Names.is_visible_module names ~from:{ package; modules = [] } module_) then None
     else
       match names.find module_ name with
       | Some { kind = Capability; visibility; _ }
-        when Resolve.Names.is_visible_to_package ~package module_ visibility ->
+        when Names.is_visible_to_package ~package module_ visibility ->
           Some (Path.Top { module_; name })
       | _ -> None
   in

@@ -1,4 +1,4 @@
-let kinds : Resolve.Names.kind list =
+let kinds : Names.kind list =
   [
     Function;
     Type;
@@ -13,22 +13,20 @@ let kinds : Resolve.Names.kind list =
     Law_proof;
   ]
 
-let visibilities : Resolve.Names.visibility list = [ Private; Internal; Public; Public_opaque ]
-
-let named_kinds : Resolve.Names.named list =
-  [ Function; Type; Trait; Capability; Constant; Theorem ]
+let visibilities : Names.visibility list = [ Private; Internal; Public; Public_opaque ]
+let named_kinds : Names.named list = [ Function; Type; Trait; Capability; Constant; Theorem ]
 
 let rank values value =
   match List.find_index (fun candidate -> candidate = value) values with
   | Some position -> position
   | None -> Compiler_bug.raise_bug ~stage:"Database" "a value has no rank among its kind's values"
 
-let decode_key bytes : Resolve.Names.key = Marshal.from_string bytes 0
+let decode_key bytes : Names.key = Marshal.from_string bytes 0
 let decode_file bytes : Path.file = Marshal.from_string bytes 0
-let decode_kind rank : Resolve.Names.kind = List.nth kinds rank
+let decode_kind rank : Names.kind = List.nth kinds rank
 let rank_kind kind = rank kinds kind
 
-let decode_declaration (row : Store.definition) : Resolve.Names.declaration =
+let decode_declaration (row : Store.definition) : Names.declaration =
   {
     key = decode_key row.key;
     kind = decode_kind row.kind;
@@ -36,7 +34,7 @@ let decode_declaration (row : Store.definition) : Resolve.Names.declaration =
     generic = row.is_generic;
   }
 
-let decode_entry (row : Store.entry) : Resolve.Names.entry =
+let decode_entry (row : Store.entry) : Names.entry =
   {
     name = row.name;
     kind = List.nth named_kinds row.kind;
@@ -44,8 +42,8 @@ let decode_entry (row : Store.entry) : Resolve.Names.entry =
     generic = row.is_generic;
   }
 
-let encode_entry ~source ~(module_ : Path.module_) ~file_name position (entry : Resolve.Names.entry)
-    : Store.entry =
+let encode_entry ~source ~(module_ : Path.module_) ~file_name position (entry : Names.entry) :
+    Store.entry =
   {
     file = source;
     position;
@@ -81,16 +79,14 @@ let list_tests store (package : Path.package) name =
           ~package:(Path.show_package package) ~member:name ~kind:(rank kinds Test)
           ~origin:written_origin))
 
-let read_column store ~(note : Kind.lookup -> int -> string -> unit) lookup
-    (key : Resolve.Names.key) find =
+let read_column store ~(note : Kind.lookup -> int -> string -> unit) lookup (key : Names.key) find =
   let id = Ids.of_key key in
   note lookup id "";
   match find store (Store.locate_schema store key.module_.package) ~definition:id with
   | Some value -> value
-  | None ->
-      Compiler_bug.raise_bug ~stage:"Database" "%s is not declared" (Resolve.Names.show_key key)
+  | None -> Compiler_bug.raise_bug ~stage:"Database" "%s is not declared" (Names.show_key key)
 
-let make_source store ~note : Resolve.Names.source =
+let make_source store ~note : Names.source =
   let read_column lookup key find = read_column store ~note lookup key find in
   {
     read_text = (fun key -> read_column Text key Store.find_text);
@@ -102,17 +98,16 @@ let make_source store ~note : Resolve.Names.source =
   }
 
 let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_package
-    ~list_dependency_names : Resolve.Names.lookups =
+    ~list_dependency_names : Names.lookups =
   let locate (package : Path.package) = Store.locate_schema store package in
-  let look_up (lookup : Kind.lookup) (key : Resolve.Names.key) read =
+  let look_up (lookup : Kind.lookup) (key : Names.key) read =
     let id = Ids.of_key key in
     note lookup id "";
     read (locate key.module_.package) id
   in
-  let require (key : Resolve.Names.key) = function
+  let require (key : Names.key) = function
     | Some value -> value
-    | None ->
-        Compiler_bug.raise_bug ~stage:"Database" "%s is not declared" (Resolve.Names.show_key key)
+    | None -> Compiler_bug.raise_bug ~stage:"Database" "%s is not declared" (Names.show_key key)
   in
   let read_column lookup key find = read_column store ~note lookup key find in
   let read_definition key = Marshal.from_string (read_column Tree key Store.find_tree) 0 in
@@ -125,7 +120,7 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
   in
   let list_sorted schema selection =
     List.sort
-      (fun (left : Resolve.Names.declaration) (right : Resolve.Names.declaration) ->
+      (fun (left : Names.declaration) (right : Names.declaration) ->
         Resolve.Namespace.compare_key left.key right.key)
       (List.map snd (list_written schema selection))
   in
@@ -174,7 +169,7 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
         match path with
         | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ }
           ->
-            let key : Resolve.Names.key = { module_; path; ordinal = 0 } in
+            let key : Names.key = { module_; path; ordinal = 0 } in
             look_up Declaration key (fun schema id ->
                 if module_ = Well_known.intrinsic_module then None
                 else Option.map (fun _ -> key) (Store.find_declared store schema ~id))
@@ -196,7 +191,7 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
               require key (Store.find_declared store schema ~id)
             in
             {
-              Resolve.Names.key;
+              Names.key;
               kind = decode_kind kind;
               visibility = List.nth visibilities visibility;
               generic = is_generic;
@@ -215,7 +210,7 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
     read_order = (fun key -> Source.Node_order.compute (read_spans key));
     list_broken_parts =
       (fun key ->
-        Resolve.Parts.list_broken_parts ~spans:(read_spans key)
+        Names.Parts.list_broken_parts ~spans:(read_spans key)
           ~syntax_errors:(Marshal.from_string (read_column Tree key Store.find_syntax_errors) 0)
           (read_definition key));
     read_file_order =
@@ -232,7 +227,7 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
       (fun key ->
         look_up Contained key (fun schema id ->
             List.map
-              (fun ((_, declaration) : _ * Resolve.Names.declaration) -> declaration.key)
+              (fun ((_, declaration) : _ * Names.declaration) -> declaration.key)
               (list_written schema (Of_container id))));
     list_traits_declaring =
       (fun package name ->
@@ -263,7 +258,7 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
         note Impls_of_trait (Ids.of_path trait) (Path.show_package package);
         List.map snd (list_impl_entries package (Impls_of_trait (Ids.of_path trait))));
     list_law_proofs =
-      (fun package (name : Resolve.Names.law_proof_name) ->
+      (fun package (name : Names.law_proof_name) ->
         note Law_proofs
           (Ids.of_law_proofs ~package:(Path.show_package package) ~trait:(Ids.of_path name.trait)
              ~law:name.law ~type_:(Ids.of_path name.type_head))
@@ -416,8 +411,8 @@ let encode_definition ~text (declared : Resolve.Namespace.declared_definition) :
       syntax_errors = marshal item.positions.syntax_errors;
     } )
 
-let encode_synthesized ~origin ~(kind : Resolve.Names.kind) (key : Resolve.Names.key)
-    ~synthesized_from ~container : Store.definition =
+let encode_synthesized ~origin ~(kind : Names.kind) (key : Names.key) ~synthesized_from ~container :
+    Store.definition =
   let member =
     match key.path with
     | Method { name; _ } | Member_constant { name; _ } -> Some name
@@ -658,7 +653,7 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
         "")
     (Store.replace_module_law_proofs store ~package:package_name ~module_:module_id
        (List.map
-          (fun ((name : Resolve.Names.law_proof_name), key) : Store.law_proof ->
+          (fun ((name : Names.law_proof_name), key) : Store.law_proof ->
             {
               definition = Ids.of_key key;
               module_ = module_id;

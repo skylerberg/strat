@@ -70,18 +70,17 @@ let find_head_type (lookups : Names.lookups) ~(from : Path.module_) ~imports (pa
           target )
   | None -> (
       match path.modules with
-      | [] -> Names.Scope.find_bare_type lookups ~from path.last.text
+      | [] -> Scope.find_bare_type lookups ~from path.last.text
       | first :: rest -> (
           match
-            Names.Scope.lookup_module lookups
+            Scope.lookup_module lookups
               ~visible_packages:(Names.list_visible_packages lookups from.package)
               ~from ~imports first.text
               (List.map (fun (name : Syntax.name) -> name.text) rest)
           with
           | Found_module { module_; _ } -> (
               match
-                Names.Scope.lookup_in lookups ~from module_ path.last.text
-                  ~is_kind:Names.Scope.is_type_kind
+                Names.lookup_in lookups ~from module_ path.last.text ~is_kind:Names.is_type_kind
               with
               | Visible (item, path) -> Some (item, path)
               | Hidden _ | Absent -> None)
@@ -110,7 +109,7 @@ let resolve_count (lookups : Names.lookups) ~(file : Path.file) ~parameters (nam
   if List.mem name.text parameters then Parameter name.text
   else
     match lookups.find file.module_ name.text with
-    | Some { kind = Constant; _ } -> Constant (Names.Scope.make_top_path file.module_ name.text)
+    | Some { kind = Constant; _ } -> Constant (Top { module_ = file.module_; name = name.text })
     | _ -> Constant (make_unresolved_path file [ name.text ])
 
 let rec resolve_reference (lookups : Names.lookups) ~file ~imports ~spell ~parameters ~self
@@ -279,7 +278,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
     | Method_declaration _ | Definition_error _ ->
         Option.bind (find_entry item.value) (fun (entry : Names.entry) ->
             make_written index ~visibility:entry.visibility item
-              (Names.Scope.make_top_path module_ entry.name)
+              (Top { module_; name = entry.name })
               (Names.convert_named entry.kind) entry.generic)
   in
   let expanded_top_levels =
@@ -287,7 +286,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
       (fun (top_level : Syntax.top_level) ->
         match top_level.definition.value.kind with
         | Type_definition { name; _ } ->
-            let type_path = Names.Scope.make_top_path module_ name.text in
+            let type_path : Path.t = Top { module_; name = name.text } in
             let resolve_trait path =
               resolve_head lookups ~from:module_ ~imports path ~kinds:[ Trait ]
             in
@@ -382,6 +381,9 @@ type module_declarations = {
 
 let list_entries (file : Syntax.file) = list_file_entries file.definitions
 
+let extract_last_name (module_ : Path.module_) =
+  match List.rev (Path.list_module_parts module_) with last :: _ -> last | [] -> ""
+
 let declare (lookups : Names.lookups) (files : (Path.file * Syntax.file * string) list) =
   let imports =
     List.map
@@ -389,13 +391,8 @@ let declare (lookups : Names.lookups) (files : (Path.file * Syntax.file * string
         ( file,
           List.map
             (fun (item : Syntax.path Syntax.item) ->
-              let module_ = Names.resolve_used_module lookups ~from:file.module_ item.value in
-              {
-                name = Names.Scope.extract_last_name module_;
-                module_;
-                base = item.base;
-                stop = item.stop;
-              })
+              let module_ = Scope.resolve_used_module lookups ~from:file.module_ item.value in
+              { name = extract_last_name module_; module_; base = item.base; stop = item.stop })
             parsed.uses ))
       files
   in

@@ -43,8 +43,8 @@ let make_names (database : Tracker.t) (recorder : Tracker.recorder) =
     }
 
 let make_interface_with (database : Tracker.t) (recorder : Tracker.recorder) ~is_checked
-    (names : Resolve.Names.lookups) : Interface.Lookups.t =
-  let of_key view (key : Resolve.Names.key) read =
+    (names : Names.lookups) : Interface.Lookups.t =
+  let of_key view (key : Names.key) read =
     read database recorder view key.module_.package ~id:(Ids.of_key key)
   in
   let of_path view path read =
@@ -83,7 +83,7 @@ let make_interface database recorder ~is_checked =
 let make_elaboration (database : Tracker.t) (recorder : Tracker.recorder) ~is_checked :
     Interface.Lookups.elaboration =
   let names = make_names database recorder in
-  let of_key view (key : Resolve.Names.key) read =
+  let of_key view (key : Names.key) read =
     read database recorder view key.module_.package ~id:(Ids.of_key key)
   in
   let of_path view path read =
@@ -111,7 +111,7 @@ let make_elaboration (database : Tracker.t) (recorder : Tracker.recorder) ~is_ch
           key Tracker.read_value);
   }
 
-let read_of_key (database : Tracker.t) recorder view (key : Resolve.Names.key) =
+let read_of_key (database : Tracker.t) recorder view (key : Names.key) =
   Tracker.read_value database recorder view key.module_.package ~id:(Ids.of_key key)
 
 let make_source (database : Tracker.t) (recorder : Tracker.recorder) =
@@ -249,7 +249,7 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
     list_proof_group = list_group database recorder Facts.proof_group;
     may_abort = may_abort database recorder;
     list_contained = names.list_contained;
-    is_private = (fun key -> (names.read_declaration key).visibility = Resolve.Names.Private);
+    is_private = (fun key -> (names.read_declaration key).visibility = Names.Private);
   }
 
 let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
@@ -257,7 +257,7 @@ let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :
   let body_kind = Kind.rank_stage Check_body in
   let definition_kind = Kind.rank_target (Entity Definition) in
   let references = Kind.encode_markers [ References ] in
-  let list_body_targets (key : Resolve.Names.key) ~markers =
+  let list_body_targets (key : Names.key) ~markers =
     Store.list_target_definitions database.store
       ~source:(Tracker.locate_unit Check_body (Ids.of_key key))
       ~target_kind:definition_kind ~markers:(Kind.encode_markers markers)

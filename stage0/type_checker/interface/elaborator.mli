@@ -37,7 +37,6 @@ val elaborate_condition : t -> Syntax.condition -> Types.condition
 val add_condition : t -> Types.condition -> t
 
 val elaborate_header :
-  Lookups.elaboration -> Resolve.Names.key -> (Environment.header, Catalog.diagnostic list) result
+  Lookups.elaboration -> Names.key -> (Environment.header, Catalog.diagnostic list) result
 
-val elaborate_definition :
-  Lookups.elaboration -> Resolve.Names.key -> Environment.elaborated_interface
+val elaborate_definition : Lookups.elaboration -> Names.key -> Environment.elaborated_interface

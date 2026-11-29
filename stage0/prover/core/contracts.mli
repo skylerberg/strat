@@ -1,4 +1,4 @@
-val read_source_at_key : Lookups.t -> Resolve.Names.key -> State.source
+val read_source_at_key : Lookups.t -> Names.key -> State.source
 
 val find_source :
   Lookups.t -> Path.t -> (State.source * Types.substitution * Interface.form_origin) option
@@ -12,9 +12,7 @@ val list_law_proofs :
   Types.ty ->
   (string * (State.source * Types.substitution)) list
 
-val list_impl_holes :
-  Lookups.t -> Resolve.Names.key -> (Resolve.Names.key * Obligation.location) list
-
+val list_impl_holes : Lookups.t -> Names.key -> (Names.key * Obligation.location) list
 val has_impl_obligations : Lookups.t -> Path.t -> bool
 
 val list_law_holes :
@@ -23,7 +21,7 @@ val list_law_holes :
   Types.trait_reference ->
   Types.ty ->
   string ->
-  (Resolve.Names.key * Obligation.location) list
+  (Names.key * Obligation.location) list
 
 val select_precondition_clauses : State.contract -> State.clauses
 val list_clause_sets : State.contract -> State.clauses list

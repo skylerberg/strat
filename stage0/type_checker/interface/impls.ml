@@ -917,8 +917,8 @@ let resolve_evidence lookups substitution ~self_type ~trait (evidence : Types.ev
       | Some (Built_in | Accepted _) | None -> Bound)
   | (Impl _ | Derived_for_view _) as evidence -> evidence
 
-let read_scope (lookups : Lookups.t) (key : Resolve.Names.key) :
-    Environment.known_bounds Environment.scope =
+let read_scope (lookups : Lookups.t) (key : Names.key) : Environment.known_bounds Environment.scope
+    =
   let scope = lookups.read_scope key in
   match key.path with
   | Method { owner = Impl _; _ } -> (

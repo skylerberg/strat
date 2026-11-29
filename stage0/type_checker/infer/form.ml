@@ -394,7 +394,7 @@ let list_capability_impls (lookups : Lookups.t) ~list_bounds ~package (type_ : T
   | Types.Named { path; _ } ->
       List.filter_map
         (fun (trait, _) ->
-          if Resolve.Names.find_kind lookups.names trait = Some Capability then
+          if Names.find_kind lookups.names trait = Some Capability then
             match
               Interface.Impls.find_evidence lookups.interface ~list_bounds type_
                 (Types.make_trait_reference ~arguments:[] trait)
@@ -2037,7 +2037,7 @@ let build_trait form ~self ~is_broken (members : Syntax.trait_member Syntax.node
        (List.mapi
           (fun index (line : Syntax.trait_member Syntax.node) ->
             match line.kind with
-            | Law law when not (is_broken (Resolve.Parts.Member_body index)) ->
+            | Law law when not (is_broken (Names.Parts.Member_body index)) ->
                 let parameters =
                   List.filter_map
                     (fun (parameter : Syntax.parameter) : Core.parameter option ->
@@ -2089,10 +2089,10 @@ let build_law_proof form ~holds_body (written : Syntax.block) : Core.definition 
          else None);
     }
 
-let build_definition form ~(key : Resolve.Names.key) ~(definition : Syntax.definition)
+let build_definition form ~(key : Names.key) ~(definition : Syntax.definition)
     ~(elaborated : Interface.Environment.elaborated_interface) ~checks_body ~has_syntax_error :
     Core.definition =
-  let is_broken (part : Resolve.Parts.part) =
+  let is_broken (part : Names.Parts.part) =
     has_syntax_error part || (part = Body && not checks_body)
   in
   let holds_body = checks_body in

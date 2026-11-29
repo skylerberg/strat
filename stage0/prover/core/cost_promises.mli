@@ -22,7 +22,7 @@ val enter_definition : State.frame -> promise list -> body:Mir.body option -> St
 val check_promise_amounts : State.frame -> promise list -> output:Types.ty option -> unit
 
 val check_promise :
-  ?cited:Resolve.Names.key * Core.origin ->
+  ?cited:Names.key * Core.origin ->
   State.frame ->
   promise ->
   at:State.frame ->

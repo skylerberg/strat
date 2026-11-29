@@ -1,10 +1,10 @@
 module Path_table = Hashtbl.Make (Path)
 
 type t = {
-  find_key : Path.t -> Resolve.Names.key option;
-  source : Resolve.Names.source;
+  find_key : Path.t -> Names.key option;
+  source : Names.source;
   read_source : Path.file -> Source.t;
-  places : Resolve.Names.place Path_table.t;
+  places : Names.place Path_table.t;
   sources : (Path.file, Source.t) Hashtbl.t;
 }
 
@@ -34,7 +34,7 @@ let read_source positions file =
       source
 
 let locate positions definition offset =
-  let { Resolve.Names.file; base } = read_place positions definition in
+  let { Names.file; base } = read_place positions definition in
   let line, column = Source.compute_position (read_source positions file) (base + offset) in
   { file; line; column }
 

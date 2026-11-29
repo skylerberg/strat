@@ -160,7 +160,7 @@ module Conformance : sig
 end
 
 val read_signature : Lookups.t -> Path.t -> Types.signature option
-val read_scope : Lookups.t -> Resolve.Names.key -> Environment.known_bounds Environment.scope
+val read_scope : Lookups.t -> Names.key -> Environment.known_bounds Environment.scope
 
 type declaring_clause = Catalog.Capabilities.declaring_clause =
   | Own_uses

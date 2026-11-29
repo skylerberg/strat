@@ -232,7 +232,7 @@ The orchestrator runs the stages in this order. Each row is one recipe.
 | Stage | Unit | Pass | Input | Rows written |
 |---|---|---|---|---|
 | Parse | File | `Parser.parse_source` | The file's text | `entry`, parse diagnostics |
-| Declare | Module | The declaring half of `Resolve.Namespace` | The parsed files of the module; lookups of entries, modules, and dependencies | `definition`, `syntax`, `import`, `impl`, with a row for each derived impl; `roots` edges to the items that run its tests and its package's `main` |
+| Declare | Module | `Resolve.Namespace.declare`, which expands each `derives` clause with `Derive.expand` | The parsed files of the module; lookups of entries, modules, and dependencies | `definition`, `syntax`, `import`, `impl`, with a row for each derived impl; `roots` edges to the items that run its tests and its package's `main` |
 | Synthesize | Impl | The trait's methods that the impl does not write | Name lookups | A `definition` row for each method the impl inherits or derives |
 | Resolve | Definition | `Resolve.resolve`, `Resolve.make_trait_header` | The definition's tree; name lookups | A `resolved` row for each section, `trait_header` for traits, `references` edges |
 | Resolve grants | Dependency | `Interface.Grants.resolve_grant` | The capabilities the manifest grants; name lookups | `grant` |

@@ -5,4 +5,4 @@ val list_application_diagnostics :
   (Syntax.id * Types.application) list ->
   Catalog.diagnostic list
 
-val list_diagnostics : Lookups.elaboration -> Resolve.Names.key -> Catalog.diagnostic list
+val list_diagnostics : Lookups.elaboration -> Names.key -> Catalog.diagnostic list

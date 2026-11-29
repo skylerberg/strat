@@ -20,7 +20,7 @@ type t = {
   obligation : Catalog.Prover.obligation;
   instance : Catalog.Prover.instance;
   location : location;
-  cited : (Resolve.Names.key * Core.origin) option;
+  cited : (Names.key * Core.origin) option;
   query : Logic.query;
   has_untriggered_written_fact : bool;
   withheld : Path.t list;
@@ -29,6 +29,6 @@ type t = {
 
 type outcome = {
   obligations : t list;
-  holes : (Resolve.Names.key * location) list;
+  holes : (Names.key * location) list;
   evaluated_constants : Path.t list;
 }

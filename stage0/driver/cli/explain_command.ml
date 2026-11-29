@@ -29,9 +29,9 @@ let run ~position =
       let source_lookups = Database.make_source_lookups database in
       let symbol_at =
         List.find_map
-          (fun (declaration : Resolve.Names.declaration) ->
+          (fun (declaration : Names.declaration) ->
             let key = declaration.key in
-            let ({ base; _ } : Resolve.Names.place) = source_lookups.read_place key in
+            let ({ base; _ } : Names.place) = source_lookups.read_place key in
             let text = source_lookups.read_text key in
             if
               (not (Source.Node_order.is_synthetic (names.read_order key)))

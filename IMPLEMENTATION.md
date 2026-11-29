@@ -854,14 +854,14 @@ unchecked.
 
 ### Module names
 
-Code names each module by its path, such as `Resolve.Names` or
+Code names each module by its path, such as `Resolve.Namespace` or
 `Emit_c.Ir_builder`, so a reader finds a definition without searching for the
 module a short name stands for. Code has no `open`: a name from another
 module is qualified, as in `Encoding.find_visible_type`, and no `open` can
 shadow a name in scope. Code has no module alias either. Many modules share a name,
-such as the scanner's `Names` and `Resolve.Names`, so an alias's short name
+such as `Interface.Lookups` and `Infer.Lookups`, so an alias's short name
 does not say which module it is. A library's main module exposes a
-submodule with `module Names = Names`; that line is the library's
+submodule with `module Namespace = Namespace`; that line is the library's
 interface, not an alias.
 
 An expression may open a module for its infix operators: `Logic`, or

@@ -46,7 +46,7 @@ let draw_random (bits, signed) =
 
 type candidate = {
   path : Path.t;
-  key : Resolve.Names.key;
+  key : Names.key;
   signature : Types.signature;
   result : Types.ty;
   admits : string list;
@@ -58,7 +58,7 @@ let list_runnable database =
   let interface = Database.make_interface_lookups database in
   let names = Database.make_name_lookups database in
   List.filter_map
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       let key = declaration.key in
       match
         ( Interface.Definition.find_declared_signature interface key.path,
@@ -105,7 +105,7 @@ let list_runnable database =
       | _ -> None)
     (names.list_declarations example)
 
-let is_proven (source : Resolve.Names.source) key states =
+let is_proven (source : Names.source) key states =
   let base = (source.read_place key).base and text = source.read_text key in
   List.for_all
     (fun (state : Database.proof_state) ->

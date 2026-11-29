@@ -25,7 +25,7 @@ let locate_expression text written occurrence =
   let offset = Support.locate_occurrence ~sub:written ~occurrence text in
   let actual =
     List.find_map
-      (fun (declaration : Resolve.Names.declaration) ->
+      (fun (declaration : Names.declaration) ->
         let key = declaration.key in
         match
           ( (Support.make_names packages).read_definition key,
@@ -1187,7 +1187,7 @@ let () =
         | reported ->
             Harness.fail "%s: %s" module_ (String.concat "; " (Support.list_codes reported)));
         List.concat_map
-          (fun (declaration : Resolve.Names.declaration) ->
+          (fun (declaration : Names.declaration) ->
             match declaration.key.path with
             | (Top { name; _ } | Method { name; _ }) when name = definition_name ->
                 List.filter_map
@@ -1962,7 +1962,7 @@ let () =
       let packages = Support.setup [ ("app.main", Fixtures.Infer.compound_assignment_operands) ] in
       let assigning =
         List.find
-          (fun (declaration : Resolve.Names.declaration) ->
+          (fun (declaration : Names.declaration) ->
             Path.equal declaration.key.path (Support.make_top_path "app.main" "f"))
           (Support.list_declarations packages (Support.parse_module "app.main"))
       in

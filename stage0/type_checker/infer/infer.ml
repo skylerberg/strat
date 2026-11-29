@@ -26,9 +26,9 @@ type checked = Body.checked = {
   capability_uses : Types.capability_set;
 }
 
-let check lookups (key : Resolve.Names.key) ~checks_body =
+let check lookups (key : Names.key) ~checks_body =
   Compiler_bug.run_while_doing ~stage:"Infer"
-    (fun () -> Resolve.Names.show_key key)
+    (fun () -> Names.show_key key)
     (fun () ->
       try
         Result.bind (Body.check lookups key ~checks_body) (fun (checked : checked) ->
@@ -38,8 +38,7 @@ let check lookups (key : Resolve.Names.key) ~checks_body =
       with Interface.Properties.Recursion_limit diagnostic -> Error [ Catalog.Typing diagnostic ])
 
 let check_contract (lookups : Lookups.t) key =
-  check lookups key
-    ~checks_body:(Resolve.Names.is_constant (lookups.names.read_declaration key).kind)
+  check lookups key ~checks_body:(Names.is_constant (lookups.names.read_declaration key).kind)
 
 let check_body (lookups : Lookups.t) key =
   ignore (lookups.read_contract key);

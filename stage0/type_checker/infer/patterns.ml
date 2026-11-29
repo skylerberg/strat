@@ -534,7 +534,7 @@ let check_definition context (definition : Core.definition) =
     }
     definition
 
-let check (lookups : Lookups.t) (key : Resolve.Names.key) (form : Core.t) =
+let check (lookups : Lookups.t) (key : Names.key) (form : Core.t) =
   let context = { lookups; module_ = key.module_; diagnostics = [] } in
   check_definition context form.definition;
   List.rev context.diagnostics

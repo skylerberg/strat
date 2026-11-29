@@ -132,12 +132,12 @@ text.
   depend on the `diagnostic` library. The prover reads diagnostic codes
   to distinguish panic obligations from other obligations; it cannot
   build a rendered diagnostic.
-- The passes' lookups, `Resolve.Names.lookups`, offer no spans, no text,
+- The passes' lookups, `Names.lookups`, offer no spans, no text,
   and no offset of a definition in its file. A pass sees the order and
   nesting of nodes, `Source.Node_order`, the parts that hold a syntax
   error, and a definition's file and index in it. The renderer, the
   driver's commands, and code generation read spans and text through
-  `Resolve.Names.source`.
+  `Names.source`.
 - Two readers of source text remain, for text in the compiled program,
   not in a diagnostic: code generation, which writes a site's position
   and an assertion's text into a panic, and the derived `Deserialize`,

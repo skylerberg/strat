@@ -9,9 +9,9 @@ let list_unfinished snapshot database packages =
     (fun file ->
       let source = Command_packages.read_source snapshot database file in
       List.concat_map
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           let key = declaration.key in
-          let ({ base; _ } : Resolve.Names.place) = source_lookups.read_place key in
+          let ({ base; _ } : Names.place) = source_lookups.read_place key in
           List.map
             (fun ({ keyword; span; _ } : Inspect.unfinished) ->
               let line, column =

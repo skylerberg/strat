@@ -1,7 +1,6 @@
-module Names = Names
 module Namespace = Namespace
-module Parts = Parts
 module Prelude = Prelude
+module Scope = Scope
 
 type specification_function = Walk.specification_function =
   | Log
@@ -198,7 +197,7 @@ let list_file_diagnostics ~module_ ~dependencies ~used imports =
          let is_package_visible =
            Names.is_package_visible ~from:module_ ~dependencies import.module_.package
          in
-         if Names.Scope.is_restricted_module ~from:module_ import.module_ then
+         if Scope.is_restricted_module ~from:module_ import.module_ then
            report (Intrinsic_module { item = span })
          else if not (is_package_visible && module_exists) then
            report
@@ -210,9 +209,7 @@ let list_file_diagnostics ~module_ ~dependencies ~used imports =
                 })
          else if List.mem last seen then report (Imported_twice { item = span; last })
          else if
-           match local_entry with
-           | Some entry -> Names.Scope.is_value_kind entry.kind
-           | None -> false
+           match local_entry with Some entry -> Names.is_value_kind entry.kind | None -> false
          then report (Definition_named_like { item = span; last; module_ })
          else
            begin match used with

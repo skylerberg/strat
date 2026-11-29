@@ -83,7 +83,7 @@ type section_names = {
 type state = {
   lookups : Names.lookups;
   key : Names.key;
-  broken_parts : Parts.part list;
+  broken_parts : Names.Parts.part list;
   imports : (string * Path.module_) list Lazy.t;
   visible_packages : Path.package list Lazy.t;
   interface : section_names;
@@ -146,14 +146,19 @@ let report_unknown state (name : Syntax.name) ~expected =
 
 let find_module_item state text = state.lookups.find state.key.module_ text
 
+let is_package_root state text =
+  List.exists
+    (fun package -> List.hd (Path.list_package_parts package) = text)
+    (Lazy.force state.visible_packages)
+
 let note_import_use state text =
   let names = lookup_current_names state in
   if List.mem_assoc text (Lazy.force state.imports) && not (List.mem text names.used_imports) then
     names.used_imports <- text :: names.used_imports
 
 let find_in_module state module_ (name : Syntax.name) ~types =
-  let is_kind = if types then Names.Scope.is_type_kind else Names.Scope.is_value_kind in
-  match Names.Scope.lookup_in state.lookups ~from:state.key.module_ module_ name.text ~is_kind with
+  let is_kind = if types then Names.is_type_kind else Names.is_value_kind in
+  match Names.lookup_in state.lookups ~from:state.key.module_ module_ name.text ~is_kind with
   | Visible (item, path) ->
       set_target state name (Definition (item.kind, path));
       Some (path, item)
@@ -169,7 +174,7 @@ let report_unresolved_path_start state (first : Syntax.name) ~written ~may_start
   let name = Source.Written first.id in
   let module_ = state.key.module_ in
   function
-  | Names.Scope.Found_module _ ->
+  | Scope.Found_module _ ->
       Compiler_bug.raise_bug ~stage:"Resolve" "`%s` starts a path to a module and is reported"
         first.text
   | Restricted_module -> add_diagnostic state (Intrinsic_import { name })
@@ -187,7 +192,7 @@ let resolve_path state (first : Syntax.name) (rest : Syntax.name list) ~module_l
     ~may_start_with_value =
   note_import_use state first.text;
   let lookup length =
-    Names.Scope.lookup_module state.lookups
+    Scope.lookup_module state.lookups
       ~visible_packages:(Lazy.force state.visible_packages)
       ~from:state.key.module_ ~imports:(Lazy.force state.imports) first.text
       (List.map (fun (name : Syntax.name) -> name.text) (List.take length rest))
@@ -264,7 +269,7 @@ let resolve_type_name state scope ?(variants = false) (path : Syntax.path) =
           match String_map.find_opt text scope.types with
           | Some parameter -> set_target state path.last parameter
           | None -> (
-              match Names.Scope.find_bare_type state.lookups ~from:state.key.module_ text with
+              match Scope.find_bare_type state.lookups ~from:state.key.module_ text with
               | Some (item, found) -> set_target state path.last (Definition (item.kind, found))
               | None -> (
                   match if variants then Prelude.find_variant text else None with
@@ -438,7 +443,7 @@ and resolve_local_value state scope (name : Syntax.name) =
                (add_diagnostic state (Loop_element { name = Written name.id; written = text })))
       | (Some (Meaning_unless_defined _) | None) as word -> (
           match (find_module_item state text, word) with
-          | Some item, _ when Names.Scope.is_value_kind item.kind ->
+          | Some item, _ when Names.is_value_kind item.kind ->
               set_target state name
                 (Definition (item.kind, Top { module_ = state.key.module_; name = text }))
           | _, Some (Meaning_unless_defined target) -> set_target state name target
@@ -467,10 +472,8 @@ and classify_path_head state scope text =
   else if List.mem_assoc text (Lazy.force state.imports) then `Module
   else
     match find_module_item state text with
-    | Some item when Names.Scope.is_value_kind item.kind ->
-        if List.mem text (Names.list_package_roots (Lazy.force state.visible_packages)) then
-          `Ambiguous
-        else `Value
+    | Some item when Names.is_value_kind item.kind ->
+        if is_package_root state text then `Ambiguous else `Value
     | Some _ | None -> `Module
 
 and resolve_member_chain state scope (value : Syntax.expression) =
@@ -882,7 +885,7 @@ let find_shadowed_type state scope text : Catalog.Resolve.binding option =
   if String_map.mem text scope.types then Some Generic_parameter_here
   else
     match find_module_item state text with
-    | Some item when Names.Scope.is_type_kind item.kind ->
+    | Some item when Names.is_type_kind item.kind ->
         Some (Module_definition (Names.convert_named item.kind))
     | _ -> if List.mem text Prelude.names then Some Prelude_name else None
 

@@ -339,7 +339,7 @@ let make_render_lookups (database : t) placed_by_key : Renderer.lookups =
             | Some placed -> decode_placed placed
             | None ->
                 Compiler_bug.raise_bug ~stage:"Database" "%s has no place in a file"
-                  (Resolve.Names.show_key key)));
+                  (Names.show_key key)));
     read_file_text =
       (fun file ->
         match Hashtbl.find_opt texts file with
@@ -457,7 +457,7 @@ let make_interface_lookups database =
 
 let make_proof_lookups database = Lookups.make_proof database Tracker.untracked
 
-let find_value database view (key : Resolve.Names.key) =
+let find_value database view (key : Names.key) =
   match Tracker.find database Tracker.untracked view key.module_.package ~id:(Ids.of_key key) with
   | Some (Tracker.Value value) -> Some value
   | Some (Failed | Blocked) | None -> None
@@ -476,7 +476,7 @@ let read_parsed database (file : Path.file) = fst (Parser.parse_source (read_sou
 
 let find_main database package =
   List.find_map
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       if
         Path.is_entry_point declaration.key.path
         && declaration.kind = Function && declaration.key.ordinal = 0
@@ -539,7 +539,7 @@ let has_errors (database : t) package =
 type proof_scope = In_packages of Path.package list | In_files of Path.file list
 type proofs = { database : t; scope : proof_scope }
 
-let find_proof (database : t) (key : Resolve.Names.key) =
+let find_proof (database : t) (key : Names.key) =
   Tracker.find database Tracker.untracked Facts.proof.whole key.module_.package ~id:(Ids.of_key key)
 
 let list_proof_packages proofs =
@@ -569,14 +569,14 @@ let prove ?on_bug (database : t) scope =
       Compiler_bug.raise_bug ~stage:"Database"
         "the proof of %s is blocked, and no code of its package or of a package it depends on has \
          a diagnostic"
-        (Resolve.Names.show_key (Declarations.decode_key key))
+        (Names.show_key (Declarations.decode_key key))
   | Some _ | None -> ());
   proofs
 
 let list_proof_keys proofs =
   let names = make_name_lookups proofs.database in
   List.map
-    (fun (declaration : Resolve.Names.declaration) -> declaration.key)
+    (fun (declaration : Names.declaration) -> declaration.key)
     (match proofs.scope with
     | In_packages packages -> List.concat_map names.list_package_declarations packages
     | In_files files -> List.concat_map names.list_declarations_in files)
@@ -691,18 +691,18 @@ let list_holes proofs ~reached =
   let database = proofs.database in
   let proven_by_path = Hashtbl.create 64 and proven_by_id = Hashtbl.create 64 in
   List.iter
-    (fun (key : Resolve.Names.key) ->
+    (fun (key : Names.key) ->
       Hashtbl.replace proven_by_path (Ids.of_path key.path) key;
       Hashtbl.replace proven_by_id (Ids.of_key key) key)
     (list_proof_keys proofs);
   let contract_kind = Kind.rank_target (Fact Contract_mir)
   and definition_kind = Kind.rank_target (Entity Definition) in
-  let list_next (key : Resolve.Names.key) =
+  let list_next (key : Names.key) =
     List.filter_map
       (fun (target : Store.endpoint) ->
         if target.kind = contract_kind then
           Option.map
-            (fun (contract : Resolve.Names.key) -> Ids.of_path contract.path)
+            (fun (contract : Names.key) -> Ids.of_path contract.path)
             (Hashtbl.find_opt proven_by_id target.id)
         else None)
       (list_unit_targets database Prove (Ids.of_key key))
@@ -736,7 +736,7 @@ let list_holes proofs ~reached =
   let visited = Hashtbl.create 64 and pending = Queue.create () in
   let visit way path =
     match Hashtbl.find_opt proven_by_path path with
-    | Some (key : Resolve.Names.key) when not (Hashtbl.mem visited path) ->
+    | Some (key : Names.key) when not (Hashtbl.mem visited path) ->
         Hashtbl.replace visited path ();
         Queue.add (key, way @ [ key.path ]) pending
     | Some _ | None -> ()
@@ -1164,7 +1164,7 @@ module For_testing = struct
                 (fun (checked : Infer.checked) -> checked.form)
                 (read_checked_body database key)))
 
-  let read_ownership (database : t) (key : Resolve.Names.key) =
+  let read_ownership (database : t) (key : Names.key) =
     Tracker.read database Tracker.untracked Facts.ownership.whole key.module_.package
       ~id:(Ids.of_key key)
 
@@ -1199,7 +1199,7 @@ module For_testing = struct
     List.sort
       (fun (left, _) (right, _) -> compare (left.span, left.code) (right.span, right.code))
       (List.concat_map
-         (fun (key : Resolve.Names.key) ->
+         (fun (key : Names.key) ->
            match find_proof database key with
            | Some (Value proof) ->
                List.map
@@ -1224,7 +1224,7 @@ module For_testing = struct
 
   let find_proof proofs key = find_proof proofs.database key
 
-  let block_proof (database : t) (key : Resolve.Names.key) =
+  let block_proof (database : t) (key : Names.key) =
     ignore (Tracker.write database Facts.proof ~id:(Ids.of_key key) (Some Blocked))
 
   let lower_roots ?on_bug (database : t) = drain_live_items database ?on_bug None

@@ -25,4 +25,4 @@ let read_final_result (frame : State.frame) =
   | Some final -> final
   | None ->
       Facts.raise_bug "`%s` reads `final(result)` where no lend has ended"
-        (Resolve.Names.show_key frame.source.key)
+        (Names.show_key frame.source.key)

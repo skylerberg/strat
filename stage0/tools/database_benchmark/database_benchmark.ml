@@ -204,7 +204,7 @@ let list_tests snapshot database =
   List.concat_map
     (fun package ->
       List.filter_map
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           match declaration.key.path with
           | Test _ when declaration.key.ordinal = 0 -> Some declaration.key.path
           | _ -> None)

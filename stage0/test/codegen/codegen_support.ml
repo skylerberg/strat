@@ -248,7 +248,7 @@ let load ?roots ?profile text =
 
 let list_tests_in database (module_ : Path.module_) =
   List.filter_map
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       match declaration.key.path with Test _ -> Some declaration.key.path | _ -> None)
     ((Database.make_name_lookups database).list_declarations module_)
 

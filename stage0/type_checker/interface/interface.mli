@@ -43,10 +43,9 @@ module Elaborator : sig
   val list_cost_operands : t -> Syntax.expression -> cost_operand list
 
   val elaborate_header :
-    Lookups.elaboration -> Resolve.Names.key -> (Environment.header, Catalog.diagnostic list) result
+    Lookups.elaboration -> Names.key -> (Environment.header, Catalog.diagnostic list) result
 
-  val elaborate_definition :
-    Lookups.elaboration -> Resolve.Names.key -> Environment.elaborated_interface
+  val elaborate_definition : Lookups.elaboration -> Names.key -> Environment.elaborated_interface
 end
 
 module Constants = Constants
@@ -100,6 +99,6 @@ with module Conformance := Impls.Conformance
 module Grants = Grants
 module Check = Check
 
-type form_origin = Written of Resolve.Names.key | Inherited of Resolve.Names.key
+type form_origin = Written of Names.key | Inherited of Names.key
 
 val find_form_origin : Lookups.t -> Path.t -> (form_origin * Types.substitution) option

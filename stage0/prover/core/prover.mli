@@ -10,7 +10,7 @@ type proof =
     }
   | Not_proven_here
 
-val prove : Lookups.t -> Resolve.Names.key -> proof
+val prove : Lookups.t -> Names.key -> proof
 val list_evaluations : proof -> Obligation.evaluation list
 
 type state = {

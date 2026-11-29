@@ -66,8 +66,8 @@ let cut text spans =
   |> List.filter (( <> ) "")
   |> String.concat "\n"
 
-let render_signature (names : Resolve.Names.lookups) (source_lookups : Resolve.Names.source) ~body
-    ~opaque (key : Resolve.Names.key) =
+let render_signature (names : Names.lookups) (source_lookups : Names.source) ~body ~opaque
+    (key : Names.key) =
   let text = source_lookups.read_text key in
   if body then String.trim text
   else
@@ -87,7 +87,7 @@ let render_signature (names : Resolve.Names.lookups) (source_lookups : Resolve.N
     let representation = if opaque then list_representation text spans definition else [] in
     cut text (list_bodies spans definition @ representation @ contained)
 
-let show_kind : Resolve.Names.kind -> string = function
+let show_kind : Names.kind -> string = function
   | Function -> "function"
   | Type -> "type"
   | Trait -> "trait"
@@ -100,7 +100,7 @@ let show_kind : Resolve.Names.kind -> string = function
   | Test -> "test"
   | Law_proof -> "law proof"
 
-let find_signature (names : Resolve.Names.lookups) source_lookups path =
+let find_signature (names : Names.lookups) source_lookups path =
   Option.map (render_signature names source_lookups ~body:false ~opaque:false) (names.find_key path)
 
 let label_signature label signature =

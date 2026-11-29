@@ -31,14 +31,10 @@ type checked = Body.checked = {
 }
 
 val check_contract :
-  Lookups.t ->
-  Resolve.Names.key ->
-  (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
+  Lookups.t -> Names.key -> (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
 
 val check_body :
-  Lookups.t ->
-  Resolve.Names.key ->
-  (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
+  Lookups.t -> Names.key -> (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
 
 module For_testing : sig
   val is_written_expression : Syntax.expression -> Core.kind -> bool
