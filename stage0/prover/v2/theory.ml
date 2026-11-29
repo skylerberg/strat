@@ -5,6 +5,8 @@ type axiom_key =
   | Constant_value of Logic.symbol
   | Rank_axioms of Types.ty
   | Trait_laws of Types.trait_reference * Types.ty
+  | Sequence_axioms of Types.ty
+  | Model_axioms of Types.ty
 
 module Axiom_table = Hashtbl.Make (Structural_key.Make (struct
   type t = axiom_key
@@ -14,18 +16,18 @@ type t = {
   env : Env.t;
   symbols : Symbols.t;
   eval_formula : formula_evaluator;
-  mutable axioms : Logic.term list;
+  axioms : Logic.term list ref;
   emitted : unit Axiom_table.t;
   defined_terms : Logic.term Tables.Term_table.t;
   specified_terms : unit Tables.Term_table.t;
   withheld : Path.t Tables.Symbol_table.t;
   written_quantifiers : unit Tables.Term_table.t;
-  mutable holes : (Resolve.Names.key * Obligation.location) list;
-  mutable evaluated_constants : Path.t list;
+  holes : (Resolve.Names.key * Obligation.location) list ref;
+  evaluated_constants : Path.t list ref;
   has_predicate_cache : bool Tables.Type_table.t;
-  mutable powers : (Logic.term * Logic.term) list;
-  mutable logs : (Logic.term * bool) list;
-  mutable validating : Types.ty list;
+  powers : (Logic.term * Logic.term) list ref;
+  logs : (Logic.term * bool) list ref;
+  validating : Types.ty list ref;
 }
 
 and formula_evaluator =
@@ -44,23 +46,24 @@ let create env ~eval_formula =
     env;
     symbols = Symbols.create ();
     eval_formula;
-    axioms = [];
+    axioms = ref [];
     emitted = Axiom_table.create 64;
     defined_terms = Tables.Term_table.create 16;
     specified_terms = Tables.Term_table.create 16;
     withheld = Tables.Symbol_table.create 4;
     written_quantifiers = Tables.Term_table.create 4;
-    holes = [];
-    evaluated_constants = [];
+    holes = ref [];
+    evaluated_constants = ref [];
     has_predicate_cache = Tables.Type_table.create 16;
-    powers = [];
-    logs = [];
-    validating = [];
+    powers = ref [];
+    logs = ref [];
+    validating = ref [];
   }
 
+let with_available theory available = { theory with env = { theory.env with available } }
 let env theory = theory.env
 let symbols theory = theory.symbols
-let list_axioms theory = List.rev theory.axioms
+let list_axioms theory = List.rev !(theory.axioms)
 let is_written_quantifier theory term = Tables.Term_table.mem theory.written_quantifiers term
 
 let note_written_quantifier theory term =
@@ -70,18 +73,18 @@ let note_withheld theory symbol callee = Tables.Symbol_table.replace theory.with
 let find_withheld theory symbol = Tables.Symbol_table.find_opt theory.withheld symbol
 
 let add_hole theory hole =
-  if not (List.mem hole theory.holes) then theory.holes <- hole :: theory.holes
+  if not (List.mem hole !(theory.holes)) then theory.holes := hole :: !(theory.holes)
 
-let list_holes theory = List.rev theory.holes
+let list_holes theory = List.rev !(theory.holes)
 
 let add_evaluated_constant theory path =
-  if not (List.exists (Path.equal path) theory.evaluated_constants) then
-    theory.evaluated_constants <- path :: theory.evaluated_constants
+  if not (List.exists (Path.equal path) !(theory.evaluated_constants)) then
+    theory.evaluated_constants := path :: !(theory.evaluated_constants)
 
-let list_evaluated_constants theory = List.rev theory.evaluated_constants
+let list_evaluated_constants theory = List.rev !(theory.evaluated_constants)
 
 let add_axiom theory term =
-  match term with Logic.Boolean true -> () | fact -> theory.axioms <- fact :: theory.axioms
+  match term with Logic.Boolean true -> () | fact -> theory.axioms := fact :: !(theory.axioms)
 
 let define_term theory subject value =
   let theorem = Logic.equal subject value in
@@ -115,19 +118,30 @@ let rec has_invariants_in theory ~seen (ty : Types.ty) =
     in
     has_own
     ||
-    match Encoding.find_constructors theory.env ty with
-    | Some shape ->
-        List.exists
-          (fun (_, fields) ->
-            List.exists (fun (_, field_type) -> has_invariants_in theory ~seen field_type) fields)
-          shape
+    match Encoding.find_array_shape ty with
+    | Some (element, _) -> has_invariants_in theory ~seen element
     | None -> (
-        match ty with
-        | Types.Named _ when Types.find_builtin ty = None -> (
-            match Encoding.find_type_interface theory.env ty with
-            | Some (interface, _) when interface.opaque -> true
-            | Some _ | None -> false)
-        | _ -> false)
+        match Encoding.find_storage_element ty with
+        | Some element -> has_invariants_in theory ~seen element
+        | None -> (
+            match Encoding.find_sequence_type_element ty with
+            | Some element -> has_invariants_in theory ~seen element
+            | None -> (
+                match Encoding.find_constructors theory.env ty with
+                | Some shape ->
+                    List.exists
+                      (fun (_, fields) ->
+                        List.exists
+                          (fun (_, field_type) -> has_invariants_in theory ~seen field_type)
+                          fields)
+                      shape
+                | None -> (
+                    match ty with
+                    | Types.Named _ when Types.find_builtin ty = None -> (
+                        match Encoding.find_type_interface theory.env ty with
+                        | Some (interface, _) when interface.opaque -> true
+                        | Some _ | None -> false)
+                    | _ -> false))))
 
 let has_invariants theory (ty : Types.ty) =
   let ty = Types.erase_views ty in
@@ -143,15 +157,25 @@ let rec has_deep_validity theory ~seen (ty : Types.ty) =
   if Encoding.find_bounds ty <> None || has_invariants theory ty then true
   else if List.exists (Types.equal ty) seen then false
   else
-    match Encoding.find_constructors theory.env ty with
-    | Some shape ->
-        List.exists
-          (fun (_, fields) ->
-            List.exists
-              (fun (_, field_type) -> has_deep_validity theory ~seen:(ty :: seen) field_type)
-              fields)
-          shape
-    | None -> false
+    match Encoding.find_array_shape ty with
+    | Some (element, _) -> has_deep_validity theory ~seen:(ty :: seen) element
+    | None -> (
+        match Encoding.find_storage_element ty with
+        | Some element -> has_deep_validity theory ~seen:(ty :: seen) element
+        | None -> (
+            match Encoding.find_sequence_type_element ty with
+            | Some element -> has_deep_validity theory ~seen:(ty :: seen) element
+            | None -> (
+                match Encoding.find_constructors theory.env ty with
+                | Some shape ->
+                    List.exists
+                      (fun (_, fields) ->
+                        List.exists
+                          (fun (_, field_type) ->
+                            has_deep_validity theory ~seen:(ty :: seen) field_type)
+                          fields)
+                      shape
+                | None -> false)))
 
 let find_module (env : Env.t) path =
   Option.map
@@ -185,10 +209,10 @@ let rec ensure_validity_predicate theory (ty : Types.ty) =
       let value_term = Logic.Symbol value_symbol in
       let sort = Encoding.sort_of ty in
       let applied = Logic.Apply (symbol, [ value_term ]) in
-      let saved_validating = theory.validating in
-      theory.validating <- ty :: saved_validating;
+      let saved_validating = !(theory.validating) in
+      theory.validating := ty :: saved_validating;
       Fun.protect
-        ~finally:(fun () -> theory.validating <- saved_validating)
+        ~finally:(fun () -> theory.validating := saved_validating)
         (fun () ->
           let body, extra_assumes =
             compute_validity_body theory ~includes_invariants:true ~includes_ranges:true ~deep:true
@@ -329,11 +353,11 @@ and make_validity_in theory ~includes_invariants ~includes_ranges ~deep ~binders
     ((if includes_ranges then Encoding.make_in_range ty term else Logic.Boolean true), [])
   else if
     includes_invariants && includes_ranges && deep
-    && (List.exists (Types.equal ty) theory.validating
+    && (List.exists (Types.equal ty) !(theory.validating)
        || match Encoding.find_constructors theory.env ty with Some _ -> true | None -> false)
   then
     let symbol =
-      if List.exists (Types.equal ty) theory.validating then Logic.Symbol.Valid ty
+      if List.exists (Types.equal ty) !(theory.validating) then Logic.Symbol.Valid ty
       else ensure_validity_predicate theory ty
     in
     (Logic.Apply (symbol, [ term ]), [])
@@ -550,6 +574,121 @@ let rec make_equality theory (ty : Types.ty) left right =
         | _ -> ());
         equal
 
+let make_sequence_length_symbol element =
+  Logic.Symbol.Function
+    {
+      callee = Well_known.make_method_path Sequence_length;
+      type_arguments = [ Types.Type element ];
+    }
+
+let make_sequence_at_symbol element =
+  Logic.Symbol.Function
+    { callee = Well_known.make_method_path Index_at; type_arguments = [ Types.Type element ] }
+
+let ensure_sequence_axioms theory (element : Types.ty) =
+  let element = Types.erase_views element in
+  emit_once theory (Sequence_axioms element) (fun () ->
+      let seq_ty = Encoding.make_sequence_type element in
+      let seq_sort = Encoding.sort_of seq_ty in
+      let seq_var = Symbols.make_variable "seq.value" in
+      let seq = Logic.Symbol seq_var in
+      let idx_var = Symbols.make_variable "seq.index" in
+      let idx = Logic.Symbol idx_var in
+      let start_var = Symbols.make_variable "seq.start" in
+      let start = Logic.Symbol start_var in
+      let stop_var = Symbols.make_variable "seq.stop" in
+      let stop = Logic.Symbol stop_var in
+      let len_sym = make_sequence_length_symbol element in
+      let at_sym = make_sequence_at_symbol element in
+      let range_sym = Logic.Symbol.Sequence_range element in
+      let len s = Logic.Apply (len_sym, [ s ]) in
+      let at s i = Logic.Apply (at_sym, [ s; i ]) in
+      let range s a b = Logic.Apply (range_sym, [ s; a; b ]) in
+      add_axiom theory
+        (Logic.forall
+           ~trigger:[ len seq ]
+           ([ (seq_var, seq_sort) ], Logic.less_equal (Logic.int 0) (len seq)));
+      (if has_deep_validity theory ~seen:[] element then
+         let elem_valid = make_validity theory element (at seq idx) in
+         match elem_valid with
+         | Logic.Boolean true -> ()
+         | _ ->
+             add_axiom theory
+               (Logic.forall
+                  ~trigger:[ at seq idx ]
+                  ( [ (seq_var, seq_sort); (idx_var, Logic.Int) ],
+                    Logic.(less_equal (int 0) idx &&& less idx (len seq) ==> elem_valid) )));
+      let sliced = range seq start stop in
+      let valid_slice =
+        Logic.(less_equal (int 0) start &&& less_equal start stop &&& less_equal stop (len seq))
+      in
+      add_axiom theory
+        (Logic.forall
+           ~trigger:[ len sliced ]
+           ( [ (seq_var, seq_sort); (start_var, Logic.Int); (stop_var, Logic.Int) ],
+             Logic.(valid_slice ==> equal (len sliced) (subtract stop start)) ));
+      add_axiom theory
+        (Logic.forall
+           ~trigger:[ at sliced idx ]
+           ( [
+               (seq_var, seq_sort);
+               (start_var, Logic.Int);
+               (stop_var, Logic.Int);
+               (idx_var, Logic.Int);
+             ],
+             Logic.(
+               valid_slice
+               &&& less_equal (int 0) idx
+               &&& less idx (subtract stop start)
+               ==> equal (at sliced idx) (at seq (add start idx))) )))
+
+let ensure_model_axioms theory (ty : Types.ty) =
+  let ty = Types.erase_views ty in
+  emit_once theory (Model_axioms ty) (fun () ->
+      let value_var = Symbols.make_variable "model.value" in
+      let value = Logic.Symbol value_var in
+      let sort = Encoding.sort_of ty in
+      let model = Logic.Apply (Logic.Symbol.Model ty, [ value ]) in
+      match Encoding.find_array_shape ty with
+      | Some (element, count_opt) ->
+          ensure_sequence_axioms theory element;
+          let len = Logic.Apply (make_sequence_length_symbol element, [ model ]) in
+          Option.iter
+            (fun count ->
+              add_axiom theory
+                (Logic.forall ~trigger:[ model ] ([ (value_var, sort) ], Logic.equal len count)))
+            count_opt
+      | None -> (
+          match Encoding.find_storage_element ty with
+          | Some element ->
+              ensure_sequence_axioms theory element;
+              let len = Logic.Apply (make_sequence_length_symbol element, [ model ]) in
+              let cap = Logic.Apply (Logic.Symbol.Capacity ty, [ value ]) in
+              add_axiom theory
+                (Logic.forall ~trigger:[ model ]
+                   ([ (value_var, sort) ], Logic.(less_equal (int 0) len &&& less_equal len cap)));
+              add_axiom theory
+                (Logic.forall ~trigger:[ cap ]
+                   ([ (value_var, sort) ], Logic.(less_equal (int 0) cap &&& less_equal len cap)))
+          | None ->
+              if Types.is_well_known String ty then
+                ensure_sequence_axioms theory (Types.make_builtin UInt8)))
+
+let make_sequence_extensionality theory (element : Types.ty) left right =
+  ensure_sequence_axioms theory element;
+  let len_sym = make_sequence_length_symbol element in
+  let at_sym = make_sequence_at_symbol element in
+  let witness_sym = Symbols.fresh theory.symbols "seq.diff" Logic.Int in
+  let witness = Logic.Symbol witness_sym in
+  let len_left = Logic.Apply (len_sym, [ left ]) in
+  let len_right = Logic.Apply (len_sym, [ right ]) in
+  Logic.(
+    equal len_left len_right
+    &&& (less_equal (int 0) witness
+        &&& less witness len_left
+        ==> equal (Apply (at_sym, [ left; witness ])) (Apply (at_sym, [ right; witness ])))
+    ==> equal left right)
+
 let rec ensure_rank_axioms theory (ty : Types.ty) =
   let ty = Types.erase_views ty in
   emit_once theory (Rank_axioms ty) (fun () ->
@@ -620,12 +759,12 @@ let make_power_order base left right =
 
 let make_power theory base exponent =
   let add exponent =
-    if not (List.mem (base, exponent) theory.powers) then begin
+    if not (List.mem (base, exponent) !(theory.powers)) then begin
       List.iter
         (fun (other_base, other) ->
           if other_base = base then add_axiom theory (make_power_order base exponent other))
-        theory.powers;
-      theory.powers <- (base, exponent) :: theory.powers;
+        !(theory.powers);
+      theory.powers := (base, exponent) :: !(theory.powers);
       let facts, step = make_power_facts base exponent in
       List.iter (add_axiom theory) facts;
       Some step
@@ -670,15 +809,15 @@ let make_log_order left right =
 
 let make_log theory log_argument =
   let rec add log_argument ~halving =
-    match List.assoc_opt log_argument theory.logs with
+    match List.assoc_opt log_argument !(theory.logs) with
     | Some true -> ()
     | Some false when not halving -> ()
     | seen ->
         if seen = None then
           List.iter
             (fun (other, _) -> add_axiom theory (make_log_order log_argument other))
-            theory.logs;
-        theory.logs <- (log_argument, halving) :: List.remove_assoc log_argument theory.logs;
+            !(theory.logs);
+        theory.logs := (log_argument, halving) :: List.remove_assoc log_argument !(theory.logs);
         let facts, half = make_log_facts log_argument ~halving in
         List.iter (add_axiom theory) facts;
         Option.iter (fun half -> add half ~halving:false) half

@@ -1,4 +1,31 @@
-type t = {
+type access_region = Single of Logic.term | Slice of { start : Logic.term; stop : Logic.term }
+
+type callable_knowledge =
+  | Lambda_body of {
+      body : int;
+      captures : (Core.local * Types.ty * Logic.term * bool) list;
+      type_ : Types.ty;
+    }
+  | Named_function of { path : Path.t; instantiation : Types.instantiation; type_ : Types.ty }
+  | Callback_parameter of { name : string; contract : Mir.callback }
+  | Unknown_callable
+
+type active_lend = {
+  part_key : Locals.local;
+  part_type : Types.ty;
+  loan_id : int option;
+  finish : t -> Logic.term -> Vc.block * t;
+}
+
+and element_access = {
+  node : Core.id;
+  root : Locals.local;
+  region : access_region;
+  guard : Logic.term;
+  origin : Core.origin;
+}
+
+and t = {
   locals : Logic.term Locals.t;
   types : Types.ty Locals.t;
   old_locals : Logic.term Locals.t;
@@ -9,12 +36,23 @@ type t = {
   changed_in_place : Mir.local list;
   valid_terms : (Types.ty * Logic.term) list;
   visited : Logic.term option;
+  active_lends : active_lend list;
+  element_accesses : element_access list;
+  callables : callable_knowledge Locals.t;
 }
 
 val empty : t
 val bind : t -> Locals.local -> Types.ty -> Logic.term -> t
 val bind_self : t -> Types.ty -> Logic.term -> t
 val with_visited : t -> Logic.term option -> t
+val add_lend : t -> active_lend -> t
+val attach_loan : t -> int -> Locals.local -> t
+val finish_lends_for_loans : t -> int list -> Vc.block * t
+val finish_lends_for_locals : t -> Locals.local list -> Vc.block * t
+val finish_all_lends : t -> Vc.block * t
+val record_element_access : t -> element_access -> t
+val record_callable : t -> Locals.local -> callable_knowledge -> t
+val find_callable : t -> Locals.local -> callable_knowledge option
 val snapshot_old : t -> t
 val mark_changed : t -> Mir.local -> t
 val is_changed : t -> Mir.local -> bool
@@ -29,6 +67,7 @@ val to_spec_context :
   source:Env.source ->
   substitution:Types.substitution ->
   ?result:Logic.term ->
+  ?final_result:Logic.term ->
   ?holds_when:Types.condition ->
   t ->
   Spec.context

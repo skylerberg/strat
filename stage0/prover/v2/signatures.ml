@@ -1,17 +1,29 @@
 let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = function
   | Apply sorts -> (
-      match List.rev sorts with output :: inputs -> Some (List.rev inputs, output) | [] -> None)
+      match List.rev sorts with
+      | output :: reversed_inputs ->
+          let inputs = List.rev reversed_inputs in
+          Some (Logic.Function_sort (List.length inputs) :: inputs, output)
+      | [] -> None)
   | Callback_ensures sorts -> Some (sorts, Bool)
   | Equal ty ->
       let sort = Encoding.sort_of ty in
       Some ([ sort; sort ], Bool)
   | Valid ty | Hidden_invariants ty -> Some ([ Encoding.sort_of ty ], Bool)
   | Rank ty | Capacity ty | Slack ty | Potential ty -> Some ([ Encoding.sort_of ty ], Int)
-  | Model (Named { arguments = [ Type element ]; _ } as ty) ->
+  | Model (Named { arguments = Type element :: _; _ } as ty) ->
       Some ([ Encoding.sort_of ty ], Encoding.sort_of (Encoding.make_sequence_type element))
+  | Model ty when Types.is_well_known String ty ->
+      Some
+        ( [ Encoding.sort_of ty ],
+          Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) )
   | Sequence_range element ->
       let sequence = Encoding.sort_of (Encoding.make_sequence_type element) in
       Some ([ sequence; Int; Int ], sequence)
+  | Function { callee; type_arguments = [ Type element ] }
+    when Path.equal callee (Well_known.make_method_path Index_at) ->
+      Some
+        ([ Encoding.sort_of (Encoding.make_sequence_type element); Int ], Encoding.sort_of element)
   | Function { callee; type_arguments = [ Type element ] }
     when Path.equal callee (Well_known.make_method_path Sequence_length) ->
       Some ([ Encoding.sort_of (Encoding.make_sequence_type element) ], Int)

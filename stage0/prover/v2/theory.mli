@@ -12,6 +12,7 @@ type formula_evaluator =
   Logic.term * Logic.term list
 
 val create : Env.t -> eval_formula:formula_evaluator -> t
+val with_available : t -> Types.capability_set -> t
 val env : t -> Env.t
 val symbols : t -> Symbols.t
 val list_axioms : t -> Logic.term list
@@ -48,6 +49,9 @@ val ensure_contract_axiom :
 
 val make_equality : t -> Types.ty -> Logic.term -> Logic.term -> Logic.term
 val make_rank : t -> Types.ty -> Logic.term -> Logic.term
+val ensure_sequence_axioms : t -> Types.ty -> unit
+val ensure_model_axioms : t -> Types.ty -> unit
+val make_sequence_extensionality : t -> Types.ty -> Logic.term -> Logic.term -> Logic.term
 val make_power : t -> Logic.term -> Logic.term -> Logic.term
 val make_log : t -> Logic.term -> Logic.term
 val evaluate_constant : t -> Path.t -> Types.substitution -> Logic.term

@@ -124,7 +124,9 @@ let bind_callee_context theory (clauses : Contracts.clauses) ~substitution
     old_self = !self;
     self_type = !self_type;
     result = None;
+    final_result = None;
     visited = None;
+    lambdas = [||];
     binders = [];
     holds_when = [];
   }

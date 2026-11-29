@@ -20,9 +20,20 @@ let havoc_mut (theory : Theory.t) (store : Store.t) (values : passed list) ~list
       match (passed.mode, passed.passed_place) with
       | Language.Mode.Mut, Some place ->
           let before = place.read store in
-          let fresh_part ty =
+          let extra_assumes = ref [] in
+          let fresh_part ~is_elements ty old_part =
             let sym = Symbols.fresh symbols "mut" (Encoding.sort_of ty) in
-            Logic.Symbol sym
+            let next = Logic.Symbol sym in
+            (if is_elements then
+               match (Sequences.model_of theory ty old_part, Sequences.model_of theory ty next) with
+               | Some (element, old_model), Some (_, new_model) ->
+                   extra_assumes :=
+                     Logic.equal
+                       (Sequences.make_length theory element new_model)
+                       (Sequences.make_length theory element old_model)
+                     :: !extra_assumes
+               | _ -> ());
+            next
           in
           let next_term =
             match list_modified passed.position with
@@ -31,12 +42,13 @@ let havoc_mut (theory : Theory.t) (store : Store.t) (values : passed list) ~list
                   (fun current (part : Types.modified) ->
                     match
                       Encoding.replace_part env passed.type_ current part.field_path
-                        (fun part_ty _ -> fresh_part part_ty)
+                        (fun part_ty old_part ->
+                          fresh_part ~is_elements:part.is_elements part_ty old_part)
                     with
                     | Some updated -> updated
-                    | None -> fresh_part passed.type_)
+                    | None -> fresh_part ~is_elements:part.is_elements passed.type_ current)
                   before parts
-            | None -> fresh_part passed.type_
+            | None -> fresh_part ~is_elements:false passed.type_ before
           in
           let write_vc, store = place.write store next_term in
           let valid =
@@ -46,12 +58,14 @@ let havoc_mut (theory : Theory.t) (store : Store.t) (values : passed list) ~list
           let store =
             if passed.is_step_self then store else Store.note_valid store passed.type_ next_term
           in
-          (vc @ write_vc @ Vc.assume valid, store, (passed.position, next_term) :: written)
+          ( vc @ write_vc @ Vc.assume valid @ Vc.assume_all !extra_assumes,
+            store,
+            (passed.position, next_term) :: written )
       | _ -> (vc, store, written))
     ([], store, []) values
 
 let bind_clauses_context theory (clauses : Contracts.clauses) ~substitution ~entries ~exits ~result
-    =
+    ?final_result () =
   let env = Theory.env theory in
   let find_value list position = List.assoc_opt position list in
   let self = ref None and old_self = ref None and self_type = ref None in
@@ -90,7 +104,9 @@ let bind_clauses_context theory (clauses : Contracts.clauses) ~substitution ~ent
     old_self = !old_self;
     self_type = !self_type;
     result;
+    final_result;
     visited = None;
+    lambdas = [||];
     binders = [];
     holds_when = [];
   }
@@ -143,7 +159,7 @@ let apply_contract (theory : Theory.t) ~source ~is_ghost (store : Store.t) ~orig
   let entry_sub = definition.substitution_of entry_clauses in
   let req_ctx =
     bind_clauses_context theory entry_clauses ~substitution:entry_sub ~entries ~exits:entries
-      ~result:None
+      ~result:None ()
   in
   let req_vc, req_terms =
     List.fold_left
@@ -216,9 +232,24 @@ let apply_contract (theory : Theory.t) ~source ~is_ghost (store : Store.t) ~orig
   in
   let result_term, call_vc =
     if is_logic then (
+      let sequence_at_element =
+        match definition.trait_method with
+        | Some { trait; name = "at"; self_type; _ } when Well_known.is Index trait.trait ->
+            Encoding.find_sequence_type_element self_type
+        | _ -> None
+      in
       let fn_symbol =
-        Logic.Symbol.Function
-          { callee = definition.path; type_arguments = definition.type_arguments }
+        match sequence_at_element with
+        | Some element ->
+            Theory.ensure_sequence_axioms theory element;
+            Logic.Symbol.Function
+              {
+                callee = Well_known.make_method_path Index_at;
+                type_arguments = [ Types.Type element ];
+              }
+        | None ->
+            Logic.Symbol.Function
+              { callee = definition.path; type_arguments = definition.type_arguments }
       in
       let can_call_symbol =
         Logic.Symbol.Can_call
@@ -229,10 +260,11 @@ let apply_contract (theory : Theory.t) ~source ~is_ghost (store : Store.t) ~orig
       Symbols.declare symbols (Logic.Function (fn_symbol, arg_sorts, Encoding.sort_of result_type));
       Symbols.declare symbols (Logic.Function (can_call_symbol, arg_sorts, Logic.Bool));
       let applied = Logic.Apply (fn_symbol, arg_terms) in
-      if is_unspecified_ghost then begin
+      if is_unspecified_ghost && Option.is_none sequence_at_element then begin
         Theory.note_withheld theory fn_symbol definition.path;
         (applied, [])
       end
+      else if Option.is_some sequence_at_element then (applied, [])
       else begin
         Theory.ensure_contract_axiom theory definition contract fn_symbol can_call_symbol;
         let can_call = Logic.Apply (can_call_symbol, arg_terms) in
@@ -247,11 +279,8 @@ let apply_contract (theory : Theory.t) ~source ~is_ghost (store : Store.t) ~orig
     if is_unspecified_ghost then (range_vc, after_store)
     else
       let valid = Theory.make_validity theory ~includes_ranges:false result_type result_term in
-      let after_store =
-        if required = Logic.Boolean true then Store.note_valid after_store result_type result_term
-        else after_store
-      in
-      (range_vc @ Vc.assume (Logic.( ==> ) required valid), after_store)
+      let after_store = Store.note_valid after_store result_type result_term in
+      (range_vc @ Vc.assume valid, after_store)
   in
   let ensures_vc =
     if is_unspecified_ghost then []
@@ -261,7 +290,7 @@ let apply_contract (theory : Theory.t) ~source ~is_ghost (store : Store.t) ~orig
           let sub = definition.substitution_of clauses in
           let ctx =
             bind_clauses_context theory clauses ~substitution:sub ~entries ~exits
-              ~result:(Some result_term)
+              ~result:(Some result_term) ()
           in
           List.concat_map
             (fun (ensured : Mir.formula) ->
@@ -369,8 +398,205 @@ let apply theory ~source ~substitution:_ ~is_ghost store ~origin ~result_type (c
                 (Symbols.fresh (Theory.symbols theory) "result" (Encoding.sort_of result_type)))
         in
         (Vc.assert_all evaluated.checks @ Vc.assume_all evaluated.assumptions, store, evaluated.term)
+    | Intrinsic { operation = Buffer buffer; type_arguments } ->
+        let operands = List.map (fun passed -> passed.term) values in
+        let evaluated =
+          Sequences.eval_buffer_intrinsic theory ~source ~origin buffer type_arguments result_type
+            operands
+        in
+        (Vc.assert_all evaluated.checks @ Vc.assume_all evaluated.assumptions, store, evaluated.term)
+    | Intrinsic { operation = Runtime runtime; _ } ->
+        let operands = List.map (fun passed -> passed.term) values in
+        let evaluated =
+          Sequences.eval_runtime_intrinsic theory ~source ~origin runtime result_type operands
+        in
+        (Vc.assert_all evaluated.checks @ Vc.assume_all evaluated.assumptions, store, evaluated.term)
     | Intrinsic { operation; _ } ->
         Env.raise_unsupported location
           (Intrinsic_at_parameter { operation; parameter = result_type })
   in
   (arg_valid_vc @ body_vc, store, result)
+
+let apply_lend theory ~source ~substitution ~is_ghost store ~origin ~part_key ~part_type ~mode
+    (callee : Callee.t) (values : passed list) =
+  let env = Theory.env theory in
+  let location = Env.locate env source origin in
+  let symbols = Theory.symbols theory in
+  match (callee.target, values) with
+  | Intrinsic { operation = Lend Storage_at; _ }, [ storage; index ] ->
+      let read_ev =
+        Sequences.read_element theory ~source ~origin ~is_ghost storage.type_ storage.term
+          index.term
+      in
+      let lent_term = read_ev.term in
+      let store =
+        if mode = Language.Mode.Mut then
+          match storage.passed_place with
+          | Some storage_place ->
+              let finish end_store final_val =
+                let valid_vc =
+                  if
+                    Theory.has_invariants theory part_type
+                    && not (Store.is_known_valid end_store part_type final_val)
+                  then
+                    let goal, assumes =
+                      Theory.make_validity_with_assumptions theory part_type final_val
+                    in
+                    match goal with
+                    | Logic.Boolean true -> []
+                    | goal ->
+                        Vc.assume_all assumes
+                        @ Vc.assert_check
+                            (Vc.make_check location
+                               (Invariant_may_fail { type_ = part_type; moment = When_lend_ends })
+                               goal)
+                  else []
+                in
+                let write_ev =
+                  Sequences.write_element theory ~source ~origin storage.type_ storage.term
+                    index.term final_val
+                in
+                let write_vc, end_store = storage_place.write end_store write_ev.term in
+                (valid_vc @ Vc.assume_all write_ev.assumptions @ write_vc, end_store)
+              in
+              Store.add_lend store { part_key; part_type; loan_id = None; finish }
+          | None -> store
+        else store
+      in
+      (Vc.assert_all read_ev.checks @ Vc.assume_all read_ev.assumptions, store, lent_term)
+  | Definition definition, _ -> (
+      match (mode, definition.contract) with
+      | Language.Mode.Mut, Some contract ->
+          let arg_valid_vc, store =
+            List.fold_left
+              (fun (vc, store) (passed : passed) ->
+                if
+                  passed.is_step_self
+                  || (not (Theory.has_invariants theory passed.type_))
+                  || Store.is_known_valid store passed.type_ passed.term
+                then (vc, store)
+                else
+                  let goal, assumes =
+                    Theory.make_validity_with_assumptions theory passed.type_ passed.term
+                  in
+                  match goal with
+                  | Logic.Boolean true -> (vc, Store.note_valid store passed.type_ passed.term)
+                  | goal ->
+                      ( vc @ Vc.assume_all assumes
+                        @ Vc.assert_check
+                            (Vc.make_check location
+                               (Invariant_may_fail
+                                  {
+                                    type_ = passed.type_;
+                                    moment = When_passed { at = location; callee = None };
+                                  })
+                               goal)
+                        @ Vc.assume goal,
+                        Store.note_valid store passed.type_ passed.term ))
+              ([], store) values
+          in
+          let entries = List.map (fun passed -> (passed.position, passed.term)) values in
+          let entry_clauses = Contracts.select_precondition_clauses contract in
+          let entry_sub = definition.substitution_of entry_clauses in
+          let req_ctx =
+            bind_clauses_context theory entry_clauses ~substitution:entry_sub ~entries
+              ~exits:entries ~result:None ()
+          in
+          let req_vc, req_terms =
+            List.fold_left
+              (fun (vc, terms) (req : Mir.requirement) ->
+                let ev = Spec.eval req_ctx req.clause in
+                let check =
+                  Vc.make_check
+                    ~cited:(entry_clauses.callee.key, req.clause.origin)
+                    ~holds_when:req.clause.holds_when location
+                    (Precondition_may_fail
+                       {
+                         clause = Env.quote entry_clauses.callee req.clause.origin;
+                         call = { at = location; callee = Some definition.path };
+                       })
+                    ev.term
+                in
+                ( vc @ Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions @ Vc.assert_check check,
+                  ev.term :: terms ))
+              ([], []) entry_clauses.requires
+          in
+          let required = Logic.conjunction req_terms in
+          let lent_term =
+            Logic.Symbol (Symbols.fresh symbols "lent" (Encoding.sort_of part_type))
+          in
+          let lent_valid = Theory.make_validity theory part_type lent_term in
+          let where_lent_vc =
+            List.concat_map
+              (fun (clauses : Contracts.clauses) ->
+                let sub = definition.substitution_of clauses in
+                let ctx =
+                  bind_clauses_context theory clauses ~substitution:sub ~entries ~exits:entries
+                    ~result:(Some lent_term) ()
+                in
+                List.concat_map
+                  (fun (ensured : Mir.formula) ->
+                    if Spec.mentions_final_or_post_self ensured then []
+                    else
+                      try
+                        let ev = Spec.eval ctx ensured in
+                        Vc.assume_all (List.map (Logic.( ==> ) required) ev.assumptions)
+                        @ Vc.assume (Logic.( ==> ) required ev.term)
+                      with Env.Unsupported _ -> [])
+                  clauses.ensures)
+              (Contracts.list_clause_sets contract)
+          in
+          let finish end_store final_val =
+            let valid_vc =
+              if
+                Theory.has_invariants theory part_type
+                && not (Store.is_known_valid end_store part_type final_val)
+              then
+                let goal, assumes =
+                  Theory.make_validity_with_assumptions theory part_type final_val
+                in
+                match goal with
+                | Logic.Boolean true -> []
+                | goal ->
+                    Vc.assume_all assumes
+                    @ Vc.assert_check
+                        (Vc.make_check location
+                           (Invariant_may_fail { type_ = part_type; moment = When_lend_ends })
+                           goal)
+              else []
+            in
+            let havoc_vc, end_store, exits =
+              havoc_mut theory end_store values
+                ~list_modified:(Contracts.list_modified_parts env definition.path)
+            in
+            let end_ensures_vc =
+              List.concat_map
+                (fun (clauses : Contracts.clauses) ->
+                  let sub = definition.substitution_of clauses in
+                  let ctx =
+                    bind_clauses_context theory clauses ~substitution:sub ~entries ~exits
+                      ~result:(Some lent_term) ~final_result:final_val ()
+                  in
+                  List.concat_map
+                    (fun (ensured : Mir.formula) ->
+                      if not (Spec.mentions_final_or_post_self ensured) then []
+                      else
+                        try
+                          let ev = Spec.eval ctx ensured in
+                          Vc.assume_all (List.map (Logic.( ==> ) required) ev.assumptions)
+                          @ Vc.assume (Logic.( ==> ) required ev.term)
+                        with Env.Unsupported _ -> [])
+                    clauses.ensures)
+                (Contracts.list_clause_sets contract)
+            in
+            (valid_vc @ havoc_vc @ end_ensures_vc, end_store)
+          in
+          let store = Store.add_lend store { part_key; part_type; loan_id = None; finish } in
+          let store = Store.note_valid store part_type lent_term in
+          (arg_valid_vc @ req_vc @ Vc.assume lent_valid @ where_lent_vc, store, lent_term)
+      | _ ->
+          apply theory ~source ~substitution ~is_ghost store ~origin ~result_type:part_type callee
+            values)
+  | _ ->
+      apply theory ~source ~substitution ~is_ghost store ~origin ~result_type:part_type callee
+        values

@@ -8,9 +8,16 @@ val is_standard_equal : Path.t -> bool
 val sequence_path : Path.t
 val make_sequence_type : Types.ty -> Types.ty
 val find_type_interface : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
-val find_visible_type : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
-val find_constructors : Env.t -> Types.ty -> (string option * (string * Types.ty) list) list option
-val find_field_type : Env.t -> Types.ty -> string option -> string -> Types.ty option
+
+val find_visible_type :
+  ?from:Path.t -> Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
+
+val find_constructors :
+  ?from:Path.t -> Env.t -> Types.ty -> (string option * (string * Types.ty) list) list option
+
+val find_field_type :
+  ?from:Path.t -> Env.t -> Types.ty -> string option -> string -> Types.ty option
+
 val sort_of : Types.ty -> Logic.sort
 
 val list_constructors :
@@ -25,10 +32,19 @@ val make_in_values :
 val substitute_declared_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
 val substitute_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
 val find_impl : Env.t -> Types.trait_reference -> Types.ty -> (Path.t * Types.substitution) option
-val select_field : Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term
+
+val select_field :
+  ?from:Path.t -> Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term
 
 val replace_field :
-  Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term -> Logic.term
+  ?from:Path.t ->
+  Env.t ->
+  Types.ty ->
+  string option ->
+  string ->
+  Logic.term ->
+  Logic.term ->
+  Logic.term
 
 val replace_part :
   Env.t ->
@@ -39,9 +55,12 @@ val replace_part :
   Logic.term option
 
 val find_sequence_element : Env.t -> Types.substitution -> Types.ty -> Types.ty
+val find_array_shape : Types.ty -> (Types.ty * Logic.term option) option
+val find_storage_element : Types.ty -> Types.ty option
+val find_sequence_type_element : Types.ty -> Types.ty option
 
 val compute_place_type :
-  Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
+  ?from:Path.t -> Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
 
 val list_method_type_arguments :
   Types.trait_reference -> self_type:Types.ty -> Types.argument list -> Types.argument list
