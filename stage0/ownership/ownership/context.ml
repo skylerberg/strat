@@ -17,6 +17,7 @@ type decided_type = {
 
 type context = {
   lookups : Lookups.t;
+  package : Path.package;
   list_bounds : Interface.Impls.bounds;
   mode_keywords : (Syntax.id, Core.mode_keyword) Hashtbl.t;
   bare_names : (Syntax.id, string) Hashtbl.t Lazy.t;
@@ -89,6 +90,41 @@ let stores_function context (callee : Mir.callee) position =
   match callee.target with
   | Indirect _ -> true
   | _ -> List.exists is_declared (list_callee_signatures context callee)
+
+let list_modified_parts context (callee : Mir.callee) position (argument_type : Types.ty)
+    (place : Place.t) =
+  let interface = context.lookups.interface in
+  match
+    Mir.list_callee_modified_parts
+      ~read_signature:(Interface.Impls.read_signature interface)
+      interface Types.no_substitution callee position
+  with
+  | None -> None
+  | Some parts ->
+      if List.exists (fun (part : Types.modified) -> part.field_path = []) parts then None
+      else
+        let argument_type =
+          Interface.Impls.normalize interface ~list_bounds:context.list_bounds argument_type
+        in
+        let rec resolve_parts resolved = function
+          | [] -> Some (List.rev resolved)
+          | (part : Types.modified) :: rest -> (
+              match
+                Interface.Definition.find_field_path_type interface ~package:context.package
+                  argument_type part.field_path
+              with
+              | Ok part_type ->
+                  let part_place : Place.t =
+                    {
+                      place with
+                      steps =
+                        place.steps @ List.map (fun field -> Place.Field field) part.field_path;
+                    }
+                  in
+                  resolve_parts ((part_place, part_type) :: resolved) rest
+              | Error _ -> None)
+        in
+        resolve_parts [] parts
 
 let find_mode_keyword context (place : Core.origin) =
   Hashtbl.find_opt context.mode_keywords (Core_walk.locate_origin place)

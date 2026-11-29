@@ -4124,6 +4124,12 @@ clause does not name is an error, and `truss check --fix` adds the part to
 the clause. A part that the clause names and the body never changes is a
 warning, whose fix removes the part.
 
+`modifies` also narrows the borrow checker's mutation of a `mut` argument to
+the listed parts while treating the whole argument as read. A caller can
+keep a view of an unmodified field live across the call or pass that field
+as a read-only sibling argument, while still being prevented from mutating
+or moving out of unlisted fields during the call.
+
 ### Invariants
 
 An `invariant` on a type is a fact about every value of the type:

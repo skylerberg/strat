@@ -747,6 +747,10 @@ var longest: view String = words[0]
 - **A range passes `mut` only to a parameter declared `modifies items[..]`**
   ([Changed parts](#changed-parts)), guaranteeing the callee does not change
   the length.
+- **A call with `modifies` mutates only the listed parts.** The callee still
+  reads the whole `mut` argument, while views of disjoint unmodified parts
+  remain live across the call and may be passed as read-only sibling arguments
+  ([Changed parts](#changed-parts)).
 - **A temporary is dropped at the end of its statement,** except when a
   `let` extends its lifetime to the end of the enclosing block. A temporary
   in the tail expression of an `if`, `match`, or block branch that is
@@ -1097,7 +1101,13 @@ fn Reader.start_word(mut self) -> UInt64
   ([Views](#views)). Omitting `[..]` permits length changes.
 - **Unlisted parts of a named parameter stay unchanged.** In `start_word`,
   `skip_spaces` names only `self.position`, so `self.lines` retains its
-  prior value.
+  prior value. A call reads each `mut` parameter as a whole and mutates only
+  its listed parts. Views of disjoint unmodified parts remain live across the
+  call, may be passed as read-only sibling arguments, and may be read in
+  another `parallel` or `concurrent` branch. Because the callee may still
+  read unlisted parts, those parts must remain initialized at the call and
+  cannot be passed `mut` as sibling arguments or mutated in a sibling
+  `parallel` or `concurrent` branch.
 - **Any `mut` parameter omitted from `modifies` (or when `modifies` is
   absent) may change completely.**
 - **The body may mutate only the listed parts.** Assignments, `mut`

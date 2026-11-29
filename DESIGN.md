@@ -1494,6 +1494,7 @@ pure-expression rule as constants and defaults.
 | `modifies` is explicit and never inferred from the body. | Inferring frame conditions would make callers' proofs depend on callees' bodies, breaking modular verification and compatible upgrades. |
 | `modifies` names the parts that change, not the parts that are kept. | Adding a field to a type then defaults to unchanged in existing functions, matching Boogie, Dafny, and ACSL. |
 | `modifies` belongs to a function, never to a type's field. | A generic function such as `replace[T](target: mut T, value: own T)` replaces any value without knowing its fields, so per-field immutability would break modular generic proofs. |
+| `modifies` also governs disjoint field borrows across `mut` calls. | Because the compiler already checks every `modifies` clause, a call reads the whole `mut` argument and mutates only the listed parts, keeping views of disjoint unmodified fields live without separate borrow-splitting annotations. |
 | Public `requires` and `cost` name only public definitions; `ensures` may name private functions. | Callers in other packages must see `requires` and `cost`, while package-private `ensures` help internal callers. |
 | A function cannot assert facts about itself or its own constants by evaluation. | The proof would otherwise prove its own `ensures` from an evaluation that assumes it. |
 | Bit-level facts use `assert ... by bit_vector`. | Bit-blasting is slow on general queries, so only opt-in assertions use it, as with Verus's `by (bit_vector)`. |
