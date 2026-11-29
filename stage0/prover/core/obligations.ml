@@ -1,11 +1,13 @@
-let is_available (frame : State.frame) capability = Types.may_use capability frame.available
+let is_available (frame : State.frame) capability =
+  Types.may_use capability frame.capabilities.available
 
 let find_ruled_out (frame : State.frame) =
   match frame.environment.policy.ruled_out with
   | Some ruled_out when not (is_available frame ruled_out.capability) -> Some ruled_out
   | Some _ | None -> None
 
-let set_available (frame : State.frame) available = { frame with available; declared_uses = None }
+let set_available (frame : State.frame) available =
+  { frame with capabilities = { frame.capabilities with available; declared_uses = None } }
 
 let make_obligation (frame : State.frame) location obligation goal =
   Query.make_obligation frame.query ~find_signature:Signatures.find_signature
@@ -27,7 +29,7 @@ let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
 
 let is_skipped_by_policy ?holds_when (frame : State.frame) obligation =
   let code = Catalog.Prover_description.find_code obligation in
-  let holds_when = Option.value holds_when ~default:frame.obligation_condition in
+  let holds_when = Option.value holds_when ~default:frame.reading.obligation_condition in
   let guarded = find_guarded_capability obligation code in
   let policy = frame.environment.policy in
   let is_kept =
@@ -58,6 +60,26 @@ let make_closed_obligation ?holds_when (frame : State.frame) location obligation
         Some
           (make_obligation { frame with condition = Logic.Boolean true } location obligation closed)
     | None -> None
+
+let emit query obligation = Query.add_obligation query obligation
+
+let oblige_isolated ?cited ?(transform = Fun.id) (frame : State.frame) location obligation ~read =
+  if not (is_skipped_by_policy frame obligation) then begin
+    let isolated_query = Query.create () in
+    let isolated_base =
+      {
+        (Facts.make_empty_frame frame.environment isolated_query frame.source) with
+        substitution = frame.substitution;
+        makes_obligations = false;
+        is_ghost = true;
+      }
+    in
+    let isolated, goal = read isolated_base in
+    let built = make_obligation isolated location obligation goal in
+    Conditions.merge_undecided ~from:isolated_query ~into:frame.query;
+    List.iter (Query.add_hole frame.query) (Query.list_holes isolated_query);
+    Query.add_obligation frame.query { built with query = transform built.query; cited }
+  end
 
 let oblige ?cited ?(fixes = []) ?(can_be_required = true) ?(is_proven_by_evaluation = false)
     ?holds_when (frame : State.frame) location obligation goal =
@@ -93,7 +115,7 @@ let oblige ?cited ?(fixes = []) ?(can_be_required = true) ?(is_proven_by_evaluat
             | fixes -> fixes
           in
           let fixes =
-            match (guarded, frame.declared_uses) with
+            match (guarded, frame.capabilities.declared_uses) with
             | Some capability, Some declared
               when (is_failing_operation code || code = Capability_condition)
                    && is_home_body

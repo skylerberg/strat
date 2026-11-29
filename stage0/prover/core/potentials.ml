@@ -349,7 +349,7 @@ let spend_enclosing_change ~before ~(after : State.frame) alternatives ~place_ty
   in
   if
     parts = []
-    || not (List.exists (fun ((counter : Costs.counter), _) -> counter.amortized) after.spent)
+    || not (List.exists (fun ((counter : Costs.counter), _) -> counter.amortized) after.costs.spent)
   then after
   else
     let change =

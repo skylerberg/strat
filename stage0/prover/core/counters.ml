@@ -65,20 +65,20 @@ let read_lambda_cost query lambda metric =
         (fun cost ->
           if not cost.emitted then begin
             cost.emitted <- true;
-            List.iter (Query.add_obligation query) cost.obligations
+            List.iter (Obligations.emit query) cost.obligations
           end;
           cost.bound)
         (List.assoc_opt metric record.costs))
 
 let lookup_spent (frame : State.frame) counter =
-  match List.assoc_opt counter frame.spent with
+  match List.assoc_opt counter frame.costs.spent with
   | Some spent -> spent
   | None -> Facts.raise_bug "a frame is asked for the amount of a counter that it does not count"
 
-let stop_counting (frame : State.frame) = { frame with spent = []; conditional_counters = [] }
+let stop_counting (frame : State.frame) = { frame with costs = Facts.empty_costs }
 
 let read_condition (frame : State.frame) counter =
-  if List.mem counter frame.conditional_counters then frame.environment.condition else []
+  if List.mem counter frame.costs.conditional_counters then frame.environment.condition else []
 
 let list_loop_counters (environment : State.environment) (query : Query.t) locals (body : Mir.body)
     =
@@ -131,16 +131,25 @@ let count (frame : State.frame) (sources : (Costs.counter * Types.condition) lis
   let counters = deduplicate (List.map fst sources) in
   {
     frame with
-    spent = List.map (fun counter -> (counter, Costs.zero)) counters;
-    conditional_counters =
-      List.filter (fun counter -> not (List.mem (counter, []) sources)) counters;
+    costs =
+      {
+        spent = List.map (fun counter -> (counter, Costs.zero)) counters;
+        conditional_counters =
+          List.filter (fun counter -> not (List.mem (counter, []) sources)) counters;
+      };
   }
 
 let spend (frame : State.frame) (amount_of : Costs.counter -> Logic.term) =
   {
     frame with
-    State.spent =
-      List.map (fun (counter, term) -> (counter, Logic.add term (amount_of counter))) frame.spent;
+    costs =
+      {
+        frame.costs with
+        spent =
+          List.map
+            (fun (counter, term) -> (counter, Logic.add term (amount_of counter)))
+            frame.costs.spent;
+      };
   }
 
 let declare_unknown_amount (frame : State.frame) (counter : Costs.counter) =
@@ -257,7 +266,9 @@ let spend_quantifier (frame : State.frame) ~count ~mark ~bound ~(before : State.
     ~(after : State.frame) =
   spend frame (fun counter ->
       let spent =
-        match (List.assoc_opt counter before.spent, List.assoc_opt counter after.spent) with
+        match
+          (List.assoc_opt counter before.costs.spent, List.assoc_opt counter after.costs.spent)
+        with
         | Some start, Some total -> Costs.since ~start total
         | _ -> Costs.zero
       in
@@ -312,7 +323,7 @@ let enter_lambda (inside : State.frame) (function_type : Types.function_type) (b
         let is_counted =
           List.exists
             (fun ((enclosing : Costs.counter), _) -> enclosing.resource = counter.resource)
-            inside.spent
+            inside.costs.spent
         in
         if is_counted && Option.is_none (Costs.find_stated_operand function_type.costs metric) then
           Some (metric, counter)
@@ -331,8 +342,8 @@ let enter_lambda (inside : State.frame) (function_type : Types.function_type) (b
              List.for_all
                (fun ((enclosing : Costs.counter), _) ->
                  enclosing.resource <> counter.resource
-                 || List.mem enclosing inside.conditional_counters)
-               inside.spent
+                 || List.mem enclosing inside.costs.conditional_counters)
+               inside.costs.spent
            in
            (counter, if is_conditional then inside.environment.condition else []))
          operand_counters
@@ -415,8 +426,7 @@ let note_lambda (frame : State.frame) counters term ~captures ~bounds =
         (fun (metric, incoming) ->
           match List.assoc_opt metric record.costs with
           | Some existing when existing.bound = incoming.bound ->
-              if existing.emitted then
-                List.iter (Query.add_obligation frame.query) incoming.obligations
+              if existing.emitted then List.iter (Obligations.emit frame.query) incoming.obligations
               else existing.obligations <- existing.obligations @ incoming.obligations
           | Some _ | None ->
               record.costs <- (metric, incoming) :: List.remove_assoc metric record.costs)

@@ -296,7 +296,7 @@ let check_escaping (frame : State.frame) location known (function_type : Types.f
          (declare_arguments supposed function_type.inputs))
 
 let check_read (frame : State.frame) term =
-  if frame.makes_obligations && not frame.is_reading_callback then
+  if frame.makes_obligations && not frame.reading.is_reading_callback then
     match find_typed frame term with
     | Some (function_type, (Own { callback = { requires = first :: _; _ }; _ } as known)) ->
         check_escaping frame (Facts.locate frame first.origin) known function_type

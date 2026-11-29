@@ -145,7 +145,7 @@ let list_loop_costs (frame : State.frame) (clauses : Mir.loop_clause list) ~held
         else Counters.read_condition frame counter
       in
       { counter; entry; rule; measure_gained; holds_when })
-    (List.map fst frame.spent)
+    (List.map fst frame.costs.spent)
 
 let read_amount ?holds_when (at : State.frame) (cost : Mir.cost) =
   match cost.bound with
@@ -205,8 +205,14 @@ let enter_head (head : State.frame) loop ~iterations =
   let head =
     {
       head with
-      State.spent =
-        List.map (fun cost -> (cost.counter, Facts.declare_fresh head "spent" Logic.Int)) loop.costs;
+      costs =
+        {
+          head.costs with
+          spent =
+            List.map
+              (fun cost -> (cost.counter, Facts.declare_fresh head "spent" Logic.Int))
+              loop.costs;
+        };
     }
   in
   List.iter
@@ -484,7 +490,7 @@ let leave ~(clause_at : State.frame) (exit_ : State.frame) loop ~iterations ~mos
               | None -> at )))
       loop.costs
   in
-  { exit_ with spent }
+  { exit_ with costs = { exit_.costs with spent } }
 
 let leave_counted (query : Query.t) ~clause_at exit_ loop ~iterations ~most ~count ~since =
   let facts = Query.list_facts_since query since @ Query.list_facts_since query loop.mark in

@@ -133,7 +133,7 @@ let find_capability_reach (frame : State.frame) ~(uses : Types.capability_set) c
       Not_reached
       (List.map Types.find_base (Types.list_capabilities uses))
   in
-  reach frame.provided uses
+  reach frame.capabilities.provided uses
 
 let compute_capability_amount (frame : State.frame) ~uses capability counter ~direct =
   match find_capability_reach frame ~uses capability with
@@ -452,13 +452,13 @@ let find_body_cost (frame : State.frame) (metric : Language.Metric.t) path ~subs
       let start =
         {
           (make_static_frame frame source ~substitution ~self_type) with
-          spent = [ (counter, Costs.zero) ];
+          costs = { Facts.empty_costs with spent = [ (counter, Costs.zero) ] };
         }
       in
       let find_spent () =
         match Lambdas.run_lambda_body start ~lambdas:code.lambdas code.body ~type_:self_type with
         | Some (finished, result) -> (
-            match (List.assoc_opt counter finished.spent, metric) with
+            match (List.assoc_opt counter finished.costs.spent, metric) with
             | Some spent, Time ->
                 Some (Logic.add spent (Potentials.compute_potential finished self_type result))
             | spent, (Allocations | Allocated_bytes) -> spent
@@ -605,7 +605,7 @@ let spend_copy ?literal (frame : State.frame) ~(declared : Types.ty) term =
     | literal, _ -> literal
   in
   if
-    frame.spent = []
+    frame.costs.spent = []
     || is_plain frame.environment ty
        && not (may_hold_potential frame.environment frame.query declared)
   then frame

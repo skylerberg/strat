@@ -31,7 +31,9 @@ let forget_changes (frame : State.frame) (changed : State.changed_part list) =
 
 let assume_an_outcome (frame : State.frame) (left : State.frame) parts outcomes =
   let amounts =
-    List.map (fun (counter, _) -> (counter, Facts.declare_fresh left "spent" Logic.Int)) left.spent
+    List.map
+      (fun (counter, _) -> (counter, Facts.declare_fresh left "spent" Logic.Int))
+      left.costs.spent
   in
   let describe (at : State.frame) =
     Logic.conjunction

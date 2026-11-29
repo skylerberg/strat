@@ -97,42 +97,26 @@ let add_bitwise_definitions (query : Logic.query) =
   { query with facts = query.facts @ List.filter_map find_defined (List.rev !bitwise_terms) }
 
 let assert_bit_vector (frame : State.frame) ~named ~origin ~(read : State.frame -> Logic.term) =
-  let isolated_query = Query.create () in
-  let isolated =
-    {
-      (Facts.make_empty_frame frame.environment isolated_query frame.source) with
-      substitution = frame.substitution;
-      makes_obligations = false;
-      is_ghost = true;
-    }
-  in
-  let isolated =
-    List.fold_left
-      (fun (inside : State.frame) (local, ty) ->
-        let ty = Encoding.substitute_type inside ty in
-        let symbol = Facts.declare_fresh inside "asserted" (Encoding.sort_of ty) in
-        Facts.assume inside (Encoding.make_in_range ty symbol);
-        match local with
-        | Core.Self ->
-            { inside with self = Some symbol; old_self = Some symbol; self_type = Some ty }
-        | _ ->
-            let bound = Facts.bind inside (Core_local local) ty symbol in
-            { bound with old_locals = bound.locals })
-      isolated named
-  in
-  let term = read isolated in
-  let obligation =
-    Obligations.make_obligation
-      { isolated with makes_obligations = true }
-      (Facts.locate frame origin)
-      (Bit_vector_assertion_may_fail { clause = Facts.quote frame.source origin })
-      term
-  in
-  Conditions.merge_undecided ~from:isolated_query ~into:frame.query;
-  List.iter (Query.add_hole frame.query) (Query.list_holes isolated_query);
   let cited = if not (Facts.is_home frame) then Some (frame.source.key, origin) else None in
-  Query.add_obligation frame.query
-    { obligation with query = add_bitwise_definitions obligation.query; cited }
+  Obligations.oblige_isolated ?cited ~transform:add_bitwise_definitions frame
+    (Facts.locate frame origin)
+    (Bit_vector_assertion_may_fail { clause = Facts.quote frame.source origin })
+    ~read:(fun isolated ->
+      let isolated =
+        List.fold_left
+          (fun (inside : State.frame) (local, ty) ->
+            let ty = Encoding.substitute_type inside ty in
+            let symbol = Facts.declare_fresh inside "asserted" (Encoding.sort_of ty) in
+            Facts.assume inside (Encoding.make_in_range ty symbol);
+            match local with
+            | Core.Self ->
+                { inside with self = Some symbol; old_self = Some symbol; self_type = Some ty }
+            | _ ->
+                let bound = Facts.bind inside (Core_local local) ty symbol in
+                { bound with old_locals = bound.locals })
+          isolated named
+      in
+      (isolated, read isolated))
 
 let check_assertion (frame : State.frame) ~origin ~bit_vector term =
   (match bit_vector with

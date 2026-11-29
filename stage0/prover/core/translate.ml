@@ -70,10 +70,10 @@ let is_capability_implementation (lookups : Lookups.t) (path : Path.t) =
 let read_requires (frame : State.frame) (requirement : Mir.formula) =
   let after, term =
     Validity.read_specification ~holds_when:requirement.holds_when
-      { frame with requires_being_read = Some requirement.origin }
+      { frame with reading = { frame.reading with requires_being_read = Some requirement.origin } }
       requirement
   in
-  ({ after with requires_being_read = frame.requires_being_read }, term)
+  ({ after with reading = frame.reading }, term)
 
 let rec run_blocking ?blocked_holders translate =
   try translate ?blocked_holders ()
@@ -352,8 +352,8 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
         (Facts.make_empty_frame environment query source) with
         substitution;
         is_ghost = is_specification_only;
-        available;
-        declared_uses = Some declared_uses;
+        capabilities =
+          { Facts.empty_capabilities with available; declared_uses = Some declared_uses };
       }
       parameters ~is_update_step
   in

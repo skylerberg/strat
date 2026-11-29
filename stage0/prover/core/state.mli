@@ -58,6 +58,29 @@ type environment = {
   run_body : frame -> lambdas:Mir.body array -> Mir.body -> body_exits;
 }
 
+and cost_state = {
+  spent : (Costs.counter * Logic.term) list;
+  conditional_counters : Costs.counter list;
+}
+
+and capability_state = {
+  available : Types.capability_set;
+  declared_uses : Types.capability_set option;
+  provided : Mir.provided list list;
+}
+
+and recursion_guards = {
+  validating : Types.ty list;
+  instantiating : (Path.t * int) list;
+  callees_whose_requires_are_read : Path.t list;
+}
+
+and reading_state = {
+  obligation_condition : Types.condition;
+  requires_being_read : Core.origin option;
+  is_reading_callback : bool;
+}
+
 and frame = {
   environment : environment;
   query : Query.t;
@@ -78,20 +101,13 @@ and frame = {
   self_type : Types.ty option;
   visited : Logic.term option;
   final_result : Logic.term option;
-  spent : (Costs.counter * Logic.term) list;
-  conditional_counters : Costs.counter list;
+  costs : cost_state;
   aliases : (Logic.term * Mir.place) list Locals.t;
   lends : (Logic.term * (frame -> Logic.term -> frame)) list Locals.t;
   callbacks : (Logic.term * (Types.function_type * known_function)) list;
-  requires_being_read : Core.origin option;
-  callees_whose_requires_are_read : Path.t list;
-  provided : Mir.provided list list;
-  available : Types.capability_set;
-  declared_uses : Types.capability_set option;
-  instantiating : (Path.t * int) list;
-  obligation_condition : Types.condition;
-  is_reading_callback : bool;
-  validating : Types.ty list;
+  capabilities : capability_state;
+  guards : recursion_guards;
+  reading : reading_state;
   terminates : bool;
   lent_part_type : Types.ty option;
   definition_entry : definition_entry option;

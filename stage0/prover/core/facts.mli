@@ -27,6 +27,8 @@ val locate_source : State.environment -> State.source -> Core.origin -> Obligati
 val quote : State.source -> Core.origin -> Catalog.Prover.quoted
 val is_home : State.frame -> bool
 val is_in_home_package : State.frame -> bool
+val empty_costs : State.cost_state
+val empty_capabilities : State.capability_state
 val make_empty_frame : State.environment -> Query.t -> State.source -> State.frame
 val enter_top_level : ?bound:Logic.symbol list -> State.frame -> State.frame
 val run_once_at_top_level : State.frame -> Tables.stated -> (State.frame -> unit) -> unit

@@ -387,6 +387,9 @@ let find_argument_place run (mode : Language.Mode.t) (value : Mir.operand) =
   | Mut, Borrow { place; _ } -> Some (make_passed_place run place)
   | Mut, (Use _ | Take _ | Immediate _) | (Read | Own), _ -> None
 
+let reading_callback (frame : State.frame) =
+  { frame with reading = { frame.reading with is_reading_callback = true } }
+
 let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
     (arguments : Mir.argument list) =
   Lambdas.make_passed_values frame ~at callee
@@ -412,7 +415,7 @@ let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
                  type_ = compute_operand_type frame value;
                  declared_type =
                    Encoding.substitute_declared_type frame (Mir.extract_operand_type value);
-                 term = read_operand { frame with is_reading_callback = true } run value;
+                 term = read_operand (reading_callback frame) run value;
                })
        arguments)
 
@@ -438,8 +441,7 @@ let read_call (frame : State.frame) run (call : Mir.call) ~result_type =
         match call.callee.target with
         | Indirect callee ->
             Some
-              ( compute_operand_type frame callee,
-                read_operand { frame with is_reading_callback = true } run callee )
+              (compute_operand_type frame callee, read_operand (reading_callback frame) run callee)
         | _ -> None
       in
       let callee = resolve_callee frame call.callee ~lends:None in
@@ -638,9 +640,7 @@ let rec read_rvalue (frame : State.frame) run (value : Mir.rvalue) ~(site : Invo
       Values.assume_extensional frame (compute_operand_type frame first) first_value second_value;
       (frame, Logic.equal first_value second_value)
   | Specification (Applied { function_; arguments; unconverted }) ->
-      let values =
-        List.map (read_operand { frame with is_reading_callback = true } run) arguments
-      in
+      let values = List.map (read_operand (reading_callback frame) run) arguments in
       Values.apply_specification_function frame ~location function_ values
         ~unconverted:(List.map (Encoding.substitute_type frame) unconverted)
         ~types:(List.map (compute_operand_type frame) arguments)
@@ -676,7 +676,7 @@ and translate_quantifier_value (frame : State.frame) run quantifier range ~param
     ~read:(fun body_frame _ ->
       let after_matches, matched = read_value body_frame run matches in
       let after, holds = read_value (Facts.restrict after_matches matched) run body in
-      ( { body_frame with spent = after.spent },
+      ( { body_frame with costs = after.costs },
         match quantifier with
         | Forall -> Logic.( ==> ) matched holds
         | Exists -> Logic.( &&& ) matched holds ))
@@ -863,22 +863,30 @@ and read_provide (frame : State.frame) run target provided (body : Mir.block) =
          Costs.zero provided)
   in
   let refresh (inside : State.frame) =
+    let refreshed =
+      Potentials.spend_provided
+        (List.fold_left
+           (fun frame place ->
+             let root = { (expand_place frame run place) with Mir.projections = [] } in
+             refresh_place frame (compute_place_type frame run root) (make_passed_place run root))
+           inside
+           (Mir.list_mut_provided_places provided))
+        provider_potential
+    in
     {
-      (Potentials.spend_provided
-         (List.fold_left
-            (fun frame place ->
-              let root = { (expand_place frame run place) with Mir.projections = [] } in
-              refresh_place frame (compute_place_type frame run root) (make_passed_place run root))
-            inside
-            (Mir.list_mut_provided_places provided))
-         provider_potential)
-      with
-      provided = frame.provided;
+      refreshed with
+      capabilities = { refreshed.capabilities with provided = frame.capabilities.provided };
     }
   in
   let read =
     read_providing run ~refresh (fun () ->
-        read_block { frame with provided = provided :: frame.provided } run body)
+        read_block
+          {
+            frame with
+            capabilities =
+              { frame.capabilities with provided = provided :: frame.capabilities.provided };
+          }
+          run body)
   in
   write_assignment run target (Option.map (fun (after, term) -> (refresh after, term)) read)
 
@@ -1206,12 +1214,12 @@ and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mi
           read_rvalue reading run value
             ~site:{ origin = statement.origin; type_ = compute_target_type frame run target }
         in
-        ({ after with is_reading_callback = frame.is_reading_callback }, term)
+        ({ after with reading = frame.reading }, term)
       in
       match (target, value) with
       | { root = Local held; projections = [] }, (Operand _ | Convert { conversion = Widen; _ })
         when match run.infos.(held).kind with Temporary | Lent _ -> true | Source _ -> false ->
-          write_assignment run target (Some (read { frame with is_reading_callback = true }))
+          write_assignment run target (Some (read (reading_callback frame)))
       | _ -> write_assignment run target (Some (read frame)))
   | Call { destination; call } -> read_call_statement frame run ~destination call
   | Live _ | Loan_start _ | Loan_end _ | Echo _ -> Some frame
@@ -1389,7 +1397,7 @@ let read_formula (frame : State.frame) (formula : Mir.formula) ~arguments =
   in
   Facts.run_in_source frame (fun () ->
       match read_block inside run formula.value with
-      | Some (after, term) -> ({ frame with spent = after.spent }, term)
+      | Some (after, term) -> ({ frame with costs = after.costs }, term)
       | None when Types.equal formula.type_ Types.bool -> (frame, Logic.Boolean true)
       | None -> (frame, Encoding.arrive frame "unfinished" formula.type_))
 

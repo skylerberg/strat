@@ -4888,4 +4888,9 @@ let () =
   Harness.test "a lambda cost queried under a quantifier remains defined in a later loop" (fun () ->
       expect_proven Fixtures.Prover.lambda_cost_read_under_quantifier_and_in_loop);
   Harness.test "a potential formula evaluated in one branch keeps its facts in another branch"
-    (fun () -> expect_proven Fixtures.Prover.potential_helper_used_in_both_branches)
+    (fun () -> expect_proven Fixtures.Prover.potential_helper_used_in_both_branches);
+  Harness.test
+    "a failing bit-vector assertion under a conditional capability is reported once, not per \
+     capability run" (fun () ->
+      expect_codes Fixtures.Prover.bit_vector_assertion_under_conditional_capability
+        [ "prover.assertion" ])
