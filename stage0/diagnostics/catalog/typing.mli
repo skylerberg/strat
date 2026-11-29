@@ -132,14 +132,6 @@ type t =
       for_type : Types.ty;
     }
   | Uses_on_trait_impl of { at : Source.origin }
-  | Callback_contract_mismatch of {
-      at : Source.origin;
-      name : string;
-      trait : Path.t;
-      parameter : string;
-      declaration : Path.key;
-      clauses : Source.origin list;
-    }
   | Restated_without_own of {
       at : Source.origin;
       trait : Path.t;

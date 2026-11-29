@@ -205,6 +205,56 @@ let check_capability_conditions_against_the_trait (start : State.frame) (source 
         own.conditional_uses
   | None -> ()
 
+let bind_inherited_callbacks (start : State.frame) ~parameters ~(own : State.clauses)
+    ~(inherited : (State.clauses * State.frame) option) =
+  match inherited with
+  | Some (clauses, inside) when start.environment.inherits_precondition ->
+      let context : State.callback_context =
+        {
+          source = clauses.callee;
+          locals = inside.locals;
+          types = inside.types;
+          self = inside.self;
+          self_type = inside.self_type;
+          substitution = inside.substitution;
+        }
+      in
+      Callbacks.bind_own start
+        (List.filter_map
+           (fun (position, callback) ->
+             if Option.is_some (List.assoc_opt position own.callbacks) then None
+             else
+               Option.map
+                 (fun (parameter : Mir.parameter) ->
+                   (parameter.local, Facts.read_parameter_name parameter, callback, Some context))
+                 (List.nth_opt parameters position))
+           clauses.callbacks)
+  | Some _ | None -> start
+
+let check_callback_contracts_against_the_trait (start : State.frame) ~parameters
+    ~(own : State.clauses) ~(inherited : (State.clauses * State.frame) option) =
+  match inherited with
+  | Some (clauses, inside) when start.environment.inherits_precondition ->
+      List.iter
+        (fun (position, own_callback) ->
+          match List.nth_opt parameters position with
+          | Some (parameter : Mir.parameter) -> (
+              match Encoding.substitute_type start parameter.type_ with
+              | Types.Function function_type ->
+                  let trait =
+                    Option.map
+                      (fun callback -> (clauses.callee, inside, callback))
+                      (List.assoc_opt position clauses.callbacks)
+                  in
+                  Callbacks.check_impl_contract start
+                    ~havoc_modified:Intrinsics.havoc_modified_parts
+                    ~parameter:(Facts.read_parameter_name parameter)
+                    ~function_type ~own:own_callback ~trait
+              | _ -> ())
+          | None -> ())
+        own.callbacks
+  | Some _ | None -> ()
+
 type case = {
   clauses : State.clauses;
   costs : Cost_promises.promise list;
@@ -346,7 +396,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
          (fun (position, callback) ->
            Option.map
              (fun (parameter : Mir.parameter) ->
-               (parameter.local, Facts.read_parameter_name parameter, callback))
+               (parameter.local, Facts.read_parameter_name parameter, callback, None))
              (List.nth_opt parameters position))
          contract.callbacks)
   in
@@ -422,6 +472,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
       (fun ((clauses : State.clauses), _) -> (clauses, bind_values clauses entry))
       inherited
   in
+  let start = bind_inherited_callbacks start ~parameters ~own ~inherited in
   let trait_requires =
     match inherited with
     | Some (clauses, inside) ->
@@ -454,6 +505,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
   let start = Cost_promises.enter_definition start promised ~body:(Some mir.body) in
   check_capability_conditions_against_the_trait start source ~own ~inherited ~trait_requires;
   let start = assume_precondition start source ~own ~inherited ~trait_requires in
+  check_callback_contracts_against_the_trait start ~parameters ~own ~inherited;
   let start =
     match ruled_out with
     | Some capability ->

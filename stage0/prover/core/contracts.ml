@@ -354,7 +354,9 @@ let make_entry_frame frame (clauses : State.clauses) ~arguments ~substitution =
                 Some
                   ( term,
                     ( function_type,
-                      State.Own { name = Facts.read_parameter_name parameter; callback } ) )
+                      State.Own
+                        { name = Facts.read_parameter_name parameter; callback; inherited = None }
+                    ) )
             | _ -> None)
         | _ -> None)
       clauses.callbacks

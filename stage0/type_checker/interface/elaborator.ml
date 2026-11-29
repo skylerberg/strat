@@ -2,6 +2,10 @@ module Parameter_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Types.parameter
 end))
 
+let show_path (path : Syntax.path) =
+  String.concat "."
+    (List.map (fun (name : Syntax.name) -> name.text) (path.modules @ [ path.last ]))
+
 type t = {
   lookups : Lookups.elaboration;
   resolved : Resolve.resolved;
@@ -445,7 +449,7 @@ and elaborate_path_type context (path : Syntax.path_type) : Types.ty =
   | Some (Definition (Capability, _)) ->
       report_error_type context (Capability_as_type { at = Written path.id; written })
   | Some (Unknown report) -> Types.Error report
-  | _ -> raise_bug "`%s` is not resolved as a type" (Syntax_print.show_path path.path)
+  | _ -> raise_bug "`%s` is not resolved as a type" (show_path path.path)
 
 and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_type) :
     (Types.trait_reference, Catalog.reported) Stdlib.result =
@@ -479,7 +483,7 @@ and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_
         (record_diagnostic context.diagnostics
            (Not_a_trait { at = Written path.id; written; is_parameter = true }))
   | Some (Unknown report) -> Error report
-  | _ -> raise_bug "`%s` is not resolved as a trait" (Syntax_print.show_path path.path)
+  | _ -> raise_bug "`%s` is not resolved as a trait" (show_path path.path)
 
 and elaborate_condition context (written : Syntax.condition) : Types.condition =
   Types.make_condition
@@ -531,7 +535,7 @@ and elaborate_capability_path context (path : Syntax.path_type) : Types.capabili
       report_error_capability context
         (Not_a_capability { at = Written path.id; written; is_type_parameter = false })
   | Some (Unknown report) -> [ Types.Capability_error report ]
-  | _ -> raise_bug "`%s` is not resolved as a capability" (Syntax_print.show_path path.path)
+  | _ -> raise_bug "`%s` is not resolved as a capability" (show_path path.path)
 
 and find_capability_projection context base traits (key : Syntax.name) =
   record_associated context key ~base ~bounds:traits Associated_capability_set;
@@ -1064,7 +1068,7 @@ let elaborate_type_head context owner (head : Syntax.type_head) =
                kind = Resolve.Names.convert_named kind;
              }) )
   | Some (Unknown report) -> (generics, Types.Error report)
-  | _ -> raise_bug "the type head `%s` is not resolved" (Syntax_print.show_path head.path)
+  | _ -> raise_bug "the type head `%s` is not resolved" (show_path head.path)
 
 let elaborate_fields context (written : Syntax.field list) =
   List.filter_map
