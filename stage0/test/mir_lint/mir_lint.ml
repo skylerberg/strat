@@ -429,6 +429,10 @@ let check definition (body : Mir.Graph.body) =
   done;
   Array.iteri (fun node is_reached -> if is_reached then run ~report:true node) reached
 
+let check_graph definition (mir : Mir.Graph.t) =
+  check definition mir.body;
+  Array.iter (check definition) mir.lambdas
+
 let check_file database (file : Path.file) =
   let parts = Database.For_testing.make_mir_lookups database in
   List.iter
@@ -436,11 +440,11 @@ let check_file database (file : Path.file) =
       let key = declaration.key in
       let definition = Names.show_key key in
       match
-        try Mir.find_graph (parts.read_body_part key)
+        try parts.read_body_part key
         with Compiler_bug.Bug bug -> Harness.fail "%s: %s" definition bug.message
       with
-      | Some mir ->
-          check definition mir.body;
-          Array.iter (check definition) mir.lambdas
-      | None -> ())
+      | Body code ->
+          check_graph definition code.graph;
+          List.iter (fun (_, asserted) -> check_graph definition asserted) code.evaluated_asserts
+      | Initializer _ | No_code -> ())
     ((Database.make_name_lookups database).list_declarations_in file)
