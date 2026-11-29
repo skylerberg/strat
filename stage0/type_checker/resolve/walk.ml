@@ -620,6 +620,9 @@ and resolve_expression state scope (value : Syntax.expression) =
           | Update_error -> ())
         updates
   | Binary { operator = Connective And; _ } | Is _ -> ignore (resolve_condition state scope value)
+  | Binary { operator = Connective Implies; left; right; _ } ->
+      let after_left = resolve_condition state scope left in
+      resolve_expression state after_left right
   | Binary { left; right; _ } ->
       resolve_expression state scope left;
       resolve_expression state scope right

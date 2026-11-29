@@ -1742,8 +1742,8 @@ main.truss:4:5: warning[patterns.unreachable_arm]: Earlier arms already match ev
 #### is
 
 `value is pattern` is `true` when the value matches. The names the pattern
-binds can be used where the test is known to be true: later in an `&&`
-chain, and in the block of the `if` or `while`:
+binds are in scope where the test holds: later in an `&&` chain, on the right
+of `==>`, and in the block of the `if` or `while`:
 
 ```truss
 use standard.console

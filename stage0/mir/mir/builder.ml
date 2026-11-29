@@ -714,6 +714,19 @@ and lower_condition builder scope (tested : Core.expression) : Tree.block option
 
 and lower_truth builder (node : Core.expression) : Tree.operand option =
   match node.kind with
+  | Connective { connective = Implies; left; right } ->
+      let scope = Emitter.make_block_scope () in
+      let* left = lower_condition builder scope left in
+      let right =
+        Emitter.build_block builder (fun () ->
+            Emitter.run_in_condition builder scope (fun () -> lower_expression builder right))
+      in
+      let result =
+        Emitter.hold_choice builder node.type_ node.origin
+          (Connective { connective = Implies; left; right })
+      in
+      Emitter.end_scope builder scope node.origin;
+      result
   | Connective { connective; left; right } ->
       let* left = lower_condition_block builder (fun () -> lower_expression builder left) in
       let right = Emitter.build_block builder (fun () -> lower_expression builder right) in

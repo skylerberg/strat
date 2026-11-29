@@ -1306,4 +1306,30 @@ let () =
           let short = count_edges operator 40 and long = count_edges operator 80 in
           if long > (2 * short) + 8 then
             Harness.fail "40 operands make %d edges, and 80 make %d" short long))
-    [ " && "; " || " ]
+    [ " && "; " || " ];
+  Harness.test "implication with `is` bindings lowers to valid MIR across scopes and exits"
+    (fun () ->
+      ignore
+        (lower_graph
+           "fn g(a: Option[Int64], b: Option[Option[Int64]], items: mut List[Int64]) -> Bool {\n\
+           \  let direct = a is Some(value) ==> value > 0\n\
+           \  let nested = b is Some(inner) ==> (inner is Some(value) ==> value > 0)\n\
+           \  if items.get(0) is Some(first) ==> first > 0 {\n\
+           \    mut items.push(1)\n\
+           \  }\n\
+           \  let exited = items.get(0) is Some(first) ==> {\n\
+           \    if first < 0 {\n\
+           \      return false\n\
+           \    }\n\
+           \    first > 0\n\
+           \  }\n\
+           \  direct && nested && exited\n\
+            }\n");
+      ignore
+        (lower_graph
+           "fn make_text(flag: Bool) -> Option[String] {\n\
+           \  if flag { Some(\"hi\") } else { None }\n\
+            }\n\
+            fn g(flag: Bool) -> Bool {\n\
+           \  make_text(flag) is Some(text) ==> text.length() > 0\n\
+            }\n"))

@@ -4901,4 +4901,89 @@ let () =
       expect_codes Fixtures.Prover.bit_vector_assertion_under_conditional_capability
         [ "prover.assertion" ]);
   Harness.test "a failing bit-vector assertion in a parallel branch is reported once" (fun () ->
-      expect_codes Fixtures.Prover.bit_vector_assertion_in_parallel_branch [ "prover.assertion" ])
+      expect_codes Fixtures.Prover.bit_vector_assertion_in_parallel_branch [ "prover.assertion" ]);
+  Harness.test "a postcondition using `is` over `==>` is proved and assumed by callers" (fun () ->
+      expect_proven
+        "fn positive(value: Int64) -> Option[Int64]\n\
+        \  ensures result is Some(x) ==> x > 0\n\
+         {\n\
+        \  if value > 0 {\n\
+        \    Some(value)\n\
+        \  } else {\n\
+        \    None\n\
+        \  }\n\
+         }\n\n\
+         fn divide_by_positive(dividend: Int64, value: Int64) -> Int64 {\n\
+        \  if positive(value) is Some(divisor) {\n\
+        \    dividend / divisor\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n";
+      expect_not_proven
+        "fn non_negative(value: Int64) -> Option[Int64]\n\
+        \  ensures result is Some(x) ==> x > 0\n\
+         {\n\
+        \  if value >= 0 {\n\
+        \    Some(value)\n\
+        \  } else {\n\
+        \    None\n\
+        \  }\n\
+         }\n"
+        "prover.ensures");
+  Harness.test "a postcondition with `is` over `==>` quantifies over the bound value" (fun () ->
+      expect_proven
+        "fn positive_pair(a: Int64, b: Int64) -> Result[List[Int64], Int64]\n\
+        \  ensures result is Ok(items) ==> items.length() == 2 && forall i in 0..items.length() => \
+         items[i] > 0\n\
+         {\n\
+        \  if a > 0 && b > 0 {\n\
+        \    Ok([a, b])\n\
+        \  } else {\n\
+        \    Err(0)\n\
+        \  }\n\
+         }\n\n\
+         fn first_quotient(dividend: Int64, a: Int64, b: Int64) -> Int64 {\n\
+        \  if positive_pair(a, b) is Ok(items) {\n\
+        \    dividend / items[0]\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n");
+  Harness.test "a precondition, loop invariant, and nested `==>` prove with `is` bindings"
+    (fun () ->
+      expect_proven
+        "fn divide_when_present(dividend: Int64, divisor: Option[Int64]) -> Int64\n\
+        \  requires divisor is Some(d) ==> d > 0\n\
+         {\n\
+        \  if divisor is Some(d) {\n\
+        \    dividend / d\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n\n\
+         fn find_positive(items: List[Int64]) -> Option[Int64]\n\
+        \  ensures result is Some(x) ==> x > 0\n\
+         {\n\
+        \  var chosen: Option[Int64] = None\n\
+        \  for index in 0..items.length()\n\
+        \    invariant chosen is Some(x) ==> x > 0\n\
+        \  {\n\
+        \    if items[index] > 0 {\n\
+        \      chosen = Some(items[index])\n\
+        \    }\n\
+        \  }\n\
+        \  chosen\n\
+         }\n\n\
+         fn call_with_chosen(items: List[Int64]) -> Int64 {\n\
+        \  divide_when_present(100, find_positive(items))\n\
+         }\n\n\
+         fn nested_positive(value: Option[Option[Int64]]) -> Int64\n\
+        \  requires value is Some(inner) ==> (inner is Some(d) ==> d > 0)\n\
+         {\n\
+        \  if value is Some(inner) && inner is Some(d) {\n\
+        \    100 / d\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n")
