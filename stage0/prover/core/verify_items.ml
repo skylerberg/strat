@@ -256,7 +256,7 @@ let verify_type_clauses builder (runner : Spec.runner) ~source ty
     ({ invariants; potential } : Mir.type_clauses) =
   let env = runner.env in
   Vc.emit_scope builder (fun inner ->
-      let value = Logic.Symbol (Symbols.fresh runner.symbols "value" (Encoding.sort_of ty)) in
+      let value = Symbols.fresh runner.symbols "value" (Encoding.sort_of ty) in
       let store = Store.snapshot_old (Store.bind Store.empty (Locals.Core_local Self) ty value) in
       let valid_fields, valid_assumptions =
         Validity_theory.expand_validity env
@@ -357,7 +357,7 @@ let prove_trait_law env ~trait_source ~implements ~for_type ~substitution ~expli
             (fun (store, values) (local, param_ty) ->
               let ty = Encoding.substitute_type env substitution param_ty in
               let label = Option.value (Mir.find_local_name local) ~default:"law" in
-              let term = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of ty)) in
+              let term = Symbols.fresh symbols label (Encoding.sort_of ty) in
               Vc.emit_assume builder (Validity_theory.make_valid_term env ty term);
               ( Store.note_valid (Store.bind store (Locals.Core_local local) ty term) ty term,
                 (ty, term) :: values ))

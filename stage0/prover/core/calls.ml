@@ -32,7 +32,7 @@ let check_argument_invariants vc (runner : Spec.runner) store ~location
 
 let havoc_term vc env symbols ~label modified ty before =
   let fresh_part ~is_elements part_ty old_part =
-    let next = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of part_ty)) in
+    let next = Symbols.fresh symbols label (Encoding.sort_of part_ty) in
     (if is_elements then
        match (Sequences.model_of env part_ty old_part, Sequences.model_of env part_ty next) with
        | Some (elem, old_model), Some (_, new_model) ->
@@ -301,7 +301,7 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
   in
   Option.iter (fun elem -> Vc.emit_note vc (Register_sequence_elements elem)) sequence_at_element;
   if is_spec && not is_logic then (
-    let term = Logic.Symbol (Symbols.fresh symbols "spec_call" (Encoding.sort_of result_type)) in
+    let term = Symbols.fresh symbols "spec_call" (Encoding.sort_of result_type) in
     if not may_abort then Vc.emit_assume vc (Validity_theory.make_valid_term env result_type term);
     (store, term))
   else
@@ -374,7 +374,7 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
                      { definition; contract; function_symbol = fn_symbol; can_call_symbol });
                 if uses_can_call then Vc.emit_assume vc (Logic.Apply (can_call_symbol, arg_terms)));
               applied
-          | None -> Logic.Symbol (Symbols.fresh symbols "result" (Encoding.sort_of result_type))
+          | None -> Symbols.fresh symbols "result" (Encoding.sort_of result_type)
         in
         if not is_unspecified_ghost then
           Vc.emit_assume vc (Encoding.make_in_range result_type result_term);
@@ -451,10 +451,9 @@ let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) 
         in
         let store = Places.finalize_write vc store pending in
         let result =
-          Logic.Symbol
-            (Symbols.fresh symbols
-               (if is_spec then "spec_call" else "result")
-               (Encoding.sort_of result_type))
+          Symbols.fresh symbols
+            (if is_spec then "spec_call" else "result")
+            (Encoding.sort_of result_type)
         in
         if not (is_spec && Callee.may_abort env definition) then
           Vc.emit_assume vc (Validity_theory.make_valid_term env result_type result);

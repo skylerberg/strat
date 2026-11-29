@@ -8,7 +8,7 @@ let bind_parameters builder env symbols substitution (parameters : Mir.parameter
           | Self -> "self"
           | _ -> "parameter." ^ Env.read_parameter_name parameter
         in
-        let term = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of ty)) in
+        let term = Symbols.fresh symbols label (Encoding.sort_of ty) in
         Vc.emit_assume builder (Encoding.make_in_range ty term);
         Vc.emit_assume builder (Validity_theory.make_valid_term env ty term);
         Store.note_valid (Store.bind store (Locals.Core_local parameter.local) ty term) ty term)
@@ -347,7 +347,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                 if mode = Language.Mode.Mut then (
                   let final_ty = Option.value lend_ty ~default:Types.unit in
                   let final_term =
-                    Logic.Symbol (Symbols.fresh symbols "final_result" (Encoding.sort_of final_ty))
+                    Symbols.fresh symbols "final_result" (Encoding.sort_of final_ty)
                   in
                   Vc.emit_assume scope_builder
                     (Validity_theory.make_valid_term env final_ty final_term);

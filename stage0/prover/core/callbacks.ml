@@ -163,7 +163,7 @@ let assert_formulas ?(assume = false) vc spec_ctx ~make_check (formulas : Mir.fo
 
 let fresh_valid_term vc env symbols label ty =
   let ty = Types.erase_views ty in
-  let term = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of ty)) in
+  let term = Symbols.fresh symbols label (Encoding.sort_of ty) in
   Vc.emit_assume vc (Encoding.make_in_range ty term);
   Vc.emit_assume vc (Validity_theory.make_valid_term env ty term);
   (ty, term)

@@ -136,7 +136,7 @@ let axioms_for_model (_env : Env.t) (ty : Types.ty) : Types.ty option * Logic.te
 let make_extensionality (symbols : Symbols.t) (element : Types.ty) left right =
   let len_sym = Encoding.make_sequence_length_symbol element in
   let at_sym = Encoding.make_sequence_at_symbol element in
-  let witness = Logic.Symbol (Symbols.fresh symbols "seq.diff" Logic.Int) in
+  let witness = Symbols.fresh symbols "seq.diff" Logic.Int in
   let left_len = Logic.Apply (len_sym, [ left ]) in
   Logic.(
     equal left_len (Apply (len_sym, [ right ]))

@@ -81,7 +81,7 @@ let preserve_capacity_or_slack (env : Env.t) seq_ty ~before ~after =
           (Logic.Apply (Logic.Symbol.Slack seq_ty, [ before ]))
 
 let make_updated_sequence env symbols label seq_ty =
-  let updated_term = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of seq_ty)) in
+  let updated_term = Symbols.fresh symbols label (Encoding.sort_of seq_ty) in
   match model_of env seq_ty updated_term with
   | Some (_, model) -> (updated_term, model)
   | None -> Env.raise_bug "updated sequence has no model"
@@ -334,7 +334,7 @@ let sequence_element_facts ?count element model element_terms =
 
 let build_array (env : Env.t) (symbols : Symbols.t) array_ty element_terms =
   let array_ty = Types.erase_views array_ty in
-  let term = Logic.Symbol (Symbols.fresh symbols "array" (Encoding.sort_of array_ty)) in
+  let term = Symbols.fresh symbols "array" (Encoding.sort_of array_ty) in
   let valid = Validity_theory.make_valid_term env array_ty term in
   let extra =
     match
@@ -447,7 +447,7 @@ let eval_map (env : Env.t) (symbols : Symbols.t) ~source ~origin map_ty entries 
       Symbols.declare symbols (Logic.Function (size_sym, [ map_sort ], Logic.Int));
       Symbols.declare symbols (Logic.Function (contains_sym, [ map_sort; key_sort ], Logic.Bool));
       Symbols.declare symbols (Logic.Function (get_sym, [ map_sort; key_sort ], value_sort));
-      let map_term = Logic.Symbol (Symbols.fresh symbols "map" map_sort) in
+      let map_term = Symbols.fresh symbols "map" map_sort in
       let rec build_dup_checks acc = function
         | [] -> List.rev acc
         | (key, _, key_origin) :: rest ->

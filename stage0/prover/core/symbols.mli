@@ -3,7 +3,9 @@ type t
 val create : unit -> t
 val make_variable : ?numbers:int list -> string -> Logic.symbol
 val fresh_name : t -> string -> Logic.symbol
-val fresh : t -> string -> Logic.sort -> Logic.symbol
+val fresh_constant : t -> string -> Logic.sort -> Logic.symbol
+val fresh : t -> string -> Logic.sort -> Logic.term
+val with_binders : t -> (Logic.symbol * Logic.sort) list -> (unit -> 'a) -> 'a
 val mark : t -> int
 val decl_mark : t -> int
 val is_fresh_between : int -> int -> Logic.symbol -> bool

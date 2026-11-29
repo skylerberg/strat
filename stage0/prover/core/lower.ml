@@ -86,9 +86,7 @@ and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Pl
                [ Logic.( &&& ) condition then_guard; Logic.( &&& ) not_cond else_guard ]
            in
            if Option.is_none ctx.spec && ctx.bound_vars = [] then (
-             let guard_sym =
-               Logic.Symbol (Symbols.fresh ctx.runner.symbols "fallthrough" Logic.Bool)
-             in
+             let guard_sym = Symbols.fresh ctx.runner.symbols "fallthrough" Logic.Bool in
              Vc.emit_assume vc (Logic.equal guard_sym merged_guard);
              Vc.emit_guard vc guard_sym)
            else Vc.emit_guard vc merged_guard);
@@ -266,6 +264,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
     Places.outcome =
   let env = ctx.runner.env in
   let is_spec = Option.is_some ctx.spec in
+  let is_in_axiom = match ctx.spec with Some spec -> spec.in_axiom | None -> false in
   let location = Env.locate env ctx.source statement.origin in
   match statement.kind with
   | Basic
@@ -481,9 +480,9 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       Vc.emit_assume vc (Logic.Boolean false);
       Places.terminated
   | Jump Written_unreachable ->
-      if not is_spec then
+      if not is_in_axiom then (
         Vc.emit_assert vc (Vc.make_check location Unreachable_reached (Logic.Boolean false));
-      Vc.emit_assume vc (Logic.Boolean false);
+        Vc.emit_assume vc (Logic.Boolean false));
       Places.terminated
   | Jump Todo ->
       Vc.emit_note vc (Hole (ctx.source.key, Obligation.Node statement.origin));
@@ -526,13 +525,19 @@ let eval_spec ~in_axiom (spec_ctx : Spec.context) (formula : Mir.formula) : Vc.e
         }
       ~source:spec_ctx.source ~substitution:spec_ctx.substitution ~infos:formula.locals
   in
-  let vc, out = Vc.build (fun builder -> lower_block builder ctx store formula.value) in
+  let binder_sorts = List.map (fun (sym, sort, _) -> (sym, sort)) spec_ctx.binders in
+  let vc, out =
+    Symbols.with_binders spec_ctx.runner.symbols binder_sorts (fun () ->
+        Vc.build (fun builder -> lower_block builder ctx store formula.value))
+  in
   let term =
     match (out.value, !returned) with
     | Some (_, term), _ | None, Some term -> term
     | None, None ->
-        if expected_sort = Logic.Bool then Logic.Boolean true
-        else Logic.Symbol (Symbols.fresh spec_ctx.runner.symbols "spec.none" expected_sort)
+        if expected_sort = Logic.Bool && Vc.has_hole vc then Logic.Boolean true
+        else
+          Symbols.with_binders spec_ctx.runner.symbols binder_sorts (fun () ->
+              Symbols.fresh spec_ctx.runner.symbols "spec.none" expected_sort)
   in
   Vc.flatten_to_evaluated vc term
 

@@ -32,9 +32,7 @@ let step_visited_vc symbols frame ~next_visited = function
 let make_back_edge ~lower_statements (ctx : Places.context) frame ~preserved
     ?(extra_check = fun _ _ -> ()) ~appended_item ~advance_for_invariants ~advance_for_decreases
     measure inner next_store =
-  let next_visited =
-    Logic.Symbol (Symbols.fresh ctx.runner.symbols "visited.next" frame.visited_sort)
-  in
+  let next_visited = Symbols.fresh ctx.runner.symbols "visited.next" frame.visited_sort in
   let next_store = Store.with_visited next_store (Some next_visited) in
   Vc.emit_block inner (step_visited_vc ctx.runner.symbols frame ~next_visited appended_item);
   Loops.assert_invariants inner ctx

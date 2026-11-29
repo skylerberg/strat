@@ -72,8 +72,11 @@ let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_bod
         };
     }
   in
+  let binder_sorts = List.map (fun (_, _, sym, _, sort) -> (sym, sort)) param_binders in
   let body_vc, _ =
-    Vc.build (fun builder -> lower_statements builder lam_ctx lam_store lambda_body.code.statements)
+    Symbols.with_binders symbols binder_sorts (fun () ->
+        Vc.build (fun builder ->
+            lower_statements builder lam_ctx lam_store lambda_body.code.statements))
   in
   match !returned with
   | None -> Env.raise_unsupported Whole_definition Unreadable_function_value
@@ -84,6 +87,7 @@ let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_bod
         Logic.iter_subterms
           (fun ~bound -> function
             | Logic.Symbol (Logic.Symbol.Variable { numbers = [ id ]; _ } as sym)
+            | Logic.Apply ((Logic.Symbol.Variable { numbers = [ id ]; _ } as sym), _)
               when id > start_mark
                    && (not (List.mem sym own_syms))
                    && not (List.mem_assoc sym bound) ->
@@ -189,8 +193,7 @@ let lower_assign ~lower_statements vc (ctx : Places.context) (store : Store.t) ~
     else None
   in
   let lam_term =
-    Option.value canonical
-      ~default:(Logic.Symbol (Symbols.fresh symbols "lambda" (Encoding.sort_of result_type)))
+    Option.value canonical ~default:(Symbols.fresh symbols "lambda" (Encoding.sort_of result_type))
   in
   let store = Places.write_place vc ctx store target lam_term in
   let store =

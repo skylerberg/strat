@@ -25,7 +25,7 @@ let emit_bit_vector_check vc (ctx : Places.context) ~location ~origin ?(holds_wh
       List.fold_left
         (fun (iso_store, facts) (local, declared_ty) ->
           let ty = Encoding.substitute_type env ctx.substitution declared_ty in
-          let sym = Logic.Symbol (Symbols.fresh symbols "asserted" (Encoding.sort_of ty)) in
+          let sym = Symbols.fresh symbols "asserted" (Encoding.sort_of ty) in
           let bound = Store.bind iso_store (Locals.Core_local local) ty sym in
           ({ bound with old_locals = bound.locals }, Encoding.make_in_range ty sym :: facts))
         (Store.empty, []) named
@@ -60,7 +60,11 @@ let has_binder_application binder term =
 let lift_quantified_assumptions binder sort domain match_term match_assumes body_assumes =
   let guard = Logic.( &&& ) domain match_term in
   let lift cond assumption =
-    if not (Logic.mentions [ binder ] assumption) then Some assumption
+    if not (Logic.mentions [ binder ] assumption) then
+      match assumption with
+      | Logic.Forall _ -> Some assumption
+      | _ when cond = Logic.Boolean true && assumption <> Logic.Boolean false -> Some assumption
+      | _ -> None
     else
       match assumption with
       | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) ->
@@ -87,7 +91,7 @@ let eval_spec_block ~lower_block (ctx : Places.context) (store : Store.t) ~expec
   let after, term =
     match (out : Places.block_outcome).value with
     | Some (after_store, term) -> (after_store, term)
-    | None -> (store, Logic.Symbol (Symbols.fresh ctx.runner.symbols "spec.none" expected_sort))
+    | None -> (store, Symbols.fresh ctx.runner.symbols "spec.none" expected_sort)
   in
   (after, Vc.flatten_to_evaluated vc term)
 
@@ -107,8 +111,15 @@ let eval_quantifier vc (ctx : Places.context) (store : Store.t) ~quantifier ~par
     { ctx with spec = Some { spec with binders = (binder, sort, domain_term) :: spec.binders } }
   in
   let inner_store = Store.bind store (Locals.make_key ctx.infos param_local) param_ty binder_term in
-  let after_match, (match_ev : Vc.evaluated) = run_match inner_ctx inner_store in
-  let (body_ev : Vc.evaluated) = run_body inner_ctx after_match in
+  let after_match, (match_ev : Vc.evaluated), (body_ev : Vc.evaluated) =
+    Symbols.with_binders symbols
+      [ (binder, sort) ]
+      (fun () ->
+        let after_match, match_ev = run_match inner_ctx inner_store in
+        let body_ev = run_body inner_ctx after_match in
+        (after_match, match_ev, body_ev))
+  in
+  ignore after_match;
   let prefix_assumes = extra_prefix_ev.Vc.assumptions in
   let body_term =
     match quantifier with

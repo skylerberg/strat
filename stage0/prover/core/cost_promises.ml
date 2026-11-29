@@ -213,7 +213,7 @@ let check_promise_amounts vc (runner : Spec.runner) ~substitution (start : Store
         let result =
           if formula_mentions_result amount_formula then
             Option.map
-              (fun ty -> Logic.Symbol (Symbols.fresh runner.symbols "result" (Encoding.sort_of ty)))
+              (fun ty -> Symbols.fresh runner.symbols "result" (Encoding.sort_of ty))
               output
           else None
         in

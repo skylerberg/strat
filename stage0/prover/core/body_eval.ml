@@ -62,7 +62,9 @@ let eval_body_cost (runner : Spec.runner) metric path (signature : Types.signatu
               match code.body.locals.(param_id) with
               | { kind = Source { local; _ }; type_; _ } ->
                   let ty = Encoding.substitute_type env substitution type_ in
-                  let sym = Symbols.fresh runner.symbols "parameter" (Encoding.sort_of ty) in
+                  let sym =
+                    Symbols.fresh_constant runner.symbols "parameter" (Encoding.sort_of ty)
+                  in
                   (Store.bind store (Locals.Core_local local) ty (Logic.Symbol sym), sym :: syms)
               | { kind = Temporary | Lent _; _ } -> (store, syms))
             (Store.init_costs Store.empty [ (counter, []) ], [])

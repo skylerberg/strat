@@ -3,7 +3,7 @@ let havoc_places vc (ctx : Places.context) (store : Store.t) places =
   List.fold_left
     (fun store place ->
       let ty = Encoding.compute_place_type env ctx.substitution ctx.infos place in
-      let fresh = Logic.Symbol (Symbols.fresh symbols "provided.mut" (Encoding.sort_of ty)) in
+      let fresh = Symbols.fresh symbols "provided.mut" (Encoding.sort_of ty) in
       Vc.emit_assume vc (Validity_theory.make_valid_term env ty fresh);
       Store.note_valid (Places.write_place vc ctx store place fresh) ty fresh)
     store places
@@ -145,9 +145,7 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
         let winner_ty =
           Encoding.substitute_type env ctx.substitution ctx.infos.(winner_local).type_
         in
-        let winner_sym =
-          Logic.Symbol (Symbols.fresh symbols "fork.winner" (Encoding.sort_of winner_ty))
-        in
+        let winner_sym = Symbols.fresh symbols "fork.winner" (Encoding.sort_of winner_ty) in
         let cancel_outcomes =
           List.map
             (fun ( branch_idx,
@@ -250,9 +248,7 @@ let lower_resume ~lower_statements vc (ctx : Places.context) (store : Store.t) ~
                       let ty =
                         Encoding.substitute_type env ctx.substitution ctx.infos.(ret_local).type_
                       in
-                      let fresh =
-                        Logic.Symbol (Symbols.fresh symbols "resume.ret" (Encoding.sort_of ty))
-                      in
+                      let fresh = Symbols.fresh symbols "resume.ret" (Encoding.sort_of ty) in
                       Vc.emit_assume builder (Encoding.make_in_range ty fresh);
                       Vc.emit_assume builder (Validity_theory.make_valid_term env ty fresh);
                       Store.note_valid (Store.bind store key ty fresh) ty fresh

@@ -51,10 +51,9 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
         Operations.eval_primitive ~is_spec env symbols ~source:ctx.source ~origin operation types
           (List.map read operands) ~arguments:(List.map Places.find_operand_origin operands)
           ~fallback:(fun () ->
-            Logic.Symbol
-              (Symbols.fresh symbols
-                 (if is_spec then "spec_op" else "result")
-                 (Encoding.sort_of result_type)))
+            Symbols.fresh symbols
+              (if is_spec then "spec_op" else "result")
+              (Encoding.sort_of result_type))
       in
       Vc.emit_evaluated vc res;
       (store, res.term)
@@ -77,7 +76,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
                   shaped
               in
               Logic.Apply (Encoding.make_constructor_symbol ty variant, args)
-          | None -> Logic.Symbol (Symbols.fresh symbols "built" (Encoding.sort_of ty))
+          | None -> Symbols.fresh symbols "built" (Encoding.sort_of ty)
         in
         if is_spec then (store, built)
         else

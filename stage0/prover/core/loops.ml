@@ -106,7 +106,7 @@ let compute_measure_bounds vc ~lower_statements (ctx : Places.context) ~entry_st
   let relate ~on_entry ~at_head =
     Option.iter
       (fun iters ->
-        let last = Logic.Symbol (Symbols.fresh ctx.runner.symbols "last" Logic.Int) in
+        let last = Symbols.fresh ctx.runner.symbols "last" Logic.Int in
         Vc.emit_assume vc
           Logic.(
             equal iters (int 0)

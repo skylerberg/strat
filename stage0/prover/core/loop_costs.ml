@@ -164,7 +164,7 @@ let enter vc tracker ~source ~substitution (store : Store.t) ~(entry : Store.t) 
           | Some written ->
               let gained_at_head =
                 if List.mem Whole_potential gains && counter.counting <> Exactly then
-                  Some (Logic.Symbol (Symbols.fresh symbols "gained" Logic.Int))
+                  Some (Symbols.fresh symbols "gained" Logic.Int)
                 else None
               in
               Clause_bound { written; gained_at_head }
@@ -173,7 +173,7 @@ let enter vc tracker ~source ~substitution (store : Store.t) ~(entry : Store.t) 
                 (List.filter_map
                    (fun gain ->
                      if gain = Potential_without_elements && counter.counting = Exactly then None
-                     else Some (gain, Logic.Symbol (Symbols.fresh symbols "per" Logic.Int)))
+                     else Some (gain, Symbols.fresh symbols "per" Logic.Int))
                    gains)
         in
         let is_conditional =
@@ -211,7 +211,7 @@ let declare_iterations vc (runner : Spec.runner) loop =
       (fun cost -> match cost.rule with Per_iteration _ -> true | Clause_bound _ -> false)
       loop.costs
   then (
-    let iterations = Logic.Symbol (Symbols.fresh runner.symbols "iterations" Logic.Int) in
+    let iterations = Symbols.fresh runner.symbols "iterations" Logic.Int in
     Vc.emit_assume vc (Logic.less_equal (Logic.int 0) iterations);
     Some iterations)
   else None
@@ -221,7 +221,7 @@ let enter_head vc (runner : Spec.runner) ~source ~substitution (head : Store.t) 
   let head =
     Store.set_spent head
       (List.map
-         (fun cost -> (cost.counter, Logic.Symbol (Symbols.fresh runner.symbols "spent" Logic.Int)))
+         (fun cost -> (cost.counter, Symbols.fresh runner.symbols "spent" Logic.Int))
          loop.costs)
   in
   List.iter

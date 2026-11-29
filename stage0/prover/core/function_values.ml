@@ -20,9 +20,12 @@ let emit_named_axioms vc (ctx : Places.context) ~(definition : Callee.definition
     | Always | In_run _ -> Some (ctx.runner.eval_spec ~in_axiom:true spec_ctx formula).term
     | Elsewhere _ -> None
   in
+  let req_binders =
+    List.map (fun (_, _, ty, sym) -> (sym, Encoding.sort_of ty, Logic.Boolean true)) rb.inputs
+  in
   let req_ctx =
     Spec.bind_clauses ctx.runner entry_clauses ~substitution:entry_sub ~entries:rb.entries
-      ~exits:rb.entries ~result:None ()
+      ~exits:rb.entries ~result:None ~binders:req_binders ()
   in
   let req_terms =
     List.filter_map
@@ -65,6 +68,9 @@ let emit_named_axioms vc (ctx : Places.context) ~(definition : Callee.definition
                (Logic.conjunction (valid_terms @ req_terms))
                (Logic.Apply (can_call_sym, param_terms)) )));
     Callbacks.emit_logic_link vc symbols fn_type fn_ty fn_val);
+  let all_spec_binders =
+    List.map (fun (sym, sort) -> (sym, sort, Logic.Boolean true)) rb.all_binders
+  in
   let ens_terms =
     if Path.equal definition.path env.current then []
     else
@@ -73,7 +79,7 @@ let emit_named_axioms vc (ctx : Places.context) ~(definition : Callee.definition
           let cs_sub = definition.substitution_of clauses in
           let ens_ctx =
             Spec.bind_clauses ctx.runner clauses ~substitution:cs_sub ~entries:rb.entries
-              ~exits:rb.exits ~result:(Some rb.result_term) ()
+              ~exits:rb.exits ~result:(Some rb.result_term) ~binders:all_spec_binders ()
           in
           List.filter_map (eval_if_holding cs_sub ens_ctx) clauses.ensures)
         (Contracts.list_clause_sets contract)
@@ -281,7 +287,7 @@ let lower_indirect_call vc (ctx : Places.context) (store : Store.t) ~callee_term
     if Callbacks.is_in_the_logic fn_type then
       Callbacks.apply_function fn_type callee_term
         (List.map (fun (arg : Store.passed_arg) -> arg.term) values)
-    else Logic.Symbol (Symbols.fresh symbols "call_result" (Encoding.sort_of result_type))
+    else Symbols.fresh symbols "call_result" (Encoding.sort_of result_type)
   in
   let after_store =
     if is_unspecified_ghost then after_store

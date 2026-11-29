@@ -201,7 +201,7 @@ let merge ?vc ?symbols ~condition left right =
                       | Some ty -> Encoding.sort_of ty
                       | None -> Logic.Int
                     in
-                    let joined = Logic.Symbol (Symbols.fresh symbols "joined" sort) in
+                    let joined = Symbols.fresh symbols "joined" sort in
                     Vc.emit_assume vc (Logic.( ==> ) condition (Logic.equal joined a));
                     Vc.emit_assume vc (Logic.( ==> ) (Logic.not_ condition) (Logic.equal joined b));
                     Some joined)
@@ -284,7 +284,7 @@ let havoc_parts vc (env : Env.t) (symbols : Symbols.t) store
       [] parts
   in
   let havoc_value label ty =
-    let fresh = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of ty)) in
+    let fresh = Symbols.fresh symbols label (Encoding.sort_of ty) in
     Vc.emit_assume vc (Encoding.make_in_range ty fresh);
     Vc.emit_assume vc (Validity_theory.make_valid_term env ty fresh);
     fresh

@@ -25,9 +25,7 @@ let eval_buffer (env : Env.t) (symbols : Symbols.t) ~source ~origin (operation :
   let in_range_result ?(extra = []) term =
     Vc.make_evaluated ~assumptions:(Encoding.make_in_range result_type term :: extra) term
   in
-  let fresh_symbol label =
-    Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of result_type))
-  in
+  let fresh_symbol label = Symbols.fresh symbols label (Encoding.sort_of result_type) in
   match (operation, operands) with
   | Storage_model, [ storage ] -> (
       match Encoding.find_sequence_type_element result_type with
@@ -119,7 +117,7 @@ let eval_runtime (env : Env.t) (symbols : Symbols.t) (operation : Intrinsic.runt
   | System_is_os _ | System_is_architecture _ -> pure (Logic.Symbol (Logic.Symbol.System operation))
   | Libc_number number -> pure (Logic.Symbol (Logic.Symbol.Libc_number number))
   | Environment_entry ->
-      let term = Logic.Symbol (Symbols.fresh symbols "runtime" (Encoding.sort_of result_type)) in
+      let term = Symbols.fresh symbols "runtime" (Encoding.sort_of result_type) in
       let byte = Types.make_builtin UInt8 in
       let model = make_storage_model byte term in
       let len = Sequences.make_length byte model in
@@ -137,7 +135,7 @@ let eval_runtime (env : Env.t) (symbols : Symbols.t) (operation : Intrinsic.runt
         ~assumptions:[ Validity_theory.make_valid_term env result_type term; nonzero ]
         term
   | _ ->
-      let term = Logic.Symbol (Symbols.fresh symbols "runtime" (Encoding.sort_of result_type)) in
+      let term = Symbols.fresh symbols "runtime" (Encoding.sort_of result_type) in
       Vc.make_evaluated ~assumptions:[ Validity_theory.make_valid_term env result_type term ] term
 
 let eval_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~origin ~result_type
@@ -153,10 +151,9 @@ let eval_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~origin ~resu
       in
       Operations.eval_primitive ~is_spec env symbols ~source ~origin scalar types arg_terms
         ~arguments:arg_origins ~fallback:(fun () ->
-          Logic.Symbol
-            (Symbols.fresh symbols
-               (if is_spec then "spec_op" else "result")
-               (Encoding.sort_of result_type)))
+          Symbols.fresh symbols
+            (if is_spec then "spec_op" else "result")
+            (Encoding.sort_of result_type))
   | Buffer buffer ->
       eval_buffer env symbols ~source ~origin buffer type_arguments result_type arg_terms
   | Runtime runtime -> eval_runtime env symbols runtime result_type
@@ -252,7 +249,7 @@ let eval_libc_call (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost
                 Logic.(greater_equal len (int 1) &&& equal last_element (int 0)))
       | _ -> ())
     arguments;
-  let result = Logic.Symbol (Symbols.fresh symbols "libc" (Encoding.sort_of result_type)) in
+  let result = Symbols.fresh symbols "libc" (Encoding.sort_of result_type) in
   add_assume (Encoding.make_in_range result_type result);
   add_assume (Validity_theory.make_valid_term env result_type result);
   (match Option.bind at_most find_value with

@@ -29,29 +29,34 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
     read_range_bounds ~lower_block vc ctx store ~part_ty ~elements ~start ~stop ~inclusive
   in
   let mark = Symbols.mark symbols in
-  let idx_var = Symbols.fresh symbols "q_idx" Logic.Int in
+  let idx_var = Symbols.fresh_constant symbols "q_idx" Logic.Int in
   let idx = Logic.Symbol idx_var in
   let in_bounds = Encoding.make_in_values part_ty idx ~low:start_term ~high:stop_term ~inclusive in
   let q_store = Store.note_valid (Store.bind after_count part_key part_ty idx) part_ty idx in
   let decides_key = Locals.make_key ctx.infos decides in
   let decides_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(decides).type_ in
-  let default_holds = Logic.Boolean (quantifier = Language.Quantifier.Forall) in
   let q_ctx = { ctx with bound_vars = idx_var :: ctx.bound_vars } in
   let iter_vc, (holds, q_after_store) =
-    Vc.build (fun builder ->
-        match
-          (lower_statements builder q_ctx q_store bindings.statements : Places.outcome).fallthrough
-        with
-        | Some after_bind -> (
+    Symbols.with_binders symbols
+      [ (idx_var, Logic.Int) ]
+      (fun () ->
+        Vc.build (fun builder ->
             match
-              (lower_statements builder q_ctx after_bind body.statements : Places.outcome)
+              (lower_statements builder q_ctx q_store bindings.statements : Places.outcome)
                 .fallthrough
             with
-            | Some after_body ->
-                ( Option.value (Locals.find_opt decides_key after_body.locals) ~default:default_holds,
-                  after_body )
-            | None -> (default_holds, after_bind))
-        | None -> (default_holds, q_store))
+            | Some after_bind -> (
+                match
+                  (lower_statements builder q_ctx after_bind body.statements : Places.outcome)
+                    .fallthrough
+                with
+                | Some after_body ->
+                    ( Option.value
+                        (Locals.find_opt decides_key after_body.locals)
+                        ~default:(Logic.Boolean (quantifier = Language.Quantifier.Forall)),
+                      after_body )
+                | None -> (Symbols.fresh symbols "diverged" Logic.Bool, after_bind))
+            | None -> (Symbols.fresh symbols "diverged" Logic.Bool, q_store)))
   in
   Vc.emit_scope vc (fun inner ->
       Vc.emit_guard inner in_bounds;
@@ -144,11 +149,15 @@ let build_range_prefix_facts ~lower_statements builder (ctx : Places.context)
                     }
                   in
                   let lent_vc, lent_term_opt =
-                    Vc.build (fun lb ->
-                        Option.bind
-                          (lower_statements lb ghost_ctx pos_store element_prefix : Places.outcome)
-                            .fallthrough (fun after ->
-                            Locals.find_opt (Locals.make_key ctx.infos lent) after.locals))
+                    Symbols.with_binders symbols
+                      [ (pos_var, Logic.Int) ]
+                      (fun () ->
+                        Vc.build (fun lb ->
+                            Option.bind
+                              (lower_statements lb ghost_ctx pos_store element_prefix
+                                : Places.outcome)
+                                .fallthrough (fun after ->
+                                Locals.find_opt (Locals.make_key ctx.infos lent) after.locals)))
                   in
                   List.iter (function Vc.Note note -> Vc.emit_note builder note | _ -> ()) lent_vc;
                   let lifted =
@@ -348,9 +357,9 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
       in
       let visited_ty = Encoding.make_sequence_type visited_elem_ty in
       let visited_sort = Encoding.sort_of visited_ty in
-      let empty_visited = Logic.Symbol (Symbols.fresh symbols "visited.empty" visited_sort) in
-      let head_visited = Logic.Symbol (Symbols.fresh symbols "visited.head" visited_sort) in
-      let head_len = Logic.Symbol (Symbols.fresh symbols "visited.index" Logic.Int) in
+      let empty_visited = Symbols.fresh symbols "visited.empty" visited_sort in
+      let head_visited = Symbols.fresh symbols "visited.head" visited_sort in
+      let head_len = Symbols.fresh symbols "visited.index" Logic.Int in
       let extra_modified =
         match iteration with
         | Pull { cursor; _ } ->
@@ -386,7 +395,7 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
           head_visited;
           head_len;
           head_len_fact = Logic.equal (Sequences.make_length visited_elem_ty head_visited) head_len;
-          next_visited_for_cost = Logic.Symbol (Symbols.fresh symbols "visited.step" visited_sort);
+          next_visited_for_cost = Symbols.fresh symbols "visited.step" visited_sort;
           modified_parts =
             ((part_key, []) :: extra_modified)
             @ Frame_analysis.collect_modified_parts ctx store [ bindings; body ];

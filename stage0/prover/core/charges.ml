@@ -108,12 +108,12 @@ let passes_recursive_lambda tracker (values : Store.passed_arg list) =
 let plain_charge amount : Costs.charge = { amount; counted = No_potential }
 
 let declare_bounded_amount vc symbols bound =
-  let amount = Logic.Symbol (Symbols.fresh symbols "cost.bounded" Logic.Int) in
+  let amount = Symbols.fresh symbols "cost.bounded" Logic.Int in
   Vc.emit_assume vc Logic.(less_equal (int 0) amount &&& less_equal amount bound);
   amount
 
 let declare_unknown_amount vc symbols (counter : Costs.counter) =
-  let amount = Logic.Symbol (Symbols.fresh symbols "cost.unknown" Logic.Int) in
+  let amount = Symbols.fresh symbols "cost.unknown" Logic.Int in
   Vc.emit_assume vc (Logic.less_equal (Costs.least_amount counter.resource) amount);
   amount
 

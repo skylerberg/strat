@@ -43,7 +43,7 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
         Calls.havoc_mut vc ctx store values
           ~list_modified:(Contracts.list_modified_parts env definition.path)
       in
-      let lent_term = Logic.Symbol (Symbols.fresh symbols "lent" (Encoding.sort_of part_type)) in
+      let lent_term = Symbols.fresh symbols "lent" (Encoding.sort_of part_type) in
       Vc.emit_assume vc (Validity_theory.make_valid_term env part_type lent_term);
       ignore
         (Calls.assume_contract_ensures vc runner definition contract ~spec_binders:[] ~entries
@@ -196,7 +196,7 @@ let rec eval_yielded vc (ctx : Places.context) (store : Store.t) (yielded : Mir.
               shaped
           in
           Logic.Apply (Encoding.make_constructor_symbol ty variant, args)
-      | None -> Logic.Symbol (Symbols.fresh ctx.runner.symbols "yielded" (Encoding.sort_of ty)))
+      | None -> Symbols.fresh ctx.runner.symbols "yielded" (Encoding.sort_of ty))
 
 let write_yielded vc (runner : Spec.runner) ~source ~substitution ~infos (store : Store.t)
     (yielded : Mir.yielded) (final_val : Logic.term) =
