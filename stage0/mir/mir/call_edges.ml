@@ -590,7 +590,7 @@ let list_invariant_clauses (lookups : lookups) type_ =
 let is_abort_site (lookups : lookups) instance (statement : Tree.statement) =
   let states_no_allocation declaration =
     match Interface.Impls.read_signature lookups.interface declaration with
-    | Some signature -> Types.states_no_allocation signature.costs
+    | Some signature -> signature.specification_only || Types.states_no_allocation signature.costs
     | None -> false
   in
   match statement.kind with

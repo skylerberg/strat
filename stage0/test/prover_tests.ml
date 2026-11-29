@@ -4980,4 +4980,8 @@ let () =
         \  } else {\n\
         \    0\n\
         \  }\n\
-         }\n")
+         }\n");
+  Harness.test
+    "a generic impl method inherits a generic trait method's contract over a specification-only \
+     trait method" (fun () ->
+      expect_proven Fixtures.Prover.generic_trait_method_with_inherited_spec_ensures)

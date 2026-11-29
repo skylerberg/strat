@@ -2955,7 +2955,7 @@ type Settings(retries: UInt64 = 3, name: String = "default")
 type Account(owner: String, balance: Int64)
   derives Equal, serialization.Serialize, serialization.Deserialize
 
-test "derived implementations" uses RunForever {
+test "derived implementations" {
   assert Settings.default() == Settings(retries: 3, name: "default")
   let account = Account(owner: "Ada", balance: 10)
   let text = json.encode(account)
@@ -2972,9 +2972,6 @@ test "derived implementations" uses RunForever {
 | `Hash` | A hash of the fields |
 | `Default` | Each field's default, or its type's `default()` |
 | `serialization.Serialize`, `serialization.Deserialize` | The type's form in JSON, TOML, and the other formats of the standard library |
-
-`json.decode` declares `uses RunForever`, so the test that calls it does
-too.
 
 A derived trait needs every field to have it, and `Ordered` and `Hash` need
 a derived `Equal` too.
