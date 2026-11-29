@@ -113,11 +113,11 @@ let make_clause_bound (counter : Costs.counter) ~since ~amount =
   | Exactly -> Logic.equal since amount
   | At_most -> Logic.less_equal since amount
 
-let oblige_clause vc (runner : Spec.runner) ~source ~substitution (at : Store.t) cost
+let oblige_clause (runner : Spec.runner) ~source ~substitution (at : Store.t) cost
     (written : Mir.cost) ~moment ~since =
   let ev = read_amount runner ~source ~substitution ~holds_when:cost.holds_when at written in
-  Vc.emit_evaluated vc ev;
-  Vc.emit_assert vc
+  Store.emit_evaluated at ev;
+  Store.assert_ at
     (Vc.make_check ~holds_when:cost.holds_when
        (Env.locate runner.env source written.origin)
        (Loop_cost_clause { clause = Env.quote source written.origin; moment })
@@ -126,8 +126,8 @@ let oblige_clause vc (runner : Spec.runner) ~source ~substitution (at : Store.t)
 let make_count_bound ~(counter : Costs.counter) ~at ~bound =
   if counter.counting = Exactly then Logic.equal at bound else Logic.less_equal at bound
 
-let enter vc tracker ~source ~substitution (store : Store.t) ~(entry : Store.t) clauses ~holds
-    ~changed =
+let enter tracker ~source ~substitution (store : Store.t) ~(entry : Store.t) clauses ~holds ~changed
+    =
   let runner = Charges.runner tracker in
   let env = runner.env and symbols = runner.symbols in
   let held_gains = measure_held_gains env symbols store holds in
@@ -194,7 +194,7 @@ let enter vc tracker ~source ~substitution (store : Store.t) ~(entry : Store.t) 
     (fun cost ->
       match cost.rule with
       | Clause_bound { written; _ } ->
-          oblige_clause vc runner ~source ~substitution entry cost written ~moment:On_entry
+          oblige_clause runner ~source ~substitution entry cost written ~moment:On_entry
             ~since:Costs.zero
       | Per_iteration _ -> ())
     costs;
@@ -205,18 +205,18 @@ let enter vc tracker ~source ~substitution (store : Store.t) ~(entry : Store.t) 
     changed;
   }
 
-let declare_iterations vc (runner : Spec.runner) loop =
+let declare_iterations (store : Store.t) (runner : Spec.runner) loop =
   if
     List.exists
       (fun cost -> match cost.rule with Per_iteration _ -> true | Clause_bound _ -> false)
       loop.costs
   then (
     let iterations = Symbols.fresh runner.symbols "iterations" Logic.Int in
-    Vc.emit_assume vc (Logic.less_equal (Logic.int 0) iterations);
+    Store.assume_raw store (Logic.less_equal (Logic.int 0) iterations);
     Some iterations)
   else None
 
-let enter_head vc (runner : Spec.runner) ~source ~substitution (head : Store.t) loop ~iterations =
+let enter_head (runner : Spec.runner) ~source ~substitution (head : Store.t) loop ~iterations =
   let iterations = Option.value iterations ~default:Costs.zero in
   let head =
     Store.set_spent head
@@ -235,13 +235,13 @@ let enter_head vc (runner : Spec.runner) ~source ~substitution (head : Store.t) 
               (Option.value gained_at_head ~default:Costs.zero)
           in
           let ev = read_amount runner ~source ~substitution head written in
-          Vc.emit_notes vc ev.notes;
-          Vc.emit_assumes vc ev.assumptions;
-          Vc.emit_assume vc (make_clause_bound cost.counter ~since ~amount:ev.term)
+          Store.notes head ev.notes;
+          Store.assumes head ev.assumptions;
+          Store.assume head (make_clause_bound cost.counter ~since ~amount:ev.term)
       | Per_iteration rules ->
           List.iter
             (fun (gain, per) ->
-              Vc.emit_assume vc
+              Store.assume head
                 (make_count_bound ~counter:cost.counter
                    ~at:(Logic.add at_head (cost.measure_gained gain head))
                    ~bound:(Logic.add cost.entry (Logic.multiply iterations per))))
@@ -307,12 +307,11 @@ let explain_unbounded_iteration tracker (head : Store.t) (counter : Costs.counte
         }
   | _ -> Unbounded_iteration
 
-let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (head : Store.t)
-    (loop : t) ~iterations ~iteration_bounds ~facts ~ends ~breaks : resolved =
+let check_iterations ~under tracker ~source ~substitution loop_at (head : Store.t) (loop : t)
+    ~iterations ~iteration_bounds ~facts ~ends ~breaks : resolved =
   let runner = Charges.runner tracker in
   let location = Env.locate runner.env source loop_at in
-  let exit_pairs = ends @ breaks in
-  let frames = List.map snd exit_pairs in
+  let frames = ends @ breaks in
   let varies = Symbols.mentions_fresh_since loop.mark in
   let assumes_recursive =
     Charges.count_recursive_costs_assumed tracker > loop.recursive_costs_mark
@@ -359,28 +358,23 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
               in
               Option.iter
                 (fun gained ->
-                  Vc.emit_assume head_vc (Logic.equal gained (cost.measure_gained gain head)))
+                  Store.assume_raw head (Logic.equal gained (cost.measure_gained gain head)))
                 gained_at_head;
               let emit_exits moment exits =
                 List.iter
-                  (fun (guard, exit_store) ->
-                    Vc.emit_scope checks_vc (fun inner ->
-                        Vc.emit_guard inner guard;
-                        oblige_clause inner runner ~source ~substitution exit_store cost written
-                          ~moment
-                          ~since:
-                            (Logic.add
-                               (Logic.subtract
-                                  (Store.lookup_spent exit_store cost.counter)
-                                  cost.entry)
-                               (cost.measure_gained gain exit_store))))
+                  (fun (exit_store : Store.t) ->
+                    oblige_clause runner ~source ~substitution exit_store cost written ~moment
+                      ~since:
+                        (Logic.add
+                           (Logic.subtract (Store.lookup_spent exit_store cost.counter) cost.entry)
+                           (cost.measure_gained gain exit_store)))
                   exits
               in
               emit_exits Catalog.Prover.After_iteration ends;
               emit_exits Catalog.Prover.Where_left breaks;
               Resolved_clause { written; gain }
           | Per_iteration rules -> (
-              let all_facts = facts @ List.map fst exit_pairs in
+              let all_facts = facts @ List.map (fun (s : Store.t) -> s.condition) frames in
               let measure_most (gain, per) =
                 let gained_before = cost.measure_gained gain head in
                 let spent =
@@ -420,7 +414,7 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
               in
               match find_bounded [] rules with
               | Ok (gain, per, spent, bound) ->
-                  Vc.emit_assume head_vc (Logic.equal per bound);
+                  Store.assume_raw head (Logic.equal per bound);
                   let one_iteration_bound =
                     match constant_count with
                     | Some (iterations, count)
@@ -428,21 +422,19 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
                       ->
                         let spent_at_head = Store.lookup_spent head cost.counter in
                         let b = Logic.add cost.entry (Logic.at_least_zero per) in
-                        Vc.emit_assume head_vc
+                        Store.assume head
                           Logic.(
                             less_equal iterations (Integer count) ==> less_equal spent_at_head b);
                         Some { spent_at_head; bound = b }
                     | _ -> None
                   in
                   List.iter2
-                    (fun (guard, _) spent ->
-                      Vc.emit_scope checks_vc (fun inner ->
-                          Vc.emit_guard inner guard;
-                          Vc.emit_assert inner
-                            (Vc.make_check ~holds_when:cost.holds_when location
-                               Iteration_above_inferred_bound
-                               (make_count_bound ~counter:cost.counter ~at:spent ~bound:per))))
-                    exit_pairs spent;
+                    (fun (exit_store : Store.t) spent ->
+                      Store.assert_ exit_store
+                        (Vc.make_check ~holds_when:cost.holds_when location
+                           Iteration_above_inferred_bound
+                           (make_count_bound ~counter:cost.counter ~at:spent ~bound:per)))
+                    frames spent;
                   Resolved_per_iteration { rules; one_iteration_bound }
               | Error unbounded ->
                   let parts =
@@ -453,7 +445,7 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
                     | first :: rest ->
                         List.filter (fun part -> List.for_all (List.mem part) rest) first
                   in
-                  Vc.emit_assert checks_vc
+                  Store.assert_ { head with condition = under }
                     (Vc.make_check ~holds_when:cost.holds_when location
                        (Unbounded_iteration_cost
                           (explain_unbounded_iteration tracker head cost.counter
@@ -466,8 +458,8 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
   in
   { resolved_costs; mark = loop.mark; recursive_costs_mark = loop.recursive_costs_mark }
 
-let leave vc tracker ~source ~substitution ~(clause_at : Store.t) (exit_ : Store.t)
-    (loop : resolved) ~iterations ~most =
+let leave tracker ~source ~substitution ~(clause_at : Store.t) (exit_ : Store.t) (loop : resolved)
+    ~iterations ~most =
   let runner = Charges.runner tracker in
   let iterations = Option.value iterations ~default:Costs.zero in
   let assumes_recursive =
@@ -480,13 +472,13 @@ let leave vc tracker ~source ~substitution ~(clause_at : Store.t) (exit_ : Store
         match cost.rule with
         | Resolved_clause { written; gain } ->
             let ev = read_amount runner ~source ~substitution clause_at written in
-            Vc.emit_notes vc ev.notes;
-            Vc.emit_assumes vc ev.assumptions;
+            Store.notes exit_ ev.notes;
+            Store.assumes exit_ ev.assumptions;
             let counted =
               match cost.counter.counting with
               | Units when assumes_recursive -> Costs.bound ev.term
               | Units -> Costs.units ev.term
-              | At_most -> Charges.declare_bounded_amount vc runner.symbols ev.term
+              | At_most -> Charges.declare_bounded_amount exit_ runner.symbols ev.term
               | Exactly -> ev.term
             in
             ( cost.counter,
@@ -500,7 +492,7 @@ let leave vc tracker ~source ~substitution ~(clause_at : Store.t) (exit_ : Store
                 if cost.counter.counting <> Exactly then
                   List.iter
                     (fun bound_iters ->
-                      Vc.emit_assume vc
+                      Store.assume exit_
                         Logic.(
                           conjunction
                             [
@@ -521,8 +513,8 @@ let leave vc tracker ~source ~substitution ~(clause_at : Store.t) (exit_ : Store
   in
   Store.set_spent exit_ spent
 
-let leave_counted vc tracker ~source ~substitution ~clause_at exit_ (loop : resolved) ~iterations
-    ~most ~count ~facts =
+let leave_counted tracker ~source ~substitution ~clause_at exit_ (loop : resolved) ~iterations ~most
+    ~count ~facts =
   let varies = Symbols.mentions_fresh_since loop.mark in
-  leave vc tracker ~source ~substitution ~clause_at exit_ loop ~iterations
+  leave tracker ~source ~substitution ~clause_at exit_ loop ~iterations
     ~most:(most @ Costs.list_upper_bounds ~varies ~facts count)

@@ -1,5 +1,4 @@
 val lower :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   Mir.rvalue ->

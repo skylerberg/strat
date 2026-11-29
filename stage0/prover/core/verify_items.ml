@@ -19,18 +19,18 @@ let outcome_of_generated (generated : Vc_gen.generated) : Obligation.outcome =
     evaluated_constants = generated.evaluated_constants;
   }
 
-let emit_assumed_eval builder (evaluated : Spec.evaluated) =
-  Vc.emit_notes builder evaluated.notes;
-  Vc.emit_assumes builder evaluated.assumptions;
-  Vc.emit_assume builder evaluated.term
+let emit_assumed_eval (store : Store.t) (evaluated : Spec.evaluated) =
+  Store.notes store evaluated.notes;
+  Store.assumes store evaluated.assumptions;
+  Store.assume store evaluated.term
 
-let emit_evaluated_assume builder (evaluated : Spec.evaluated) =
-  Vc.emit_evaluated builder evaluated;
-  Vc.emit_assume builder evaluated.term
+let emit_evaluated_assume (store : Store.t) (evaluated : Spec.evaluated) =
+  Store.emit_evaluated store evaluated;
+  Store.assume store evaluated.term
 
-let emit_evaluated_assert builder check (evaluated : Spec.evaluated) =
-  Vc.emit_evaluated builder evaluated;
-  Vc.emit_assert builder (check evaluated.term)
+let emit_evaluated_assert (store : Store.t) check (evaluated : Spec.evaluated) =
+  Store.emit_evaluated store evaluated;
+  Store.assert_ store (check evaluated.term)
 
 let make_clause_context (runner : Spec.runner) (clauses : Contracts.clauses) ~substitution
     ~(entry_parameters : Mir.parameter list) ~(entry_store : Store.t) ~(exit_store : Store.t)
@@ -75,8 +75,8 @@ let list_capability_conditions ~substitution capability
       if Types.may_use capability capability_set then clause.unless else [])
     conditional_uses
 
-let check_preconditions builder (runner : Spec.runner) ~source ~path ~substitution ~parameters
-    ~entry_store ~own ~inherited ~ruled_out =
+let check_preconditions (runner : Spec.runner) ~source ~path ~substitution ~parameters ~entry_store
+    ~own ~inherited ~ruled_out =
   let env = runner.env in
   let eval_reqs clauses clause_sub =
     let spec_ctx =
@@ -88,31 +88,33 @@ let check_preconditions builder (runner : Spec.runner) ~source ~path ~substituti
   let own_reqs = eval_reqs own substitution in
   (match (inherited, own_reqs) with
   | Some (trait_clauses, trait_sub), [] when env.inherits_precondition ->
-      List.iter (fun (_, ev) -> emit_assumed_eval builder ev) (eval_reqs trait_clauses trait_sub)
+      List.iter
+        (fun (_, ev) -> emit_assumed_eval entry_store ev)
+        (eval_reqs trait_clauses trait_sub)
   | Some (trait_clauses, trait_sub), (first_own, _) :: _ when env.inherits_precondition ->
       let trait_reqs = eval_reqs trait_clauses trait_sub in
-      Vc.emit_scope builder (fun inner ->
-          List.iter (fun (_, ev) -> emit_assumed_eval inner ev) trait_reqs;
+      Store.scoped entry_store (fun impl_store ->
+          List.iter (fun (_, ev) -> emit_assumed_eval impl_store ev) trait_reqs;
           List.iter
             (fun ((req : Mir.requirement), ev) ->
-              emit_evaluated_assert inner
+              emit_evaluated_assert impl_store
                 (Vc.make_check ~holds_when:req.clause.holds_when
                    (Env.locate env source req.clause.origin)
                    (Impl_precondition { clause = Env.quote source req.clause.origin }))
                 ev)
             own_reqs);
-      List.iter (fun (_, ev) -> emit_evaluated_assume builder ev) own_reqs;
+      List.iter (fun (_, ev) -> emit_evaluated_assume entry_store ev) own_reqs;
       List.iter
         (fun ((req : Mir.requirement), (ev : Spec.evaluated)) ->
-          Vc.emit_notes builder ev.notes;
-          Vc.emit_assumes builder ev.assumptions;
-          Vc.emit_assert builder
+          Store.notes entry_store ev.notes;
+          Store.assumes entry_store ev.assumptions;
+          Store.assert_ entry_store
             (Vc.make_check
                (Env.locate env source first_own.clause.origin)
                (Trait_precondition { clause = Env.quote trait_clauses.callee req.clause.origin })
                ev.term))
         trait_reqs
-  | _ -> List.iter (fun (_, ev) -> emit_evaluated_assume builder ev) own_reqs);
+  | _ -> List.iter (fun (_, ev) -> emit_evaluated_assume entry_store ev) own_reqs);
   (match inherited with
   | Some (trait_clauses, trait_sub) when own.conditional_uses <> [] ->
       let trait_reqs = eval_reqs trait_clauses trait_sub
@@ -130,15 +132,15 @@ let check_preconditions builder (runner : Spec.runner) ~source ~path ~substituti
           with
           | [] -> ()
           | trait_conditions ->
-              Vc.emit_scope builder (fun inner ->
-                  List.iter (fun (_, ev) -> emit_assumed_eval inner ev) trait_reqs;
+              Store.scoped entry_store (fun cap_store ->
+                  List.iter (fun (_, ev) -> emit_assumed_eval cap_store ev) trait_reqs;
                   List.iter
                     (fun (req : Mir.requirement) ->
-                      emit_assumed_eval inner (Spec.eval trait_ctx req.clause))
+                      emit_assumed_eval cap_store (Spec.eval trait_ctx req.clause))
                     trait_conditions;
                   List.iter
                     (fun (req : Mir.requirement) ->
-                      emit_evaluated_assert inner
+                      emit_evaluated_assert cap_store
                         (Vc.make_check
                            (Env.locate env source req.clause.origin)
                            (Impl_capability_condition
@@ -164,7 +166,7 @@ let check_preconditions builder (runner : Spec.runner) ~source ~path ~substituti
             in
             List.iter
               (fun (req : Mir.requirement) ->
-                emit_assumed_eval builder (Spec.eval spec_ctx req.clause))
+                emit_assumed_eval entry_store (Spec.eval spec_ctx req.clause))
               conditions;
             true
       in
@@ -172,7 +174,7 @@ let check_preconditions builder (runner : Spec.runner) ~source ~path ~substituti
         Option.iter (fun (tc, ts) -> ignore (assume_from tc ts)) inherited)
     ruled_out
 
-let check_trait_no_allocation_abort builder (env : Env.t) ~condition ~path =
+let check_trait_no_allocation_abort (store : Store.t) (env : Env.t) ~condition ~path =
   let lookups = env.lookups in
   let trait_decl =
     match (Interface.Impls.find_implemented_method lookups.interface path, path) with
@@ -186,7 +188,7 @@ let check_trait_no_allocation_abort builder (env : Env.t) ~condition ~path =
   | Some declared
     when condition = [] && lookups.may_abort env.node && Types.states_no_allocation declared.costs
     ->
-      Vc.emit_assert builder
+      Store.assert_ store
         (Vc.make_check Whole_definition (May_not_return_under_no_allocation This_method)
            (Logic.Boolean false))
   | _ -> ()
@@ -195,27 +197,25 @@ let make_item_env lookups ?proven_laws (source : Env.source) ~path =
   Env.make lookups ~home:source.key ~current:path ?proven_laws ~terminates:false ~measures:[]
     ~inherits_precondition:false
 
-let lower_checked_value builder runner ~lambda_costs ~source ~substitution ~moment expected_type
-    (code : Mir.t) =
+let lower_checked_value runner ~lambda_costs ~source ~substitution ~moment expected_type
+    (store : Store.t) (code : Mir.t) =
   let out =
-    Lower.lower_body builder runner ~lambda_costs ~source ~substitution ~is_ghost:false
-      ~lambdas:code.lambdas ~termination:None Store.empty code.body
+    Lower.lower_body runner ~lambda_costs ~source ~substitution ~is_ghost:false
+      ~lambdas:code.lambdas ~termination:None store code.body
   in
   List.iter
-    (fun ({ edge; value; origin } : Places.return_exit) ->
+    (fun ({ store = ret_store; value; origin } : Places.return_exit) ->
       match (value, expected_type) with
       | Some term, Some ty ->
-          Vc.emit_scope builder (fun inner ->
-              Vc.emit_guard inner (Logic.conjunction edge.path);
-              ignore
-                (Calls.assert_type_invariant ~deep:true inner runner edge.store
-                   ~location:(Env.locate runner.env source origin)
-                   ~moment ty term))
+          ignore
+            (Calls.assert_type_invariant ~deep:true runner ret_store
+               ~location:(Env.locate runner.env source origin)
+               ~moment ty term)
       | _ -> ())
     out.exits.returns
 
-let verify_defaults builder (runner : Spec.runner) ~lambda_costs ~source ~substitution ~path
-    ~find_type =
+let verify_defaults (root_store : Store.t) (runner : Spec.runner) ~lambda_costs ~source
+    ~substitution ~path ~find_type =
   let env = runner.env in
   Option.iter
     (fun { Mir.form = defaults; _ } ->
@@ -223,11 +223,11 @@ let verify_defaults builder (runner : Spec.runner) ~lambda_costs ~source ~substi
         (fun ({ variant; name; value = { tree; _ } } : Mir.code Mir.default) ->
           let default_path = Path.Default { owner = path; variant; name } in
           let cycle_vc = Cycles.check_constant env source default_path tree in
-          if cycle_vc <> [] then Vc.emit_scope builder (fun inner -> Vc.emit_block inner cycle_vc)
+          if cycle_vc <> [] then Store.emit_block root_store cycle_vc
           else
-            Vc.emit_scope builder (fun inner ->
-                lower_checked_value inner runner ~lambda_costs ~source ~substitution
-                  ~moment:Built_here (find_type ~variant ~name) tree))
+            Store.scoped (Store.create root_store.vc) (fun def_store ->
+                lower_checked_value runner ~lambda_costs ~source ~substitution ~moment:Built_here
+                  (find_type ~variant ~name) def_store tree))
         defaults)
     (Mir.read_defaults env.lookups.mir path)
 
@@ -248,16 +248,17 @@ let verify_constant (lookups : Lookups.t) (source : Env.source) ~path : Obligati
       in
       run_item_check env ~cycle_vc:(Cycles.check_constant env source path code)
         (fun runner lambda_costs ->
-          Vc.build_block (fun builder ->
-              lower_checked_value builder runner ~lambda_costs ~source
-                ~substitution:Types.no_substitution ~moment:Returned_value (Some expected_type) code))
+          let store = Store.empty () in
+          lower_checked_value runner ~lambda_costs ~source ~substitution:Types.no_substitution
+            ~moment:Returned_value (Some expected_type) store code;
+          Vc.contents store.vc)
 
-let verify_type_clauses builder (runner : Spec.runner) ~source ty
+let verify_type_clauses (root_store : Store.t) (runner : Spec.runner) ~source ty
     ({ invariants; potential } : Mir.type_clauses) =
   let env = runner.env in
-  Vc.emit_scope builder (fun inner ->
-      let value = Symbols.fresh runner.symbols "value" (Encoding.sort_of ty) in
-      let store = Store.snapshot_old (Store.bind Store.empty (Locals.Core_local Self) ty value) in
+  let value = Symbols.fresh runner.symbols "value" (Encoding.sort_of ty) in
+  Store.scoped (Store.create root_store.vc) (fun base_store ->
+      let store = Store.snapshot_old (Store.bind base_store (Locals.Core_local Self) ty value) in
       let valid_fields, valid_assumptions =
         Validity_theory.expand_validity env
           ~eval_formula:(fun ~source ~substitution ~self ~locals ~result ~binders formula ->
@@ -265,27 +266,27 @@ let verify_type_clauses builder (runner : Spec.runner) ~source ty
               Spec.eval_formula runner ~in_axiom:false ~source ~substitution ~self ~locals ~result
                 ~binders formula
             in
-            Vc.emit_notes inner notes;
+            Store.notes store notes;
             (term, assumptions))
           ~validating:[] ~includes_invariants:false ~includes_ranges:true ~deep:false ~binders:[] ty
           value
       in
-      Vc.emit_assumes inner valid_assumptions;
-      Vc.emit_assume inner valid_fields;
+      Store.assumes store valid_assumptions;
+      Store.assume store valid_fields;
       let spec_ctx =
         Store.to_spec_context runner ~source ~substitution:Types.no_substitution store
       in
       List.iter
         (fun (invariant : Mir.requirement) ->
           let evaluated = Spec.eval spec_ctx invariant.clause in
-          Vc.emit_evaluated inner evaluated;
-          Vc.emit_assume inner evaluated.term)
+          Store.emit_evaluated store evaluated;
+          Store.assume store evaluated.term)
         invariants;
       Option.iter
         (fun (written : Mir.formula) ->
           let evaluated = Spec.eval spec_ctx written in
-          Vc.emit_evaluated inner evaluated;
-          Vc.emit_assert inner
+          Store.emit_evaluated store evaluated;
+          Store.assert_ store
             (Vc.make_check
                (Env.locate env source written.origin)
                (Negative_potential { type_ = ty })
@@ -301,14 +302,16 @@ let verify_type (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
     | _ -> Env.raise_bug "%s is not a type" (Path.show path)
   in
   run_item_check env ~cycle_vc:(Cycles.check_type env source path ty) (fun runner lambda_costs ->
-      Vc.build_block (fun builder ->
-          Option.iter
-            (fun { Mir.form = clauses; _ } -> verify_type_clauses builder runner ~source ty clauses)
-            (Mir.read_type_clauses lookups.mir path);
-          verify_defaults builder runner ~lambda_costs ~source ~substitution:Types.no_substitution
-            ~path ~find_type:(fun ~variant ~name -> Encoding.find_field_type env ty variant name)))
+      let root_store = Store.empty () in
+      Option.iter
+        (fun { Mir.form = clauses; _ } -> verify_type_clauses root_store runner ~source ty clauses)
+        (Mir.read_type_clauses lookups.mir path);
+      verify_defaults root_store runner ~lambda_costs ~source ~substitution:Types.no_substitution
+        ~path ~find_type:(fun ~variant ~name -> Encoding.find_field_type env ty variant name);
+      Vc.contents root_store.vc)
 
-let run_explicit_law_proofs builder runner ~lambda_costs ~bound_values ~check_law proofs =
+let run_explicit_law_proofs (root_store : Store.t) runner ~lambda_costs ~bound_values ~check_law
+    proofs =
   let env = runner.Spec.env in
   let proof_runner = Capabilities.enter_pure runner in
   let rec bind_params store params values =
@@ -335,22 +338,19 @@ let run_explicit_law_proofs builder runner ~lambda_costs ~bound_values ~check_la
                       (Resolve.Names.show_key proof_source.key))
               mir.body.parameters
           in
-          let proof_store = bind_params Store.empty body_parameters bound_values in
-          let raw_vc =
-            Vc.build_block (fun proof_builder ->
+          let raw_vc, () =
+            Store.capture root_store (fun proof_base ->
+                let proof_store = bind_params proof_base body_parameters bound_values in
                 let out =
-                  Lower.lower_body proof_builder proof_runner ~lambda_costs ~source:proof_source
+                  Lower.lower_body proof_runner ~lambda_costs ~source:proof_source
                     ~substitution:renaming ~is_ghost:true ~lambdas:mir.lambdas ~termination:None
                     (Store.snapshot_old proof_store) mir.body
                 in
                 List.iter
-                  (fun ({ edge; _ } : Places.return_exit) ->
-                    Vc.emit_scope proof_builder (fun inner ->
-                        Vc.emit_guard inner (Logic.conjunction edge.path);
-                        check_law inner))
+                  (fun ({ store = ret_store; _ } : Places.return_exit) -> check_law ret_store)
                   out.exits.returns)
           in
-          Vc.emit_block builder (Vc.cite_checks ~cited_key:proof_source.key raw_vc))
+          Store.emit_block root_store (Vc.cite_checks ~cited_key:proof_source.key raw_vc))
         (Mir.find_code (env.lookups.mir.read_body_part proof_source.key)))
     proofs;
   !ran_any
@@ -358,49 +358,46 @@ let run_explicit_law_proofs builder runner ~lambda_costs ~bound_values ~check_la
 let prove_trait_law env ~trait_source ~implements ~for_type ~substitution ~explicit_proofs ~cycle_vc
     (law : Mir.law) is_first =
   let symbols = Symbols.create () and lambda_costs = Charges.create_lambda_costs () in
-  let vc, runner =
-    Vc.build (fun builder ->
-        if is_first then Vc.emit_block builder cycle_vc;
-        let store, bound_values =
-          List.fold_left
-            (fun (store, values) (local, param_ty) ->
-              let ty = Encoding.substitute_type env substitution param_ty in
-              let label = Option.value (Mir.find_local_name local) ~default:"law" in
-              let term = Symbols.fresh symbols label (Encoding.sort_of ty) in
-              Vc.emit_assume builder (Validity_theory.make_valid_term env ty term);
-              ( Store.note_valid (Store.bind store (Locals.Core_local local) ty term) ty term,
-                (ty, term) :: values ))
-            (Store.empty, []) law.parameters
-        in
-        let store = Store.snapshot_old store and bound_values = List.rev bound_values in
-        let induction_bound = Termination.find_induction_bound env bound_values in
-        let runner = Lower.make_runner ?induction_bound env symbols in
-        let spec_ctx = Store.to_spec_context runner ~source:trait_source ~substitution store in
-        List.iter (fun req -> emit_assumed_eval builder (Spec.eval spec_ctx req)) law.requires;
-        let check_law target_vc =
-          let states_ev = Spec.eval spec_ctx law.states in
-          Vc.emit_evaluated target_vc states_ev;
-          Vc.emit_assert target_vc
-            (Vc.make_check
-               ~cited:(trait_source.key, law.states.origin)
-               Whole_definition
-               (Law_may_fail { trait = implements; law = law.name; for_type })
-               states_ev.term)
-        in
-        let matching_proofs =
-          List.filter_map
-            (fun (name, proof) -> if name = law.name then Some proof else None)
-            explicit_proofs
-        in
-        let ran_proof =
-          matching_proofs <> []
-          && run_explicit_law_proofs builder runner ~lambda_costs ~bound_values ~check_law
-               matching_proofs
-        in
-        if not ran_proof then check_law builder;
-        runner)
+  let root_store = Store.empty () in
+  if is_first then Store.emit_block root_store cycle_vc;
+  let store, bound_values =
+    List.fold_left
+      (fun (store, values) (local, param_ty) ->
+        let ty = Encoding.substitute_type env substitution param_ty in
+        let label = Option.value (Mir.find_local_name local) ~default:"law" in
+        let term = Symbols.fresh symbols label (Encoding.sort_of ty) in
+        Store.assume_raw store (Validity_theory.make_valid_term env ty term);
+        ( Store.note_valid (Store.bind store (Locals.Core_local local) ty term) ty term,
+          (ty, term) :: values ))
+      (root_store, []) law.parameters
   in
-  outcome_of_generated (Vc_gen.generate runner ~lambda_costs vc)
+  let store = Store.snapshot_old store and bound_values = List.rev bound_values in
+  let induction_bound = Termination.find_induction_bound env bound_values in
+  let runner = Lower.make_runner ?induction_bound env symbols in
+  let spec_ctx = Store.to_spec_context runner ~source:trait_source ~substitution store in
+  List.iter (fun req -> emit_assumed_eval store (Spec.eval spec_ctx req)) law.requires;
+  let check_law target_store =
+    let states_ev = Spec.eval spec_ctx law.states in
+    Store.emit_evaluated target_store states_ev;
+    Store.assert_ target_store
+      (Vc.make_check
+         ~cited:(trait_source.key, law.states.origin)
+         Whole_definition
+         (Law_may_fail { trait = implements; law = law.name; for_type })
+         states_ev.term)
+  in
+  let matching_proofs =
+    List.filter_map
+      (fun (name, proof) -> if name = law.name then Some proof else None)
+      explicit_proofs
+  in
+  let ran_proof =
+    matching_proofs <> []
+    && run_explicit_law_proofs root_store runner ~lambda_costs ~bound_values ~check_law
+         matching_proofs
+  in
+  if not ran_proof then check_law root_store;
+  outcome_of_generated (Vc_gen.generate runner ~lambda_costs (Vc.contents root_store.vc))
 
 let verify_impl ?(substitution = Types.no_substitution) (lookups : Lookups.t) (source : Env.source)
     ~path : Obligation.outcome option =
@@ -421,7 +418,7 @@ let verify_impl ?(substitution = Types.no_substitution) (lookups : Lookups.t) (s
                   let env =
                     make_item_env lookups ~proven_laws:(implements, for_type) source ~path
                   in
-                  let cycle_vc = Vc.scope (Cycles.check_impl env source path) in
+                  let cycle_vc = Cycles.check_impl env source path in
                   let law_substitution =
                     Types.substitute_substitution substitution
                       (Contracts.make_trait_substitution lookups implements for_type)

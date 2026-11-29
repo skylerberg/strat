@@ -3,13 +3,14 @@ let eval_initializer (runner : Spec.runner) ~source ~substitution (code : Mir.t)
     let init_runner =
       { runner with induction_bound = None; find_induction_premise = None; check_spec_call = None }
     in
-    let vc, out =
-      Vc.build (fun builder ->
-          Lower.lower_body builder init_runner ~lambda_costs:(Charges.create_lambda_costs ())
-            ~source ~substitution ~is_ghost:false ~lambdas:code.lambdas ~termination:None
-            Store.empty code.body)
+    let store = Store.empty () in
+    let out =
+      Lower.lower_body init_runner ~lambda_costs:(Charges.create_lambda_costs ()) ~source
+        ~substitution ~is_ghost:false ~lambdas:code.lambdas ~termination:None store code.body
     in
-    Option.map (Vc.flatten_to_evaluated vc) (Places.merge_return_values out.exits.returns)
+    Option.map
+      (Vc.flatten_to_evaluated (Vc.contents store.vc))
+      (Places.merge_return_values out.exits.returns)
   with Env.Unsupported _ -> None
 
 let rec drop_parameter_branches parameter_symbols (term : Logic.term) =
@@ -60,7 +61,7 @@ let eval_body_cost (runner : Spec.runner) metric path (signature : Types.signatu
                   in
                   (Store.bind store (Locals.Core_local local) ty (Logic.Symbol sym), sym :: syms)
               | { kind = Temporary | Lent _; _ } -> (store, syms))
-            (Store.init_costs Store.empty [ (counter, []) ], [])
+            (Store.init_costs (Store.empty ()) [ (counter, []) ], [])
             code.body.parameters
         in
         let store = Store.snapshot_old base_store in
@@ -68,21 +69,20 @@ let eval_body_cost (runner : Spec.runner) metric path (signature : Types.signatu
           Charges.create_tracker runner ~lambda_costs ~substitution ~promises:[]
             ~body:(Some code.body)
         in
-        let body_vc, out =
-          Vc.build (fun builder ->
-              Locals.iter
-                (fun key term ->
-                  Option.iter
-                    (fun ty -> Vc.emit_assume builder (Validity_theory.make_valid_term env ty term))
-                    (Locals.find_opt key store.types))
-                store.locals;
-              Lower.lower_body builder runner ~lambda_costs ~source ~substitution ~is_ghost:false
-                ~lambdas:code.lambdas ~charges:tracker ~termination:None store code.body)
+        Locals.iter
+          (fun key term ->
+            Option.iter
+              (fun ty -> Store.assume_raw store (Validity_theory.make_valid_term env ty term))
+              (Locals.find_opt key store.types))
+          store.locals;
+        let out =
+          Lower.lower_body runner ~lambda_costs ~source ~substitution ~is_ghost:false
+            ~lambdas:code.lambdas ~charges:tracker ~termination:None store code.body
         in
         let spents =
           List.map
-            (fun ({ edge; value; _ } : Places.return_exit) ->
-              let raw = Store.lookup_spent edge.store counter in
+            (fun ({ store; value; _ } : Places.return_exit) ->
+              let raw = Store.lookup_spent store counter in
               match (metric, value) with
               | Language.Metric.Time, Some res ->
                   Logic.add raw (Potentials.compute_potential env runner.symbols result_type res)
@@ -100,7 +100,7 @@ let eval_body_cost (runner : Spec.runner) metric path (signature : Types.signatu
                   | Units -> Costs.reduce_constants bound
                   | At_most | Exactly -> bound
                 in
-                Vc.flatten_to_evaluated body_vc bound)
+                Vc.flatten_to_evaluated (Vc.contents store.vc) bound)
               (drop_parameter_branches param_syms most)
       with Env.Unsupported _ -> None)
   | _ -> None

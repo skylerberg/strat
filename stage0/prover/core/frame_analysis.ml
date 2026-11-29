@@ -148,32 +148,31 @@ let collect_preserved_invariants (ctx : Places.context) (entry_store : Store.t) 
       | _ -> None)
     (List.sort_uniq compare (List.map fst parts))
 
-let assume_preserved_invariants vc (ctx : Places.context) (head_store : Store.t) preserved =
+let assume_preserved_invariants (ctx : Places.context) (head_store : Store.t) preserved =
   List.iter
     (fun (key, ty, _, valid_on_entry) ->
       Option.iter
         (fun term ->
           let goal, assumptions =
-            Places.expand_validity vc ctx.runner ~includes_ranges:false ~deep:true ty term
+            Places.expand_validity head_store ctx.runner ~includes_ranges:false ~deep:true ty term
           in
           if goal <> Logic.Boolean true then (
-            Vc.emit_assumes vc assumptions;
-            Vc.emit_assume vc (Logic.( ==> ) valid_on_entry goal)))
+            Store.assumes head_store assumptions;
+            Store.assume head_store (Logic.( ==> ) valid_on_entry goal)))
         (Locals.find_opt key head_store.locals))
     preserved
 
-let assert_preserved_invariants vc (ctx : Places.context) location (next_store : Store.t) preserved
-    =
+let assert_preserved_invariants (ctx : Places.context) location (next_store : Store.t) preserved =
   List.iter
     (fun (key, ty, description, valid_on_entry) ->
       match Locals.find_opt key next_store.locals with
       | Some term when not (Store.is_known_valid next_store ty term) ->
           let goal, assumptions =
-            Places.expand_validity vc ctx.runner ~includes_ranges:false ~deep:true ty term
+            Places.expand_validity next_store ctx.runner ~includes_ranges:false ~deep:true ty term
           in
           if goal <> Logic.Boolean true then (
-            Vc.emit_assumes vc assumptions;
-            Vc.emit_assert vc
+            Store.assumes next_store assumptions;
+            Store.assert_ next_store
               (Vc.make_check location
                  (Preserved_invariant { type_ = ty; value = description })
                  (Logic.( ==> ) valid_on_entry goal)))

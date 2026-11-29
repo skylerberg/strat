@@ -14,16 +14,9 @@ type call_kind =
   | Without_contract
 
 val spend_call :
-  Vc.builder ->
-  Charges.tracker ->
-  Store.t ->
-  Callee.t ->
-  Store.passed_arg list ->
-  call_kind ->
-  Store.t
+  Charges.tracker -> Store.t -> Callee.t -> Store.passed_arg list -> call_kind -> Store.t
 
 val spend_indirect_call :
-  Vc.builder ->
   Charges.tracker ->
   Store.t ->
   location:Obligation.location ->
@@ -36,7 +29,6 @@ val spend_indirect_call :
   Store.t
 
 val spend_intrinsic :
-  Vc.builder ->
   Charges.tracker ->
   Store.t ->
   Intrinsic.operation ->

@@ -1,4 +1,5 @@
-let bind_parameters builder env symbols substitution (parameters : Mir.parameter list) =
+let bind_parameters (base_store : Store.t) env symbols substitution
+    (parameters : Mir.parameter list) =
   let store =
     List.fold_left
       (fun store (parameter : Mir.parameter) ->
@@ -9,10 +10,10 @@ let bind_parameters builder env symbols substitution (parameters : Mir.parameter
           | _ -> "parameter." ^ Env.read_parameter_name parameter
         in
         let term = Symbols.fresh symbols label (Encoding.sort_of ty) in
-        Vc.emit_assume builder (Encoding.make_in_range ty term);
-        Vc.emit_assume builder (Validity_theory.make_valid_term env ty term);
+        Store.assume_raw store (Encoding.make_in_range ty term);
+        Store.assume_raw store (Validity_theory.make_valid_term env ty term);
         Store.note_valid (Store.bind store (Locals.Core_local parameter.local) ty term) ty term)
-      Store.empty parameters
+      base_store parameters
   in
   Store.snapshot_old store
 
@@ -29,8 +30,8 @@ let is_capability_impl_method (lookups : Lookups.t) (path : Path.t) =
       | None -> false)
   | _ -> false
 
-let bind_callback_parameters builder (runner : Spec.runner) ~source ~substitution ~parameters
-    ~entry_store ~(own : Contracts.clauses) ~inherited =
+let bind_callback_parameters (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
+    ~(own : Contracts.clauses) ~inherited =
   let env = runner.env in
   let bind_param store index callback inherited_ctx =
     match List.nth_opt parameters index with
@@ -77,8 +78,7 @@ let bind_callback_parameters builder (runner : Spec.runner) ~source ~substitutio
                       (fun cb -> (inherited_ctx, cb))
                       (List.assoc_opt position trait_clauses.callbacks)
                   in
-                  Callbacks.check_impl_contract builder runner ~source ~substitution
-                    ~store:entry_store
+                  Callbacks.check_impl_contract runner ~source ~substitution ~store:entry_store
                     ~parameter:(Env.read_parameter_name parameter)
                     ~function_type ~own:own_cb ~trait
               | _ -> ())
@@ -91,7 +91,8 @@ let bind_callback_parameters builder (runner : Spec.runner) ~source ~substitutio
         store trait_clauses.callbacks
   | _ -> store
 
-let check_mut_parameters builder (runner : Spec.runner) ~substitution ~parameters ~location store =
+let check_mut_parameters (runner : Spec.runner) ~substitution ~parameters ~location
+    (store : Store.t) =
   List.iter
     (fun (parameter : Mir.parameter) ->
       if parameter.mode = Language.Mode.Mut then
@@ -103,13 +104,12 @@ let check_mut_parameters builder (runner : Spec.runner) ~substitution ~parameter
               | Self -> Self_at_return
               | _ -> Mut_parameter_at_return (Env.read_parameter_name parameter)
             in
-            ignore
-              (Calls.assert_type_invariant ~deep:true builder runner store ~location ~moment ty term))
+            ignore (Calls.assert_type_invariant ~deep:true runner store ~location ~moment ty term))
           (Locals.find_opt (Locals.Core_local parameter.local) store.locals))
     parameters
 
-let check_ensures builder (runner : Spec.runner) ~parameters ~entry_store ~all_cases ~location
-    ~moment ~result ?final_result ?(predicate = fun _ -> true) store =
+let check_ensures (runner : Spec.runner) ~parameters ~entry_store ~all_cases ~location ~moment
+    ~result ?final_result ?(predicate = fun _ -> true) (store : Store.t) =
   List.iter
     (fun ((clauses : Contracts.clauses), clause_sub) ->
       let spec_ctx =
@@ -120,8 +120,8 @@ let check_ensures builder (runner : Spec.runner) ~parameters ~entry_store ~all_c
         (fun (ensured : Mir.formula) ->
           if predicate ensured then (
             let evaluated = Spec.eval spec_ctx ensured in
-            Vc.emit_evaluated builder evaluated;
-            Vc.emit_assert builder
+            Store.emit_evaluated store evaluated;
+            Store.assert_ store
               (Vc.make_check ~holds_when:ensured.holds_when
                  ~cited:(clauses.callee.key, ensured.origin)
                  location
@@ -253,138 +253,120 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
       else
         match inherited with Some (clauses, _) -> clauses.decreases | None -> contract.decreases
     in
-    let full_vc, runner =
-      Vc.build (fun builder ->
-          if (not only_conditional) && Option.is_none ruled_out then
-            Verify_items.verify_defaults builder base_runner ~lambda_costs ~source ~substitution
-              ~path ~find_type:(fun ~variant:_ ~name ->
-                List.find_map
-                  (fun (param : Mir.parameter) ->
-                    if Env.read_parameter_name param = name then
-                      Some (Encoding.substitute_type env substitution param.type_)
-                    else None)
-                  contract.parameters);
-          let entry_store = bind_parameters builder env symbols substitution contract.parameters in
-          let term_entry_vc, termination, find_induction_premise, check_spec_call =
-            Termination.create base_runner ~source ~substitution ~parameters:contract.parameters
-              ~entry_store ~decreases:active_decreases
-          in
-          let runner = Lower.make_runner ~find_induction_premise ~check_spec_call env symbols in
-          let raw_promise_cases =
-            make_promise_cases env ~parameters:contract.parameters ~entry_store
-              ~counts_provider_potential:(is_capability_impl_method lookups path)
-              all_cases
-          in
-          let promises = List.concat_map (fun (_, _, ps) -> ps) raw_promise_cases in
-          let cost_tracker =
-            Charges.create_tracker runner ~lambda_costs ~substitution ~promises
-              ~body:(Some mir.body)
-          in
-          let entry_store =
-            if is_specification_only then entry_store
-            else
-              Store.init_costs entry_store
-                (List.map
-                   (fun (promise : Cost_promises.promise) ->
-                     (promise.counter, promise.clause.holds_when))
-                   promises
-                @ Cost_promises.list_loop_counters env entry_store.locals mir.body)
-          in
-          let promise_cases =
-            List.map
-              (fun (sub, locals, ps) -> (sub, { entry_store with locals }, ps))
-              raw_promise_cases
-          in
-          Verify_items.check_preconditions builder runner ~source ~path ~substitution
-            ~parameters:contract.parameters ~entry_store ~own ~inherited ~ruled_out;
-          Verify_items.check_trait_no_allocation_abort builder env ~condition ~path;
-          if not is_specification_only then
-            Cost_promises.check_promise_amounts builder runner ~substitution entry_store promises
-              ~output;
-          Vc.emit_block builder term_entry_vc;
-          let check_costs inner ~location ~result ?final_result store =
-            if not is_specification_only then
-              List.iter
-                (fun (clause_sub, clause_entry_store, case_promises) ->
-                  List.iter
-                    (fun promise ->
-                      Cost_promises.check_promise inner runner ~substitution:clause_sub
-                        clause_entry_store promise ~at:store ~result ~final_result ~location)
-                    case_promises)
-                promise_cases
-          in
-          let check_return inner ({ edge; value; origin } : Places.return_exit) =
-            let location = Env.locate env source origin in
-            let guard = Logic.conjunction edge.path in
-            Vc.emit_scope inner (fun scope_builder ->
-                Vc.emit_guard scope_builder guard;
-                (match (value, output) with
-                | Some term, Some out_ty ->
-                    ignore
-                      (Calls.assert_type_invariant ~deep:true scope_builder runner edge.store
-                         ~location ~moment:Returned_value out_ty term)
-                | _ -> ());
-                check_mut_parameters scope_builder runner ~substitution
-                  ~parameters:contract.parameters ~location edge.store;
-                check_ensures scope_builder runner ~parameters:contract.parameters ~entry_store
-                  ~all_cases ~location ~moment:At_return ~result:value edge.store);
-            Vc.emit_scope inner (fun scope_builder ->
-                Vc.emit_guard scope_builder guard;
-                check_costs scope_builder ~location ~result:value edge.store)
-          in
-          let check_yield inner ({ edge; mode; value; yielded; origin } : Places.yield_exit) =
-            let location = Env.locate env source origin in
-            let guard = Logic.conjunction edge.path in
-            let lend_ty = match lend_output with Some (_, ty) -> Some ty | None -> output in
-            Vc.emit_scope inner (fun scope_builder ->
-                Vc.emit_guard scope_builder guard;
-                Option.iter
-                  (fun ty ->
-                    ignore
-                      (Calls.assert_type_invariant ~deep:true scope_builder runner edge.store
-                         ~location ~moment:Part_lent ty value))
-                  lend_ty;
-                check_ensures scope_builder runner ~parameters:contract.parameters ~entry_store
-                  ~all_cases ~location ~moment:Where_lent ~result:(Some value)
-                  ~predicate:(fun ensured ->
-                    mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end ensured))
-                  edge.store;
-                if mode = Language.Mode.Mut then (
-                  let final_ty = Option.value lend_ty ~default:Types.unit in
-                  let final_term =
-                    Symbols.fresh symbols "final_result" (Encoding.sort_of final_ty)
-                  in
-                  Vc.emit_assume scope_builder
-                    (Validity_theory.make_valid_term env final_ty final_term);
-                  let final_store =
-                    Lends.write_yielded scope_builder runner ~source ~substitution
-                      ~infos:mir.body.locals edge.store yielded final_term
-                  in
-                  let _, final_store = Store.pop_all_lends final_store in
-                  check_mut_parameters scope_builder runner ~substitution
-                    ~parameters:contract.parameters ~location final_store;
-                  check_ensures scope_builder runner ~parameters:contract.parameters ~entry_store
-                    ~all_cases ~location ~moment:At_lend_end ~result:(Some value)
-                    ~final_result:final_term ~predicate:Spec.holds_at_lend_end final_store));
-            Vc.emit_scope inner (fun scope_builder ->
-                Vc.emit_guard scope_builder guard;
-                check_costs scope_builder ~location ~result:(Some value) edge.store)
-          in
-          let entry_store =
-            bind_callback_parameters builder runner ~source ~substitution
-              ~parameters:contract.parameters ~entry_store ~own ~inherited
-          in
-          Vc.emit_scope builder (fun body_builder ->
-              let out =
-                Lower.lower_body body_builder runner ~lambda_costs ~source ~substitution
-                  ~is_ghost:is_specification_only ~lambdas:mir.lambdas ~charges:cost_tracker
-                  ~termination:(Some termination) entry_store mir.body
-              in
-              List.iter (check_return body_builder) out.exits.returns;
-              List.iter (check_yield body_builder) out.exits.yields);
-          Vc.emit_block builder (Termination.check_body termination mir);
-          runner)
+    let root_store = Store.empty () in
+    if (not only_conditional) && Option.is_none ruled_out then
+      Verify_items.verify_defaults root_store base_runner ~lambda_costs ~source ~substitution ~path
+        ~find_type:(fun ~variant:_ ~name ->
+          List.find_map
+            (fun (param : Mir.parameter) ->
+              if Env.read_parameter_name param = name then
+                Some (Encoding.substitute_type env substitution param.type_)
+              else None)
+            contract.parameters);
+    let entry_store = bind_parameters root_store env symbols substitution contract.parameters in
+    let term_entry_vc, termination, find_induction_premise, check_spec_call =
+      Termination.create base_runner ~source ~substitution ~parameters:contract.parameters
+        ~entry_store ~decreases:active_decreases
     in
+    let runner = Lower.make_runner ~find_induction_premise ~check_spec_call env symbols in
+    let raw_promise_cases =
+      make_promise_cases env ~parameters:contract.parameters ~entry_store
+        ~counts_provider_potential:(is_capability_impl_method lookups path)
+        all_cases
+    in
+    let promises = List.concat_map (fun (_, _, ps) -> ps) raw_promise_cases in
+    let cost_tracker =
+      Charges.create_tracker runner ~lambda_costs ~substitution ~promises ~body:(Some mir.body)
+    in
+    let entry_store =
+      if is_specification_only then entry_store
+      else
+        Store.init_costs entry_store
+          (List.map
+             (fun (promise : Cost_promises.promise) -> (promise.counter, promise.clause.holds_when))
+             promises
+          @ Cost_promises.list_loop_counters env entry_store.locals mir.body)
+    in
+    let promise_cases =
+      List.map (fun (sub, locals, ps) -> (sub, { entry_store with locals }, ps)) raw_promise_cases
+    in
+    Verify_items.check_preconditions runner ~source ~path ~substitution
+      ~parameters:contract.parameters ~entry_store ~own ~inherited ~ruled_out;
+    Verify_items.check_trait_no_allocation_abort entry_store env ~condition ~path;
+    if not is_specification_only then
+      Cost_promises.check_promise_amounts runner ~substitution entry_store promises ~output;
+    Store.emit_block entry_store term_entry_vc;
+    let check_costs ~location ~result ?final_result store =
+      if not is_specification_only then
+        List.iter
+          (fun (clause_sub, clause_entry_store, case_promises) ->
+            List.iter
+              (fun promise ->
+                Cost_promises.check_promise runner ~substitution:clause_sub clause_entry_store
+                  promise ~at:store ~result ~final_result ~location)
+              case_promises)
+          promise_cases
+    in
+    let check_return ({ store; value; origin } : Places.return_exit) =
+      let location = Env.locate env source origin in
+      Store.scoped store (fun post_store ->
+          (match (value, output) with
+          | Some term, Some out_ty ->
+              ignore
+                (Calls.assert_type_invariant ~deep:true runner post_store ~location
+                   ~moment:Returned_value out_ty term)
+          | _ -> ());
+          check_mut_parameters runner ~substitution ~parameters:contract.parameters ~location
+            post_store;
+          check_ensures runner ~parameters:contract.parameters ~entry_store ~all_cases ~location
+            ~moment:At_return ~result:value post_store);
+      Store.scoped store (fun cost_store -> check_costs ~location ~result:value cost_store)
+    in
+    let check_yield ({ store; mode; value; yielded; origin } : Places.yield_exit) =
+      let location = Env.locate env source origin in
+      let lend_ty = match lend_output with Some (_, ty) -> Some ty | None -> output in
+      Store.scoped store (fun yield_store ->
+          Option.iter
+            (fun ty ->
+              ignore
+                (Calls.assert_type_invariant ~deep:true runner yield_store ~location
+                   ~moment:Part_lent ty value))
+            lend_ty;
+          check_ensures runner ~parameters:contract.parameters ~entry_store ~all_cases ~location
+            ~moment:Where_lent ~result:(Some value)
+            ~predicate:(fun ensured ->
+              mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end ensured))
+            yield_store;
+          if mode = Language.Mode.Mut then (
+            let final_ty = Option.value lend_ty ~default:Types.unit in
+            let final_term = Symbols.fresh symbols "final_result" (Encoding.sort_of final_ty) in
+            Store.assume yield_store (Validity_theory.make_valid_term env final_ty final_term);
+            let final_store =
+              Lends.write_yielded runner ~source ~substitution ~infos:mir.body.locals yield_store
+                yielded final_term
+            in
+            let _, final_store = Store.pop_all_lends final_store in
+            check_mut_parameters runner ~substitution ~parameters:contract.parameters ~location
+              final_store;
+            check_ensures runner ~parameters:contract.parameters ~entry_store ~all_cases ~location
+              ~moment:At_lend_end ~result:(Some value) ~final_result:final_term
+              ~predicate:Spec.holds_at_lend_end final_store));
+      Store.scoped store (fun cost_store -> check_costs ~location ~result:(Some value) cost_store)
+    in
+    let entry_store =
+      bind_callback_parameters runner ~source ~substitution ~parameters:contract.parameters
+        ~entry_store ~own ~inherited
+    in
+    Store.scoped entry_store (fun body_store ->
+        let out =
+          Lower.lower_body runner ~lambda_costs ~source ~substitution
+            ~is_ghost:is_specification_only ~lambdas:mir.lambdas ~charges:cost_tracker
+            ~termination:(Some termination) body_store mir.body
+        in
+        List.iter check_return out.exits.returns;
+        List.iter check_yield out.exits.yields);
+    Store.emit_block entry_store (Termination.check_body termination mir);
+    let full_vc = Vc.contents root_store.vc in
     let generated = Vc_gen.generate ~substitution ~only_conditional runner ~lambda_costs full_vc in
     (Verify_items.outcome_of_generated generated, generated.undecided)
 

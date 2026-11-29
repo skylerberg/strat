@@ -24,11 +24,10 @@ type context = {
   bound_vars : Logic.symbol list;
 }
 
-type exit_edge = { path : Logic.term list; store : Store.t }
-type return_exit = { edge : exit_edge; value : Logic.term option; origin : Core.origin }
+type return_exit = { store : Store.t; value : Logic.term option; origin : Core.origin }
 
 type yield_exit = {
-  edge : exit_edge;
+  store : Store.t;
   mode : Language.Mode.t;
   value : Logic.term;
   yielded : Mir.yielded;
@@ -36,15 +35,15 @@ type yield_exit = {
 }
 
 type cancel_exit = {
-  edge : exit_edge;
+  store : Store.t;
   winner : Mir.local;
   number : int;
   returned_key : Locals.local option;
 }
 
 type exits = {
-  breaks : exit_edge list;
-  continues : exit_edge list;
+  breaks : Store.t list;
+  continues : Store.t list;
   returns : return_exit list;
   yields : yield_exit list;
   cancels : cancel_exit list;
@@ -69,21 +68,18 @@ val make_context :
 
 val empty_pending_write : pending_write
 val combine_pending_writes : pending_write list -> pending_write
-val finalize_write : Vc.builder -> Store.t -> pending_write -> Store.t
+val finalize_write : Store.t -> pending_write -> Store.t
 val empty_exits : exits
 val has_exits : exits -> bool
 val continue_with : Store.t -> outcome
 val terminated : outcome
 val empty_block_outcome : block_outcome
-val guard_exits : Logic.term -> exits -> exits
 val append_exits : exits -> exits -> exits
 val map_exit_stores : (Store.t -> Store.t) -> exits -> exits
-val merge_exit_stores : (Logic.term * Store.t) list -> Store.t option
 val merge_return_values : return_exit list -> Logic.term option
 val resolve_aliases : context -> Store.t -> Mir.place -> (Logic.term * Mir.place) list
 
 val note_element_access :
-  Vc.builder ->
   context ->
   Store.t ->
   node:Core.id ->
@@ -93,18 +89,15 @@ val note_element_access :
   Store.t
 
 val find_operand_origin : Mir.operand -> Core.origin option
-val read_place : Vc.builder -> context -> Store.t -> Mir.place -> Logic.term
-val read_operand : Vc.builder -> context -> Store.t -> Mir.operand -> Logic.term
-val read_operand_recording : Vc.builder -> context -> Store.t -> Mir.operand -> Store.t * Logic.term
-
-val write_place_staged :
-  Vc.builder -> context -> Store.t -> Mir.place -> Logic.term -> Store.t * pending_write
-
-val write_place : Vc.builder -> context -> Store.t -> Mir.place -> Logic.term -> Store.t
-val record_place_accesses : Vc.builder -> context -> Store.t -> Mir.place -> Store.t
+val read_place : context -> Store.t -> Mir.place -> Logic.term
+val read_operand : context -> Store.t -> Mir.operand -> Logic.term
+val read_operand_recording : context -> Store.t -> Mir.operand -> Store.t * Logic.term
+val write_place_staged : context -> Store.t -> Mir.place -> Logic.term -> Store.t * pending_write
+val write_place : context -> Store.t -> Mir.place -> Logic.term -> Store.t
+val record_place_accesses : context -> Store.t -> Mir.place -> Store.t
 
 val expand_validity :
-  Vc.builder ->
+  Store.t ->
   Spec.runner ->
   includes_ranges:bool ->
   deep:bool ->

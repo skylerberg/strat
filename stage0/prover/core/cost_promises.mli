@@ -23,7 +23,6 @@ val collect_blocked_holders :
   Spec.runner -> Types.substitution -> promise list -> Mir.body option -> string list
 
 val check_promise_amounts :
-  Vc.builder ->
   Spec.runner ->
   substitution:Types.substitution ->
   Store.t ->
@@ -33,7 +32,6 @@ val check_promise_amounts :
 
 val check_promise :
   ?cited:Resolve.Names.key * Core.origin ->
-  Vc.builder ->
   Spec.runner ->
   substitution:Types.substitution ->
   Store.t ->

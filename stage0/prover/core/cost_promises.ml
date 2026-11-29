@@ -202,7 +202,7 @@ let formula_mentions_result (formula : Mir.formula) =
     formula;
   !mentions_result
 
-let check_promise_amounts vc (runner : Spec.runner) ~substitution (start : Store.t)
+let check_promise_amounts (runner : Spec.runner) ~substitution (start : Store.t)
     (promises : promise list) ~output =
   List.iter
     (fun (promise : promise) ->
@@ -223,11 +223,11 @@ let check_promise_amounts vc (runner : Spec.runner) ~substitution (start : Store
                ~holds_when:promise.clause.holds_when start)
             amount_formula
         in
-        Vc.emit_evaluated vc ev)
+        Store.emit_evaluated start ev)
     promises
 
-let check_promise ?cited vc (runner : Spec.runner) ~substitution (store : Store.t)
-    (promise : promise) ~(at : Store.t) ~result ~final_result ~location =
+let check_promise ?cited (runner : Spec.runner) ~substitution (store : Store.t) (promise : promise)
+    ~(at : Store.t) ~result ~final_result ~location =
   let holds_when = promise.clause.holds_when in
   match Conditions.decide runner.env ~substitution holds_when with
   | Elsewhere _ -> ()
@@ -242,7 +242,7 @@ let check_promise ?cited vc (runner : Spec.runner) ~substitution (store : Store.
              ?final_result ~holds_when store)
           amount_formula
       in
-      Vc.emit_evaluated vc ev;
+      Store.emit_evaluated at ev;
       let amount = ev.term in
       let goal =
         match promise.counter.counting with
@@ -264,5 +264,5 @@ let check_promise ?cited vc (runner : Spec.runner) ~substitution (store : Store.
                else Own_promise { counting; clause });
           }
       in
-      Vc.emit_assert vc
+      Store.assert_ at
         (Vc.make_check ?cited ~holds_when ~cost_comparison:(spent, amount) location obligation goal)

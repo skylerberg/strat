@@ -41,11 +41,10 @@ val is_bounded_counter : tracker -> Costs.counter -> bool
 val make_may_be_target : tracker -> Store.t -> Logic.term -> Types.ty -> Logic.term -> Logic.term
 val lambda_captures_target : tracker -> Logic.term -> Logic.term -> bool
 val passes_recursive_lambda : tracker -> Store.passed_arg list -> bool
-val declare_bounded_amount : Vc.builder -> Symbols.t -> Logic.term -> Logic.term
-val declare_unknown_amount : Vc.builder -> Symbols.t -> Costs.counter -> Logic.term
+val declare_bounded_amount : Store.t -> Symbols.t -> Logic.term -> Logic.term
+val declare_unknown_amount : Store.t -> Symbols.t -> Costs.counter -> Logic.term
 
 val spend_operation :
-  Vc.builder ->
   tracker ->
   after:Store.t ->
   ?note:(Costs.counter -> Logic.term -> unit) ->
@@ -55,10 +54,9 @@ val spend_operation :
 
 val spend_step : Store.t -> Store.t
 val spend_construction : tracker -> Store.t -> Types.ty -> string option -> Store.t
-val spend_declared_potential : Vc.builder -> tracker -> Store.t -> Types.ty -> Logic.term -> Store.t
+val spend_declared_potential : tracker -> Store.t -> Types.ty -> Logic.term -> Store.t
 
 val spend_enclosing_change :
-  Vc.builder ->
   tracker ->
   before:Store.t ->
   after:Store.t ->
@@ -73,12 +71,6 @@ val spend_forgotten :
 val spend_provided : Store.t -> Logic.term Lazy.t -> Store.t
 
 val spend_copy :
-  ?literal:Language.Literal.t ->
-  Vc.builder ->
-  tracker ->
-  Store.t ->
-  declared:Types.ty ->
-  Logic.term ->
-  Store.t
+  ?literal:Language.Literal.t -> tracker -> Store.t -> declared:Types.ty -> Logic.term -> Store.t
 
-val spend_wait_for_tasks : Vc.builder -> tracker -> Store.t -> Store.t
+val spend_wait_for_tasks : tracker -> Store.t -> Store.t

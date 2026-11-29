@@ -1,15 +1,15 @@
-let read_range_bounds ~lower_block vc (ctx : Places.context) (store : Store.t) ~part_ty ~elements
+let read_range_bounds ~lower_block (ctx : Places.context) (store : Store.t) ~part_ty ~elements
     ~start ~stop ~inclusive =
   let after_count, count_value =
     match elements with
     | Some { Mir.count; _ } -> (
-        match (lower_block vc ctx store count : Places.block_outcome).value with
+        match (lower_block ctx store count : Places.block_outcome).value with
         | Some (after, term) -> (after, Some term)
         | None -> (store, None))
     | None -> (store, None)
   in
-  let start_term = Places.read_operand vc ctx after_count start in
-  let stop_term = Option.value count_value ~default:(Places.read_operand vc ctx after_count stop) in
+  let start_term = Places.read_operand ctx after_count start in
+  let stop_term = Option.value count_value ~default:(Places.read_operand ctx after_count stop) in
   let raw =
     Logic.normalize_linear
       (Encoding.count_values part_ty ~low:start_term ~high:stop_term ~inclusive)
@@ -21,18 +21,22 @@ let read_range_bounds ~lower_block vc (ctx : Places.context) (store : Store.t) ~
   in
   (after_count, start_term, stop_term, total_count, Encoding.offset_value part_ty ~low:start_term)
 
-let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.context)
-    (store : Store.t) ~quantifier ~decides ~part_key ~part_ty ~elements ~start ~stop ~inclusive
+let lower_quantified_range ~lower_statements ~lower_block (ctx : Places.context) (store : Store.t)
+    ~quantifier ~decides ~part_key ~part_ty ~elements ~start ~stop ~inclusive
     ~(bindings : Mir.block) ~(body : Mir.block) : Places.outcome =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let after_count, start_term, stop_term, total_count, _ =
-    read_range_bounds ~lower_block vc ctx store ~part_ty ~elements ~start ~stop ~inclusive
+    read_range_bounds ~lower_block ctx store ~part_ty ~elements ~start ~stop ~inclusive
   in
   let mark = Symbols.mark symbols in
   let idx_var = Symbols.fresh_constant symbols "q_idx" Logic.Int in
   let idx = Logic.Symbol idx_var in
   let in_bounds = Encoding.make_in_values part_ty idx ~low:start_term ~high:stop_term ~inclusive in
-  let q_store = Store.note_valid (Store.bind after_count part_key part_ty idx) part_ty idx in
+  let q_store =
+    Store.note_valid
+      (Store.bind { after_count with condition = Logic.Boolean true } part_key part_ty idx)
+      part_ty idx
+  in
   let decides_key = Locals.make_key ctx.infos decides in
   let decides_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(decides).type_ in
   let q_ctx = { ctx with bound_vars = idx_var :: ctx.bound_vars } in
@@ -40,15 +44,13 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
     Symbols.with_binders symbols
       [ (idx_var, Logic.Int) ]
       (fun () ->
-        Vc.build (fun builder ->
+        Store.capture q_store (fun local_store ->
             match
-              (lower_statements builder q_ctx q_store bindings.statements : Places.outcome)
-                .fallthrough
+              (lower_statements q_ctx local_store bindings.statements : Places.outcome).fallthrough
             with
             | Some after_bind -> (
                 match
-                  (lower_statements builder q_ctx after_bind body.statements : Places.outcome)
-                    .fallthrough
+                  (lower_statements q_ctx after_bind body.statements : Places.outcome).fallthrough
                 with
                 | Some after_body ->
                     ( Option.value
@@ -56,12 +58,12 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
                         ~default:(Logic.Boolean (quantifier = Language.Quantifier.Forall)),
                       after_body )
                 | None -> (Symbols.fresh symbols "diverged" Logic.Bool, after_bind))
-            | None -> (Symbols.fresh symbols "diverged" Logic.Bool, q_store)))
+            | None -> (Symbols.fresh symbols "diverged" Logic.Bool, local_store)))
   in
-  Vc.emit_scope vc (fun inner ->
-      Vc.emit_guard inner in_bounds;
-      Vc.emit_assume inner (Encoding.make_in_range part_ty idx);
-      Vc.emit_block inner iter_vc);
+  Store.scoped after_count (fun scoped_store ->
+      let q_guard_store = Store.restrict scoped_store in_bounds in
+      Store.assume q_guard_store (Encoding.make_in_range part_ty idx);
+      Store.emit_block q_guard_store iter_vc);
   let after_count =
     if after_count.costs.spent = [] || ctx.is_ghost then after_count
     else
@@ -72,7 +74,7 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
               (Store.lookup_spent q_after_store counter)
           in
           if Symbols.mentions_fresh_since mark spent || Logic.mentions [ idx_var ] spent then
-            Charges.declare_unknown_amount vc symbols counter
+            Charges.declare_unknown_amount after_count symbols counter
           else
             match counter.counting with
             | Units ->
@@ -81,10 +83,10 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
                   (Logic.int 1)
             | At_most | Exactly ->
                 if spent = Costs.zero then Costs.zero
-                else Charges.declare_unknown_amount vc symbols counter)
+                else Charges.declare_unknown_amount after_count symbols counter)
   in
   let iter_assumptions = Vc.export_assumptions ~include_asserts:true iter_vc in
-  Vc.emit_assumes vc
+  Store.assumes after_count
     (Loops.lift_bound_assumptions idx_var ~in_bounds
        ~nonempty:(Logic.less (Logic.int 0) total_count)
        iter_assumptions);
@@ -95,7 +97,7 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
     | Exists -> Logic.Exists ([ (idx_var, Logic.Int) ], Logic.( &&& ) in_bounds holds)
   in
   let scoped_facts = List.filter (fun fact -> Logic.mentions [ idx_var ] fact) iter_assumptions in
-  if scoped_facts <> [] then Vc.emit_note vc (Quantifier_facts (result_term, scoped_facts));
+  if scoped_facts <> [] then Store.note after_count (Quantifier_facts (result_term, scoped_facts));
   Places.continue_with (Store.bind after_count decides_key decides_ty result_term)
 
 let split_at_lend lent statements =
@@ -107,8 +109,8 @@ let split_at_lend lent statements =
   in
   scan [] statements
 
-let build_range_prefix_facts ~lower_statements builder (ctx : Places.context)
-    (frame : Cursor_loops.visited_frame) ~elements ~part_at ~element_prefix head_store =
+let build_range_prefix_facts ~lower_statements (ctx : Places.context)
+    (frame : Cursor_loops.visited_frame) ~elements ~part_at ~element_prefix (head_store : Store.t) =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   match elements with
   | None ->
@@ -119,7 +121,9 @@ let build_range_prefix_facts ~lower_statements builder (ctx : Places.context)
   | Some { Mir.collection; element; _ } -> (
       try
         let col_ty = Encoding.compute_place_type env ctx.substitution ctx.infos collection in
-        let _, col_term = Vc.build (fun cb -> Places.read_place cb ctx head_store collection) in
+        let _, col_term =
+          Store.capture head_store (fun local_store -> Places.read_place ctx local_store collection)
+        in
         match Sequences.model_of env col_ty col_term with
         | Some (elem, model) ->
             [
@@ -137,7 +141,9 @@ let build_range_prefix_facts ~lower_statements builder (ctx : Places.context)
                   let pos_part = part_at pos in
                   let pos_store =
                     Store.note_valid
-                      (Store.bind head_store frame.part_key frame.part_ty pos_part)
+                      (Store.bind
+                         { head_store with condition = Logic.Boolean true }
+                         frame.part_key frame.part_ty pos_part)
                       frame.part_ty pos_part
                   in
                   let ghost_ctx =
@@ -152,14 +158,16 @@ let build_range_prefix_facts ~lower_statements builder (ctx : Places.context)
                     Symbols.with_binders symbols
                       [ (pos_var, Logic.Int) ]
                       (fun () ->
-                        Vc.build (fun lb ->
+                        Store.capture pos_store (fun local_store ->
                             Option.bind
-                              (lower_statements lb ghost_ctx pos_store element_prefix
+                              (lower_statements ghost_ctx local_store element_prefix
                                 : Places.outcome)
                                 .fallthrough (fun after ->
                                 Locals.find_opt (Locals.make_key ctx.infos lent) after.locals)))
                   in
-                  List.iter (function Vc.Note note -> Vc.emit_note builder note | _ -> ()) lent_vc;
+                  List.iter
+                    (function Vc.Note note -> Store.note head_store note | _ -> ())
+                    lent_vc;
                   let lifted =
                     Loops.lift_bound_assumptions pos_var ~in_bounds:pos_in_bounds
                       ~nonempty:(Logic.less (Logic.int 0) frame.head_len)
@@ -191,14 +199,16 @@ let build_range_prefix_facts ~lower_statements builder (ctx : Places.context)
             lent_facts @ ext_facts
       with Env.Unsupported _ -> [])
 
-let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : Store.t)
+let lower_range_for ~lower_statements ~lower_block (ctx : Places.context) (store : Store.t)
     (frame : Cursor_loops.visited_frame) ~(loop : Mir.loop) ~elements ~(bindings : Mir.block)
     ~(body : Mir.block) ~start ~stop ~inclusive : Places.outcome =
-  let bounds_vc, (after_count, _, stop_term, total_count, part_at) =
-    Vc.build (fun builder ->
-        read_range_bounds ~lower_block builder ctx store ~part_ty:frame.part_ty ~elements ~start
-          ~stop ~inclusive)
+  let symbols = ctx.runner.symbols in
+  let pre_loop_mark = Store.mark store in
+  let after_count, _, stop_term, total_count, part_at =
+    read_range_bounds ~lower_block ctx store ~part_ty:frame.part_ty ~elements ~start ~stop
+      ~inclusive
   in
+  Store.assumes after_count frame.entry_visited_facts;
   let element_prefix, loop_body_stmts =
     match elements with
     | Some { Mir.element = Lent_by_call lent; _ } ->
@@ -215,10 +225,12 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
     in
     if elements <> None then bound
     else
-      Option.value
-        (snd (Vc.build (fun builder -> lower_statements builder ctx bound bindings.statements)))
+      Option.fold ~none:bound
+        ~some:(fun after -> { after with vc = base_store.vc; condition = base_store.condition })
+        (snd
+           (Store.capture bound (fun local_store ->
+                lower_statements ctx local_store bindings.statements)))
           .Places.fallthrough
-        ~default:bound
   in
   let collection_is_modified =
     match elements with
@@ -237,17 +249,18 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
       ~entry_store:
         (bind_index (Store.with_visited after_count (Some frame.empty_visited)) (Logic.int 0))
       ~loop ~invariants:frame.invariants ~modified_parts:frame.modified_parts
-      ~extra_before_vc:(bounds_vc @ frame.entry_visited_vc)
-      ~prepare_head:(fun builder havoced loop_costs ->
+      ~prepare_head:(fun havoced loop_costs ->
         let head_store = Store.with_visited havoced (Some frame.head_visited) in
         let col_facts =
-          build_range_prefix_facts ~lower_statements builder ctx frame ~elements ~part_at
-            ~element_prefix head_store
+          build_range_prefix_facts ~lower_statements ctx frame ~elements ~part_at ~element_prefix
+            head_store
         in
         let head_count_assumes =
           match elements with
           | Some { count; _ } when collection_is_modified -> (
-              let count_vc, count_out = Vc.build (fun cb -> lower_block cb ctx head_store count) in
+              let count_vc, count_out =
+                Store.capture head_store (fun count_store -> lower_block ctx count_store count)
+              in
               match count_out.Places.value with
               | Some (_, head_stop) ->
                   Vc.export_assumptions ~include_asserts:true count_vc
@@ -255,7 +268,7 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
               | None -> [])
           | _ -> []
         in
-        Vc.emit_assumes builder
+        Store.assumes head_store
           ([
              frame.head_len_fact;
              Logic.(less_equal (int 0) frame.head_len &&& less_equal frame.head_len total_count);
@@ -264,14 +277,23 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
         ( head_store,
           bind_index head_store frame.head_len,
           Option.map (fun _ -> frame.head_len) loop_costs,
-          [],
           () ))
   in
+  let loop_facts = Store.facts_since store pre_loop_mark in
   let current_part = part_at frame.head_len and has_more = Logic.less frame.head_len total_count in
+  let iter_base =
+    if ctx.bound_vars = [] then Store.restrict ~symbols started.head_store has_more
+    else Store.restrict started.head_store has_more
+  in
+  let normal_exit =
+    if ctx.bound_vars = [] then Store.restrict ~symbols started.head_store (Logic.not_ has_more)
+    else Store.restrict started.head_store (Logic.not_ has_more)
+  in
+  Store.assume iter_base (Encoding.make_in_range frame.part_ty current_part);
   let iter_store =
     Charges.spend_step
       (Store.note_valid
-         (Store.bind started.head_store frame.part_key frame.part_ty current_part)
+         (Store.bind iter_base frame.part_key frame.part_ty current_part)
          frame.part_ty current_part)
   in
   let advance_for_invariants target_store =
@@ -281,63 +303,54 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
     ( Logic.less (Logic.add frame.head_len (Logic.int 1)) total_count,
       advance_for_invariants target_store )
   in
-  let count_unchanged_check inner next_store =
+  let count_unchanged_check next_store =
     match elements with
     | Some { count; _ } when collection_is_modified ->
         Option.iter
-          (fun (_, after_stop) ->
-            Vc.emit_assert inner
+          (fun (after_count_store, after_stop) ->
+            Store.assert_ after_count_store
               (Vc.make_check frame.loop_location Element_count_changes
                  (Logic.equal after_stop stop_term)))
-          (lower_block inner ctx next_store count).Places.value
+          (lower_block ctx next_store count).Places.value
     | _ -> ()
   in
-  let body_vc, fallthrough_guard, body_out, prepared_opt, back_edge_vc =
-    Loops.run_iteration_body ~lower_statements ctx iter_store ~prefix_vc:[] ~bindings:element_prefix
+  let body_out, appended_item_opt =
+    Loops.run_iteration_body ~lower_statements ctx iter_store ~bindings:element_prefix
       ~prepare:(fun after_bind ->
         let appended_item =
           match elements with
           | Some { element = Lent_by_call local; _ } ->
               Locals.find_opt (Locals.make_key ctx.infos local) after_bind.locals
           | Some { element = Sequence_element { place; _ }; _ } ->
-              Some (snd (Vc.build (fun builder -> Places.read_place builder ctx after_bind place)))
+              Some
+                (snd
+                   (Store.capture after_bind (fun local_store ->
+                        Places.read_place ctx local_store place)))
           | None -> Some current_part
         in
-        let measure_vc, measure =
-          Vc.build (fun builder ->
-              match frame.decreases with
-              | Some formulas ->
-                  Loops.Explicit (formulas, Loops.eval_measures builder ctx after_bind formulas)
-              | None -> Terminating)
+        let measure =
+          match frame.decreases with
+          | Some formulas -> Loops.Explicit (formulas, Loops.eval_measures ctx after_bind formulas)
+          | None -> Terminating
         in
-        ( (appended_item, measure_vc),
+        ( appended_item,
           Cursor_loops.make_back_edge ~lower_statements ctx frame ~preserved:started.preserved
             ~extra_check:count_unchanged_check ~appended_item ~advance_for_invariants
             ~advance_for_decreases measure ))
       loop_body_stmts
   in
-  let appended_item, measure_vc = Option.value prepared_opt ~default:(None, []) in
-  let step_cost_vc =
-    if started.loop_costs_opt = None then []
-    else
-      Cursor_loops.step_visited_vc ctx.runner.symbols frame
-        ~next_visited:frame.next_visited_for_cost appended_item
-  in
-  let loop_facts =
-    Vc.export_assumptions ~include_asserts:true
-      (started.before_head_defs_vc @ started.after_head_defs_vc)
-  in
-  Loops.finish_loop vc ctx ~loop started ~extra_after_head_vc:[] ~iteration_bounds:[ total_count ]
+  let appended_item = Option.join appended_item_opt in
+  if Option.is_some started.loop_costs_opt then
+    Cursor_loops.emit_step_visited iter_base symbols frame ~next_visited:frame.next_visited_for_cost
+      appended_item;
+  Loops.finish_loop ctx ~loop started ~iteration_bounds:[ total_count ]
     ~leave_mode:(Counted { total_count; head_count = frame.head_len; loop_facts })
-    ~has_more
-    ~iter_prefix_vc:(Vc.assume (Encoding.make_in_range frame.part_ty current_part) @ measure_vc)
-    ~body_vc ~fallthrough_guard ~body_out ~step_cost_vc ~back_edge_vc ~failed_vc:[]
-    ~normal_exit:(Some (Logic.not_ has_more, started.head_store))
+    ~iter_condition:iter_base.condition ~body_out ~normal_exit:(Some normal_exit)
     ~advance_for_cost:(fun target_store ->
       advance_for_invariants (Store.with_visited target_store (Some frame.next_visited_for_cost)))
     ~restore_visited:frame.restore_visited
 
-let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : Store.t)
+let lower_for ~lower_statements ~lower_block (ctx : Places.context) (store : Store.t)
     ~(loop : Mir.loop) ~(iteration : Mir.iteration) ~(part : Mir.local)
     ~(elements : Mir.elements option) ~(bindings : Mir.block) ~(body : Mir.block) : Places.outcome =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
@@ -345,10 +358,10 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
   let part_key = Locals.make_key ctx.infos part in
   match (iteration, loop.quantified) with
   | Range { start; stop; inclusive }, Some { quantifier; decides } ->
-      lower_quantified_range ~lower_statements ~lower_block vc ctx store ~quantifier ~decides
-        ~part_key ~part_ty ~elements ~start ~stop ~inclusive ~bindings ~body
+      lower_quantified_range ~lower_statements ~lower_block ctx store ~quantifier ~decides ~part_key
+        ~part_ty ~elements ~start ~stop ~inclusive ~bindings ~body
   | _ -> (
-      let invariants, decreases = Loops.extract_clauses vc ctx loop in
+      let invariants, decreases = Loops.extract_clauses ctx store loop in
       let visited_elem_ty =
         match elements with
         | Some { element = Lent_by_call local; _ } ->
@@ -387,12 +400,11 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
           visited_ty;
           visited_sort;
           empty_visited;
-          entry_visited_vc =
-            Vc.assume_all
-              [
-                Logic.equal (Sequences.make_length visited_elem_ty empty_visited) (Logic.int 0);
-                Sequences.make_empty_sum_axiom symbols visited_elem_ty empty_visited;
-              ];
+          entry_visited_facts =
+            [
+              Logic.equal (Sequences.make_length visited_elem_ty empty_visited) (Logic.int 0);
+              Sequences.make_empty_sum_axiom symbols visited_elem_ty empty_visited;
+            ];
           head_visited;
           head_len;
           head_len_fact = Logic.equal (Sequences.make_length visited_elem_ty head_visited) head_len;
@@ -405,8 +417,8 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
       in
       match iteration with
       | Range { start; stop; inclusive } ->
-          lower_range_for ~lower_statements ~lower_block vc ctx store frame ~loop ~elements
-            ~bindings ~body ~start ~stop ~inclusive
+          lower_range_for ~lower_statements ~lower_block ctx store frame ~loop ~elements ~bindings
+            ~body ~start ~stop ~inclusive
       | Pull { cursor; next; next_origin } ->
-          Cursor_loops.lower_pull_for ~lower_statements vc ctx store frame ~loop ~bindings ~body
+          Cursor_loops.lower_pull_for ~lower_statements ctx store frame ~loop ~bindings ~body
             ~cursor ~next ~next_origin)

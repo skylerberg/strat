@@ -7,7 +7,6 @@ val make_runner :
   Spec.runner
 
 val lower_body :
-  Vc.builder ->
   Spec.runner ->
   lambda_costs:Charges.lambda_costs ->
   source:Env.source ->

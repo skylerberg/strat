@@ -9,7 +9,7 @@ type visited_frame = {
   visited_ty : Types.ty;
   visited_sort : Logic.sort;
   empty_visited : Logic.term;
-  entry_visited_vc : Vc.block;
+  entry_visited_facts : Logic.term list;
   head_visited : Logic.term;
   head_len : Logic.term;
   head_len_fact : Logic.term;
@@ -18,29 +18,27 @@ type visited_frame = {
   restore_visited : Store.t -> Store.t;
 }
 
-let step_visited_vc symbols frame ~next_visited = function
+let emit_step_visited (store : Store.t) symbols frame ~next_visited = function
   | Some item ->
-      Vc.assume_all
+      Store.assumes store
         (Sequences.make_append_axioms symbols frame.visited_elem_ty frame.head_visited next_visited
            item)
   | None ->
-      Vc.assume
+      Store.assume store
         (Logic.equal
            (Sequences.make_length frame.visited_elem_ty next_visited)
            (Logic.add frame.head_len (Logic.int 1)))
 
 let make_back_edge ~lower_statements (ctx : Places.context) frame ~preserved
-    ?(extra_check = fun _ _ -> ()) ~appended_item ~advance_for_invariants ~advance_for_decreases
-    measure inner next_store =
+    ?(extra_check = fun _ -> ()) ~appended_item ~advance_for_invariants ~advance_for_decreases
+    measure (next_store : Store.t) =
   let next_visited = Symbols.fresh ctx.runner.symbols "visited.next" frame.visited_sort in
   let next_store = Store.with_visited next_store (Some next_visited) in
-  Vc.emit_block inner (step_visited_vc ctx.runner.symbols frame ~next_visited appended_item);
-  Loops.assert_invariants inner ctx
-    (advance_for_invariants next_store)
-    After_iteration frame.invariants;
-  Frame_analysis.assert_preserved_invariants inner ctx frame.loop_location next_store preserved;
-  extra_check inner next_store;
-  Loops.check_termination_step inner ~lower_statements ctx ~loop_location:frame.loop_location
+  emit_step_visited next_store ctx.runner.symbols frame ~next_visited appended_item;
+  Loops.assert_invariants ctx (advance_for_invariants next_store) After_iteration frame.invariants;
+  Frame_analysis.assert_preserved_invariants ctx frame.loop_location next_store preserved;
+  extra_check next_store;
+  Loops.check_termination_step ~lower_statements ctx ~loop_location:frame.loop_location
     ~allows_forever:frame.allows_forever ~advance_for_decreases measure next_store
 
 let loop_mentions_visited (loop : Mir.loop) =
@@ -84,7 +82,7 @@ let make_cursor_model_reader (ctx : Places.context) ~cursor ~cursor_ty ~visited_
                })
             ~lends:None ~uses:Types.no_capabilities
         in
-        fun builder read_store ->
+        fun read_store ->
           let arg : Store.passed_arg =
             {
               position = 0;
@@ -92,11 +90,11 @@ let make_cursor_model_reader (ctx : Places.context) ~cursor ~cursor_ty ~visited_
               place = None;
               type_ = cursor_ty;
               declared_type = cursor_ty;
-              term = Places.read_place builder ctx read_store cursor;
+              term = Places.read_place ctx read_store cursor;
             }
           in
           snd
-            (Calls.apply builder
+            (Calls.apply
                { ctx with is_ghost = true; charges = None }
                read_store ~origin:next_origin ~result_type:visited_ty
                ~declared_result_type:visited_ty model_callee [ arg ]))
@@ -121,7 +119,7 @@ let states_only_amortized (callee : Callee.t) =
         costs
   | _ -> false
 
-let lower_pull_for ~lower_statements vc (ctx : Places.context) (store : Store.t) frame
+let lower_pull_for ~lower_statements (ctx : Places.context) (store : Store.t) frame
     ~(loop : Mir.loop) ~(bindings : Mir.block) ~(body : Mir.block) ~cursor ~(next : Mir.callee)
     ~next_origin : Places.outcome =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
@@ -130,15 +128,13 @@ let lower_pull_for ~lower_statements vc (ctx : Places.context) (store : Store.t)
   let option_ty =
     Types.Named { path = Well_known.make_path Option; arguments = [ Types.Type frame.part_ty ] }
   in
-  let init_model_vc, init_model_opt =
-    match
-      make_cursor_model_reader ctx ~cursor ~cursor_ty ~visited_ty:frame.visited_ty ~next_origin loop
-    with
-    | None -> ([], None)
-    | Some read_model ->
-        let init_vc, init_model = Vc.build (fun builder -> read_model builder store) in
-        (init_vc, Some (read_model, init_model))
+  let init_model_opt =
+    Option.map
+      (fun read_model -> (read_model, read_model store))
+      (make_cursor_model_reader ctx ~cursor ~cursor_ty ~visited_ty:frame.visited_ty ~next_origin
+         loop)
   in
+  Store.assumes store frame.entry_visited_facts;
   let next_callee = Callee.resolve env ctx.substitution next.target ~lends:None ~uses:next.uses in
   let holds_parts =
     if states_only_amortized next_callee then frame.modified_parts
@@ -148,79 +144,66 @@ let lower_pull_for ~lower_statements vc (ctx : Places.context) (store : Store.t)
     Loops.start_loop ctx ~cost_store:store
       ~entry_store:(Store.with_visited store (Some frame.empty_visited))
       ~loop ~invariants:frame.invariants ~modified_parts:frame.modified_parts ~holds_parts
-      ~extra_before_vc:(init_model_vc @ frame.entry_visited_vc)
-      ~prepare_head:(fun builder havoced loop_costs ->
+      ~prepare_head:(fun havoced loop_costs ->
         let head_store = Store.with_visited havoced (Some frame.head_visited) in
-        Vc.emit_assumes builder
+        Store.assumes head_store
           [ frame.head_len_fact; Logic.less_equal (Logic.int 0) frame.head_len ];
-        let head_model_vc, head_model_info =
-          match init_model_opt with
-          | None -> ([], None)
-          | Some (read_model, init_model) ->
-              let hvc, head_model = Vc.build (fun hb -> read_model hb head_store) in
+        let head_model_info =
+          Option.map
+            (fun (read_model, init_model) ->
+              let head_model = read_model head_store in
               let init_len = seq_len init_model and head_m_len = seq_len head_model in
-              ( hvc
-                @ Vc.assume_all
-                    [
-                      Logic.(
-                        less_equal (int 0) frame.head_len &&& less_equal frame.head_len init_len);
-                      Logic.equal (Logic.add frame.head_len head_m_len) init_len;
-                      Loops.make_prefix_equal_axiom "cursor.visited" ~trigger:frame.head_visited
-                        frame.visited_elem_ty frame.head_visited frame.head_len
-                        (Sequences.make_at frame.visited_elem_ty init_model);
-                      Loops.make_prefix_equal_axiom "cursor.remaining" ~trigger:head_model
-                        frame.visited_elem_ty head_model head_m_len (fun pos ->
-                          Sequences.make_at frame.visited_elem_ty init_model
-                            (Logic.add frame.head_len pos));
-                      Sequence_theory.make_extensionality symbols frame.visited_elem_ty
-                        frame.head_visited init_model;
-                    ],
-                Some (read_model, init_model, head_model) )
+              Store.assumes head_store
+                [
+                  Logic.(less_equal (int 0) frame.head_len &&& less_equal frame.head_len init_len);
+                  Logic.equal (Logic.add frame.head_len head_m_len) init_len;
+                  Loops.make_prefix_equal_axiom "cursor.visited" ~trigger:frame.head_visited
+                    frame.visited_elem_ty frame.head_visited frame.head_len
+                    (Sequences.make_at frame.visited_elem_ty init_model);
+                  Loops.make_prefix_equal_axiom "cursor.remaining" ~trigger:head_model
+                    frame.visited_elem_ty head_model head_m_len (fun pos ->
+                      Sequences.make_at frame.visited_elem_ty init_model
+                        (Logic.add frame.head_len pos));
+                  Sequence_theory.make_extensionality symbols frame.visited_elem_ty
+                    frame.head_visited init_model;
+                ];
+              (read_model, init_model, head_model))
+            init_model_opt
         in
-        ( head_store,
-          head_store,
-          Option.map (fun _ -> frame.head_len) loop_costs,
-          head_model_vc,
-          head_model_info ))
+        (head_store, head_store, Option.map (fun _ -> frame.head_len) loop_costs, head_model_info))
   in
-  let pre_next_measure_vc, pre_next_measure =
-    Vc.build (fun builder ->
-        match frame.decreases with
-        | Some formulas ->
-            Loops.Explicit (formulas, Loops.eval_measures builder ctx started.head_store formulas)
-        | None when Types.may_use (Built_in Run_forever) next_callee.uses -> Unmeasured
-        | None -> Terminating)
+  let pre_next_measure =
+    match frame.decreases with
+    | Some formulas -> Loops.Explicit (formulas, Loops.eval_measures ctx started.head_store formulas)
+    | None when Types.may_use (Built_in Run_forever) next_callee.uses -> Unmeasured
+    | None -> Terminating
   in
-  let iter_bound_vc, iteration_bounds =
-    Vc.build (fun builder ->
-        Loops.compute_measure_bounds builder ~lower_statements ctx ~entry_store:store
-          ~iterations:started.iterations pre_next_measure)
+  let iteration_bounds =
+    Loops.compute_measure_bounds ~lower_statements ctx ~head_store:started.head_store
+      ~entry_store:store ~iterations:started.iterations pre_next_measure
   in
-  let next_vc, (after_next, option_term) =
-    Vc.build (fun builder ->
-        let cursor_term = Places.read_place builder ctx started.head_store cursor in
-        let arg : Store.passed_arg =
-          {
-            position = 0;
-            mode = Mut;
-            place = Some cursor;
-            type_ = cursor_ty;
-            declared_type = cursor_ty;
-            term = cursor_term;
-          }
-        in
-        Option.iter
-          (fun term ->
-            match
-              Termination.check_call term ~origin:next_origin next_callee [ (0, cursor_term) ]
-            with
-            | [] ->
-                Vc.emit_block builder
-                  (Termination.check_call term ~origin:loop.origin next_callee [ (0, cursor_term) ])
-            | term_vc -> Vc.emit_block builder term_vc)
-          ctx.termination;
-        Calls.apply builder ctx started.head_store ~origin:next_origin ~result_type:option_ty
-          ~declared_result_type:option_ty next_callee [ arg ])
+  let cursor_term = Places.read_place ctx started.head_store cursor in
+  let arg : Store.passed_arg =
+    {
+      position = 0;
+      mode = Mut;
+      place = Some cursor;
+      type_ = cursor_ty;
+      declared_type = cursor_ty;
+      term = cursor_term;
+    }
+  in
+  Option.iter
+    (fun term ->
+      match Termination.check_call term ~origin:next_origin next_callee [ (0, cursor_term) ] with
+      | [] ->
+          Store.emit_block started.head_store
+            (Termination.check_call term ~origin:loop.origin next_callee [ (0, cursor_term) ])
+      | term_vc -> Store.emit_block started.head_store term_vc)
+    ctx.termination;
+  let after_next, option_term =
+    Calls.apply ctx started.head_store ~origin:next_origin ~result_type:option_ty
+      ~declared_result_type:option_ty next_callee [ arg ]
   in
   let has_more = Logic.Is (Encoding.make_constructor_symbol option_ty (Some "Some"), option_term) in
   let some_field =
@@ -229,49 +212,52 @@ let lower_pull_for ~lower_statements vc (ctx : Places.context) (store : Store.t)
     | _ -> "value"
   in
   let pulled_part = Encoding.select_field env option_ty (Some "Some") some_field option_term in
-  let after_next_model_vc =
-    match started.extra with
-    | None -> []
-    | Some (read_model, init_model, head_model) ->
-        Vc.build_block (fun builder ->
-            let head_m_len = seq_len head_model in
-            let after_model = read_model builder after_next in
-            let after_m_len = seq_len after_model in
-            let tail_matches =
-              Loops.make_prefix_equal_axiom "cursor.order" ~trigger:after_model
-                frame.visited_elem_ty after_model after_m_len (fun idx ->
-                  Sequences.make_at frame.visited_elem_ty head_model (Logic.add idx (Logic.int 1)))
-            in
-            let order_holds =
-              Logic.(
-                has_more
-                ==> (less (int 0) head_m_len
-                    &&& equal pulled_part
-                          (Sequences.make_at frame.visited_elem_ty head_model (int 0))
-                    &&& equal (add after_m_len (int 1)) head_m_len
-                    &&& tail_matches)
-                &&& (not_ has_more ==> equal head_m_len (int 0)))
-            in
-            Vc.emit_assert builder
-              (Vc.make_check frame.loop_location Visited_out_of_order order_holds);
-            Vc.emit_assume builder
-              (Loops.make_prefix_equal_axiom "cursor.done" ~guard:(Logic.not_ has_more)
-                 ~trigger:init_model frame.visited_elem_ty frame.head_visited (seq_len init_model)
-                 (Sequences.make_at frame.visited_elem_ty init_model)))
+  Option.iter
+    (fun (read_model, init_model, head_model) ->
+      let head_m_len = seq_len head_model in
+      let after_model = read_model after_next in
+      let after_m_len = seq_len after_model in
+      let tail_matches =
+        Loops.make_prefix_equal_axiom "cursor.order" ~trigger:after_model frame.visited_elem_ty
+          after_model after_m_len (fun idx ->
+            Sequences.make_at frame.visited_elem_ty head_model (Logic.add idx (Logic.int 1)))
+      in
+      let order_holds =
+        Logic.(
+          has_more
+          ==> (less (int 0) head_m_len
+              &&& equal pulled_part (Sequences.make_at frame.visited_elem_ty head_model (int 0))
+              &&& equal (add after_m_len (int 1)) head_m_len
+              &&& tail_matches)
+          &&& (not_ has_more ==> equal head_m_len (int 0)))
+      in
+      Store.assert_ after_next (Vc.make_check frame.loop_location Visited_out_of_order order_holds);
+      Store.assume after_next
+        (Loops.make_prefix_equal_axiom "cursor.done" ~guard:(Logic.not_ has_more)
+           ~trigger:init_model frame.visited_elem_ty frame.head_visited (seq_len init_model)
+           (Sequences.make_at frame.visited_elem_ty init_model)))
+    started.extra;
+  let iter_base =
+    if ctx.bound_vars = [] then Store.restrict ~symbols after_next has_more
+    else Store.restrict after_next has_more
   in
-  let pulled_valid_vc =
-    Vc.assume (Encoding.make_in_range frame.part_ty pulled_part)
-    @ Vc.assume (Validity_theory.make_valid_term env frame.part_ty pulled_part)
+  let normal_exit =
+    if ctx.bound_vars = [] then Store.restrict ~symbols after_next (Logic.not_ has_more)
+    else Store.restrict after_next (Logic.not_ has_more)
   in
+  Store.assumes iter_base
+    [
+      Encoding.make_in_range frame.part_ty pulled_part;
+      Validity_theory.make_valid_term env frame.part_ty pulled_part;
+    ];
   let iter_store =
     Charges.spend_step
       (Store.note_valid
-         (Store.bind after_next frame.part_key frame.part_ty pulled_part)
+         (Store.bind iter_base frame.part_key frame.part_ty pulled_part)
          frame.part_ty pulled_part)
   in
-  let body_vc, fallthrough_guard, body_out, _, back_edge_vc =
-    Loops.run_iteration_body ~lower_statements ctx iter_store ~prefix_vc:pulled_valid_vc
-      ~bindings:bindings.statements
+  let body_out, _ =
+    Loops.run_iteration_body ~lower_statements ctx iter_store ~bindings:bindings.statements
       ~prepare:(fun _ ->
         ( (),
           make_back_edge ~lower_statements ctx frame ~preserved:started.preserved
@@ -280,15 +266,11 @@ let lower_pull_for ~lower_statements vc (ctx : Places.context) (store : Store.t)
             pre_next_measure ))
       body.statements
   in
-  let step_cost_vc =
-    if started.loop_costs_opt = None then []
-    else step_visited_vc symbols frame ~next_visited:frame.next_visited_for_cost (Some pulled_part)
-  in
-  Loops.finish_loop vc ctx ~loop started
-    ~extra_after_head_vc:(iter_bound_vc @ pre_next_measure_vc @ next_vc @ after_next_model_vc)
-    ~iteration_bounds ~leave_mode:Uncounted ~has_more ~iter_prefix_vc:[] ~body_vc ~fallthrough_guard
-    ~body_out ~step_cost_vc ~back_edge_vc ~failed_vc:[]
-    ~normal_exit:(Some (Logic.not_ has_more, after_next))
+  if Option.is_some started.loop_costs_opt then
+    emit_step_visited iter_base symbols frame ~next_visited:frame.next_visited_for_cost
+      (Some pulled_part);
+  Loops.finish_loop ctx ~loop started ~iteration_bounds ~leave_mode:Uncounted
+    ~iter_condition:iter_base.condition ~body_out ~normal_exit:(Some normal_exit)
     ~advance_for_cost:(fun target_store ->
       Store.with_visited target_store (Some frame.next_visited_for_cost))
     ~restore_visited:frame.restore_visited

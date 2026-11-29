@@ -11,14 +11,12 @@ val collect_preserved_invariants :
   (Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list
 
 val assume_preserved_invariants :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   (Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list ->
   unit
 
 val assert_preserved_invariants :
-  Vc.builder ->
   Places.context ->
   Obligation.location ->
   Store.t ->

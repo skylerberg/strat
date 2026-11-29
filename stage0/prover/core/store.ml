@@ -67,6 +67,8 @@ and cost_state = {
 }
 
 and t = {
+  vc : Vc.builder;
+  condition : Logic.term;
   locals : Logic.term Locals.t;
   types : Types.ty Locals.t;
   old_locals : Logic.term Locals.t;
@@ -81,8 +83,10 @@ and t = {
   provided_blocks : Mir.provided list list;
 }
 
-let empty =
+let create vc =
   {
+    vc;
+    condition = Logic.Boolean true;
     locals = Locals.empty;
     types = Locals.empty;
     old_locals = Locals.empty;
@@ -96,6 +100,38 @@ let empty =
     costs = { spent = []; conditional_counters = [] };
     provided_blocks = [];
   }
+
+let empty () = create (Vc.create ())
+let assume store fact = Vc.emit_assume store.vc ~under:store.condition fact
+let assumes store facts = Vc.emit_assumes store.vc ~under:store.condition facts
+let assume_raw store fact = Vc.assume_raw store.vc fact
+let assert_ store check = Vc.emit_assert store.vc ~under:store.condition check
+let asserts store checks = Vc.emit_asserts store.vc ~under:store.condition checks
+let note store item = Vc.emit_note store.vc item
+let notes store items = Vc.emit_notes store.vc items
+let emit_evaluated store ev = Vc.emit_evaluated store.vc ~under:store.condition ev
+let emit_block store block = Vc.emit_block store.vc ~under:store.condition block
+let mark store = Vc.mark store.vc
+let facts_since store start = Vc.facts_since store.vc start
+
+let capture store fn =
+  Vc.build (fun local_vc -> fn { store with vc = local_vc; condition = Logic.Boolean true })
+
+let scoped store fn =
+  Vc.emit_enter_scope store.vc;
+  Fun.protect ~finally:(fun () -> Vc.emit_leave_scope store.vc) (fun () -> fn store)
+
+let name_condition vc ?symbols term =
+  match (symbols, term) with
+  | _, (Logic.Boolean _ | Logic.Symbol _) -> term
+  | Some symbols, _ ->
+      let path = Symbols.fresh symbols "path" Logic.Bool in
+      Vc.assume_raw vc (Logic.equal path term);
+      path
+  | None, _ -> term
+
+let restrict ?symbols store guard =
+  { store with condition = name_condition store.vc ?symbols (Vc.conjoin store.condition guard) }
 
 let init_costs store sources =
   let spent, conditional_counters =
@@ -179,7 +215,12 @@ let remove_locals store keys =
       { acc with locals = Locals.remove key acc.locals; aliases = Locals.remove key acc.aliases })
     store keys
 
-let merge ?vc ?symbols ~condition left right =
+let merge ?symbols ~condition left right =
+  let merged_condition =
+    name_condition left.vc ?symbols
+      (if left.condition = right.condition then left.condition
+       else Logic.( ||| ) left.condition right.condition)
+  in
   let types =
     Locals.merge
       (fun _ a b -> match (a, b) with Some t, _ -> Some t | None, b -> b)
@@ -191,8 +232,8 @@ let merge ?vc ?symbols ~condition left right =
         match (left_val, right_val) with
         | Some a, Some b when a = b -> Some a
         | Some a, Some b -> (
-            match (vc, symbols) with
-            | Some vc, Some symbols -> (
+            match symbols with
+            | Some symbols -> (
                 match (a, b) with
                 | Logic.Boolean _, Logic.Boolean _ -> Some (Logic.ite condition a b)
                 | _ ->
@@ -202,10 +243,14 @@ let merge ?vc ?symbols ~condition left right =
                       | None -> Logic.Int
                     in
                     let joined = Symbols.fresh symbols "joined" sort in
-                    Vc.emit_assume vc (Logic.( ==> ) condition (Logic.equal joined a));
-                    Vc.emit_assume vc (Logic.( ==> ) (Logic.not_ condition) (Logic.equal joined b));
+                    Vc.assume_raw left.vc
+                      (Vc.imply (Vc.conjoin merged_condition condition) (Logic.equal joined a));
+                    Vc.assume_raw left.vc
+                      (Vc.imply
+                         (Vc.conjoin merged_condition (Logic.not_ condition))
+                         (Logic.equal joined b));
                     Some joined)
-            | _ -> Some (Logic.ite condition a b))
+            | None -> Some (Logic.ite condition a b))
         | Some a, None -> Some a
         | None, Some b -> Some b
         | None, None -> None)
@@ -258,22 +303,34 @@ let merge ?vc ?symbols ~condition left right =
       (fun acc c -> if List.mem c acc then acc else c :: acc)
       left.costs.conditional_counters right.costs.conditional_counters
   in
-  let guard_accesses c = List.map (fun a -> { a with guard = Logic.( &&& ) c a.guard }) in
+  let element_accesses =
+    List.fold_left
+      (fun acc access -> if List.mem access acc then acc else access :: acc)
+      left.element_accesses right.element_accesses
+  in
   {
     left with
+    condition = merged_condition;
     locals;
     types;
     aliases;
     changed_in_place;
     valid_terms;
-    element_accesses =
-      guard_accesses condition left.element_accesses
-      @ guard_accesses (Logic.not_ condition) right.element_accesses;
+    element_accesses;
     callables;
     costs = { spent; conditional_counters };
   }
 
-let havoc_parts vc (env : Env.t) (symbols : Symbols.t) store
+let join_stores ?symbols = function
+  | [] -> None
+  | [ single ] -> Some single
+  | first :: rest ->
+      Some
+        (List.fold_left
+           (fun acc store -> merge ?symbols ~condition:store.condition store acc)
+           first rest)
+
+let havoc_parts (env : Env.t) (symbols : Symbols.t) store
     (parts : (Locals.local * string list) list) =
   let grouped =
     List.fold_left
@@ -285,11 +342,11 @@ let havoc_parts vc (env : Env.t) (symbols : Symbols.t) store
   in
   let havoc_value label ~entry_valid ty =
     let fresh = Symbols.fresh symbols label (Encoding.sort_of ty) in
-    Vc.emit_assume vc (Encoding.make_in_range ty fresh);
+    assume store (Encoding.make_in_range ty fresh);
     let valid_fresh = Validity_theory.make_valid_term env ty fresh in
     (match entry_valid with
-    | None -> Vc.emit_assume vc valid_fresh
-    | Some cond -> Vc.emit_assume vc (Logic.( ==> ) cond valid_fresh));
+    | None -> assume store valid_fresh
+    | Some cond -> assume store (Logic.( ==> ) cond valid_fresh));
     fresh
   in
   List.fold_left

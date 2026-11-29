@@ -7,4 +7,4 @@ val note_access :
   origin:Core.origin ->
   ?guard:Logic.term ->
   Store.access_region ->
-  Vc.block * Store.t
+  Vc.check list * Store.t

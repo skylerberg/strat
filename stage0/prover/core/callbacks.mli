@@ -22,8 +22,7 @@ val make_callback_ensures_term :
   Logic.term ->
   Logic.term
 
-val emit_logic_link :
-  Vc.builder -> Symbols.t -> Types.function_type -> Types.ty -> Logic.term -> unit
+val emit_logic_link : Store.t -> Symbols.t -> Types.function_type -> Types.ty -> Logic.term -> unit
 
 val bind_expected :
   Spec.runner ->
@@ -33,13 +32,10 @@ val bind_expected :
   use_exit:bool ->
   Spec.context
 
-val assume_formulas : Vc.builder -> Spec.context -> Mir.formula list -> unit
-
-val fresh_valid_term :
-  Vc.builder -> Env.t -> Symbols.t -> string -> Types.ty -> Types.ty * Logic.term
+val assume_formulas : Store.t -> Spec.context -> Mir.formula list -> unit
+val fresh_valid_term : Store.t -> Env.t -> Symbols.t -> string -> Types.ty -> Types.ty * Logic.term
 
 val check_impl_contract :
-  Vc.builder ->
   Spec.runner ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -50,11 +46,9 @@ val check_impl_contract :
   trait:(Store.callback_context * Mir.callback) option ->
   unit
 
-val check_escaping_callback :
-  Vc.builder -> Places.context -> Store.t -> term:Logic.term -> fn_ty:Types.ty -> unit
+val check_escaping_callback : Places.context -> Store.t -> term:Logic.term -> fn_ty:Types.ty -> unit
 
 val verify_callable_argument :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   arg:Store.passed_arg ->
@@ -63,7 +57,6 @@ val verify_callable_argument :
   unit
 
 val lower_function_value_assign :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   target:Mir.place ->
@@ -75,7 +68,6 @@ val lower_function_value_assign :
   Places.outcome
 
 val apply_indirect :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   callee_term:Logic.term ->

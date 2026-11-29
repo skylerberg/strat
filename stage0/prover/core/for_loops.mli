@@ -1,7 +1,6 @@
 val lower_for :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  lower_block:(Vc.builder -> Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  lower_block:(Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
   Places.context ->
   Store.t ->
   loop:Mir.loop ->

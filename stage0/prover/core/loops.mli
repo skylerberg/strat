@@ -14,33 +14,31 @@ type 'extra started_loop = {
   head_store : Store.t;
   head_clause_store : Store.t;
   iterations : Logic.term option;
-  before_head_defs_vc : Vc.block;
-  after_head_defs_vc : Vc.block;
+  loop_mark : Vc.mark;
   extra : 'extra;
 }
 
 val allows_run_forever : Places.context -> bool
 
 val extract_clauses :
-  Vc.builder -> Places.context -> Mir.loop -> Mir.formula list * Mir.formula list option
+  Places.context -> Store.t -> Mir.loop -> Mir.formula list * Mir.formula list option
 
 val assert_invariants :
-  Vc.builder -> Places.context -> Store.t -> Catalog.Prover.moment -> Mir.formula list -> unit
+  Places.context -> Store.t -> Catalog.Prover.moment -> Mir.formula list -> unit
 
-val eval_measures : Vc.builder -> Places.context -> Store.t -> Mir.formula list -> Logic.term list
+val eval_measures : Places.context -> Store.t -> Mir.formula list -> Logic.term list
 
 val compute_measure_bounds :
-  Vc.builder ->
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
+  head_store:Store.t ->
   entry_store:Store.t ->
   iterations:Logic.term option ->
   measure_kind ->
   Logic.term list
 
 val check_termination_step :
-  Vc.builder ->
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   loop_location:Obligation.location ->
   allows_forever:bool ->
@@ -70,50 +68,38 @@ val start_loop :
   loop:Mir.loop ->
   invariants:Mir.formula list ->
   modified_parts:(Locals.local * string list) list ->
-  extra_before_vc:Vc.block ->
   prepare_head:
-    (Vc.builder ->
-    Store.t ->
+    (Store.t ->
     (Charges.tracker * Loop_costs.t) option ->
-    Store.t * Store.t * Logic.term option * Vc.block * 'extra) ->
+    Store.t * Store.t * Logic.term option * 'extra) ->
   'extra started_loop
 
 val run_iteration_body :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   Store.t ->
-  prefix_vc:Vc.block ->
   ?bindings:Mir.statement list ->
-  prepare:(Store.t -> 'prepared * (Vc.builder -> Store.t -> unit)) ->
+  prepare:(Store.t -> 'prepared * (Store.t -> unit)) ->
   Mir.statement list ->
-  Vc.block * Logic.term * Places.outcome * 'prepared option * Vc.block
+  Places.outcome * 'prepared option
 
 val finish_loop :
   ?failed_exits:Places.exits ->
-  Vc.builder ->
   Places.context ->
   loop:Mir.loop ->
   'extra started_loop ->
-  extra_after_head_vc:Vc.block ->
   iteration_bounds:Logic.term list ->
   leave_mode:leave_mode ->
-  has_more:Logic.term ->
-  iter_prefix_vc:Vc.block ->
-  body_vc:Vc.block ->
-  fallthrough_guard:Logic.term ->
+  iter_condition:Logic.term ->
   body_out:Places.outcome ->
-  step_cost_vc:Vc.block ->
-  back_edge_vc:Vc.block ->
-  failed_vc:Vc.block ->
-  normal_exit:(Logic.term * Store.t) option ->
+  normal_exit:Store.t option ->
   advance_for_cost:(Store.t -> Store.t) ->
   restore_visited:(Store.t -> Store.t) ->
   Places.outcome
 
 val lower_while :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  lower_block:(Vc.builder -> Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  lower_block:(Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
   Places.context ->
   Store.t ->
   loop:Mir.loop ->

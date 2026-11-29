@@ -107,32 +107,32 @@ let passes_recursive_lambda tracker (values : Store.passed_arg list) =
 
 let plain_charge amount : Costs.charge = { amount; counted = No_potential }
 
-let declare_bounded_amount vc symbols bound =
+let declare_bounded_amount store symbols bound =
   let amount = Symbols.fresh symbols "cost.bounded" Logic.Int in
-  Vc.emit_assume vc Logic.(less_equal (int 0) amount &&& less_equal amount bound);
+  Store.assume_raw store Logic.(less_equal (int 0) amount &&& less_equal amount bound);
   amount
 
-let declare_unknown_amount vc symbols (counter : Costs.counter) =
+let declare_unknown_amount store symbols (counter : Costs.counter) =
   let amount = Symbols.fresh symbols "cost.unknown" Logic.Int in
-  Vc.emit_assume vc (Logic.less_equal (Costs.least_amount counter.resource) amount);
+  Store.assume_raw store (Logic.less_equal (Costs.least_amount counter.resource) amount);
   amount
 
-let bound_amount vc symbols (counter : Costs.counter) bound =
-  if counter.counting = Exactly then declare_bounded_amount vc symbols bound else bound
+let bound_amount store symbols (counter : Costs.counter) bound =
+  if counter.counting = Exactly then declare_bounded_amount store symbols bound else bound
 
-let eval_declared_potential vc tracker ty term =
+let eval_declared_potential store tracker ty term =
   let eval_formula ~source ~substitution ~self ~locals ~result ~binders formula =
     let term, assumptions, notes =
       Spec.eval_formula tracker.runner ~in_axiom:false ~source ~substitution ~self ~locals ~result
         ~binders formula
     in
-    Vc.emit_notes vc notes;
+    Store.notes store notes;
     (term, assumptions)
   in
   let potential, assumptions =
     Potentials.compute_declared_potential tracker.runner.env ~eval_formula ty term
   in
-  Vc.emit_assumes vc assumptions;
+  List.iter (Store.assume_raw store) assumptions;
   potential
 
 let spend_potential_delta (store : Store.t) delta =
@@ -143,7 +143,7 @@ let spend_potential_delta (store : Store.t) delta =
         | Metric Time, Units when counter.amortized -> delta
         | _ -> Costs.zero)
 
-let spend_operation vc tracker ~(after : Store.t) ?(note = fun _ _ -> ()) ~potential_change
+let spend_operation tracker ~(after : Store.t) ?(note = fun _ _ -> ()) ~potential_change
     (charge_of : Costs.counter -> Costs.charge) =
   if after.costs.spent = [] then after
   else
@@ -167,11 +167,11 @@ let spend_operation vc tracker ~(after : Store.t) ?(note = fun _ _ -> ()) ~poten
                 | Some delta ->
                     Logic.add charge.amount
                       (Costs.count_whole_potential ~blocked_holders:tracker.blocked_holders delta)
-                | None -> declare_unknown_amount vc symbols counter)
+                | None -> declare_unknown_amount after symbols counter)
             | Potential_change, false -> (
                 match find_change () with
                 | Some delta -> Logic.subtract charge.amount (Costs.make_potential_credit delta)
-                | None -> declare_unknown_amount vc symbols counter)
+                | None -> declare_unknown_amount after symbols counter)
             | Potential_growth, false -> (
                 match find_change () with
                 | Some delta ->
@@ -207,15 +207,15 @@ let spend_construction tracker (store : Store.t) (ty : Types.ty) variant =
             Logic.Apply (Logic.Symbol.Block_bytes { type_ = Types.erase_views ty; variant }, [])
         | Metric Time | Calls _ -> Costs.zero)
 
-let spend_declared_potential vc tracker (store : Store.t) ty term =
+let spend_declared_potential tracker (store : Store.t) ty term =
   if store.costs.spent = [] || not (Potentials.has_declared_potential tracker.runner.env ty) then
     store
   else
     spend_potential_delta store
       (Costs.count_declared_potential ~blocked_holders:tracker.blocked_holders ~of_:ty
-         (eval_declared_potential vc tracker ty term))
+         (eval_declared_potential store tracker ty term))
 
-let spend_enclosing_change vc tracker ~before ~(after : Store.t) alternatives ~place_type ~read =
+let spend_enclosing_change tracker ~before ~(after : Store.t) alternatives ~place_type ~read =
   let parts =
     List.filter
       (fun (_, (place : Mir.place)) ->
@@ -228,7 +228,7 @@ let spend_enclosing_change vc tracker ~before ~(after : Store.t) alternatives ~p
     let measure at prefix =
       let ty = place_type at prefix in
       if Potentials.has_declared_potential tracker.runner.env ty then
-        eval_declared_potential vc tracker ty (read at prefix)
+        eval_declared_potential after tracker ty (read at prefix)
       else Costs.zero
     in
     let delta =
@@ -282,15 +282,15 @@ let spend_provided (store : Store.t) potential =
     Store.spend store (fun (counter : Costs.counter) ->
         if counter.amortized || counter.counting <> Units then Costs.zero else Lazy.force potential)
 
-let spend_wait_for_tasks vc tracker (store : Store.t) =
+let spend_wait_for_tasks tracker (store : Store.t) =
   if store.costs.spent = [] then store
   else
     Store.spend store (fun (counter : Costs.counter) ->
         match counter.resource with
-        | Metric Time -> declare_unknown_amount vc tracker.runner.symbols counter
+        | Metric Time -> declare_unknown_amount store tracker.runner.symbols counter
         | Metric (Allocations | Allocated_bytes) | Calls _ -> Costs.zero)
 
-let spend_copy ?literal vc tracker (store : Store.t) ~(declared : Types.ty) term =
+let spend_copy ?literal tracker (store : Store.t) ~(declared : Types.ty) term =
   let env = tracker.runner.env and symbols = tracker.runner.symbols in
   let ty = Types.erase_views declared in
   let literal =
@@ -323,7 +323,7 @@ let spend_copy ?literal vc tracker (store : Store.t) ~(declared : Types.ty) term
           Logic.multiply (Sequences.make_length element (model_of term)) per)
         (Potentials.find_buffer env symbols ty)
     in
-    spend_operation vc tracker ~after:store
+    spend_operation tracker ~after:store
       ~potential_change:(Some (fun () -> Potentials.compute_potential env symbols declared term))
       (fun (counter : Costs.counter) ->
         match (literal, counter.resource, counter.counting) with
@@ -347,7 +347,7 @@ let spend_copy ?literal vc tracker (store : Store.t) ~(declared : Types.ty) term
               | Some c -> Logic.add c (Logic.int 1)
               | None -> copy_cost Allocations ty
             in
-            plain_charge (bound_amount vc symbols counter cost)
+            plain_charge (bound_amount store symbols counter cost)
         | None, Metric Allocated_bytes, _ ->
-            plain_charge (bound_amount vc symbols counter (copy_cost Allocated_bytes ty))
-        | _ -> Costs.make_counted_charge counter (declare_unknown_amount vc symbols counter))
+            plain_charge (bound_amount store symbols counter (copy_cost Allocated_bytes ty))
+        | _ -> Costs.make_counted_charge counter (declare_unknown_amount store symbols counter))

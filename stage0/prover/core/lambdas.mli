@@ -1,6 +1,5 @@
 val lower_assign :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   Store.t ->
   target:Mir.place ->
@@ -11,8 +10,7 @@ val lower_assign :
   Places.outcome
 
 val verify_callback_arguments :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   Store.t ->
   Callee.t ->

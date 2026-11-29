@@ -2,8 +2,7 @@ val is_test : Env.t -> bool
 val with_spec_sort : Places.context -> Logic.sort -> Places.context
 
 val lower_quantified_assign :
-  lower_block:(Vc.builder -> Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
-  Vc.builder ->
+  lower_block:(Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
   Places.context ->
   Store.t ->
   target_local:Mir.local ->
@@ -15,9 +14,8 @@ val lower_quantified_assign :
   Places.outcome
 
 val lower_spec_for_quantifier :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  lower_block:(Vc.builder -> Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  lower_block:(Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
   Places.context ->
   Store.t ->
   quantifier:Language.Quantifier.t ->
@@ -32,7 +30,6 @@ val lower_spec_for_quantifier :
   Places.outcome
 
 val lower_ghost_assert :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   location:Obligation.location ->
@@ -41,8 +38,7 @@ val lower_ghost_assert :
   Places.outcome
 
 val lower_assert_by_bit_vector :
-  lower_block:(Vc.builder -> Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
-  Vc.builder ->
+  lower_block:(Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
   Places.context ->
   Store.t ->
   location:Obligation.location ->
@@ -53,16 +49,14 @@ val lower_assert_by_bit_vector :
   Places.outcome
 
 val lower_proof :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   Store.t ->
   Mir.t ->
   Places.outcome
 
 val lower_evaluated_assert :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   Store.t ->
   location:Obligation.location ->

@@ -67,6 +67,8 @@ and cost_state = {
 }
 
 and t = {
+  vc : Vc.builder;
+  condition : Logic.term;
   locals : Logic.term Locals.t;
   types : Types.ty Locals.t;
   old_locals : Logic.term Locals.t;
@@ -81,7 +83,23 @@ and t = {
   provided_blocks : Mir.provided list list;
 }
 
-val empty : t
+val create : Vc.builder -> t
+val empty : unit -> t
+val assume : t -> Logic.term -> unit
+val assumes : t -> Logic.term list -> unit
+val assume_raw : t -> Logic.term -> unit
+val assert_ : t -> Vc.check -> unit
+val asserts : t -> Vc.check list -> unit
+val note : t -> Vc.note -> unit
+val notes : t -> Vc.note list -> unit
+val emit_evaluated : t -> Vc.evaluated -> unit
+val emit_block : t -> Vc.block -> unit
+val mark : t -> Vc.mark
+val facts_since : t -> Vc.mark -> Logic.term list
+val capture : t -> (t -> 'a) -> Vc.block * 'a
+val scoped : t -> (t -> 'a) -> 'a
+val restrict : ?symbols:Symbols.t -> t -> Logic.term -> t
+val join_stores : ?symbols:Symbols.t -> t list -> t option
 val init_costs : t -> (Costs.counter * Types.condition) list -> t
 val spend : t -> (Costs.counter -> Logic.term) -> t
 val lookup_spent : t -> Costs.counter -> Logic.term
@@ -102,8 +120,8 @@ val is_changed : t -> Mir.local -> bool
 val note_valid : t -> Types.ty -> Logic.term -> t
 val is_known_valid : t -> Types.ty -> Logic.term -> bool
 val remove_locals : t -> Locals.local list -> t
-val merge : ?vc:Vc.builder -> ?symbols:Symbols.t -> condition:Logic.term -> t -> t -> t
-val havoc_parts : Vc.builder -> Env.t -> Symbols.t -> t -> (Locals.local * string list) list -> t
+val merge : ?symbols:Symbols.t -> condition:Logic.term -> t -> t -> t
+val havoc_parts : Env.t -> Symbols.t -> t -> (Locals.local * string list) list -> t
 val strip_mir_locals : t -> t
 
 val to_spec_context :

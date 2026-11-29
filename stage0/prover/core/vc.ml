@@ -32,17 +32,14 @@ type note =
   | Register_sequence_elements of Types.ty
   | Quantifier_facts of Logic.term * Logic.term list
 
-type arm = { guard : Logic.term; body : block }
-
-and stmt =
+type stmt =
   | Assume of Logic.term
-  | Guard of Logic.term
-  | Assert of check
-  | Branch of arm list
-  | Scope of block
+  | Assert of { condition : Logic.term; check : check }
   | Note of note
+  | Enter_scope
+  | Leave_scope
 
-and block = stmt list
+type block = stmt list
 
 type evaluated = {
   term : Logic.term;
@@ -73,191 +70,161 @@ let make_check ?cited ?(holds_when = []) ?guarded_by ?(assumed = [])
     cost_comparison;
   }
 
+let conjoin left right =
+  if left = right then left
+  else if left = Logic.Boolean true then right
+  else if right = Logic.Boolean true then left
+  else Logic.( &&& ) left right
+
+let imply under fact =
+  match (under, fact) with
+  | Logic.Boolean true, _ -> fact
+  | Logic.Boolean false, _ | _, Logic.Boolean true -> Logic.Boolean true
+  | _, Logic.Operation (Implies, [ inner; _ ]) when inner = under -> fact
+  | _ -> Logic.( ==> ) under fact
+
 let assume = function Logic.Boolean true -> [] | fact -> [ Assume fact ]
 
 let assume_all facts =
   List.filter_map (function Logic.Boolean true -> None | fact -> Some (Assume fact)) facts
 
-let assert_check check = [ Assert check ]
-let assert_all checks = List.map (fun check -> Assert check) checks
-let scope = function [] -> [] | body -> [ Scope body ]
+let assert_check check = [ Assert { condition = Logic.Boolean true; check } ]
 
-let isolate_guards = function
-  | [] -> []
-  | body -> [ Branch [ { guard = Logic.Boolean true; body } ] ]
+let assert_all checks =
+  List.map (fun check -> Assert { condition = Logic.Boolean true; check }) checks
 
-let rec has_hole (block : block) =
+let guard_block under (block : block) =
+  if under = Logic.Boolean true then block
+  else
+    List.filter_map
+      (function
+        | Assume fact -> (
+            match imply under fact with
+            | Logic.Boolean true -> None
+            | guarded -> Some (Assume guarded))
+        | Assert { condition; check } ->
+            Some (Assert { condition = conjoin under condition; check })
+        | (Note _ | Enter_scope | Leave_scope) as stmt -> Some stmt)
+      block
+
+let has_hole (block : block) =
   List.exists
     (function
-      | Note (Hole _) -> true
-      | Scope inner -> has_hole inner
-      | Branch arms -> List.exists (fun (arm : arm) -> has_hole arm.body) arms
-      | Assume _ | Guard _ | Assert _ | Note _ -> false)
+      | Note (Hole _) -> true | Assume _ | Assert _ | Note _ | Enter_scope | Leave_scope -> false)
     block
 
-let rec cite_checks ~cited_key (block : block) : block =
-  List.concat_map
+let cite_checks ~cited_key (block : block) : block =
+  List.filter_map
     (function
-      | Assert { obligation = Assertion_may_fail _; is_bit_vector = false; _ } -> []
-      | Assert check ->
+      | Assert { check = { obligation = Assertion_may_fail _; is_bit_vector = false; _ }; _ } ->
+          None
+      | Assert { condition; check } ->
           let cited =
             match (check.cited, check.location) with
             | Some _, _ -> check.cited
             | None, Obligation.Node origin -> Some (cited_key, origin)
             | None, Whole_definition -> None
           in
-          [ Assert { check with cited; location = Whole_definition } ]
-      | Scope inner -> scope (cite_checks ~cited_key inner)
-      | Branch arms -> (
-          match
-            List.map (fun (arm : arm) -> { arm with body = cite_checks ~cited_key arm.body }) arms
-          with
-          | [] -> []
-          | mapped -> [ Branch mapped ])
-      | (Assume _ | Guard _ | Note _) as stmt -> [ stmt ])
+          Some (Assert { condition; check = { check with cited; location = Whole_definition } })
+      | (Assume _ | Note _ | Enter_scope | Leave_scope) as stmt -> Some stmt)
     block
 
 let export_assumptions ~include_asserts (block : block) =
-  let qualify local_path fact =
-    match (local_path, fact) with
-    | _, Logic.Boolean true -> None
-    | [], fact -> Some fact
-    | conditions, fact -> Some (Logic.( ==> ) (Logic.conjunction (List.rev conditions)) fact)
-  in
-  let rec walk local_path acc = function
+  let rec scan depth acc = function
     | [] -> List.rev acc
-    | Assume fact :: rest ->
-        let acc = match qualify local_path fact with Some f -> f :: acc | None -> acc in
-        walk local_path acc rest
-    | Guard (Logic.Boolean true) :: rest -> walk local_path acc rest
-    | Guard cond :: rest -> walk (cond :: local_path) acc rest
-    | Assert check :: rest ->
-        let extras =
-          if (not include_asserts) || check.holds_when <> [] then []
-          else
-            let goal_part =
-              if Option.is_none check.isolated && check.goal <> Logic.Boolean false then
-                [ check.goal ]
-              else []
-            in
-            goal_part @ check.assumed
-        in
-        let acc =
-          List.fold_left
-            (fun acc fact -> match qualify local_path fact with Some f -> f :: acc | None -> acc)
-            acc extras
-        in
-        walk local_path acc rest
-    | Branch arms :: rest ->
-        let acc =
-          List.fold_left
-            (fun acc (arm : arm) ->
-              let arm_facts = walk [] [] arm.body in
-              List.fold_left
-                (fun acc fact ->
-                  match qualify (arm.guard :: local_path) fact with
-                  | Some f -> f :: acc
-                  | None -> acc)
-                acc arm_facts)
-            acc arms
-        in
-        walk local_path acc rest
-    | (Scope _ | Note _) :: rest -> walk local_path acc rest
+    | Enter_scope :: rest -> scan (depth + 1) acc rest
+    | Leave_scope :: rest -> scan (max 0 (depth - 1)) acc rest
+    | _ :: rest when depth > 0 -> scan depth acc rest
+    | (Assume (Logic.Boolean true) | Note _) :: rest -> scan depth acc rest
+    | Assume fact :: rest -> scan depth (fact :: acc) rest
+    | Assert { condition; check } :: rest ->
+        if (not include_asserts) || check.holds_when <> [] then scan depth acc rest
+        else
+          let goal_part =
+            if Option.is_none check.isolated && check.goal <> Logic.Boolean false then
+              [ check.goal ]
+            else []
+          in
+          let acc =
+            List.fold_left
+              (fun acc fact ->
+                match imply condition fact with
+                | Logic.Boolean true -> acc
+                | guarded -> guarded :: acc)
+              acc (goal_part @ check.assumed)
+          in
+          scan depth acc rest
   in
-  walk [] [] block
+  scan 0 [] block
 
 let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
-  let qualify local_path fact =
-    match local_path with
-    | [] -> fact
-    | conditions -> Logic.( ==> ) (Logic.conjunction (List.rev conditions)) fact
-  in
-  let rec walk ~path ~facts (stmts : block) =
-    let rec step path local_path facts exported checks collected_notes = function
-      | [] -> (List.rev exported, List.rev checks, List.rev collected_notes)
-      | Note item :: rest ->
-          step path local_path facts exported checks (item :: collected_notes) rest
-      | Assume (Logic.Boolean true) :: rest | Guard (Logic.Boolean true) :: rest ->
-          step path local_path facts exported checks collected_notes rest
-      | Assume fact :: rest ->
-          step path local_path (fact :: facts)
-            (qualify local_path fact :: exported)
-            checks collected_notes rest
-      | Guard cond :: rest ->
-          step (cond :: path) (cond :: local_path) facts exported checks collected_notes rest
-      | Assert check :: rest ->
-          let closed =
-            if Option.is_some check.isolated then check
-            else
-              let premise = Logic.conjunction (List.rev path @ List.rev facts) in
-              { check with goal = Logic.( ==> ) premise check.goal }
-          in
-          step path local_path facts exported (closed :: checks) collected_notes rest
-      | Scope inner :: rest ->
-          let _, inner_checks, inner_notes = walk ~path ~facts inner in
-          step path local_path facts exported
-            (List.rev_append inner_checks checks)
-            (List.rev_append inner_notes collected_notes)
-            rest
-      | Branch arms :: rest ->
-          let incoming_facts = facts in
-          let facts, exported, checks, collected_notes =
-            List.fold_left
-              (fun (facts, exported, checks, collected_notes) ({ guard; body } : arm) ->
-                let arm_assumes, arm_checks, arm_notes =
-                  walk ~path:(guard :: path) ~facts:incoming_facts body
+  let facts, _, checks, notes =
+    List.fold_left
+      (fun (facts, stack, checks, notes) -> function
+        | Enter_scope -> (facts, facts :: stack, checks, notes)
+        | Leave_scope -> (
+            match stack with
+            | prev :: rest -> (prev, rest, checks, notes)
+            | [] -> (facts, [], checks, notes))
+        | Note item -> (facts, stack, checks, item :: notes)
+        | Assume (Logic.Boolean true) -> (facts, stack, checks, notes)
+        | Assume fact -> (fact :: facts, stack, checks, notes)
+        | Assert { condition; check } ->
+            let closed =
+              if Option.is_some check.isolated then check
+              else
+                let premise =
+                  Logic.conjunction
+                    (List.rev
+                       (if condition = Logic.Boolean true then facts else condition :: facts))
                 in
-                let guarded = List.map (fun fact -> Logic.( ==> ) guard fact) arm_assumes in
-                let exported_guarded = List.map (qualify local_path) guarded in
-                ( List.rev_append guarded facts,
-                  List.rev_append exported_guarded exported,
-                  List.rev_append arm_checks checks,
-                  List.rev_append arm_notes collected_notes ))
-              (facts, exported, checks, collected_notes)
-              arms
-          in
-          step path local_path facts exported checks collected_notes rest
-    in
-    step path [] facts [] [] [] stmts
+                { check with goal = imply premise check.goal }
+            in
+            (facts, stack, closed :: checks, notes))
+      ([], [], [], []) block
   in
-  let assumptions, checks, notes = walk ~path:[] ~facts:[] block in
-  { term; assumptions; checks; notes }
-
-let top_guards (block : block) : Logic.term =
-  Logic.conjunction (List.filter_map (function Guard cond -> Some cond | _ -> None) block)
+  { term; assumptions = List.rev facts; checks = List.rev checks; notes = List.rev notes }
 
 type builder = stmt list ref
+type mark = int
+
+let create () : builder = ref []
+let contents (builder : builder) : block = List.rev !builder
 
 let build fn =
-  let acc = ref [] in
+  let acc = create () in
   let value = fn acc in
-  (List.rev !acc, value)
+  (contents acc, value)
 
 let build_block fn = fst (build fn)
-let emit_stmt builder stmt = builder := stmt :: !builder
-let emit_block builder block = List.iter (emit_stmt builder) block
+let mark builder = List.length !builder
 
-let emit_assume builder = function
+let facts_since builder start =
+  let count = List.length !builder - start in
+  let rec take acc remaining = function
+    | _ when remaining <= 0 -> acc
+    | [] -> acc
+    | stmt :: rest -> take (stmt :: acc) (remaining - 1) rest
+  in
+  export_assumptions ~include_asserts:true (take [] count !builder)
+
+let emit_stmt builder stmt = builder := stmt :: !builder
+
+let assume_raw builder = function
   | Logic.Boolean true -> ()
   | fact -> emit_stmt builder (Assume fact)
 
-let emit_assumes builder facts = List.iter (emit_assume builder) facts
-
-let emit_guard builder = function
-  | Logic.Boolean true -> ()
-  | cond -> emit_stmt builder (Guard cond)
-
-let emit_assert builder check = emit_stmt builder (Assert check)
-let emit_asserts builder checks = List.iter (emit_assert builder) checks
+let emit_assume builder ~under fact = assume_raw builder (imply under fact)
+let emit_assumes builder ~under facts = List.iter (emit_assume builder ~under) facts
+let emit_assert builder ~under check = emit_stmt builder (Assert { condition = under; check })
+let emit_asserts builder ~under checks = List.iter (emit_assert builder ~under) checks
 let emit_note builder item = emit_stmt builder (Note item)
 let emit_notes builder items = List.iter (emit_note builder) items
+let emit_enter_scope builder = emit_stmt builder Enter_scope
+let emit_leave_scope builder = emit_stmt builder Leave_scope
+let emit_block builder ~under block = List.iter (emit_stmt builder) (guard_block under block)
 
-let emit_evaluated builder (ev : evaluated) =
+let emit_evaluated builder ~under (ev : evaluated) =
   emit_notes builder ev.notes;
-  emit_asserts builder ev.checks;
-  emit_assumes builder ev.assumptions
-
-let emit_scope builder fn =
-  match build_block fn with [] -> () | inner -> emit_stmt builder (Scope inner)
-
-let emit_branch builder = function [] -> () | arms -> emit_stmt builder (Branch arms)
+  emit_asserts builder ~under ev.checks;
+  emit_assumes builder ~under ev.assumptions

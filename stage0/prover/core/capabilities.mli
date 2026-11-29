@@ -15,5 +15,5 @@ val make_panic_check : Obligation.location -> Catalog.Prover.obligation -> Logic
 val make_termination_check :
   Obligation.location -> Catalog.Prover.obligation -> Logic.term -> Vc.check
 
-val check_ruled_out_call : Vc.builder -> Env.t -> Obligation.location -> Callee.t -> unit
-val check_unmeasured_loop : Vc.builder -> Env.t -> Obligation.location -> unit
+val check_ruled_out_call : Env.t -> Obligation.location -> Callee.t -> Vc.check option
+val make_unmeasured_loop_check : Env.t -> Obligation.location -> Vc.check

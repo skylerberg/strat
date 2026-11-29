@@ -32,17 +32,14 @@ type note =
   | Register_sequence_elements of Types.ty
   | Quantifier_facts of Logic.term * Logic.term list
 
-type arm = { guard : Logic.term; body : block }
-
-and stmt =
+type stmt =
   | Assume of Logic.term
-  | Guard of Logic.term
-  | Assert of check
-  | Branch of arm list
-  | Scope of block
+  | Assert of { condition : Logic.term; check : check }
   | Note of note
+  | Enter_scope
+  | Leave_scope
 
-and block = stmt list
+type block = stmt list
 
 type evaluated = {
   term : Logic.term;
@@ -72,29 +69,33 @@ val make_check :
   Logic.term ->
   check
 
+val imply : Logic.term -> Logic.term -> Logic.term
+val conjoin : Logic.term -> Logic.term -> Logic.term
 val assume : Logic.term -> block
 val assume_all : Logic.term list -> block
 val assert_check : check -> block
 val assert_all : check list -> block
-val scope : block -> block
-val isolate_guards : block -> block
 val cite_checks : cited_key:Resolve.Names.key -> block -> block
 val export_assumptions : include_asserts:bool -> block -> Logic.term list
-val top_guards : block -> Logic.term
 val has_hole : block -> bool
 
 type builder
+type mark
 
+val create : unit -> builder
+val contents : builder -> block
 val build : (builder -> 'a) -> block * 'a
 val build_block : (builder -> unit) -> block
-val emit_block : builder -> block -> unit
-val emit_assume : builder -> Logic.term -> unit
-val emit_assumes : builder -> Logic.term list -> unit
-val emit_guard : builder -> Logic.term -> unit
-val emit_assert : builder -> check -> unit
-val emit_asserts : builder -> check list -> unit
+val mark : builder -> mark
+val facts_since : builder -> mark -> Logic.term list
+val assume_raw : builder -> Logic.term -> unit
+val emit_block : builder -> under:Logic.term -> block -> unit
+val emit_assume : builder -> under:Logic.term -> Logic.term -> unit
+val emit_assumes : builder -> under:Logic.term -> Logic.term list -> unit
+val emit_assert : builder -> under:Logic.term -> check -> unit
+val emit_asserts : builder -> under:Logic.term -> check list -> unit
 val emit_note : builder -> note -> unit
 val emit_notes : builder -> note list -> unit
-val emit_evaluated : builder -> evaluated -> unit
-val emit_scope : builder -> (builder -> unit) -> unit
-val emit_branch : builder -> arm list -> unit
+val emit_enter_scope : builder -> unit
+val emit_leave_scope : builder -> unit
+val emit_evaluated : builder -> under:Logic.term -> evaluated -> unit

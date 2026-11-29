@@ -56,23 +56,21 @@ let check_panic (env : Env.t) location obligation goal =
 let make_termination_check location obligation goal =
   Vc.make_check ~guarded_by:(Built_in Run_forever) location obligation goal
 
-let check_ruled_out_call vc (env : Env.t) location (callee : Callee.t) =
+let check_ruled_out_call (env : Env.t) location (callee : Callee.t) =
   match env.ruled_out with
   | Some { capability; condition }
     when (not (allows env capability)) && may_use_unconditionally env capability callee.uses ->
-      Vc.emit_assert vc
+      Some
         (Vc.make_check ~guarded_by:capability location
            (Uses_where_ruled_out { capability; call = { at = location; callee = None }; condition })
            (Logic.Boolean false))
-  | Some _ | None -> ()
+  | Some _ | None -> None
 
-let check_unmeasured_loop vc (env : Env.t) location =
+let make_unmeasured_loop_check (env : Env.t) location =
   match env.ruled_out with
   | Some { capability = Built_in Run_forever; condition } ->
-      Vc.emit_assert vc
-        (make_termination_check location
-           (Unmeasured_loop_where_ruled_out { condition })
-           (Logic.Boolean false))
+      make_termination_check location
+        (Unmeasured_loop_where_ruled_out { condition })
+        (Logic.Boolean false)
   | Some _ | None ->
-      Vc.emit_assert vc
-        (make_termination_check location Loop_measure_may_not_decrease (Logic.Boolean false))
+      make_termination_check location Loop_measure_may_not_decrease (Logic.Boolean false)

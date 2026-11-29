@@ -15,11 +15,11 @@ type call_kind =
 
 let plain_charge amount : Costs.charge = { amount; counted = No_potential }
 
-let unknown_charge vc symbols counter =
-  Costs.make_counted_charge counter (Charges.declare_unknown_amount vc symbols counter)
+let unknown_charge store symbols counter =
+  Costs.make_counted_charge counter (Charges.declare_unknown_amount store symbols counter)
 
-let bound_amount vc symbols (counter : Costs.counter) bound =
-  if counter.counting = Exactly then Charges.declare_bounded_amount vc symbols bound else bound
+let bound_amount store symbols (counter : Costs.counter) bound =
+  if counter.counting = Exactly then Charges.declare_bounded_amount store symbols bound else bound
 
 let rec list_providers = function
   | [] -> []
@@ -29,7 +29,7 @@ let rec list_providers = function
         (List.concat_map (fun (provided : Mir.provided) -> provided.provides) block)
       @ list_providers outer
 
-let compute_capability_amount vc (env : Env.t) (store : Store.t) ~symbols ~uses capability counter
+let compute_capability_amount (env : Env.t) (store : Store.t) ~symbols ~uses capability counter
     ~direct =
   let rec reach enclosing cap_set =
     let providers = list_providers enclosing in
@@ -66,7 +66,7 @@ let compute_capability_amount vc (env : Env.t) (store : Store.t) ~symbols ~uses 
   match reach store.provided_blocks uses with
   | 0 -> Costs.zero
   | 1 -> direct ()
-  | _ -> Charges.declare_unknown_amount vc symbols counter
+  | _ -> Charges.declare_unknown_amount store symbols counter
 
 let find_matching_cost_clauses clauses (values : Store.passed_arg list) (counter : Costs.counter) =
   List.find_map
@@ -95,7 +95,7 @@ let find_matching_cost_clauses clauses (values : Store.passed_arg list) (counter
           Some (if counter.amortized then amort @ plain else plain @ amort))
     clauses
 
-let eval_cost_bound vc symbols ~eval_clause ~counts_provider_potential ~is_rec_call
+let eval_cost_bound store symbols ~eval_clause ~counts_provider_potential ~is_rec_call
     (counter : Costs.counter) (clause_set, (cost : Mir.cost)) : Costs.charge =
   let exact_target =
     match (cost.resource, counter.resource) with
@@ -118,26 +118,26 @@ let eval_cost_bound vc symbols ~eval_clause ~counts_provider_potential ~is_rec_c
         let units =
           Costs.units (if counts_pot <> counter.amortized then raw else Costs.reduce_constants raw)
         in
-        if exact_target then units else Charges.declare_bounded_amount vc symbols units
+        if exact_target then units else Charges.declare_bounded_amount store symbols units
     | (At_most _ | Exactly _), Units -> Logic.at_least_zero raw
-    | At_most _, (At_most | Exactly) -> Charges.declare_bounded_amount vc symbols raw
+    | At_most _, (At_most | Exactly) -> Charges.declare_bounded_amount store symbols raw
     | Exactly _, (At_most | Exactly) ->
-        if exact_target then raw else Charges.declare_bounded_amount vc symbols raw
-    | Order_of _, (At_most | Exactly) -> Charges.declare_unknown_amount vc symbols counter
+        if exact_target then raw else Charges.declare_bounded_amount store symbols raw
+    | Order_of _, (At_most | Exactly) -> Charges.declare_unknown_amount store symbols counter
   in
   { amount; counted = (if counts_pot then Potential_change else No_potential) }
 
-let compute_callee_amount vc ?method_cost ?capability_method ?(is_recursive = false) ?(clauses = [])
+let compute_callee_amount ?method_cost ?capability_method ?(is_recursive = false) ?(clauses = [])
     ?(eval_clause = fun _ _ -> Costs.zero) ?(counts_provider_potential = false) tracker
     (after : Store.t) ~uses ~(values : Store.passed_arg list) (counter : Costs.counter) =
   let runner = Charges.runner tracker in
   let symbols = runner.symbols in
   let counted amount = Costs.make_counted_charge counter amount in
-  let unknown () = Charges.declare_unknown_amount vc symbols counter in
+  let unknown () = Charges.declare_unknown_amount after symbols counter in
   match (capability_method, counter.resource) with
   | Some (capability, name), Calls (Capability counted_cap | Capability_method (counted_cap, _)) ->
       counted
-        (compute_capability_amount vc runner.env after ~symbols ~uses counted_cap counter
+        (compute_capability_amount runner.env after ~symbols ~uses counted_cap counter
            ~direct:(fun () ->
              match counter.resource with
              | _ when not (Path.equal counted_cap capability) -> unknown ()
@@ -150,7 +150,7 @@ let compute_callee_amount vc ?method_cost ?capability_method ?(is_recursive = fa
         is_recursive && counter.counting = Units && Charges.is_bounded_counter tracker counter
       in
       let eval_bound =
-        eval_cost_bound vc symbols ~eval_clause ~counts_provider_potential ~is_rec_call counter
+        eval_cost_bound after symbols ~eval_clause ~counts_provider_potential ~is_rec_call counter
       in
       if
         counter.counting = Units && (not is_rec_call)
@@ -160,7 +160,7 @@ let compute_callee_amount vc ?method_cost ?capability_method ?(is_recursive = fa
         match counter.resource with
         | Calls (Capability cap | Capability_method (cap, _)) ->
             counted
-              (compute_capability_amount vc runner.env after ~symbols ~uses cap counter
+              (compute_capability_amount runner.env after ~symbols ~uses cap counter
                  ~direct:(fun () ->
                    match find_matching_cost_clauses clauses values counter with
                    | Some (first :: _) -> (eval_bound first).amount
@@ -208,15 +208,15 @@ let compute_callee_amount vc ?method_cost ?capability_method ?(is_recursive = fa
                       counted = Potential_growth;
                     }
                 | Some mc, Metric ((Allocations | Allocated_bytes) as metric), _ ->
-                    plain_charge (bound_amount vc symbols counter (mc metric))
-                | _ -> unknown_charge vc symbols counter)))
+                    plain_charge (bound_amount after symbols counter (mc metric))
+                | _ -> unknown_charge after symbols counter)))
 
 let to_pot_args (values : Store.passed_arg list) =
   List.map
     (fun (arg : Store.passed_arg) -> (arg.position, arg.mode, arg.declared_type, arg.term))
     values
 
-let spend_call vc tracker (store : Store.t) (callee : Callee.t) (values : Store.passed_arg list)
+let spend_call tracker (store : Store.t) (callee : Callee.t) (values : Store.passed_arg list)
     (kind : call_kind) =
   let runner = Charges.runner tracker in
   let env = runner.env and symbols = runner.symbols in
@@ -232,8 +232,8 @@ let spend_call vc tracker (store : Store.t) (callee : Callee.t) (values : Store.
         | Definition def -> (method_cost_of def, def.capability_method)
         | Function_value | Intrinsic _ -> (None, None)
       in
-      Charges.spend_operation vc tracker ~after:store ~potential_change:None
-        (compute_callee_amount vc ?method_cost ?capability_method tracker store ~uses:callee.uses
+      Charges.spend_operation tracker ~after:store ~potential_change:None
+        (compute_callee_amount ?method_cost ?capability_method tracker store ~uses:callee.uses
            ~values)
   | Contract_call
       {
@@ -264,7 +264,7 @@ let spend_call vc tracker (store : Store.t) (callee : Callee.t) (values : Store.
         in
         Logic.add args_change output_pot
       in
-      Charges.spend_operation vc tracker ~after:store
+      Charges.spend_operation tracker ~after:store
         ~note:(fun counter amount ->
           let has_clause predicate =
             match counter.resource with
@@ -294,15 +294,15 @@ let spend_call vc tracker (store : Store.t) (callee : Callee.t) (values : Store.
               amount;
             })
         ~potential_change:(Some potential_change)
-        (compute_callee_amount vc ?method_cost:(method_cost_of definition)
+        (compute_callee_amount ?method_cost:(method_cost_of definition)
            ?capability_method:definition.capability_method ~is_recursive ~clauses ~eval_clause
            ~counts_provider_potential tracker store ~uses:callee.uses ~values)
 
-let spend_indirect_call vc tracker (after : Store.t) ~location (function_type : Types.function_type)
+let spend_indirect_call tracker (after : Store.t) ~location (function_type : Types.function_type)
     callee_term (values : Store.passed_arg list) ~changed ~result_type ~result =
   let runner = Charges.runner tracker in
   let env = runner.env and symbols = runner.symbols in
-  Charges.spend_operation vc tracker ~after
+  Charges.spend_operation tracker ~after
     ~potential_change:
       (Some
          (fun () ->
@@ -311,7 +311,7 @@ let spend_indirect_call vc tracker (after : Store.t) ~location (function_type : 
     (fun counter ->
       match counter.resource with
       | _ when counter.counting = Units && Charges.passes_recursive_lambda tracker values ->
-          unknown_charge vc symbols counter
+          unknown_charge after symbols counter
       | Metric metric -> (
           let make_cost () =
             Method_costs.make_callback_cost metric (Types.Function function_type) callee_term
@@ -330,11 +330,11 @@ let spend_indirect_call vc tracker (after : Store.t) ~location (function_type : 
               | Order_of :: _, Units -> plain_charge (Logic.int 1)
               | Exactly_cost amount :: _, (At_most | Exactly) -> plain_charge (Logic.Integer amount)
               | _, (Units | At_most) ->
-                  plain_charge (bound_amount vc symbols counter (make_cost ()))
+                  plain_charge (bound_amount after symbols counter (make_cost ()))
               | _, Exactly ->
                   let cost = make_cost () in
                   if cost <> Costs.zero then
-                    Vc.emit_assert vc
+                    Store.assert_ after
                       (Vc.make_check
                          ~holds_when:
                            (if Store.is_conditional_counter after counter then env.condition else [])
@@ -346,7 +346,7 @@ let spend_indirect_call vc tracker (after : Store.t) ~location (function_type : 
       | Calls (Through term) ->
           Costs.make_counted_charge counter
             (if Charges.lambda_captures_target tracker callee_term term then
-               Charges.declare_unknown_amount vc symbols counter
+               Charges.declare_unknown_amount after symbols counter
              else
                Costs.make_conditional_amount
                  (Charges.make_may_be_target tracker after callee_term
@@ -354,14 +354,14 @@ let spend_indirect_call vc tracker (after : Store.t) ~location (function_type : 
                  (Logic.int 1))
       | Calls (Capability cap | Capability_method (cap, _)) ->
           Costs.make_counted_charge counter
-            (compute_capability_amount vc env after ~symbols ~uses:function_type.uses cap counter
-               ~direct:(fun () -> Charges.declare_unknown_amount vc symbols counter)))
+            (compute_capability_amount env after ~symbols ~uses:function_type.uses cap counter
+               ~direct:(fun () -> Charges.declare_unknown_amount after symbols counter)))
 
-let spend_intrinsic vc tracker (store : Store.t) operation (values : Store.passed_arg list) ~changed
+let spend_intrinsic tracker (store : Store.t) operation (values : Store.passed_arg list) ~changed
     ~result_type ~result =
   let runner = Charges.runner tracker in
   let env = runner.env and symbols = runner.symbols in
-  Charges.spend_operation vc tracker ~after:store
+  Charges.spend_operation tracker ~after:store
     ~potential_change:
       (Some
          (fun () ->
@@ -388,10 +388,10 @@ let spend_intrinsic vc tracker (store : Store.t) operation (values : Store.passe
                   plain_charge
                     (Sequences.make_length elem
                        (Logic.Apply (Logic.Symbol.Model storage_ty, [ term ])))
-              | None -> unknown_charge vc symbols counter)
-          | (Linear_in _ | Unbounded_time), _ -> unknown_charge vc symbols counter)
+              | None -> unknown_charge store symbols counter)
+          | (Linear_in _ | Unbounded_time), _ -> unknown_charge store symbols counter)
       | Metric (Allocations | Allocated_bytes) -> (
           match cost.allocations with
           | No_allocations -> plain_charge Costs.zero
-          | Unknown_allocations -> unknown_charge vc symbols counter)
+          | Unknown_allocations -> unknown_charge store symbols counter)
       | Calls _ -> Costs.make_counted_charge counter Costs.zero)

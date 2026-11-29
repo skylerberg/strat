@@ -1,10 +1,9 @@
 val entries_of : Store.passed_arg list -> (int * Logic.term) list
 val exits_of : (int * Logic.term) list -> (int * Logic.term) list -> (int * Logic.term) list
-val register_trait_laws : Vc.builder -> Callee.definition -> unit
+val register_trait_laws : Store.t -> Callee.definition -> unit
 
 val assert_type_invariant :
   ?deep:bool ->
-  Vc.builder ->
   Spec.runner ->
   Store.t ->
   location:Obligation.location ->
@@ -14,15 +13,10 @@ val assert_type_invariant :
   Store.t
 
 val check_argument_invariants :
-  Vc.builder ->
-  Spec.runner ->
-  Store.t ->
-  location:Obligation.location ->
-  Store.passed_arg list ->
-  Store.t
+  Spec.runner -> Store.t -> location:Obligation.location -> Store.passed_arg list -> Store.t
 
 val havoc_term :
-  Vc.builder ->
+  Store.t ->
   Env.t ->
   Symbols.t ->
   label:string ->
@@ -32,7 +26,6 @@ val havoc_term :
   Logic.term
 
 val havoc_mut :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   Store.passed_arg list ->
@@ -40,7 +33,7 @@ val havoc_mut :
   Store.t * Places.pending_write * (int * Logic.term) list
 
 val eval_contract_requirements :
-  Vc.builder ->
+  Store.t ->
   Spec.runner ->
   location:Obligation.location ->
   callee_path:Path.t ->
@@ -53,7 +46,7 @@ val eval_contract_requirements :
   unit
 
 val assume_contract_ensures :
-  Vc.builder ->
+  Store.t ->
   Spec.runner ->
   Callee.definition ->
   Contracts.contract ->
@@ -68,7 +61,6 @@ val assume_contract_ensures :
   Logic.term option
 
 val spend_contract_call :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   Callee.t ->
@@ -85,7 +77,6 @@ val spend_contract_call :
   Store.t
 
 val apply :
-  Vc.builder ->
   Places.context ->
   ?is_recursive:bool ->
   ?arg_origins:Core.origin option list ->

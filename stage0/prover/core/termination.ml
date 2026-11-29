@@ -217,7 +217,10 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
                   callee_clauses.decreases
               in
               let prep_vc =
-                Vc.build_block (fun b -> List.iter (fun (ev, _) -> Vc.emit_evaluated b ev) evals)
+                Vc.build_block (fun b ->
+                    List.iter
+                      (fun (ev, _) -> Vc.emit_evaluated b ~under:(Logic.Boolean true) ev)
+                      evals)
               in
               let after_terms = List.map snd evals in
               let before, after = pair_measures before_terms after_terms in
@@ -248,18 +251,11 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
   | _ -> []
 
 let collect_vc_checks block =
-  let rec walk acc = function
-    | [] -> List.rev acc
-    | Vc.Assert check :: rest -> walk (check :: acc) rest
-    | Vc.Scope inner :: rest -> walk (List.rev_append (walk [] inner) acc) rest
-    | Vc.Branch arms :: rest ->
-        let acc =
-          List.fold_left (fun acc (arm : Vc.arm) -> List.rev_append (walk [] arm.body) acc) acc arms
-        in
-        walk acc rest
-    | (Vc.Assume _ | Vc.Guard _ | Vc.Note _) :: rest -> walk acc rest
-  in
-  walk [] block
+  List.filter_map
+    (function
+      | Vc.Assert { check; _ } -> Some check
+      | Vc.Assume _ | Vc.Note _ | Vc.Enter_scope | Vc.Leave_scope -> None)
+    block
 
 let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store ~decreases =
   let env = runner.env in
@@ -289,7 +285,8 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
             formulas
         in
         let vc =
-          Vc.build_block (fun b -> List.iter (fun (ev, _, _) -> Vc.emit_evaluated b ev) evals)
+          Vc.build_block (fun b ->
+              List.iter (fun (ev, _, _) -> Vc.emit_evaluated b ~under:(Logic.Boolean true) ev) evals)
         in
         let terms = List.map (fun (_, ranked, _) -> ranked) evals in
         let quotes = List.map (fun (_, _, quote) -> quote) evals in
@@ -405,7 +402,7 @@ let check_body termination (code : Mir.t) =
             then []
             else
               let location = Env.locate env termination.source unproved.origin in
-              Vc.scope (oblige_call_without_decrease location termination unproved))
+              oblige_call_without_decrease location termination unproved)
           verdict.calls_without_decrease
     in
     !checks @ unreached_vc

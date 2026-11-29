@@ -14,8 +14,7 @@ type 'extra started_loop = {
   head_store : Store.t;
   head_clause_store : Store.t;
   iterations : Logic.term option;
-  before_head_defs_vc : Vc.block;
-  after_head_defs_vc : Vc.block;
+  loop_mark : Vc.mark;
   extra : 'extra;
 }
 
@@ -24,26 +23,26 @@ let allows_run_forever (ctx : Places.context) =
   | Some term -> Termination.allows_run_forever term
   | None -> not ctx.runner.env.terminates
 
-let is_active_formula vc (ctx : Places.context) (formula : Mir.formula) =
+let is_active_formula (ctx : Places.context) (store : Store.t) (formula : Mir.formula) =
   match Conditions.decide ctx.runner.env ~substitution:ctx.substitution formula.holds_when with
   | Always | In_run _ -> true
   | Elsewhere (Some undecided) ->
-      Vc.emit_note vc (Undecided undecided);
+      Store.note store (Undecided undecided);
       false
   | Elsewhere None -> false
 
-let extract_clauses vc (ctx : Places.context) (loop : Mir.loop) =
+let extract_clauses (ctx : Places.context) (store : Store.t) (loop : Mir.loop) =
   let invariants =
     List.filter_map
       (function
-        | Mir.Invariant formula when is_active_formula vc ctx formula -> Some formula | _ -> None)
+        | Mir.Invariant formula when is_active_formula ctx store formula -> Some formula | _ -> None)
       loop.clauses
   in
   let decreases =
     List.find_map
       (function
         | Mir.Decreases formulas -> (
-            match List.filter (is_active_formula vc ctx) formulas with
+            match List.filter (is_active_formula ctx store) formulas with
             | [] -> None
             | active -> Some active)
         | Mir.Invariant _ | Cost _ -> None)
@@ -57,32 +56,32 @@ let eval_loop_formula (ctx : Places.context) (store : Store.t) (formula : Mir.fo
        ~holds_when:formula.holds_when store)
     formula
 
-let assert_invariants vc (ctx : Places.context) (store : Store.t) moment invariants =
+let assert_invariants (ctx : Places.context) (store : Store.t) moment invariants =
   List.iter
     (fun (inv : Mir.formula) ->
       let ev = eval_loop_formula ctx store inv in
-      Vc.emit_evaluated vc ev;
-      Vc.emit_assert vc
+      Store.emit_evaluated store ev;
+      Store.assert_ store
         (Vc.make_check ~holds_when:inv.holds_when
            (Env.locate ctx.runner.env ctx.source inv.origin)
            (Loop_invariant { clause = Env.quote ctx.source inv.origin; moment })
            ev.term))
     invariants
 
-let assume_invariants vc (ctx : Places.context) (store : Store.t) invariants =
+let assume_invariants (ctx : Places.context) (store : Store.t) invariants =
   List.iter
     (fun (inv : Mir.formula) ->
       let ev = eval_loop_formula ctx store inv in
-      Vc.emit_notes vc ev.notes;
-      Vc.emit_assumes vc ev.assumptions;
-      Vc.emit_assume vc ev.term)
+      Store.notes store ev.notes;
+      Store.assumes store ev.assumptions;
+      Store.assume store ev.term)
     invariants
 
-let eval_measures vc (ctx : Places.context) (store : Store.t) formulas =
+let eval_measures (ctx : Places.context) (store : Store.t) formulas =
   List.map
     (fun (formula : Mir.formula) ->
       let ev = eval_loop_formula ctx store formula in
-      Vc.emit_evaluated vc ev;
+      Store.emit_evaluated store ev;
       Encoding.make_rank_term
         (Encoding.substitute_type ctx.runner.env ctx.substitution formula.type_)
         ev.term)
@@ -91,23 +90,23 @@ let eval_measures vc (ctx : Places.context) (store : Store.t) formulas =
 let eval_compared ~lower_statements (ctx : Places.context) (store : Store.t)
     (compared : Mir.compared) =
   let _, (out : Places.outcome) =
-    Vc.build (fun builder -> lower_statements builder ctx store compared.statements)
+    Store.capture store (fun local_store -> lower_statements ctx local_store compared.statements)
   in
   Option.bind out.fallthrough (fun prep_store ->
       let _, (left, right) =
-        Vc.build (fun builder ->
-            ( Places.read_operand builder ctx prep_store compared.left,
-              Places.read_operand builder ctx prep_store compared.right ))
+        Store.capture prep_store (fun local_store ->
+            ( Places.read_operand ctx local_store compared.left,
+              Places.read_operand ctx local_store compared.right ))
       in
       Termination.make_compared_measure compared.comparison left right)
 
-let compute_measure_bounds vc ~lower_statements (ctx : Places.context) ~entry_store ~iterations
-    measure =
+let compute_measure_bounds ~lower_statements (ctx : Places.context) ~head_store ~entry_store
+    ~iterations measure =
   let relate ~on_entry ~at_head =
     Option.iter
       (fun iters ->
         let last = Symbols.fresh ctx.runner.symbols "last" Logic.Int in
-        Vc.emit_assume vc
+        Store.assume head_store
           Logic.(
             equal iters (int 0)
             ==> less_equal at_head on_entry
@@ -120,7 +119,10 @@ let compute_measure_bounds vc ~lower_statements (ctx : Places.context) ~entry_st
   in
   match measure with
   | Explicit ([ formula ], [ at_head ]) -> (
-      match snd (Vc.build (fun builder -> eval_measures builder ctx entry_store [ formula ])) with
+      match
+        snd
+          (Store.capture entry_store (fun local_store -> eval_measures ctx local_store [ formula ]))
+      with
       | [ on_entry ] -> relate ~on_entry ~at_head
       | _ -> [])
   | Compared (compared, at_head) -> (
@@ -129,31 +131,32 @@ let compute_measure_bounds vc ~lower_statements (ctx : Places.context) ~entry_st
       | None -> [])
   | Explicit _ | Terminating | Unmeasured -> []
 
-let check_termination_step vc ~lower_statements (ctx : Places.context) ~loop_location
-    ~allows_forever ~advance_for_decreases measure next_store =
+let check_termination_step ~lower_statements (ctx : Places.context) ~loop_location ~allows_forever
+    ~advance_for_decreases measure (next_store : Store.t) =
   match measure with
   | Explicit (formulas, before_terms) ->
       let step_guard, dec_store = advance_for_decreases next_store in
-      Vc.emit_scope vc (fun inner ->
-          Vc.emit_guard inner step_guard;
-          let after_terms = eval_measures inner ctx dec_store formulas in
-          Vc.emit_assert inner
-            (Capabilities.make_termination_check loop_location Loop_measure_may_not_decrease
-               (Logic.decreases_lexicographically before_terms after_terms)))
+      let dec_store = Store.restrict dec_store step_guard in
+      let after_terms = eval_measures ctx dec_store formulas in
+      Store.assert_ dec_store
+        (Capabilities.make_termination_check loop_location Loop_measure_may_not_decrease
+           (Logic.decreases_lexicographically before_terms after_terms))
   | Compared (compared, before) -> (
       match eval_compared ~lower_statements ctx next_store compared with
       | Some after ->
-          Vc.emit_assert vc
+          Store.assert_ next_store
             (Capabilities.make_termination_check loop_location Loop_measure_may_not_decrease
                Logic.(less_equal (int 0) before &&& less after before))
       | None when not allows_forever ->
-          Vc.emit_assert vc
+          Store.assert_ next_store
             (Capabilities.make_termination_check loop_location Loop_measure_may_not_decrease
                (Logic.Boolean false))
       | None -> ())
   | Terminating -> ()
   | Unmeasured ->
-      if not allows_forever then Capabilities.check_unmeasured_loop vc ctx.runner.env loop_location
+      if not allows_forever then
+        Store.assert_ next_store
+          (Capabilities.make_unmeasured_loop_check ctx.runner.env loop_location)
 
 let make_prefix_equal_axiom label ?(guard = Logic.Boolean true) ~trigger elem seq bound rhs =
   let idx_var = Symbols.make_variable label in
@@ -182,233 +185,136 @@ let lift_bound_assumptions bound_var ~in_bounds ~nonempty assumptions =
     assumptions
 
 let start_loop ?holds_parts (ctx : Places.context) ~cost_store ~entry_store ~(loop : Mir.loop)
-    ~invariants ~modified_parts ~extra_before_vc ~prepare_head =
+    ~invariants ~modified_parts ~prepare_head =
   let holds_parts = Option.value holds_parts ~default:modified_parts in
   let preserved = Frame_analysis.collect_preserved_invariants ctx cost_store modified_parts in
-  let before_vc, (loop_costs_opt, havoced_store) =
-    Vc.build (fun builder ->
-        assert_invariants builder ctx entry_store On_entry invariants;
-        let loop_costs =
-          match ctx.charges with
-          | Some tracker when (not ctx.is_ghost) && cost_store.Store.costs.spent <> [] ->
-              let changed = Frame_analysis.build_changed_parts ctx cost_store modified_parts in
-              let holds =
-                Frame_analysis.build_changed_parts ctx cost_store
-                  (List.sort_uniq compare (List.map (fun (key, _) -> (key, [])) holds_parts))
-              in
-              Some
-                ( tracker,
-                  Loop_costs.enter builder tracker ~source:ctx.source ~substitution:ctx.substitution
-                    cost_store ~entry:entry_store loop.clauses ~holds ~changed )
-          | _ -> None
+  let loop_mark = Store.mark cost_store in
+  assert_invariants ctx entry_store On_entry invariants;
+  let loop_costs_opt =
+    match ctx.charges with
+    | Some tracker when (not ctx.is_ghost) && cost_store.Store.costs.spent <> [] ->
+        let changed = Frame_analysis.build_changed_parts ctx cost_store modified_parts in
+        let holds =
+          Frame_analysis.build_changed_parts ctx cost_store
+            (List.sort_uniq compare (List.map (fun (key, _) -> (key, [])) holds_parts))
         in
-        let havoced =
-          Store.havoc_parts builder ctx.runner.env ctx.runner.symbols cost_store modified_parts
-        in
-        Frame_analysis.assume_preserved_invariants builder ctx havoced preserved;
-        (loop_costs, havoced))
+        Some
+          ( tracker,
+            Loop_costs.enter tracker ~source:ctx.source ~substitution:ctx.substitution cost_store
+              ~entry:entry_store loop.clauses ~holds ~changed )
+    | _ -> None
   in
-  let prep_before_vc, (head_store, head_clause_store, iterations, prep_after_vc, extra) =
-    Vc.build (fun builder -> prepare_head builder havoced_store loop_costs_opt)
-  in
-  let head_cost_vc, head_clause_store =
-    Vc.build (fun builder ->
-        match loop_costs_opt with
-        | Some (_, loop_costs) ->
-            Loop_costs.enter_head builder ctx.runner ~source:ctx.source
-              ~substitution:ctx.substitution head_clause_store loop_costs ~iterations
-        | None -> head_clause_store)
+  let havoced = Store.havoc_parts ctx.runner.env ctx.runner.symbols cost_store modified_parts in
+  Frame_analysis.assume_preserved_invariants ctx havoced preserved;
+  let head_store, head_clause_store, iterations, extra = prepare_head havoced loop_costs_opt in
+  let head_clause_store =
+    match loop_costs_opt with
+    | Some (_, loop_costs) ->
+        Loop_costs.enter_head ctx.runner ~source:ctx.source ~substitution:ctx.substitution
+          head_clause_store loop_costs ~iterations
+    | None -> head_clause_store
   in
   let head_store = Store.set_spent head_store head_clause_store.costs.spent in
-  let assume_inv_vc =
-    Vc.build_block (fun builder -> assume_invariants builder ctx head_clause_store invariants)
-  in
-  {
-    loop_costs_opt;
-    preserved;
-    head_store;
-    head_clause_store;
-    iterations;
-    before_head_defs_vc = extra_before_vc @ before_vc @ prep_before_vc;
-    after_head_defs_vc = head_cost_vc @ prep_after_vc @ assume_inv_vc;
-    extra;
-  }
+  assume_invariants ctx head_clause_store invariants;
+  { loop_costs_opt; preserved; head_store; head_clause_store; iterations; loop_mark; extra }
 
-let finish_loop ?(failed_exits = Places.empty_exits) vc (ctx : Places.context) ~(loop : Mir.loop)
-    (started : _ started_loop) ~extra_after_head_vc ~iteration_bounds ~leave_mode ~has_more
-    ~iter_prefix_vc ~body_vc ~fallthrough_guard ~(body_out : Places.outcome) ~step_cost_vc
-    ~back_edge_vc ~failed_vc ~normal_exit ~advance_for_cost ~restore_visited : Places.outcome =
-  let after_head_defs_vc = started.after_head_defs_vc @ extra_after_head_vc in
-  let body_leaving_exits = { body_out.exits with breaks = []; continues = [] } in
-  let leave_edges =
-    body_out.exits.breaks
-    @ List.map (fun (r : Places.return_exit) -> r.edge) body_out.exits.returns
-    @ List.map (fun (y : Places.yield_exit) -> y.edge) body_out.exits.yields
-    @ List.map (fun (c : Places.cancel_exit) -> c.edge) body_out.exits.cancels
+let run_iteration_body ~lower_statements (ctx : Places.context) (iter_store : Store.t)
+    ?(bindings = []) ~prepare stmts =
+  let bind_out : Places.outcome =
+    if bindings = [] then Places.continue_with iter_store
+    else lower_statements ctx iter_store bindings
   in
-  let head_defs_vc, (cost_check_vc, resolved_opt) =
-    match started.loop_costs_opt with
-    | None -> ([], ([], None))
-    | Some (tracker, loop_costs) ->
+  match bind_out.fallthrough with
+  | None -> (bind_out, None)
+  | Some after_bind ->
+      let prepared, check_back = prepare after_bind in
+      let body_out : Places.outcome = lower_statements ctx after_bind stmts in
+      Option.iter (fun s -> Store.scoped s check_back) body_out.fallthrough;
+      List.iter (fun s -> Store.scoped s check_back) body_out.exits.continues;
+      ( {
+          Places.fallthrough = body_out.fallthrough;
+          exits = Places.append_exits bind_out.exits body_out.exits;
+        },
+        Some prepared )
+
+let finish_loop ?(failed_exits = Places.empty_exits) (ctx : Places.context) ~(loop : Mir.loop)
+    (started : _ started_loop) ~iteration_bounds ~leave_mode ~iter_condition
+    ~(body_out : Places.outcome) ~normal_exit ~advance_for_cost ~restore_visited : Places.outcome =
+  let body_leaving_exits = { body_out.exits with breaks = []; continues = [] } in
+  let leave_stores =
+    body_out.exits.breaks
+    @ List.map (fun (r : Places.return_exit) -> r.store) body_out.exits.returns
+    @ List.map (fun (y : Places.yield_exit) -> y.store) body_out.exits.yields
+    @ List.map (fun (c : Places.cancel_exit) -> c.store) body_out.exits.cancels
+  in
+  let resolved_opt =
+    Option.map
+      (fun (tracker, loop_costs) ->
         let ends =
-          Option.fold ~none:[]
-            ~some:(fun store ->
-              [ (Logic.( &&& ) has_more fallthrough_guard, advance_for_cost store) ])
-            body_out.fallthrough
-          @ List.map
-              (fun ({ path; store } : Places.exit_edge) ->
-                (Logic.conjunction (has_more :: path), advance_for_cost store))
-              body_out.exits.continues
+          List.map advance_for_cost (Option.to_list body_out.fallthrough @ body_out.exits.continues)
         in
-        let breaks =
-          List.map
-            (fun ({ path; store } : Places.exit_edge) ->
-              (Logic.conjunction (has_more :: path), advance_for_cost store))
-            leave_edges
-        in
-        let facts =
-          has_more
-          :: Vc.export_assumptions ~include_asserts:true
-               (started.before_head_defs_vc @ after_head_defs_vc @ iter_prefix_vc @ body_vc
-              @ step_cost_vc)
-        in
-        Vc.build (fun head_vc ->
-            let checks, resolved =
-              Vc.build (fun checks_vc ->
-                  Loop_costs.check_iterations ~head_vc ~checks_vc tracker ~source:ctx.source
-                    ~substitution:ctx.substitution loop.origin started.head_clause_store loop_costs
-                    ~iterations:started.iterations ~iteration_bounds ~facts ~ends ~breaks)
-            in
-            (checks, Some (tracker, resolved)))
+        let breaks = List.map advance_for_cost leave_stores in
+        let facts = iter_condition :: Store.facts_since started.head_store started.loop_mark in
+        ( tracker,
+          Loop_costs.check_iterations ~under:iter_condition tracker ~source:ctx.source
+            ~substitution:ctx.substitution loop.origin started.head_clause_store loop_costs
+            ~iterations:started.iterations ~iteration_bounds ~facts ~ends ~breaks ))
+      started.loop_costs_opt
   in
   let next_iterations =
     Option.map (fun iters -> Logic.add iters (Logic.int 1)) started.iterations
   in
-  let leave_vc, (all_exits, propagated_exits) =
-    Vc.build (fun leave_builder ->
-        let apply_leave ~clause_at ~iters ~is_break store =
-          match resolved_opt with
-          | None -> store
-          | Some (tracker, resolved) -> (
-              match leave_mode with
-              | Uncounted ->
-                  Loop_costs.leave leave_builder tracker ~source:ctx.source
-                    ~substitution:ctx.substitution ~clause_at store resolved ~iterations:iters
-                    ~most:iteration_bounds
-              | Counted { total_count; head_count; loop_facts } ->
-                  let count = if is_break then Logic.add head_count (Logic.int 1) else head_count in
-                  Loop_costs.leave_counted leave_builder tracker ~source:ctx.source
-                    ~substitution:ctx.substitution ~clause_at store resolved ~iterations:iters
-                    ~most:[ total_count ] ~count ~facts:loop_facts)
-        in
-        let leave_iter_store store =
-          apply_leave ~clause_at:(advance_for_cost store) ~iters:next_iterations ~is_break:true
-            (restore_visited store)
-        in
-        let leave_normal_store store =
-          apply_leave ~clause_at:started.head_clause_store ~iters:started.iterations ~is_break:false
-            (restore_visited store)
-        in
-        let normal_exits =
-          Option.fold ~none:[]
-            ~some:(fun (guard, exit_store) -> [ (guard, leave_normal_store exit_store) ])
-            normal_exit
-        in
-        let break_exits =
-          List.map
-            (fun ({ path; store = break_store } : Places.exit_edge) ->
-              (Logic.conjunction (has_more :: path), leave_iter_store break_store))
-            body_out.exits.breaks
-        in
-        let outer_from_body =
-          Places.guard_exits has_more (Places.map_exit_stores leave_iter_store body_leaving_exits)
-        in
-        let outer_from_failed =
-          Places.guard_exits (Logic.not_ has_more)
-            (Places.map_exit_stores leave_normal_store failed_exits)
-        in
-        (normal_exits @ break_exits, Places.append_exits outer_from_body outer_from_failed))
+  let apply_leave ~clause_at ~iters ~is_break store =
+    match resolved_opt with
+    | None -> store
+    | Some (tracker, resolved) -> (
+        match leave_mode with
+        | Uncounted ->
+            Loop_costs.leave tracker ~source:ctx.source ~substitution:ctx.substitution ~clause_at
+              store resolved ~iterations:iters ~most:iteration_bounds
+        | Counted { total_count; head_count; loop_facts } ->
+            let count = if is_break then Logic.add head_count (Logic.int 1) else head_count in
+            Loop_costs.leave_counted tracker ~source:ctx.source ~substitution:ctx.substitution
+              ~clause_at store resolved ~iterations:iters ~most:[ total_count ] ~count
+              ~facts:loop_facts)
   in
-  Vc.emit_block vc (started.before_head_defs_vc @ head_defs_vc @ after_head_defs_vc);
-  let has_leaving_exits = leave_edges <> [] || Places.has_exits failed_exits in
-  if not has_leaving_exits then (
-    Vc.emit_scope vc (fun inner ->
-        Vc.emit_guard inner has_more;
-        Vc.emit_block inner (iter_prefix_vc @ body_vc @ step_cost_vc @ back_edge_vc @ cost_check_vc));
-    if failed_vc <> [] then
-      Vc.emit_scope vc (fun inner ->
-          Vc.emit_guard inner (Logic.not_ has_more);
-          Vc.emit_block inner failed_vc))
-  else
-    Vc.emit_branch vc
-      [
-        {
-          guard = has_more;
-          body = iter_prefix_vc @ body_vc @ step_cost_vc @ Vc.scope (back_edge_vc @ cost_check_vc);
-        };
-        { guard = Logic.not_ has_more; body = failed_vc };
-      ];
-  Vc.emit_block vc leave_vc;
-  match Places.merge_exit_stores all_exits with
+  let leave_iter_store store =
+    apply_leave ~clause_at:(advance_for_cost store) ~iters:next_iterations ~is_break:true
+      (restore_visited store)
+  in
+  let leave_normal_store store =
+    apply_leave ~clause_at:started.head_clause_store ~iters:started.iterations ~is_break:false
+      (restore_visited store)
+  in
+  let normal_exits = Option.to_list (Option.map leave_normal_store normal_exit) in
+  let break_exits = List.map leave_iter_store body_out.exits.breaks in
+  let propagated_exits =
+    Places.append_exits
+      (Places.map_exit_stores leave_iter_store body_leaving_exits)
+      (Places.map_exit_stores leave_normal_store failed_exits)
+  in
+  let joined =
+    if ctx.bound_vars = [] then
+      Store.join_stores ~symbols:ctx.runner.symbols (normal_exits @ break_exits)
+    else Store.join_stores (normal_exits @ break_exits)
+  in
+  match joined with
   | None -> { Places.terminated with exits = propagated_exits }
   | Some post_store ->
       let post_store =
         match (loop.schedule, ctx.charges) with
         | Concurrent, Some tracker when not ctx.is_ghost ->
-            Charges.spend_wait_for_tasks vc tracker post_store
+            Charges.spend_wait_for_tasks tracker post_store
         | _ -> post_store
       in
-      Vc.emit_guard vc (Logic.disjunction (List.map fst all_exits));
       { fallthrough = Some post_store; exits = propagated_exits }
 
-let run_iteration_body ~lower_statements (ctx : Places.context) iter_store ~prefix_vc
-    ?(bindings = []) ~prepare stmts =
-  let raw_vc, (body_out, prepared, check_back) =
-    Vc.build (fun builder ->
-        Vc.emit_block builder prefix_vc;
-        let bind_vc, (bind_out : Places.outcome) =
-          if bindings = [] then ([], Places.continue_with iter_store)
-          else Vc.build (fun b -> lower_statements b ctx iter_store bindings)
-        in
-        Vc.emit_block builder bind_vc;
-        match bind_out.fallthrough with
-        | None -> (bind_out, None, fun _ _ -> ())
-        | Some after_bind ->
-            let prepared, check_back = prepare after_bind in
-            let body_out : Places.outcome = lower_statements builder ctx after_bind stmts in
-            let bind_guard = Vc.top_guards bind_vc in
-            ( {
-                Places.fallthrough = body_out.fallthrough;
-                exits =
-                  Places.append_exits bind_out.exits (Places.guard_exits bind_guard body_out.exits);
-              },
-              Some prepared,
-              check_back ))
-  in
-  let fallthrough_guard = Vc.top_guards raw_vc in
-  let body_vc = Vc.isolate_guards raw_vc in
-  let back_edge_vc =
-    Vc.build_block (fun builder ->
-        Option.iter
-          (fun store ->
-            Vc.emit_scope builder (fun inner ->
-                Vc.emit_guard inner fallthrough_guard;
-                check_back inner store))
-          body_out.fallthrough;
-        List.iter
-          (fun ({ path; store } : Places.exit_edge) ->
-            Vc.emit_scope builder (fun inner ->
-                Vc.emit_guard inner (Logic.conjunction path);
-                check_back inner store))
-          body_out.exits.continues)
-  in
-  (body_vc, fallthrough_guard, body_out, prepared, back_edge_vc)
-
-let lower_while ~lower_statements ~lower_block vc (ctx : Places.context) (store : Store.t)
+let lower_while ~lower_statements ~lower_block (ctx : Places.context) (store : Store.t)
     ~(loop : Mir.loop) ~(condition : Mir.block) ~(body : Mir.block) ~(failed : Mir.statement list)
     ~(compared : Mir.compared option) : Places.outcome =
+  let symbols = ctx.runner.symbols in
   let loop_location = Env.locate ctx.runner.env ctx.source loop.origin in
-  let invariants, decreases = extract_clauses vc ctx loop in
+  let invariants, decreases = extract_clauses ctx store loop in
   let allows_forever = allows_run_forever ctx in
   let modified_parts =
     Frame_analysis.collect_modified_parts ctx store
@@ -416,82 +322,63 @@ let lower_while ~lower_statements ~lower_block vc (ctx : Places.context) (store 
   in
   let started =
     start_loop ctx ~cost_store:store ~entry_store:store ~loop ~invariants ~modified_parts
-      ~extra_before_vc:[] ~prepare_head:(fun builder havoced loop_costs ->
+      ~prepare_head:(fun havoced loop_costs ->
         ( havoced,
           havoced,
           Option.bind loop_costs (fun (_, lc) ->
-              Loop_costs.declare_iterations builder ctx.runner lc),
-          [],
+              Loop_costs.declare_iterations havoced ctx.runner lc),
           () ))
   in
-  let cond_vc, (cond_out : Places.block_outcome) =
-    Vc.build (fun builder -> lower_block builder ctx started.head_store condition)
-  in
+  let cond_out : Places.block_outcome = lower_block ctx started.head_store condition in
   match cond_out.value with
-  | None -> (
-      Vc.emit_block vc
-        (started.before_head_defs_vc @ started.after_head_defs_vc @ Vc.isolate_guards cond_vc);
+  | None ->
       let cond_leaving = { cond_out.exits with breaks = []; continues = [] } in
-      let break_pairs =
-        List.map
-          (fun (e : Places.exit_edge) -> (Logic.conjunction e.path, e.store))
-          cond_out.exits.breaks
+      let post_store =
+        if ctx.bound_vars = [] then Store.join_stores ~symbols cond_out.exits.breaks
+        else Store.join_stores cond_out.exits.breaks
       in
-      match Places.merge_exit_stores break_pairs with
-      | None -> { Places.terminated with exits = cond_leaving }
-      | Some post_store ->
-          Vc.emit_guard vc (Logic.disjunction (List.map fst break_pairs));
-          { fallthrough = Some post_store; exits = cond_leaving })
+      { fallthrough = post_store; exits = cond_leaving }
   | Some (after_cond, cond_term) ->
-      let head_measure_vc, head_measure =
-        Vc.build (fun builder ->
-            match decreases with
-            | Some formulas ->
-                Explicit (formulas, eval_measures builder ctx started.head_store formulas)
-            | None when allows_forever -> Unmeasured
-            | None -> (
-                match
-                  Option.bind compared (eval_compared ~lower_statements ctx started.head_store)
-                with
-                | Some term -> Compared (Option.get compared, term)
-                | None -> Unmeasured))
+      let iter_store =
+        if ctx.bound_vars = [] then Store.restrict ~symbols after_cond cond_term
+        else Store.restrict after_cond cond_term
       in
-      let iter_bound_vc, iteration_bounds =
-        Vc.build (fun builder ->
-            compute_measure_bounds builder ~lower_statements ctx ~entry_store:store
-              ~iterations:started.iterations head_measure)
+      let failed_store =
+        if ctx.bound_vars = [] then Store.restrict ~symbols after_cond (Logic.not_ cond_term)
+        else Store.restrict after_cond (Logic.not_ cond_term)
       in
-      let check_back_edge inner next_store =
-        assert_invariants inner ctx next_store After_iteration invariants;
-        Frame_analysis.assert_preserved_invariants inner ctx loop_location next_store
-          started.preserved;
-        check_termination_step inner ~lower_statements ctx ~loop_location ~allows_forever
-          ~advance_for_decreases:(fun store -> (Logic.Boolean true, store))
+      let head_measure =
+        match decreases with
+        | Some formulas ->
+            Explicit
+              ( formulas,
+                eval_measures ctx
+                  { started.head_store with condition = iter_store.condition }
+                  formulas )
+        | None when allows_forever -> Unmeasured
+        | None -> (
+            match Option.bind compared (eval_compared ~lower_statements ctx started.head_store) with
+            | Some term -> Compared (Option.get compared, term)
+            | None -> Unmeasured)
+      in
+      let iteration_bounds =
+        compute_measure_bounds ~lower_statements ctx ~head_store:started.head_store
+          ~entry_store:store ~iterations:started.iterations head_measure
+      in
+      let check_back_edge next_store =
+        assert_invariants ctx next_store After_iteration invariants;
+        Frame_analysis.assert_preserved_invariants ctx loop_location next_store started.preserved;
+        check_termination_step ~lower_statements ctx ~loop_location ~allows_forever
+          ~advance_for_decreases:(fun target_store -> (Logic.Boolean true, target_store))
           head_measure next_store
       in
-      let body_vc, fallthrough_guard, body_out, _, back_edge_vc =
-        run_iteration_body ~lower_statements ctx (Charges.spend_step after_cond) ~prefix_vc:[]
+      let body_out, _ =
+        run_iteration_body ~lower_statements ctx (Charges.spend_step iter_store)
           ~prepare:(fun _ -> ((), check_back_edge))
           body.statements
       in
-      let failed_vc, failed_out =
-        Vc.build (fun builder -> lower_statements builder ctx after_cond failed)
-      in
-      let cond_guard = Vc.top_guards cond_vc in
-      let body_out =
-        {
-          body_out with
-          exits = Places.append_exits cond_out.exits (Places.guard_exits cond_guard body_out.exits);
-        }
-      in
-      let cond_block_vc =
-        if Places.has_exits cond_out.exits then Vc.isolate_guards cond_vc @ [ Vc.Guard cond_guard ]
-        else cond_vc
-      in
-      finish_loop vc ctx ~loop started ~extra_after_head_vc:(iter_bound_vc @ cond_block_vc)
-        ~iteration_bounds ~leave_mode:Uncounted ~has_more:cond_term ~iter_prefix_vc:head_measure_vc
-        ~body_vc ~fallthrough_guard ~body_out ~step_cost_vc:[] ~back_edge_vc ~failed_vc
-        ~failed_exits:(Places.guard_exits cond_guard failed_out.exits)
-        ~normal_exit:
-          (Option.map (fun store -> (Logic.not_ cond_term, store)) failed_out.fallthrough)
-        ~advance_for_cost:Fun.id ~restore_visited:Fun.id
+      let failed_out = lower_statements ctx failed_store failed in
+      let body_out = { body_out with exits = Places.append_exits cond_out.exits body_out.exits } in
+      finish_loop ctx ~loop started ~iteration_bounds ~leave_mode:Uncounted
+        ~iter_condition:iter_store.condition ~body_out ~failed_exits:failed_out.exits
+        ~normal_exit:failed_out.fallthrough ~advance_for_cost:Fun.id ~restore_visited:Fun.id

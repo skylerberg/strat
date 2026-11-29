@@ -1,8 +1,7 @@
-val havoc_provided_mut : Vc.builder -> Places.context -> Store.t -> Store.t
+val havoc_provided_mut : Places.context -> Store.t -> Store.t
 
 val lower_provide :
-  lower_block:(Vc.builder -> Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
-  Vc.builder ->
+  lower_block:(Places.context -> Store.t -> Mir.block -> Places.block_outcome) ->
   Places.context ->
   Store.t ->
   target:Mir.place ->
@@ -11,8 +10,7 @@ val lower_provide :
   Places.outcome
 
 val lower_fork :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   Store.t ->
   concurrent:bool ->
@@ -21,8 +19,7 @@ val lower_fork :
   Places.outcome
 
 val lower_resume :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   Store.t ->
   winner:Mir.local ->
@@ -30,7 +27,6 @@ val lower_resume :
   Places.outcome
 
 val lower_cancel :
-  Vc.builder ->
   Places.context ->
   Store.t ->
   winner:Mir.local ->

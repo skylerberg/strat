@@ -69,15 +69,7 @@ let is_trivially_valid = function
       true
   | _ -> false
 
-let conjoin left right = if left = right then left else Logic.( &&& ) left right
-
-let imply premise conclusion =
-  match (premise, conclusion) with
-  | Logic.Boolean true, _ -> conclusion
-  | Logic.Boolean false, _ | _, Logic.Boolean true -> Logic.Boolean true
-  | _, Logic.Operation (Implies, [ inner; _ ]) when inner = premise -> conclusion
-  | _ -> Logic.( ==> ) premise conclusion
-
+let imply = Vc.imply
 let add_fact fact facts = match fact with Logic.Boolean true -> facts | _ -> fact :: facts
 
 let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_conditional
@@ -206,94 +198,56 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
                     Some (if check.is_bit_vector then Bit_vector.expand_term refuted else refuted));
             }
 
-let rec walk (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_conditional
-    ~path_condition ~facts ~obligations (block : Vc.block) : Logic.term list * Obligation.t list =
-  let rec step path_condition local_condition facts exported obligations = function
-    | [] -> (List.rev exported, obligations)
-    | Vc.Note note :: rest ->
-        Axioms.register_note axioms note;
-        step path_condition local_condition facts exported obligations rest
-    | Vc.Assume fact :: rest ->
-        step path_condition local_condition (add_fact fact facts)
-          (add_fact (imply local_condition fact) exported)
-          obligations rest
-    | Vc.Guard condition :: rest ->
-        step
-          (conjoin path_condition condition)
-          (conjoin local_condition condition)
-          facts exported obligations rest
-    | Vc.Assert check :: rest ->
-        let outcome =
-          build_obligation runner axioms ~substitution ~only_conditional ~path_condition ~facts
-            check
-        in
-        let obligations =
-          match outcome with Emitted obligation -> obligation :: obligations | _ -> obligations
-        in
-        let assumed_facts =
-          let may_assume =
-            match outcome with
-            | Emitted _ -> true
-            | Skipped -> check.goal <> Logic.Boolean false
-            | Inapplicable -> false
-          in
-          if not may_assume then []
-          else
-            let goal_part =
-              if Option.is_none check.isolated && check.goal <> Logic.Boolean true then
-                [ check.goal ]
-              else []
-            in
-            goal_part @ check.assumed
-        in
-        let facts, exported =
-          List.fold_left
-            (fun (facts, exported) fact ->
-              (add_fact fact facts, add_fact (imply local_condition fact) exported))
-            (facts, exported) assumed_facts
-        in
-        step path_condition local_condition facts exported obligations rest
-    | Vc.Scope inner :: rest ->
-        let _, obligations =
-          walk runner axioms ~substitution ~only_conditional ~path_condition ~facts ~obligations
-            inner
-        in
-        step path_condition local_condition facts exported obligations rest
-    | Vc.Branch arms :: rest ->
-        let incoming_facts = facts in
-        let seen_guarded = Tables.Term_table.create 16 in
-        let facts, exported, obligations =
-          List.fold_left
-            (fun (facts, exported, obligations) ({ guard; body } : Vc.arm) ->
-              let arm_assumes, obligations =
-                walk runner axioms ~substitution ~only_conditional
-                  ~path_condition:(conjoin path_condition guard) ~facts:incoming_facts ~obligations
-                  body
-              in
-              let facts, exported =
-                List.fold_left
-                  (fun (facts, exported) fact ->
-                    let guarded = imply guard fact in
-                    if guarded = Logic.Boolean true || Tables.Term_table.mem seen_guarded guarded
-                    then (facts, exported)
-                    else (
-                      Tables.Term_table.add seen_guarded guarded ();
-                      (guarded :: facts, add_fact (imply local_condition guarded) exported)))
-                  (facts, exported) arm_assumes
-              in
-              (facts, exported, obligations))
-            (facts, exported, obligations) arms
-        in
-        step path_condition local_condition facts exported obligations rest
-  in
-  step path_condition (Logic.Boolean true) facts [] obligations block
-
 let generate ?(substitution = Types.no_substitution) ?(only_conditional = false)
     (runner : Spec.runner) ~lambda_costs (block : Vc.block) =
   let axioms = Axioms.create runner ~lambda_costs in
-  let _, obligations =
-    walk runner axioms ~substitution ~only_conditional ~path_condition:(Logic.Boolean true)
-      ~facts:[] ~obligations:[] block
+  let _, _, obligations =
+    List.fold_left
+      (fun (facts, stack, obligations) -> function
+        | Vc.Enter_scope -> (facts, facts :: stack, obligations)
+        | Vc.Leave_scope -> (
+            match stack with
+            | prev :: rest -> (prev, rest, obligations)
+            | [] -> (facts, [], obligations))
+        | Vc.Note note ->
+            Axioms.register_note axioms note;
+            (facts, stack, obligations)
+        | Vc.Assume fact -> (add_fact fact facts, stack, obligations)
+        | Vc.Assert { condition; check } ->
+            let outcome =
+              build_obligation runner axioms ~substitution ~only_conditional
+                ~path_condition:condition ~facts check
+            in
+            let obligations =
+              match outcome with
+              | Emitted obligation -> obligation :: obligations
+              | Skipped | Inapplicable -> obligations
+            in
+            let may_assume =
+              match outcome with
+              | Emitted _ -> true
+              | Skipped -> check.goal <> Logic.Boolean false
+              | Inapplicable -> false
+            in
+            let assumed_facts =
+              if not may_assume then []
+              else
+                let goal_part =
+                  if
+                    Option.is_none check.isolated && check.goal <> Logic.Boolean true
+                    && check.goal <> Logic.Boolean false
+                  then [ check.goal ]
+                  else []
+                in
+                goal_part @ check.assumed
+            in
+            let facts =
+              List.fold_left
+                (fun facts fact -> add_fact (imply condition fact) facts)
+                facts assumed_facts
+            in
+            (facts, stack, obligations))
+      ([], [], []) block
   in
   {
     obligations = List.rev obligations;

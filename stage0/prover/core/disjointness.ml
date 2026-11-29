@@ -56,13 +56,14 @@ let list_selected_places (accesses : Store.element_access list) ?innermost_entry
 
 let note_access (env : Env.t) ~source ~is_ghost (store : Store.t) ~(node : Core.id)
     ~(origin : Core.origin) ?(guard = Logic.Boolean true) (region : Store.access_region) :
-    Vc.block * Store.t =
+    Vc.check list * Store.t =
   if is_ghost || not (Env.is_home env source) then ([], store)
   else
     let pairs = env.lookups.list_must_be_disjoint source.key in
     let mentions (first, second) = List.mem node first || List.mem node second in
     if not (List.exists mentions pairs) then ([], store)
     else
+      let guard = Vc.conjoin store.condition guard in
       let entry : Store.element_access = { node; region; guard; origin } in
       if List.mem entry store.element_accesses then ([], store)
       else
@@ -88,14 +89,15 @@ let note_access (env : Env.t) ~source ~is_ghost (store : Store.t) ~(node : Core.
                       match combine_guards left.guard right.guard with
                       | None -> []
                       | Some both_run ->
-                          Vc.assert_check
-                            (Vc.make_check location
-                               (May_alias
-                                  {
-                                    first = Env.quote source left.origin;
-                                    second = Env.quote source right.origin;
-                                  })
-                               (Logic.( ==> ) both_run (regions_disjoint left.region right.region))))
+                          [
+                            Vc.make_check location
+                              (May_alias
+                                 {
+                                   first = Env.quote source left.origin;
+                                   second = Env.quote source right.origin;
+                                 })
+                              (Logic.( ==> ) both_run (regions_disjoint left.region right.region));
+                          ])
                     right_places)
                 left_places)
             pairs

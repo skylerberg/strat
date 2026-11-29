@@ -1,17 +1,17 @@
-let havoc_places vc (ctx : Places.context) (store : Store.t) places =
+let havoc_places (ctx : Places.context) (store : Store.t) places =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   List.fold_left
     (fun store place ->
       let ty = Encoding.compute_place_type env ctx.substitution ctx.infos place in
       let fresh = Symbols.fresh symbols "provided.mut" (Encoding.sort_of ty) in
-      Vc.emit_assume vc (Validity_theory.make_valid_term env ty fresh);
-      Store.note_valid (Places.write_place vc ctx store place fresh) ty fresh)
+      Store.assume store (Validity_theory.make_valid_term env ty fresh);
+      Store.note_valid (Places.write_place ctx store place fresh) ty fresh)
     store places
 
-let havoc_provided_mut vc (ctx : Places.context) (store : Store.t) =
-  havoc_places vc ctx store ctx.provided_mut
+let havoc_provided_mut (ctx : Places.context) (store : Store.t) =
+  havoc_places ctx store ctx.provided_mut
 
-let lower_provide ~lower_block vc (ctx : Places.context) (store : Store.t) ~target ~provided ~body :
+let lower_provide ~lower_block (ctx : Places.context) (store : Store.t) ~target ~provided ~body :
     Places.outcome =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let provider_potential =
@@ -20,8 +20,8 @@ let lower_provide ~lower_block vc (ctx : Places.context) (store : Store.t) ~targ
          (fun total (item : Mir.provided) ->
            let term =
              snd
-               (Vc.build (fun builder ->
-                    Places.read_operand builder { ctx with is_ghost = true } store item.value))
+               (Store.capture store (fun local_store ->
+                    Places.read_operand { ctx with is_ghost = true } local_store item.value))
            in
            Logic.add total
              (Potentials.compute_potential env symbols
@@ -42,79 +42,66 @@ let lower_provide ~lower_block vc (ctx : Places.context) (store : Store.t) ~targ
   in
   let refresh next_store =
     let refreshed =
-      Charges.spend_provided (havoc_places vc ctx next_store provided_mut) provider_potential
+      Charges.spend_provided (havoc_places ctx next_store provided_mut) provider_potential
     in
     { refreshed with provided_blocks = store.provided_blocks }
   in
-  let body_vc, (out : Places.block_outcome) =
-    Vc.build (fun builder ->
-        lower_block builder
-          { ctx with provided_mut = provided_mut @ ctx.provided_mut }
-          (Store.push_provided store provided)
-          body)
+  let out : Places.block_outcome =
+    lower_block
+      { ctx with provided_mut = provided_mut @ ctx.provided_mut }
+      (Store.push_provided store provided)
+      body
   in
-  Vc.emit_block vc (Vc.isolate_guards body_vc);
   let exits = Places.map_exit_stores refresh out.exits in
   match out.value with
   | None -> { Places.terminated with exits }
   | Some (next_store, term) ->
-      Vc.emit_guard vc (Vc.top_guards body_vc);
-      let next_store = Places.write_place vc ctx (refresh next_store) target term in
+      let next_store = Places.write_place ctx (refresh next_store) target term in
       { fallthrough = Some next_store; exits }
 
-let lower_resume ~lower_statements vc (ctx : Places.context) (store : Store.t) ~winner ~exits :
+let lower_resume ~lower_statements (ctx : Places.context) (store : Store.t) ~winner ~exits :
     Places.outcome =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
-  let winner_term = Places.read_place vc ctx store { root = Local winner; projections = [] } in
-  let arm_results =
+  let winner_term = Places.read_place ctx store { root = Local winner; projections = [] } in
+  let restrict s cond =
+    if ctx.bound_vars = [] then Store.restrict ~symbols s cond else Store.restrict s cond
+  in
+  let arm_outcomes =
     List.mapi
       (fun index (exit : Mir.early_exit) ->
-        let guard = Logic.equal winner_term (Logic.int (index + 1)) in
-        let body, out =
-          Vc.build (fun builder ->
-              let arm_store =
-                match exit.returned with
-                | Some ret_local ->
-                    let key = Locals.make_key ctx.infos ret_local in
-                    if Locals.mem key store.locals then store
-                    else
-                      let ty =
-                        Encoding.substitute_type env ctx.substitution ctx.infos.(ret_local).type_
-                      in
-                      let fresh = Symbols.fresh symbols "resume.ret" (Encoding.sort_of ty) in
-                      Vc.emit_assume builder (Encoding.make_in_range ty fresh);
-                      Vc.emit_assume builder (Validity_theory.make_valid_term env ty fresh);
-                      Store.note_valid (Store.bind store key ty fresh) ty fresh
-                | None -> store
-              in
-              lower_statements builder ctx arm_store exit.resumed.statements)
+        let arm_store = restrict store (Logic.equal winner_term (Logic.int (index + 1))) in
+        let arm_store =
+          match exit.returned with
+          | Some ret_local ->
+              let key = Locals.make_key ctx.infos ret_local in
+              if Locals.mem key arm_store.locals then arm_store
+              else
+                let ty =
+                  Encoding.substitute_type env ctx.substitution ctx.infos.(ret_local).type_
+                in
+                let fresh = Symbols.fresh symbols "resume.ret" (Encoding.sort_of ty) in
+                Store.assume arm_store (Encoding.make_in_range ty fresh);
+                Store.assume arm_store (Validity_theory.make_valid_term env ty fresh);
+                Store.note_valid (Store.bind arm_store key ty fresh) ty fresh
+          | None -> arm_store
         in
-        (guard, body, out))
+        lower_statements ctx arm_store exit.resumed.statements)
       exits
   in
-  Vc.emit_branch vc (List.map (fun (guard, body, _) -> ({ guard; body } : Vc.arm)) arm_results);
-  let normal_guard = Logic.equal winner_term (Logic.int 0) in
-  let live_arms =
-    List.filter_map
-      (fun (guard, body, (out : Places.outcome)) ->
-        Option.map (fun s -> (Logic.( &&& ) guard (Vc.top_guards body), s)) out.fallthrough)
-      arm_results
+  let normal_store = restrict store (Logic.equal winner_term (Logic.int 0)) in
+  let live_stores =
+    normal_store :: List.filter_map (fun (out : Places.outcome) -> out.fallthrough) arm_outcomes
   in
-  Vc.emit_guard vc (Logic.disjunction (normal_guard :: List.map fst live_arms));
-  let exits =
+  let all_exits =
     List.fold_left
-      (fun acc (guard, _, (o : Places.outcome)) ->
-        Places.append_exits acc (Places.guard_exits guard o.exits))
-      Places.empty_exits arm_results
+      (fun acc (out : Places.outcome) -> Places.append_exits acc out.exits)
+      Places.empty_exits arm_outcomes
   in
   let post_store =
-    List.fold_left
-      (fun acc (cond, arm_store) ->
-        if ctx.bound_vars = [] then Store.merge ~vc ~symbols ~condition:cond arm_store acc
-        else Store.merge ~condition:cond arm_store acc)
-      store live_arms
+    if ctx.bound_vars = [] then Store.join_stores ~symbols live_stores
+    else Store.join_stores live_stores
   in
-  { fallthrough = Some post_store; exits }
+  { fallthrough = post_store; exits = all_exits }
 
 let rec is_field_prefix prefix full =
   match (prefix, full) with
@@ -133,13 +120,13 @@ let rec copy_field_path env ty base source = function
       Encoding.replace_field env ty None field base
         (copy_field_path env field_ty next_base next_source rest)
 
-let list_outcome_edges (out : Places.outcome) =
+let list_outcome_stores (out : Places.outcome) =
   out.exits.breaks @ out.exits.continues
-  @ List.map (fun (r : Places.return_exit) -> r.edge) out.exits.returns
-  @ List.map (fun (y : Places.yield_exit) -> y.edge) out.exits.yields
-  @ List.map (fun (c : Places.cancel_exit) -> c.edge) out.exits.cancels
+  @ List.map (fun (r : Places.return_exit) -> r.store) out.exits.returns
+  @ List.map (fun (y : Places.yield_exit) -> y.store) out.exits.yields
+  @ List.map (fun (c : Places.cancel_exit) -> c.store) out.exits.cancels
 
-let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~concurrent ~branches
+let lower_fork ~lower_statements (ctx : Places.context) (store : Store.t) ~concurrent ~branches
     ~exits : Places.outcome =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let own_winner = if concurrent then Option.map fst exits else None in
@@ -148,16 +135,14 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
     List.mapi
       (fun index (branch : Mir.block) ->
         let body, out =
-          Vc.build (fun b ->
-              lower_statements b ctx { store with element_accesses = [] } branch.statements)
+          Store.capture { store with element_accesses = [] } (fun branch_store ->
+              lower_statements ctx branch_store branch.statements)
         in
+        Store.scoped store (fun branch_store -> Store.emit_block branch_store body);
         let modified_parts = Frame_analysis.collect_modified_parts ctx store [ branch ] in
         (index, body, out, modified_parts))
       branches
   in
-  List.iter
-    (fun (_, body, _, _) -> Vc.emit_scope vc (fun inner -> Vc.emit_block inner body))
-    branch_results;
   let branch_assumes =
     Array.of_list
       (List.map
@@ -165,37 +150,29 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
          branch_results)
   in
   let emit_branch_assumes guard branch_idx =
-    List.iter (fun fact -> Vc.emit_assume vc (Logic.( ==> ) guard fact)) branch_assumes.(branch_idx)
+    Store.assumes { store with condition = guard } branch_assumes.(branch_idx)
   in
   let all_accesses =
     List.concat_map
       (fun (_, _, (out : Places.outcome), _) ->
         let ft = Option.fold ~none:[] ~some:(fun s -> s.Store.element_accesses) out.fallthrough in
         let exit_accesses =
-          List.concat_map
-            (fun (edge : Places.exit_edge) ->
-              let path_guard = Logic.conjunction edge.path in
-              List.map
-                (fun (a : Store.element_access) ->
-                  { a with guard = Logic.( &&& ) path_guard a.guard })
-                edge.store.element_accesses)
-            (list_outcome_edges out)
+          List.concat_map (fun (s : Store.t) -> s.element_accesses) (list_outcome_stores out)
         in
         ft @ exit_accesses)
       branch_results
   in
   let checked_access_store =
-    List.fold_left
-      (fun s (access : Store.element_access) ->
-        Places.note_element_access vc ctx s ~node:access.node ~origin:access.origin
-          ~guard:access.guard access.region)
-      store (List.rev all_accesses)
+    Store.scoped store (fun access_store ->
+        Array.iter (Store.assumes access_store) branch_assumes;
+        List.fold_left
+          (fun s (access : Store.element_access) ->
+            Places.note_element_access ctx s ~node:access.node ~origin:access.origin
+              ~guard:access.guard access.region)
+          access_store (List.rev all_accesses))
   in
   let max_branch_spend counter (out : Places.outcome) =
-    let stores =
-      Option.to_list out.fallthrough
-      @ List.map (fun (e : Places.exit_edge) -> e.store) (list_outcome_edges out)
-    in
+    let stores = Option.to_list out.fallthrough @ list_outcome_stores out in
     match stores with
     | [] -> None
     | first :: rest ->
@@ -203,7 +180,10 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
         let delta s = Costs.since ~start (Store.lookup_spent s counter) in
         Some (List.fold_left (fun acc s -> Logic.larger acc (delta s)) (delta first) rest)
   in
-  let havoc_and_charge_siblings ~branch_idx ~is_excluded exit_store =
+  let havoc_and_charge_siblings ~branch_idx ~is_excluded (exit_store : Store.t) =
+    let exit_store =
+      { exit_store with vc = store.vc; condition = Vc.conjoin store.condition exit_store.condition }
+    in
     let sibling_parts =
       List.concat_map
         (fun (other_idx, _, _, other_parts) ->
@@ -211,7 +191,7 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
           else List.filter (fun (key, _) -> not (is_excluded key)) other_parts)
         branch_results
     in
-    let h_store = Store.havoc_parts vc env symbols exit_store sibling_parts in
+    let h_store = Store.havoc_parts env symbols exit_store sibling_parts in
     let h_store =
       match ctx.charges with
       | Some tracker when not ctx.is_ghost ->
@@ -234,9 +214,9 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
                 | Some amount when amount = Costs.zero -> Costs.zero
                 | Some amount ->
                     if counter.counting = Exactly then
-                      Charges.declare_bounded_amount vc symbols amount
+                      Charges.declare_bounded_amount acc symbols amount
                     else amount
-                | None -> Charges.declare_unknown_amount vc symbols counter))
+                | None -> Charges.declare_unknown_amount acc symbols counter))
         h_store branch_results
   in
   let indexed_cancels =
@@ -253,8 +233,8 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
         if not (Places.has_exits branch_outer) then acc
         else (
           List.iter
-            (fun (e : Places.exit_edge) -> emit_branch_assumes (Logic.conjunction e.path) idx)
-            (list_outcome_edges { fallthrough = None; exits = branch_outer });
+            (fun (s : Store.t) -> emit_branch_assumes (Vc.conjoin store.condition s.condition) idx)
+            (list_outcome_stores { fallthrough = None; exits = branch_outer });
           let adjusted =
             Places.map_exit_stores
               (havoc_and_charge_siblings ~branch_idx:idx ~is_excluded:(fun _ -> false))
@@ -340,7 +320,7 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
                       Store.bind acc key root_ty updated
                   | _ -> acc
                 else
-                  let havoced = Store.havoc_parts vc env symbols acc [ (key, []) ] in
+                  let havoced = Store.havoc_parts env symbols acc [ (key, []) ] in
                   (match
                      ( Locals.find_opt key store.locals,
                        Locals.find_opt key havoced.locals,
@@ -364,7 +344,7 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
                               many
                           in
                           if List.length writer_preserves = List.length many then
-                            Vc.emit_assume vc
+                            Store.assume store
                               (Logic.( ==> )
                                  (Logic.conjunction writer_preserves)
                                  (Logic.equal (Sequences.make_length elem after_model) before_len))
@@ -373,6 +353,13 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
                   havoced)
           store writers_by_key
       in
+      let normal_cond =
+        List.fold_left
+          (fun acc (_, _, (out : Places.outcome), _) ->
+            Vc.conjoin acc (Option.get out.fallthrough).Store.condition)
+          store.condition branch_results
+      in
+      let merged = { merged with condition = normal_cond } in
       Some
         (List.fold_left
            (fun acc (_, _, (out : Places.outcome), _) ->
@@ -387,9 +374,9 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
     match indexed_cancels with
     | [] ->
         Option.iter
-          (fun _ ->
+          (fun n_store ->
             List.iter
-              (fun (idx, _, _, _) -> emit_branch_assumes (Logic.Boolean true) idx)
+              (fun (idx, _, _, _) -> emit_branch_assumes n_store.Store.condition idx)
               branch_results)
           normal_store_opt;
         normal_store_opt
@@ -401,22 +388,22 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
         let winner_sym = Symbols.fresh symbols "fork.winner" (Encoding.sort_of winner_ty) in
         let cancel_outcomes =
           List.map
-            (fun ( branch_idx,
-                   ({ edge = { path; store = c_store }; number; returned_key; _ } :
-                     Places.cancel_exit) ) ->
+            (fun (branch_idx, ({ store = c_store; number; returned_key; _ } : Places.cancel_exit))
+               ->
               let is_excluded key =
                 key = winner_key || Option.fold ~none:false ~some:(( = ) key) returned_key
               in
               let h_store = havoc_and_charge_siblings ~branch_idx ~is_excluded c_store in
-              let cond = Logic.conjunction (Logic.equal winner_sym (Logic.int number) :: path) in
+              let cond = Vc.conjoin (Logic.equal winner_sym (Logic.int number)) h_store.condition in
               emit_branch_assumes cond branch_idx;
-              (number, path, cond, Store.bind h_store winner_key winner_ty winner_sym))
+              ( number,
+                c_store.condition,
+                { (Store.bind h_store winner_key winner_ty winner_sym) with condition = cond } ))
             indexed_cancels
         in
         let paths_by_number =
           List.fold_left
-            (fun acc (number, path, _, _) ->
-              let path_term = Logic.conjunction path in
+            (fun acc (number, path_term, _) ->
               match List.assoc_opt number acc with
               | Some existing -> (number, path_term :: existing) :: List.remove_assoc number acc
               | None -> (number, [ path_term ]) :: acc)
@@ -424,25 +411,28 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
         in
         List.iter
           (fun (number, paths) ->
-            Vc.emit_assume vc
+            Store.assume store
               (Logic.( ==> ) (Logic.equal winner_sym (Logic.int number)) (Logic.disjunction paths)))
           paths_by_number;
         let all_outcomes =
-          let cancels = List.map (fun (_, _, cond, s) -> (cond, s)) cancel_outcomes in
+          let cancels = List.map (fun (_, _, s) -> s) cancel_outcomes in
           match normal_store_opt with
           | Some n_store ->
-              let normal_guard = Logic.equal winner_sym (Logic.int 0) in
-              List.iter (fun (idx, _, _, _) -> emit_branch_assumes normal_guard idx) branch_results;
-              (normal_guard, Store.bind n_store winner_key winner_ty winner_sym) :: cancels
+              let normal_cond =
+                Vc.conjoin (Logic.equal winner_sym (Logic.int 0)) n_store.condition
+              in
+              List.iter (fun (idx, _, _, _) -> emit_branch_assumes normal_cond idx) branch_results;
+              { (Store.bind n_store winner_key winner_ty winner_sym) with condition = normal_cond }
+              :: cancels
           | None ->
-              Vc.emit_assume vc
+              Store.assume store
                 (Logic.disjunction
                    (List.map
                       (fun (number, _) -> Logic.equal winner_sym (Logic.int number))
                       paths_by_number));
               cancels
         in
-        Places.merge_exit_stores all_outcomes
+        Store.join_stores all_outcomes
   in
   match outcome_store_opt with
   | None -> { Places.terminated with exits = outer_exits }
@@ -450,23 +440,23 @@ let lower_fork ~lower_statements vc (ctx : Places.context) (store : Store.t) ~co
       let joined = { joined with element_accesses = checked_access_store.element_accesses } in
       let joined =
         match (concurrent, ctx.charges) with
-        | true, Some tracker when not ctx.is_ghost -> Charges.spend_wait_for_tasks vc tracker joined
+        | true, Some tracker when not ctx.is_ghost -> Charges.spend_wait_for_tasks tracker joined
         | _ -> joined
       in
-      let joined = if ctx.provided_mut <> [] then havoc_provided_mut vc ctx joined else joined in
+      let joined = if ctx.provided_mut <> [] then havoc_provided_mut ctx joined else joined in
       match exits with
       | Some (winner, resume_exits) ->
-          let res = lower_resume ~lower_statements vc ctx joined ~winner ~exits:resume_exits in
+          let res = lower_resume ~lower_statements ctx joined ~winner ~exits:resume_exits in
           { res with exits = Places.append_exits outer_exits res.exits }
       | None -> { Places.fallthrough = Some joined; exits = outer_exits })
 
-let lower_cancel vc (ctx : Places.context) (store : Store.t) ~winner ~number ~returned :
-    Places.outcome =
+let lower_cancel (ctx : Places.context) (store : Store.t) ~winner ~number ~returned : Places.outcome
+    =
   let env = ctx.runner.env in
   let returned_key, cancel_store =
     match returned with
     | Some (op, target_local) ->
-        let term = Places.read_operand vc ctx store op in
+        let term = Places.read_operand ctx store op in
         let ty = Encoding.substitute_type env ctx.substitution ctx.infos.(target_local).type_ in
         let key = Locals.make_key ctx.infos target_local in
         let bound = Store.bind store key ty term in
@@ -478,7 +468,7 @@ let lower_cancel vc (ctx : Places.context) (store : Store.t) ~winner ~number ~re
   in
   let winner_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(winner).type_ in
   let cancel_store =
-    havoc_provided_mut vc ctx
+    havoc_provided_mut ctx
       (Store.bind cancel_store (Locals.make_key ctx.infos winner) winner_ty (Logic.int number))
   in
   {
@@ -486,6 +476,6 @@ let lower_cancel vc (ctx : Places.context) (store : Store.t) ~winner ~number ~re
     exits =
       {
         Places.empty_exits with
-        cancels = [ { edge = { path = []; store = cancel_store }; winner; number; returned_key } ];
+        cancels = [ { store = cancel_store; winner; number; returned_key } ];
       };
   }

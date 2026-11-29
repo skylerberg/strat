@@ -42,8 +42,9 @@ let make_lifting symbols ~start_mark ~end_mark ~start_decl_mark ~param_terms ~bo
             | None -> term))
     | term -> term)
 
-let generalize_lambda vc symbols ~(fn_type : Types.function_type) ~lam_ty ~lam_term ~start_mark
-    ~end_mark ~start_decl_mark ~param_entries ~premises ~body_facts ~returns ~may_abort =
+let generalize_lambda (store : Store.t) symbols ~(fn_type : Types.function_type) ~lam_ty ~lam_term
+    ~start_mark ~end_mark ~start_decl_mark ~param_entries ~premises ~body_facts ~returns ~may_abort
+    =
   let rb = Callbacks.make_relation_binders symbols "lam" fn_type in
   let input_binders = List.map (fun (_, _, ty, sym) -> (sym, Encoding.sort_of ty)) rb.inputs in
   let param_terms = List.map (fun (_, _, _, term) -> term) param_entries in
@@ -56,22 +57,20 @@ let generalize_lambda vc symbols ~(fn_type : Types.function_type) ~lam_ty ~lam_t
     let applied = Callbacks.apply_function fn_type lam_term (List.map snd rb.entries) in
     List.iter
       (fun fact ->
-        Vc.emit_assume vc (Logic.forall (input_binders, Logic.( ==> ) premise (lift fact))))
+        Store.assume store (Logic.forall (input_binders, Logic.( ==> ) premise (lift fact))))
       body_facts;
     List.iter
-      (fun (ret_path, _, ret_val) ->
+      (fun (ret_store, ret_val) ->
         Option.iter
           (fun value ->
             let body =
               Logic.( ==> ) premise
-                (Logic.( ==> )
-                   (lift (Logic.conjunction ret_path))
-                   (Logic.equal applied (lift value)))
+                (Logic.( ==> ) (lift ret_store.Store.condition) (Logic.equal applied (lift value)))
             in
-            Vc.emit_assume vc (Logic.forall ~trigger:[ applied ] (input_binders, body)))
+            Store.assume store (Logic.forall ~trigger:[ applied ] (input_binders, body)))
           ret_val)
       returns;
-    Callbacks.emit_logic_link vc symbols fn_type lam_ty lam_term)
+    Callbacks.emit_logic_link store symbols fn_type lam_ty lam_term)
   else
     let lift =
       make_lifting symbols ~start_mark ~end_mark ~start_decl_mark ~param_terms
@@ -90,14 +89,14 @@ let generalize_lambda vc symbols ~(fn_type : Types.function_type) ~lam_ty ~lam_t
         rb.result_term
     in
     let emit_rel stmt =
-      Vc.emit_assume vc
+      Store.assume store
         (Logic.forall ~trigger:[ holds ]
            (rb.all_binders, Logic.( ==> ) holds (Logic.( ==> ) premise stmt)))
     in
     List.iter (fun fact -> emit_rel (lift fact)) body_facts;
     let param_keys = List.mapi (fun i (key, _, _, _) -> (i, key)) param_entries in
     List.iter
-      (fun (ret_path, ret_store, ret_val) ->
+      (fun (ret_store, ret_val) ->
         let mut_eqs =
           List.filter_map
             (fun (i, (out_sym, _)) ->
@@ -113,15 +112,17 @@ let generalize_lambda vc symbols ~(fn_type : Types.function_type) ~lam_ty ~lam_t
           | _ -> []
         in
         emit_rel
-          (Logic.( ==> ) (lift (Logic.conjunction ret_path)) (Logic.conjunction (mut_eqs @ res_eq))))
+          (Logic.( ==> ) (lift ret_store.Store.condition) (Logic.conjunction (mut_eqs @ res_eq))))
       returns;
     if returns <> [] then
       emit_rel
-        (Logic.disjunction (List.map (fun (path, _, _) -> lift (Logic.conjunction path)) returns))
+        (Logic.disjunction
+           (List.map (fun (ret_store, _) -> lift ret_store.Store.condition) returns))
 
 let prepare_lambda_entry (runner : Spec.runner) (ctx : Places.context) (enclosing_store : Store.t)
     (lambda_body : Mir.body) ~captures ~cb_opt =
   let env = runner.env and symbols = runner.symbols in
+  let pre_vc = Vc.create () in
   let cap_store =
     List.fold_left
       (fun acc (cap_local, cap_ty, cap_term, is_valid) ->
@@ -132,36 +133,30 @@ let prepare_lambda_entry (runner : Spec.runner) (ctx : Places.context) (enclosin
           | None -> acc
         in
         if is_valid then Store.note_valid acc cap_ty cap_term else acc)
-      Store.empty captures
+      (Store.create pre_vc) captures
   in
   let lam_mark = Symbols.mark symbols and lam_decl_mark = Symbols.decl_mark symbols in
-  let pre_vc, (lam_store, param_entries) =
-    Vc.build (fun pre ->
-        let lam_store, param_entries =
-          List.fold_left
-            (fun (store, entries) param_local ->
-              let info = lambda_body.locals.(param_local) in
-              let ty = Encoding.substitute_type env ctx.substitution info.type_ in
-              let key = Locals.make_key lambda_body.locals param_local in
-              let mode =
-                match info.kind with Source { mode; _ } -> mode | Temporary | Lent _ -> Read
-              in
-              let ty, term = Callbacks.fresh_valid_term pre env symbols "lam_param" ty in
-              ( Store.note_valid (Store.bind store key ty term) ty term,
-                entries @ [ (key, mode, ty, term) ] ))
-            (cap_store, []) lambda_body.parameters
-        in
-        let lam_store = Store.snapshot_old lam_store in
-        Option.iter
-          (fun ((_, _, _, (cb : Mir.callback)) as exp) ->
-            let params = List.map (fun (_, _, ty, term) -> (ty, term, None)) param_entries in
-            Callbacks.assume_formulas pre
-              (Callbacks.bind_expected runner exp params ~use_exit:false)
-              cb.requires)
-          cb_opt;
-        (lam_store, param_entries))
+  let lam_store, param_entries =
+    List.fold_left
+      (fun (store, entries) param_local ->
+        let info = lambda_body.locals.(param_local) in
+        let ty = Encoding.substitute_type env ctx.substitution info.type_ in
+        let key = Locals.make_key lambda_body.locals param_local in
+        let mode = match info.kind with Source { mode; _ } -> mode | Temporary | Lent _ -> Read in
+        let ty, term = Callbacks.fresh_valid_term store env symbols "lam_param" ty in
+        ( Store.note_valid (Store.bind store key ty term) ty term,
+          entries @ [ (key, mode, ty, term) ] ))
+      (cap_store, []) lambda_body.parameters
   in
-  (lam_mark, lam_decl_mark, pre_vc, lam_store, param_entries)
+  let lam_store = Store.snapshot_old lam_store in
+  Option.iter
+    (fun ((_, _, _, (cb : Mir.callback)) as exp) ->
+      let params = List.map (fun (_, _, ty, term) -> (ty, term, None)) param_entries in
+      Callbacks.assume_formulas lam_store
+        (Callbacks.bind_expected runner exp params ~use_exit:false)
+        cb.requires)
+    cb_opt;
+  (lam_mark, lam_decl_mark, Vc.contents pre_vc, lam_store, param_entries)
 
 let body_may_abort (ctx : Places.context) (lambda_body : Mir.body) =
   let env = ctx.runner.env in
@@ -169,7 +164,7 @@ let body_may_abort (ctx : Places.context) (lambda_body : Mir.body) =
     { interface = env.lookups.interface; mir = env.lookups.mir }
     ctx.substitution ~lambdas:ctx.lambdas lambda_body ~may_abort:env.lookups.may_abort
 
-let generalize_spec_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store : Store.t)
+let generalize_spec_lambda ~lower_statements (ctx : Places.context) (enclosing_store : Store.t)
     ~body_index ~captures ~lam_ty ~lam_term =
   if body_index >= Array.length ctx.lambdas then ()
   else
@@ -196,24 +191,23 @@ let generalize_spec_lambda ~lower_statements vc (ctx : Places.context) (enclosin
           }
         in
         let body_vc, (out : Places.outcome) =
-          Vc.build (fun b -> lower_statements b lam_ctx lam_store lambda_body.code.statements)
+          Store.capture lam_store (fun body_store ->
+              lower_statements lam_ctx body_store lambda_body.code.statements)
         in
         let lam_end_mark = Symbols.mark ctx.runner.symbols in
-        Vc.emit_notes vc (Vc.flatten_to_evaluated body_vc (Logic.Boolean true)).notes;
+        Store.notes enclosing_store (Vc.flatten_to_evaluated body_vc (Logic.Boolean true)).notes;
         let returns =
-          List.map
-            (fun (r : Places.return_exit) -> (r.edge.path, r.edge.store, r.value))
-            out.exits.returns
+          List.map (fun (r : Places.return_exit) -> (r.store, r.value)) out.exits.returns
         in
-        generalize_lambda vc ctx.runner.symbols ~fn_type ~lam_ty ~lam_term ~start_mark:lam_mark
-          ~end_mark:lam_end_mark ~start_decl_mark:lam_decl_mark ~param_entries
+        generalize_lambda enclosing_store ctx.runner.symbols ~fn_type ~lam_ty ~lam_term
+          ~start_mark:lam_mark ~end_mark:lam_end_mark ~start_decl_mark:lam_decl_mark ~param_entries
           ~premises:(Vc.export_assumptions ~include_asserts:true pre_vc)
           ~body_facts:(Vc.export_assumptions ~include_asserts:true body_vc)
           ~returns ~may_abort:(body_may_abort ctx lambda_body)
     | _ -> ()
 
-let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store : Store.t)
-    ~body_index ~captures ~lam_ty ~lam_term ~cb_opt ~lam_origin =
+let verify_lambda ~lower_statements (ctx : Places.context) (enclosing_store : Store.t) ~body_index
+    ~captures ~lam_ty ~lam_term ~cb_opt ~lam_origin =
   if body_index >= Array.length ctx.lambdas then ()
   else
     let lambda_body = ctx.lambdas.(body_index) in
@@ -229,7 +223,7 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
       && (match fn_type_opt with Some ft -> Types.states_no_allocation ft.costs | None -> false)
       && may_abort
     then
-      Vc.emit_assert vc
+      Store.assert_ enclosing_store
         (Vc.make_check location (May_not_return_under_no_allocation This_lambda)
            (Logic.Boolean false));
     let lam_mark, lam_decl_mark, pre_vc, lam_store, param_entries =
@@ -298,76 +292,71 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
       }
     in
     let body_vc, (out : Places.outcome) =
-      Vc.build (fun builder ->
-          lower_statements builder lam_ctx lam_store lambda_body.code.statements)
+      Store.capture lam_store (fun body_store ->
+          lower_statements lam_ctx body_store lambda_body.code.statements)
     in
     let lam_end_mark = Symbols.mark symbols in
     let return_list =
-      List.map
-        (fun (r : Places.return_exit) -> (r.edge.path, r.edge.store, r.value))
-        out.exits.returns
+      List.map (fun (r : Places.return_exit) -> (r.store, r.value)) out.exits.returns
     in
-    let check_return inner
-        ({ edge = { path; store = ret_store }; value = ret_val; origin } : Places.return_exit) =
+    let check_return (check_store : Store.t) ({ value = ret_val; origin; _ } : Places.return_exit) =
       let ret_loc = Env.locate lam_env ctx.source origin in
-      Vc.emit_scope inner (fun builder ->
-          Vc.emit_guard builder (Logic.conjunction path);
-          (match (ret_val, out_ty_opt) with
-          | Some term, Some out_ty ->
-              ignore
-                (Calls.assert_type_invariant ~deep:true builder lam_runner ret_store
-                   ~location:ret_loc ~moment:Lambda_result out_ty term)
-          | _ -> ());
-          List.iter
-            (fun (key, mode, ty, _) ->
-              if mode = Language.Mode.Mut then
-                Option.iter
-                  (fun term ->
-                    ignore
-                      (Calls.assert_type_invariant ~deep:true builder lam_runner ret_store
-                         ~location:ret_loc ~moment:Lambda_mut_parameter ty term))
-                  (Locals.find_opt key ret_store.locals))
-            param_entries;
-          Option.iter
-            (fun ((clauses, _, _, (cb : Mir.callback)) as exp) ->
-              if cb.ensures <> [] then
-                let params =
-                  List.map
-                    (fun (key, mode, ty, entry) ->
-                      ( ty,
-                        entry,
-                        if mode = Language.Mode.Mut then Locals.find_opt key ret_store.locals
-                        else None ))
-                    param_entries
-                in
-                let ens_ctx =
-                  Callbacks.bind_expected lam_runner ?result:ret_val exp params ~use_exit:true
-                in
-                List.iter
-                  (fun (ens : Mir.formula) ->
-                    let ev = Spec.eval ens_ctx ens in
-                    Vc.emit_evaluated builder ev;
-                    Vc.emit_assert builder
-                      (Vc.make_check ~cited:(clauses.callee.key, ens.origin) ret_loc
-                         (Lambda_promise { promise = Env.quote clauses.callee ens.origin })
-                         ev.term))
-                  cb.ensures)
-            cb_opt;
-          List.iter
-            (fun (counter, bound) ->
-              let spent = Store.lookup_spent ret_store counter in
-              let goal =
-                match bound with
-                | Types.No_more_than limit -> Logic.less_equal spent (Logic.Integer limit)
-                | Types.Exactly_cost limit -> Logic.equal spent (Logic.Integer limit)
-                | Types.Order_of -> Logic.less_equal spent (Costs.bound (Logic.int 1))
-              in
-              let counting : Catalog.Prover.counting =
-                match counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
-              in
-              Vc.emit_assert builder
-                (Vc.make_check ret_loc (Lambda_cost { counting; type_ = lam_ty }) goal))
-            promised)
+      (match (ret_val, out_ty_opt) with
+      | Some term, Some out_ty ->
+          ignore
+            (Calls.assert_type_invariant ~deep:true lam_runner check_store ~location:ret_loc
+               ~moment:Lambda_result out_ty term)
+      | _ -> ());
+      List.iter
+        (fun (key, mode, ty, _) ->
+          if mode = Language.Mode.Mut then
+            Option.iter
+              (fun term ->
+                ignore
+                  (Calls.assert_type_invariant ~deep:true lam_runner check_store ~location:ret_loc
+                     ~moment:Lambda_mut_parameter ty term))
+              (Locals.find_opt key check_store.locals))
+        param_entries;
+      Option.iter
+        (fun ((clauses, _, _, (cb : Mir.callback)) as exp) ->
+          if cb.ensures <> [] then
+            let params =
+              List.map
+                (fun (key, mode, ty, entry) ->
+                  ( ty,
+                    entry,
+                    if mode = Language.Mode.Mut then Locals.find_opt key check_store.locals
+                    else None ))
+                param_entries
+            in
+            let ens_ctx =
+              Callbacks.bind_expected lam_runner ?result:ret_val exp params ~use_exit:true
+            in
+            List.iter
+              (fun (ens : Mir.formula) ->
+                let ev = Spec.eval ens_ctx ens in
+                Store.emit_evaluated check_store ev;
+                Store.assert_ check_store
+                  (Vc.make_check ~cited:(clauses.callee.key, ens.origin) ret_loc
+                     (Lambda_promise { promise = Env.quote clauses.callee ens.origin })
+                     ev.term))
+              cb.ensures)
+        cb_opt;
+      List.iter
+        (fun (counter, bound) ->
+          let spent = Store.lookup_spent check_store counter in
+          let goal =
+            match bound with
+            | Types.No_more_than limit -> Logic.less_equal spent (Logic.Integer limit)
+            | Types.Exactly_cost limit -> Logic.equal spent (Logic.Integer limit)
+            | Types.Order_of -> Logic.less_equal spent (Costs.bound (Logic.int 1))
+          in
+          let counting : Catalog.Prover.counting =
+            match counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
+          in
+          Store.assert_ check_store
+            (Vc.make_check ret_loc (Lambda_cost { counting; type_ = lam_ty }) goal))
+        promised
     in
     let varies = Symbols.mentions_fresh_since lam_mark in
     let pre_facts = Vc.export_assumptions ~include_asserts:true pre_vc in
@@ -376,9 +365,7 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
     let bounds, bound_checks =
       List.fold_left
         (fun (bounds, checks) (metric, counter) ->
-          let spents =
-            List.map (fun (_, store, _) -> Store.lookup_spent store counter) return_list
-          in
+          let spents = List.map (fun (store, _) -> Store.lookup_spent store counter) return_list in
           let most =
             match spents with
             | [] -> Costs.zero
@@ -389,19 +376,16 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
               let holds_when =
                 if Store.is_conditional_counter enclosing_store counter then env.condition else []
               in
-              let check_vc =
-                Vc.build_block (fun builder ->
-                    List.iter2
-                      (fun (path, _, _) spent ->
-                        Vc.emit_scope builder (fun inner ->
-                            Vc.emit_guard inner (Logic.conjunction path);
-                            Vc.emit_assert inner
-                              (Vc.make_check ~holds_when location
-                                 (Lambda_call_above_bound { metric })
-                                 (Logic.less_equal spent bound))))
-                      return_list spents)
+              let counter_checks =
+                List.map2
+                  (fun (ret_store, _) spent ->
+                    ( ret_store.Store.condition,
+                      Vc.make_check ~holds_when location
+                        (Lambda_call_above_bound { metric })
+                        (Logic.less_equal spent bound) ))
+                  return_list spents
               in
-              ((metric, bound) :: bounds, checks @ check_vc)
+              ((metric, bound) :: bounds, checks @ counter_checks)
           | None -> (bounds, checks))
         ([], []) operand_counters
     in
@@ -409,14 +393,26 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
       ~captures:(List.map (fun (cap, _, _, _) -> cap) captures)
       ~assumes_recursive_costs:(Charges.count_recursive_costs_assumed lam_tracker > rec_mark)
       ~bounds;
-    Vc.emit_scope vc (fun inner ->
-        Vc.emit_block inner pre_vc;
-        Vc.emit_block inner (Vc.isolate_guards body_vc);
-        List.iter (check_return inner) out.exits.returns;
-        Vc.emit_block inner bound_checks);
+    Store.scoped enclosing_store (fun lam_store ->
+        Store.emit_block lam_store pre_vc;
+        Store.emit_block lam_store body_vc;
+        List.iter
+          (fun (ret : Places.return_exit) ->
+            let check_store =
+              {
+                ret.store with
+                vc = lam_store.vc;
+                condition = Vc.conjoin lam_store.condition ret.store.condition;
+              }
+            in
+            check_return check_store ret)
+          out.exits.returns;
+        List.iter
+          (fun (ret_cond, check) -> Store.assert_ (Store.restrict lam_store ret_cond) check)
+          bound_checks);
     Option.iter
       (fun fn_type ->
-        generalize_lambda vc symbols ~fn_type ~lam_ty ~lam_term ~start_mark:lam_mark
+        generalize_lambda enclosing_store symbols ~fn_type ~lam_ty ~lam_term ~start_mark:lam_mark
           ~end_mark:lam_end_mark ~start_decl_mark:lam_decl_mark ~param_entries ~premises:pre_facts
           ~body_facts ~returns:return_list ~may_abort)
       fn_type_opt
@@ -459,7 +455,7 @@ let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_bod
     List.fold_left
       (fun store (cap_local, cap_ty, cap_term) ->
         Store.bind store (Locals.Core_local cap_local) cap_ty cap_term)
-      Store.empty captures
+      (Store.empty ()) captures
     |> fun base ->
     List.fold_left
       (fun store (param_local, ty, sym, _, _) ->
@@ -503,8 +499,8 @@ let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_bod
   let binder_sorts = List.map (fun (_, _, sym, _, sort) -> (sym, sort)) param_binders in
   let body_vc, (out : Places.outcome) =
     Symbols.with_binders symbols binder_sorts (fun () ->
-        Vc.build (fun builder ->
-            lower_statements builder lam_ctx lam_store lambda_body.code.statements))
+        Store.capture lam_store (fun body_store ->
+            lower_statements lam_ctx body_store lambda_body.code.statements))
   in
   match Places.merge_return_values out.exits.returns with
   | None -> Env.raise_unsupported Whole_definition Unreadable_function_value
@@ -555,29 +551,27 @@ let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_bod
                  (lam_sym, List.map (fun (_, s, _) -> s) binders, Encoding.sort_of result_type));
             Logic.Apply (lam_sym, List.map (fun (sym, _, _) -> Logic.Symbol sym) binders)
       in
-      let def_vc =
-        Vc.build_block (fun builder ->
-            Vc.emit_notes builder ev.notes;
-            List.iter
-              (fun fact ->
-                if (not (has_fresh_body_symbol fact)) && not (Logic.mentions own_syms fact) then
-                  Vc.emit_assume builder fact)
-              ev.assumptions;
-            let applied =
-              Logic.Apply
-                ( Logic.Symbol.Apply sorts,
-                  lam_val :: List.map (fun (sym, _) -> Logic.Symbol sym) binder_sorts )
-            in
-            Vc.emit_assume builder
-              (Logic.forall ~trigger:[ applied ] (binder_sorts, Logic.equal applied body_term));
-            match result_type with
-            | Types.Function fn_type ->
-                Callbacks.emit_logic_link builder symbols fn_type result_type lam_val
-            | _ -> ())
+      let def_store = Store.empty () in
+      Store.notes def_store ev.notes;
+      List.iter
+        (fun fact ->
+          if (not (has_fresh_body_symbol fact)) && not (Logic.mentions own_syms fact) then
+            Store.assume def_store fact)
+        ev.assumptions;
+      let applied =
+        Logic.Apply
+          ( Logic.Symbol.Apply sorts,
+            lam_val :: List.map (fun (sym, _) -> Logic.Symbol sym) binder_sorts )
       in
-      (lam_val, def_vc)
+      Store.assume def_store
+        (Logic.forall ~trigger:[ applied ] (binder_sorts, Logic.equal applied body_term));
+      (match result_type with
+      | Types.Function fn_type ->
+          Callbacks.emit_logic_link def_store symbols fn_type result_type lam_val
+      | _ -> ());
+      (lam_val, Vc.contents def_store.vc)
 
-let lower_assign ~lower_statements vc (ctx : Places.context) (store : Store.t) ~target ~body_index
+let lower_assign ~lower_statements (ctx : Places.context) (store : Store.t) ~target ~body_index
     ~captures ~is_argument ~origin =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let is_spec = Option.is_some ctx.spec in
@@ -585,7 +579,7 @@ let lower_assign ~lower_statements vc (ctx : Places.context) (store : Store.t) ~
   let eval_captures =
     List.map
       (fun (cap : Mir.capture) ->
-        let term = Places.read_place vc ctx store cap.place in
+        let term = Places.read_place ctx store cap.place in
         let ty = Encoding.substitute_type env ctx.substitution cap.type_ in
         (cap.local, ty, term, Store.is_known_valid store ty term))
       captures
@@ -612,7 +606,7 @@ let lower_assign ~lower_statements vc (ctx : Places.context) (store : Store.t) ~
                       [ Language.Metric.Time; Allocations; Allocated_bytes ])
             then None
             else (
-              Vc.emit_block vc def_vc;
+              Store.emit_block store def_vc;
               Some candidate)
           with Env.Unsupported _ -> None)
       | _ -> None
@@ -621,20 +615,20 @@ let lower_assign ~lower_statements vc (ctx : Places.context) (store : Store.t) ~
   let lam_term =
     Option.value canonical ~default:(Symbols.fresh symbols "lambda" (Encoding.sort_of result_type))
   in
-  let store = Places.write_place vc ctx store target lam_term in
+  let store = Places.write_place ctx store target lam_term in
   let store =
     Store.record_callable store lam_term
       (Lambda_body { body = body_index; captures = eval_captures; type_ = result_type })
   in
   if is_spec && Option.is_none canonical then
-    generalize_spec_lambda ~lower_statements vc ctx store ~body_index ~captures:eval_captures
+    generalize_spec_lambda ~lower_statements ctx store ~body_index ~captures:eval_captures
       ~lam_ty:result_type ~lam_term
   else if (not is_spec) && not is_argument then
-    verify_lambda ~lower_statements vc ctx store ~body_index ~captures:eval_captures
+    verify_lambda ~lower_statements ctx store ~body_index ~captures:eval_captures
       ~lam_ty:result_type ~lam_term ~cb_opt:None ~lam_origin:origin;
   Places.continue_with store
 
-let verify_callback_arguments ~lower_statements vc (ctx : Places.context) (store : Store.t)
+let verify_callback_arguments ~lower_statements (ctx : Places.context) (store : Store.t)
     (callee : Callee.t) (values : Store.passed_arg list) ~arg_origins ~call_origin =
   List.iter
     (fun (arg : Store.passed_arg) ->
@@ -644,7 +638,7 @@ let verify_callback_arguments ~lower_statements vc (ctx : Places.context) (store
       in
       match Store.find_callable store arg.term with
       | Some (Lambda_body { body; captures; type_ }) ->
-          verify_lambda ~lower_statements vc ctx store ~body_index:body ~captures ~lam_ty:type_
+          verify_lambda ~lower_statements ctx store ~body_index:body ~captures ~lam_ty:type_
             ~lam_term:arg.term ~cb_opt ~lam_origin:origin
-      | _ -> Callbacks.verify_callable_argument vc ctx store ~arg ~cb_opt ~origin)
+      | _ -> Callbacks.verify_callable_argument ctx store ~arg ~cb_opt ~origin)
     values

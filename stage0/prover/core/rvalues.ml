@@ -1,8 +1,8 @@
-let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~origin ~result_type =
+let lower (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~origin ~result_type =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let location = Env.locate env ctx.source origin in
   let is_spec = Option.is_some ctx.spec in
-  let read op = Places.read_operand vc ctx store op in
+  let read op = Places.read_operand ctx store op in
   match value with
   | Compare { comparison; left; right } ->
       let left_ty = Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type left) in
@@ -14,8 +14,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
         Env.raise_unsupported location (Hidden_variant_of ty);
       ( store,
         Logic.Is
-          (Encoding.make_constructor_symbol ty (Some variant), Places.read_place vc ctx store place)
-      )
+          (Encoding.make_constructor_symbol ty (Some variant), Places.read_place ctx store place) )
   | Value_parameter parameter ->
       let rec resolve (value : Types.value) =
         match value with
@@ -34,7 +33,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
         Operations.convert_from_integer ~is_spec env ~source:ctx.source ~origin result_type
           (read value)
       in
-      Vc.emit_evaluated vc ev;
+      Store.emit_evaluated store ev;
       (store, ev.term)
   | Operation { operation; operands; type_arguments } ->
       let types =
@@ -55,7 +54,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
               (if is_spec then "spec_op" else "result")
               (Encoding.sort_of result_type))
       in
-      Vc.emit_evaluated vc res;
+      Store.emit_evaluated store res;
       (store, res.term)
   | Construct { variant; fields; type_ } ->
       let ty = Encoding.substitute_type env ctx.substitution type_ in
@@ -94,23 +93,23 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
             | None -> false
           in
           let goal, assumes =
-            Places.expand_validity vc ctx.runner ~includes_ranges:false ~deep:false ty built
+            Places.expand_validity store ctx.runner ~includes_ranges:false ~deep:false ty built
           in
           let valid_fact =
             if fields_known_valid then [ Validity_theory.make_valid_term env ty built ] else []
           in
-          Vc.emit_assumes vc assumes;
+          Store.assumes store assumes;
           if goal <> Logic.Boolean true then
-            Vc.emit_assert vc
+            Store.assert_ store
               (Vc.make_check ~assumed:valid_fact location
                  (Invariant_may_fail { type_ = ty; moment = Built_here })
                  goal)
-          else Vc.emit_assumes vc valid_fact;
+          else Store.assumes store valid_fact;
           let store = if fields_known_valid then Store.note_valid store ty built else store in
           let store =
             match ctx.charges with
             | Some tracker when not ctx.is_ghost ->
-                Charges.spend_declared_potential vc tracker
+                Charges.spend_declared_potential tracker
                   (Charges.spend_construction tracker store ty variant)
                   ty built
             | _ -> store
@@ -118,7 +117,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
           (store, built)
   | Array elements ->
       let term, assumes = Sequences.build_array env symbols result_type (List.map read elements) in
-      Vc.emit_assumes vc assumes;
+      Store.assumes store assumes;
       (store, term)
   | Function_value { path; instantiation; _ } ->
       let type_arguments =
@@ -132,11 +131,11 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
       Symbols.declare symbols (Logic.Constant (fn_val_sym, Encoding.sort_of result_type));
       (store, Logic.Symbol fn_val_sym)
   | Operand operand ->
-      if is_spec then (store, read operand) else Places.read_operand_recording vc ctx store operand
+      if is_spec then (store, read operand) else Places.read_operand_recording ctx store operand
   | Copy copied_operand ->
       let store, term =
         if is_spec then (store, read copied_operand)
-        else Places.read_operand_recording vc ctx store copied_operand
+        else Places.read_operand_recording ctx store copied_operand
       in
       let store =
         match ctx.charges with
@@ -151,7 +150,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
                   Some value
               | _ -> None
             in
-            Charges.spend_copy ?literal vc tracker store ~declared term
+            Charges.spend_copy ?literal tracker store ~declared term
         | _ -> store
       in
       (store, term)
@@ -175,7 +174,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
            Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type first)
          in
          Option.iter
-           (fun elem -> Vc.emit_assume vc (Sequence_theory.make_extensionality symbols elem l r))
+           (fun elem -> Store.assume store (Sequence_theory.make_extensionality symbols elem l r))
            (Encoding.find_sequence_type_element first_ty));
       (store, Logic.equal l r)
   | Specification (Applied { function_; arguments; unconverted }) -> (
@@ -186,7 +185,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
           let log = Encoding.make_log_term arg in
           Option.iter
             (fun (_, high) ->
-              Vc.emit_assume vc
+              Store.assume store
                 Logic.(less_equal arg (Integer high) ==> less_equal log (int (Z.numbits high))))
             (Encoding.find_bounds ty);
           (store, log)
@@ -223,7 +222,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
       let ev =
         Sequences.eval_map env symbols ~source:ctx.source ~origin result_type evaluated_entries
       in
-      Vc.emit_evaluated vc ev;
+      Store.emit_evaluated store ev;
       (store, ev.term)
   | Specification Final_result -> (
       match Option.bind ctx.spec (fun s -> s.final_result) with

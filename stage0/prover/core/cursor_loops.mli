@@ -9,7 +9,7 @@ type visited_frame = {
   visited_ty : Types.ty;
   visited_sort : Logic.sort;
   empty_visited : Logic.term;
-  entry_visited_vc : Vc.block;
+  entry_visited_facts : Logic.term list;
   head_visited : Logic.term;
   head_len : Logic.term;
   head_len_fact : Logic.term;
@@ -18,26 +18,24 @@ type visited_frame = {
   restore_visited : Store.t -> Store.t;
 }
 
-val step_visited_vc :
-  Symbols.t -> visited_frame -> next_visited:Logic.term -> Logic.term option -> Vc.block
+val emit_step_visited :
+  Store.t -> Symbols.t -> visited_frame -> next_visited:Logic.term -> Logic.term option -> unit
 
 val make_back_edge :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   visited_frame ->
   preserved:(Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list ->
-  ?extra_check:(Vc.builder -> Store.t -> unit) ->
+  ?extra_check:(Store.t -> unit) ->
   appended_item:Logic.term option ->
   advance_for_invariants:(Store.t -> Store.t) ->
   advance_for_decreases:(Store.t -> Logic.term * Store.t) ->
   Loops.measure_kind ->
-  Vc.builder ->
   Store.t ->
   unit
 
 val lower_pull_for :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  Vc.builder ->
+  lower_statements:(Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Places.context ->
   Store.t ->
   visited_frame ->

@@ -30,7 +30,6 @@ val list_capability_conditions :
   Mir.requirement list
 
 val check_preconditions :
-  Vc.builder ->
   Spec.runner ->
   source:Env.source ->
   path:Path.t ->
@@ -43,10 +42,10 @@ val check_preconditions :
   unit
 
 val check_trait_no_allocation_abort :
-  Vc.builder -> Env.t -> condition:Types.condition -> path:Path.t -> unit
+  Store.t -> Env.t -> condition:Types.condition -> path:Path.t -> unit
 
 val verify_defaults :
-  Vc.builder ->
+  Store.t ->
   Spec.runner ->
   lambda_costs:Charges.lambda_costs ->
   source:Env.source ->

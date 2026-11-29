@@ -9,7 +9,6 @@ type t
 type resolved
 
 val enter :
-  Vc.builder ->
   Charges.tracker ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -20,10 +19,9 @@ val enter :
   changed:changed_part list ->
   t
 
-val declare_iterations : Vc.builder -> Spec.runner -> t -> Logic.term option
+val declare_iterations : Store.t -> Spec.runner -> t -> Logic.term option
 
 val enter_head :
-  Vc.builder ->
   Spec.runner ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -33,8 +31,7 @@ val enter_head :
   Store.t
 
 val check_iterations :
-  head_vc:Vc.builder ->
-  checks_vc:Vc.builder ->
+  under:Logic.term ->
   Charges.tracker ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -44,12 +41,11 @@ val check_iterations :
   iterations:Logic.term option ->
   iteration_bounds:Logic.term list ->
   facts:Logic.term list ->
-  ends:(Logic.term * Store.t) list ->
-  breaks:(Logic.term * Store.t) list ->
+  ends:Store.t list ->
+  breaks:Store.t list ->
   resolved
 
 val leave :
-  Vc.builder ->
   Charges.tracker ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -61,7 +57,6 @@ val leave :
   Store.t
 
 val leave_counted :
-  Vc.builder ->
   Charges.tracker ->
   source:Env.source ->
   substitution:Types.substitution ->
