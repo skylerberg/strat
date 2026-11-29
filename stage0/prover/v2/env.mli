@@ -1,4 +1,5 @@
 type source = { key : Resolve.Names.key; definition : Path.t }
+type ruled_out = { capability : Types.capability; condition : Catalog.Prover.quoted list }
 
 type unsupported = {
   location : Obligation.location;
@@ -17,9 +18,13 @@ type t = {
   bounds : Interface.Impls.bounds;
   inherits_precondition : bool;
   available : Types.capability_set;
+  declared_uses : Types.capability_set option;
+  ruled_out : ruled_out option;
+  in_lambda : bool;
   terminates : bool;
   measures : Mir.formula list;
   proven_laws : (Types.trait_reference * Types.ty) option;
+  inductive_heads : Path.t list;
   visible_types : (Types.type_interface * Types.substitution) option Tables.Type_table.t;
   type_clauses : (source * Mir.type_clauses option Lazy.t) option Tables.Path_table.t;
   signatures : Types.signature option Tables.Path_table.t;
@@ -29,6 +34,8 @@ val make :
   ?node:Path.t ->
   ?condition:Types.condition ->
   ?available:Types.capability_set ->
+  ?declared_uses:Types.capability_set ->
+  ?ruled_out:ruled_out ->
   ?proven_laws:Types.trait_reference * Types.ty ->
   Lookups.t ->
   home:Resolve.Names.key ->
@@ -58,3 +65,6 @@ val read_signature : t -> Path.t -> Types.signature option
 
 val list_definition_bounds :
   Lookups.t -> current:Path.t -> condition:Types.condition -> Interface.Impls.bounds
+
+val is_in_recursion_group : t -> Path.t -> bool
+val is_in_proof_cycle : t -> Path.t -> bool

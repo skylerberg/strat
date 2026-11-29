@@ -1,6 +1,7 @@
 type t = {
   mutable declarations : Logic.declaration list;
   declared : Logic.sort list Tables.Symbol_table.t;
+  constant_sorts : Logic.sort Tables.Symbol_table.t;
   definitions : unit Tables.Symbol_table.t;
   mutable fresh_counter : int;
 }
@@ -9,6 +10,7 @@ let create () =
   {
     declarations = [];
     declared = Tables.Symbol_table.create 64;
+    constant_sorts = Tables.Symbol_table.create 64;
     definitions = Tables.Symbol_table.create 8;
     fresh_counter = 0;
   }
@@ -30,7 +32,9 @@ let declare arena (declaration : Logic.declaration) =
     end
   in
   match declaration with
-  | Constant (name, _) -> declare_symbol name []
+  | Constant (name, sort) ->
+      Tables.Symbol_table.replace arena.constant_sorts name sort;
+      declare_symbol name []
   | Function (name, arguments, _) -> declare_symbol name arguments
   | Definition { symbol; _ } ->
       if not (Tables.Symbol_table.mem arena.definitions symbol) then begin
@@ -44,5 +48,14 @@ let fresh arena label sort =
   declare arena (Logic.Constant (symbol, sort));
   symbol
 
+let mark arena = arena.fresh_counter
+
+let mentions_fresh_since mark term =
+  Logic.exists_subterm
+    (function
+      | Logic.Symbol (Logic.Symbol.Variable { numbers = [ id ]; _ }) -> id > mark | _ -> false)
+    term
+
 let find_argument_sorts arena symbol = Tables.Symbol_table.find_opt arena.declared symbol
+let find_constant_sort arena symbol = Tables.Symbol_table.find_opt arena.constant_sorts symbol
 let list_declarations arena = List.rev arena.declarations

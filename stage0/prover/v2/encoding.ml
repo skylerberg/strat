@@ -91,6 +91,36 @@ let find_constructors ?from (env : Env.t) ty =
   Option.bind (find_visible_type ?from env ty) (fun (interface, substitution) ->
       unpack_constructors interface substitution)
 
+let find_declared_fields (env : Env.t) (declared : Types.ty) =
+  Option.map
+    (fun (interface, substitution) ->
+      match unpack_constructors ~erase_views:false interface substitution with
+      | Some constructors ->
+          List.concat_map
+            (fun (variant, fields) ->
+              List.map (fun (field, field_type) -> ((variant, field), field_type)) fields)
+            constructors
+      | None -> [])
+    (find_type_interface env declared)
+
+let find_storage_element (ty : Types.ty) =
+  let ty = Types.erase_views ty in
+  match (Types.find_builtin ty, ty) with
+  | Some Storage, Types.Named { arguments = [ Types.Type element ]; _ } -> Some element
+  | _ -> None
+
+let find_storage_wrapper ?(visible_only = true) (env : Env.t) (ty : Types.ty) =
+  let constructors =
+    if visible_only then find_constructors env ty
+    else
+      Option.bind (find_type_interface env ty) (fun (interface, substitution) ->
+          unpack_constructors interface substitution)
+  in
+  match constructors with
+  | Some [ (None, [ (field, field_type) ]) ] ->
+      Option.map (fun element -> (field, field_type, element)) (find_storage_element field_type)
+  | _ -> None
+
 let find_field_type ?from (env : Env.t) ty variant field =
   Option.bind (find_constructors ?from env ty) (fun shape ->
       Option.bind (List.assoc_opt variant shape) (List.assoc_opt field))
@@ -210,12 +240,6 @@ let find_array_shape (ty : Types.ty) =
         | Types.Value_variable _ | Types.Value_error _ -> None
       in
       Some (element, count_term)
-  | _ -> None
-
-let find_storage_element (ty : Types.ty) =
-  let ty = Types.erase_views ty in
-  match (Types.find_builtin ty, ty) with
-  | Some Storage, Types.Named { arguments = [ Types.Type element ]; _ } -> Some element
   | _ -> None
 
 let find_sequence_type_element (ty : Types.ty) =

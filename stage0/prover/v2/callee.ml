@@ -214,11 +214,3 @@ let may_abort (env : Env.t) (definition : definition) =
              (match Env.read_signature env definition.declaration with
              | Some signature -> signature.costs
              | None -> []))
-
-let is_update_step (env : Env.t) (callee : t) =
-  match callee.target with
-  | Definition { path; trait_method = None; capability_method = None; _ } -> (
-      match Env.read_signature env path with
-      | Some signature -> signature.is_update_step
-      | None -> false)
-  | Definition _ | Function_value | Intrinsic _ -> false

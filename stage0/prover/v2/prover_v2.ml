@@ -61,10 +61,10 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
         Not_proven_here
     | Trait | Capability -> Not_proven_here
     | Impl -> (
-        match Translate.translate_impl lookups source ~path:key.path with
+        match Translate_impl.translate_impl lookups source ~path:key.path with
         | Some outcome -> Obligations outcome
         | None -> Not_proven_here)
-    | Law_proof -> Obligations (Translate.translate_law_proof lookups source ~path:key.path)
+    | Law_proof -> Not_proven_here
     | Theorem -> Obligations (Translate.translate_function lookups source ~path:key.path)
     | Function | Method | Test -> (
         let prove_with substitution =

@@ -4,9 +4,16 @@ val make_float_literal : int * int -> float -> Logic.term
 val compare_terms : Types.ty -> Language.Comparison.t -> Logic.term -> Logic.term -> Logic.term
 
 val convert_from_integer :
-  Theory.t -> source:Env.source -> origin:Core.origin -> Types.ty -> Logic.term -> evaluated
+  ?is_spec:bool ->
+  Theory.t ->
+  source:Env.source ->
+  origin:Core.origin ->
+  Types.ty ->
+  Logic.term ->
+  evaluated
 
 val eval_primitive :
+  ?is_spec:bool ->
   Theory.t ->
   source:Env.source ->
   origin:Core.origin ->

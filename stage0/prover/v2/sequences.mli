@@ -47,6 +47,8 @@ val write_range :
   Logic.term ->
   evaluated
 
+val make_empty_sum_axiom : Theory.t -> Types.ty -> Logic.term -> Logic.term
+
 val make_append_axioms :
   Theory.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term list
 

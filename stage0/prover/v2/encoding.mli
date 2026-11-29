@@ -15,6 +15,11 @@ val find_visible_type :
 val find_constructors :
   ?from:Path.t -> Env.t -> Types.ty -> (string option * (string * Types.ty) list) list option
 
+val find_declared_fields : Env.t -> Types.ty -> ((string option * string) * Types.ty) list option
+
+val find_storage_wrapper :
+  ?visible_only:bool -> Env.t -> Types.ty -> (string * Types.ty * Types.ty) option
+
 val find_field_type :
   ?from:Path.t -> Env.t -> Types.ty -> string option -> string -> Types.ty option
 

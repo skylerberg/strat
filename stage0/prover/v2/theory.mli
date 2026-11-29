@@ -11,7 +11,17 @@ type formula_evaluator =
   Mir.formula ->
   Logic.term * Logic.term list
 
-val create : Env.t -> eval_formula:formula_evaluator -> t
+type body_cost_evaluator =
+  t ->
+  Language.Metric.t ->
+  Path.t ->
+  substitution:Types.substitution ->
+  self_type:Types.ty ->
+  Logic.term option
+
+val create :
+  Env.t -> eval_formula:formula_evaluator -> ?eval_body_cost:body_cost_evaluator -> unit -> t
+
 val with_available : t -> Types.capability_set -> t
 val env : t -> Env.t
 val symbols : t -> Symbols.t
@@ -58,3 +68,86 @@ val evaluate_constant : t -> Path.t -> Types.substitution -> Logic.term
 val add_evaluated_constant : t -> Path.t -> unit
 val list_evaluated_constants : t -> Path.t list
 val ensure_assumed_laws : t -> unit
+val assume_laws_for_bound : t -> trait:Types.trait_reference -> for_type:Types.ty -> unit
+val add_axiom : t -> Logic.term -> unit
+val define_term : t -> Logic.term -> Logic.term -> unit
+val emit_once_potential : t -> Logic.term -> (unit -> unit) -> unit
+val emit_once_method_cost : t -> Logic.symbol -> (unit -> unit) -> unit
+val emit_once_callback_cost : t -> Logic.term -> (unit -> unit) -> unit
+val ensure_potential_credit : t -> Logic.symbol -> unit
+
+val eval_formula :
+  t ->
+  source:Env.source ->
+  substitution:Types.substitution ->
+  self:(Types.ty * Logic.term) option ->
+  locals:(Locals.local * Types.ty * Logic.term) list ->
+  result:Logic.term option ->
+  binders:(Logic.symbol * Logic.sort * Logic.term) list ->
+  Mir.formula ->
+  Logic.term * Logic.term list
+
+val note_unbounded_method_cost : t -> Logic.symbol -> Path.t -> self_type:Types.ty -> unit
+val list_unbounded_method_costs : t -> Logic.term -> (Path.t * Types.ty) list
+val note_recursive_cost_assumed : t -> unit
+val count_recursive_costs_assumed : t -> int
+val find_model_function : t -> Types.ty -> model:Types.ty -> (Logic.term -> Logic.term) option
+
+val note_lambda_cost :
+  t ->
+  Logic.term ->
+  captures:Core.local list ->
+  assumes_recursive_costs:bool ->
+  bounds:(Language.Metric.t * Logic.term) list ->
+  unit
+
+val find_lambda_cost : t -> Logic.term -> Language.Metric.t -> Logic.term option
+val find_lambda_captures : t -> Logic.term -> Core.local list option
+val lambda_assumes_recursive_costs : t -> Logic.term -> bool
+val set_entry_names : t -> (Logic.symbol * string option) list -> unit
+val entry_names : t -> (Logic.symbol * string option) list
+val with_limiting : t -> Logic.symbol list -> (unit -> 'a) -> 'a
+
+val apply_function_or_limited :
+  t ->
+  callee:Path.t ->
+  type_arguments:Types.argument list ->
+  sorts:Logic.sort list ->
+  result_type:Types.ty ->
+  Logic.symbol * bool
+
+val set_induction_bound : t -> Logic.term option -> unit
+val induction_bound : t -> Logic.term option
+
+val find_law_induction_premise :
+  t ->
+  Contracts.clauses ->
+  substitution:Types.substitution ->
+  inputs:Logic.term list ->
+  Logic.term option
+
+type induction_premise_finder =
+  callee:Path.t ->
+  Contracts.clauses ->
+  substitution:Types.substitution ->
+  inputs:Logic.term list ->
+  Logic.term option
+
+val set_induction_premise : t -> induction_premise_finder -> unit
+val find_induction_premise : t -> induction_premise_finder
+
+type spec_call_checker =
+  origin:Core.origin -> Callee.t -> (int * Types.ty * Logic.term) list -> Vc.check list
+
+val set_check_spec_call : t -> spec_call_checker -> unit
+val check_spec_call : t -> spec_call_checker
+val note_undecided_condition : t -> Types.condition -> unit
+val list_undecided_conditions : t -> Types.condition list
+
+val eval_body_cost :
+  t ->
+  Language.Metric.t ->
+  Path.t ->
+  substitution:Types.substitution ->
+  self_type:Types.ty ->
+  Logic.term option

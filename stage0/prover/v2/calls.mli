@@ -7,8 +7,8 @@ type passed = {
   position : int;
   mode : Language.Mode.t;
   passed_place : passed_place option;
-  is_step_self : bool;
   type_ : Types.ty;
+  declared_type : Types.ty;
   term : Logic.term;
 }
 
@@ -25,18 +25,23 @@ val bind_clauses_context :
 
 val apply :
   Theory.t ->
+  ?charges:Charges.tracker ->
+  ?is_recursive:bool ->
   source:Env.source ->
   substitution:Types.substitution ->
   is_ghost:bool ->
   Store.t ->
   origin:Core.origin ->
   result_type:Types.ty ->
+  declared_result_type:Types.ty ->
   Callee.t ->
   passed list ->
   Vc.block * Store.t * Logic.term
 
 val apply_lend :
   Theory.t ->
+  ?charges:Charges.tracker ->
+  ?is_recursive:bool ->
   source:Env.source ->
   substitution:Types.substitution ->
   is_ghost:bool ->
@@ -44,6 +49,7 @@ val apply_lend :
   origin:Core.origin ->
   part_key:Locals.local ->
   part_type:Types.ty ->
+  declared_part_type:Types.ty ->
   mode:Language.Mode.t ->
   Callee.t ->
   passed list ->

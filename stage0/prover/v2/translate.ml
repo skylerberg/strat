@@ -9,24 +9,22 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
       List.concat_map (fun (outcome : Obligation.outcome) -> outcome.evaluated_constants) outcomes;
   }
 
-let bind_parameters (theory : Theory.t) substitution (parameters : Mir.parameter list)
-    ~is_update_step =
+let bind_parameters (theory : Theory.t) substitution (parameters : Mir.parameter list) =
   let env = Theory.env theory in
   let symbols = Theory.symbols theory in
-  let vc, store =
+  let vc, store, entry_names =
     List.fold_left
-      (fun (vc, store) (parameter : Mir.parameter) ->
+      (fun (vc, store, names) (parameter : Mir.parameter) ->
         let ty = Encoding.substitute_type env substitution parameter.type_ in
         match parameter.local with
         | Self ->
             let sym = Symbols.fresh symbols "self" (Encoding.sort_of ty) in
             let term = Logic.Symbol sym in
-            let valid =
-              Theory.make_validity theory ~includes_invariants:(not is_update_step) ty term
-            in
-            let store = Store.bind_self store ty term in
-            let store = if is_update_step then store else Store.note_valid store ty term in
-            (vc @ Vc.assume (Encoding.make_in_range ty term) @ Vc.assume valid, store)
+            let valid = Theory.make_validity theory ty term in
+            let store = Store.note_valid (Store.bind_self store ty term) ty term in
+            ( vc @ Vc.assume (Encoding.make_in_range ty term) @ Vc.assume valid,
+              store,
+              (sym, None) :: names )
         | local ->
             let name = Env.read_parameter_name parameter in
             let sym = Symbols.fresh symbols ("parameter." ^ name) (Encoding.sort_of ty) in
@@ -34,9 +32,12 @@ let bind_parameters (theory : Theory.t) substitution (parameters : Mir.parameter
             let valid = Theory.make_validity theory ty term in
             let store = Store.bind store (Locals.Core_local local) ty term in
             let store = Store.note_valid store ty term in
-            (vc @ Vc.assume (Encoding.make_in_range ty term) @ Vc.assume valid, store))
-      ([], Store.empty) parameters
+            ( vc @ Vc.assume (Encoding.make_in_range ty term) @ Vc.assume valid,
+              store,
+              (sym, Some name) :: names ))
+      ([], Store.empty, []) parameters
   in
+  Theory.set_entry_names theory (List.rev entry_names);
   (vc, Store.snapshot_old store)
 
 let read_parameter_value (store : Store.t) (parameter : Mir.parameter) =
@@ -104,23 +105,71 @@ let make_clause_context theory (clauses : Contracts.clauses) ~substitution
     holds_when = [];
   }
 
-let translate_function_under ~condition ~only_conditional ~substitution (lookups : Lookups.t)
-    (source : Env.source) ~path (contract : Mir.contract) (mir : Mir.t)
-    (signature : Types.signature option) : Obligation.outcome =
-  let is_update_step, is_specification_only =
-    match signature with
-    | Some signature -> (signature.is_update_step, signature.specification_only)
-    | None -> (false, false)
+let eval_body_cost theory metric path ~substitution ~self_type =
+  let env = Theory.env theory in
+  match (Env.find_source env.lookups path, Mir.read_code env.lookups.mir path) with
+  | Some (source, _, _), Some { form = code; _ } ->
+      let counter = Costs.make_operand_counter metric in
+      Lower.lower_body_for_cost theory ~source ~substitution ~counter self_type code.body
+  | _ -> None
+
+let make_theory env = Theory.create env ~eval_formula:Spec.eval_for_axiom ~eval_body_cost ()
+
+let is_capability_impl_method (lookups : Lookups.t) (path : Path.t) =
+  match path with
+  | Method { owner; _ } -> (
+      match Interface.Definition.find_impl_interface lookups.interface owner with
+      | Some interface ->
+          Resolve.Names.find_kind lookups.interface.names interface.implements.trait
+          = Some Resolve.Names.Capability
+      | None -> false)
+  | _ -> false
+
+let list_capability_conditions ?(substitution = Types.no_substitution) capability
+    (conditional_uses : Mir.conditional_use list) =
+  List.concat_map
+    (fun (conditional : Mir.conditional_use) ->
+      if
+        Types.may_use capability
+          (Types.substitute_capabilities substitution
+             (Types.make_capability_set [ conditional.capability ]))
+      then conditional.unless
+      else [])
+    conditional_uses
+
+let translate_function_under ~condition ~only_conditional ?ruled_out ~substitution
+    (lookups : Lookups.t) (source : Env.source) ~path (contract : Mir.contract) (mir : Mir.t)
+    (signature : Types.signature option) : Obligation.outcome * Types.condition list =
+  let is_specification_only =
+    match signature with Some signature -> signature.specification_only | None -> false
   in
   let uses =
     match signature with
     | Some signature -> signature.uses
     | None -> Types.make_capability_set [ Built_in Run_forever ]
   in
-  let available = Conditions.decide_available lookups ~current:path ~condition uses in
+  let base_available = Conditions.decide_available lookups ~current:path ~condition uses in
+  let available =
+    match ruled_out with
+    | Some cap ->
+        Types.make_capability_set
+          (List.filter (fun c -> Types.find_base c <> cap) (Types.list_capabilities base_available))
+    | None -> base_available
+  in
+  let ruled_out_record =
+    Option.map
+      (fun cap : Env.ruled_out ->
+        let reqs = list_capability_conditions ~substitution cap contract.conditional_uses in
+        {
+          capability = cap;
+          condition = List.map (fun r -> Env.quote source r.Mir.clause.origin) reqs;
+        })
+      ruled_out
+  in
   let terminates = is_specification_only || not (Types.may_use (Built_in Run_forever) available) in
   let env =
-    Env.make lookups ~home:source.key ~current:path ~condition ~available
+    Env.make lookups ~home:source.key ~current:path ~condition ~available ~declared_uses:uses
+      ?ruled_out:ruled_out_record
       ~node:
         (Mir.Call_edges.resolve_node
            { interface = lookups.interface; mir = lookups.mir }
@@ -129,14 +178,18 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
       ~inherits_precondition:
         (Option.is_some (Interface.Impls.find_implemented_method lookups.interface path))
   in
-  let theory = Theory.create env ~eval_formula:Spec.eval_for_axiom in
-  let cycle_vc = if only_conditional then [] else Cycles.check_function env source path in
+  let theory = make_theory env in
+  let cycle_vc =
+    if only_conditional || Option.is_some ruled_out then []
+    else Cycles.check_function env source path
+  in
   if cycle_vc <> [] then
-    {
-      Obligation.obligations = Vc_gen.generate ~substitution theory cycle_vc;
-      holes = [];
-      evaluated_constants = [];
-    }
+    ( {
+        Obligation.obligations = Vc_gen.generate ~substitution theory cycle_vc;
+        holes = [];
+        evaluated_constants = [];
+      },
+      [] )
   else (
     Theory.ensure_assumed_laws theory;
     let output =
@@ -162,15 +215,88 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
         (Contracts.list_added_clauses env path)
     in
     let all_cases = ((own, substitution) :: Option.to_list inherited) @ added in
-    let param_vc, entry_store =
-      bind_parameters theory substitution contract.parameters ~is_update_step
+    let param_vc, entry_store = bind_parameters theory substitution contract.parameters in
+    let counts_provider_potential = is_capability_impl_method lookups path in
+    let promise_cases =
+      List.map
+        (fun ((clauses : Contracts.clauses), clause_sub) ->
+          let locals =
+            List.fold_left
+              (fun map (param_index, (param : Mir.parameter)) ->
+                match List.nth_opt contract.parameters param_index with
+                | Some entry_param -> (
+                    match read_parameter_value entry_store entry_param with
+                    | Some term -> Locals.add (Locals.Core_local param.local) term map
+                    | None -> map)
+                | None -> map)
+              entry_store.locals
+              (List.mapi (fun i p -> (i, p)) clauses.parameters)
+          in
+          let clause_entry_store = { entry_store with locals } in
+          let case_promises =
+            Charges.list_promises env clauses.callee locals clauses.costs
+              ~inherited:clauses.inherited ~counts_provider_potential
+          in
+          (clause_sub, clause_entry_store, case_promises))
+        all_cases
+    in
+    let promises = List.concat_map (fun (_, _, ps) -> ps) promise_cases in
+    let cost_tracker =
+      Charges.create_tracker theory ~substitution ~locals:entry_store.locals ~promises
+        ~body:(Some mir.body)
+    in
+    let promise_sources =
+      List.map (fun (p : Charges.promise) -> (p.counter, p.clause.holds_when)) promises
+    in
+    let loop_sources =
+      if is_specification_only then []
+      else Charges.list_loop_counters env entry_store.locals mir.body
+    in
+    let entry_store =
+      if is_specification_only then entry_store
+      else Store.init_costs entry_store (promise_sources @ loop_sources)
+    in
+    let no_alloc_vc =
+      let trait_declaration =
+        match (Interface.Impls.find_implemented_method lookups.interface path, path) with
+        | Some { declaration; _ }, _ -> Some declaration
+        | None, Method { owner; name; receiver }
+          when Option.is_some
+                 (Interface.Definition.find_trait_method lookups.interface owner ~name ~receiver) ->
+            Some path
+        | None, _ -> None
+      in
+      match Option.bind trait_declaration (Interface.Impls.read_signature lookups.interface) with
+      | Some declared
+        when condition = [] && lookups.may_abort env.node
+             && Types.states_no_allocation declared.costs ->
+          Vc.assert_check
+            (Vc.make_check Whole_definition (May_not_return_under_no_allocation This_method)
+               (Logic.Boolean false))
+      | Some _ | None -> []
+    in
+    let promise_amounts_vc =
+      if is_specification_only then []
+      else Charges.check_promise_amounts theory ~substitution entry_store promises ~output
+    in
+    let active_decreases =
+      if own.decreases <> [] then own.decreases
+      else
+        match inherited with
+        | Some (trait_clauses, _) -> trait_clauses.decreases
+        | None -> contract.decreases
+    in
+    let term_entry_vc, termination =
+      Termination.create theory ~source ~substitution ~parameters:contract.parameters ~entry_store
+        ~decreases:active_decreases ~conditional_uses:contract.conditional_uses
     in
     let eval_reqs (clauses : Contracts.clauses) clause_sub =
       let ctx =
         make_clause_context theory clauses ~substitution:clause_sub
           ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store ~result:None ()
       in
-      List.map (fun (req : Mir.requirement) -> (req, Spec.eval ctx req.clause)) clauses.requires
+      Spec.with_evaluating_requires path (fun () ->
+          List.map (fun (req : Mir.requirement) -> (req, Spec.eval ctx req.clause)) clauses.requires)
     in
     let pre_vc =
       let own_reqs = eval_reqs own substitution in
@@ -220,8 +346,14 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
           impl_checks @ own_assumes @ trait_checks
       | _ ->
           List.concat_map
-            (fun (_, ev) ->
-              Vc.assert_all ev.Spec.checks @ Vc.assume_all ev.assumptions @ Vc.assume ev.term)
+            (fun ((req : Mir.requirement), ev) ->
+              let checks =
+                List.map
+                  (fun (c : Vc.check) ->
+                    { c with fixes = Fixes.place_before_requires env req.clause.origin c.fixes })
+                  ev.Spec.checks
+              in
+              Vc.assert_all checks @ Vc.assume_all ev.assumptions @ Vc.assume ev.term)
             own_reqs
     in
     let on_return (exit_store : Store.t) (returned : Logic.term option)
@@ -256,8 +388,7 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
                     if Store.is_known_valid exit_store ty term then []
                     else
                       let goal, assumes =
-                        Theory.make_validity_with_assumptions theory
-                          ~includes_invariants:(not is_update_step) ty term
+                        Theory.make_validity_with_assumptions theory ~includes_ranges:false ty term
                       in
                       match goal with
                       | Logic.Boolean true -> []
@@ -270,7 +401,9 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
                 | _, Some term -> (
                     if Store.is_known_valid exit_store ty term then []
                     else
-                      let goal, assumes = Theory.make_validity_with_assumptions theory ty term in
+                      let goal, assumes =
+                        Theory.make_validity_with_assumptions theory ~includes_ranges:false ty term
+                      in
                       match goal with
                       | Logic.Boolean true -> []
                       | goal ->
@@ -315,7 +448,21 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
               clauses.ensures)
           all_cases
       in
-      ret_valid_vc @ mut_valid_vc @ ensures_vc
+      let cost_promises_vc =
+        if is_specification_only then []
+        else
+          List.concat_map
+            (fun (clause_sub, clause_entry_store, case_promises) ->
+              List.concat_map
+                (fun (promise : Charges.promise) ->
+                  Charges.check_promise
+                    ~cited:(promise.written_in.key, promise.clause.origin)
+                    theory ~substitution:clause_sub exit_store promise ~at:clause_entry_store
+                    ~result:returned ~final_result:None ~location:exit_location)
+                case_promises)
+            promise_cases
+      in
+      ret_valid_vc @ mut_valid_vc @ ensures_vc @ cost_promises_vc
     in
     let lend_output =
       match signature with
@@ -332,7 +479,9 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
         | Some ty
           when Theory.has_invariants theory ty && not (Store.is_known_valid exit_store ty lent_term)
           -> (
-            let goal, assumes = Theory.make_validity_with_assumptions theory ty lent_term in
+            let goal, assumes =
+              Theory.make_validity_with_assumptions theory ~includes_ranges:false ty lent_term
+            in
             match goal with
             | Logic.Boolean true -> []
             | goal ->
@@ -409,8 +558,8 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
                         if Store.is_known_valid final_store ty term then []
                         else
                           let goal, assumes =
-                            Theory.make_validity_with_assumptions theory
-                              ~includes_invariants:(not is_update_step) ty term
+                            Theory.make_validity_with_assumptions theory ~includes_ranges:false ty
+                              term
                           in
                           match goal with
                           | Logic.Boolean true -> []
@@ -424,7 +573,8 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
                         if Store.is_known_valid final_store ty term then []
                         else
                           let goal, assumes =
-                            Theory.make_validity_with_assumptions theory ty term
+                            Theory.make_validity_with_assumptions theory ~includes_ranges:false ty
+                              term
                           in
                           match goal with
                           | Logic.Boolean true -> []
@@ -449,11 +599,21 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
           in
           Vc.assume final_valid @ write_vc @ finish_vc @ mut_valid_vc @ at_lend_end_vc
       in
-      part_valid_vc @ where_lent_vc @ lend_end_vc
-    in
-    let term_entry_vc, termination =
-      Termination.create theory ~source ~path ~substitution ~entry_store
-        ~decreases:contract.decreases ~conditional_uses:contract.conditional_uses
+      let yield_cost_vc =
+        if is_specification_only then []
+        else
+          List.concat_map
+            (fun (clause_sub, clause_entry_store, case_promises) ->
+              List.concat_map
+                (fun (promise : Charges.promise) ->
+                  Charges.check_promise
+                    ~cited:(promise.written_in.key, promise.clause.origin)
+                    theory ~substitution:clause_sub exit_store promise ~at:clause_entry_store
+                    ~result:(Some lent_term) ~final_result:None ~location:exit_location)
+                case_promises)
+            promise_cases
+      in
+      part_valid_vc @ where_lent_vc @ lend_end_vc @ yield_cost_vc
     in
     let callbacks =
       List.filter_map
@@ -470,24 +630,128 @@ let translate_function_under ~condition ~only_conditional ~substitution (lookups
           Store.record_callable store key (Callback_parameter { name; contract }))
         entry_store callbacks
     in
+    let impl_cap_vc =
+      match inherited with
+      | Some (trait_clauses, trait_sub) when own.conditional_uses <> [] ->
+          let trait_reqs = eval_reqs trait_clauses trait_sub in
+          let trait_req_assumes =
+            List.concat_map
+              (fun (_, ev) -> Vc.assume_all ev.Spec.assumptions @ Vc.assume ev.term)
+              trait_reqs
+          in
+          let trait_ctx =
+            make_clause_context theory trait_clauses ~substitution:trait_sub
+              ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store
+              ~result:None ()
+          in
+          let own_ctx =
+            make_clause_context theory own ~substitution ~entry_parameters:contract.parameters
+              ~entry_store ~exit_store:entry_store ~result:None ()
+          in
+          List.concat_map
+            (fun (conditional : Mir.conditional_use) ->
+              match
+                list_capability_conditions ~substitution:trait_sub conditional.capability
+                  trait_clauses.conditional_uses
+              with
+              | [] -> []
+              | trait_conditions ->
+                  let trait_cond_vc =
+                    List.concat_map
+                      (fun (req : Mir.requirement) ->
+                        let ev = Spec.eval trait_ctx req.clause in
+                        Vc.assume_all ev.assumptions @ Vc.assume ev.term)
+                      trait_conditions
+                  in
+                  let own_checks =
+                    List.concat_map
+                      (fun (req : Mir.requirement) ->
+                        let ev = Spec.eval own_ctx req.clause in
+                        Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions
+                        @ Vc.assert_check
+                            (Vc.make_check
+                               (Env.locate env source req.clause.origin)
+                               (Impl_capability_condition
+                                  {
+                                    capability = conditional.capability;
+                                    clause = Env.quote source req.clause.origin;
+                                  })
+                               ev.term))
+                      conditional.unless
+                  in
+                  Vc.scope (trait_req_assumes @ trait_cond_vc @ own_checks))
+            own.conditional_uses
+      | _ -> []
+    in
+    let ruled_out_assumes_vc =
+      match ruled_out with
+      | Some cap -> (
+          let assume_from (clauses : Contracts.clauses) clause_sub =
+            let clause_ctx =
+              make_clause_context theory clauses ~substitution:clause_sub
+                ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store
+                ~result:None ()
+            in
+            Spec.with_evaluating_requires path (fun () ->
+                List.concat_map
+                  (fun (req : Mir.requirement) ->
+                    let ev = Spec.eval clause_ctx req.clause in
+                    Vc.assume_all ev.assumptions @ Vc.assume ev.term)
+                  (list_capability_conditions ~substitution:clause_sub cap clauses.conditional_uses))
+          in
+          let own_vc = assume_from own substitution in
+          if own_vc <> [] then own_vc
+          else
+            match inherited with
+            | Some (trait_clauses, trait_sub) -> assume_from trait_clauses trait_sub
+            | None -> [])
+      | None -> []
+    in
     let body_vc =
-      Lower.lower_body theory ~source ~substitution ~is_ghost:is_specification_only ~is_update_step
-        ~lambdas:mir.lambdas ~callbacks ~termination:(Some termination) ~on_return ~on_yield
-        entry_store mir.body
+      Lower.lower_body theory ~source ~substitution ~is_ghost:is_specification_only
+        ~lambdas:mir.lambdas ~callbacks ~charges:cost_tracker ~termination:(Some termination)
+        ~on_return ~on_yield entry_store mir.body
     in
     let body_rec_vc = Termination.check_body termination mir.body in
-    let full_vc = param_vc @ pre_vc @ term_entry_vc @ body_vc @ body_rec_vc in
-    {
-      Obligation.obligations = Vc_gen.generate ~substitution ~only_conditional theory full_vc;
-      holes = Theory.list_holes theory;
-      evaluated_constants = Theory.list_evaluated_constants theory;
-    })
+    let full_vc =
+      param_vc @ pre_vc @ impl_cap_vc @ ruled_out_assumes_vc @ no_alloc_vc @ promise_amounts_vc
+      @ term_entry_vc @ body_vc @ body_rec_vc
+    in
+    ( {
+        Obligation.obligations = Vc_gen.generate ~substitution ~only_conditional theory full_vc;
+        holes = Theory.list_holes theory;
+        evaluated_constants = Theory.list_evaluated_constants theory;
+      },
+      Theory.list_undecided_conditions theory ))
 
 let collect_conditional_runs (lookups : Lookups.t) ~(source : Env.source) ~path ~substitution
-    (contract : Mir.contract) (signature : Types.signature option) =
+    (contract : Mir.contract) (mir : Mir.t) (signature : Types.signature option) =
   let base_env =
     Env.make lookups ~home:source.key ~current:path ~terminates:false ~measures:[]
       ~inherits_precondition:false
+  in
+  let loop_conditions =
+    let conds = ref [] in
+    let rec visit (block : Mir.block) =
+      List.iter
+        (fun (stmt : Mir.statement) ->
+          (match stmt.kind with
+          | While { loop; _ } | For { loop; _ } ->
+              List.iter
+                (function
+                  | Mir.Cost cost -> conds := (substitution, cost.holds_when) :: !conds
+                  | Mir.Invariant formula -> conds := (substitution, formula.holds_when) :: !conds
+                  | Mir.Decreases formulas ->
+                      List.iter
+                        (fun (f : Mir.formula) -> conds := (substitution, f.holds_when) :: !conds)
+                        formulas)
+                loop.clauses
+          | _ -> ());
+          List.iter visit (Mir.list_nested_blocks stmt))
+        block.statements
+    in
+    visit mir.body.code;
+    !conds
   in
   let raw_conditions =
     (match signature with
@@ -502,9 +766,14 @@ let collect_conditional_runs (lookups : Lookups.t) ~(source : Env.source) ~path 
         (fun (req : Mir.requirement) -> (substitution, req.clause.holds_when))
         contract.requires
     @ List.map (fun (clause : Mir.formula) -> (substitution, clause.holds_when)) contract.ensures
+    @ List.map (fun (clause : Mir.formula) -> (substitution, clause.holds_when)) contract.decreases
+    @ List.map (fun (cost : Mir.cost) -> (substitution, cost.holds_when)) contract.costs
+    @ loop_conditions
     @ List.concat_map
         (fun ((clauses : Contracts.clauses), sub) ->
-          List.map (fun (clause : Mir.formula) -> (sub, clause.holds_when)) clauses.ensures)
+          List.map (fun (clause : Mir.formula) -> (sub, clause.holds_when)) clauses.ensures
+          @ List.map (fun (clause : Mir.formula) -> (sub, clause.holds_when)) clauses.decreases
+          @ List.map (fun (cost : Mir.cost) -> (sub, cost.holds_when)) clauses.costs)
         (Contracts.list_added_clauses base_env path)
   in
   List.fold_left
@@ -531,30 +800,48 @@ let translate_function ?(substitution = Types.no_substitution) (lookups : Lookup
       (Types.map_signature (Types.substitute_erased substitution))
       (Interface.Impls.read_signature lookups.interface path)
   in
-  let base =
+  let base, dynamic_conditions =
     translate_function_under ~condition:[] ~only_conditional:false ~substitution lookups source
       ~path contract mir signature
   in
-  let extra_conditions =
-    collect_conditional_runs lookups ~source ~path ~substitution contract signature
+  let ruled_out_runs =
+    match signature with
+    | Some signature ->
+        List.filter_map
+          (function
+            | Types.Capability_unless_values cap ->
+                Some
+                  (fst
+                     (translate_function_under ~condition:[] ~only_conditional:false ~ruled_out:cap
+                        ~substitution lookups source ~path contract mir (Some signature)))
+            | _ -> None)
+          (Types.list_capabilities signature.uses)
+    | None -> []
   in
-  if extra_conditions = [] then base
-  else
-    let extras =
-      List.map
-        (fun condition ->
-          translate_function_under ~condition ~only_conditional:true ~substitution lookups source
-            ~path contract mir signature)
-        extra_conditions
-    in
-    merge_outcomes (base :: extras)
+  let static_conditions =
+    collect_conditional_runs lookups ~source ~path ~substitution contract mir signature
+  in
+  let extra_conditions =
+    List.fold_left
+      (fun acc cond -> if List.mem cond acc then acc else acc @ [ cond ])
+      static_conditions dynamic_conditions
+  in
+  let extras =
+    List.map
+      (fun condition ->
+        fst
+          (translate_function_under ~condition ~only_conditional:true ~substitution lookups source
+             ~path contract mir signature))
+      extra_conditions
+  in
+  match ruled_out_runs @ extras with [] -> base | more -> merge_outcomes (base :: more)
 
 let translate_type (lookups : Lookups.t) (source : Env.source) ~path : Obligation.outcome =
   let env =
     Env.make lookups ~home:source.key ~current:path ~terminates:false ~measures:[]
       ~inherits_precondition:false
   in
-  let theory = Theory.create env ~eval_formula:Spec.eval_for_axiom in
+  let theory = make_theory env in
   let interface, ty =
     match Interface.Definition.find_interface lookups.interface path with
     | Some (Interface.Environment.Type_interface interface) ->
@@ -634,7 +921,7 @@ let translate_type (lookups : Lookups.t) (source : Env.source) ~path : Obligatio
               in
               Vc.scope
                 (Lower.lower_body theory ~source ~substitution:Types.no_substitution ~is_ghost:false
-                   ~is_update_step:false ~termination:None ~on_return Store.empty tree.body))
+                   ~termination:None ~on_return Store.empty tree.body))
             defaults
       | None -> []
     in
@@ -656,8 +943,7 @@ let translate_type (lookups : Lookups.t) (source : Env.source) ~path : Obligatio
             let on_return _ _ _ = [] in
             Vc.scope
               (Lower.lower_body theory ~source ~substitution:Types.no_substitution ~is_ghost:false
-                 ~is_update_step:false ~derived_default_for:ty ~termination:None ~on_return
-                 Store.empty code.body)
+                 ~derived_default_for:ty ~termination:None ~on_return Store.empty code.body)
         | None -> []
       else []
     in
@@ -673,7 +959,7 @@ let translate_constant (lookups : Lookups.t) (source : Env.source) ~path : Oblig
     Env.make lookups ~home:source.key ~current:path ~terminates:false ~measures:[]
       ~inherits_precondition:false
   in
-  let theory = Theory.create env ~eval_formula:Spec.eval_for_axiom in
+  let theory = make_theory env in
   match Mir.read_initializer lookups.mir path with
   | Some { form = code; _ } ->
       let cycle_vc = Cycles.check_constant env source path code in
@@ -708,7 +994,7 @@ let translate_constant (lookups : Lookups.t) (source : Env.source) ~path : Oblig
         in
         let vc =
           Lower.lower_body theory ~source ~substitution:Types.no_substitution ~is_ghost:false
-            ~is_update_step:false ~termination:None ~on_return Store.empty code.body
+            ~termination:None ~on_return Store.empty code.body
         in
         {
           Obligation.obligations = Vc_gen.generate theory vc;
@@ -716,185 +1002,3 @@ let translate_constant (lookups : Lookups.t) (source : Env.source) ~path : Oblig
           evaluated_constants = Theory.list_evaluated_constants theory;
         })
   | None -> Env.raise_bug "the constant `%s` has no MIR" (Path.show path)
-
-let read_trait_laws (lookups : Lookups.t) (trait : Path.t) : (Env.source * Mir.law list) option =
-  match Env.find_source lookups trait with
-  | Some (source, _, _) ->
-      let contract_part = lookups.mir.read_contract_part source.key in
-      if contract_part.laws = [] then None else Some (source, contract_part.laws)
-  | None -> None
-
-let bind_law_parameters theory (substitution : Types.substitution)
-    ?(body_parameters : (Mir.local_info array * Mir.local list) option)
-    (parameters : (Core.local * Types.ty) list) =
-  let env = Theory.env theory in
-  let symbols = Theory.symbols theory in
-  let vc, store =
-    List.fold_left
-      (fun (vc, store) (index, (local, param_ty)) ->
-        let ty = Encoding.substitute_type env substitution param_ty in
-        let label = match Mir.find_local_name local with Some name -> name | None -> "law" in
-        let term = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of ty)) in
-        let valid = Theory.make_validity theory ty term in
-        let key = Locals.Core_local local in
-        let store = Store.note_valid (Store.bind store key ty term) ty term in
-        let store =
-          match body_parameters with
-          | Some (infos, body_params) -> (
-              match List.nth_opt body_params index with
-              | Some body_local -> Store.bind store (Locals.make_key infos body_local) ty term
-              | None -> store)
-          | None -> store
-        in
-        (vc @ Vc.assume valid, store))
-      ([], Store.empty)
-      (List.mapi (fun index param -> (index, param)) parameters)
-  in
-  (vc, Store.snapshot_old store)
-
-let translate_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligation.outcome option =
-  match Interface.Definition.find_impl_interface lookups.interface path with
-  | None -> None
-  | Some interface -> (
-      match read_trait_laws lookups interface.implements.trait with
-      | None -> None
-      | Some (trait_source, laws) ->
-          let call_lookups : Mir.Call_edges.lookups =
-            { interface = lookups.interface; mir = lookups.mir }
-          in
-          let explicit_proofs =
-            Mir.Call_edges.list_law_proofs call_lookups (Path.locate_package path)
-              interface.implements interface.for_type
-          in
-          let remaining =
-            List.filter
-              (fun (law : Mir.law) ->
-                not (List.exists (fun (name, _, _) -> name = law.name) explicit_proofs))
-              laws
-          in
-          if remaining = [] then None
-          else
-            let env =
-              Env.make lookups ~home:source.key ~current:path
-                ~proven_laws:(interface.implements, interface.for_type)
-                ~terminates:false ~measures:[] ~inherits_precondition:false
-            in
-            let theory = Theory.create env ~eval_formula:Spec.eval_for_axiom in
-            Theory.ensure_assumed_laws theory;
-            let substitution =
-              Contracts.make_trait_substitution lookups interface.implements interface.for_type
-            in
-            let vc =
-              List.concat_map
-                (fun (law : Mir.law) ->
-                  let param_vc, store = bind_law_parameters theory substitution law.parameters in
-                  let ctx = Store.to_spec_context theory ~source:trait_source ~substitution store in
-                  let req_vc =
-                    List.concat_map
-                      (fun (req : Mir.formula) ->
-                        let ev = Spec.eval ctx req in
-                        Vc.assume_all ev.assumptions @ Vc.assume ev.term)
-                      law.requires
-                  in
-                  let states_ev = Spec.eval ctx law.states in
-                  let check =
-                    Vc.make_check
-                      ~cited:(trait_source.key, law.states.origin)
-                      Whole_definition
-                      (Law_may_fail
-                         {
-                           trait = interface.implements;
-                           law = law.name;
-                           for_type = interface.for_type;
-                         })
-                      states_ev.term
-                  in
-                  Vc.scope
-                    (param_vc @ req_vc @ Vc.assert_all states_ev.checks
-                    @ Vc.assume_all states_ev.assumptions
-                    @ Vc.assert_check check))
-                remaining
-            in
-            Some
-              {
-                Obligation.obligations = Vc_gen.generate theory vc;
-                holes = Theory.list_holes theory;
-                evaluated_constants = Theory.list_evaluated_constants theory;
-              })
-
-let translate_law_proof (lookups : Lookups.t) (source : Env.source) ~path : Obligation.outcome =
-  let trait, law_name, for_type =
-    match Interface.Definition.find_interface lookups.interface path with
-    | Some (Law_proof_interface { trait; law; for_type; _ }) -> (trait, law, for_type)
-    | _ -> Env.raise_bug "%s is not a law proof" (Path.show path)
-  in
-  let env =
-    Env.make lookups ~home:source.key ~current:path ~proven_laws:(trait, for_type) ~terminates:true
-      ~measures:[] ~inherits_precondition:false
-  in
-  let theory = Theory.create env ~eval_formula:Spec.eval_for_axiom in
-  let cycle_vc = Cycles.check_law_proof env source path in
-  if cycle_vc <> [] then
-    {
-      Obligation.obligations = Vc_gen.generate theory cycle_vc;
-      holes = [];
-      evaluated_constants = [];
-    }
-  else (
-    Theory.ensure_assumed_laws theory;
-    match read_trait_laws lookups trait.trait with
-    | None -> Env.raise_bug "trait `%s` has no law `%s`" (Path.show trait.trait) law_name
-    | Some (trait_source, laws) -> (
-        match List.find_opt (fun (law : Mir.law) -> law.name = law_name) laws with
-        | None -> Env.raise_bug "trait `%s` has no law `%s`" (Path.show trait.trait) law_name
-        | Some law ->
-            let substitution = Contracts.make_trait_substitution lookups trait for_type in
-            let code = Mir.read_code lookups.mir path in
-            let body_parameters =
-              Option.map
-                (fun ({ form = mir; _ } : Mir.t Mir.sourced) ->
-                  (mir.body.locals, mir.body.parameters))
-                code
-            in
-            let param_vc, entry_store =
-              bind_law_parameters theory substitution ?body_parameters law.parameters
-            in
-            let req_ctx =
-              Store.to_spec_context theory ~source:trait_source ~substitution entry_store
-            in
-            let req_vc =
-              List.concat_map
-                (fun (req : Mir.formula) ->
-                  let ev = Spec.eval req_ctx req in
-                  Vc.assume_all ev.assumptions @ Vc.assume ev.term)
-                law.requires
-            in
-            let check_states exit_store location =
-              let ctx =
-                Store.to_spec_context theory ~source:trait_source ~substitution exit_store
-              in
-              let ev = Spec.eval ctx law.states in
-              Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions
-              @ Vc.assert_check
-                  (Vc.make_check
-                     ~cited:(trait_source.key, law.states.origin)
-                     location
-                     (Law_may_fail { trait; law = law.name; for_type })
-                     ev.term)
-            in
-            let body_vc =
-              match code with
-              | Some { form = mir; _ } ->
-                  let on_return exit_store _ return_origin =
-                    check_states exit_store (Env.locate env source return_origin)
-                  in
-                  Lower.lower_body theory ~source ~substitution ~is_ghost:true ~is_update_step:false
-                    ~termination:None ~on_return entry_store mir.body
-              | None -> check_states entry_store Whole_definition
-            in
-            let vc = param_vc @ req_vc @ body_vc in
-            {
-              Obligation.obligations = Vc_gen.generate theory vc;
-              holes = Theory.list_holes theory;
-              evaluated_constants = Theory.list_evaluated_constants theory;
-            }))

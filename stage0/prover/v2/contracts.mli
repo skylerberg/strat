@@ -47,3 +47,21 @@ val find_promiser : Env.source -> Path.t
 val list_impl_packages : Env.t -> Types.ty -> Path.package list
 val list_type_clauses : Env.t -> Types.ty -> (Env.source * Mir.type_clauses) option
 val list_todo_origins : Lookups.t -> Resolve.Names.key -> Core.origin list
+
+val list_law_proofs :
+  Lookups.t ->
+  Path.package ->
+  Types.trait_reference ->
+  Types.ty ->
+  (string * (Env.source * Types.substitution)) list
+
+val list_impl_holes :
+  Lookups.t -> Resolve.Names.key -> (Resolve.Names.key * Obligation.location) list
+
+val list_law_holes :
+  Lookups.t ->
+  Path.t ->
+  Types.trait_reference ->
+  Types.ty ->
+  string ->
+  (Resolve.Names.key * Obligation.location) list

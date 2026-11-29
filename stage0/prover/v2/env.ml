@@ -1,4 +1,5 @@
 type source = { key : Resolve.Names.key; definition : Path.t }
+type ruled_out = { capability : Types.capability; condition : Catalog.Prover.quoted list }
 
 type unsupported = {
   location : Obligation.location;
@@ -17,9 +18,13 @@ type t = {
   bounds : Interface.Impls.bounds;
   inherits_precondition : bool;
   available : Types.capability_set;
+  declared_uses : Types.capability_set option;
+  ruled_out : ruled_out option;
+  in_lambda : bool;
   terminates : bool;
   measures : Mir.formula list;
   proven_laws : (Types.trait_reference * Types.ty) option;
+  inductive_heads : Path.t list;
   visible_types : (Types.type_interface * Types.substitution) option Tables.Type_table.t;
   type_clauses : (source * Mir.type_clauses option Lazy.t) option Tables.Path_table.t;
   signatures : Types.signature option Tables.Path_table.t;
@@ -66,8 +71,22 @@ let list_definition_bounds (lookups : Lookups.t) ~(current : Path.t) ~(condition
          list_self_bounds parameter @ Types.list_bounds generics parameter))
     condition
 
-let make ?node ?(condition = []) ?(available = Types.no_capabilities) ?proven_laws
-    (lookups : Lookups.t) ~home ~current ~terminates ~measures ~inherits_precondition =
+let list_inductive_heads (lookups : Lookups.t) (node : Path.t) =
+  List.filter_map
+    (fun (member : Path.t) ->
+      match member with
+      | Impl _ -> (
+          match Interface.Definition.find_impl_interface lookups.interface member with
+          | Some impl when Mir.Size_change.holds_itself lookups.interface impl.for_type -> (
+              match Types.strip_view impl.for_type with Named { path; _ } -> Some path | _ -> None)
+          | Some _ | None -> None)
+      | Top _ | Method _ | Member_constant _ | Default _ | Derived _ | Test _ | Law_proof _
+      | Unresolved _ ->
+          None)
+    (lookups.list_proof_group node)
+
+let make ?node ?(condition = []) ?(available = Types.no_capabilities) ?declared_uses ?ruled_out
+    ?proven_laws (lookups : Lookups.t) ~home ~current ~terminates ~measures ~inherits_precondition =
   let node = Option.value node ~default:current in
   {
     lookups;
@@ -78,13 +97,35 @@ let make ?node ?(condition = []) ?(available = Types.no_capabilities) ?proven_la
     bounds = list_definition_bounds lookups ~current ~condition;
     inherits_precondition;
     available;
+    declared_uses;
+    ruled_out;
+    in_lambda = false;
     terminates;
     measures;
     proven_laws;
+    inductive_heads = list_inductive_heads lookups node;
     visible_types = Tables.Type_table.create 16;
     type_clauses = Tables.Path_table.create 16;
     signatures = Tables.Path_table.create 16;
   }
+
+let is_in_recursion_group (env : t) (path : Path.t) =
+  let is_inherited_from declaration member =
+    match env.lookups.mir.find_form_origin member with
+    | Some (Inherited key, _) -> Path.equal key.path declaration
+    | Some ((Written _ | Derived _), _) | None -> false
+  in
+  List.exists (Path.equal path) (env.lookups.list_recursion_group env.node)
+  ||
+  match env.node with
+  | Method { owner; _ }
+    when Option.is_some (Interface.Definition.find_trait_interface env.lookups.interface owner) ->
+      List.exists (is_inherited_from env.node) (env.lookups.list_recursion_group path)
+  | _ -> false
+
+let is_in_proof_cycle (env : t) (path : Path.t) =
+  List.exists (Path.equal path) (env.lookups.list_proof_group env.node)
+  && not (is_in_recursion_group env path)
 
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Prover" format
 

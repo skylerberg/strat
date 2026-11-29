@@ -127,7 +127,12 @@ let write_element theory ~source ~origin seq_ty seq_term index_term new_value =
                 (Logic.Apply (Logic.Symbol.Capacity seq_ty, [ updated_term ]))
                 (Logic.Apply (Logic.Symbol.Capacity seq_ty, [ seq_term ]));
             ]
-        | None -> []
+        | None ->
+            [
+              Logic.equal
+                (Logic.Apply (Logic.Symbol.Slack seq_ty, [ updated_term ]))
+                (Logic.Apply (Logic.Symbol.Slack seq_ty, [ seq_term ]));
+            ]
       in
       let elem_checks, elem_assumes =
         if Theory.has_invariants theory element then
@@ -259,7 +264,12 @@ let write_range theory ~source ~origin seq_ty seq_term start_term stop_term_opt 
                 (Logic.Apply (Logic.Symbol.Capacity seq_ty, [ updated_term ]))
                 (Logic.Apply (Logic.Symbol.Capacity seq_ty, [ seq_term ]));
             ]
-        | None -> []
+        | None ->
+            [
+              Logic.equal
+                (Logic.Apply (Logic.Symbol.Slack seq_ty, [ updated_term ]))
+                (Logic.Apply (Logic.Symbol.Slack seq_ty, [ seq_term ]));
+            ]
       in
       let valid_updated = Theory.make_validity theory seq_ty updated_term in
       {
@@ -268,6 +278,26 @@ let write_range theory ~source ~origin seq_ty seq_term start_term stop_term_opt 
           valid_updated :: len_preserved :: outside_preserved :: (inside_updated @ cap_assumes);
         checks = [ bounds_check ];
       }
+
+let make_sum_symbol element =
+  let element = Types.erase_views element in
+  Logic.Symbol.Function
+    { callee = Well_known.make_method_path Sequence_sum; type_arguments = [ Types.Type element ] }
+
+let make_each_sum theory element relation =
+  let element = Types.erase_views element in
+  let measure_var = Symbols.fresh_name (Theory.symbols theory) "measure" in
+  let measure = Logic.Symbol measure_var in
+  let sum_sym = make_sum_symbol element in
+  let apply_sym = Logic.Symbol.Apply [ Encoding.sort_of element; Logic.Int ] in
+  Logic.forall
+    ( [ (measure_var, Logic.Function_sort 1) ],
+      relation
+        (fun sequence -> Logic.Apply (sum_sym, [ sequence; measure ]))
+        (fun value -> Logic.Apply (apply_sym, [ measure; value ])) )
+
+let make_empty_sum_axiom theory element empty =
+  make_each_sum theory element (fun sum _ -> Logic.equal (sum empty) (Logic.int 0))
 
 let make_append_axioms theory element before_seq after_seq appended =
   let len_before = make_length theory element before_seq in
@@ -286,6 +316,8 @@ let make_append_axioms theory element before_seq after_seq appended =
           ==> equal
                 (make_at theory element after_seq index)
                 (make_at theory element before_seq index)) );
+    make_each_sum theory element (fun sum measure ->
+        Logic.equal (sum after_seq) (Logic.add (sum before_seq) (measure appended)));
   ]
 
 let build_array theory array_ty element_terms =

@@ -19,10 +19,14 @@ type active_lend = {
 
 and element_access = {
   node : Core.id;
-  root : Locals.local;
   region : access_region;
   guard : Logic.term;
   origin : Core.origin;
+}
+
+and cost_state = {
+  spent : (Costs.counter * Logic.term) list;
+  conditional_counters : Costs.counter list;
 }
 
 and t = {
@@ -39,9 +43,19 @@ and t = {
   active_lends : active_lend list;
   element_accesses : element_access list;
   callables : callable_knowledge Locals.t;
+  costs : cost_state;
+  provided_blocks : Mir.provided list list;
 }
 
 val empty : t
+val empty_costs : cost_state
+val init_costs : t -> (Costs.counter * Types.condition) list -> t
+val stop_counting : t -> t
+val spend : t -> (Costs.counter -> Logic.term) -> t
+val lookup_spent : t -> Costs.counter -> Logic.term
+val set_spent : t -> (Costs.counter * Logic.term) list -> t
+val is_conditional_counter : t -> Costs.counter -> bool
+val push_provided : t -> Mir.provided list -> t
 val bind : t -> Locals.local -> Types.ty -> Logic.term -> t
 val bind_self : t -> Types.ty -> Logic.term -> t
 val with_visited : t -> Logic.term option -> t
@@ -60,7 +74,7 @@ val note_valid : t -> Types.ty -> Logic.term -> t
 val is_known_valid : t -> Types.ty -> Logic.term -> bool
 val remove_locals : t -> Locals.local list -> t
 val merge : condition:Logic.term -> t -> t -> t
-val havoc_locals : Theory.t -> is_update_step:bool -> t -> Locals.local list -> Vc.block * t
+val havoc_parts : Theory.t -> t -> (Locals.local * string list) list -> Vc.block * t
 
 val to_spec_context :
   Theory.t ->

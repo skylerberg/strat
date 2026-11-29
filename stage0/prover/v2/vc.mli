@@ -9,6 +9,7 @@ type check = {
   is_bit_vector : bool;
   is_panic_gated : bool;
   can_be_required : bool;
+  allow_fixes : bool;
 }
 
 type arm = { guard : Logic.term; body : block }
@@ -42,3 +43,6 @@ val assert_check : check -> block
 val assert_all : check list -> block
 val scope : block -> block
 val branch : arm list -> block
+val suppress_fixes : block -> block
+val keep_only_bit_vector_checks : cited_key:Resolve.Names.key -> block -> block
+val collect_assumptions : block -> Logic.term list

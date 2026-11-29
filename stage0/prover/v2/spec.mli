@@ -19,5 +19,13 @@ type context = {
 type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc.check list }
 
 val eval : context -> Mir.formula -> evaluated
+val with_evaluating_requires : Path.t -> (unit -> 'a) -> 'a
 val eval_for_axiom : Theory.formula_evaluator
 val mentions_final_or_post_self : Mir.formula -> bool
+
+val eval_functional_lambda :
+  context ->
+  lambda_body:Mir.body ->
+  captures:(Core.local * Types.ty * Logic.term) list ->
+  result_type:Types.ty ->
+  Logic.term option

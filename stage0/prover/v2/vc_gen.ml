@@ -1,13 +1,38 @@
+let is_failing_operation : Diagnostic.Code.prover -> bool = function
+  | Overflow | Division | Shift -> true
+  | _ -> false
+
+let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
+  match (obligation, code) with
+  | (Precondition_may_use { capability; _ } | Uses_where_ruled_out { capability; _ }), _ ->
+      Some capability
+  | _, (Diagnostic.Code.Overflow | Division | Shift) -> Some (Types.Built_in Panic)
+  | _, Termination -> Some (Types.Built_in Run_forever)
+  | _ -> None
+
 let build_obligation (theory : Theory.t) ~substitution ~only_conditional ~path ~facts
     (check : Vc.check) : Obligation.t option =
   let env = Theory.env theory in
+  let code = Catalog.Prover_description.find_code check.obligation in
+  let guarded = find_guarded_capability check.obligation code in
+  let is_skipped_by_ruled_out =
+    match env.ruled_out with
+    | Some ruled_out -> guarded <> Some ruled_out.capability
+    | None -> false
+  in
+  let is_new_in_conditional =
+    match (guarded, env.declared_uses) with
+    | Some cap, Some declared -> Types.may_use cap declared && not (Types.may_use cap env.available)
+    | _ -> false
+  in
   let obligation_condition =
-    if check.holds_when <> [] then
+    if is_skipped_by_ruled_out then None
+    else if check.holds_when <> [] then
       match Conditions.decide env ~substitution check.holds_when with
       | Always -> if only_conditional then None else Some []
       | In_run condition -> Some condition
       | Elsewhere _ -> None
-    else if only_conditional && not check.is_panic_gated then None
+    else if only_conditional && not is_new_in_conditional then None
     else Some env.condition
   in
   match obligation_condition with
@@ -17,6 +42,26 @@ let build_obligation (theory : Theory.t) ~substitution ~only_conditional ~path ~
       let goal = Logic.( ==> ) condition check.goal in
       if (not check.is_proven_by_evaluation) && Logic.is_valid goal then None
       else
+        let fixes =
+          if (not check.allow_fixes) || env.in_lambda then []
+          else
+            let base_fixes =
+              match check.fixes with
+              | [] when check.can_be_required && not (Logic.is_refuted check.goal) -> (
+                  match Fixes.find_goal_code theory check.goal with
+                  | Some required ->
+                      Fixes.add_requires ~premise:condition theory [ Clause required ]
+                  | None -> [])
+              | existing -> Fixes.attach_premise theory ~premise:condition existing
+            in
+            match (guarded, env.declared_uses) with
+            | Some capability, Some declared
+              when check.is_panic_gated
+                   && (is_failing_operation code || code = Capability_condition)
+                   && not (Types.may_use capability declared) ->
+                base_fixes @ Fixes.make_uses_fix env capability
+            | _ -> base_fixes
+        in
         let raw_query : Logic.query =
           {
             declarations = Symbols.list_declarations (Theory.symbols theory);
@@ -39,7 +84,7 @@ let build_obligation (theory : Theory.t) ~substitution ~only_conditional ~path ~
             instance = { builtins = []; condition = instance_condition };
             location = check.location;
             cited = check.cited;
-            fixes = check.fixes;
+            fixes;
             query = pruned;
             has_untriggered_written_fact =
               Logic.has_untriggered_fact pruned ~is_counted:(Theory.is_written_quantifier theory);
@@ -68,10 +113,16 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
     | Vc.Guard condition :: rest ->
         step (condition :: path) facts (condition :: exported) obligations rest
     | Vc.Assert check :: rest ->
+        let emitted = build_obligation theory ~substitution ~only_conditional ~path ~facts check in
         let obligations =
-          match build_obligation theory ~substitution ~only_conditional ~path ~facts check with
-          | Some obligation -> obligation :: obligations
-          | None -> obligations
+          match emitted with Some obligation -> obligation :: obligations | None -> obligations
+        in
+        let facts, exported =
+          match (emitted, check.goal) with
+          | _, Logic.Boolean true -> (facts, exported)
+          | Some _, goal -> (goal :: facts, goal :: exported)
+          | None, goal when not (Logic.is_refuted goal) -> (goal :: facts, goal :: exported)
+          | None, _ -> (facts, exported)
         in
         step path facts exported obligations rest
     | Vc.Scope inner :: rest ->

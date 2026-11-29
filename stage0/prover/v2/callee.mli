@@ -33,4 +33,3 @@ val resolve :
   t
 
 val may_abort : Env.t -> definition -> bool
-val is_update_step : Env.t -> t -> bool

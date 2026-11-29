@@ -13,9 +13,9 @@ let allows_panic (theory : Theory.t) =
       | _ -> false)
     (Types.list_capabilities (Theory.env theory).available)
 
-let panic_check theory location obligation goal =
-  if allows_panic theory then []
-  else [ Vc.make_check ~is_panic_gated:true location obligation goal ]
+let panic_check ?(is_spec = false) ?(fixes = []) theory location obligation goal =
+  if (not is_spec) && allows_panic theory then []
+  else [ Vc.make_check ~fixes ~is_panic_gated:(not is_spec) location obligation goal ]
 
 let make_float_of_integer (exponent, significand) rounding_mode integer =
   Logic.Operation
@@ -60,10 +60,12 @@ let compare_terms ty (compared : Language.Comparison.t) left right =
     | Greater -> Logic.greater left right
     | Greater_equal -> Logic.greater_equal left right
 
-let convert_from_integer theory ~source ~origin ty term =
+let convert_from_integer ?(is_spec = false) theory ~source ~origin ty term =
   let location = Env.locate (Theory.env theory) source origin in
   let checks =
-    panic_check theory location
+    panic_check ~is_spec
+      ~fixes:(Fixes.make_range_fix theory ~source ty term)
+      theory location
       (Out_of_range { at = Env.quote source origin; type_ = ty })
       (Encoding.make_in_range ty term)
   in
@@ -84,7 +86,7 @@ let declare_opaque theory ty operation arguments =
   let term = Logic.Apply (symbol, arguments) in
   { term; assumptions = [ Encoding.make_in_range ty term ]; checks = [] }
 
-let eval_arithmetic theory ~source ~origin ty (operation : Intrinsic.scalar) left right =
+let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.scalar) left right =
   let location = Env.locate (Theory.env theory) source origin in
   let exact, is_division =
     match operation with
@@ -97,7 +99,14 @@ let eval_arithmetic theory ~source ~origin ty (operation : Intrinsic.scalar) lef
   in
   let zero_checks =
     if is_division then
-      panic_check theory location
+      let fixes =
+        match Fixes.find_parameter_code theory ~source right with
+        | Some divisor ->
+            Fixes.add_requires theory
+              [ Clause (Fixes.make_comparison divisor Not_equal (Integer Z.zero)) ]
+        | None -> []
+      in
+      panic_check ~is_spec ~fixes theory location
         (Divisor_may_be_zero { at = Env.quote source origin })
         (Logic.not_ (Logic.equal right (Logic.int 0)))
     else []
@@ -106,7 +115,9 @@ let eval_arithmetic theory ~source ~origin ty (operation : Intrinsic.scalar) lef
     match Encoding.find_bounds ty with
     | Some (low, _) when is_division ->
         if Z.sign low < 0 then
-          panic_check theory location
+          panic_check ~is_spec
+            ~fixes:(Fixes.make_division_overflow_fix theory ~source ty left right)
+            theory location
             (Division_overflow { at = Env.quote source origin; type_ = ty })
             (Logic.not_ Logic.(equal left (Integer low) &&& equal right (int (-1))))
         else []
@@ -118,7 +129,11 @@ let eval_arithmetic theory ~source ~origin ty (operation : Intrinsic.scalar) lef
           | Subtract when unsigned -> Logic.less_equal (Integer low) exact
           | _ -> Encoding.make_in_range ty exact
         in
-        panic_check theory location (Overflow { at = Env.quote source origin; type_ = ty }) goal
+        panic_check ~is_spec
+          ~fixes:(Fixes.make_overflow_fix theory ~source ty operation left right exact)
+          theory location
+          (Overflow { at = Env.quote source origin; type_ = ty })
+          goal
     | None -> []
   in
   let assumptions =
@@ -145,7 +160,8 @@ let compute_exactly (operation : Intrinsic.scalar) left right =
   | _ ->
       Env.raise_bug "`%s` has no exact integer result" (Intrinsic.show_operation (Scalar operation))
 
-let eval_shift theory ~source ~origin ~amount_origin (operation : Intrinsic.scalar) ty left right =
+let eval_shift ~is_spec theory ~source ~origin ~amount_origin (operation : Intrinsic.scalar) ty left
+    right =
   let env = Theory.env theory in
   let location = Env.locate env source origin in
   let checks =
@@ -156,7 +172,14 @@ let eval_shift theory ~source ~origin ~amount_origin (operation : Intrinsic.scal
           | Some amount -> (Env.locate env source amount, Env.quote source amount, true)
           | None -> (location, Env.quote source origin, false)
         in
-        panic_check theory at_amount
+        let fixes =
+          match Fixes.find_parameter_code theory ~source right with
+          | Some amount_code ->
+              Fixes.add_requires theory
+                [ Clause (Fixes.make_comparison amount_code Less (Integer (Z.of_int bits))) ]
+          | None -> []
+        in
+        panic_check ~is_spec ~fixes theory at_amount
           (Shift_amount { amount; is_operand; bits })
           Logic.(less right (int bits))
     | None -> Env.raise_unsupported location (Shift_of ty)
@@ -263,7 +286,8 @@ let eval_bit_count theory (operation : Intrinsic.scalar) ty value ~fallback =
       { term; assumptions = range :: extra; checks = [] }
   | None -> pure (fallback ())
 
-let eval_conversion theory ~source ~origin (operation : Intrinsic.scalar) types operands ~fallback =
+let eval_conversion ~is_spec theory ~source ~origin (operation : Intrinsic.scalar) types operands
+    ~fallback =
   let location = Env.locate (Theory.env theory) source origin in
   match (operation, types) with
   | Convert, [ source_ty; target ]
@@ -275,7 +299,7 @@ let eval_conversion theory ~source ~origin (operation : Intrinsic.scalar) types 
       match operands with
       | [ value ] -> (
           let checks =
-            panic_check theory location
+            panic_check ~is_spec theory location
               (Float_conversion { at = Env.quote source origin; target })
               (make_float_fits source_ty target value)
           in
@@ -311,7 +335,7 @@ let eval_conversion theory ~source ~origin (operation : Intrinsic.scalar) types 
       match operands with
       | [ value ] ->
           let checks =
-            panic_check theory location
+            panic_check ~is_spec theory location
               (Not_a_scalar_value { at = Env.quote source origin })
               (Encoding.make_in_range target value)
           in
@@ -319,8 +343,8 @@ let eval_conversion theory ~source ~origin (operation : Intrinsic.scalar) types 
       | _ -> pure (fallback ()))
   | _ -> pure (fallback ())
 
-let eval_float_or_bit theory ~source ~origin (operation : Intrinsic.scalar) types operands ~fallback
-    =
+let eval_float_or_bit ~is_spec theory ~source ~origin (operation : Intrinsic.scalar) types operands
+    ~fallback =
   match (operation, types) with
   | (Ieee_equal | Ieee_less), ty :: _ when Encoding.find_float_format ty <> None -> (
       match operands with
@@ -390,10 +414,10 @@ let eval_float_or_bit theory ~source ~origin (operation : Intrinsic.scalar) type
       | _ -> pure (fallback ()))
   | (Rotate_left | Rotate_right | Swap_bytes), ty :: _ when Encoding.find_bounds ty <> None ->
       declare_opaque theory ty operation operands
-  | _ -> eval_conversion theory ~source ~origin operation types operands ~fallback
+  | _ -> eval_conversion ~is_spec theory ~source ~origin operation types operands ~fallback
 
-let eval_primitive theory ~source ~origin (operation : Intrinsic.scalar) types operands ~arguments
-    ~fallback =
+let eval_primitive ?(is_spec = false) theory ~source ~origin (operation : Intrinsic.scalar) types
+    operands ~arguments ~fallback =
   let location = Env.locate (Theory.env theory) source origin in
   (match List.find_opt (function Types.Parameter _ | Projection _ -> true | _ -> false) types with
   | Some parameter ->
@@ -415,12 +439,14 @@ let eval_primitive theory ~source ~origin (operation : Intrinsic.scalar) types o
       pure (Logic.Operation (Fp_div Nearest_ties_to_even, [ left; right ]))
   | Negate, _ :: _, [ value ] when is_float -> pure (Logic.Operation (Fp_neg, [ value ]))
   | (Add | Subtract | Multiply | Divide | Remainder), ty :: _, [ left; right ] when not is_float ->
-      eval_arithmetic theory ~source ~origin ty operation left right
+      eval_arithmetic ~is_spec theory ~source ~origin ty operation left right
   | Negate, ty :: _, [ inner ] when not is_float ->
       let negated = Logic.negate inner in
       if Encoding.find_bounds ty <> None then
         let checks =
-          panic_check theory location
+          panic_check ~is_spec
+            ~fixes:(Fixes.make_negation_fix theory ~source ty inner)
+            theory location
             (Overflow { at = Env.quote source origin; type_ = ty })
             (Encoding.make_in_range ty negated)
         in
@@ -429,7 +455,8 @@ let eval_primitive theory ~source ~origin (operation : Intrinsic.scalar) types o
       else pure negated
   | Complement, ty :: _, [ inner ] -> declare_opaque theory ty Complement [ inner ]
   | (Shift_left | Shift_right), ty :: _, [ left; right ] ->
-      eval_shift theory ~source ~origin ~amount_origin:(find_argument 1) operation ty left right
+      eval_shift ~is_spec theory ~source ~origin ~amount_origin:(find_argument 1) operation ty left
+        right
   | (Bit_and | Bit_or | Bit_xor), ty :: _, [ left; right ] ->
       eval_bitwise theory operation ty left right
   | (Wrapping_add | Wrapping_subtract | Wrapping_multiply), ty :: _, [ left; right ]
@@ -472,4 +499,4 @@ let eval_primitive theory ~source ~origin (operation : Intrinsic.scalar) types o
   | (Leading_zeros | Trailing_zeros | Count_ones), ty :: _, [ value ]
     when Encoding.find_bounds ty <> None ->
       eval_bit_count theory operation ty value ~fallback
-  | _ -> eval_float_or_bit theory ~source ~origin operation types operands ~fallback
+  | _ -> eval_float_or_bit ~is_spec theory ~source ~origin operation types operands ~fallback

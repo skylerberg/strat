@@ -270,3 +270,34 @@ let list_todo_origins (lookups : Lookups.t) (key : Resolve.Names.key) =
         code;
       List.rev !origins
   | None -> []
+
+let list_law_proofs (lookups : Lookups.t) package (trait : Types.trait_reference)
+    (for_type : Types.ty) =
+  List.map
+    (fun (law, key, renaming) -> (law, (Env.read_source_at_key lookups key, renaming)))
+    (Mir.Call_edges.list_law_proofs
+       { interface = lookups.interface; mir = lookups.mir }
+       package trait for_type)
+
+let list_impl_holes (lookups : Lookups.t) (key : Resolve.Names.key) =
+  List.concat_map
+    (fun contained ->
+      List.map
+        (fun origin -> (contained, Obligation.Node origin))
+        (list_todo_origins lookups contained))
+    (lookups.interface.names.list_contained key)
+
+let list_law_holes (lookups : Lookups.t) (impl : Path.t) (trait : Types.trait_reference) for_type
+    name =
+  match lookups.interface.names.find_key impl with
+  | Some key ->
+      list_impl_holes lookups key
+      @ List.concat_map
+          (fun (law, ((proof : Env.source), _)) ->
+            if law = name then
+              List.map
+                (fun origin -> (proof.key, Obligation.Node origin))
+                (list_todo_origins lookups proof.key)
+            else [])
+          (list_law_proofs lookups (Path.locate_package impl) trait for_type)
+  | None -> []

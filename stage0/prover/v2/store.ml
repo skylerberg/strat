@@ -19,10 +19,14 @@ type active_lend = {
 
 and element_access = {
   node : Core.id;
-  root : Locals.local;
   region : access_region;
   guard : Logic.term;
   origin : Core.origin;
+}
+
+and cost_state = {
+  spent : (Costs.counter * Logic.term) list;
+  conditional_counters : Costs.counter list;
 }
 
 and t = {
@@ -39,7 +43,11 @@ and t = {
   active_lends : active_lend list;
   element_accesses : element_access list;
   callables : callable_knowledge Locals.t;
+  costs : cost_state;
+  provided_blocks : Mir.provided list list;
 }
+
+let empty_costs = { spent = []; conditional_counters = [] }
 
 let empty =
   {
@@ -56,7 +64,54 @@ let empty =
     active_lends = [];
     element_accesses = [];
     callables = Locals.empty;
+    costs = empty_costs;
+    provided_blocks = [];
   }
+
+let deduplicate_counters counters =
+  List.fold_left
+    (fun distinct counter -> if List.mem counter distinct then distinct else distinct @ [ counter ])
+    [] counters
+
+let init_costs store sources =
+  let counters = deduplicate_counters (List.map fst sources) in
+  {
+    store with
+    costs =
+      {
+        spent = List.map (fun counter -> (counter, Costs.zero)) counters;
+        conditional_counters =
+          List.filter (fun counter -> not (List.mem (counter, []) sources)) counters;
+      };
+  }
+
+let stop_counting store = { store with costs = empty_costs }
+
+let spend store amount_of =
+  if store.costs.spent = [] then store
+  else
+    {
+      store with
+      costs =
+        {
+          store.costs with
+          spent =
+            List.map
+              (fun (counter, term) -> (counter, Logic.add term (amount_of counter)))
+              store.costs.spent;
+        };
+    }
+
+let lookup_spent store counter =
+  match List.assoc_opt counter store.costs.spent with
+  | Some spent -> spent
+  | None -> Env.raise_bug "a store is asked for the amount of a counter that it does not count"
+
+let set_spent store spent = { store with costs = { store.costs with spent } }
+let is_conditional_counter store counter = List.mem counter store.costs.conditional_counters
+
+let push_provided store provided =
+  { store with provided_blocks = provided :: store.provided_blocks }
 
 let bind store key ty term =
   { store with locals = Locals.add key term store.locals; types = Locals.add key ty store.types }
@@ -132,12 +187,18 @@ let remove_locals store keys =
   }
 
 let merge ~condition left right =
+  let left_renamings = ref [] in
+  let right_renamings = ref [] in
   let locals =
     Locals.merge
       (fun _ left_value right_value ->
         match (left_value, right_value) with
         | Some l, Some r when l == r || l = r -> Some l
-        | Some l, Some r -> Some (Logic.ite condition l r)
+        | Some l, Some r ->
+            let joined = Logic.ite condition l r in
+            left_renamings := (l, joined) :: !left_renamings;
+            right_renamings := (r, joined) :: !right_renamings;
+            Some joined
         | Some v, None | None, Some v -> Some v
         | None, None -> None)
       left.locals right.locals
@@ -146,7 +207,11 @@ let merge ~condition left right =
   let self =
     match (left.self, right.self) with
     | Some l, Some r when l == r || l = r -> Some l
-    | Some l, Some r -> Some (Logic.ite condition l r)
+    | Some l, Some r ->
+        let joined = Logic.ite condition l r in
+        left_renamings := (l, joined) :: !left_renamings;
+        right_renamings := (r, joined) :: !right_renamings;
+        Some joined
     | Some v, None | None, Some v -> Some v
     | None, None -> None
   in
@@ -185,6 +250,18 @@ let merge ~condition left right =
         | None, None -> None)
       left.callables right.callables
   in
+  let spent =
+    match (left.costs.spent, right.costs.spent) with
+    | [], [] -> []
+    | base, _ ->
+        Costs.join_spent base
+          ~paths:
+            [
+              (condition, !left_renamings, left.costs.spent);
+              (Logic.not_ condition, !right_renamings, right.costs.spent);
+            ]
+          ~name:Fun.id
+  in
   {
     left with
     locals;
@@ -195,33 +272,84 @@ let merge ~condition left right =
     valid_terms;
     element_accesses;
     callables;
+    costs = { left.costs with spent };
   }
 
-let havoc_locals (theory : Theory.t) ~is_update_step (store : t) (keys : Locals.local list) =
+let havoc_parts (theory : Theory.t) (store : t) (parts : (Locals.local * string list) list) =
+  let env = Theory.env theory in
   let symbols = Theory.symbols theory in
+  let grouped =
+    List.fold_left
+      (fun acc (key, fields) ->
+        let existing = Option.value (List.assoc_opt key acc) ~default:[] in
+        let updated = if List.mem fields existing then existing else fields :: existing in
+        (key, updated) :: List.remove_assoc key acc)
+      [] parts
+  in
+  let havoc_whole key store =
+    match key with
+    | Locals.Core_local Self -> (
+        match store.self_type with
+        | Some ty ->
+            let fresh = Logic.Symbol (Symbols.fresh symbols "loop.self" (Encoding.sort_of ty)) in
+            let valid = Theory.make_validity theory ty fresh in
+            let store = note_valid (bind_self store ty fresh) ty fresh in
+            (Vc.assume valid, store)
+        | None -> ([], store))
+    | _ -> (
+        match Locals.find_opt key store.types with
+        | Some ty ->
+            let fresh = Logic.Symbol (Symbols.fresh symbols "loop.local" (Encoding.sort_of ty)) in
+            let valid = Theory.make_validity theory ty fresh in
+            let store = note_valid (bind store key ty fresh) ty fresh in
+            (Vc.assume valid, store)
+        | None -> ([], store))
+  in
   List.fold_left
-    (fun (vc, store) key ->
-      match key with
-      | Locals.Core_local Self -> (
-          match store.self_type with
-          | Some ty ->
-              let fresh = Logic.Symbol (Symbols.fresh symbols "loop.self" (Encoding.sort_of ty)) in
-              let valid =
-                Theory.make_validity theory ~includes_invariants:(not is_update_step) ty fresh
-              in
-              let store = bind_self store ty fresh in
-              let store = if not is_update_step then note_valid store ty fresh else store in
-              (vc @ Vc.assume valid, store)
-          | None -> (vc, store))
-      | _ -> (
-          match Locals.find_opt key store.types with
-          | Some ty ->
-              let fresh = Logic.Symbol (Symbols.fresh symbols "loop.local" (Encoding.sort_of ty)) in
-              let valid = Theory.make_validity theory ty fresh in
-              let store = note_valid (bind store key ty fresh) ty fresh in
-              (vc @ Vc.assume valid, store)
-          | None -> (vc, store)))
-    ([], store) keys
+    (fun (vc, store) (key, field_paths) ->
+      if List.mem [] field_paths then
+        let h_vc, store = havoc_whole key store in
+        (vc @ h_vc, store)
+      else
+        let current_opt, root_ty_opt =
+          match key with
+          | Locals.Core_local Self -> (store.self, store.self_type)
+          | _ -> (Locals.find_opt key store.locals, Locals.find_opt key store.types)
+        in
+        match (current_opt, root_ty_opt) with
+        | Some current, Some root_ty -> (
+            let extra_assumes = ref [] in
+            let rebuilt =
+              List.fold_left
+                (fun acc_opt fields ->
+                  Option.bind acc_opt (fun acc ->
+                      Encoding.replace_part env root_ty acc fields (fun field_ty _ ->
+                          let fresh =
+                            Logic.Symbol
+                              (Symbols.fresh symbols "loop.field" (Encoding.sort_of field_ty))
+                          in
+                          extra_assumes :=
+                            Theory.make_validity theory field_ty fresh :: !extra_assumes;
+                          fresh)))
+                (Some current) field_paths
+            in
+            match rebuilt with
+            | Some updated ->
+                let is_self = key = Locals.Core_local Self in
+                let outer_valid = Theory.make_validity theory root_ty updated in
+                let store =
+                  if is_self then bind_self store root_ty updated
+                  else bind store key root_ty updated
+                in
+                let store = note_valid store root_ty updated in
+                (vc @ Vc.assume_all (List.rev !extra_assumes) @ Vc.assume outer_valid, store)
+            | None ->
+                let h_vc, store = havoc_whole key store in
+                (vc @ h_vc, store))
+        | _ ->
+            let h_vc, store = havoc_whole key store in
+            (vc @ h_vc, store))
+    ([], store) (List.rev grouped)
 
 let to_spec_context theory ~source ~substitution ?result ?final_result ?(holds_when = []) store :
     Spec.context =
