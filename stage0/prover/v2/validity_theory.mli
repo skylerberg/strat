@@ -24,4 +24,3 @@ val expand_validity :
 
 val axioms_for_valid : Env.t -> eval_formula:formula_evaluator -> Types.ty -> Logic.term list
 val make_equality : Env.t -> Symbols.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term
-val axioms_for_derived_equality : Env.t -> Symbols.t -> Types.ty -> Logic.term list

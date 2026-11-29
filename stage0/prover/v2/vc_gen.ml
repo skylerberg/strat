@@ -52,7 +52,11 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
   match obligation_condition with
   | None -> None
   | Some instance_condition ->
-      let condition = Logic.conjunction (List.rev path) in
+      let condition, local_facts =
+        match check.isolated with
+        | Some iso_facts -> (Logic.Boolean true, iso_facts)
+        | None -> (Logic.conjunction (List.rev path), List.rev facts)
+      in
       let initial_goal = Logic.( ==> ) condition check.goal in
       if
         (not check.is_proven_by_evaluation)
@@ -60,7 +64,6 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
         && is_trivially_valid initial_goal
       then None
       else
-        let local_facts = List.rev facts in
         let closed_axioms = Axioms.close axioms ~facts:local_facts ~goal:initial_goal in
         let obligation, effective_check_goal =
           match check.cost_comparison with
@@ -152,12 +155,14 @@ let rec walk (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_cond
           match emitted with Some obligation -> obligation :: obligations | None -> obligations
         in
         let facts, exported =
-          match (emitted, check.goal) with
-          | _, Logic.Boolean true -> (facts, exported)
-          | Some _, goal -> (goal :: facts, qualify_local local_path goal :: exported)
-          | None, goal when goal <> Logic.Boolean false ->
-              (goal :: facts, qualify_local local_path goal :: exported)
-          | None, _ -> (facts, exported)
+          if Option.is_some check.isolated then (facts, exported)
+          else
+            match (emitted, check.goal) with
+            | _, Logic.Boolean true -> (facts, exported)
+            | Some _, goal -> (goal :: facts, qualify_local local_path goal :: exported)
+            | None, goal when goal <> Logic.Boolean false ->
+                (goal :: facts, qualify_local local_path goal :: exported)
+            | None, _ -> (facts, exported)
         in
         step path local_path facts exported obligations rest
     | Vc.Scope inner :: rest ->

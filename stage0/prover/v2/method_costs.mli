@@ -13,6 +13,7 @@ val axioms_for_method_cost :
   eval_body_cost:
     (Language.Metric.t ->
     Path.t ->
+    Types.signature ->
     substitution:Types.substitution ->
     self_type:Types.ty ->
     Logic.term option) ->

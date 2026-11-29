@@ -118,7 +118,7 @@ let lower_fork ~lower_statements ~havoc_provided_mut vc (ctx : Places.context) (
 let lower_resume ~lower_statements vc (ctx : Places.context) (store : Store.t) ~winner ~exits :
     Places.outcome =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
-  let winner_term = Places.read_root vc ctx store (Local winner) in
+  let winner_term = Places.read_place vc ctx store { root = Local winner; projections = [] } in
   let arm_results =
     List.mapi
       (fun index (exit : Mir.early_exit) ->

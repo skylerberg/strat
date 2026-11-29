@@ -208,13 +208,13 @@ let axioms_for_valid (env : Env.t) ~eval_formula (ty : Types.ty) : Logic.term li
   in
   (def_axiom :: assume_axioms) @ field_axioms
 
-let find_written_equal (env : Env.t) ~declare ty left right =
+let find_equal (env : Env.t) ~declare ty left right =
   let equal = Well_known.locate_method Equal_equal in
   let trait : Types.trait_reference =
     { trait = Well_known.make_path equal.owner; trait_arguments = []; associated = [] }
   in
   match Encoding.find_impl env trait ty with
-  | Some (((Impl { is_derived = false; _ } : Path.t) as impl), substitution) -> (
+  | Some (((Impl _ : Path.t) as impl), substitution) -> (
       let evidence : Types.evidence = Impl { impl; substitution } in
       match Contracts.find_method_contract env trait equal.name evidence with
       | Some contract when contract.is_logic_function ->
@@ -233,47 +233,9 @@ let find_written_equal (env : Env.t) ~declare ty left right =
 
 let make_equality (env : Env.t) (symbols : Symbols.t) (ty : Types.ty) left right =
   let ty = Types.erase_views ty in
-  if Encoding.is_equality_identity env ty then Logic.equal left right
+  if Encoding.is_equality_identity ty then Logic.equal left right
   else if Encoding.find_float_format ty <> None then Encoding.make_float_equal left right
   else
-    match find_written_equal env ~declare:(Symbols.declare symbols) ty left right with
+    match find_equal env ~declare:(Symbols.declare symbols) ty left right with
     | Some equal -> equal
     | None -> Logic.Apply (Logic.Symbol.Equal ty, [ left; right ])
-
-let axioms_for_derived_equality (env : Env.t) (symbols : Symbols.t) (ty : Types.ty) :
-    Logic.term list =
-  let ty = Types.erase_views ty in
-  match (Encoding.find_visible_type env ty, Encoding.find_constructors env ty) with
-  | Some (interface, _), Some shape when List.exists Encoding.is_standard_equal interface.derives ->
-      let symbol = Logic.Symbol.Equal ty in
-      let left_sym = Symbols.make_variable "equal.left" in
-      let right_sym = Symbols.make_variable "equal.right" in
-      let left_var = Logic.Symbol left_sym and right_var = Logic.Symbol right_sym in
-      let sort = Encoding.sort_of ty in
-      let fields_equal (variant, fields) =
-        Logic.conjunction
-          (List.map
-             (fun (field, field_type) ->
-               let select = Encoding.select_field env ty variant field in
-               make_equality env symbols field_type (select left_var) (select right_var))
-             fields)
-      in
-      let defined =
-        match shape with
-        | [ ((None, _) as record) ] -> fields_equal record
-        | variants ->
-            Logic.disjunction
-              (List.map
-                 (fun ((variant, _) as one) ->
-                   let is_variant term =
-                     Logic.Is (Encoding.make_constructor_symbol ty variant, term)
-                   in
-                   Logic.(is_variant left_var &&& is_variant right_var &&& fields_equal one))
-                 variants)
-      in
-      let applied = Logic.Apply (symbol, [ left_var; right_var ]) in
-      [
-        Logic.forall ~trigger:[ applied ]
-          ([ (left_sym, sort); (right_sym, sort) ], Logic.equal applied defined);
-      ]
-  | _ -> []

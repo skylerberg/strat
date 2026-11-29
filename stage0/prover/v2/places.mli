@@ -46,6 +46,22 @@ type block_outcome = {
 type pending_write
 
 val no_exits : exit_handlers
+
+val make_context :
+  ?lambda_costs:Charges.lambda_costs ->
+  ?is_ghost:bool ->
+  ?spec:spec_state ->
+  ?lambdas:Mir.body array ->
+  ?callbacks:(Locals.local * string * Mir.callback) list ->
+  ?charges:Charges.tracker ->
+  ?termination:Termination.t ->
+  ?exits:exit_handlers ->
+  Spec.runner ->
+  source:Env.source ->
+  substitution:Types.substitution ->
+  infos:Mir.local_info array ->
+  context
+
 val empty_pending_write : pending_write
 val combine_pending_writes : pending_write list -> pending_write
 val finalize_write : Vc.builder -> Store.t -> pending_write -> Store.t
@@ -67,8 +83,11 @@ val note_element_access :
   Store.access_region ->
   Store.t
 
-val read_root : Vc.builder -> context -> Store.t -> Mir.root -> Logic.term
+val find_operand_origin : Mir.operand -> Core.origin option
 val read_place : Vc.builder -> context -> Store.t -> Mir.place -> Logic.term
+val read_place_recording : Vc.builder -> context -> Store.t -> Mir.place -> Store.t * Logic.term
+val read_operand : Vc.builder -> context -> Store.t -> Mir.operand -> Logic.term
+val read_operand_recording : Vc.builder -> context -> Store.t -> Mir.operand -> Store.t * Logic.term
 
 val write_place_staged :
   Vc.builder -> context -> Store.t -> Mir.place -> Logic.term -> Store.t * pending_write
@@ -86,24 +105,19 @@ val write_yielded :
   Logic.term ->
   Store.t
 
-val read_operand : Vc.builder -> context -> Store.t -> Mir.operand -> Logic.term
-val find_operand_origin : Mir.operand -> Core.origin option
 val record_place_accesses : Vc.builder -> context -> Store.t -> Mir.place -> Store.t
-val record_operand_accesses : Vc.builder -> context -> Store.t -> Mir.operand -> Store.t
 
-val lower_rvalue :
+val expand_validity :
   Vc.builder ->
-  context ->
-  Store.t ->
-  Mir.rvalue ->
-  origin:Core.origin ->
-  result_type:Types.ty ->
-  Store.t * Logic.term
+  Spec.runner ->
+  includes_ranges:bool ->
+  deep:bool ->
+  Types.ty ->
+  Logic.term ->
+  Logic.term * Logic.term list
 
 val extract_field_prefix : Mir.projection list -> string list
-
-val collect_modified_parts :
-  context -> Store.t -> Mir.block list -> (Locals.local * string list) list
+val collect_modified_parts : context -> Store.t -> Mir.block list -> (Locals.local * string list) list
 
 val build_changed_parts :
   context -> Store.t -> (Locals.local * string list) list -> Loop_costs.changed_part list
@@ -114,10 +128,17 @@ val collect_preserved_invariants :
   (Locals.local * string list) list ->
   (Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list
 
+val assume_preserved_invariants :
+  Vc.builder ->
+  context ->
+  Store.t ->
+  (Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list ->
+  unit
+
 val assert_preserved_invariants :
   Vc.builder ->
   context ->
-  Catalog.Prover.location ->
+  Obligation.location ->
   Store.t ->
   (Locals.local * Types.ty * Catalog.Prover.value * Logic.term) list ->
   unit

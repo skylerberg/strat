@@ -306,7 +306,7 @@ let keeps_potential : Intrinsic.operation -> bool = function
       | Storage_as | Storage_model | Array_model | Storage_address )
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Run_test | Report_tests_to | Live_blocks
-      | Environment_entry | Coroutine_resume | Coroutine_suspend | Holds_invariant | Shared_key
+      | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key
       | System_is_os _ | System_is_architecture _ | Libc_number _ ) ->
       true
   | Buffer

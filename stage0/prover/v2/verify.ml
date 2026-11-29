@@ -1,21 +1,14 @@
 let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
   {
-    obligations =
-      List.concat_map (fun (outcome : Obligation.outcome) -> outcome.obligations) outcomes;
-    holes =
-      List.sort_uniq compare
-        (List.concat_map (fun (outcome : Obligation.outcome) -> outcome.holes) outcomes);
+    obligations = List.concat_map (fun (o : Obligation.outcome) -> o.obligations) outcomes;
+    holes = List.sort_uniq compare (List.concat_map (fun (o : Obligation.outcome) -> o.holes) outcomes);
     evaluated_constants =
       List.sort_uniq Path.compare
-        (List.concat_map (fun (outcome : Obligation.outcome) -> outcome.evaluated_constants) outcomes);
+        (List.concat_map (fun (o : Obligation.outcome) -> o.evaluated_constants) outcomes);
   }
 
-let outcome_of_generated (generated : Vc_gen.generated) : Obligation.outcome =
-  {
-    obligations = generated.obligations;
-    holes = generated.holes;
-    evaluated_constants = generated.evaluated_constants;
-  }
+let outcome_of_generated (g : Vc_gen.generated) : Obligation.outcome =
+  { obligations = g.obligations; holes = g.holes; evaluated_constants = g.evaluated_constants }
 
 let bind_parameters vc env symbols substitution (parameters : Mir.parameter list) =
   let store =
@@ -68,12 +61,11 @@ let is_capability_impl_method (lookups : Lookups.t) (path : Path.t) =
 let list_capability_conditions ~substitution capability (conditional_uses : Mir.conditional_use list)
     =
   List.concat_map
-    (fun (conditional : Mir.conditional_use) ->
+    (fun (c : Mir.conditional_use) ->
       if
         Types.may_use capability
-          (Types.substitute_capabilities substitution
-             (Types.make_capability_set [ conditional.capability ]))
-      then conditional.unless
+          (Types.substitute_capabilities substitution (Types.make_capability_set [ c.capability ]))
+      then c.unless
       else [])
     conditional_uses
 
@@ -82,16 +74,45 @@ let emit_assumed_eval vc (ev : Spec.evaluated) =
   Vc.emit_assumes vc ev.assumptions;
   Vc.emit_assume vc ev.term
 
+let verify_defaults vc (runner : Spec.runner) ~lambda_costs ~source ~substitution ~path ~find_type =
+  let env = runner.env in
+  Option.iter
+    (fun { Mir.form = defaults; _ } ->
+      List.iter
+        (fun ({ variant; name; value = { tree; _ } } : Mir.code Mir.default) ->
+          let default_path = Path.Default { owner = path; variant; name } in
+          let default_cycle = Cycles.check_constant env source default_path tree in
+          if default_cycle <> [] then Vc.emit_scope vc (fun b -> Vc.emit_block b default_cycle)
+          else
+            let expected_ty = find_type ~variant ~name in
+            Vc.emit_scope vc (fun inner ->
+                Lower.lower_body inner runner ~lambda_costs ~source ~substitution ~is_ghost:false
+                  ~lambdas:tree.lambdas ~termination:None
+                  ~exits:
+                    {
+                      Places.no_exits with
+                      on_return =
+                        (fun b ret_store ret_val ret_origin ->
+                          match (ret_val, expected_ty) with
+                          | Some term, Some ty ->
+                              ignore
+                                (Calls.assert_type_invariant b runner ret_store
+                                   ~location:(Env.locate env source ret_origin)
+                                   ~moment:Built_here ty term)
+                          | _ -> ());
+                    }
+                  Store.empty tree.body))
+        defaults)
+    (Mir.read_defaults env.lookups.mir path)
+
 let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
     (lookups : Lookups.t) (source : Env.source) ~path (contract : Mir.contract) (mir : Mir.t)
     (signature : Types.signature option) : Obligation.outcome * Types.condition list =
-  let is_specification_only =
-    match signature with Some s -> s.specification_only | None -> false
-  in
+  let is_specification_only = match signature with Some s -> s.specification_only | None -> false in
   let uses =
     match signature with
     | Some s -> s.uses
-    | None -> Types.make_capability_set [ Built_in Run_forever ]
+    | None -> Types.make_capability_set [ Built_in Panic; Built_in Run_forever ]
   in
   let base_available = Conditions.decide_available lookups ~current:path ~condition uses in
   let available =
@@ -125,8 +146,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
       ~inherits_precondition:
         (Option.is_some (Interface.Impls.find_implemented_method lookups.interface path))
   in
-  let symbols = Symbols.create () in
-  let lambda_costs = Charges.create_lambda_costs () in
+  let symbols = Symbols.create () and lambda_costs = Charges.create_lambda_costs () in
   let base_runner = Lower.make_runner env symbols in
   let cycle_vc =
     if condition <> [] || Option.is_some ruled_out then []
@@ -161,46 +181,19 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
     let active_decreases =
       if own.decreases <> [] then own.decreases
       else
-        match inherited with Some (trait_clauses, _) -> trait_clauses.decreases | None -> contract.decreases
+        match inherited with Some (t, _) -> t.decreases | None -> contract.decreases
     in
     let full_vc, runner =
       Vc.build (fun vc ->
           if (not only_conditional) && Option.is_none ruled_out then
-            Option.iter
-              (fun { Mir.form = defaults; _ } ->
-                List.iter
-                  (fun ({ variant; name; value = { tree; _ } } : Mir.code Mir.default) ->
-                    let default_path = Path.Default { owner = path; variant; name } in
-                    let default_cycle = Cycles.check_constant env source default_path tree in
-                    if default_cycle <> [] then Vc.emit_scope vc (fun b -> Vc.emit_block b default_cycle)
-                    else
-                      let param_ty =
-                        List.find_map
-                          (fun (p : Mir.parameter) ->
-                            if Env.read_parameter_name p = name then
-                              Some (Encoding.substitute_type env substitution p.type_)
-                            else None)
-                          contract.parameters
-                      in
-                      Vc.emit_scope vc (fun inner ->
-                          Lower.lower_body inner base_runner ~lambda_costs ~source ~substitution
-                            ~is_ghost:false ~lambdas:tree.lambdas ~termination:None
-                            ~exits:
-                              {
-                                Places.no_exits with
-                                on_return =
-                                  (fun b ret_store ret_val ret_origin ->
-                                    match (ret_val, param_ty) with
-                                    | Some term, Some ty ->
-                                        ignore
-                                          (Calls.assert_type_invariant b base_runner ret_store
-                                             ~location:(Env.locate env source ret_origin)
-                                             ~moment:Built_here ty term)
-                                    | _ -> ());
-                              }
-                            Store.empty tree.body))
-                  defaults)
-              (Mir.read_defaults lookups.mir path);
+            verify_defaults vc base_runner ~lambda_costs ~source ~substitution ~path
+              ~find_type:(fun ~variant:_ ~name ->
+                List.find_map
+                  (fun (p : Mir.parameter) ->
+                    if Env.read_parameter_name p = name then
+                      Some (Encoding.substitute_type env substitution p.type_)
+                    else None)
+                  contract.parameters);
           let entry_store = bind_parameters vc env symbols substitution contract.parameters in
           let term_entry_vc, termination, find_induction_premise, check_spec_call =
             Termination.create base_runner ~source ~substitution ~parameters:contract.parameters
@@ -214,20 +207,18 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                 let locals =
                   List.fold_left
                     (fun map (i, (p : Mir.parameter)) ->
-                      match List.nth_opt contract.parameters i with
-                      | Some ep -> (
-                          match Locals.find_opt (Locals.Core_local ep.local) entry_store.locals with
-                          | Some term -> Locals.add (Locals.Core_local p.local) term map
-                          | None -> map)
+                      match
+                        Option.bind (List.nth_opt contract.parameters i) (fun ep ->
+                            Locals.find_opt (Locals.Core_local ep.local) entry_store.locals)
+                      with
+                      | Some term -> Locals.add (Locals.Core_local p.local) term map
                       | None -> map)
-                    entry_store.locals
-                    (List.mapi (fun i p -> (i, p)) clauses.parameters)
+                    entry_store.locals (List.mapi (fun i p -> (i, p)) clauses.parameters)
                 in
-                let case_promises =
+                ( clause_sub,
+                  locals,
                   Cost_promises.list_promises env clauses.callee locals clauses.costs
-                    ~inherited:clauses.inherited ~counts_provider_potential
-                in
-                (clause_sub, locals, case_promises))
+                    ~inherited:clauses.inherited ~counts_provider_potential ))
               all_cases
           in
           let promises = List.concat_map (fun (_, _, ps) -> ps) raw_promise_cases in
@@ -238,16 +229,14 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
           let entry_store =
             if is_specification_only then entry_store
             else
-              let promise_sources =
-                List.map (fun (p : Cost_promises.promise) -> (p.counter, p.clause.holds_when)) promises
-              in
-              let loop_sources = Cost_promises.list_loop_counters env entry_store.locals mir.body in
-              Store.init_costs entry_store (promise_sources @ loop_sources)
+              Store.init_costs entry_store
+                (List.map (fun (p : Cost_promises.promise) -> (p.counter, p.clause.holds_when)) promises
+                @ Cost_promises.list_loop_counters env entry_store.locals mir.body)
           in
           let promise_cases =
             List.map (fun (sub, locals, ps) -> (sub, { entry_store with locals }, ps)) raw_promise_cases
           in
-          let eval_reqs (clauses : Contracts.clauses) clause_sub =
+          let eval_reqs clauses clause_sub =
             let ctx =
               {
                 (make_clause_context runner clauses ~substitution:clause_sub
@@ -266,13 +255,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
           | Some (trait_clauses, trait_sub), (first_own, _) :: _ when env.inherits_precondition ->
               let trait_reqs = eval_reqs trait_clauses trait_sub in
               Vc.emit_scope vc (fun inner ->
-                  List.iter
-                    (fun (_, (ev : Spec.evaluated)) ->
-                      Vc.emit_notes inner ev.notes;
-                      Vc.emit_assumes inner ev.assumptions)
-                    trait_reqs;
-                  Vc.emit_assume inner
-                    (Logic.conjunction (List.map (fun (_, (ev : Spec.evaluated)) -> ev.term) trait_reqs));
+                  List.iter (fun (_, ev) -> emit_assumed_eval inner ev) trait_reqs;
                   List.iter
                     (fun ((req : Mir.requirement), (ev : Spec.evaluated)) ->
                       Vc.emit_evaluated inner ev;
@@ -292,10 +275,8 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                   Vc.emit_notes vc ev.notes;
                   Vc.emit_assumes vc ev.assumptions;
                   Vc.emit_assert vc
-                    (Vc.make_check
-                       (Env.locate env source first_own.clause.origin)
-                       (Trait_precondition
-                          { clause = Env.quote trait_clauses.callee req.clause.origin })
+                    (Vc.make_check (Env.locate env source first_own.clause.origin)
+                       (Trait_precondition { clause = Env.quote trait_clauses.callee req.clause.origin })
                        ev.term))
                 trait_reqs
           | _ ->
@@ -309,8 +290,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
               let trait_reqs = eval_reqs trait_clauses trait_sub in
               let trait_ctx =
                 make_clause_context runner trait_clauses ~substitution:trait_sub
-                  ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store
-                  ~result:None ()
+                  ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store ~result:None ()
               and own_ctx =
                 make_clause_context runner own ~substitution ~entry_parameters:contract.parameters
                   ~entry_store ~exit_store:entry_store ~result:None ()
@@ -325,22 +305,15 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                   | trait_conditions ->
                       Vc.emit_scope vc (fun inner ->
                           List.iter (fun (_, ev) -> emit_assumed_eval inner ev) trait_reqs;
+                          List.iter (fun (r : Mir.requirement) -> emit_assumed_eval inner (Spec.eval trait_ctx r.clause)) trait_conditions;
                           List.iter
-                            (fun (req : Mir.requirement) ->
-                              emit_assumed_eval inner (Spec.eval trait_ctx req.clause))
-                            trait_conditions;
-                          List.iter
-                            (fun (req : Mir.requirement) ->
-                              let ev = Spec.eval own_ctx req.clause in
+                            (fun (r : Mir.requirement) ->
+                              let ev = Spec.eval own_ctx r.clause in
                               Vc.emit_evaluated inner ev;
                               Vc.emit_assert inner
-                                (Vc.make_check
-                                   (Env.locate env source req.clause.origin)
+                                (Vc.make_check (Env.locate env source r.clause.origin)
                                    (Impl_capability_condition
-                                      {
-                                        capability = conditional.capability;
-                                        clause = Env.quote source req.clause.origin;
-                                      })
+                                      { capability = conditional.capability; clause = Env.quote source r.clause.origin })
                                    ev.term))
                             conditional.unless))
                 own.conditional_uses
@@ -348,34 +321,28 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
           Option.iter
             (fun cap ->
               let assume_from (clauses : Contracts.clauses) clause_sub =
-                let conds =
-                  list_capability_conditions ~substitution:clause_sub cap clauses.conditional_uses
-                in
-                if conds = [] then false
-                else
-                  let ctx =
-                    {
-                      (make_clause_context runner clauses ~substitution:clause_sub
-                         ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store
-                         ~result:None ())
-                      with
-                      evaluating_requires = [ path ];
-                    }
-                  in
-                  List.iter (fun (req : Mir.requirement) -> emit_assumed_eval vc (Spec.eval ctx req.clause)) conds;
-                  true
+                match list_capability_conditions ~substitution:clause_sub cap clauses.conditional_uses with
+                | [] -> false
+                | conds ->
+                    let ctx =
+                      {
+                        (make_clause_context runner clauses ~substitution:clause_sub
+                           ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store ~result:None ())
+                        with
+                        evaluating_requires = [ path ];
+                      }
+                    in
+                    List.iter (fun (r : Mir.requirement) -> emit_assumed_eval vc (Spec.eval ctx r.clause)) conds;
+                    true
               in
               if not (assume_from own substitution) then
-                Option.iter
-                  (fun (trait_clauses, trait_sub) -> ignore (assume_from trait_clauses trait_sub))
-                  inherited)
+                Option.iter (fun (tc, ts) -> ignore (assume_from tc ts)) inherited)
             ruled_out;
           (let trait_decl =
              match (Interface.Impls.find_implemented_method lookups.interface path, path) with
              | Some { declaration; _ }, _ -> Some declaration
              | None, Method { owner; name }
-               when Option.is_some (Interface.Definition.find_trait_method lookups.interface owner ~name)
-               ->
+               when Option.is_some (Interface.Definition.find_trait_method lookups.interface owner ~name) ->
                  Some path
              | _ -> None
            in
@@ -421,14 +388,12 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                       Vc.emit_evaluated inner ev;
                       Vc.emit_assert inner
                         (Vc.make_check ~holds_when:ensured.holds_when
-                           ~cited:(clauses.callee.key, ensured.origin)
-                           location
+                           ~cited:(clauses.callee.key, ensured.origin) location
                            (Postcondition
                               {
                                 clause = Env.quote clauses.callee ensured.origin;
                                 promiser =
-                                  (if clauses.inherited then Some (Contracts.find_promiser clauses.callee)
-                                   else None);
+                                  (if clauses.inherited then Some (Contracts.find_promiser clauses.callee) else None);
                                 moment;
                               })
                            ev.term)))
@@ -470,9 +435,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
             Vc.emit_scope inner (fun b ->
                 Option.iter
                   (fun ty ->
-                    ignore
-                      (Calls.assert_type_invariant b runner y_store ~location ~moment:Part_lent ty
-                         value))
+                    ignore (Calls.assert_type_invariant b runner y_store ~location ~moment:Part_lent ty value))
                   lend_ty;
                 check_ensures b ~location ~moment:Where_lent ~result:(Some value)
                   ~predicate:(fun e -> mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end e))
@@ -487,8 +450,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                     Places.write_yielded b runner ~source ~substitution ~infos:mir.body.locals y_store
                       yielded final_term
                   in
-                  let popped, final_store = Store.pop_all_lends final_store in
-                  let _ = popped in
+                  let _, final_store = Store.pop_all_lends final_store in
                   check_mut_params b ~location final_store;
                   check_ensures b ~location ~moment:At_lend_end ~result:(Some value)
                     ~final_result:final_term ~predicate:Spec.holds_at_lend_end final_store);
@@ -510,8 +472,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
           Vc.emit_scope vc (fun body_vc ->
               Lower.lower_body body_vc runner ~lambda_costs ~source ~substitution
                 ~is_ghost:is_specification_only ~lambdas:mir.lambdas ~callbacks ~charges:cost_tracker
-                ~termination:(Some termination)
-                ~exits:{ Places.no_exits with on_return; on_yield }
+                ~termination:(Some termination) ~exits:{ Places.no_exits with on_return; on_yield }
                 entry_store mir.body);
           Vc.emit_block vc (Termination.check_body termination mir.body);
           runner)
@@ -713,30 +674,8 @@ let verify_type (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
                            (Logic.less_equal (Logic.int 0) ev.term)))
                     potential))
             (Mir.read_type_clauses lookups.mir path);
-          Option.iter
-            (fun { Mir.form = defaults; _ } ->
-              List.iter
-                (fun ({ variant; name; value = { tree; _ } } : Mir.code Mir.default) ->
-                  let field_ty = Encoding.find_field_type env ty variant name in
-                  Vc.emit_scope b (fun inner ->
-                      Lower.lower_body inner runner ~lambda_costs ~source
-                        ~substitution:Types.no_substitution ~is_ghost:false ~termination:None
-                        ~exits:
-                          {
-                            Places.no_exits with
-                            on_return =
-                              (fun rb ret_store ret_val ret_origin ->
-                                match (ret_val, field_ty) with
-                                | Some term, Some fty ->
-                                    ignore
-                                      (Calls.assert_type_invariant rb runner ret_store
-                                         ~location:(Env.locate env source ret_origin)
-                                         ~moment:Built_here fty term)
-                                | _ -> ());
-                          }
-                        Store.empty tree.body))
-                defaults)
-            (Mir.read_defaults lookups.mir path))
+          verify_defaults b runner ~lambda_costs ~source ~substitution:Types.no_substitution ~path
+            ~find_type:(fun ~variant ~name -> Encoding.find_field_type env ty variant name))
     in
     outcome_of_generated (Vc_gen.generate runner ~lambda_costs vc)
 
@@ -770,8 +709,9 @@ let verify_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
                 Vc.scope (Cycles.check_impl env source path)
                 @ List.concat_map
                     (fun (_, ((proof_source : Env.source), _)) ->
-                      let proof_env = { env with node = proof_source.key.path } in
-                      Vc.scope (Cycles.check_impl proof_env proof_source proof_source.key.path))
+                      Vc.scope
+                        (Cycles.check_impl { env with node = proof_source.key.path } proof_source
+                           proof_source.key.path))
                     explicit_proofs
               in
               let substitution =
@@ -849,9 +789,7 @@ let verify_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
                         let states_ev = Spec.eval ctx law.states in
                         Vc.emit_evaluated b states_ev;
                         Vc.emit_assert b
-                          (Vc.make_check
-                             ~cited:(trait_source.key, law.states.origin)
-                             Whole_definition
+                          (Vc.make_check ~cited:(trait_source.key, law.states.origin) Whole_definition
                              (Law_may_fail
                                 { trait = interface.implements; law = law.name; for_type = interface.for_type })
                              states_ev.term));

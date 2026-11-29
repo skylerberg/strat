@@ -6,6 +6,7 @@ type check = {
   goal : Logic.term;
   is_proven_by_evaluation : bool;
   is_bit_vector : bool;
+  isolated : Logic.term list option;
   cost_comparison : (Logic.term * Logic.term) option;
 }
 
@@ -51,7 +52,6 @@ val pure : Logic.term -> evaluated
 val make_evaluated :
   ?assumptions:Logic.term list -> ?checks:check list -> ?notes:note list -> Logic.term -> evaluated
 
-val of_evaluated : evaluated -> block
 val flatten_to_evaluated : block -> Logic.term -> evaluated
 
 val make_check :
@@ -59,6 +59,7 @@ val make_check :
   ?holds_when:Types.condition ->
   ?is_proven_by_evaluation:bool ->
   ?is_bit_vector:bool ->
+  ?isolated:Logic.term list ->
   ?cost_comparison:Logic.term * Logic.term ->
   Obligation.location ->
   Catalog.Prover.obligation ->
@@ -67,27 +68,12 @@ val make_check :
 
 val assume : Logic.term -> block
 val assume_all : Logic.term list -> block
-val guard : Logic.term -> block
 val assert_check : check -> block
 val assert_all : check list -> block
 val scope : block -> block
-val branch : arm list -> block
-val note : note -> block
-val notes : note list -> block
-val hole : Resolve.Names.key -> Obligation.location -> block
-val undecided : Types.condition -> block
-val withheld : Logic.symbol -> Path.t -> block
-
-val register_contract :
-  Callee.definition -> Contracts.contract -> Logic.symbol -> Logic.symbol -> block
-
-val register_laws : trait:Types.trait_reference -> for_type:Types.ty -> block
-val has_hole : block -> bool
-val has_unreachable : block -> bool
-val list_holes : block -> (Resolve.Names.key * Obligation.location) list
-val list_undecided : block -> Types.condition list
 val keep_only_bit_vector_checks : cited_key:Resolve.Names.key -> block -> block
 val collect_assumptions : block -> Logic.term list
+val has_hole : block -> bool
 
 type builder
 

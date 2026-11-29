@@ -21,8 +21,7 @@ let note_lambda_cost (table : lambda_costs) term ~captures ~assumes_recursive_co
   Tables.Term_table.replace table term { captures; assumes_recursive_costs; bounds }
 
 let find_lambda_cost (table : lambda_costs) term metric =
-  Option.bind (Tables.Term_table.find_opt table term) (fun record ->
-      List.assoc_opt metric record.bounds)
+  Option.bind (Tables.Term_table.find_opt table term) (fun r -> List.assoc_opt metric r.bounds)
 
 type tracker = {
   runner : Spec.runner;
@@ -47,7 +46,6 @@ type call_kind =
       is_recursive : bool;
       eval_clause : Contracts.clauses -> Mir.formula -> Logic.term;
     }
-  | Derived_equality of { result_type : Types.ty; result : Logic.term }
   | Without_contract
 
 let list_call_amounts tracker = List.rev tracker.call_amounts
@@ -110,29 +108,44 @@ let spend_potential_delta (store : Store.t) delta =
   if delta = Costs.zero then store
   else
     Store.spend store (fun (counter : Costs.counter) ->
-        match (counter.resource, counter.counting) with
-        | Metric Time, Units when counter.amortized -> delta
-        | Metric Time, Units -> Logic.at_least_zero delta
-        | _ -> Costs.zero)
+        if counter.amortized then delta else Costs.zero)
 
-let spend_operation tracker ~(after : Store.t) ?(note = fun _ _ -> ()) ~potential_change
+let make_potential_credit change =
+  let sums, constant = Logic.linearize change in
+  let credit part = Logic.Apply (Costs.credit_symbol, [ part ]) in
+  Logic.add
+    (Logic.combine_linear (List.map (fun (part, factor) -> (credit part, factor)) sums, Z.zero))
+    (if Z.equal constant Z.zero then Costs.zero else credit (Logic.Integer constant))
+
+let spend_operation vc tracker ~(after : Store.t) ?(note = fun _ _ -> ()) ~potential_change
     (charge_of : Costs.counter -> Costs.charge) =
+  let symbols = tracker.runner.symbols in
   let potential_change = Option.map Lazy.from_fun potential_change in
+  let find_change () =
+    match Option.map Lazy.force potential_change with
+    | change -> change
+    | exception Env.Unsupported _ -> None
+  in
   Store.spend after (fun (counter : Costs.counter) ->
       let charge = charge_of counter in
       let amount =
-        match (counter.resource, counter.counting, charge.counted, potential_change) with
-        | Metric Time, Units, Potential_change, Some change ->
-            let delta =
-              Costs.count_whole_potential ~blocked_holders:tracker.blocked_holders (Lazy.force change)
-            in
-            Logic.add charge.amount (if counter.amortized then delta else Logic.at_least_zero delta)
-        | Metric Time, Units, Potential_growth, Some change ->
-            let delta =
-              Costs.count_whole_potential ~blocked_holders:tracker.blocked_holders (Lazy.force change)
-            in
-            Logic.add charge.amount (Logic.at_least_zero delta)
-        | _ -> charge.amount
+        match (charge.counted, counter.amortized) with
+        | No_potential, false | (Potential_change | Potential_growth), true -> charge.amount
+        | No_potential, true -> (
+            match find_change () with
+            | Some delta ->
+                Logic.add charge.amount
+                  (Costs.count_whole_potential ~blocked_holders:tracker.blocked_holders delta)
+            | None -> declare_unknown_amount vc symbols counter)
+        | Potential_change, false -> (
+            match find_change () with
+            | Some delta -> Logic.subtract charge.amount (make_potential_credit delta)
+            | None -> declare_unknown_amount vc symbols counter)
+        | Potential_growth, false -> (
+            match find_change () with
+            | Some delta ->
+                Logic.subtract charge.amount (make_potential_credit (Logic.at_least_zero delta))
+            | None -> charge.amount)
       in
       note counter amount;
       amount)
@@ -168,27 +181,40 @@ let spend_declared_potential vc tracker (store : Store.t) ty term =
       (Costs.count_declared_potential ~blocked_holders:tracker.blocked_holders ~of_:ty pot)
 
 let spend_enclosing_change vc tracker ~before ~(after : Store.t) alternatives ~place_type ~read =
-  if after.costs.spent = [] then after
+  let parts =
+    List.filter
+      (fun (_, (p : Mir.place)) -> p.projections <> [] && match p.root with Local _ -> true | _ -> false)
+      alternatives
+  in
+  if parts = [] || not (List.exists (fun ((c : Costs.counter), _) -> c.amortized) after.costs.spent)
+  then after
   else
+    let measure at prefix =
+      let ty = place_type at prefix in
+      if Potentials.has_declared_potential tracker.runner.env ty then
+        eval_declared_potential vc tracker ty (read at prefix)
+      else Costs.zero
+    in
     let delta =
       List.fold_left
-        (fun acc (guard, place) ->
-          let ty = place_type after place in
-          if not (Potentials.has_declared_potential tracker.runner.env ty) then acc
-          else
-            let old_val = read before place and new_val = read after place in
-            if old_val = new_val then acc
-            else
-              let diff =
-                Logic.subtract
-                  (eval_declared_potential vc tracker ty new_val)
-                  (eval_declared_potential vc tracker ty old_val)
-              in
-              let counted =
-                Costs.count_declared_potential ~blocked_holders:tracker.blocked_holders ~of_:ty diff
-              in
-              Logic.add acc (Logic.ite guard counted Costs.zero))
-        Costs.zero alternatives
+        (fun acc (guard, (place : Mir.place)) ->
+          let place_delta =
+            snd
+              (List.fold_left
+                 (fun (prefix, total) (proj : Mir.projection) ->
+                   let base = { place with projections = prefix } in
+                   ( prefix @ [ proj ],
+                     match proj with
+                     | Field _ | Variant_field _ ->
+                         let diff = Logic.subtract (measure after base) (measure before base) in
+                         Logic.add total
+                           (Costs.count_declared_potential ~blocked_holders:tracker.blocked_holders
+                              ~of_:(place_type after base) diff)
+                     | Element _ | Range _ -> total ))
+                 ([], Costs.zero) place.projections)
+          in
+          Logic.add acc (Costs.make_conditional_amount guard place_delta))
+        Costs.zero parts
     in
     spend_potential_delta after delta
 
@@ -251,7 +277,7 @@ let spend_copy ?literal vc tracker (store : Store.t) ~(declared : Types.ty) term
           Logic.multiply (Sequences.make_length element (model_of term)) per)
         (Potentials.find_buffer env symbols ty)
     in
-    spend_operation tracker ~after:store
+    spend_operation vc tracker ~after:store
       ~potential_change:(Some (fun () -> Potentials.compute_potential env symbols declared term))
       (fun (counter : Costs.counter) ->
         let plain amount : Costs.charge = { amount; counted = No_potential } in
@@ -287,21 +313,18 @@ let spend_wait_for_tasks vc tracker (store : Store.t) =
         | Metric Time -> declare_unknown_amount vc tracker.runner.symbols counter
         | Metric (Allocations | Allocated_bytes) | Calls _ -> Costs.zero)
 
+let find_call_target tracker target =
+  List.find_map (fun (c, local) -> if c = target then Some local else None) tracker.call_targets
+
 let make_may_be_target tracker (store : Store.t) term ty target =
   if term = target then Logic.Boolean true
   else
-    match List.find_map (fun (c, local) -> if c = target then Some local else None) tracker.call_targets with
-    | Some local -> (
-        match Locals.find_opt (Locals.Core_local local) store.types with
-        | Some target_ty when Encoding.sort_of ty = Encoding.sort_of target_ty -> Logic.equal term target
-        | _ -> Logic.Boolean false)
-    | None -> Logic.Boolean false
+    match Option.bind (find_call_target tracker target) (fun l -> Locals.find_opt (Locals.Core_local l) store.types) with
+    | Some target_ty when Encoding.sort_of ty = Encoding.sort_of target_ty -> Logic.equal term target
+    | _ -> Logic.Boolean false
 
 let lambda_captures_target tracker lambda target =
-  match
-    ( Tables.Term_table.find_opt tracker.lambda_costs lambda,
-      List.find_map (fun (c, local) -> if c = target then Some local else None) tracker.call_targets )
-  with
+  match (Tables.Term_table.find_opt tracker.lambda_costs lambda, find_call_target tracker target) with
   | Some record, Some local -> List.mem local record.captures
   | _ -> false
 
@@ -309,7 +332,7 @@ let passes_recursive_lambda tracker (values : Store.passed_arg list) =
   List.exists
     (fun (arg : Store.passed_arg) ->
       match Tables.Term_table.find_opt tracker.lambda_costs arg.term with
-      | Some record -> record.assumes_recursive_costs
+      | Some r -> r.assumes_recursive_costs
       | None -> false)
     values
 
@@ -318,7 +341,7 @@ let rec list_providers = function
   | block :: outer ->
       List.map
         (fun provider -> (provider, outer))
-        (List.concat_map (fun (provided : Mir.provided) -> provided.provides) block)
+        (List.concat_map (fun (p : Mir.provided) -> p.provides) block)
       @ list_providers outer
 
 let compute_capability_amount vc (env : Env.t) (store : Store.t) ~symbols ~uses capability counter
@@ -326,16 +349,13 @@ let compute_capability_amount vc (env : Env.t) (store : Store.t) ~symbols ~uses 
   let rec reach enclosing cap_set =
     let providers = list_providers enclosing in
     let find_provider used =
-      List.find_opt
-        (fun ((provider : Core.provided), _) -> Path.equal provider.capability used)
-        providers
+      List.find_opt (fun ((p : Core.provided), _) -> Path.equal p.capability used) providers
     in
-    let reach_through ((provider : Core.provided), outer) =
-      match Interface.Definition.find_impl_interface env.lookups.interface provider.impl with
+    let reach_through ((p : Core.provided), outer) =
+      match Interface.Definition.find_impl_interface env.lookups.interface p.impl with
       | Some impl ->
-          if reach outer (Types.substitute_capabilities provider.arguments impl.impl_uses) = 0 then 0
-          else 2
-      | None -> Env.raise_bug "the provided `%s` has no interface" (Path.show provider.impl)
+          if reach outer (Types.substitute_capabilities p.arguments impl.impl_uses) = 0 then 0 else 2
+      | None -> Env.raise_bug "the provided `%s` has no interface" (Path.show p.impl)
     in
     List.fold_left
       (fun acc used ->
@@ -348,7 +368,7 @@ let compute_capability_amount vc (env : Env.t) (store : Store.t) ~symbols ~uses 
               | None -> if Path.equal path capability then 1 else 0)
           | Capability_parameter _ | Capability_projection _ | Capability_variable _ ->
               List.fold_left
-                (fun best provider -> max best (reach_through provider))
+                (fun best p -> max best (reach_through p))
                 (if Option.is_some (find_provider capability) then 0 else 1)
                 providers
           | Capability_error _ | Capability_unless _ | Capability_unless_values _ -> 0))
@@ -414,16 +434,21 @@ let compute_callee_amount vc ?method_cost ?capability_method ?(is_recursive = fa
           || (counts_provider_potential && match cost.bound with Order_of _ -> true | _ -> false)
         in
         let raw = match cost.bound with Order_of f | At_most f | Exactly f -> eval_clause cs f in
+        let is_converted = counts_pot <> counter.amortized in
         let amount =
           match (cost.bound, counter.counting) with
-          | _, Units ->
-              if is_rec_call then Costs.zero
-              else if counts_pot <> counter.amortized then Costs.bound raw
-              else if exact_target then Costs.units raw
-              else declare_bounded_amount vc symbols (Costs.units raw)
-          | (At_most _ | Order_of _), At_most | Exactly _, (At_most | Exactly) ->
+          | Order_of _, Units ->
+              if is_rec_call then
+                let hyp = Logic.at_least_zero (Costs.bound raw) in
+                if counter.resource = Metric Time then Logic.add hyp (Logic.int 1) else hyp
+              else
+                let u = Costs.units (if is_converted then raw else Costs.reduce_constants raw) in
+                if exact_target then u else declare_bounded_amount vc symbols u
+          | (At_most _ | Exactly _), Units -> Logic.at_least_zero raw
+          | At_most _, (At_most | Exactly) -> declare_bounded_amount vc symbols raw
+          | Exactly _, (At_most | Exactly) ->
               if exact_target then raw else declare_bounded_amount vc symbols raw
-          | (At_most _ | Order_of _), Exactly -> declare_bounded_amount vc symbols raw
+          | Order_of _, (At_most | Exactly) -> unknown ()
         in
         { amount; counted = (if counts_pot then Potential_change else No_potential) }
       in
@@ -481,49 +506,42 @@ let spend_call vc tracker (store : Store.t) (callee : Callee.t) (values : Store.
   if store.costs.spent = [] then store
   else
     let env = tracker.runner.env and symbols = tracker.runner.symbols in
+    let method_cost_of (def : Callee.definition) =
+      if Method_costs.has_method_cost env def then
+        Some (fun metric -> Method_costs.compute_method_cost metric callee)
+      else None
+    in
     match kind with
     | Without_contract ->
-        spend_operation tracker ~after:store ~potential_change:None
-          (compute_callee_amount vc tracker store ~uses:callee.uses ~values)
-    | Derived_equality { result_type; result } ->
-        spend_operation tracker ~after:store
-          ~potential_change:
-            (Some
-               (fun () ->
-                 Potentials.compute_call_potential_change env symbols (to_pot_args values) ~changed:[]
-                   ~result_type ~result))
-          (fun counter ->
-            match (counter.resource, counter.counting) with
-            | Metric Time, Units ->
-                {
-                  amount = Logic.add (Method_costs.compute_method_cost Time callee) (Logic.int 1);
-                  counted = Potential_growth;
-                }
-            | Metric (Allocations | Allocated_bytes), _ | Calls _, _ ->
-                Costs.make_counted_charge counter Costs.zero
-            | Metric Time, (At_most | Exactly) ->
-                Costs.make_counted_charge counter (declare_unknown_amount vc symbols counter))
+        let method_cost, capability_method =
+          match callee.target with
+          | Definition def -> (method_cost_of def, def.capability_method)
+          | Function_value | Intrinsic _ -> (None, None)
+        in
+        spend_operation vc tracker ~after:store ~potential_change:None
+          (compute_callee_amount vc ?method_cost ?capability_method tracker store ~uses:callee.uses
+             ~values)
     | Contract_call
         { source; origin; definition; contract; changed; result; result_type; final; is_recursive; eval_clause }
       ->
         let clauses = Contracts.list_clause_sets contract in
         let counts_provider_potential = Option.is_some definition.capability_method in
-        let method_cost =
-          if Method_costs.has_method_cost env definition then
-            Some (fun metric -> Method_costs.compute_method_cost metric callee)
-          else None
-        in
         let potential_change () =
           let args_change =
             Potentials.compute_arguments_potential_change env symbols (to_pot_args values) ~changed
           in
-          let result_pot = Potentials.compute_potential env symbols result_type result in
-          let final_pot =
-            Option.fold ~none:Costs.zero ~some:(Potentials.compute_potential env symbols result_type) final
+          let output_pot =
+            match (contract.result_kind, final) with
+            | `Lends, Some f ->
+                Logic.subtract
+                  (Potentials.compute_potential env symbols result_type result)
+                  (Potentials.compute_potential env symbols result_type f)
+            | `Lends, None -> Costs.zero
+            | `Returns, _ -> Potentials.compute_potential env symbols result_type result
           in
-          Logic.add args_change (Logic.subtract result_pot final_pot)
+          Logic.add args_change output_pot
         in
-        spend_operation tracker ~after:store
+        spend_operation vc tracker ~after:store
           ~note:(fun counter amount ->
             let has_clause predicate =
               match counter.resource with
@@ -552,16 +570,16 @@ let spend_call vc tracker (store : Store.t) (callee : Callee.t) (values : Store.
               }
               :: tracker.call_amounts)
           ~potential_change:(Some potential_change)
-          (compute_callee_amount vc ?method_cost ?capability_method:definition.capability_method
-             ~is_recursive ~clauses ~eval_clause ~counts_provider_potential tracker store
-             ~uses:callee.uses ~values)
+          (compute_callee_amount vc ?method_cost:(method_cost_of definition)
+             ?capability_method:definition.capability_method ~is_recursive ~clauses ~eval_clause
+             ~counts_provider_potential tracker store ~uses:callee.uses ~values)
 
 let spend_indirect_call vc tracker (after : Store.t) ~location (function_type : Types.function_type)
     callee_term (values : Store.passed_arg list) ~changed ~result_type ~result =
   if after.costs.spent = [] then after
   else
     let env = tracker.runner.env and symbols = tracker.runner.symbols in
-    spend_operation tracker ~after
+    spend_operation vc tracker ~after
       ~potential_change:
         (Some
            (fun () ->
@@ -620,7 +638,7 @@ let spend_intrinsic vc tracker (store : Store.t) operation (values : Store.passe
   if store.costs.spent = [] then store
   else
     let env = tracker.runner.env and symbols = tracker.runner.symbols in
-    spend_operation tracker ~after:store
+    spend_operation vc tracker ~after:store
       ~potential_change:
         (Some
            (fun () ->

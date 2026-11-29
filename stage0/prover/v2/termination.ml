@@ -169,8 +169,6 @@ let check_size_change termination location ~origin ~callee =
   else []
 
 let is_rejected_at_its_call (env : Env.t) (call : Mir.Size_change.call) =
-  Path.is_derived_method call.callee
-  ||
   match env.lookups.mir.find_form_origin call.callee with
   | Some (Inherited _, _) -> true
   | Some (Written _, _) | None -> false
@@ -204,7 +202,6 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
     | Callee.Definition definition when Env.is_in_recursion_group env definition.path -> (
         let impl_rejection =
           if not env.terminates then None
-          else if Path.is_derived_method definition.path then Some Catalog.Prover.Derives
           else
             match env.lookups.mir.find_form_origin definition.path with
             | Some (Inherited _, _) -> Some Catalog.Prover.Inherits
@@ -236,7 +233,9 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
                       (ev, Encoding.make_rank_term ty ev.term))
                     callee_clauses.decreases
                 in
-                let prep_vc = List.concat_map (fun (ev, _) -> Vc.of_evaluated ev) evals in
+                let prep_vc =
+                  Vc.build_block (fun b -> List.iter (fun (ev, _) -> Vc.emit_evaluated b ev) evals)
+                in
                 let after_terms = List.map snd evals in
                 let before, after = pair_measures before_terms after_terms in
                 let goal = Logic.decreases_lexicographically before after in
@@ -295,7 +294,9 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
                 (fun (req : Mir.requirement) -> (req, Spec.eval spec_ctx req.clause))
                 conditional.unless
             in
-            let cond_vc = List.concat_map (fun (_, ev) -> Vc.of_evaluated ev) evals in
+            let cond_vc =
+              Vc.build_block (fun b -> List.iter (fun (_, ev) -> Vc.emit_evaluated b ev) evals)
+            in
             let term =
               Logic.conjunction (List.map (fun (_, (ev : Spec.evaluated)) -> ev.term) evals)
             in
@@ -314,7 +315,7 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
       (fun (vc, kept) (formula : Mir.formula) ->
         match Conditions.decide env ~substitution formula.holds_when with
         | Always | In_run _ -> (vc, formula :: kept)
-        | Elsewhere (Some undecided) -> (vc @ Vc.undecided undecided, kept)
+        | Elsewhere (Some undecided) -> (vc @ [ Vc.Note (Undecided undecided) ], kept)
         | Elsewhere None -> (vc, kept))
       ([], []) decreases
   in
@@ -332,7 +333,7 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
               (ev, ranked, Env.quote source formula.origin))
             formulas
         in
-        let vc = List.concat_map (fun (ev, _, _) -> Vc.of_evaluated ev) evals in
+        let vc = Vc.build_block (fun b -> List.iter (fun (ev, _, _) -> Vc.emit_evaluated b ev) evals) in
         let terms = List.map (fun (_, ranked, _) -> ranked) evals in
         let quotes = List.map (fun (_, _, quote) -> quote) evals in
         (vc, Some (terms, quotes))

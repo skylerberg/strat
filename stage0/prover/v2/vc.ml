@@ -6,6 +6,7 @@ type check = {
   goal : Logic.term;
   is_proven_by_evaluation : bool;
   is_bit_vector : bool;
+  isolated : Logic.term list option;
   cost_comparison : (Logic.term * Logic.term) option;
 }
 
@@ -50,7 +51,7 @@ let pure term = { term; assumptions = []; checks = []; notes = [] }
 let make_evaluated ?(assumptions = []) ?(checks = []) ?(notes = []) term = { term; assumptions; checks; notes }
 
 let make_check ?cited ?(holds_when = []) ?(is_proven_by_evaluation = false) ?(is_bit_vector = false)
-    ?cost_comparison location obligation goal =
+    ?isolated ?cost_comparison location obligation goal =
   {
     obligation;
     location;
@@ -59,6 +60,7 @@ let make_check ?cited ?(holds_when = []) ?(is_proven_by_evaluation = false) ?(is
     goal;
     is_proven_by_evaluation;
     is_bit_vector;
+    isolated;
     cost_comparison;
   }
 
@@ -67,22 +69,9 @@ let assume = function Logic.Boolean true -> [] | fact -> [ Assume fact ]
 let assume_all facts =
   List.filter_map (function Logic.Boolean true -> None | fact -> Some (Assume fact)) facts
 
-let guard = function Logic.Boolean true -> [] | condition -> [ Guard condition ]
 let assert_check check = [ Assert check ]
 let assert_all checks = List.map (fun check -> Assert check) checks
-let note item = [ Note item ]
-let notes items = List.map (fun item -> Note item) items
-let of_evaluated (ev : evaluated) = notes ev.notes @ assert_all ev.checks @ assume_all ev.assumptions
 let scope = function [] -> [] | body -> [ Scope body ]
-let branch = function [] -> [] | arms -> [ Branch arms ]
-let hole key location = [ Note (Hole (key, location)) ]
-let undecided condition = if condition = [] then [] else [ Note (Undecided condition) ]
-let withheld symbol callee = [ Note (Withheld (symbol, callee)) ]
-
-let register_contract definition contract function_symbol can_call_symbol =
-  [ Note (Register_contract { definition; contract; function_symbol; can_call_symbol }) ]
-
-let register_laws ~trait ~for_type = [ Note (Register_laws { trait; for_type }) ]
 
 let rec has_hole (block : block) =
   List.exists
@@ -92,44 +81,6 @@ let rec has_hole (block : block) =
       | Branch arms -> List.exists (fun (arm : arm) -> has_hole arm.body) arms
       | Assume _ | Guard _ | Assert _ | Note _ -> false)
     block
-
-let rec has_unreachable (block : block) =
-  List.exists
-    (function
-      | Assume (Logic.Boolean false) -> true
-      | Scope inner -> has_unreachable inner
-      | Branch arms -> List.exists (fun (arm : arm) -> has_unreachable arm.body) arms
-      | Assume _ | Guard _ | Assert _ | Note _ -> false)
-    block
-
-let list_holes (block : block) =
-  let rec collect acc = function
-    | [] -> acc
-    | Note (Hole (key, location)) :: rest ->
-        let hole = (key, location) in
-        let acc = if List.mem hole acc then acc else hole :: acc in
-        collect acc rest
-    | Scope inner :: rest -> collect (collect acc inner) rest
-    | Branch arms :: rest ->
-        let acc = List.fold_left (fun acc (arm : arm) -> collect acc arm.body) acc arms in
-        collect acc rest
-    | (Assume _ | Guard _ | Assert _ | Note _) :: rest -> collect acc rest
-  in
-  List.rev (collect [] block)
-
-let list_undecided (block : block) =
-  let rec collect acc = function
-    | [] -> acc
-    | Note (Undecided condition) :: rest ->
-        let acc = if List.mem condition acc then acc else condition :: acc in
-        collect acc rest
-    | Scope inner :: rest -> collect (collect acc inner) rest
-    | Branch arms :: rest ->
-        let acc = List.fold_left (fun acc (arm : arm) -> collect acc arm.body) acc arms in
-        collect acc rest
-    | (Assume _ | Guard _ | Assert _ | Note _) :: rest -> collect acc rest
-  in
-  List.rev (collect [] block)
 
 let rec keep_only_bit_vector_checks ~cited_key (block : block) : block =
   List.concat_map
@@ -144,12 +95,12 @@ let rec keep_only_bit_vector_checks ~cited_key (block : block) : block =
           [ Assert { check with cited; location = Whole_definition } ]
       | Assert _ -> []
       | Scope inner -> scope (keep_only_bit_vector_checks ~cited_key inner)
-      | Branch arms ->
-          branch
-            (List.map
-               (fun (arm : arm) ->
-                 { arm with body = keep_only_bit_vector_checks ~cited_key arm.body })
-               arms)
+      | Branch arms -> (
+          match
+            List.map (fun (arm : arm) -> { arm with body = keep_only_bit_vector_checks ~cited_key arm.body }) arms
+          with
+          | [] -> []
+          | mapped -> [ Branch mapped ])
       | (Assume _ | Guard _ | Note _) as stmt -> [ stmt ])
     block
 
@@ -157,7 +108,7 @@ let rec collect_assumptions (block : block) =
   List.concat_map
     (function
       | Assume fact | Guard fact -> [ fact ]
-      | Assert check when check.goal <> Logic.Boolean false -> [ check.goal ]
+      | Assert check when Option.is_none check.isolated && check.goal <> Logic.Boolean false -> [ check.goal ]
       | Assert _ | Scope _ | Note _ -> []
       | Branch arms ->
           List.concat_map
@@ -167,7 +118,7 @@ let rec collect_assumptions (block : block) =
     block
 
 let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
-  let qualify_local local_path fact =
+  let qualify local_path fact =
     match local_path with
     | [] -> fact
     | conditions -> Logic.( ==> ) (Logic.conjunction (List.rev conditions)) fact
@@ -177,19 +128,20 @@ let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
       | [] -> (List.rev exported, List.rev checks, List.rev collected_notes)
       | Note item :: rest ->
           step path local_path facts exported checks (item :: collected_notes) rest
-      | Assume (Logic.Boolean true) :: rest ->
+      | Assume (Logic.Boolean true) :: rest | Guard (Logic.Boolean true) :: rest ->
           step path local_path facts exported checks collected_notes rest
       | Assume fact :: rest ->
-          step path local_path (fact :: facts)
-            (qualify_local local_path fact :: exported)
-            checks collected_notes rest
-      | Guard (Logic.Boolean true) :: rest ->
-          step path local_path facts exported checks collected_notes rest
+          step path local_path (fact :: facts) (qualify local_path fact :: exported) checks
+            collected_notes rest
       | Guard cond :: rest ->
           step (cond :: path) (cond :: local_path) facts exported checks collected_notes rest
       | Assert check :: rest ->
-          let premise = Logic.conjunction (List.rev path @ List.rev facts) in
-          let closed = { check with goal = Logic.( ==> ) premise check.goal } in
+          let closed =
+            if Option.is_some check.isolated then check
+            else
+              let premise = Logic.conjunction (List.rev path @ List.rev facts) in
+              { check with goal = Logic.( ==> ) premise check.goal }
+          in
           step path local_path facts exported (closed :: checks) collected_notes rest
       | Scope inner :: rest ->
           let _, inner_checks, inner_notes = walk ~path ~facts inner in
@@ -206,7 +158,7 @@ let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
                   walk ~path:(guard :: path) ~facts:incoming_facts body
                 in
                 let guarded = List.map (fun fact -> Logic.( ==> ) guard fact) arm_assumes in
-                let exported_guarded = List.map (qualify_local local_path) guarded in
+                let exported_guarded = List.map (qualify local_path) guarded in
                 ( List.rev_append guarded facts,
                   List.rev_append exported_guarded exported,
                   List.rev_append arm_checks checks,
@@ -230,17 +182,9 @@ let build fn =
 let build_block fn = fst (build fn)
 let emit_stmt builder stmt = builder := stmt :: !builder
 let emit_block builder block = List.iter (emit_stmt builder) block
-
-let emit_assume builder = function
-  | Logic.Boolean true -> ()
-  | fact -> emit_stmt builder (Assume fact)
-
+let emit_assume builder = function Logic.Boolean true -> () | fact -> emit_stmt builder (Assume fact)
 let emit_assumes builder facts = List.iter (emit_assume builder) facts
-
-let emit_guard builder = function
-  | Logic.Boolean true -> ()
-  | cond -> emit_stmt builder (Guard cond)
-
+let emit_guard builder = function Logic.Boolean true -> () | cond -> emit_stmt builder (Guard cond)
 let emit_assert builder check = emit_stmt builder (Assert check)
 let emit_asserts builder checks = List.iter (emit_assert builder) checks
 let emit_note builder item = emit_stmt builder (Note item)

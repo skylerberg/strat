@@ -80,7 +80,6 @@ type call_kind =
       is_recursive : bool;
       eval_clause : Contracts.clauses -> Mir.formula -> Logic.term;
     }
-  | Derived_equality of { result_type : Types.ty; result : Logic.term }
   | Without_contract
 
 val spend_call :

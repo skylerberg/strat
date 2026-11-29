@@ -130,10 +130,11 @@ let find_method_cost_bound (env : Env.t) (symbols : Symbols.t) ~eval_formula ~ev
                 in
                 match (stated_bound, impl) with
                 | Some bound, _ -> Some bound
-                | None, Impl { is_derived = true; _ }
-                  when signature.receiver = None && signature.parameters = []
-                       && not has_own_generics ->
-                    eval_body_cost metric path ~substitution ~self_type
+                | None, Impl { trait = { path = trait; _ }; _ }
+                  when (not has_own_generics)
+                       && (Well_known.is Equal trait || Well_known.is Hash trait
+                         || Well_known.is Ordered trait || Well_known.is Default trait) ->
+                    eval_body_cost metric path signature ~substitution ~self_type
                 | None, _ -> None)
             | None -> None)
         | None -> None)

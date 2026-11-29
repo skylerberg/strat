@@ -507,7 +507,6 @@ let eval_runtime_intrinsic (env : Env.t) (symbols : Symbols.t) ~source:_ ~origin
   match operation with
   | System_is_os _ | System_is_architecture _ -> pure (Logic.Symbol (Logic.Symbol.System operation))
   | Libc_number number -> pure (Logic.Symbol (Logic.Symbol.Libc_number number))
-  | Holds_invariant -> pure (Logic.Boolean true)
   | _ ->
       let sym = Symbols.fresh symbols "runtime" (Encoding.sort_of result_type) in
       let term = Logic.Symbol sym in

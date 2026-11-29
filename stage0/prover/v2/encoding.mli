@@ -1,7 +1,6 @@
 val find_bounds : Types.ty -> (Z.t * Z.t) option
 val find_float_format : Types.ty -> (int * int) option
 val make_constructor_symbol : Types.ty -> string option -> Logic.symbol
-val is_standard_equal : Path.t -> bool
 val make_sequence_type : Types.ty -> Types.ty
 val find_type_interface : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
 
@@ -24,7 +23,7 @@ val sort_of : Types.ty -> Logic.sort
 val list_constructors :
   Env.t -> Types.ty -> (Logic.symbol * (Logic.symbol * Logic.sort) list) list option
 
-val is_equality_identity : Env.t -> ?seen:Types.ty list -> Types.ty -> bool
+val is_equality_identity : Types.ty -> bool
 val make_in_range : Types.ty -> Logic.term -> Logic.term
 
 val make_in_values :

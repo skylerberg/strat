@@ -52,82 +52,49 @@ let list_integer_instances (lookups : Lookups.t) (path : Path.t) =
     (self @ generics)
   |> List.filter (fun (shown, _) -> shown <> [])
 
-let find_derived_default_type = function
-  | Path.Method
-      {
-        owner = Impl { for_type; trait = { path = trait; _ }; is_derived = true; _ };
-        name = "default";
-      }
-    when Well_known.is Default trait ->
-      Some for_type
-  | _ -> None
-
-let map_derived_default_obligations (outcome : Obligation.outcome) : Obligation.outcome =
-  {
-    outcome with
-    obligations =
-      List.map
-        (fun (obligation : Obligation.t) ->
-          match Catalog.Prover_description.find_code obligation.obligation with
-          | Invariant -> { obligation with obligation = Derived_default_invariant }
-          | _ -> obligation)
-        outcome.obligations;
-  }
-
 let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
   try
-    match find_derived_default_type key.path with
-    | Some type_ -> (
-        match Mir.read_type_clauses lookups.mir type_ with
-        | Some { form = { invariants = _ :: _; _ }; _ }
-          when Option.is_some (Mir.read_code lookups.mir key.path) ->
-            let source = Env.read_source_at_key lookups key in
-            Obligations
-              (map_derived_default_obligations (Verify.verify_function lookups source ~path:key.path))
-        | _ -> Not_proven_here)
-    | None when Path.is_derived_impl key.path || Path.is_derived_method key.path -> Not_proven_here
-    | None -> (
-        let interface = lookups.interface.read_interface key
-        and source = Env.read_source_at_key lookups key in
-        match interface with
-        | (Function_interface _ | Test_interface _)
-          when Mir.find_code (lookups.mir.read_body_part key) = None ->
-            Not_proven_here
-        | Trait_interface _ | Law_proof_interface _ | Error_interface _ -> Not_proven_here
-        | Impl_interface _ -> (
-            match Verify.verify_impl lookups source ~path:key.path with
-            | Some outcome -> Obligations outcome
-            | None -> Not_proven_here)
-        | Theorem_interface _ -> Obligations (Verify.verify_function lookups source ~path:key.path)
-        | Function_interface _ | Test_interface _ -> (
-            let prove_with substitution =
-              Verify.verify_function ~substitution lookups source ~path:key.path
+    let interface = lookups.interface.read_interface key
+    and source = Env.read_source_at_key lookups key in
+    match interface with
+    | (Function_interface _ | Test_interface _)
+      when Mir.find_code (lookups.mir.read_body_part key) = None ->
+        Not_proven_here
+    | Trait_interface _ | Law_proof_interface _ | Error_interface _ -> Not_proven_here
+    | Impl_interface _ -> (
+        match Verify.verify_impl lookups source ~path:key.path with
+        | Some outcome -> Obligations outcome
+        | None -> Not_proven_here)
+    | Theorem_interface _ -> Obligations (Verify.verify_function lookups source ~path:key.path)
+    | Function_interface _ | Test_interface _ -> (
+        let prove_with substitution =
+          Verify.verify_function ~substitution lookups source ~path:key.path
+        in
+        match list_integer_instances lookups key.path with
+        | [] -> Obligations (prove_with Types.no_substitution)
+        | instances ->
+            let outcomes =
+              List.map
+                (fun (builtins, substitution) ->
+                  let outcome = prove_with substitution in
+                  {
+                    outcome with
+                    Obligation.obligations =
+                      List.map
+                        (fun (obligation : Obligation.t) ->
+                          { obligation with instance = { obligation.instance with builtins } })
+                        outcome.obligations;
+                  })
+                instances
             in
-            match list_integer_instances lookups key.path with
-            | [] -> Obligations (prove_with Types.no_substitution)
-            | instances ->
-                let outcomes =
-                  List.map
-                    (fun (builtins, substitution) ->
-                      let outcome = prove_with substitution in
-                      {
-                        outcome with
-                        Obligation.obligations =
-                          List.map
-                            (fun (obligation : Obligation.t) ->
-                              { obligation with instance = { obligation.instance with builtins } })
-                            outcome.obligations;
-                      })
-                    instances
-                in
-                Obligations (Verify.merge_outcomes outcomes))
-        | Constant_interface _ -> Obligations (Verify.verify_constant lookups source ~path:key.path)
-        | Type_interface _ ->
-            let has_clauses =
-              match Mir.read_type_clauses lookups.mir key.path with
-              | Some { form = { invariants = _ :: _; _ }; _ }
-              | Some { form = { potential = Some _; _ }; _ } ->
-                  true
+            Obligations (Verify.merge_outcomes outcomes))
+    | Constant_interface _ -> Obligations (Verify.verify_constant lookups source ~path:key.path)
+    | Type_interface _ ->
+        let has_clauses =
+          match Mir.read_type_clauses lookups.mir key.path with
+          | Some { form = { invariants = _ :: _; _ }; _ }
+          | Some { form = { potential = Some _; _ }; _ } ->
+              true
               | Some _ | None -> false
             in
             let has_defaults =
@@ -137,7 +104,7 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
             in
             if has_clauses || has_defaults then
               Obligations (Verify.verify_type lookups source ~path:key.path)
-            else Not_proven_here)
+            else Not_proven_here
   with Env.Unsupported { location; construct; foreign_definition } ->
     Unsupported { location; construct; foreign = foreign_definition }
 

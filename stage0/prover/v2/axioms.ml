@@ -185,7 +185,6 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list =
       let axioms =
         match symbol with
         | Logic.Symbol.Valid ty -> Validity_theory.axioms_for_valid env ~eval_formula ty
-        | Equal ty -> Validity_theory.axioms_for_derived_equality env symbols ty
         | Rank ty ->
             let _deps, rank_axioms =
               Arithmetic_theory.axioms_for_rank env ~declare:(Symbols.declare symbols) ty

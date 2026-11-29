@@ -63,8 +63,9 @@ let expand_opaque (operation : Intrinsic.scalar) ~width ~is_signed arguments =
       Some (of_bits (Logic.Operation (op, [ to_bits width left; to_bits width right ])))
   | Convert, [ value ] -> Some (of_bits (to_bits width value))
   | Rotate_left, [ left; right ] ->
-      let left_bv = to_bits width left and right_bv = to_bits width right in
-      let complement = Logic.Operation (Bvsub, [ Logic.Bits (width, Z.of_int width); right_bv ]) in
+      let left_bv = to_bits width left in
+      let right_bv = to_bits width (Logic.Operation (Mod, [ right; Logic.int width ])) in
+      let complement = Logic.Operation (Bvsub, [ to_bits width (Logic.int width); right_bv ]) in
       Some
         (of_bits
            (Logic.Operation
@@ -74,8 +75,9 @@ let expand_opaque (operation : Intrinsic.scalar) ~width ~is_signed arguments =
                   Logic.Operation (Bvlshr, [ left_bv; complement ]);
                 ] )))
   | Rotate_right, [ left; right ] ->
-      let left_bv = to_bits width left and right_bv = to_bits width right in
-      let complement = Logic.Operation (Bvsub, [ Logic.Bits (width, Z.of_int width); right_bv ]) in
+      let left_bv = to_bits width left in
+      let right_bv = to_bits width (Logic.Operation (Mod, [ right; Logic.int width ])) in
+      let complement = Logic.Operation (Bvsub, [ to_bits width (Logic.int width); right_bv ]) in
       Some
         (of_bits
            (Logic.Operation
@@ -114,14 +116,13 @@ let is_expanded_symbol = function
   | _ -> false
 
 let expand_query (query : Logic.query) : Logic.query =
-  let stripped = Logic.remove_quantified_facts query in
   {
     declarations =
       List.filter
         (function
           | Logic.Function (symbol, _, _) -> not (is_expanded_symbol symbol)
           | Constant _ | Definition _ | Datatype _ -> true)
-        stripped.declarations;
-    facts = List.map expand_term stripped.facts;
-    goal = expand_term stripped.goal;
+        query.declarations;
+    facts = List.map expand_term query.facts;
+    goal = expand_term query.goal;
   }

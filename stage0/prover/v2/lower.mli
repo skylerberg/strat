@@ -26,6 +26,7 @@ val eval_body_cost :
   Spec.runner ->
   Language.Metric.t ->
   Path.t ->
+  Types.signature ->
   substitution:Types.substitution ->
   self_type:Types.ty ->
   Logic.term option
