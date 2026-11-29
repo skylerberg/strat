@@ -129,9 +129,16 @@ let check_method_names (lookups : Lookups.t) (declaration : Resolve.Names.declar
   with
   | Types.Named { path; _ }, Some trait when not trait.is_capability ->
       let list_of_array = Types.find_list_of_array impl.for_type in
-      let list_counted_members owner =
-        Resolve.Names.list_members_visible_to_package lookups.names
-          ~package:declaration.key.module_.package owner
+      let find_visible_member (member : Path.t) =
+        match lookups.names.find_key member with
+        | Some key ->
+            let member_declaration = lookups.names.read_declaration key in
+            if
+              Resolve.Names.is_visible_to_package ~package:declaration.key.module_.package
+                member_declaration.key.module_ member_declaration.visibility
+            then Some key
+            else None
+        | None -> None
       in
       let is_forwarded_list_method (key : Resolve.Names.key) =
         match lookups.names.read_definition key with
@@ -143,18 +150,18 @@ let check_method_names (lookups : Lookups.t) (declaration : Resolve.Names.declar
       in
       List.filter_map
         (fun (method_ : Types.trait_method) ->
-          let own = list_counted_members path method_.method_name
-          and of_list =
+          let name = method_.method_name in
+          let has_own =
+            Option.is_some (find_visible_member (Method { owner = path; name }))
+            || Option.is_some (find_visible_member (Member_constant { owner = path; name }))
+          and has_of_list =
             match list_of_array with
             | Some (Types.Named list) ->
-                List.filter is_forwarded_list_method
-                  (list_counted_members list.path method_.method_name)
-            | _ -> []
+                Option.fold ~none:false ~some:is_forwarded_list_method
+                  (find_visible_member (Method { owner = list.path; name }))
+            | _ -> false
           in
-          let find_holder ~is_own : Catalog.Package.holder =
-            match list_of_array with Some list when not is_own -> Of_list list | _ -> Own
-          in
-          if own = [] && of_list = [] then None
+          if (not has_own) && not has_of_list then None
           else
             Some
               (place declaration.key
@@ -162,8 +169,11 @@ let check_method_names (lookups : Lookups.t) (declaration : Resolve.Names.declar
                     {
                       header = find_header definition;
                       for_type = impl.for_type;
-                      method_name = method_.method_name;
-                      holder = find_holder ~is_own:(own <> []);
+                      method_name = name;
+                      holder =
+                        (match list_of_array with
+                        | Some list when not has_own -> Of_list list
+                        | _ -> Own);
                       trait = impl.implements;
                     })))
         trait.methods

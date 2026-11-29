@@ -90,8 +90,6 @@ val is_view : ty -> bool
 val make_view : ty -> ty
 val is_viewable : ty -> bool
 val erase_views : ty -> ty
-val erase_argument_views : argument -> argument
-val erase_trait_views : trait_reference -> trait_reference
 val find_integer_bits : ty -> (int * bool) option
 val find_integer_range : ty -> (Z.t * Z.t) option
 val list_value_ranges : ty -> (Z.t * Z.t) list
@@ -188,7 +186,6 @@ val equal : ty -> ty -> bool
 val is_error : ty -> bool
 val is_open_type : ty -> bool
 val contains_unsolved : ty -> bool
-val is_unsolved_argument : argument -> bool
 val has_same_clauses : function_type -> function_type -> bool
 val costs_imply : provided:cost list -> required:cost list -> bool
 val modifies_imply : provided:modified list -> required:modified list -> bool

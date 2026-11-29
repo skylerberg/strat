@@ -92,11 +92,11 @@ type method_ =
   | From_from
   | Model_model
   | Index_at
-  | Index_mut_at
+  | Index_mut_at_mut
   | Index_assign_assign
   | Iterable_count
   | Iterable_element
-  | Iterable_mut_element
+  | Iterable_mut_element_mut
   | Cursor_next
   | Finite_cursor_remaining
   | Into_cursor_cursor

@@ -27,7 +27,6 @@ module Elaborator : sig
   }
 
   val list_bound_methods : t -> Types.ty -> string -> bound_method list
-  val find_operand_method : bound_method list -> bound_method option
 
   type operand_callee = Elaborator.operand_callee =
     | Function_parameter of Syntax.name

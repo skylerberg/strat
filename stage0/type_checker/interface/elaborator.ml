@@ -690,7 +690,7 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
         | Some method_
           when Option.is_none
                  (context.lookups.names.find_key
-                    (Path.make_capability_method capability method_.text)) ->
+                    (Path.Method { owner = capability; name = method_.text })) ->
             report_error
               (Unknown_capability_method
                  { at = Written method_.id; written; method_ = method_.text })
@@ -840,10 +840,7 @@ let list_requirements_first lookups (requires : Path.t list) =
 
 let restates_required_method (lookups : Lookups.elaboration) trait name =
   List.exists
-    (fun required ->
-      List.exists
-        (fun (member : Resolve.Names.key) -> match member.path with Method _ -> true | _ -> false)
-        (lookups.names.list_members required name))
+    (fun required -> Option.is_some (lookups.names.find_key (Method { owner = required; name })))
     (list_requirements_first lookups (list_required_traits lookups trait))
 
 let close_scope lookups (scope : Environment.declared_bounds Environment.scope) :
@@ -923,26 +920,19 @@ type bound_method = { self_type : Types.ty; trait : Types.trait_reference; name 
 let list_bound_methods context (self_type : Types.ty) name =
   List.fold_left
     (fun methods (trait : Types.trait_reference) ->
-      List.fold_left
-        (fun methods (member : Resolve.Names.key) ->
-          match member.path with
-          | Method _
-            when (not
-                    (List.exists
-                       (fun (known : bound_method) -> Path.equal known.trait.trait trait.trait)
-                       methods))
-                 && not (restates_required_method context.lookups trait.trait name) ->
-              methods @ [ { self_type; trait = { trait with associated = [] }; name } ]
-          | _ -> methods)
-        methods
-        (context.lookups.names.list_members trait.trait name))
+      if
+        Option.is_some (context.lookups.names.find_key (Method { owner = trait.trait; name }))
+        && (not
+              (List.exists
+                 (fun (known : bound_method) -> Path.equal known.trait.trait trait.trait)
+                 methods))
+        && not (restates_required_method context.lookups trait.trait name)
+      then methods @ [ { self_type; trait = { trait with associated = [] }; name } ]
+      else methods)
     []
     (List.concat_map
        (list_bound_closure context.lookups ~self:self_type)
        (list_direct_bounds context self_type))
-
-let find_operand_method (methods : bound_method list) =
-  match methods with [ only ] -> Some only | _ -> None
 
 let report_time_of_parameters_that_run_forever context ~(parameters : Types.parameter_info list)
     (clauses : Syntax.clause list) =

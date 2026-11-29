@@ -1,6 +1,6 @@
 let make_tasks_call (state : Lowering.state) method_ ?result (places : Lowered.place list) :
     Lowered.statement =
-  let { Well_known.owner; name; _ } = Well_known.locate_method method_ in
+  let { Well_known.owner; name } = Well_known.locate_method method_ in
   let capability = Well_known.make_path owner in
   let slot, signature = Targets.lookup_capability_method state.context capability name in
   let c_signature, convention = Targets.make_entry_signature state.context signature in
@@ -53,7 +53,7 @@ let with_group state (f : Lowered.place -> unit) =
   Lowering.close_scope state scope
 
 let compute_task_function_type (state : Lowering.state) : Lowered.ty =
-  let { Well_known.owner; name; _ } = Well_known.locate_method Tasks_spawn in
+  let { Well_known.owner; name } = Well_known.locate_method Tasks_spawn in
   let _, signature =
     Targets.lookup_capability_method state.context (Well_known.make_path owner) name
   in

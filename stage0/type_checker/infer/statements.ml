@@ -324,7 +324,7 @@ and find_elements_loop state ~cause ~at type_ (lends : Language.Mode.t) =
     match (Types.find_sequence_element type_, lends) with
     | Some _, (Read | Own) -> None
     | Some _, Mut when not (Types.is_view type_) -> None
-    | _, Mut -> Some (make_trait Iterable_mut, Well_known.Iterable_mut_element)
+    | _, Mut -> Some (make_trait Iterable_mut, Well_known.Iterable_mut_element_mut)
     | None, (Read | Own) -> Some (iterable, Iterable_element)
   in
   let required = match lending_method with Some (trait, _) -> trait | None -> iterable in

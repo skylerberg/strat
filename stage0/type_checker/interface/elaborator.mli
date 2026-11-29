@@ -16,7 +16,6 @@ val elaborate_associated_expression : t -> Syntax.expression -> Types.ty option
 type bound_method = { self_type : Types.ty; trait : Types.trait_reference; name : string }
 
 val list_bound_methods : t -> Types.ty -> string -> bound_method list
-val find_operand_method : bound_method list -> bound_method option
 
 type operand_callee =
   | Function_parameter of Syntax.name

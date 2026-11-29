@@ -51,14 +51,13 @@ let tables =
       [ ("entry_name", "module, name, file_name, position") ];
     keyed_by_id "definition"
       "id INTEGER PRIMARY KEY, key BLOB NOT NULL, package TEXT NOT NULL, module INTEGER NOT NULL, \
-       path INTEGER NOT NULL, ordinal INTEGER NOT NULL, name TEXT NOT NULL, owner INTEGER, member \
-       TEXT, kind INTEGER NOT NULL, visibility INTEGER NOT NULL, is_generic INTEGER NOT NULL, \
-       origin INTEGER NOT NULL, synthesized_from INTEGER, container INTEGER, file INTEGER, \
-       position INTEGER, base INTEGER, stop INTEGER, text_hash INTEGER"
+       path INTEGER NOT NULL, ordinal INTEGER NOT NULL, name TEXT NOT NULL, member TEXT, kind \
+       INTEGER NOT NULL, visibility INTEGER NOT NULL, is_generic INTEGER NOT NULL, origin INTEGER \
+       NOT NULL, synthesized_from INTEGER, container INTEGER, file INTEGER, position INTEGER, base \
+       INTEGER, stop INTEGER, text_hash INTEGER"
       [
         ("definition_module", "module");
         ("definition_file", "file, position");
-        ("definition_member", "owner, member");
         ("definition_path", "path");
         ("definition_container", "container, position");
         ("definition_package", "package, member");

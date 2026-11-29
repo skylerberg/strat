@@ -1095,28 +1095,15 @@ let list_differences (database : t) (other : t) =
         (fun () -> Store.count_differing_rows database.store ~other:schema))
 
 let list_definitions_naming (database : t) (path : Path.t) =
-  let paths =
-    match path with
-    | Method { owner; name; _ } | Member_constant { owner; name } ->
-        List.sort_uniq Path.compare
-          (path
-          :: List.map
-               (fun (key : Resolve.Names.key) -> key.path)
-               ((make_name_lookups database).list_members owner name))
-    | Top _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _ -> [ path ]
-  in
+  let id = Ids.of_path path in
   List.sort_uniq compare
-    (List.concat_map
-       (fun path ->
-         let id = Ids.of_path path in
-         List.map Declarations.decode_key
-           (List.map
-              (fun (row : Store.definition) -> row.key)
-              (Store.list_definitions database.store Main (Of_path id))
-           @ Store.list_definitions_naming database.store
-               ~target:(Tracker.locate (Entity Definition) id "")
-               ~markers:(Kind.encode_markers [ References ])))
-       paths)
+    (List.map Declarations.decode_key
+       (List.map
+          (fun (row : Store.definition) -> row.key)
+          (Store.list_definitions database.store Main (Of_path id))
+       @ Store.list_definitions_naming database.store
+           ~target:(Tracker.locate (Entity Definition) id "")
+           ~markers:(Kind.encode_markers [ References ])))
 
 let list_readers_of_module (database : t) (module_ : Path.module_) =
   let edges =

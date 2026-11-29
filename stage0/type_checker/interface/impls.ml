@@ -273,7 +273,7 @@ let list_impl_bounds lookups (impl : Types.impl_interface) ~(list_bounds : bound
 
 let read_trait_signature lookups (implemented : implemented_method) =
   Definition.read_method_signature lookups ~owner:implemented.implementation.impl.implements.trait
-    implemented.declared
+    ~name:implemented.declared.method_name
 
 let rename_as_written (declared : Types.signature) (written : Types.signature) =
   let capability_renaming =
@@ -359,8 +359,7 @@ let check_recursion_depth ~depth type_ trait =
          (Recursion_limit
             { limit = Properties.recursion_limit; recursion = Evidence { type_; trait } }))
 
-let inherits_method (_trait : Types.trait_interface) (impl : Types.impl_interface)
-    (declared : Types.trait_method) =
+let inherits_method (impl : Types.impl_interface) (declared : Types.trait_method) =
   declared.provided && not (List.mem declared.method_name impl.impl_methods)
 
 type method_code =
@@ -374,7 +373,7 @@ let locate_method lookups (evidence : Types.evidence) ~name =
       let viewed_impl = Definition.read_impl_interface lookups viewed in
       let trait = Definition.read_trait_interface lookups viewed_impl.implements.trait in
       match Definition.find_method_of_trait trait ~name with
-      | Some declared when inherits_method trait viewed_impl declared -> Some Declaration_for_view
+      | Some declared when inherits_method viewed_impl declared -> Some Declaration_for_view
       | Some _ -> Some (Method_of_impl { impl = viewed; substitution })
       | None ->
           raise_bug "`%s` declares no method `%s`" (Path.show viewed_impl.implements.trait) name)
@@ -492,7 +491,7 @@ and derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~(view 
           List.for_all
             (function
               | Provides declared ->
-                  inherits_method trait viewed_impl declared
+                  inherits_method viewed_impl declared
                   || forwards_to_viewed_method lookups trait viewed_impl declared
               | Bounds_associated_type { chosen; bound; _ } -> implements chosen bound
               | Requires required -> implements view required)
@@ -503,7 +502,8 @@ and derives_impl_for_view lookups ~list_bounds ~depth ~checks_conditions ~(view 
 and forwards_to_viewed_method lookups (trait : Types.trait_interface)
     (viewed_impl : Types.impl_interface) (declared : Types.trait_method) =
   let declared_signature =
-    Definition.read_method_signature lookups ~owner:viewed_impl.implements.trait declared
+    Definition.read_method_signature lookups ~owner:viewed_impl.implements.trait
+      ~name:declared.method_name
   in
   let list_bounds =
     Properties.Bounds.close lookups
@@ -980,7 +980,7 @@ let names_capability_set (impl : Types.impl_interface) name (own : Types.signatu
 let find_capability_declaration lookups (path : Path.t) (capability : Types.capability) =
   let ( let* ) = Option.bind in
   match path with
-  | Method { owner = Impl _; name; _ } ->
+  | Method { owner = Impl _; name } ->
       let* implemented = find_implemented_method lookups path in
       let impl = implemented.implementation.impl in
       if implemented.implementation.trait.is_capability then Some (Declared_by Impl_uses)

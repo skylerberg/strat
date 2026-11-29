@@ -21,19 +21,6 @@ let convert_named : named -> kind = function
   | Constant -> Constant
   | Theorem -> Theorem
 
-let show_kind : kind -> string = function
-  | Function -> "a function"
-  | Type -> "a type"
-  | Trait -> "a trait"
-  | Capability -> "a capability"
-  | Constant -> "a constant"
-  | Theorem -> "a theorem"
-  | Method -> "a method"
-  | Member_constant -> "a constant"
-  | Impl -> "an `impl`"
-  | Test -> "a test"
-  | Law_proof -> "a law's proof"
-
 let is_constant : kind -> bool = function
   | Constant | Member_constant -> true
   | Function | Type | Trait | Capability | Theorem | Method | Impl | Test | Law_proof -> false
@@ -87,7 +74,6 @@ type lookups = {
   read_file_order : key -> file_order;
   find_container : key -> key option;
   list_contained : key -> key list;
-  list_members : Path.t -> string -> key list;
   list_traits_declaring : Path.package -> string -> Path.t list;
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
@@ -273,21 +259,6 @@ let map_visible convert = function
   | Hidden hidden -> Hidden hidden
   | Absent -> Absent
 
-let find_hidden lookups =
-  List.find_map (function Hidden hidden -> Some hidden | Visible _ | Absent -> None) lookups
-
-let choose_visible lookups =
-  match List.find_opt (function Visible _ -> true | Hidden _ | Absent -> false) lookups with
-  | Some visible -> visible
-  | None -> ( match find_hidden lookups with Some hidden -> Hidden hidden | None -> Absent)
-
-let collect_visible lookups =
-  match
-    List.filter_map (function Visible visible -> Some visible | Hidden _ | Absent -> None) lookups
-  with
-  | _ :: _ as visible -> Visible visible
-  | [] -> ( match find_hidden lookups with Some hidden -> Hidden hidden | None -> Absent)
-
 let list_declaring_trait_lookups lookups ~visible_packages ~(from : Path.module_) name =
   List.concat_map
     (fun package ->
@@ -303,13 +274,6 @@ let list_declaring_trait_lookups lookups ~visible_packages ~(from : Path.module_
                 (Path.show trait))
         (lookups.list_traits_declaring package name))
     visible_packages
-
-let list_members_visible_to_package lookups ~(package : Path.package) owner name =
-  List.filter
-    (fun key ->
-      let declaration = lookups.read_declaration key in
-      is_visible_to_package ~package declaration.key.module_ declaration.visibility)
-    (lookups.list_members owner name)
 
 let derived_methods : Well_known.method_ list =
   [

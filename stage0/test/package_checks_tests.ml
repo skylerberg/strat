@@ -114,7 +114,7 @@ let () =
       expect_one_diagnostic Fixtures.Package_checks.impl_giving_a_string_an_overload_of_its_method
         "package.method_name_clash"
         ~says:"`String` has a `byte` of its own, so it cannot also get one from `Consumed`.");
-  Harness.test "an impl cannot give an `Array` a method that `List` has in the same mode" (fun () ->
+  Harness.test "an impl cannot give an `Array` a method that `List` already forwards" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.impl_giving_an_array_a_method_of_list
         "package.method_name_clash"
         ~says:"the `contains` of `List[Element]`, whose methods an `Array` has");

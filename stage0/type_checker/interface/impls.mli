@@ -47,13 +47,6 @@ val match_type :
   Types.ty ->
   Types.substitution option
 
-val match_arguments :
-  variables:Types.parameter list ->
-  Types.substitution ->
-  Types.argument list ->
-  Types.argument list ->
-  Types.substitution option
-
 type solution = Evidence of Types.evidence | Built_in | Accepted of Types.ty
 type bounds = Properties.Bounds.t
 

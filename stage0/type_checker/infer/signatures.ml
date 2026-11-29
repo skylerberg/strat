@@ -12,8 +12,8 @@ let read (signatures : t) (interface : Interface.Lookups.t) path =
       Path_table.replace signatures path signature;
       signature
 
-let read_of_method signatures interface ~owner (method_ : Types.trait_method) =
-  let path = Path.Method { owner; name = method_.method_name } in
+let read_of_method signatures interface ~owner ~name =
+  let path = Path.Method { owner; name } in
   match read signatures interface path with
   | Some signature -> signature
   | None ->
@@ -45,16 +45,12 @@ let find_declaration signatures (interface : Interface.Lookups.t) (target : _ Co
             }
       | None -> raise_bug "the callee `%s` has no signature" (Path.show path))
   | Trait_method { trait; name; self_type; instantiation; _ } -> (
-      let trait_interface = Interface.Definition.find_trait_interface interface trait.trait in
-      match
-        ( Option.bind trait_interface (Interface.Definition.find_method_of_trait ~name),
-          trait_interface )
-      with
-      | Some method_, Some trait_interface ->
-          let signature = read_of_method signatures interface ~owner:trait.trait method_ in
+      match Interface.Definition.find_trait_interface interface trait.trait with
+      | Some trait_interface ->
+          let signature = read_of_method signatures interface ~owner:trait.trait ~name in
           Some
             {
-              definition = Path.Method { owner = trait.trait; name = method_.method_name };
+              definition = Path.Method { owner = trait.trait; name };
               signature;
               substitution =
                 Types.combine_substitutions
@@ -62,15 +58,12 @@ let find_declaration signatures (interface : Interface.Lookups.t) (target : _ Co
                      trait)
                   (Types.make_signature_substitution signature instantiation);
             }
-      | _ -> raise_bug "`%s` has no method `%s`" (Path.show trait.trait) name)
-  | Capability_method { capability; name } -> (
-      match Interface.Definition.find_trait_method interface capability ~name with
-      | Some method_ ->
-          Some
-            {
-              definition = Path.make_capability_method capability name;
-              signature = read_of_method signatures interface ~owner:capability method_;
-              substitution = Types.no_substitution;
-            }
-      | None -> raise_bug "`%s` has no method `%s`" (Path.show capability) name)
+      | None -> raise_bug "`%s` has no trait interface" (Path.show trait.trait))
+  | Capability_method { capability; name } ->
+      Some
+        {
+          definition = Method { owner = capability; name };
+          signature = read_of_method signatures interface ~owner:capability ~name;
+          substitution = Types.no_substitution;
+        }
   | Intrinsic _ | Indirect _ -> None

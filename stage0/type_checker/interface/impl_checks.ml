@@ -147,7 +147,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
                              Impls.Conformance.normalize_signature_in_impl lookups
                                ~list_bounds:(Checking.list_bounds state) implementation
                                (Definition.read_method_signature lookups
-                                  ~owner:impl.implements.trait method_);
+                                  ~owner:impl.implements.trait ~name:method_.method_name);
                            trait = impl.implements.trait;
                          })
               | Bounds_associated_type { name; chosen; bound } -> (
@@ -315,8 +315,8 @@ let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trai
                  }))
         (list_callback_contracts (elaboration.names.read_definition key))
 
-let check_impl_method (state : Checking.state) (name : Syntax.name)
-    (receiver : Language.Mode.t option) (written : Types.signature) (impl : Types.impl_interface) =
+let check_impl_method (state : Checking.state) (name : Syntax.name) (written : Types.signature)
+    (impl : Types.impl_interface) =
   let list_bounds = Checking.list_bounds state in
   match find_conformance state.lookups ~list_bounds impl with
   | None -> ()
@@ -344,13 +344,18 @@ let check_impl_method (state : Checking.state) (name : Syntax.name)
                 (Undeclared_method
                    { at = Written name.id; trait = impl.implements.trait; name = name.text }))
       | Some implemented -> (
-          if trait.is_capability && not (receiver = Some Read || receiver = Some Mut) then
+          let has_capability_receiver =
+            match written.receiver with
+            | Some ((Read | Mut), _) -> true
+            | Some (Own, _) | None -> false
+          in
+          if trait.is_capability && not has_capability_receiver then
             Checking.report state (Capability_method_receiver { at = Written name.id })
           else if
             (not trait.is_capability) && implemented.declared.provided
             && has_default
                  (Definition.read_method_signature state.lookups ~owner:impl.implements.trait
-                    implemented.declared)
+                    ~name:implemented.declared.method_name)
           then
             Checking.report state
               (Overridden_default

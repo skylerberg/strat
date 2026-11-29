@@ -78,16 +78,14 @@ let check_callee_grants checking (origin : Core.origin) (callee : Core.operand C
             check_grant checking origin (Function path) (Path.locate_package path) signature.uses)
           (Signatures.read state.signatures state.lookups.interface path)
   | Trait_method { trait; name; evidence; _ } -> (
-      (if needs_grant trait.trait then
-         match Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name with
-         | Some method_ ->
-             check_grant checking origin
-               (Trait_method { trait = trait.trait; name })
-               (Path.locate_package trait.trait)
-               (Signatures.read_of_method state.signatures state.lookups.interface
-                  ~owner:trait.trait method_)
-                 .uses
-         | None -> ());
+      if needs_grant trait.trait then
+        Option.iter
+          (fun (signature : Types.signature) ->
+            check_grant checking origin
+              (Trait_method { trait = trait.trait; name })
+              (Path.locate_package trait.trait) signature.uses)
+          (Signatures.read state.signatures state.lookups.interface
+             (Method { owner = trait.trait; name }));
       match evidence with
       | (Impl { impl; _ } | Derived_for_view { viewed = impl; _ }) when needs_grant impl -> (
           match Interface.Definition.find_impl_interface state.lookups.interface impl with
@@ -520,7 +518,7 @@ let rec can_call_capability_code (state : State.state) ~list_bounds ?(seen = [])
           (fun (method_ : Types.trait_method) ->
             Types.exists_capability can_hold_a_capability
               (Signatures.read_of_method state.signatures state.lookups.interface ~owner:bound.trait
-                 method_)
+                 ~name:method_.method_name)
                 .uses)
           interface.methods
     | None -> false
@@ -607,7 +605,7 @@ let check_monitor_callbacks checking implementations =
                   (fun (method_ : Types.trait_method) ->
                     let signature =
                       Signatures.read_of_method state.signatures state.lookups.interface
-                        ~owner:provided.capability method_
+                        ~owner:provided.capability ~name:method_.method_name
                     in
                     let list_bounds =
                       Interface.Properties.Bounds.close state.lookups.interface

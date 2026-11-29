@@ -116,7 +116,7 @@ let build_locked_entry context (item : Lowered.Item.t) ~capability ~name : Emit_
   Emit_c.Ir_builder.emit builder
     (Assign (mutex, Convert (Copy (Lowered.make_local_place address), Integer UInt64)));
   let call_tasks method_ =
-    let { Well_known.owner; name; _ } = Well_known.locate_method method_ in
+    let { Well_known.owner; name } = Well_known.locate_method method_ in
     let tasks_capability = Well_known.make_path owner in
     let slot, signature = Targets.lookup_capability_method context tasks_capability name in
     Emit_c.Ir_builder.emit builder
@@ -171,7 +171,7 @@ let build_locked_table (context : Definitions.context) (item : Lowered.Item.t) ~
             fst
               (Targets.make_entry_signature context
                  (Interface.Definition.read_method_signature context.lookups.interface
-                    ~owner:capability trait_method)) ))
+                    ~owner:capability ~name:trait_method.method_name)) ))
         interface.methods;
   }
 
@@ -187,7 +187,7 @@ let build_impl_table context (item : Lowered.Item.t) ~impl ~type_arguments : Low
           fst
             (Targets.make_entry_signature context
                (Interface.Definition.read_method_signature context.lookups.interface
-                  ~owner:capability trait_method)) ))
+                  ~owner:capability ~name:trait_method.method_name)) ))
       capability_interface.methods
   in
   { table_item = item; capability; entries }

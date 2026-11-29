@@ -1042,7 +1042,7 @@ let () =
       expect_one_diagnostic Fixtures.Infer.sort_of_a_list_without_mut "types.missing_mode");
   Harness.test "a `String` has `to_bytes` taking `self` and `into_bytes` taking `own self`"
     (fun () ->
-      let text = Fixtures.Infer.to_bytes_of_a_string_read_and_owned in
+      let text = Fixtures.Infer.to_bytes_and_into_bytes_of_a_string in
       let find_callee snippet =
         match locate_core_call text snippet 1 with
         | { callee = { target = Function { path = Method { owner; name }; _ }; _ }; _ }, _ ->
@@ -1824,7 +1824,8 @@ let () =
       expect_one_diagnostic Fixtures.Infer.push_written_in_full "types.missing_mode");
   Harness.test
     "a for loop reads through `Iterable`'s `element` and mutates through `IterableMut`'s \
-     `element_mut`" (fun () -> expect_fine Fixtures.Infer.loop_over_a_bag_with_an_element_overload);
+     `element_mut`" (fun () ->
+      expect_fine Fixtures.Infer.loop_over_a_bag_with_element_and_element_mut);
   Harness.test "two inherent methods on one type cannot share a name by receiver mode" (fun () ->
       expect_one_diagnostic
         "type Counter(count: Int64)\n\n\
@@ -2800,7 +2801,7 @@ let () =
         "types.unknown_member"
         ~says:"`Element` has no method `compare`: no trait that bounds it declares one.");
   Harness.test "the allocations of a method declared by two bounds are ambiguous" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.cost_naming_allocations_of_an_overloaded_method
+      expect_one_diagnostic Fixtures.Infer.cost_naming_allocations_of_an_ambiguous_method
         "types.ambiguous_method" ~says:"so `allocations` cannot tell which one is meant.");
   Harness.test "the time of a method that a bound restates names the one method" (fun () ->
       expect_fine Fixtures.Infer.cost_naming_time_of_a_restated_method)

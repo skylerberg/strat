@@ -218,7 +218,7 @@ type t =
   | Wrong_receiver of {
       at : Source.origin;
       name : string;
-      wanted : Language.Mode.t option;
+      wanted : Language.Mode.t;
       expected : Language.Mode.t option;
     }
   | Missing_receiver_mode of { receiver : Source.origin; name : string }

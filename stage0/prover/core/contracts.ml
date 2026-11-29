@@ -278,7 +278,7 @@ let list_restated_clauses (environment : State.environment) ~packages ~self_type
           ~packages ~is_wanted:restates_a_method))
 
 let find_capability_contract (environment : State.environment) (capability : Path.t) name =
-  let path = Path.make_capability_method capability name in
+  let path : Path.t = Method { owner = capability; name } in
   Option.map
     (fun callee_clauses ->
       { (make_contract environment path callee_clauses) with is_logic_function = false })

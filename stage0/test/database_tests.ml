@@ -2726,25 +2726,25 @@ let () =
           | None -> Harness.fail "%s has no proof" (Resolve.Names.show_key declaration.key))
         declarations;
       List.iter
-        (fun (kind : Resolve.Names.kind) ->
+        (fun ((kind : Resolve.Names.kind), label) ->
           if
             not
               (List.exists
                  (fun (declaration : Resolve.Names.declaration) -> declaration.kind = kind)
                  declarations)
-          then Harness.fail "the package lacks %s" (Resolve.Names.show_kind kind))
+          then Harness.fail "the package lacks %s" label)
         [
-          Function;
-          Type;
-          Trait;
-          Capability;
-          Constant;
-          Theorem;
-          Method;
-          Member_constant;
-          Impl;
-          Test;
-          Law_proof;
+          (Function, "a function");
+          (Type, "a type");
+          (Trait, "a trait");
+          (Capability, "a capability");
+          (Constant, "a constant");
+          (Theorem, "a theorem");
+          (Method, "a method");
+          (Member_constant, "a member constant");
+          (Impl, "an `impl`");
+          (Test, "a test");
+          (Law_proof, "a law's proof");
         ])
 
 let () =
