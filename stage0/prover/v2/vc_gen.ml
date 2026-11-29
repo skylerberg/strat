@@ -17,6 +17,33 @@ let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
   | _, Termination -> Some (Types.Built_in Run_forever)
   | _ -> None
 
+let rec sanitize_definition_triggers symbols (term : Logic.term) : Logic.term =
+  let has_defined =
+    Logic.exists_subterm (function Logic.Apply (sym, _) -> Symbols.is_defined symbols sym | _ -> false)
+  in
+  let rewrite_trigger body trigger =
+    if not (has_defined trigger) then Some trigger
+    else
+      match trigger with
+      | Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args) ->
+          let can_call = Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) in
+          if Logic.exists_subterm (fun sub -> sub = can_call) body then Some can_call else None
+      | _ -> None
+  in
+  match term with
+  | Logic.Forall (vars, triggers, body) ->
+      let body = sanitize_definition_triggers symbols body in
+      let triggers =
+        if List.exists has_defined triggers then List.filter_map (rewrite_trigger body) triggers
+        else triggers
+      in
+      Logic.Forall (vars, triggers, body)
+  | Logic.Exists (vars, body) -> Logic.Exists (vars, sanitize_definition_triggers symbols body)
+  | Logic.Operation (op, args) -> Logic.Operation (op, List.map (sanitize_definition_triggers symbols) args)
+  | Logic.Apply (sym, args) -> Logic.Apply (sym, List.map (sanitize_definition_triggers symbols) args)
+  | Logic.Is (sym, arg) -> Logic.Is (sym, sanitize_definition_triggers symbols arg)
+  | (Logic.Integer _ | Boolean _ | Bits _ | Symbol _) as atom -> atom
+
 let is_trivially_valid = function
   | Logic.Boolean true -> true
   | Logic.Operation (Implies, [ Logic.Boolean false; _ ])
@@ -90,8 +117,8 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
           let raw_query : Logic.query =
             {
               declarations = Symbols.list_declarations runner.symbols;
-              facts = closed_axioms @ local_facts;
-              goal;
+              facts = List.map (sanitize_definition_triggers runner.symbols) (closed_axioms @ local_facts);
+              goal = sanitize_definition_triggers runner.symbols goal;
             }
           in
           let prepared =

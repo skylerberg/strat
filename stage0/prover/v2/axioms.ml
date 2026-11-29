@@ -30,7 +30,7 @@ type t = {
   constants : constant_entry Tables.Symbol_table.t;
   withheld : Path.t Tables.Symbol_table.t;
   unbounded_method_costs : (Path.t * Types.ty) Tables.Symbol_table.t;
-  symbol_cache : Logic.term list Tables.Symbol_table.t;
+  symbol_cache : (Logic.term list * Logic.term list) Tables.Symbol_table.t;
   potential_cache : Logic.term list Potential_table.t;
   callback_cost_cache : Logic.term list Callback_cost_table.t;
   law_cache : (Logic.term * Logic.symbol list) list Law_request_table.t;
@@ -176,31 +176,34 @@ let is_sequence_symbol (callee : Path.t) =
   Path.equal callee (Well_known.make_method_path Sequence_length)
   || Path.equal callee (Well_known.make_method_path Index_at)
 
-let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list =
+let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logic.term list =
   match Tables.Symbol_table.find_opt cache.symbol_cache symbol with
-  | Some axioms -> axioms
+  | Some cached -> cached
   | None ->
-      Tables.Symbol_table.replace cache.symbol_cache symbol [];
+      Tables.Symbol_table.replace cache.symbol_cache symbol ([], []);
       let env = cache.runner.env in
       let symbols = cache.runner.symbols in
       let eval_formula = make_formula_evaluator cache ~limiting:[] in
-      let axioms =
+      let axioms, extra_scan =
         match symbol with
-        | Logic.Symbol.Valid ty -> Validity_theory.axioms_for_valid env ~eval_formula ty
+        | Logic.Symbol.Named_term inner -> ([ Logic.equal (Logic.Symbol symbol) inner ], [])
+        | Logic.Symbol.Valid ty -> (Validity_theory.axioms_for_valid env ~eval_formula ty, [])
         | Rank ty ->
             let _deps, rank_axioms =
               Arithmetic_theory.axioms_for_rank env ~declare:(Symbols.declare symbols) ty
             in
-            rank_axioms
+            (rank_axioms, [])
         | Sequence_range elem ->
-            Sequence_theory.axioms_for_sequence env
-              ~make_validity:(Validity_theory.make_valid_term env)
-              elem
+            ( Sequence_theory.axioms_for_sequence env
+                ~make_validity:(Validity_theory.make_valid_term env)
+                elem,
+              [] )
         | Function { callee; type_arguments = [ Types.Type elem ] } when is_sequence_symbol callee
           ->
-            Sequence_theory.axioms_for_sequence env
-              ~make_validity:(Validity_theory.make_valid_term env)
-              elem
+            ( Sequence_theory.axioms_for_sequence env
+                ~make_validity:(Validity_theory.make_valid_term env)
+                elem,
+              [] )
         | Model ty | Capacity ty ->
             let elem_opt, model_axioms = Sequence_theory.axioms_for_model env ty in
             let seq_axioms =
@@ -211,18 +214,7 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list =
                     elem
               | None -> []
             in
-            model_axioms @ seq_axioms
-        | Function { callee = Method { owner = Impl _; name = "model"; _ }; type_arguments } -> (
-            match type_arguments with
-            | Types.Type ty :: _ -> (
-                match Sequence_theory.axioms_for_array_model_symbol symbol ty with
-                | Some (elem, axiom) ->
-                    axiom
-                    :: Sequence_theory.axioms_for_sequence env
-                         ~make_validity:(Validity_theory.make_valid_term env)
-                         elem
-                | None -> [])
-            | _ -> [])
+            (model_axioms @ seq_axioms, [])
         | Constant _ | Evaluated (Constant_value _) -> (
             let entry =
               match Tables.Symbol_table.find_opt cache.constants symbol with
@@ -235,35 +227,60 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list =
             in
             match entry with
             | Some { path; substitution; try_inline } ->
-                Arithmetic_theory.axioms_for_constant env symbols
-                  ~eval_initializer:(Lower.eval_initializer cache.runner)
-                  ~path ~substitution ~try_inline symbol
-            | None -> [])
-        | Can_call _ | Function _ -> (
-            match Tables.Symbol_table.find_opt cache.contracts symbol with
-            | Some { definition; contract; function_symbol; can_call_symbol } ->
-                let find_induction_premise =
-                  match cache.runner.find_induction_premise with
-                  | Some finder -> finder
-                  | None -> fun ~callee:_ _ ~substitution:_ ~inputs:_ -> Some (Logic.Boolean true)
-                in
-                Contract_theory.axioms_for_contract env
-                  ~eval_formula:(make_formula_evaluator cache ~limiting:[ function_symbol ])
-                  ~make_validity:(Validity_theory.make_valid_term env)
-                  ~make_rank:make_rank_term
-                  ~induction_bound:cache.runner.induction_bound
-                  ~find_induction_premise
-                  ~note_undecided:(fun condition ->
-                    cache.undecided <- add_unique cache.undecided condition)
-                  definition contract function_symbol can_call_symbol
-            | None -> [])
+                ( Arithmetic_theory.axioms_for_constant env symbols
+                    ~eval_initializer:(Lower.eval_initializer cache.runner)
+                    ~path ~substitution ~try_inline symbol,
+                  [] )
+            | None -> ([], []))
+        | Can_call _ | Function _ ->
+            let array_model_axioms =
+              match symbol with
+              | Logic.Symbol.Function
+                  { callee = Method { owner = Impl _; name = "model"; _ }; type_arguments = Types.Type ty :: _ }
+                -> (
+                  match Sequence_theory.axioms_for_array_model_symbol symbol ty with
+                  | Some (elem, axiom) ->
+                      axiom
+                      :: Sequence_theory.axioms_for_sequence env
+                           ~make_validity:(Validity_theory.make_valid_term env)
+                           elem
+                  | None -> [])
+              | _ -> []
+            in
+            let contract_axioms, extra_scan =
+              match Tables.Symbol_table.find_opt cache.contracts symbol with
+              | Some { definition; contract; function_symbol; can_call_symbol } -> (
+                  match Tables.Symbol_table.find_opt cache.symbol_cache function_symbol with
+                  | Some cached when symbol <> function_symbol -> cached
+                  | _ ->
+                      let find_induction_premise =
+                        match cache.runner.find_induction_premise with
+                        | Some finder -> finder
+                        | None -> fun ~callee:_ _ ~substitution:_ ~inputs:_ -> Some (Logic.Boolean true)
+                      in
+                      let result =
+                        Contract_theory.axioms_for_contract env ~declare:(Symbols.declare symbols)
+                          ~eval_formula:(make_formula_evaluator cache ~limiting:[ function_symbol ])
+                          ~make_validity:(Validity_theory.make_valid_term env)
+                          ~make_rank:make_rank_term
+                          ~induction_bound:cache.runner.induction_bound
+                          ~find_induction_premise
+                          ~note_undecided:(fun condition ->
+                            cache.undecided <- add_unique cache.undecided condition)
+                          definition contract function_symbol can_call_symbol
+                      in
+                      Tables.Symbol_table.replace cache.symbol_cache function_symbol result;
+                      result)
+              | None -> ([], [])
+            in
+            (array_model_axioms @ contract_axioms, extra_scan)
         | Limited { callee; type_arguments } -> (
             match Symbols.find_argument_sorts symbols symbol with
             | Some arg_sorts ->
                 let full_symbol = Logic.Symbol.Function { callee; type_arguments } in
-                [ Contract_theory.axioms_for_limited_link symbol full_symbol arg_sorts ]
-            | None -> [])
-        | Potential_measure elem -> Potentials.axioms_for_potential_measure elem
+                ([ Contract_theory.axioms_for_limited_link symbol full_symbol arg_sorts ], [])
+            | None -> ([], []))
+        | Potential_measure elem -> (Potentials.axioms_for_potential_measure elem, [])
         | Method_cost { metric; method_; trait_arguments; self_type } ->
             let cost_axioms, is_unbounded =
               Method_costs.axioms_for_method_cost env symbols ~eval_formula
@@ -272,13 +289,13 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list =
             in
             if is_unbounded then
               Tables.Symbol_table.replace cache.unbounded_method_costs symbol (method_, self_type);
-            cost_axioms
+            (cost_axioms, [])
         | sym when sym = Costs.credit_symbol ->
-            Arithmetic_theory.axioms_for_potential_credit symbols sym
-        | _ -> []
+            (Arithmetic_theory.axioms_for_potential_credit symbols sym, [])
+        | _ -> ([], [])
       in
-      Tables.Symbol_table.replace cache.symbol_cache symbol axioms;
-      axioms
+      Tables.Symbol_table.replace cache.symbol_cache symbol (axioms, extra_scan);
+      (axioms, extra_scan)
 
 let compute_potential_axioms cache declared arg =
   match Potential_table.find_opt cache.potential_cache (declared, arg) with
@@ -385,7 +402,9 @@ let close cache ~facts ~goal =
             | None -> ());
             if not (Tables.Symbol_table.mem seen_symbols sym) then begin
               Tables.Symbol_table.add seen_symbols sym ();
-              List.iter (emit ~scan:true) (compute_symbol_axioms cache sym)
+              let sym_axioms, extra_scan = compute_symbol_axioms cache sym in
+              List.iter (emit ~scan:true) sym_axioms;
+              List.iter (fun term -> Queue.push term queue) extra_scan
             end
           end
         in

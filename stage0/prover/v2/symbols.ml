@@ -63,6 +63,7 @@ let mentions_fresh_since mark term =
 
 let find_argument_sorts arena symbol = Tables.Symbol_table.find_opt arena.declared symbol
 let find_constant_sort arena symbol = Tables.Symbol_table.find_opt arena.constant_sorts symbol
+let is_defined arena symbol = Tables.Symbol_table.mem arena.definitions symbol
 let list_declarations arena = List.rev arena.declarations
 
 let list_declarations_since arena mark =

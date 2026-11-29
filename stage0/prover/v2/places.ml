@@ -28,6 +28,7 @@ type context = {
   termination : Termination.t option;
   infos : Mir.local_info array;
   provided_mut : Mir.place list;
+  bound_vars : Logic.symbol list;
   path : Logic.term list;
   exits : exit_handlers;
 }
@@ -65,6 +66,7 @@ let make_context ?lambda_costs ?(is_ghost = false) ?spec ?(lambdas = [||])
     termination;
     infos;
     provided_mut = [];
+    bound_vars = [];
     path = [];
     exits;
   }

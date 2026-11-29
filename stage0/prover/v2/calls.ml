@@ -80,10 +80,34 @@ let havoc_mut vc (ctx : Places.context) (store : Store.t) (values : Store.passed
   in
   (store, Places.combine_pending_writes (List.rev pendings), written)
 
+let name_term (symbols : Symbols.t) ty term =
+  let holds_call =
+    Logic.exists_subterm (function
+      | Logic.Apply ((Logic.Symbol.Function _ | Logic.Symbol.Limited _), _) -> true
+      | _ -> false)
+  in
+  if not (holds_call term) then term
+  else
+    let symbol = Logic.Symbol.Named_term term in
+    Symbols.declare symbols (Logic.Constant (symbol, Encoding.sort_of ty));
+    Logic.Symbol symbol
+
+let find_defining_term (fn_symbol : Logic.symbol) (applied : Logic.term) (term : Logic.term) =
+  let has_application =
+    Logic.exists_subterm (function Logic.Apply (sym, _) -> sym = fn_symbol | _ -> false)
+  in
+  match term with
+  | Logic.Operation (Equal, [ left; right ]) when left = applied && not (has_application right) ->
+      Some right
+  | Logic.Operation (Equal, [ left; right ]) when right = applied && not (has_application left) ->
+      Some left
+  | _ -> None
+
 let assume_contract_ensures vc (runner : Spec.runner) (definition : Callee.definition)
     (contract : Contracts.contract) ~is_spec ~spec_binders ~entries ~exits ~result ?final_result
-    ~required ?(predicate = fun _ -> true) () =
+    ?logic_applied ~required ?(predicate = fun _ -> true) () =
   let env = runner.env and inputs = List.map snd entries in
+  let defining = ref None in
   List.iter
     (fun (clauses : Contracts.clauses) ->
       let sub = definition.substitution_of clauses in
@@ -121,11 +145,17 @@ let assume_contract_ensures vc (runner : Spec.runner) (definition : Callee.defin
                       let ev = Spec.eval ctx ensured in
                       Vc.emit_notes vc ev.notes;
                       List.iter (fun a -> Vc.emit_assume vc (Logic.( ==> ) guard a)) ev.assumptions;
-                      Vc.emit_assume vc (Logic.( ==> ) guard ev.term)
+                      Vc.emit_assume vc (Logic.( ==> ) guard ev.term);
+                      if Option.is_none !defining then
+                        Option.iter
+                          (fun (fn_sym, applied) ->
+                            defining := find_defining_term fn_sym applied ev.term)
+                          logic_applied
                     with Env.Unsupported _ -> ()))
             clauses.ensures)
         ind_premise_opt)
-    (Contracts.list_clause_sets contract)
+    (Contracts.list_clause_sets contract);
+  !defining
 
 let eval_contract_requirements vc (runner : Spec.runner) ~location ~callee_path ~evaluating_requires
     ~spec_binders ~filter_capability (definition : Callee.definition)
@@ -152,20 +182,21 @@ let eval_contract_requirements vc (runner : Spec.runner) ~location ~callee_path 
   List.iter emit cond_uses;
   Logic.conjunction (List.map (fun ({ evaluated; _ } : Spec.requirement_result) -> evaluated.term) reqs)
 
+let may_use_unconditionally (env : Env.t) capability (uses : Types.capability_set) =
+  List.exists
+    (function
+      | Types.Capability_unless_values _ -> false
+      | cap ->
+          Types.may_use capability
+            (Conditions.decide_available env.lookups ~current:env.current ~condition:env.condition
+               (Types.make_capability_set [ cap ])))
+    (Types.list_capabilities uses)
+
 let check_ruled_out_use vc (env : Env.t) location (callee : Callee.t) =
-  let may_use_unconditionally capability =
-    List.exists
-      (function
-        | Types.Capability_unless_values _ -> false
-        | cap ->
-            Types.may_use capability
-              (Conditions.decide_available env.lookups ~current:env.current ~condition:env.condition
-                 (Types.make_capability_set [ cap ])))
-      (Types.list_capabilities callee.uses)
-  in
   match env.ruled_out with
   | Some { capability; condition }
-    when (not (Types.may_use capability env.available)) && may_use_unconditionally capability ->
+    when (not (Types.may_use capability env.available))
+         && may_use_unconditionally env capability callee.uses ->
       Vc.emit_assert vc
         (Vc.make_check location
            (Uses_where_ruled_out { capability; call = { at = location; callee = None }; condition })
@@ -219,7 +250,7 @@ let eval_intrinsic_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~or
   | Lend Storage_at -> (
       match (arg_types, arg_terms) with
       | [ storage_ty; _ ], [ storage; index ] ->
-          Sequences.read_element env ~source ~origin ~is_ghost:is_spec storage_ty storage index
+          Sequences.read_storage_element env ~source ~origin ~is_ghost:is_spec storage_ty storage index
       | _ -> Env.raise_unsupported location (Intrinsic_at_parameter { operation; parameter = result_type }))
 
 let spend_contract_call vc (ctx : Places.context) store callee values ~origin ~definition ~contract
@@ -267,6 +298,15 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         Encoding.find_sequence_type_element self_type
     | _ -> None
   in
+  let values =
+    if is_spec then values
+    else
+      List.map
+        (fun (a : Store.passed_arg) ->
+          if a.mode = Language.Mode.Mut || Logic.mentions ctx.bound_vars a.term then a
+          else { a with term = name_term symbols a.type_ a.term })
+        values
+  in
   let arg_sorts =
     if is_spec && is_logic then
       List.map
@@ -281,6 +321,7 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
     if not may_abort then Vc.emit_assume vc (Validity_theory.make_valid_term env result_type term);
     (store, term))
   else
+    let uses_can_call = is_logic && Contract_theory.needs_can_call env definition contract in
     let logic_symbol =
       if not is_logic then None
       else
@@ -306,7 +347,8 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         let can_call_symbol =
           Logic.Symbol.Can_call { callee = definition.path; type_arguments = definition.type_arguments }
         in
-        Symbols.declare symbols (Logic.Function (can_call_symbol, arg_sorts, Logic.Bool));
+        if uses_can_call && Option.is_none sequence_at_element then
+          Symbols.declare symbols (Logic.Function (can_call_symbol, arg_sorts, Logic.Bool));
         Some (fn_symbol, can_call_symbol, is_limited, Logic.Apply (fn_symbol, arg_terms))
     in
     match logic_symbol with
@@ -336,14 +378,17 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
           else havoc_mut vc ctx store values ~list_modified:(Contracts.list_modified_parts env definition.path)
         in
         let exits = exits_of entries written in
+        let may_axiomatize =
+          (not may_abort) && not (may_use_unconditionally env (Built_in Panic) callee.uses)
+        in
         let result_term =
           match logic_symbol with
           | Some (fn_symbol, can_call_symbol, _, applied) ->
               if is_unspecified_ghost && Option.is_none sequence_at_element then
                 Vc.emit_note vc (Withheld (fn_symbol, definition.path))
-              else if Option.is_none sequence_at_element then (
+              else if may_axiomatize && Option.is_none sequence_at_element then (
                 Vc.emit_note vc (Register_contract { definition; contract; function_symbol = fn_symbol; can_call_symbol });
-                Vc.emit_assume vc (Logic.Apply (can_call_symbol, arg_terms)));
+                if uses_can_call then Vc.emit_assume vc (Logic.Apply (can_call_symbol, arg_terms)));
               applied
           | None -> Logic.Symbol (Symbols.fresh symbols "result" (Encoding.sort_of result_type))
         in
@@ -355,16 +400,31 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
             Vc.emit_assume vc (Validity_theory.make_valid_term env result_type result_term);
             Store.note_valid after_store result_type result_term)
         in
-        if (not is_unspecified_ghost) && not (is_spec && not (Types.equal result_type Types.unit)) then
-          assume_contract_ensures vc runner definition contract ~is_spec ~spec_binders ~entries ~exits
-            ~result:(Some result_term) ~required ();
+        let is_axiomatized =
+          is_logic && contract.result_kind = `Returns && not (Types.equal result_type Types.unit)
+        in
+        let logic_applied =
+          match logic_symbol with
+          | Some (fn_symbol, _, false, applied) when Option.is_none sequence_at_element ->
+              Some (fn_symbol, applied)
+          | _ -> None
+        in
+        let defining_term =
+          if (not is_unspecified_ghost) && ((not is_spec) || not is_axiomatized) then
+            assume_contract_ensures vc runner definition contract ~is_spec ~spec_binders ~entries ~exits
+              ~result:(Some result_term) ?logic_applied ~required ()
+          else None
+        in
+        let returned =
+          if is_axiomatized then result_term else Option.value defining_term ~default:result_term
+        in
         let after_store = Places.finalize_write vc after_store pending_havoc in
         let after_store =
           spend_contract_call vc ctx after_store callee values ~origin ~definition ~contract
             ~entries ~exits ~changed:written ~result:result_term ~result_type:declared_result_type
             ~final:None ~is_recursive
         in
-        (after_store, result_term)
+        (after_store, returned)
 
 let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) (store : Store.t)
     ~origin ~result_type ~declared_result_type (callee : Callee.t) (values : Store.passed_arg list) =
@@ -436,8 +496,8 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
   match (callee.target, values) with
   | Intrinsic { operation = Lend Storage_at; _ }, [ storage; index ] ->
       let read_ev =
-        Sequences.read_element env ~source:ctx.source ~origin ~is_ghost:ctx.is_ghost storage.type_
-          storage.term index.term
+        Sequences.read_storage_element env ~source:ctx.source ~origin ~is_ghost:ctx.is_ghost
+          storage.type_ storage.term index.term
       in
       Vc.emit_evaluated vc read_ev;
       let store =
@@ -471,9 +531,10 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
           in
           let lent_term = Logic.Symbol (Symbols.fresh symbols "lent" (Encoding.sort_of part_type)) in
           Vc.emit_assume vc (Validity_theory.make_valid_term env part_type lent_term);
-          assume_contract_ensures vc runner definition contract ~is_spec:false ~spec_binders:[]
-            ~entries ~exits:(exits_of entries written) ~result:(Some lent_term) ~required
-            ~predicate:Spec.holds_where_lent ();
+          ignore
+            (assume_contract_ensures vc runner definition contract ~is_spec:false ~spec_binders:[]
+               ~entries ~exits:(exits_of entries written) ~result:(Some lent_term) ~required
+               ~predicate:Spec.holds_where_lent ());
           let store = Places.finalize_write vc store pending_lend in
           let store =
             Store.add_lend store
@@ -532,9 +593,10 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
             havoc_mut vc ctx store lender ~list_modified:(Contracts.list_modified_parts env definition.path)
           in
           let exits = exits_of entries lender_written in
-          assume_contract_ensures vc runner definition contract ~is_spec:false ~spec_binders:[]
-            ~entries ~exits ~result:(Some lent_term) ~final_result:final_val
-            ~required:(Logic.Boolean true) ~predicate:Spec.holds_at_lend_end ();
+          ignore
+            (assume_contract_ensures vc runner definition contract ~is_spec:false ~spec_binders:[]
+               ~entries ~exits ~result:(Some lent_term) ~final_result:final_val
+               ~required:(Logic.Boolean true) ~predicate:Spec.holds_at_lend_end ());
           let store = Places.finalize_write vc store pending_end in
           spend_contract_call vc ctx store callee passed_args ~origin ~definition ~contract
             ~entries ~exits ~changed:exits ~result:lent_term ~result_type:declared_part_type

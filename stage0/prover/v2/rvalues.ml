@@ -14,7 +14,17 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
         Env.raise_unsupported location (Hidden_variant_of ty);
       (store, Logic.Is (Encoding.make_constructor_symbol ty (Some variant), Places.read_place vc ctx store place))
   | Value_parameter parameter ->
-      (store, Logic.Symbol (Logic.Symbol.Generic_value { owner = parameter.owner; name = parameter.name }))
+      let rec resolve (value : Types.value) =
+        match value with
+        | Known number -> Logic.Integer number
+        | Value_parameter p -> (
+            match Types.find_argument p ctx.substitution with
+            | Some (Types.Value argument) when argument <> Value_parameter p -> resolve argument
+            | _ -> Logic.Symbol (Logic.Symbol.Generic_value { owner = p.owner; name = p.name }))
+        | Value_variable _ -> Env.raise_unsupported Whole_definition Unsolved_size
+        | Value_error _ -> Env.raise_bug "a value parameter with an error"
+      in
+      (store, resolve (Value_parameter parameter))
   | Convert { conversion = Widen | To_integer | To_view; value; _ } -> (store, read value)
   | Convert { conversion = From_integer; value; _ } ->
       let ev = Operations.convert_from_integer ~is_spec env ~source:ctx.source ~origin result_type (read value) in
@@ -78,7 +88,7 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
           in
           (store, built)
   | Array elements ->
-      let term, assumes = Sequences.build_array symbols result_type (List.map read elements) in
+      let term, assumes = Sequences.build_array env symbols result_type (List.map read elements) in
       Vc.emit_assumes vc assumes;
       (store, term)
   | Function_value { path; instantiation; _ } ->

@@ -9,8 +9,11 @@ val find_law_induction_premise :
   inputs:Logic.term list ->
   Logic.term option
 
+val needs_can_call : Env.t -> Callee.definition -> Contracts.contract -> bool
+
 val axioms_for_contract :
   Env.t ->
+  declare:(Logic.declaration -> unit) ->
   eval_formula:Validity_theory.formula_evaluator ->
   make_validity:(Types.ty -> Logic.term -> Logic.term) ->
   make_rank:(Types.ty -> Logic.term -> Logic.term) ->
@@ -26,7 +29,7 @@ val axioms_for_contract :
   Contracts.contract ->
   Logic.symbol ->
   Logic.symbol ->
-  Logic.term list
+  Logic.term list * Logic.term list
 
 val axioms_for_trait_laws :
   Env.t ->

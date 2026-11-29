@@ -7,6 +7,17 @@ let rec list_gaps = function
   | (_, high) :: ((low, _) :: _ as later) -> (Z.succ high, Z.pred low) :: list_gaps later
   | [ _ ] | [] -> []
 
+let sum_gaps ty ~is_counted =
+  List.fold_left
+    (fun total (low, high) ->
+      let size = Logic.Integer (Z.succ (Z.sub high low)) in
+      match is_counted low high with
+      | Logic.Boolean true -> Logic.add total size
+      | Logic.Boolean false -> total
+      | condition -> Logic.add total (Logic.ite condition size (Logic.int 0)))
+    (Logic.int 0)
+    (list_gaps (Types.list_value_ranges ty))
+
 let make_in_values ty term ~low ~high ~inclusive =
   List.fold_left
     (fun between (gap_low, gap_high) ->
@@ -14,6 +25,26 @@ let make_in_values ty term ~low ~high ~inclusive =
         between &&& not_ (less_equal (Integer gap_low) term &&& less_equal term (Integer gap_high))))
     Logic.(less_equal low term &&& (if inclusive then less_equal else less) term high)
     (list_gaps (Types.list_value_ranges ty))
+
+let count_values ty ~low ~high ~inclusive =
+  let span =
+    if inclusive then Logic.add (Logic.subtract high low) (Logic.int 1)
+    else Logic.subtract high low
+  in
+  let gaps =
+    sum_gaps ty ~is_counted:(fun gap_low gap_high ->
+        match (low, high) with
+        | Logic.Integer low_value, Logic.Integer high_value ->
+            Logic.Boolean (Z.lt low_value gap_low && Z.gt high_value gap_high)
+        | _ -> Logic.(less low (Integer gap_low) &&& greater high (Integer gap_high)))
+  in
+  Logic.subtract span gaps
+
+let offset_value ty ~low offset =
+  let unskipped = Logic.add low offset in
+  Logic.add unskipped
+    (sum_gaps ty ~is_counted:(fun gap_low _ ->
+         Logic.(less low (Integer gap_low) &&& greater_equal unskipped (Integer gap_low))))
 
 let is_numeric (ty : Types.ty) = match ty with Types.Integer -> true | _ -> find_bounds ty <> None
 

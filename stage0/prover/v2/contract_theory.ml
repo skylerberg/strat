@@ -87,10 +87,20 @@ let find_law_induction_premise (env : Env.t) ~induction_bound ~make_rank
           if List.mem None compared then None
           else Some (Logic.conjunction (List.filter_map Fun.id compared)))
 
-let axioms_for_contract (env : Env.t) ~eval_formula ~make_validity ~make_rank ~induction_bound
-    ~find_induction_premise ~note_undecided (definition : Callee.definition)
+let needs_can_call (env : Env.t) (definition : Callee.definition) (contract : Contracts.contract) =
+  let entry_clauses = Contracts.select_precondition_clauses contract in
+  let entry_substitution = definition.substitution_of entry_clauses in
+  let dummy = Logic.Symbol (Symbols.make_variable "argument") in
+  List.exists
+    (fun (parameter : Mir.parameter) ->
+      let ty = Encoding.substitute_type env entry_substitution parameter.type_ in
+      Encoding.find_bounds ty <> None || Validity_theory.make_valid_term env ty dummy <> Logic.Boolean true)
+    entry_clauses.parameters
+
+let axioms_for_contract (env : Env.t) ~declare ~eval_formula ~make_validity ~make_rank
+    ~induction_bound ~find_induction_premise ~note_undecided (definition : Callee.definition)
     (contract : Contracts.contract) (function_symbol : Logic.symbol)
-    (can_call_symbol : Logic.symbol) : Logic.term list =
+    (can_call_symbol : Logic.symbol) : Logic.term list * Logic.term list =
   let clauses_list = Contracts.list_clause_sets contract in
   let entry_clauses = Contracts.select_precondition_clauses contract in
   let entry_substitution = definition.substitution_of entry_clauses in
@@ -109,9 +119,23 @@ let axioms_for_contract (env : Env.t) ~eval_formula ~make_validity ~make_rank ~i
       parameter_types
   in
   let binder_sorts = List.map (fun (symbol, sort, _) -> (symbol, sort)) binders in
+  let arg_sorts = List.map snd binder_sorts in
   let argument_terms = List.map (fun (symbol, _, _) -> Logic.Symbol symbol) binders in
   let applied = Logic.Apply (function_symbol, argument_terms) in
+  let valid_args =
+    Logic.conjunction
+      (List.map2
+         (fun ty arg -> Logic.( &&& ) (Encoding.make_in_range ty arg) (make_validity ty arg))
+         parameter_types argument_terms)
+  in
+  let uses_can_call = valid_args <> Logic.Boolean true in
   let can_call = Logic.Apply (can_call_symbol, argument_terms) in
+  let can_call_intro =
+    if not uses_can_call then []
+    else (
+      declare (Logic.Function (can_call_symbol, arg_sorts, Logic.Bool));
+      [ Logic.forall ~trigger:[ can_call ] (binder_sorts, Logic.( ==> ) valid_args can_call) ])
+  in
   let result_type =
     match Env.read_signature env definition.declaration with
     | Some { output = Returns ty; _ } ->
@@ -120,6 +144,11 @@ let axioms_for_contract (env : Env.t) ~eval_formula ~make_validity ~make_rank ~i
         Some (Encoding.substitute_type env definition.declaration_substitution ty)
     | None -> None
   in
+  let is_triggered =
+    contract.result_kind = `Returns
+    && match result_type with Some ty -> not (Types.equal ty Types.unit) | None -> false
+  in
+  let trigger = if is_triggered then [ applied ] else [] in
   let bind_for_clauses (clauses : Contracts.clauses) =
     let substitution = definition.substitution_of clauses in
     let matched_args =
@@ -145,12 +174,10 @@ let axioms_for_contract (env : Env.t) ~eval_formula ~make_validity ~make_rank ~i
     (substitution, matched_args, self, List.rev locals)
   in
   let req_substitution, _, req_self, req_locals = bind_for_clauses entry_clauses in
-  let requires_terms =
+  let eval_requirement_list (clauses : Contracts.clauses) sub self locals requirements =
     List.filter_map
       (fun (requirement : Mir.requirement) ->
-        match
-          Conditions.decide env ~substitution:req_substitution requirement.clause.holds_when
-        with
+        match Conditions.decide env ~substitution:sub requirement.clause.holds_when with
         | Elsewhere (Some undecided) ->
             note_undecided undecided;
             None
@@ -158,31 +185,28 @@ let axioms_for_contract (env : Env.t) ~eval_formula ~make_validity ~make_rank ~i
         | Always | In_run _ -> (
             try
               let term, assumptions =
-                eval_formula ~source:entry_clauses.callee ~substitution:req_substitution
-                  ~self:req_self ~locals:req_locals ~result:None ~binders requirement.clause
+                eval_formula ~source:clauses.callee ~substitution:sub ~self ~locals ~result:None
+                  ~binders requirement.clause
               in
               Some
                 (match assumptions with
                 | [] -> term
                 | _ -> Logic.( ==> ) (Logic.conjunction assumptions) term)
             with Env.Unsupported _ -> None))
-      entry_clauses.requires
+      requirements
   in
-  let base_premise = Logic.conjunction (can_call :: requires_terms) in
-  let result_valid_axioms =
-    match result_type with
-    | Some ty -> (
-        match make_validity ty applied with
-        | Logic.Boolean true -> []
-        | valid_result ->
-            [
-              Logic.forall ~trigger:[ can_call ]
-                (binder_sorts, Logic.( ==> ) base_premise valid_result);
-            ])
-    | None -> []
+  let callee_sub, _, callee_self, callee_locals = bind_for_clauses contract.callee_clauses in
+  let requires_terms =
+    eval_requirement_list entry_clauses req_substitution req_self req_locals entry_clauses.requires
+    @ eval_requirement_list contract.callee_clauses callee_sub callee_self callee_locals
+        (List.concat_map
+           (fun (conditional : Mir.conditional_use) -> conditional.unless)
+           contract.callee_clauses.conditional_uses)
   in
+  let call_premise = if uses_can_call then can_call else Logic.Boolean true in
+  let base_premise = Logic.conjunction (call_premise :: requires_terms) in
   let recursion_group = env.lookups.list_recursion_group definition.path in
-  let ensures_axioms =
+  let evaluated_ensures =
     List.concat_map
       (fun (clauses : Contracts.clauses) ->
         let substitution, matched_args, self, locals = bind_for_clauses clauses in
@@ -202,46 +226,103 @@ let axioms_for_contract (env : Env.t) ~eval_formula ~make_validity ~make_rank ~i
         match ind_premise_opt with
         | None -> []
         | Some ind_premise ->
-            let premise = Logic.( &&& ) base_premise ind_premise in
-            List.concat_map
+            List.filter_map
               (fun (ensured : Mir.formula) ->
                 match Conditions.decide env ~substitution ensured.holds_when with
                 | Elsewhere (Some undecided) ->
                     note_undecided undecided;
-                    []
-                | Elsewhere None -> []
+                    None
+                | Elsewhere None -> None
                 | Always | In_run _ -> (
                     try
                       let term, assumptions =
                         eval_formula ~source:clauses.callee ~substitution ~self ~locals
                           ~result:(Some applied) ~binders ensured
                       in
-                      let assume_axioms =
-                        List.filter_map
-                          (fun assume ->
-                            let is_recursive_trigger =
-                              match assume with
-                              | Logic.Apply (Logic.Symbol.Can_call { callee; _ }, _) ->
-                                  List.exists (Path.equal callee) recursion_group
-                              | _ -> false
-                            in
-                            if is_recursive_trigger then None
-                            else
-                              Some
-                                (Logic.forall ~trigger:[ can_call ]
-                                   (binder_sorts, Logic.( ==> ) premise assume)))
-                          assumptions
-                      in
-                      assume_axioms
-                      @ [
-                          Logic.forall ~trigger:[ can_call ]
-                            (binder_sorts, Logic.( ==> ) premise term);
-                        ]
-                    with Env.Unsupported _ -> []))
+                      Some (ind_premise, term, assumptions)
+                    with Env.Unsupported _ -> None))
               clauses.ensures)
       clauses_list
   in
-  result_valid_axioms @ ensures_axioms
+  let definition_body =
+    match (is_triggered, result_type, evaluated_ensures) with
+    | true, Some res_ty, [ (Logic.Boolean true, Logic.Operation (Equal, [ left; right ]), assumptions) ]
+      when Encoding.find_bounds res_ty = None -> (
+        let defined_by body =
+          if Logic.mentions [ function_symbol ] body || not (Logic.has_quantifier body) then None
+          else Some (res_ty, body, assumptions)
+        in
+        match (left, right) with
+        | _ when left = applied -> defined_by right
+        | _ when right = applied -> defined_by left
+        | _ -> None)
+    | _ -> None
+  in
+  match definition_body with
+  | Some (res_ty, body, assumptions) ->
+      let unspecified = Logic.Symbol.Unspecified function_symbol in
+      let result_sort = Encoding.sort_of res_ty in
+      declare (Logic.Function (unspecified, arg_sorts, result_sort));
+      declare
+        (Logic.Definition
+           {
+             symbol = function_symbol;
+             parameters = binder_sorts;
+             result = result_sort;
+             body =
+               Logic.ite base_premise body (Logic.Apply (unspecified, argument_terms));
+           });
+      let assume_axioms =
+        if not uses_can_call then []
+        else
+          List.map
+            (fun assume ->
+              Logic.forall ~trigger:[ can_call ] (binder_sorts, Logic.( ==> ) can_call assume))
+            assumptions
+      in
+      (can_call_intro @ assume_axioms, [ body ])
+  | None ->
+      let result_valid_axioms =
+        match result_type with
+        | Some ty -> (
+            match make_validity ty applied with
+            | Logic.Boolean true -> []
+            | valid_result ->
+                [
+                  Logic.forall ~trigger (binder_sorts, Logic.( ==> ) base_premise valid_result);
+                ])
+        | None -> []
+      in
+      let ensures_axioms =
+        List.concat_map
+          (fun (ind_premise, term, assumptions) ->
+            let is_can_call_fact = function
+              | Logic.Apply (Logic.Symbol.Can_call _, _) -> true
+              | _ -> false
+            in
+            let can_call_facts, typing_facts = List.partition is_can_call_fact assumptions in
+            let typing_premise =
+              if uses_can_call then Logic.Boolean true else Logic.conjunction typing_facts
+            in
+            let premise = Logic.conjunction [ base_premise; ind_premise; typing_premise ] in
+            let assume_axioms =
+              List.filter_map
+                (fun assume ->
+                  let is_recursive_trigger =
+                    match assume with
+                    | Logic.Apply (Logic.Symbol.Can_call { callee; _ }, _) ->
+                        List.exists (Path.equal callee) recursion_group
+                    | _ -> false
+                  in
+                  if is_recursive_trigger then None
+                  else
+                    Some (Logic.forall ~trigger (binder_sorts, Logic.( ==> ) premise assume)))
+                (if uses_can_call then assumptions else can_call_facts)
+            in
+            assume_axioms @ [ Logic.forall ~trigger (binder_sorts, Logic.( ==> ) premise term) ])
+          evaluated_ensures
+      in
+      (can_call_intro @ result_valid_axioms @ ensures_axioms, [])
 
 let read_trait_laws (env : Env.t) (trait : Path.t) : (Env.source * Mir.law list) option =
   match Env.find_source env.lookups trait with

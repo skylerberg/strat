@@ -344,6 +344,8 @@ let rec has_invariants_in (env : Env.t) ~seen (ty : Types.ty) =
   else
     let seen = ty :: seen in
     let has_own =
+      Option.is_some (Encoding.find_visible_type env ty)
+      &&
       match list_type_clauses env ty with
       | Some (_, { invariants = _ :: _; _ }) -> true
       | Some _ | None -> false
@@ -367,13 +369,7 @@ let rec has_invariants_in (env : Env.t) ~seen (ty : Types.ty) =
                           (fun (_, field_type) -> has_invariants_in env ~seen field_type)
                           fields)
                       shape
-                | None -> (
-                    match ty with
-                    | Types.Named _ when Types.find_builtin ty = None -> (
-                        match Encoding.find_type_interface env ty with
-                        | Some (interface, _) when interface.opaque -> true
-                        | Some _ | None -> false)
-                    | _ -> false))))
+                | None -> false)))
 
 let has_invariants env ty = has_invariants_in env ~seen:[] ty
 

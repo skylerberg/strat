@@ -20,16 +20,11 @@ let names_private_definition (env : Env.t) ~current (clause : Mir.formula) =
   let is_hidden = ref false in
   Mir.iter_formula
     (fun (statement : Mir.statement) ->
-      match statement.kind with
-      | Basic (Call { call; _ }) | Basic (Lend { call; _ }) ->
-          let paths =
-            match call.callee.target with
-            | Core.Function { path; _ } -> [ path ]
-            | Core.Trait_method { trait; _ } -> [ trait.trait ]
-            | Core.Intrinsic _ | Core.Indirect _ | Core.Capability_method _ -> []
-          in
-          if List.exists (is_private_to_another_module env ~current) paths then is_hidden := true
-      | _ -> ())
+      List.iter
+        (fun (edge : Mir.Call_edges.edge) ->
+          let paths = match edge with Calls path -> [ path ] | Passes { code; _ } -> code in
+          if List.exists (is_private_to_another_module env ~current) paths then is_hidden := true)
+        (Mir.Call_edges.list_statement_edges env.lookups.interface Types.no_substitution statement))
     clause;
   !is_hidden
 
@@ -118,14 +113,7 @@ let rec compute_validity_body (env : Env.t) ~eval_formula ~validating ~includes_
               variants
           in
           ([ Logic.conjunction (List.map fst arms) ], List.concat_map snd arms)
-      | None -> (
-          match ty with
-          | Types.Named _ when includes_ranges && Types.find_builtin ty = None -> (
-              match Encoding.find_type_interface env ty with
-              | Some (interface, _) when interface.opaque && includes_invariants ->
-                  ([ Logic.Apply (Logic.Symbol.Hidden_invariants ty, [ term ]) ], [])
-              | Some _ | None -> ([], []))
-          | _ -> ([], []))
+      | None -> ([], [])
   in
   (Logic.conjunction (range_part @ own_invariants @ field_parts), own_assumes @ field_assumes)
 
@@ -172,14 +160,7 @@ let make_valid_term (env : Env.t) (ty : Types.ty) term =
   else if Encoding.find_bounds ty <> None then Encoding.make_in_range ty term
   else if Option.is_some (Encoding.find_constructors env ty) then
     Logic.Apply (Logic.Symbol.Valid ty, [ term ])
-  else
-    match ty with
-    | Types.Named _ when Types.find_builtin ty = None -> (
-        match Encoding.find_type_interface env ty with
-        | Some (interface, _) when interface.opaque ->
-            Logic.Apply (Logic.Symbol.Hidden_invariants ty, [ term ])
-        | Some _ | None -> Logic.Boolean true)
-    | _ -> Logic.Boolean true
+  else Logic.Boolean true
 
 let axioms_for_valid (env : Env.t) ~eval_formula (ty : Types.ty) : Logic.term list =
   let ty = Types.erase_views ty in

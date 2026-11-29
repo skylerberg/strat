@@ -41,7 +41,7 @@ let axioms_for_sequence (env : Env.t) ~make_validity (element : Types.ty) : Logi
   @ elem_valid_axioms
   @ [
       Logic.forall
-        ~trigger:[ len sliced ]
+        ~trigger:[ sliced ]
         ( [ (seq_var, seq_sort); (start_var, Logic.Int); (stop_var, Logic.Int) ],
           Logic.(valid_slice ==> equal (len sliced) (subtract stop start)) );
       Logic.forall
@@ -54,6 +54,16 @@ let axioms_for_sequence (env : Env.t) ~make_validity (element : Types.ty) : Logi
             &&& less_equal (int 0) idx
             &&& less idx (subtract stop start)
             ==> equal (at sliced idx) (at seq (add start idx))) );
+      Logic.forall
+        ~trigger:[ sliced; at seq idx ]
+        ( [
+            (seq_var, seq_sort); (start_var, Logic.Int); (stop_var, Logic.Int); (idx_var, Logic.Int);
+          ],
+          Logic.(
+            valid_slice
+            &&& less_equal start idx
+            &&& less idx stop
+            ==> equal (at seq idx) (at sliced (subtract idx start))) );
     ]
 
 let axioms_for_model (env : Env.t) (ty : Types.ty) : Types.ty option * Logic.term list =

@@ -426,45 +426,51 @@ let lower_while ~lower_statements ~lower_block vc (ctx : Places.context) (store 
         ~normal_exit:(Option.map (fun s -> (Logic.not_ cond_term, s)) failed_out.fallthrough)
         ~advance_for_cost:Fun.id ~restore_visited:Fun.id
 
-let read_range_bounds ~lower_block vc (ctx : Places.context) (store : Store.t) ~elements ~start
-    ~stop ~inclusive =
-  let start_term = Places.read_operand vc ctx store start in
-  let after_count, stop_term =
+let read_range_bounds ~lower_block vc (ctx : Places.context) (store : Store.t) ~part_ty ~elements
+    ~start ~stop ~inclusive =
+  let after_count, count_value =
     match elements with
     | Some { Mir.count; _ } -> (
-        match (lower_block vc ctx store count).Places.value with
-        | Some (after, term) -> (after, term)
-        | None -> (store, Places.read_operand vc ctx store stop))
-    | None -> (store, Places.read_operand vc ctx store stop)
+        let out : Places.block_outcome = lower_block vc ctx store count in
+        match out.value with Some (after, term) -> (after, Some term) | None -> (store, None))
+    | None -> (store, None)
+  in
+  let start_term = Places.read_operand vc ctx after_count start in
+  let stop_term =
+    match count_value with Some term -> term | None -> Places.read_operand vc ctx after_count stop
   in
   let raw =
-    if inclusive then Logic.add (Logic.subtract stop_term start_term) (Logic.int 1)
-    else Logic.subtract stop_term start_term
+    Logic.normalize_linear
+      (Encoding.count_values part_ty ~low:start_term ~high:stop_term ~inclusive)
   in
-  let total_count = Logic.ite (Logic.less raw (Logic.int 0)) (Logic.int 0) raw in
-  (after_count, stop_term, total_count, fun idx -> Logic.add start_term idx)
+  let total_count =
+    match raw with
+    | Logic.Integer value -> Logic.Integer (Z.max Z.zero value)
+    | _ -> Logic.ite (Logic.less raw (Logic.int 0)) (Logic.int 0) raw
+  in
+  (after_count, start_term, stop_term, total_count, Encoding.offset_value part_ty ~low:start_term)
 
 let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.context) (store : Store.t)
     ~quantifier ~decides ~part_key ~part_ty ~elements ~start ~stop ~inclusive
     ~(bindings : Mir.block) ~(body : Mir.block) : Places.outcome =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
-  let after_count, _, total_count, part_at =
-    read_range_bounds ~lower_block vc ctx store ~elements ~start ~stop ~inclusive
+  let after_count, start_term, stop_term, total_count, _ =
+    read_range_bounds ~lower_block vc ctx store ~part_ty ~elements ~start ~stop ~inclusive
   in
   let q_mark = Symbols.mark symbols in
   let q_var = Symbols.fresh symbols "q_idx" Logic.Int in
   let q = Logic.Symbol q_var in
-  let q_in_bounds = Logic.(less_equal (int 0) q &&& less q total_count) in
-  let q_part = part_at q in
-  let q_store = Store.note_valid (Store.bind after_count part_key part_ty q_part) part_ty q_part in
+  let q_in_bounds = Encoding.make_in_values part_ty q ~low:start_term ~high:stop_term ~inclusive in
+  let q_store = Store.note_valid (Store.bind after_count part_key part_ty q) part_ty q in
   let decides_key = Locals.make_key ctx.infos decides in
   let decides_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(decides).type_ in
   let default_holds = Logic.Boolean (quantifier = Language.Quantifier.Forall) in
+  let q_ctx = { ctx with bound_vars = q_var :: ctx.bound_vars } in
   let iter_vc, (holds, q_after_store) =
     Vc.build (fun b ->
-        match (lower_statements b ctx q_store bindings.statements : Places.outcome).fallthrough with
+        match (lower_statements b q_ctx q_store bindings.statements : Places.outcome).fallthrough with
         | Some after_bind -> (
-            match (lower_statements b ctx after_bind body.statements : Places.outcome).fallthrough with
+            match (lower_statements b q_ctx after_bind body.statements : Places.outcome).fallthrough with
             | Some after_body ->
                 (Option.value (Locals.find_opt decides_key after_body.locals) ~default:default_holds, after_body)
             | None -> (default_holds, after_bind))
@@ -472,7 +478,7 @@ let lower_quantified_range ~lower_statements ~lower_block vc (ctx : Places.conte
   in
   Vc.emit_scope vc (fun inner ->
       Vc.emit_guard inner q_in_bounds;
-      Vc.emit_assume inner (Encoding.make_in_range part_ty q_part);
+      Vc.emit_assume inner (Encoding.make_in_range part_ty q);
       Vc.emit_block inner iter_vc);
   let after_count =
     if after_count.costs.spent = [] || ctx.is_ghost then after_count
@@ -639,9 +645,25 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
       let next_visited_for_cost = Logic.Symbol (Symbols.fresh symbols "visited.step" visited_sort) in
       match iteration with
       | Range { start; stop; inclusive } ->
-          let bounds_vc, (after_count, stop_term, total_count, part_at) =
+          let bounds_vc, (after_count, _, stop_term, total_count, part_at) =
             Vc.build (fun b ->
-                read_range_bounds ~lower_block b ctx store ~elements ~start ~stop ~inclusive)
+                read_range_bounds ~lower_block b ctx store ~part_ty ~elements ~start ~stop ~inclusive)
+          in
+          let split_at_lend lent statements =
+            let rec scan prefix = function
+              | [] -> (List.rev prefix, [])
+              | ({ kind = Basic (Lend { part; _ }); _ } as stmt : Mir.statement) :: rest when part = lent ->
+                  (List.rev (stmt :: prefix), rest)
+              | stmt :: rest -> scan (stmt :: prefix) rest
+            in
+            scan [] statements
+          in
+          let element_prefix, loop_body_stmts =
+            match elements with
+            | Some { element = Lent_by_call lent; _ } ->
+                let prefix, rest = split_at_lend lent body.statements in
+                (bindings.statements @ prefix, rest)
+            | _ -> (bindings.statements, body.statements)
           in
           let bind_index base_store idx =
             let p = part_at idx in
@@ -670,14 +692,70 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
                 let hs = Store.with_visited havoced (Some head_visited) in
                 let col_facts =
                   match elements with
-                  | Some { collection; _ } -> (
+                  | Some { collection; element; _ } -> (
                       try
                         let col_ty = Encoding.compute_place_type env ctx.substitution ctx.infos collection in
                         let _, col_term = Vc.build (fun cb -> Places.read_place cb ctx hs collection) in
-                        match Sequences.model_of env col_ty col_term with
-                        | Some (elem, model) ->
-                            [ make_prefix_equal_axiom "range.visited" ~trigger:head_visited elem head_visited head_len (Sequences.make_at elem model) ]
-                        | None -> []
+                        let prefix_facts =
+                          match Sequences.model_of env col_ty col_term with
+                          | Some (elem, model) ->
+                              [
+                                make_prefix_equal_axiom "range.visited" ~trigger:head_visited elem
+                                  head_visited head_len (Sequences.make_at elem model);
+                                Sequence_theory.make_extensionality symbols elem head_visited model;
+                              ]
+                          | None -> (
+                              let lent_facts =
+                                match element with
+                                | Lent_by_call lent when ctx.infos.(lent).kind <> Lent Mut ->
+                                    let pos_var = Symbols.fresh_name symbols "range.pos" in
+                                    let pos = Logic.Symbol pos_var in
+                                    let pos_in_bounds = Logic.(less_equal (int 0) pos &&& less pos head_len) in
+                                    let pos_part = part_at pos in
+                                    let pos_store = Store.note_valid (Store.bind hs part_key part_ty pos_part) part_ty pos_part in
+                                    let ghost_ctx = { ctx with is_ghost = true; charges = None; bound_vars = pos_var :: ctx.bound_vars } in
+                                    let lent_vc, lent_term_opt =
+                                      Vc.build (fun lb ->
+                                          match (lower_statements lb ghost_ctx pos_store element_prefix : Places.outcome).fallthrough with
+                                          | Some st' -> Locals.find_opt (Locals.make_key ctx.infos lent) st'.locals
+                                          | None -> None)
+                                    in
+                                    List.iter (function Vc.Note n -> Vc.emit_note b n | _ -> ()) lent_vc;
+                                    let lifted =
+                                      List.map
+                                        (fun fact ->
+                                          if not (Logic.mentions [ pos_var ] fact) then
+                                            Logic.(less (int 0) head_len ==> fact)
+                                          else
+                                            let trigger =
+                                              match fact with
+                                              | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) ->
+                                                  [ Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args) ]
+                                              | _ -> []
+                                            in
+                                            Logic.forall ~trigger ([ (pos_var, Logic.Int) ], Logic.( ==> ) pos_in_bounds fact))
+                                        (Vc.collect_assumptions lent_vc)
+                                    in
+                                    (match lent_term_opt with
+                                    | Some lent_term ->
+                                        Logic.forall
+                                          ~trigger:[ Sequences.make_at visited_elem_ty head_visited pos ]
+                                          ( [ (pos_var, Logic.Int) ],
+                                            Logic.( ==> ) pos_in_bounds
+                                              (Logic.equal (Sequences.make_at visited_elem_ty head_visited pos) lent_term) )
+                                        :: lifted
+                                    | None -> lifted)
+                                | _ -> []
+                              in
+                              let ext_facts =
+                                match Sequence_theory.find_model_function env symbols col_ty ~model:visited_ty with
+                                | Some model_fn ->
+                                    [ Sequence_theory.make_extensionality symbols visited_elem_ty head_visited (model_fn col_term) ]
+                                | None -> []
+                              in
+                              lent_facts @ ext_facts)
+                        in
+                        prefix_facts
                       with Env.Unsupported _ -> [])
                   | None ->
                       [ make_prefix_equal_axiom "range.visited" ~trigger:head_visited visited_elem_ty head_visited head_len part_at ]
@@ -717,7 +795,7 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
             | _ -> ()
           in
           let body_vc, body_out, continue_exits, prepared_opt, back_edge_vc =
-            run_iteration_body ~lower_statements ctx iter_store ~prefix_vc:[] ~bindings:bindings.statements
+            run_iteration_body ~lower_statements ctx iter_store ~prefix_vc:[] ~bindings:element_prefix
               ~prepare:(fun after_bind ->
                 let appended_item =
                   match elements with
@@ -735,7 +813,7 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
                 ( (appended_item, hm_vc),
                   make_back_edge ~preserved:started.preserved ~extra_check:count_unchanged_check
                     ~appended_item ~advance_for_invariants ~advance_for_decreases measure ))
-              body.statements
+              loop_body_stmts
           in
           let appended_item, hm_vc = Option.value prepared_opt ~default:(None, []) in
           let step_cost_vc =
@@ -784,10 +862,10 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
                             Logic.equal (Logic.add head_len head_m_len) init_len;
                             make_prefix_equal_axiom "cursor.visited" ~trigger:head_visited visited_elem_ty
                               head_visited head_len (Sequences.make_at visited_elem_ty init_model);
-                            Logic.(
-                              less head_len init_len
-                              ==> equal (Sequences.make_at visited_elem_ty head_model (int 0))
-                                    (Sequences.make_at visited_elem_ty init_model head_len));
+                            make_prefix_equal_axiom "cursor.remaining" ~trigger:head_model visited_elem_ty
+                              head_model head_m_len (fun pos ->
+                                Sequences.make_at visited_elem_ty init_model (Logic.add head_len pos));
+                            Sequence_theory.make_extensionality symbols visited_elem_ty head_visited init_model;
                           ]
                 in
                 (hs, hs, Option.map (fun _ -> head_len) lc, head_model_vc))
@@ -833,24 +911,23 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
             | Some (read_model, init_model, head_model) ->
                 Vc.build_block (fun b ->
                     let head_m_len = seq_len head_model in
-                    Vc.emit_scope b (fun inner ->
-                        let after_model = read_model inner after_next in
-                        let after_m_len = seq_len after_model in
-                        let tail_matches =
-                          make_prefix_equal_axiom "cursor.order" ~trigger:after_model visited_elem_ty
-                            after_model after_m_len (fun ci ->
-                              Sequences.make_at visited_elem_ty head_model (Logic.add ci (Logic.int 1)))
-                        in
-                        Vc.emit_assert inner
-                          (Vc.make_check loop_location Visited_out_of_order
-                             Logic.(
-                               (has_more
-                               ==> (less (int 0) head_m_len
-                                   &&& equal pulled_part (Sequences.make_at visited_elem_ty head_model (int 0))
-                                   &&& equal (add after_m_len (int 1)) head_m_len
-                                   &&& tail_matches))
-                               &&& (not_ has_more ==> equal head_m_len (int 0)))));
-                    Vc.emit_assume b Logic.(not_ has_more ==> equal head_m_len (int 0));
+                    let after_model = read_model b after_next in
+                    let after_m_len = seq_len after_model in
+                    let tail_matches =
+                      make_prefix_equal_axiom "cursor.order" ~trigger:after_model visited_elem_ty
+                        after_model after_m_len (fun ci ->
+                          Sequences.make_at visited_elem_ty head_model (Logic.add ci (Logic.int 1)))
+                    in
+                    let order_holds =
+                      Logic.(
+                        (has_more
+                        ==> (less (int 0) head_m_len
+                            &&& equal pulled_part (Sequences.make_at visited_elem_ty head_model (int 0))
+                            &&& equal (add after_m_len (int 1)) head_m_len
+                            &&& tail_matches))
+                        &&& (not_ has_more ==> equal head_m_len (int 0)))
+                    in
+                    Vc.emit_assert b (Vc.make_check loop_location Visited_out_of_order order_holds);
                     Vc.emit_assume b
                       (make_prefix_equal_axiom "cursor.done" ~guard:(Logic.not_ has_more)
                          ~trigger:init_model visited_elem_ty head_visited (seq_len init_model)

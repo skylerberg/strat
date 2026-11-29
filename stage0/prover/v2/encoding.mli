@@ -29,6 +29,9 @@ val make_in_range : Types.ty -> Logic.term -> Logic.term
 val make_in_values :
   Types.ty -> Logic.term -> low:Logic.term -> high:Logic.term -> inclusive:bool -> Logic.term
 
+val count_values : Types.ty -> low:Logic.term -> high:Logic.term -> inclusive:bool -> Logic.term
+val offset_value : Types.ty -> low:Logic.term -> Logic.term -> Logic.term
+
 val substitute_declared_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
 val substitute_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
 val find_impl : Env.t -> Types.trait_reference -> Types.ty -> (Path.t * Types.substitution) option
