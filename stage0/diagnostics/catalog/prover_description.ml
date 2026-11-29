@@ -314,14 +314,12 @@ let describe_obligation = function
       @ Description.Text " may not decrease `"
         :: join ", " (List.map (fun measure -> [ quote_in measure ]) measures)
       @ [ Text "`." ]
-  | Recursion_through_impl { call; impl } ->
+  | Recursion_through_impl { call; impl = Inherits } ->
       capitalize (describe_call call)
       @ [
           Text
-            (Printf.sprintf
-               " reaches back here through code that its `impl` %s. No measure can be stated for \
-                that code, so the recursion cannot be shown to end."
-               (match impl with Derives -> "derives" | Inherits -> "inherits from its trait"));
+            " reaches back here through code that its `impl` inherits from its trait. No measure \
+             can be stated for that code, so the recursion cannot be shown to end.";
         ]
   | Recursion_through_argument (Function_value path) ->
       say
@@ -393,10 +391,6 @@ let describe_obligation = function
       Description.Text (Printf.sprintf "The invariant of `%s` may not hold for " (Types.show type_))
       :: describe_value value
       @ [ Text " after an iteration." ]
-  | Derived_default_invariant ->
-      say
-        "The value that the derived `Default` builds from the fields' defaults may not meet this \
-         type's invariant."
   | Loop_invariant { clause; moment } ->
       [
         Text "The loop invariant `";
@@ -651,8 +645,8 @@ let find_code : Prover.obligation -> Diagnostic.Code.prover = function
   | Unbounded_iteration_cost _ | Cost_promise _ | Negative_potential _ ->
       Cost
   | Out_of_bounds _ -> Out_of_bounds
-  | Invariant_may_fail _ | Preserved_invariant _ | Derived_default_invariant | Loop_invariant _
-  | Visited_out_of_order | Element_count_changes ->
+  | Invariant_may_fail _ | Preserved_invariant _ | Loop_invariant _ | Visited_out_of_order
+  | Element_count_changes ->
       Invariant
   | Lambda_promise _ | Postcondition _ | Callback_promise _ | Impl_callback_ensures _
   | Trait_callback_ensures _ ->

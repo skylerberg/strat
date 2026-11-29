@@ -28,7 +28,7 @@ let list_uses : Intrinsic.operation -> Types.capability list = function
       [ Built_in System ]
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Handle_release | Coroutine_start
-      | Coroutine_resume | Coroutine_suspend | Shared_new | Holds_invariant | System_is_os _
+      | Coroutine_resume | Coroutine_suspend | Shared_new | System_is_os _
       | System_is_architecture _ | Libc_number _ )
   | Scalar _ | Buffer _ | Lend _ ->
       []
@@ -221,9 +221,6 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
         with
         capture_free_parameters = [ "work" ];
       }
-  | Runtime Holds_invariant ->
-      make ~generics:[ "Value" ] ~output:(Returns bool)
-        [ input "value" value; input "clause" uint64 ]
   | Runtime (Shared_new | Shared_update | Shared_key) -> (
       let shared = Types.make_builtin Shared ~arguments:[ Type value ] in
       match operation with

@@ -52,9 +52,8 @@ let check_clauses (state : State.state) (name : Syntax.name) clauses =
   end
 
 let check (state : State.state) =
-  if not (Path.is_derived_method state.key.path) then
-    match state.definition.kind with
-    | Syntax.Function { signature; _ } | Method_declaration signature ->
-        check_clauses state (Resolve.Names.extract_signature_name signature) signature.clauses
-    | Theorem { name; clauses; _ } -> check_clauses state name clauses
-    | _ -> ()
+  match state.definition.kind with
+  | Syntax.Function { signature; _ } | Method_declaration signature ->
+      check_clauses state (Resolve.Names.extract_signature_name signature) signature.clauses
+  | Theorem { name; clauses; _ } -> check_clauses state name clauses
+  | _ -> ()

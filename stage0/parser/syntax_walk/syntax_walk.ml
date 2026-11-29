@@ -100,10 +100,6 @@ let walk_expression_children visit (value : Syntax.expression) =
   | Self_type_value | Expression_error ->
       ()
   | Name name | Resolved { name; _ } -> visit.name name
-  | Method_cost_of { self_type; _ } -> walk_type_expression visit self_type
-  | Holds_invariant { value; self_type; _ } ->
-      visit.expression value;
-      walk_type_expression visit self_type
   | String literal -> walk_string_literal visit literal
   | Member (base, name) ->
       visit.expression base;

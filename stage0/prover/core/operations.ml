@@ -63,13 +63,13 @@ let list_impl_packages (environment : State.environment) (ty : Types.ty) =
     ((match ty with Types.Named { path; _ } -> [ Path.locate_package path ] | _ -> [])
     @ [ Path.locate_package environment.current; Path.standard_package ])
 
-let find_written_equal (environment : State.environment) (query : Query.t) ty left right =
+let find_equal (environment : State.environment) (query : Query.t) ty left right =
   let equal = Well_known.locate_method Equal_equal in
   let trait : Types.trait_reference =
     { trait = Well_known.make_path equal.owner; trait_arguments = []; associated = [] }
   in
   match Encoding.find_impl environment trait ty with
-  | Some (((Impl { is_derived = false; _ } : Path.t) as impl), substitution) -> (
+  | Some (((Impl _ : Path.t) as impl), substitution) -> (
       let evidence : Types.evidence = Impl { impl; substitution } in
       match Contracts.find_method_contract environment trait equal.name evidence with
       | Some contract when contract.is_logic_function ->
@@ -86,61 +86,13 @@ let find_written_equal (environment : State.environment) (query : Query.t) ty le
       | _ -> None)
   | _ -> None
 
-let make_derived_equal (frame : State.frame) (ty : Types.ty) left right =
-  let symbol = Logic.Symbol.Equal ty in
-  let equal = Logic.Apply (symbol, [ left; right ]) in
-  (match
-     ( Encoding.find_visible_type frame.environment ty,
-       Encoding.find_constructors frame.environment ty )
-   with
-  | Some (interface, _), Some shape
-    when List.exists Encoding.is_standard_equal interface.derives
-         && not (Logic.mentions frame.bound equal) ->
-      Facts.run_once_at_top_level frame (Derived_equality equal) @@ fun top_level ->
-      let fields_equal (variant, fields) =
-        Logic.conjunction
-          (List.map
-             (fun (field, field_type) ->
-               let select = Encoding.select_field top_level.environment ty variant field in
-               let left = select left and right = select right in
-               if Encoding.is_equality_identity top_level.environment field_type then
-                 Logic.equal left right
-               else if Encoding.find_float_format field_type <> None then
-                 make_float_equal left right
-               else
-                 match
-                   find_written_equal top_level.environment top_level.query field_type left right
-                 with
-                 | Some equal -> equal
-                 | None ->
-                     let symbol = Logic.Symbol.Equal field_type in
-                     Logic.Apply (symbol, [ left; right ]))
-             fields)
-      in
-      let defined =
-        match shape with
-        | [ ((None, _) as record) ] -> fields_equal record
-        | variants ->
-            Logic.disjunction
-              (List.map
-                 (fun ((variant, _) as one) ->
-                   let is_variant term =
-                     Logic.Is (Encoding.make_constructor_symbol ty variant, term)
-                   in
-                   Logic.(is_variant left &&& is_variant right &&& fields_equal one))
-                 variants)
-      in
-      Facts.define top_level equal defined
-  | _ -> ());
-  equal
-
 let make_equality (frame : State.frame) (ty : Types.ty) left right =
   if Encoding.is_equality_identity frame.environment ty then Logic.equal left right
   else if Encoding.find_float_format ty <> None then make_float_equal left right
   else
-    match find_written_equal frame.environment frame.query ty left right with
+    match find_equal frame.environment frame.query ty left right with
     | Some equal -> equal
-    | None -> make_derived_equal frame ty left right
+    | None -> Logic.Apply (Logic.Symbol.Equal ty, [ left; right ])
 
 let find_width (ty : Types.ty) = Option.map fst (Types.find_integer_bits ty)
 

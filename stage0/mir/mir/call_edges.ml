@@ -1,12 +1,10 @@
-type entered = [ `Default of Path.t | `Invariant of Path.t * Z.t ]
+type entered = [ `Default of Path.t ]
 
 module Entered_table = Hashtbl.Make (Structural_key.Make (struct
   type t = entered
 end))
 
 type lookups = { interface : Interface.Lookups.t; mir : Parts.lookups }
-
-let find_head (ty : Types.ty) = match ty with Named { path; _ } -> Some path | _ -> None
 
 let normalize interface ty =
   Interface.Impls.normalize interface ~list_bounds:Interface.Impls.list_no_bounds ty
@@ -392,9 +390,6 @@ let find_assumed_laws (interface : Interface.Lookups.t) ~is_assumed_by_the_calle
       { impl; trait = satisfied; type_ = of_type; origin = None; is_assumed_by_the_callee })
     (match evidence with
     | Bound -> None
-    | Impl { impl = Path.Impl { is_derived = true; _ } as derived; _ }
-    | Derived_for_view { viewed = Path.Impl { is_derived = true; _ } as derived; _ } ->
-        Some (derived, true)
     | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } ->
         if states_laws interface satisfied.trait then
           Some (impl, is_assumed_by_the_callee || is_assumed_by_an_impl)
@@ -405,17 +400,6 @@ let list_laws_of_bound (interface : Interface.Lookups.t) ~self_type ~is_assumed_
   List.filter_map
     (find_assumed_laws interface ~is_assumed_by_the_callee)
     (list_satisfied_bounds interface [ (self_type, trait) ])
-
-let list_laws_of_fields (interface : Interface.Lookups.t) derived_path =
-  let derived = Interface.Definition.read_impl_interface interface derived_path in
-  List.filter
-    (fun (laws : assumed_laws) -> not (Path.equal laws.impl derived_path))
-    (List.filter_map
-       (find_assumed_laws interface ~is_assumed_by_the_callee:true)
-       (list_satisfied_bounds interface
-          (List.map
-             (fun field_type -> (field_type, derived.implements))
-             (list_instance_field_types interface derived.for_type))))
 
 let list_laws_of_generics (interface : Interface.Lookups.t) instance path
     (instantiation : Types.instantiation) =
@@ -501,30 +485,7 @@ let collect (lookups : lookups) instance visit_roots =
       (fun (assumed : assumed_laws) ->
         let origin = match through with Some (origin, _) -> origin | None -> statement.origin in
         laws := { assumed with origin = Some origin } :: !laws)
-      (list_laws_assumed_at lookups.interface instance statement);
-    match statement.kind with
-    | Basic (Call { call; _ } | Lend { call; _ }) -> add_invariant_check ~through ~instance call
-    | Basic
-        ( Assign _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
-        | Ghost_assert _ | Proof _ | Evaluated_assert _ )
-    | For _
-    | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo)
-    | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Yield _ ->
-        ()
-  and add_invariant_check ~through ~instance (call : Tree.call) =
-    match (call.callee.target, call.arguments) with
-    | ( Intrinsic { operation = Runtime Holds_invariant; type_arguments = [ Type checked ] },
-        [ _; { value = Immediate { value = Integer index; _ }; _ } ] ) -> (
-        match
-          (find_head checked, Option.bind (find_head checked) (Parts.read_type_clauses lookups.mir))
-        with
-        | Some type_, Some { form = clauses; _ } -> (
-            match List.nth_opt clauses.invariants (Z.to_int index) with
-            | Some { clause; is_executable = true; _ } when enters (`Invariant (type_, index)) ->
-                visit_formula ~through ~instance clause
-            | Some _ | None -> ())
-        | _ -> ())
-    | _ -> ()
+      (list_laws_assumed_at lookups.interface instance statement)
   in
   visit_roots
     ~code:(visit_code ~through:None ~instance)
@@ -905,9 +866,9 @@ let find_proven_law_formulas (lookups : lookups) path =
     (Interface.Definition.find_impl_interface lookups.interface path)
 
 let list_law_dependencies (lookups : lookups) (path : Path.t) =
-  match (path, find_proven_law_formulas lookups path) with
-  | Path.Impl { is_derived = true; _ }, _ | _, None -> []
-  | _, Some (substitution, formulas) ->
+  match find_proven_law_formulas lookups path with
+  | None -> []
+  | Some (substitution, formulas) ->
       List.concat_map (list_formula_dependencies lookups substitution) formulas
 
 let list_laws_assumed_by_proof (lookups : lookups) path =
@@ -948,10 +909,7 @@ let list_laws_assumed_by_proof (lookups : lookups) path =
       laws.is_assumed_by_the_callee || not (Option.equal Path.equal proven (Some laws.impl)))
     (of_code @ of_contract @ of_inherited_contract @ of_type_clauses @ of_proven_laws)
 
-let list_assumed_laws (lookups : lookups) path =
-  match path with
-  | Path.Impl { is_derived = true; _ } -> list_laws_of_fields lookups.interface path
-  | _ -> list_laws_assumed_by_proof lookups path
+let list_assumed_laws (lookups : lookups) path = list_laws_assumed_by_proof lookups path
 
 let list_own_law_proofs (lookups : lookups) path =
   match Interface.Definition.find_impl_interface lookups.interface path with

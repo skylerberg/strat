@@ -476,6 +476,12 @@ let describe : Typing.t -> Nodes.description = function
         (say
            "`Default` is derived as each field's default, so only a record can derive it: no \
             variant of this type is its default. Write the `impl`, which says which variant is.")
+  | Deserialize_with_invariant { at = origin } ->
+      make Cannot_derive (Build.at origin)
+        (say
+           "`serialization.Deserialize` cannot be derived for a type with an `invariant`: a value \
+            read from data might break the invariant. Write the `impl`, which checks the invariant \
+            before constructing the value.")
   | Derived_without_equal { at = origin; written } ->
       make Cannot_derive (Build.at origin)
         (say "Deriving " @ tick written

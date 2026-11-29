@@ -845,7 +845,7 @@ let check_file database (file : Path.file) =
   List.fold_left
     (fun count (declaration : Resolve.Names.declaration) ->
       let key = declaration.key in
-      if Path.is_derived_impl key.path then count
+      if declaration.kind = Impl && Source.Node_order.is_synthetic (names.read_order key) then count
       else
         match Database.read_checked_body database key with
         | Some checked ->

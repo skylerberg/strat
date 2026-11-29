@@ -44,7 +44,6 @@ let lower (context : Context.t) (runtime : Intrinsic.runtime) =
              Integer UInt64 ))
   | Shared_update ->
       Context.raise_bug "shared_update is lowered with the call of its function value"
-  | Holds_invariant -> Context.raise_bug "holds_invariant is lowered with its type's invariant"
   | Handle_release ->
       let released =
         Emit_c.Ir_builder.allocate_local builder (Value (Ground.make_builtin Handle))

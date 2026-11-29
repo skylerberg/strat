@@ -311,7 +311,7 @@ let () =
   Harness.test "a law is not proven through a helper that compares a type deriving from its field"
     (fun () ->
       expect_codes Fixtures.Prover.law_proven_through_a_helper_comparing_a_type_that_derives_from_it
-        [ "prover.law"; "prover.circular_proof" ]);
+        [ "prover.law"; "prover.law" ]);
   Harness.test
     "a law and a recursion that reach an impl through an associated type's bound are found"
     (fun () ->
@@ -2757,18 +2757,15 @@ let () =
         "prover.termination");
   Harness.test "a call of a derived method that calls back is recursion through derived code"
     (fun () ->
-      Support.expect_one_diagnostic ~check
-        ~says:
-          "This call to `Holder.default` reaches back here through code that its `impl` derives. \
-           No measure can be stated for that code, so the recursion cannot be shown to end."
-        Fixtures.Prover.default_calling_a_derived_default_that_calls_it_back "prover.termination");
+      expect_codes Fixtures.Prover.default_calling_a_derived_default_that_calls_it_back
+        [ "prover.termination"; "prover.termination" ]);
   Harness.test "an equal that compares its receiver with the operator is recursion" (fun () ->
       expect_one_termination_failure ~says:"give the function a `decreases` clause"
         Fixtures.Prover.equal_comparing_its_receiver_with_the_operator);
   Harness.test "an equal that compares its receiver in a derived wrapper assumes its own laws"
     (fun () ->
       expect_codes Fixtures.Prover.equal_comparing_its_receiver_through_a_derived_wrapper
-        (laws_of_equal @ [ "prover.circular_proof" ]));
+        (laws_of_equal @ [ "prover.termination" ] @ laws_of_equal @ [ "prover.termination" ]));
   Harness.test "an equal that compares lists of its own type passes its impl to the list's equal"
     (fun () ->
       expect_codes Fixtures.Prover.tree_equal_comparing_its_lists_of_children laws_of_equal);
@@ -4744,4 +4741,15 @@ let () =
         \  ensures counter.limit == old(counter.limit)\n\
          {\n\
         \  require_limit_kept(mut counter, bump)\n\
-         }\n")
+         }\n");
+  Harness.test "a 16-variant enum deriving Equal, Hash, and Ordered proves" (fun () ->
+      let variants =
+        List.init 16 (fun index ->
+            if index mod 4 = 0 then
+              Printf.sprintf "  | Payload%d(value: Int64, label: String)" index
+            else Printf.sprintf "  | Tag%d" index)
+      in
+      let source =
+        "type Token =\n" ^ String.concat "\n" variants ^ "\n  derives Equal, Hash, Ordered\n"
+      in
+      expect_proven source)

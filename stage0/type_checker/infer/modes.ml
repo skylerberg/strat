@@ -189,7 +189,7 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
   | Mut, (Temporary | With_mode (Own, _)) ->
       State.report state (Temporary_passed_mut { at = Written value.id; recipient })
   | Own, With_mode (Own, _) ->
-      if not (Path.is_derived_method state.key.path) then
+      if not (Source.Node_order.is_synthetic state.order) then
         State.check_when_final state (fun () ->
             let final_type = State.finalize_type state type_ in
             if

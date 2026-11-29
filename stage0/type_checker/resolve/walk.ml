@@ -590,10 +590,6 @@ and resolve_expression state scope (value : Syntax.expression) =
       set_target state name (Definition (kind, path))
   | Resolved { name; path; variant = Some variant } ->
       set_target state name (Variant (path, variant))
-  | Method_cost_of { self_type; _ } -> resolve_type_expression state scope self_type
-  | Holds_invariant { value; self_type; _ } ->
-      resolve_expression state scope value;
-      resolve_type_expression state scope self_type
   | Member _ -> resolve_member_chain state scope value
   | Bracket (base, items) -> resolve_bracket state scope value base items
   | Call (callee, arguments) ->

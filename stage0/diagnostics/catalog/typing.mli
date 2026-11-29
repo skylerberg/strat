@@ -187,6 +187,7 @@ type t =
   | Field_not_derivable of { at : Source.origin; written : Source.origin Description.range }
   | Potential_not_plain of { at : Source.origin }
   | Default_of_sum of { at : Source.origin }
+  | Deserialize_with_invariant of { at : Source.origin }
   | Derived_without_equal of { at : Source.origin; written : Source.origin Description.range }
   | Field_lacks_impl of {
       at : Source.origin;

@@ -47,9 +47,6 @@ val lower_indirect_call :
   Lowered.place ->
   unit
 
-val run_in_type_definition :
-  Lowering.state -> source:Resolve.Names.key -> Ground.ty -> (unit -> 'a) -> 'a
-
 val begin_output : Lowering.state -> Lowered.place
 val echo : Lowering.state -> Lowered.place -> Ground.ty -> site:Lowered.site -> unit
 
