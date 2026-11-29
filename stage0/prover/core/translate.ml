@@ -62,8 +62,8 @@ let is_capability_implementation (lookups : Lookups.t) (path : Path.t) =
   | Method { owner; _ } -> (
       match Interface.Definition.find_impl_interface lookups.interface owner with
       | Some impl ->
-          Resolve.Names.find_kind lookups.interface.names impl.implements.trait
-          = Some Resolve.Names.Capability
+          (Interface.Definition.read_trait_interface lookups.interface impl.implements.trait)
+            .is_capability
       | None -> false)
   | _ -> false
 

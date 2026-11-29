@@ -400,7 +400,9 @@ type assumed_laws = {
 }
 
 let states_laws (interface : Interface.Lookups.t) trait =
-  match interface.find_trait_header trait with Some header -> header.laws <> [] | None -> false
+  match Interface.Definition.find_trait_interface interface trait with
+  | Some trait -> trait.laws <> []
+  | None -> false
 
 let find_assumed_laws (interface : Interface.Lookups.t) ~is_assumed_by_the_callee
     { satisfied; of_type; evidence; is_assumed_by_an_impl } =
@@ -856,12 +858,16 @@ let list_law_proofs (lookups : lookups) package (trait : Types.trait_reference)
     match (left, right) with Type left, Type right -> Types.equal left right | _ -> left = right
   in
   let named_laws =
-    match (Interface.Impls.find_head for_type, lookups.interface.find_trait_header trait.trait) with
-    | Some type_head, Some header ->
+    match
+      ( Interface.Impls.find_head for_type,
+        Interface.Definition.find_trait_interface lookups.interface trait.trait )
+    with
+    | Some type_head, Some declared ->
         List.concat_map
-          (fun law ->
-            lookups.interface.names.list_law_proofs package { trait = trait.trait; law; type_head })
-          header.laws
+          (fun (law, _) ->
+            Interface.Definition.list_law_proofs lookups.interface ~package ~trait:trait.trait ~law
+              ~type_head)
+          declared.laws
     | _ -> []
   in
   List.filter_map
@@ -902,7 +908,7 @@ let find_proven_impl (lookups : lookups) path =
         (Interface.Definition.find_impl_interface lookups.interface path)
 
 let list_trait_laws (lookups : lookups) trait =
-  match lookups.interface.names.find_key trait with
+  match Interface.Definition.find_key lookups.interface trait with
   | Some key -> (lookups.mir.read_contract_part key).laws
   | None -> []
 

@@ -1,12 +1,3 @@
-let find_written_entries (definition : Syntax.definition) =
-  match definition.kind with
-  | Function { signature; _ } | Method_declaration signature ->
-      List.find_map
-        (fun (clause : Syntax.clause) ->
-          match clause.kind with Modifies entries -> Some entries | _ -> None)
-        signature.clauses
-  | _ -> None
-
 let has_todo (tree : Mir.t) =
   let has_todo = ref false in
   Mir.iter_code
@@ -16,9 +7,9 @@ let has_todo (tree : Mir.t) =
   !has_todo
 
 let is_trait_method (interface : Interface.Lookups.t) key =
-  match interface.names.find_container key with
-  | Some container -> (
-      match (interface.names.read_definition container).kind with Trait _ -> true | _ -> false)
+  match Interface.Definition.find_container interface key with
+  | Some container ->
+      Option.is_some (Interface.Definition.find_trait_interface interface container.path)
   | None -> false
 
 let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
@@ -49,7 +40,7 @@ let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
       | [] -> ()
       | _ :: _ -> (
           let name_parameter position = (Types.read_parameter_at signature position).name in
-          let written_entries = find_written_entries (interface.names.read_definition key) in
+          let written_entries = context.lookups.find_written_modifies key in
           let find_storage_field (container : Types.modified) =
             match
               Interface.Definition.find_field_path_type interface ~package
@@ -91,16 +82,10 @@ let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
                       interface Types.no_substitution)
                  [ tree.body.code ])
           in
-          let read_written_part (entry : Syntax.expression) =
-            Option.bind (Interface.Elaborator.split_part entry) (fun (root, names, is_elements) ->
+          let read_written_part (entry : Lookups.written_modifies_entry) =
+            Option.bind entry.part (fun { root; field_path; is_elements } ->
                 Option.map
-                  (fun position ->
-                    ( {
-                        Types.position;
-                        field_path = List.map (fun (name : Syntax.name) -> name.text) names;
-                        is_elements;
-                      },
-                      root ))
+                  (fun position -> ({ Types.position; field_path; is_elements }, root))
                   (Types.find_parameter_position signature root))
           in
           let reported = ref [] in
@@ -119,8 +104,8 @@ let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
                 let entries = Option.value written_entries ~default:[] in
                 let ranges =
                   List.map
-                    (fun (entry : Syntax.expression) ->
-                      { Catalog.covering = [ Core.Written entry.id ] })
+                    (fun (entry : Lookups.written_modifies_entry) ->
+                      { Catalog.covering = [ entry.origin ] })
                     entries
                 in
                 let contained =
@@ -141,18 +126,18 @@ let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
                        last_entry =
                          Option.bind written_entries (fun entries ->
                              Option.map
-                               (fun (last : Syntax.expression) -> Core.Written last.id)
+                               (fun (last : Lookups.written_modifies_entry) -> last.origin)
                                (List.nth_opt entries (List.length entries - 1)));
                        replaced_entry =
                          (match contained with
-                         | (index, _) :: _ -> Some (Core.Written (List.nth entries index).id)
+                         | (index, _) :: _ -> Some (List.nth entries index).origin
                          | [] -> None);
                        removed_entries =
                          (match contained with
                          | _ :: rest ->
                              List.map
-                               (fun (index, (entry : Syntax.expression)) ->
-                                 (Core.Written entry.id, Catalog.read_entry_siblings ranges index))
+                               (fun (index, (entry : Lookups.written_modifies_entry)) ->
+                                 (entry.origin, Catalog.read_entry_siblings ranges index))
                                rest
                          | [] -> []);
                      })
@@ -189,8 +174,8 @@ let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
                           Named_part_changed
                             (Catalog.read_entry_siblings
                                (List.map
-                                  (fun (entry : Syntax.expression) ->
-                                    { Catalog.covering = [ Core.Written entry.id ] })
+                                  (fun (entry : Lookups.written_modifies_entry) ->
+                                    { Catalog.covering = [ entry.origin ] })
                                   entries)
                                index)
                         else if
@@ -205,7 +190,7 @@ let check (context : Context.context) (key : Resolve.Names.key) (tree : Mir.t) =
                         Catalog.Usage
                           (Unmodified_part
                              {
-                               entry = Written (List.nth entries index).id;
+                               entry = (List.nth entries index).origin;
                                function_ = key.path;
                                parameter = root;
                                part = written;

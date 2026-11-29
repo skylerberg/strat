@@ -23,8 +23,9 @@ type t = {
 }
 
 let make_positions (lookups : lowered_lookups) =
-  Lowering.Positions.create lookups.interface.names ~source:lookups.source
-    ~read_source:lookups.read_source
+  Lowering.Positions.create
+    ~find_key:(Interface.Definition.find_key lookups.interface)
+    ~source:lookups.source ~read_source:lookups.read_source
 
 let make_env backend = Lowering.make_env backend.lookups.system backend.lookups.interface
 
@@ -43,15 +44,9 @@ let stop_evaluation evaluated stop =
 type location = Lowering.Positions.location = { file : Path.file; line : int; column : int }
 
 let locate_todo_type (lookups : lowered_lookups) positions (path : Path.t) =
-  let names = lookups.interface.names in
-  match
-    Option.map
-      (fun key -> (names.read_definition key, lookups.source.read_spans key))
-      (names.find_key path)
-  with
-  | Some ({ kind = Type_definition { name; _ }; _ }, spans) ->
-      Lowering.Positions.locate positions path spans.(name.id).start
-  | Some _ | None ->
+  match lookups.find_type_name_offset path with
+  | Some offset -> Lowering.Positions.locate positions path offset
+  | None ->
       raise_bug "%s is reached as a type defined as todo, and has no definition" (Path.show path)
 
 let resolve_position backend site : Emit_c.position =

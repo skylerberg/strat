@@ -20,7 +20,7 @@ type placed = { key : Resolve.Names.key; diagnostic : Catalog.diagnostic }
 let place (key : Resolve.Names.key) diagnostic = { key; diagnostic = Catalog.Package diagnostic }
 
 let read_definition (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
-  lookups.interface.names.read_definition declaration.key
+  lookups.names.read_definition declaration.key
 
 let find_header (definition : Syntax.definition) : Core.origin =
   match definition.kind with
@@ -54,8 +54,7 @@ let check_sealed (lookups : Lookups.t) (declaration : Resolve.Names.declaration)
     | _ -> false
   in
   match
-    if is_sealed then Resolve.Namespace.find_impl_heads lookups.interface.names declaration.key.path
-    else None
+    if is_sealed then Resolve.Namespace.find_impl_heads lookups.names declaration.key.path else None
   with
   | Some (trait, type_) -> (
       match (Types.find_sealed_implementors trait, Well_known.find_builtin_type type_) with
@@ -131,7 +130,7 @@ let check_method_names (lookups : Lookups.t) (declaration : Resolve.Names.declar
   | Types.Named { path; _ }, Some trait when not trait.is_capability ->
       let list_of_array = Types.find_list_of_array impl.for_type in
       let list_counted_members owner =
-        Resolve.Names.list_members_visible_to_package lookups.interface.names
+        Resolve.Names.list_members_visible_to_package lookups.names
           ~package:declaration.key.module_.package owner
       in
       List.filter_map
@@ -545,7 +544,7 @@ let check_overlaps (lookups : Lookups.t) (declaration : Resolve.Names.declaratio
             List.filter_map
               (Interface.Definition.find_impl_interface lookups.interface)
               (Interface.Impls.list_impls_of_trait_for_type lookups.interface ~trait ~type_ name))
-          (Resolve.Names.list_transitive_dependencies lookups.interface.names package)
+          (Resolve.Names.list_transitive_dependencies lookups.names package)
       in
       List.filter_map
         (fun (other : Types.impl_interface) ->
@@ -580,7 +579,7 @@ let check_type lookups ~list_contained (declaration : Resolve.Names.declaration)
 let must_be_used (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
   (match declaration.visibility with Private | Internal -> true | Public | Public_opaque -> false)
   && declaration.key.ordinal = 0
-  && Option.is_none (lookups.interface.names.find_container declaration.key)
+  && Option.is_none (lookups.names.find_container declaration.key)
   && Option.is_none (Well_known.of_path declaration.key.path)
   && (not (Path.is_entry_point declaration.key.path))
   &&
@@ -775,7 +774,7 @@ type check =
   | Unexported of Resolve.Names.key * use
 
 let check_definition (lookups : Lookups.t) key check_declaration =
-  let names = lookups.interface.names in
+  let names = lookups.names in
   try check_declaration (names.read_declaration key)
   with Interface.Properties.Recursion_limit diagnostic ->
     [ { key; diagnostic = Catalog.Typing diagnostic } ]

@@ -1,5 +1,5 @@
 let list_laws (environment : State.environment) trait =
-  match environment.lookups.interface.names.find_key trait with
+  match Interface.Definition.find_key environment.lookups.interface trait with
   | Some key ->
       let source = Contracts.read_source_at_key environment.lookups key in
       List.map

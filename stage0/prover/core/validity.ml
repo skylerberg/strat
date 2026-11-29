@@ -188,7 +188,7 @@ let find_type_declaration (environment : State.environment) (ty : Types.ty) =
       | Some declaration -> declaration
       | None ->
           let declaration =
-            if Resolve.Names.find_kind environment.lookups.interface.names path = Some Type then
+            if Interface.Definition.find_kind environment.lookups.interface path = Some Type then
               Option.map
                 (fun (source, _, _) ->
                   ( source,
@@ -219,12 +219,12 @@ let find_invariants (environment : State.environment) (ty : Types.ty) =
 let find_module (environment : State.environment) path =
   Option.map
     (fun (key : Resolve.Names.key) -> key.module_)
-    (environment.lookups.interface.names.find_key path)
+    (Interface.Definition.find_key environment.lookups.interface path)
 
 let is_private_to_another_module (environment : State.environment) ~current path =
-  match environment.lookups.interface.names.find_key path with
+  match Interface.Definition.find_key environment.lookups.interface path with
   | Some key ->
-      (environment.lookups.interface.names.read_declaration key).visibility = Resolve.Names.Private
+      Interface.Definition.read_visibility environment.lookups.interface key = Private
       && Some key.module_ <> current
   | None -> false
 

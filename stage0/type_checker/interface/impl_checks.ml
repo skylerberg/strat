@@ -133,7 +133,7 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
                 match member.path with
                 | Method { name; receiver; _ } -> Some (name, receiver)
                 | _ -> None)
-              (lookups.names.list_contained state.key)
+              (Definition.list_contained lookups state.key)
           in
           List.iter
             (function
@@ -282,12 +282,13 @@ let list_named_definitions (resolved : Resolve.resolved) clauses =
   List.rev !targets
 
 let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trait declaration =
-  match state.lookups.names.find_key declaration with
+  let elaboration = Lookups.Internal.read_elaboration state.elaboration in
+  match Definition.find_key state.lookups declaration with
   | None -> ()
   | Some key ->
       let written = list_callback_contracts state.definition in
-      let declared_resolution = state.lookups.read_resolved Interface key
-      and written_resolution = state.lookups.read_resolved Interface state.key in
+      let declared_resolution = elaboration.read_resolved Interface key
+      and written_resolution = elaboration.read_resolved Interface state.key in
       List.iter
         (fun (parameter, (clauses : Syntax.clause list)) ->
           let written_clauses = Option.value ~default:[] (List.assoc_opt parameter written) in
@@ -310,7 +311,7 @@ let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trai
                        (fun (clause : Syntax.clause) : Core.origin -> Written clause.id)
                        clauses;
                  }))
-        (list_callback_contracts (state.lookups.names.read_definition key))
+        (list_callback_contracts (elaboration.names.read_definition key))
 
 let check_impl_method (state : Checking.state) (name : Syntax.name) (receiver : Path.receiver)
     (written : Types.signature) (impl : Types.impl_interface) =

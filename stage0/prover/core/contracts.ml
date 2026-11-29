@@ -64,16 +64,16 @@ let list_impl_holes (lookups : Lookups.t) (key : Resolve.Names.key) =
       List.map
         (fun origin -> (contained, Obligation.Node origin))
         (list_todo_origins lookups contained))
-    (lookups.interface.names.list_contained key)
+    (Interface.Definition.list_contained lookups.interface key)
 
 let has_impl_obligations (lookups : Lookups.t) trait =
-  match lookups.interface.find_trait_header trait with
-  | Some header -> header.laws <> []
+  match Interface.Definition.find_trait_interface lookups.interface trait with
+  | Some trait -> trait.laws <> []
   | None -> false
 
 let list_law_holes (lookups : Lookups.t) (impl : Path.t) (trait : Types.trait_reference) for_type
     name =
-  match lookups.interface.names.find_key impl with
+  match Interface.Definition.find_key lookups.interface impl with
   | Some key ->
       list_impl_holes lookups key
       @ List.concat_map

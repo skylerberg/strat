@@ -812,12 +812,24 @@ let find_lowered_lookups (database : t) packages : (Lowering.lowered_lookups, st
   | Error message -> Error message
   | Ok system ->
       drain_lowering database packages;
+      let names = Lookups.make_names database Tracker.untracked in
+      let source = Lookups.make_source database Tracker.untracked in
       Ok
         {
           system;
           read_source = read_source database;
-          source = Lookups.make_source database Tracker.untracked;
+          source;
           interface = make_interface_lookups database;
+          find_type_name_offset =
+            (fun path ->
+              match
+                Option.map
+                  (fun key -> (names.read_definition key, source.read_spans key))
+                  (names.find_key path)
+              with
+              | Some ({ kind = Type_definition { name; _ }; _ }, spans) ->
+                  Some spans.(name.id).start
+              | Some _ | None -> None);
           find_evaluation =
             (fun item ->
               match

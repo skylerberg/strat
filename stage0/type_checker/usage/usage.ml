@@ -1,5 +1,6 @@
 type context = {
   interface : Interface.Lookups.t;
+  names : Resolve.Names.lookups;
   module_ : Path.module_;
   resolved : Resolve.resolved;
   tables : Infer.tables;
@@ -81,8 +82,8 @@ let find_shadowed_constant context (occurrences : binding list) =
   match occurrences with
   | first :: _ when List.for_all may_be_constant occurrences ->
       Option.bind context.tables.local_types.(first.name.id) (fun type_ ->
-          Interface.Definition.find_shadowed_constant context.interface context.module_
-            ~name:first.name.text ~type_)
+          Interface.Definition.find_shadowed_constant context.interface ~names:context.names
+            context.module_ ~name:first.name.text ~type_)
   | _ -> None
 
 let check_unused context (definition : Syntax.definition) =
@@ -287,10 +288,11 @@ let check_self_comparisons context (definition : Syntax.definition) =
   and visit_block (block : Syntax.block) = List.iter visit_statement block.statements in
   match definition.kind with Function { body; _ } | Test { body; _ } -> visit_block body | _ -> ()
 
-let check interface (key : Resolve.Names.key) ~definition ~resolved ~tables ~capability_uses =
-  let context = { interface; module_ = key.module_; resolved; tables; diagnostics = [] } in
+let check interface ~elaboration ~names (key : Resolve.Names.key) ~definition ~resolved ~tables
+    ~capability_uses =
+  let context = { interface; names; module_ = key.module_; resolved; tables; diagnostics = [] } in
   check_unused context definition;
   check_unreachable context definition;
   check_self_comparisons context definition;
-  Unused_capability.find interface key ~definition ~resolved ~capability_uses
+  Unused_capability.find interface ~elaboration key ~definition ~resolved ~capability_uses
   @ List.rev context.diagnostics

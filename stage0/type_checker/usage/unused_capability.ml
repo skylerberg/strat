@@ -61,15 +61,15 @@ let list_test_entries (name : Syntax.string_literal)
 
 let is_checked (interface : Interface.Lookups.t) (key : Resolve.Names.key) =
   key.ordinal = 0
-  && Option.is_none (interface.names.find_container key)
+  && Option.is_none (Interface.Definition.find_container interface key)
   &&
-  match (interface.names.read_declaration key).kind with
+  match Interface.Definition.read_kind interface key with
   | Function | Method | Test -> true
   | Type | Trait | Capability | Constant | Member_constant | Theorem | Impl | Law_proof -> false
 
 let list_bases capabilities = List.map Types.find_base (Types.list_capabilities capabilities)
 
-let find (interface : Interface.Lookups.t) (key : Resolve.Names.key)
+let find (interface : Interface.Lookups.t) ~elaboration (key : Resolve.Names.key)
     ~(definition : Syntax.definition) ~resolved ~capability_uses =
   let entries =
     match definition.kind with
@@ -81,7 +81,7 @@ let find (interface : Interface.Lookups.t) (key : Resolve.Names.key)
   | _ :: _ when is_checked interface key ->
       let used = list_bases capability_uses in
       let context =
-        Interface.Elaborator.create interface resolved (Interface.Impls.read_scope interface key)
+        Interface.Elaborator.create elaboration resolved (Interface.Impls.read_scope interface key)
       in
       let list_declared_bases (entry : written_entry) =
         list_bases

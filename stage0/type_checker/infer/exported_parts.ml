@@ -1,11 +1,11 @@
 let is_public (lookups : Lookups.t) (module_ : Path.module_) name =
-  match lookups.interface.names.find module_ name with
+  match lookups.names.find module_ name with
   | Some entry -> Resolve.Names.is_public entry.visibility
   | None -> true
 
 let is_declared_public (lookups : Lookups.t) path =
-  match lookups.interface.names.find_key path with
-  | Some key -> Resolve.Names.is_public (lookups.interface.names.read_declaration key).visibility
+  match lookups.names.find_key path with
+  | Some key -> Resolve.Names.is_public (lookups.names.read_declaration key).visibility
   | None -> true
 
 let rec is_visible_to_other_packages (lookups : Lookups.t) (path : Path.t) =
@@ -19,7 +19,7 @@ let rec is_visible_to_other_packages (lookups : Lookups.t) (path : Path.t) =
   | Unresolved _ -> false
 
 let is_called_from_other_packages (state : State.state) =
-  Resolve.Names.is_public (state.lookups.interface.names.read_declaration state.key).visibility
+  Resolve.Names.is_public (state.lookups.names.read_declaration state.key).visibility
 
 let check_clauses (state : State.state) (name : Syntax.name) clauses =
   let requires_and_costs =

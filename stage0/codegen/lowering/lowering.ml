@@ -32,6 +32,7 @@ type lowered_lookups = {
   read_source : Path.file -> Source.t;
   source : Resolve.Names.source;
   interface : Interface.Lookups.t;
+  find_type_name_offset : Path.t -> int option;
   find_lowered : Lowered.Item.t -> (lowered, unbuildable) result option;
   find_evaluation : Lowered.Item.t -> evaluation option;
   record_evaluation : Lowered.Item.t -> evaluation -> unit;
@@ -96,7 +97,9 @@ let make_data env item ty encoded =
 
 let render_unit system (interface : Interface.Lookups.t) ~source profile ~read_source ~is_worked_on
     ~find_lowered fragment =
-  let positions = Positions.create interface.names ~source ~read_source in
+  let positions =
+    Positions.create ~find_key:(Interface.Definition.find_key interface) ~source ~read_source
+  in
   Emit_c.render_unit (make_env system interface) profile
     ~resolve_position:(fun site ->
       let { Positions.file; line; column } = Positions.locate_site positions site in

@@ -10,10 +10,10 @@ type context = {
   lookups : Lookups.t;
   package : Path.package;
   list_bounds : Interface.Impls.bounds;
-  mode_keywords : (Syntax.id, Core.mode_keyword) Hashtbl.t;
-  bare_names : (Syntax.id, string) Hashtbl.t Lazy.t;
-  parameter_types : (Syntax.id, Syntax.id) Hashtbl.t Lazy.t;
-  places_without_keyword : (Syntax.id, Language.Mode.t) Hashtbl.t;
+  mode_keywords : (Core.id, Core.mode_keyword) Hashtbl.t;
+  bare_names : (Core.id, string) Hashtbl.t Lazy.t;
+  parameter_types : (Core.id, Core.id) Hashtbl.t Lazy.t;
+  places_without_keyword : (Core.id, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
   origins : Core.origin Local_table.t;
   binding_modes : Language.Mode.t Local_table.t;

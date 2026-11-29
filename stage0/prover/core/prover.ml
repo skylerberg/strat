@@ -96,12 +96,10 @@ let translate_derived_default (lookups : Lookups.t) (key : Resolve.Names.key)
   else []
 
 let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
-  let declaration = lookups.interface.names.read_declaration key
+  let kind = Interface.Definition.read_kind lookups.interface key
   and source = Contracts.read_source_at_key lookups key in
   try
-    match
-      (declaration.kind, lazy (Translate.find_circular_proof lookups source ~path:key.path))
-    with
+    match (kind, lazy (Translate.find_circular_proof lookups source ~path:key.path)) with
     | (Function | Method | Test), _ when Mir.find_code (lookups.mir.read_body_part key) = None -> (
         match Mir.read_defaults lookups.mir key.path with
         | Some { form = _ :: _; _ } ->

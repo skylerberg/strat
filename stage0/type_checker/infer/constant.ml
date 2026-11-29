@@ -100,7 +100,7 @@ let rec check_arithmetic (state : State.state) (value : Syntax.expression) =
   | Prefix (Negate, { kind = Integer _; _ }), _ -> ()
   | (Prefix _ | Binary _), Some type_ -> (
       let evaluate part =
-        Interface.Constants.evaluate_expression state.lookups.interface state.resolved
+        Interface.Constants.evaluate_expression state.lookups.elaboration state.resolved
           ~integer:
             (Option.map
                (fun (bits, is_signed) : Interface.Constants.integer -> { bits; is_signed })

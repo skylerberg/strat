@@ -1,22 +1,11 @@
-let find_signature (environment : State.environment) =
-  match environment.lookups.interface.names.read_definition environment.home with
-  | { kind = Function { signature; body; _ }; _ } -> Some (signature, body)
-  | _ -> None
-
 let make_uses_fix (environment : State.environment) capability : Catalog.Prover.fix list =
-  match find_signature environment with
-  | Some (signature, body) when not environment.inherits_precondition ->
+  match environment.lookups.find_fix_places environment.home with
+  | Some places when not environment.inherits_precondition ->
       [
-        (match
-           ( List.find_opt
-               (fun (clause : Syntax.clause) ->
-                 match clause.kind with Uses _ -> true | _ -> false)
-               signature.clauses,
-             signature.clauses )
-         with
-        | Some uses, _ -> Add_to_uses { capability; uses = Written uses.id }
-        | None, first :: _ -> Add_uses { capability; place = Before_clause (Written first.id) }
-        | None, [] -> Add_uses { capability; place = Before_body (Written body.id) });
+        (match (places.uses, places.first_clause) with
+        | Some uses, _ -> Add_to_uses { capability; uses }
+        | None, Some first -> Add_uses { capability; place = Before_clause first }
+        | None, None -> Add_uses { capability; place = Before_body places.body });
       ]
   | Some _ | None -> []
 
@@ -98,24 +87,19 @@ let find_goal_code (frame : State.frame) term =
   then find_goal term
   else None
 
-let read_requires_clause (signature : Syntax.signature) (origin : Core.origin) =
+let read_requires_clause (places : Lookups.fix_places) (origin : Core.origin) =
   let expression = match origin with Written id | Desugared { construct = id; _ } -> id in
-  match
-    List.find_opt
-      (fun (clause : Syntax.clause) ->
-        match clause.kind with Requires written -> written.id = expression | _ -> false)
-      signature.clauses
-  with
+  match List.assoc_opt expression places.requires_clauses with
   | Some clause -> clause
   | None -> Facts.raise_bug "a `requires` is read that the signature does not write"
 
 let add_requires (frame : State.frame) required : Catalog.Prover.fix list =
-  match find_signature frame.environment with
-  | Some (signature, body) when not frame.environment.inherits_precondition ->
+  match frame.environment.lookups.find_fix_places frame.environment.home with
+  | Some places when not frame.environment.inherits_precondition ->
       let place : Catalog.Prover.clause_place =
         match frame.reading.requires_being_read with
-        | Some origin -> Before_clause (Written (read_requires_clause signature origin).id)
-        | None -> Before_body (Written body.id)
+        | Some origin -> Before_clause (read_requires_clause places origin)
+        | None -> Before_body places.body
       in
       [
         Add_requires

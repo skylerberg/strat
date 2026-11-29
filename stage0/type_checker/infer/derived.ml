@@ -21,22 +21,20 @@ let collapse_spaces text =
 
 let read_derives_entry (lookups : Lookups.t) ~(type_ : Path.t) ~(trait : Path.t) : Syntax.id =
   let key =
-    match lookups.interface.names.find_key type_ with
+    match lookups.names.find_key type_ with
     | Some key -> key
     | None ->
         raise_bug "`%s` derives `%s` and has no declaration" (Path.show type_) (Path.show trait)
   in
   let clauses =
-    match (lookups.interface.names.read_definition key).kind with
+    match (lookups.names.read_definition key).kind with
     | Type_definition { clauses; _ } -> clauses
     | _ -> raise_bug "`%s` derives `%s` and is not a type" (Path.show type_) (Path.show trait)
   in
   match
     List.find_opt
       (fun (_, _, derived) -> Path.equal derived trait)
-      (Interface.Definition.list_derives_entries
-         (lookups.interface.read_resolved Interface key)
-         clauses)
+      (Interface.Definition.list_derives_entries (lookups.read_resolved Interface key) clauses)
   with
   | Some (_, (written : Syntax.path_type), _) -> written.id
   | None ->
@@ -613,7 +611,7 @@ let derive_form (lookups : Lookups.t) (path : Path.t) : Core.t option =
                              ~lends:None)))
                 in
                 let invariant_clauses =
-                  match lookups.interface.names.find_key type_ with
+                  match lookups.names.find_key type_ with
                   | None -> []
                   | Some key -> (
                       match lookups.read_contract key with
