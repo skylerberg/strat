@@ -57,7 +57,7 @@ and capability_reference_kind =
   | Associated_capabilities of name * name
   | Generic_capability of name
 
-and clause = { kind : clause_kind; condition : condition option; id : id }
+and clause = { kind : clause_kind; condition : condition; id : id }
 
 and clause_kind =
   | Uses of capability_use list
@@ -70,7 +70,7 @@ and clause_kind =
 
 and capability_use = {
   capability : capability_reference;
-  unless : condition option;
+  unless : condition;
   unless_values : expression list;
 }
 
@@ -180,7 +180,7 @@ and statement_kind =
   | Assert of { value : expression; by : Language.Proof_method.t option }
   | Statement_error
 
-and loop_clause = { kind : loop_clause_kind; condition : condition option; id : id }
+and loop_clause = { kind : loop_clause_kind; condition : condition; id : id }
 
 and loop_clause_kind =
   | Invariant of expression

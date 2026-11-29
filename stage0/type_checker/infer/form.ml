@@ -586,12 +586,12 @@ let convert_resource form (written : Syntax.resource) : Core.resource =
   | Calls (Call_method (path, method_)) ->
       Calls (Capability_method (resolve_capability path, method_.text))
 
-let build_under_condition form ~id (written : Syntax.condition option) build :
+let build_under_condition form ~id (written : Syntax.condition) build :
     'clause Core.conditional option =
   match (form.tables.conditions.(id), written) with
   | Some holds_when, _ -> Some { holds_when; clause = build (with_condition form holds_when) }
-  | None, None -> Some { holds_when = []; clause = build form }
-  | None, Some _ -> None
+  | None, [] -> Some { holds_when = []; clause = build form }
+  | None, _ :: _ -> None
 
 let apply_conversion form (id : Syntax.id) (inner : Core.expression) (conversion, expected) =
   let origin = make_rewrite_origin id in

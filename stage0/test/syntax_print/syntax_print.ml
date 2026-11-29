@@ -125,16 +125,16 @@ and show_condition (condition : Syntax.condition) =
        condition)
 
 and show_conditional shown = function
-  | Some condition -> make_form "when" [ shown; show_condition condition ]
-  | None -> shown
+  | [] -> shown
+  | condition -> make_form "when" [ shown; show_condition condition ]
 
 and show_capability_use (use : Syntax.capability_use) =
   match (use.unless, use.unless_values) with
-  | None, [] -> show_capability_reference use.capability
+  | [], [] -> show_capability_reference use.capability
   | unless, values ->
       make_form "unless"
         (show_capability_reference use.capability
-         :: Option.to_list (Option.map show_condition unless)
+         :: (match unless with [] -> [] | _ -> [ show_condition unless ])
         @ List.map show_expression values)
 
 and show_clause (clause : Syntax.clause) =

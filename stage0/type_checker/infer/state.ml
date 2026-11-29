@@ -233,12 +233,9 @@ let reduce_condition state (condition : Types.condition) =
   Interface.Impls.decide_condition state.lookups.interface ~list_bounds:(lookup_bounds state)
     condition
 
-let record_condition state id (written : Syntax.condition option) =
+let record_condition state id (written : Syntax.condition) =
   let condition =
-    reduce_condition state
-      (Option.fold ~none:[]
-         ~some:(Interface.Elaborator.elaborate_condition (read_context state))
-         written)
+    reduce_condition state (Interface.Elaborator.elaborate_condition (read_context state) written)
   in
   state.tables.conditions.(id) <- condition;
   condition

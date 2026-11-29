@@ -11,4 +11,4 @@ val check_cost : State.state -> State.env -> Syntax.cost -> unit
 val check_time_terminates : State.state -> Syntax.clause -> uses:Types.capability_set -> unit
 
 val check_under_condition :
-  State.state -> id:Syntax.id -> Syntax.condition option -> (unit -> unit) -> unit
+  State.state -> id:Syntax.id -> Syntax.condition -> (unit -> unit) -> unit

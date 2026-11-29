@@ -60,7 +60,7 @@ and walk_condition visit (condition : Syntax.condition) =
 
 and walk_capability_use visit (use : Syntax.capability_use) =
   walk_capability_reference visit use.capability;
-  Option.iter (walk_condition visit) use.unless;
+  walk_condition visit use.unless;
   List.iter visit.expression use.unless_values
 
 and walk_cost visit (cost : Syntax.cost) =
@@ -81,14 +81,14 @@ and walk_clause visit (clause : Syntax.clause) =
   | Modifies parts -> List.iter visit.expression parts
   | Cost cost -> walk_cost visit cost
   | Clause_error -> ());
-  Option.iter (walk_condition visit) clause.condition
+  walk_condition visit clause.condition
 
 and walk_loop_clause visit (clause : Syntax.loop_clause) =
   (match clause.kind with
   | Invariant value -> visit.expression value
   | Loop_decreases measures -> List.iter visit.expression measures
   | Loop_cost cost -> walk_cost visit cost);
-  Option.iter (walk_condition visit) clause.condition
+  walk_condition visit clause.condition
 
 and walk_string_literal visit (literal : Syntax.string_literal) =
   Option.iter (walk_path visit) literal.tag;

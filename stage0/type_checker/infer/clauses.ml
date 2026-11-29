@@ -93,8 +93,8 @@ let check_time_terminates state (clause : Syntax.clause) ~uses =
       State.report state (Unbounded_time { clause = Written clause.id; condition = unless })
   | _ -> ()
 
-let check_under_condition state ~id (written : Syntax.condition option) check =
+let check_under_condition state ~id (written : Syntax.condition) check =
   match (written, State.record_condition state id written) with
   | _, Some condition -> State.with_added_condition state condition check
-  | Some _, None -> State.report state (Clause_never_holds { at = Written id })
-  | None, None -> State.raise_bug "a clause without a condition never holds"
+  | _ :: _, None -> State.report state (Clause_never_holds { at = Written id })
+  | [], None -> State.raise_bug "a clause without a condition never holds"
