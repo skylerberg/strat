@@ -28,13 +28,13 @@ val eval_body_cost :
   Types.signature ->
   substitution:Types.substitution ->
   self_type:Types.ty ->
-  Logic.term option
+  Vc.evaluated option
 
 val eval_initializer :
   Spec.runner ->
   source:Env.source ->
   substitution:Types.substitution ->
   Mir.t ->
-  (Logic.term * Logic.term list) option
+  Vc.evaluated option
 
 val eval_spec : in_axiom:bool -> Spec.context -> Mir.formula -> Vc.evaluated

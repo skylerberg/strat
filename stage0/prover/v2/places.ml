@@ -365,20 +365,14 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
                     idx_term after
                 in
                 Vc.emit_asserts vc write_ev.bounds_checks;
+                Vc.emit_assumes vc write_ev.frame_assumptions;
                 let potential_vc =
                   Potentials.assume_element_potential_change env symbols base_type ~before:current
                     ~after:write_ev.term ~replaced:read_ev.term ~written:after
                 in
-                let write_inv =
-                  if rest = [] then
-                    Vc.assume_all write_ev.invariant_assumptions @ Vc.assert_all write_ev.invariant_checks
-                  else []
-                in
+                let write_inv = if rest = [] then Vc.assert_all write_ev.invariant_checks else [] in
                 ( inv @ elem_inv_vc @ write_inv,
-                  commit
-                  @ Vc.assume_all write_ev.update_assumptions
-                  @ potential_vc
-                  @ Vc.assume write_ev.valid_assumption,
+                  commit @ Vc.assume_all write_ev.commit_assumptions @ potential_vc,
                   write_ev.term,
                   (node, origin, Store.Single idx_term) :: accesses )
             | Range { node; start; stop; origin; _ } ->

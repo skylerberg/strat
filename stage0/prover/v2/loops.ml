@@ -159,8 +159,9 @@ type started_loop = {
   after_head_defs_vc : Vc.block;
 }
 
-let start_loop (ctx : Places.context) ~cost_store ~entry_store ~(loop : Mir.loop) ~invariants
+let start_loop ?holds_parts (ctx : Places.context) ~cost_store ~entry_store ~(loop : Mir.loop) ~invariants
     ~modified_parts ~extra_before_vc ~prepare_head =
+  let holds_parts = Option.value holds_parts ~default:modified_parts in
   let preserved = Places.collect_preserved_invariants ctx cost_store modified_parts in
   let before_vc, (loop_costs_opt, havoced_store) =
     Vc.build (fun b ->
@@ -171,7 +172,7 @@ let start_loop (ctx : Places.context) ~cost_store ~entry_store ~(loop : Mir.loop
               let changed = Places.build_changed_parts ctx cost_store modified_parts in
               let holds =
                 Places.build_changed_parts ctx cost_store
-                  (List.map (fun (k, _) -> (k, [])) modified_parts)
+                  (List.map (fun (k, _) -> (k, [])) holds_parts)
               in
               Some
                 ( tracker,
@@ -825,10 +826,34 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
                 let ivc, im = Vc.build (fun b -> read_model b store) in
                 (ivc, Some (read_model, im))
           in
+          let next_callee = Callee.resolve env ctx.substitution next.target ~lends:None ~uses:next.uses in
+          let holds_parts =
+            let states_only_amortized =
+              match next_callee.target with
+              | Definition { contract = Some contract; _ } ->
+                  let next_costs =
+                    List.concat_map
+                      (fun (c : Contracts.clauses) -> c.costs)
+                      (Contracts.list_clause_sets contract)
+                  in
+                  List.exists
+                    (fun (cost : Mir.cost) ->
+                      cost.amortized
+                      && not
+                           (List.exists
+                              (fun (other : Mir.cost) ->
+                                (not other.amortized) && other.resource = cost.resource)
+                              next_costs))
+                    next_costs
+              | _ -> false
+            in
+            if states_only_amortized then modified_parts
+            else Places.collect_modified_parts ctx store [ bindings; body ]
+          in
           let head_model_ref = ref None in
           let started =
             start_loop ctx ~cost_store:store ~entry_store:(Store.with_visited store (Some empty_visited))
-              ~loop ~invariants ~modified_parts ~extra_before_vc:(init_model_vc @ entry_visited_vc)
+              ~loop ~invariants ~modified_parts ~holds_parts ~extra_before_vc:(init_model_vc @ entry_visited_vc)
               ~prepare_head:(fun b havoced lc ->
                 let hs = Store.with_visited havoced (Some head_visited) in
                 Vc.emit_assumes b [ head_len_fact; Logic.less_equal (Logic.int 0) head_len ];
@@ -854,7 +879,6 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
                 in
                 (hs, hs, Option.map (fun _ -> head_len) lc, head_model_vc))
           in
-          let next_callee = Callee.resolve env ctx.substitution next.target ~lends:None ~uses:next.uses in
           let pre_next_measure_vc, pre_next_measure =
             Vc.build (fun b ->
                 match decreases with

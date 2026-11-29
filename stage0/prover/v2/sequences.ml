@@ -1,10 +1,9 @@
 type element_write = {
   term : Logic.term;
   bounds_checks : Vc.check list;
-  update_assumptions : Logic.term list;
+  frame_assumptions : Logic.term list;
+  commit_assumptions : Logic.term list;
   invariant_checks : Vc.check list;
-  invariant_assumptions : Logic.term list;
-  valid_assumption : Logic.term;
 }
 
 let pure = Vc.pure
@@ -89,24 +88,6 @@ let read_storage_element (env : Env.t) ~source ~origin ~is_ghost seq_ty seq_term
         in_bounds)
     seq_ty seq_term index_term
 
-let update_sequence_axioms element old_seq new_seq index new_value =
-  let len_old = make_length element old_seq in
-  let len_new = make_length element new_seq in
-  let other_var = Symbols.make_variable "seq.other" in
-  let other = Logic.Symbol other_var in
-  [
-    Logic.equal len_new len_old;
-    Logic.equal (make_at element new_seq index) new_value;
-    Logic.forall
-      ~trigger:[ make_at element new_seq other ]
-      ( [ (other_var, Logic.Int) ],
-        Logic.(
-          less_equal (int 0) other
-          &&& less other len_old
-          &&& not_ (equal other index)
-          ==> equal (make_at element new_seq other) (make_at element old_seq other)) );
-  ]
-
 let write_element (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq_term index_term
     new_value =
   let location = Env.locate env source origin in
@@ -125,14 +106,30 @@ let write_element (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq
         | Some (_, model) -> model
         | None -> Env.raise_bug "updated sequence has no model"
       in
-      let update_assumes =
-        update_sequence_axioms element old_model new_model index_term new_value
-        @ [
-            make_each_sum symbols element (fun sum measure ->
-                Logic.equal
-                  (Logic.add (sum new_model) (measure (make_at element old_model index_term)))
-                  (Logic.add (sum old_model) (measure new_value)));
-          ]
+      let len_new = make_length element new_model in
+      let other_var = Symbols.make_variable "seq.other" in
+      let other = Logic.Symbol other_var in
+      let frame_assumes =
+        [
+          Logic.equal len_new len;
+          Logic.forall
+            ~trigger:[ make_at element new_model other ]
+            ( [ (other_var, Logic.Int) ],
+              Logic.(
+                less_equal (int 0) other
+                &&& less other len
+                &&& not_ (equal other index_term)
+                ==> equal (make_at element new_model other) (make_at element old_model other)) );
+        ]
+      in
+      let value_assumes =
+        [
+          Logic.equal (make_at element new_model index_term) new_value;
+          make_each_sum symbols element (fun sum measure ->
+              Logic.equal
+                (Logic.add (sum new_model) (measure (make_at element old_model index_term)))
+                (Logic.add (sum old_model) (measure new_value)));
+        ]
       in
       let cap_assumes =
         match Encoding.find_storage_element seq_ty with
@@ -165,10 +162,9 @@ let write_element (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq
       {
         term = updated_term;
         bounds_checks = [ bounds_check ];
-        update_assumptions = update_assumes @ cap_assumes;
+        frame_assumptions = frame_assumes @ cap_assumes;
+        commit_assumptions = value_assumes @ [ valid_assumption ];
         invariant_checks = elem_checks;
-        invariant_assumptions = [];
-        valid_assumption;
       }
 
 let read_range (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost seq_ty seq_term

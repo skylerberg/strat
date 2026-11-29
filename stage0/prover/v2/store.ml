@@ -188,21 +188,36 @@ let remove_locals store keys =
       })
     store keys
 
-let merge ~condition left right =
+let merge ?vc ?symbols ~condition left right =
+  let types =
+    Locals.merge (fun _ a b -> match (a, b) with Some t, _ -> Some t | None, b -> b)
+      left.types right.types
+  in
   let locals =
     Locals.merge
-      (fun _ left_val right_val ->
+      (fun id left_val right_val ->
         match (left_val, right_val) with
         | Some a, Some b when a = b -> Some a
-        | Some a, Some b -> Some (Logic.ite condition a b)
+        | Some a, Some b -> (
+            match (vc, symbols) with
+            | Some vc, Some symbols -> (
+                match (a, b) with
+                | Logic.Boolean _, Logic.Boolean _ -> Some (Logic.ite condition a b)
+                | _ ->
+                    let sort =
+                      match Locals.find_opt id types with
+                      | Some ty -> Encoding.sort_of ty
+                      | None -> Logic.Int
+                    in
+                    let joined = Logic.Symbol (Symbols.fresh symbols "joined" sort) in
+                    Vc.emit_assume vc (Logic.( ==> ) condition (Logic.equal joined a));
+                    Vc.emit_assume vc (Logic.( ==> ) (Logic.not_ condition) (Logic.equal joined b));
+                    Some joined)
+            | _ -> Some (Logic.ite condition a b))
         | Some a, None -> Some a
         | None, Some b -> Some b
         | None, None -> None)
       left.locals right.locals
-  in
-  let types =
-    Locals.merge (fun _ a b -> match (a, b) with Some t, _ -> Some t | None, b -> b)
-      left.types right.types
   in
   let aliases =
     Locals.merge
@@ -228,14 +243,22 @@ let merge ~condition left right =
       (fun acc (term, knowledge) -> if List.mem_assoc term acc then acc else (term, knowledge) :: acc)
       left.callables right.callables
   in
+  let list_renamings incoming_locals =
+    Locals.fold
+      (fun id joined acc ->
+        match Locals.find_opt id incoming_locals with
+        | Some incoming when incoming != joined && incoming <> joined -> (incoming, joined) :: acc
+        | _ -> acc)
+      locals []
+  in
   let spent =
-    List.map
-      (fun (counter, left_amt) ->
-        match List.assoc_opt counter right.costs.spent with
-        | Some right_amt when left_amt = right_amt -> (counter, left_amt)
-        | Some right_amt -> (counter, Logic.ite condition left_amt right_amt)
-        | None -> (counter, left_amt))
-      left.costs.spent
+    Costs.join_spent left.costs.spent
+      ~paths:
+        [
+          (condition, list_renamings left.locals, left.costs.spent);
+          (Logic.not_ condition, list_renamings right.locals, right.costs.spent);
+        ]
+      ~name:Fun.id
   in
   let conditional_counters =
     List.fold_left

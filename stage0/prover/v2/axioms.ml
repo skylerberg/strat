@@ -227,10 +227,13 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
             in
             match entry with
             | Some { path; substitution; try_inline } ->
-                ( Arithmetic_theory.axioms_for_constant env symbols
+                let const_axioms, const_notes =
+                  Arithmetic_theory.axioms_for_constant env symbols
                     ~eval_initializer:(Lower.eval_initializer cache.runner)
-                    ~path ~substitution ~try_inline symbol,
-                  [] )
+                    ~path ~substitution ~try_inline symbol
+                in
+                List.iter (register_note cache) const_notes;
+                (const_axioms, [])
             | None -> ([], []))
         | Can_call _ | Function _ ->
             let array_model_axioms =
@@ -282,11 +285,12 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
             | None -> ([], []))
         | Potential_measure elem -> (Potentials.axioms_for_potential_measure elem, [])
         | Method_cost { metric; method_; trait_arguments; self_type } ->
-            let cost_axioms, is_unbounded =
+            let cost_axioms, cost_notes, is_unbounded =
               Method_costs.axioms_for_method_cost env symbols ~eval_formula
                 ~eval_body_cost:(Lower.eval_body_cost cache.runner)
                 metric method_ ~trait_arguments self_type
             in
+            List.iter (register_note cache) cost_notes;
             if is_unbounded then
               Tables.Symbol_table.replace cache.unbounded_method_costs symbol (method_, self_type);
             (cost_axioms, [])

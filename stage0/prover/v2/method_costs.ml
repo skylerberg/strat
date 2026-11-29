@@ -75,7 +75,7 @@ let find_method_cost_bound (env : Env.t) (symbols : Symbols.t) ~eval_formula ~ev
   | Method { owner = trait; name } -> (
       if Well_known.is Copyable trait then
         if is_plain env self_type && not (holds self_type) then
-          Some (Costs.least_amount (Metric metric))
+          Some (Vc.pure (Costs.least_amount (Metric metric)))
         else None
       else
         let reference : Types.trait_reference = { trait; trait_arguments; associated = [] } in
@@ -132,7 +132,7 @@ let find_method_cost_bound (env : Env.t) (symbols : Symbols.t) ~eval_formula ~ev
                           (Contracts.list_clause_sets contract))
                 in
                 match (stated_bound, impl) with
-                | Some bound, _ -> Some bound
+                | Some bound, _ -> Some (Vc.pure bound)
                 | None, Impl { trait = { path = trait; _ }; _ }
                   when (not has_own_generics)
                        && (Well_known.is Equal trait || Well_known.is Hash trait
@@ -154,9 +154,11 @@ let axioms_for_method_cost (env : Env.t) (symbols : Symbols.t) ~eval_formula ~ev
   match find_method_cost_bound env symbols ~eval_formula ~eval_body_cost metric method_
           ~trait_arguments self_type
   with
-  | Some bound ->
-      ([ lower_bound; Logic.less_equal (Logic.Symbol symbol) (Logic.larger bound least) ], false)
-  | None -> ([ lower_bound ], true)
+  | Some (ev : Vc.evaluated) ->
+      ( lower_bound :: Logic.less_equal (Logic.Symbol symbol) (Logic.larger ev.term least) :: ev.assumptions,
+        ev.notes,
+        false )
+  | None -> ([ lower_bound ], [], true)
 
 let compute_method_cost (metric : Language.Metric.t) (callee : Callee.t) =
   match callee.target with

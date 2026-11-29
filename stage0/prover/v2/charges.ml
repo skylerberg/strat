@@ -247,9 +247,7 @@ let spend_forgotten tracker roots ~(before : Store.t) ~(after : Store.t) =
     else
       let counted = Costs.count_whole_potential ~blocked_holders:tracker.blocked_holders delta in
       Store.spend after (fun (counter : Costs.counter) ->
-          match (counter.resource, counter.counting) with
-          | Metric Time, Units when counter.amortized -> counted
-          | _ -> Costs.zero)
+          if counter.amortized then counted else Costs.zero)
 
 let spend_provided (store : Store.t) potential =
   if store.costs.spent = [] then store

@@ -101,7 +101,7 @@ and lower_block vc (ctx : Places.context) (store : Store.t) (block : Mir.block) 
   in
   { value; breaks = out.breaks; cancels = out.cancels }
 
-and merge_two_arms vc ~condition (then_vc, (then_out : Places.block_outcome))
+and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Places.block_outcome))
     (else_vc, (else_out : Places.block_outcome)) : Places.block_outcome =
   let not_cond = Logic.not_ condition in
   Vc.emit_branch vc
@@ -113,7 +113,12 @@ and merge_two_arms vc ~condition (then_vc, (then_out : Places.block_outcome))
   let value =
     match (then_out.value, else_out.value) with
     | Some (s1, v1), Some (s2, v2) ->
-        Some (Store.merge ~condition s1 s2, if v1 = v2 then v1 else Logic.ite condition v1 v2)
+        let merged_store =
+          if Option.is_none ctx.spec && ctx.bound_vars = [] then
+            Store.merge ~vc ~symbols:ctx.runner.symbols ~condition s1 s2
+          else Store.merge ~condition s1 s2
+        in
+        Some (merged_store, if v1 = v2 then v1 else Logic.ite condition v1 v2)
     | Some (s1, v1), None ->
         Vc.emit_guard vc condition;
         Some (s1, v1)
@@ -137,7 +142,7 @@ and lower_choice vc (ctx : Places.context) (store : Store.t) (choice : Mir.choic
       bind_block vc ctx store condition (fun after_cond cond_term ->
           let then_arm = Vc.build (fun b -> lower_block b (with_path ctx cond_term) after_cond then_)
           and else_arm = Vc.build (fun b -> lower_block b (with_path ctx (Logic.not_ cond_term)) after_cond else_) in
-          merge_two_arms vc ~condition:cond_term then_arm else_arm)
+          merge_two_arms vc ctx ~condition:cond_term then_arm else_arm)
   | Connective { connective; left; right } ->
       bind_block vc ctx store left (fun after_left left_term ->
           let eval_right_on =
@@ -151,8 +156,8 @@ and lower_choice vc (ctx : Places.context) (store : Store.t) (choice : Mir.choic
           in
           let merged =
             match connective with
-            | And | Implies -> merge_two_arms vc ~condition:left_term (right_vc, right_out) short_arm
-            | Or -> merge_two_arms vc ~condition:left_term short_arm (right_vc, right_out)
+            | And | Implies -> merge_two_arms vc ctx ~condition:left_term (right_vc, right_out) short_arm
+            | Or -> merge_two_arms vc ctx ~condition:left_term short_arm (right_vc, right_out)
           in
           let value =
             match (merged.value, right_out.value) with
@@ -190,11 +195,11 @@ and lower_choice vc (ctx : Places.context) (store : Store.t) (choice : Mir.choic
                               and fall_arm =
                                 Vc.build (fun fb -> lower_cases fb (with_path inner_ctx (Logic.not_ guard_term)) after_guard rest)
                               in
-                              merge_two_arms b ~condition:guard_term val_arm fall_arm))
+                              merge_two_arms b inner_ctx ~condition:guard_term val_arm fall_arm))
                 and unmatched_arm =
                   Vc.build (fun b -> lower_cases b (with_path ctx (Logic.not_ test_term)) after_test rest)
                 in
-                merge_two_arms vc ~condition:test_term matched_arm unmatched_arm)
+                merge_two_arms vc ctx ~condition:test_term matched_arm unmatched_arm)
       in
       lower_cases vc ctx store cases
 
@@ -496,9 +501,10 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
                   let candidate = build_canonical_lambda vc ctx ~lambda_body ~captures:cap_vals ~result_type in
                   if
                     (not is_spec) && store.costs.spent <> []
-                    && List.exists
-                         (fun m -> Option.is_some (Charges.find_lambda_cost ctx.lambda_costs candidate m))
-                         [ Language.Metric.Time; Allocations; Allocated_bytes ]
+                    && (Option.is_some (Store.find_callable store candidate)
+                       || List.exists
+                            (fun m -> Option.is_some (Charges.find_lambda_cost ctx.lambda_costs candidate m))
+                            [ Language.Metric.Time; Allocations; Allocated_bytes ])
                   then None
                   else Some candidate
                 with Env.Unsupported _ -> None)
@@ -985,12 +991,12 @@ let eval_initializer (runner : Spec.runner) ~source ~substitution (code : Mir.t)
     let vc =
       Vc.build_block (fun b ->
           lower_body b init_runner ~lambda_costs:(Charges.create_lambda_costs ()) ~source ~substitution
-            ~is_ghost:true ~lambdas:code.lambdas ~termination:None
+            ~is_ghost:false ~lambdas:code.lambdas ~termination:None
             ~exits:
               { Places.no_exits with on_return = (fun _ _ _ v _ -> Option.iter (fun t -> returned := Some t) v) }
             Store.empty code.body)
     in
-    Option.map (fun term -> (term, Vc.collect_assumptions vc)) !returned
+    Option.map (fun term -> Vc.flatten_to_evaluated vc term) !returned
   with Env.Unsupported _ -> None
 
 let rec drop_parameter_branches parameter_symbols (term : Logic.term) =
@@ -1042,38 +1048,42 @@ let eval_body_cost (runner : Spec.runner) metric path (signature : Types.signatu
             ~body:(Some code.body)
         in
         let spents = ref [] in
-        ignore
-          (Vc.build_block (fun b ->
-               Locals.iter
-                 (fun key term ->
-                   Option.iter
-                     (fun ty -> Vc.emit_assume b (Validity_theory.make_valid_term env ty term))
-                     (Locals.find_opt key store.types))
-                 store.locals;
-               lower_body b runner ~lambda_costs ~source ~substitution ~is_ghost:false
-                 ~lambdas:code.lambdas ~charges:tracker ~termination:None
-                 ~exits:
-                   {
-                     Places.no_exits with
-                     on_return =
-                       (fun _ _ s result_opt _ ->
-                         let raw = Store.lookup_spent s counter in
-                         let spent =
-                           match (metric, result_opt) with
-                           | Language.Metric.Time, Some res ->
-                               Logic.add raw (Potentials.compute_potential env runner.symbols result_type res)
-                           | _ -> raw
-                         in
-                         spents := spent :: !spents);
-                   }
-                 store code.body));
+        let body_vc =
+          Vc.build_block (fun b ->
+              Locals.iter
+                (fun key term ->
+                  Option.iter
+                    (fun ty -> Vc.emit_assume b (Validity_theory.make_valid_term env ty term))
+                    (Locals.find_opt key store.types))
+                store.locals;
+              lower_body b runner ~lambda_costs ~source ~substitution ~is_ghost:false
+                ~lambdas:code.lambdas ~charges:tracker ~termination:None
+                ~exits:
+                  {
+                    Places.no_exits with
+                    on_return =
+                      (fun _ _ s result_opt _ ->
+                        let raw = Store.lookup_spent s counter in
+                        let spent =
+                          match (metric, result_opt) with
+                          | Language.Metric.Time, Some res ->
+                              Logic.add raw (Potentials.compute_potential env runner.symbols result_type res)
+                          | _ -> raw
+                        in
+                        spents := spent :: !spents);
+                  }
+                store code.body)
+        in
         match !spents with
         | [] -> None
         | first :: rest ->
             let most = List.fold_left Logic.larger first rest in
             Option.map
               (fun bound ->
-                match counter.counting with Units -> Costs.reduce_constants bound | At_most | Exactly -> bound)
+                let bound =
+                  match counter.counting with Units -> Costs.reduce_constants bound | At_most | Exactly -> bound
+                in
+                Vc.flatten_to_evaluated body_vc bound)
               (drop_parameter_branches param_syms most)
       with Env.Unsupported _ -> None)
   | _ -> None

@@ -231,21 +231,22 @@ let constant_term (env : Env.t) (symbols : Symbols.t) path substitution :
     [ Vc.Register_constant { symbol; path; substitution; try_inline = true } ] )
 
 let axioms_for_constant (env : Env.t) (symbols : Symbols.t) ~eval_initializer ~path ~substitution
-    ~try_inline symbol : Logic.term list =
+    ~try_inline symbol : Logic.term list * Vc.note list =
   let ty =
     Encoding.substitute_type env substitution
       (Interface.Definition.read_constant_type env.lookups.interface path)
   in
   Symbols.declare symbols (Logic.Constant (symbol, Encoding.sort_of ty));
   let valid = Validity_theory.make_valid_term env ty (Logic.Symbol symbol) in
-  let inline_axioms =
-    if not try_inline then []
+  let inline_axioms, notes =
+    if not try_inline then ([], [])
     else
       match find_constant_initializer env path with
       | Some (Some src, code) -> (
           match eval_initializer ~source:src ~substitution code with
-          | Some (value_term, assumes) -> assumes @ [ Logic.equal (Logic.Symbol symbol) value_term ]
-          | None -> [])
-      | _ -> []
+          | Some (ev : Vc.evaluated) ->
+              (ev.assumptions @ [ Logic.equal (Logic.Symbol symbol) ev.term ], ev.notes)
+          | None -> ([], []))
+      | _ -> ([], [])
   in
-  valid :: inline_axioms
+  (valid :: inline_axioms, notes)

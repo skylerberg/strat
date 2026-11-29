@@ -17,9 +17,9 @@ val axioms_for_constant :
     (source:Env.source ->
     substitution:Types.substitution ->
     Mir.t ->
-    (Logic.term * Logic.term list) option) ->
+    Vc.evaluated option) ->
   path:Path.t ->
   substitution:Types.substitution ->
   try_inline:bool ->
   Logic.symbol ->
-  Logic.term list
+  Logic.term list * Vc.note list

@@ -1,10 +1,9 @@
 type element_write = {
   term : Logic.term;
   bounds_checks : Vc.check list;
-  update_assumptions : Logic.term list;
+  frame_assumptions : Logic.term list;
+  commit_assumptions : Logic.term list;
   invariant_checks : Vc.check list;
-  invariant_assumptions : Logic.term list;
-  valid_assumption : Logic.term;
 }
 
 val make_length : Types.ty -> Logic.term -> Logic.term

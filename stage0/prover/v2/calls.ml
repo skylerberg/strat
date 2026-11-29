@@ -565,8 +565,8 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
             Sequences.write_element env symbols ~source:ctx.source ~origin storage_type current index
               final_val
           in
-          Vc.emit_assumes vc write_ev.update_assumptions;
-          Vc.emit_assume vc write_ev.valid_assumption;
+          Vc.emit_assumes vc write_ev.frame_assumptions;
+          Vc.emit_assumes vc write_ev.commit_assumptions;
           Vc.emit_block vc
             (Potentials.assume_element_potential_change env symbols storage_type ~before:current
                ~after:write_ev.term ~replaced:read_before.term ~written:final_val);
