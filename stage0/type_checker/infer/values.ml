@@ -181,7 +181,6 @@ let rec check_string_literal state env ?expected (value : Syntax.expression)
                   if not (Types.is_error tag_type) then
                     State.report state (Not_a_tag { at = Written literal.id; tag_type }));
           tag_type
-      | Some (Unknown report) -> Types.Error report
       | _ -> State.make_error_type state (Tag_not_a_type { at = Written tag.last.id }))
 
 and check_owned state env (value : Syntax.expression) expected =

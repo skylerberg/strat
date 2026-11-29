@@ -32,7 +32,6 @@ let check_resource state (resource : Syntax.resource) =
               (No_method
                  { at = Written method_.id; owner = Path_owner capability; name = method_.text })
         | _ -> ())
-    | Some (Unknown _) -> ()
     | _ ->
         State.report state
           (Counted_not_a_capability { at = Written path.id; written = Names.cover_path path.path })
@@ -47,7 +46,6 @@ let check_resource state (resource : Syntax.resource) =
       | Some (Local _), Some local_type ->
           State.report state
             (Counted_not_a_function { at = Written name.id; name = name.text; type_ = local_type })
-      | Some (Unknown _), _ -> ()
       | _ -> State.report state (Counted_neither { at = Written name.id; name = name.text }))
 
 let check_cost_operand state (cost : Syntax.cost) (operand : Interface.Elaborator.cost_operand) =

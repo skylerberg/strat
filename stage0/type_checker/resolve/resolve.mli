@@ -37,7 +37,6 @@ type target = Walk.target =
   | Visited
   | Final
   | Specification_function of specification_function
-  | Unknown of Catalog.reported
 
 type bracket = Walk.bracket = Index | Type_arguments | Method_bracket
 type section = Walk.section = Interface | Contract | Body

@@ -21,11 +21,6 @@ let check_evidence_grants (state : State.state) at evidence =
                  }))))
     (Interface.Grants.list_missing_in_impls state.lookups.interface ~package:state.package impls)
 
-let make_error_type_at state (value : Syntax.expression) diagnostic =
-  match State.find_head state value with
-  | Some { target = Unknown report; _ } -> Types.Error report
-  | _ -> State.make_error_type state diagnostic
-
 type static_ =
   | Static_type of Types.ty
   | Static_trait of Path.t * Types.argument list option
@@ -169,7 +164,7 @@ and check_type_argument state (value : Syntax.expression) : Types.argument =
       | Unevaluated_count -> Types.Value (Value_error Catalog.reported_elsewhere))
   | _ -> (
       let report_not_a_type () =
-        Types.Type (make_error_type_at state value (Not_a_type_argument { at = Written value.id }))
+        Types.Type (State.make_error_type state (Not_a_type_argument { at = Written value.id }))
       in
       match find_static state value with
       | Some (Static_type type_) -> Types.Type type_

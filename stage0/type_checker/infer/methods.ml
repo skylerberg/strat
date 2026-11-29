@@ -85,7 +85,6 @@ and check_named_method_call state env ?expected (value : Syntax.expression)
       Calls.check_arguments_alone state env arguments
         (State.make_error_type state
            (Not_a_function_or_type { at = Written callee.id; name = name.text }))
-  | Unknown report -> Calls.check_arguments_alone state env arguments (Types.Error report)
   | Local _ | Law_parameter _ | Value_parameter _
   | Definition (Constant, _)
   | Field _ | Result_value | Visited ->
@@ -173,8 +172,7 @@ and check_callee_cost state env (value : Syntax.expression) (metric : Language.M
         )
       with
       | ( Some (Local _),
-          (Some (Types.Function _ | Types.Variable _ | Types.Hole | Types.Error _) | None) )
-      | Some (Unknown _), _ ->
+          (Some (Types.Function _ | Types.Variable _ | Types.Hole | Types.Error _) | None) ) ->
           check_specification_function state env value (Callback_cost metric) arguments
       | Some (Local _), Some other ->
           report_not_a_callee

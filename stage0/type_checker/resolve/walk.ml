@@ -25,7 +25,6 @@ type target =
   | Visited
   | Final
   | Specification_function of specification_function
-  | Unknown of Catalog.reported
 
 type bracket = Index | Type_arguments | Method_bracket
 
@@ -36,13 +35,14 @@ type value =
   | Value_law_parameter of int
 
 type word = Meaning of target | Meaning_unless_defined of target | Loop_element
+type capability_parameter = Declared of Path.parameter | Shadowing
 
 type scope = {
   values : (value * Catalog.Resolve.binding) String_map.t;
   words : word String_map.t;
   cost_bound_functions : specification_function String_map.t;
   types : target String_map.t;
-  capability_parameters : target String_map.t;
+  capability_parameters : capability_parameter String_map.t;
   is_lending_method : bool;
 }
 
@@ -75,6 +75,7 @@ type section = Interface | Contract | Body
 type section_names = {
   names : target option array;
   brackets : bracket option array;
+  mutable unresolved : Syntax.id list;
   mutable holes : (Syntax.id * (string * value) list) list;
   mutable diagnostics : Catalog.diagnostic list;
   mutable used_imports : string list;
@@ -96,6 +97,7 @@ let make_section_names size =
   {
     names = Array.make size None;
     brackets = Array.make size None;
+    unresolved = [];
     holes = [];
     diagnostics = [];
     used_imports = [];
@@ -128,21 +130,23 @@ let run_in_section state section walk =
   walk ();
   state.section <- enclosing
 
-let add_diagnostic state diagnostic =
-  let reported = Catalog.Resolve diagnostic in
+let report state diagnostic =
   let names = lookup_current_names state in
-  names.diagnostics <- reported :: names.diagnostics;
-  Catalog.make_reported reported
-
-let report state diagnostic = ignore (add_diagnostic state diagnostic)
+  names.diagnostics <- Catalog.Resolve diagnostic :: names.diagnostics
 
 let set_target state (name : Syntax.name) target =
   (lookup_current_names state).names.(name.id) <- Some target
 
+let mark_unresolved state (name : Syntax.name) =
+  let names = lookup_current_names state in
+  names.unresolved <- name.id :: names.unresolved
+
+let report_unresolved state name diagnostic =
+  report state diagnostic;
+  mark_unresolved state name
+
 let report_unknown state (name : Syntax.name) ~expected =
-  set_target state name
-    (Unknown
-       (add_diagnostic state (Unknown { name = Written name.id; written = name.text; expected })))
+  report_unresolved state name (Unknown { name = Written name.id; written = name.text; expected })
 
 let find_module_item state text = state.lookups.find state.key.module_ text
 
@@ -163,8 +167,7 @@ let find_in_module state module_ (name : Syntax.name) ~types =
       set_target state name (Definition (item.kind, path));
       Some (path, item)
   | Hidden (path, visibility) ->
-      set_target state name
-        (Unknown (add_diagnostic state (Not_visible { name = Written name.id; path; visibility })));
+      report_unresolved state name (Not_visible { name = Written name.id; path; visibility });
       None
   | Absent ->
       report_unknown state name ~expected:(In_module module_);
@@ -177,16 +180,16 @@ let report_unresolved_path_start state (first : Syntax.name) ~written ~may_start
   | Scope.Found_module _ ->
       Compiler_bug.raise_bug ~stage:"Resolve" "`%s` starts a path to a module and is reported"
         first.text
-  | Restricted_module -> add_diagnostic state (Intrinsic_import { name })
+  | Restricted_module -> report state (Intrinsic_import { name })
   | Ambiguous_module (imported, package) ->
-      add_diagnostic state (Import_or_package { name; written = first.text; imported; package })
-  | No_module -> add_diagnostic state (No_module { name; written; path_start = None })
+      report state (Import_or_package { name; written = first.text; imported; package })
+  | No_module -> report state (No_module { name; written; path_start = None })
   | No_package ->
       if state.lookups.module_exists { package = module_.package; modules = [ first.text ] } then
-        add_diagnostic state (No_module { name; written; path_start = Some module_ })
+        report state (No_module { name; written; path_start = Some module_ })
       else if may_start_with_value then
-        add_diagnostic state (Unknown_value_or_module { name; written = first.text })
-      else add_diagnostic state (No_module { name; written; path_start = None })
+        report state (Unknown_value_or_module { name; written = first.text })
+      else report state (No_module { name; written; path_start = None })
 
 let resolve_path state (first : Syntax.name) (rest : Syntax.name list) ~module_lengths
     ~may_start_with_value =
@@ -216,13 +219,11 @@ let resolve_path state (first : Syntax.name) (rest : Syntax.name list) ~module_l
       set_target state first (Module { module_; imported; last_name });
       ignore (find_in_module state module_ item ~types:(item.case = Upper))
   | Error ((failure, failure_length), length) ->
-      let report =
-        report_unresolved_path_start state first
-          ~written:(Names.cover_names (first :: List.take failure_length rest))
-          ~may_start_with_value failure
-      in
-      set_target state first (Unknown report);
-      set_target state (List.nth rest length) (Unknown report)
+      report_unresolved_path_start state first
+        ~written:(Names.cover_names (first :: List.take failure_length rest))
+        ~may_start_with_value failure;
+      mark_unresolved state first;
+      mark_unresolved state (List.nth rest length)
 
 let list_types_with_variant state text =
   let declared_types =
@@ -244,10 +245,8 @@ let list_types_with_variant state text =
 let report_bare_variant state (name : Syntax.name) owners =
   match owners with
   | owner :: other_owners ->
-      set_target state name
-        (Unknown
-           (add_diagnostic state
-              (Bare_variant { name = Written name.id; written = name.text; owner; other_owners })))
+      report_unresolved state name
+        (Bare_variant { name = Written name.id; written = name.text; owner; other_owners })
   | [] -> Compiler_bug.raise_bug ~stage:"Resolve" "`%s` is a variant of no type" name.text
 
 let resolve_written_path state (first : Syntax.name) (rest : Syntax.name list) (last : Syntax.name)
@@ -329,34 +328,28 @@ and resolve_associated_base state scope (base : Syntax.name) (member : Syntax.na
   match String_map.find_opt base.text scope.types with
   | Some parameter -> set_target state base parameter
   | None ->
-      set_target state base
-        (Unknown
-           (add_diagnostic state
-              (Not_a_generic_parameter
-                 { base = Written base.id; written = base.text; member = member.text; associated })))
+      report_unresolved state base
+        (Not_a_generic_parameter
+           { base = Written base.id; written = base.text; member = member.text; associated })
 
 and resolve_capability_reference state scope (reference : Syntax.capability_reference) =
   match reference.kind with
   | Capability_path { path = { modules = []; last; resolved = None }; arguments = []; _ }
     when String_map.mem last.text scope.capability_parameters
          && not (String_map.mem last.text scope.types) ->
-      set_target state last
-        (Unknown
-           (add_diagnostic state
-              (Capability_parameter_without_generic { name = Written last.id; written = last.text })))
+      report_unresolved state last
+        (Capability_parameter_without_generic { name = Written last.id; written = last.text })
   | Capability_path path -> resolve_path_type state scope path
   | Self_capabilities _ -> ()
   | Associated_capabilities (base, member) ->
       resolve_associated_base state scope base member Catalog.Resolve.Associated_capability_set
-  | Generic_capability name ->
-      set_target state name
-        (match String_map.find_opt name.text scope.capability_parameters with
-        | Some target -> target
-        | None ->
-            Unknown
-              (add_diagnostic state
-                 (Unknown_generic_capability
-                    { reference = Written reference.id; written = name.text })))
+  | Generic_capability name -> (
+      match String_map.find_opt name.text scope.capability_parameters with
+      | Some (Declared parameter) -> set_target state name (Capability_parameter parameter)
+      | Some Shadowing -> mark_unresolved state name
+      | None ->
+          report_unresolved state name
+            (Unknown_generic_capability { reference = Written reference.id; written = name.text }))
 
 and resolve_path_type state scope (path : Syntax.path_type) =
   resolve_type_name state scope path.path;
@@ -377,10 +370,8 @@ and count_name state scope (name : Syntax.name) =
           set_target state name
             (Definition (Constant, Top { module_ = state.key.module_; name = name.text }))
       | _ ->
-          set_target state name
-            (Unknown
-               (add_diagnostic state
-                  (Not_a_constant { name = Written name.id; written = name.text }))))
+          report_unresolved state name
+            (Not_a_constant { name = Written name.id; written = name.text }))
 
 and resolve_clause_condition state scope (condition : Syntax.condition) =
   List.iter
@@ -438,9 +429,7 @@ and resolve_local_value state scope (name : Syntax.name) =
       match String_map.find_opt text scope.words with
       | Some (Meaning target) -> set_target state name target
       | Some Loop_element ->
-          set_target state name
-            (Unknown
-               (add_diagnostic state (Loop_element { name = Written name.id; written = text })))
+          report_unresolved state name (Loop_element { name = Written name.id; written = text })
       | (Some (Meaning_unless_defined _) | None) as word -> (
           match (find_module_item state text, word) with
           | Some item, _ when Names.is_value_kind item.kind ->
@@ -448,10 +437,8 @@ and resolve_local_value state scope (name : Syntax.name) =
                 (Definition (item.kind, Top { module_ = state.key.module_; name = text }))
           | _, Some (Meaning_unless_defined target) -> set_target state name target
           | _ ->
-              if text = "null" || text = "nil" then begin
-                set_target state name
-                  (Unknown (add_diagnostic state (Null { name = Written name.id; written = text })))
-              end
+              if text = "null" || text = "nil" then
+                report_unresolved state name (Null { name = Written name.id; written = text })
               else report_unknown state name ~expected:Value_here))
 
 and resolve_name_expression state scope (name : Syntax.name) =
@@ -487,18 +474,16 @@ and resolve_member_chain state scope (value : Syntax.expression) =
       match classify_path_head state scope first.text with
       | `Module -> resolve_expression_path state first members
       | `Ambiguous ->
-          let report =
-            add_diagnostic state
-              (Definition_or_package
-                 {
-                   name = Written first.id;
-                   written = first.text;
-                   module_ = state.key.module_;
-                   member = member.text;
-                 })
-          in
-          set_target state first (Unknown report);
-          set_target state member (Unknown report)
+          report state
+            (Definition_or_package
+               {
+                 name = Written first.id;
+                 written = first.text;
+                 module_ = state.key.module_;
+                 member = member.text;
+               });
+          mark_unresolved state first;
+          mark_unresolved state member
       | `Value -> resolve_expression state scope head)
   | head, _ -> resolve_expression state scope head
 
@@ -544,10 +529,12 @@ and resolve_bracket state scope (value : Syntax.expression) base items =
     items
 
 and check_place state (written : Syntax.expression) (inner : Syntax.expression) =
+  let is_unresolved (name : Syntax.name) =
+    List.mem name.id (lookup_current_names state).unresolved
+  in
   let classify_target value = function
     | Some (Local _ | Field _) -> `Place false
     | Some (Definition (Constant, _)) -> `Place false
-    | Some (Unknown _) -> `Unknown
     | _ -> `Not_a_place value
   in
   let rec classify_head (value : Syntax.expression) =
@@ -555,6 +542,7 @@ and check_place state (written : Syntax.expression) (inner : Syntax.expression) 
     | Member (base, name) -> (
         match find_target state name with
         | Some _ as target -> classify_target value target
+        | None when is_unresolved name -> `Unresolved
         | None -> classify_head base)
     | Parenthesized inner -> classify_head inner
     | Bracket (base, _) -> (
@@ -568,11 +556,12 @@ and check_place state (written : Syntax.expression) (inner : Syntax.expression) 
     | Try base -> (
         match classify_head base with `Place false -> `Not_a_place value | other -> other)
     | Self_value -> `Place false
+    | Name name when is_unresolved name -> `Unresolved
     | Name name -> classify_target value (find_target state name)
     | _ -> `Not_a_place value
   in
   match classify_head inner with
-  | `Place _ | `Unknown -> ()
+  | `Place _ | `Unresolved -> ()
   | `Not_a_place _ -> report state (Not_a_place { written = Written written.id })
 
 and resolve_expression state scope (value : Syntax.expression) =
@@ -890,12 +879,10 @@ let find_shadowed_type state scope text : Catalog.Resolve.binding option =
     | _ -> if List.mem text Prelude.names then Some Prelude_name else None
 
 let report_shadowing state (name : Syntax.name) existing =
-  add_diagnostic state (Shadowed { name = Written name.id; written = name.text; existing })
+  report state (Shadowed { name = Written name.id; written = name.text; existing })
 
 let declare_type state scope (name : Syntax.name) target =
-  Option.iter
-    (fun existing -> ignore (report_shadowing state name existing))
-    (find_shadowed_type state scope name.text);
+  Option.iter (report_shadowing state name) (find_shadowed_type state scope name.text);
   set_target state name Binding;
   { scope with types = String_map.add name.text target scope.types }
 
@@ -946,8 +933,10 @@ let declare_capability_parameters state scope ~(owner : Path.t)
         else
           String_map.add name.text
             (match find_shadowed_type state scope name.text with
-            | Some existing -> Unknown (report_shadowing state name existing)
-            | None -> Capability_parameter { owner; name = name.text })
+            | Some existing ->
+                report_shadowing state name existing;
+                Shadowing
+            | None -> Declared { owner; name = name.text })
             parameters)
       String_map.empty (constrained @ used)
   in

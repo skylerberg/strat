@@ -23,7 +23,6 @@ type target =
   | Visited
   | Final
   | Specification_function of specification_function
-  | Unknown of Catalog.reported
 
 type bracket = Index | Type_arguments | Method_bracket
 type section = Interface | Contract | Body
@@ -37,6 +36,7 @@ type value =
 type section_names = {
   names : target option array;
   brackets : bracket option array;
+  mutable unresolved : Syntax.id list;
   mutable holes : (Syntax.id * (string * value) list) list;
   mutable diagnostics : Catalog.diagnostic list;
   mutable used_imports : string list;

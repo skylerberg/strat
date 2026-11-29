@@ -95,7 +95,6 @@ let describe_target (target : Resolve.target) =
   | Visited -> ("the values of the loop's iterations before, in a loop's clauses", None)
   | Final -> ("a lending method's part as the caller left it, in its `ensures`", None)
   | Specification_function _ -> ("a specification function", None)
-  | Unknown _ -> ("nothing: the name is not known", None)
 
 let explain_resolved (resolved : Resolve.resolved) (name : Syntax.name) =
   match find_at resolved.names name.id with
