@@ -46,6 +46,7 @@ val reset : unit -> unit
 
 module For_testing : sig
   val load_standard_package_database : unit -> string
+  val open_standard_library_database : unit -> Database.t * (unit -> unit)
   val copy_standard_package_database : into:string -> unit
   val build_cold_database : snapshot -> Database.t
   val save : unit -> unit

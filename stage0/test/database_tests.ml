@@ -3281,4 +3281,63 @@ let () =
       let expected_unused = List.filteri (fun index _ -> index mod 2 = 1) dependency_names in
       if List.sort String.compare unused <> List.sort String.compare expected_unused then
         Harness.fail "unused dependencies %s differed from expected %s" (String.concat ", " unused)
-          (String.concat ", " expected_unused))
+          (String.concat ", " expected_unused));
+  Harness.test "exporting a package from a proven database strips proofs and matches a cold build"
+    (fun () ->
+      let directory = Harness.make_scratch_directory "export-package" in
+      let working_path = Filename.concat directory "working.sqlite" in
+      let exported_path = Filename.concat directory "exported.sqlite" in
+      let cold_path = Filename.concat directory "cold.sqlite" in
+      let library =
+        List.hd
+          (Support.setup
+             [
+               ( "lib.main",
+                 "public fn double(value: Int64) -> Int64\n\
+                 \  requires -100 <= value && value <= 100\n\
+                 \  ensures result == value + value\n\
+                  {\n\
+                 \  value + value\n\
+                  }\n" );
+             ])
+      in
+      let standard = Lazy.force standard in
+      let working =
+        Database.open_file working_path ~compiler:Workspace.For_testing.compiler_digest
+          ~loaded:[ standard ] [ library ]
+      in
+      Fun.protect
+        ~finally:(fun () -> Database.close working)
+        (fun () ->
+          let solver =
+            match Solver.find () with Ok solver -> solver | Error message -> failwith message
+          in
+          Database.decide
+            (Database.prove working (In_packages [ library.name ]))
+            (Lazy.from_val solver);
+          Database.commit working;
+          Database.export_package working ~into:exported_path);
+      Database.build_package ~loaded:[ standard ] library ~into:cold_path;
+      let app =
+        Support.setup
+          ~dependencies:[ ("app", "lib") ]
+          [ ("app.main", "use lib.main\npublic fn four() -> Int64 { main.double(2) }\n") ]
+      in
+      let from_exported = Database.create ~loaded:[ standard; exported_path ] app in
+      let from_cold = Database.create ~loaded:[ standard; cold_path ] app in
+      match Database.For_testing.list_differences from_exported from_cold with
+      | [] -> ()
+      | differences ->
+          Harness.fail "exported package differed from cold build: %s"
+            (String.concat ", "
+               (List.map (fun (table, count) -> Printf.sprintf "%s (%d)" table count) differences)));
+  Harness.test "TRUSS_TEST accepts a comma-separated list of substrings" (fun () ->
+      Unix.unsetenv "TRUSS_TEST_SHARE";
+      Unix.putenv "TRUSS_TEST"
+        "a test executable given an argument,listing manifest problems reports unused dependencies";
+      match Process.run Sys.executable_name [] with
+      | 0, output, "" ->
+          if not (String.includes ~affix:"2 tests pass" output) then
+            Harness.fail "expected 2 tests to pass, got:\n%s" output
+      | status, output, errors ->
+          Harness.fail "exited with status %d (stdout: %S, stderr: %S)" status output errors)
