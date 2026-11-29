@@ -289,8 +289,6 @@ may be broken temporarily inside an update.** For example,
 `SortedList.insert` appends an element and then shifts it into place. No
 other code can observe the unsorted intermediate state: the list has no
 aliases, panics terminate the program, and capability calls always return.
-Private `mut self` helpers neither assume nor establish the invariant, so
-`insert` can delegate steps while the list is mid-update.
 
 **An invariant cannot call a function whose proof depends on its type.**
 Function contracts are proven under the assumption that arguments satisfy
@@ -309,7 +307,6 @@ patterns over their fields instead.
 | An invariant belongs to the whole type, never to one variant. | It can state facts across all variants, and a clause after the last variant is unambiguous. Per-variant conditions use `match` or a constrained field type. |
 | An invariant clause calling a module-private definition is opaque outside its module. | Other modules cannot see the private definition and cannot construct a value that breaks the clause without proving it. |
 | A type with an invariant can still expose its fields. | An invariant constrains values; `opaque` controls construction and hides representation ([Visibility](#visibility)). |
-| A private `mut self` helper suspends only its own type's invariant. | Its fields' invariants belong to their types, so the helper assumes and preserves them instead of re-proving unchanged facts such as UTF-8 validity. |
 | Other packages neither assume nor prove an opaque type's invariant. | They cannot construct the type, so they cannot break its invariant. Guarantees for other packages belong in the contracts of its public functions. |
 
 ## Values and ownership
@@ -515,6 +512,7 @@ be stored, passed, and returned.
 | A terminating cursor implements `FiniteCursor`, adding a decreasing `remaining()`. | Loops over it terminate without annotations, and generic code and adapters such as `Take` can bound on it. |
 | `Zip` is a `FiniteCursor` when its first cursor is. | A type has only one `impl` of each trait, so `Zip` cannot also implement it when only its second cursor is finite. |
 | `Chain` and `Peekable` are not `FiniteCursor`s. | Adding two `UInt64` counts can overflow, and a saturating sum need not decrease. |
+| `Enumerate` ends when its next index would be `UInt64.maximum`. | Every index it gives then has a successor, so `index + 1` proves over any source. A `FiniteCursor` source runs out first. Over a source that may never end, a saturated index would repeat, and a checked increment would make every loop over the cursor use `Panic`. A type invariant takes no `when` condition, so the prover cannot carry `index + source.remaining() <= UInt64.maximum` from one `next` to the next to show that a `FiniteCursor` source never reaches the end. |
 
 ### Lambdas
 
@@ -1496,6 +1494,7 @@ pure-expression rule as constants and defaults.
 | `modifies` is explicit and never inferred from the body. | Inferring frame conditions would make callers' proofs depend on callees' bodies, breaking modular verification and compatible upgrades. |
 | `modifies` names the parts that change, not the parts that are kept. | Adding a field to a type then defaults to unchanged in existing functions, matching Boogie, Dafny, and ACSL. |
 | `modifies` belongs to a function, never to a type's field. | A generic function such as `replace[T](target: mut T, value: own T)` replaces any value without knowing its fields, so per-field immutability would break modular generic proofs. |
+| `modifies` also governs disjoint field borrows across `mut` calls. | Because the compiler already checks every `modifies` clause, a call reads the whole `mut` argument and mutates only the listed parts, keeping views of disjoint unmodified fields live without separate borrow-splitting annotations. |
 | Public `requires` and `cost` name only public definitions; `ensures` may name private functions. | Callers in other packages must see `requires` and `cost`, while package-private `ensures` help internal callers. |
 | A function cannot assert facts about itself or its own constants by evaluation. | The proof would otherwise prove its own `ensures` from an evaluation that assumes it. |
 | Bit-level facts use `assert ... by bit_vector`. | Bit-blasting is slow on general queries, so only opt-in assertions use it, as with Verus's `by (bit_vector)`. |

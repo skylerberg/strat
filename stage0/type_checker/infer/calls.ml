@@ -98,39 +98,107 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
         inner
     | _ -> value
   in
+  let satisfies_bounds path arguments =
+    let generics = Instantiation.read_type_generics state path in
+    if List.length generics <> List.length arguments then true
+    else
+      let substitution = Types.make_substitution generics arguments in
+      List.for_all
+        (fun (subject, bound) -> Option.is_some (State.find_evidence state subject bound))
+        (Interface.Impls.list_required_bounds generics substitution)
+  in
   let rec view_parts type_ =
     match State.normalize state type_ with
     | Types.Named { path; arguments } as known when not (Types.is_view known) ->
-        Types.Named
-          {
-            path;
-            arguments =
-              List.map
-                (function
-                  | Types.Type argument ->
-                      let argument = State.normalize state argument in
-                      Types.Type
-                        (if Types.is_viewable argument then Types.make_view argument
-                         else view_parts argument)
-                  | Types.Value _ as count -> count)
-                arguments;
-          }
+        let arguments =
+          List.fold_left
+            (fun (prefix, remaining) argument ->
+              match remaining with
+              | [] -> (prefix, [])
+              | _ :: suffix ->
+                  let viewed =
+                    match argument with
+                    | Types.Type inner ->
+                        let inner = view_parts inner in
+                        Types.Type
+                          (if Types.is_viewable inner then Types.make_view inner else inner)
+                    | Types.Value _ as count -> count
+                  in
+                  let chosen =
+                    if
+                      viewed = argument
+                      || satisfies_bounds path (List.rev_append prefix (viewed :: suffix))
+                    then viewed
+                    else argument
+                  in
+                  (chosen :: prefix, suffix))
+            ([], arguments) arguments
+          |> fst |> List.rev
+        in
+        Types.Named { path; arguments }
     | other -> other
   in
-  let rec is_construction (written : Syntax.expression) =
+  let rec list_tail_expressions (written : Syntax.expression) =
+    match written.kind with
+    | Parenthesized inner -> list_tail_expressions inner
+    | Block body -> list_block_tail_expressions body
+    | If { then_; else_ = Some (Else else_); _ } ->
+        list_block_tail_expressions then_ @ list_block_tail_expressions else_
+    | If { then_; else_ = Some (Else_if branch); _ } ->
+        list_block_tail_expressions then_ @ list_tail_expressions branch
+    | Match { arms; _ } ->
+        List.concat_map
+          (fun (arm : Syntax.arm) ->
+            match arm.body.kind with Expression value -> list_tail_expressions value | _ -> [])
+          arms
+    | _ -> [ written ]
+  and list_block_tail_expressions (body : Syntax.block) =
+    match List.rev body.statements with
+    | { kind = Expression value; _ } :: _ -> list_tail_expressions value
+    | _ -> []
+  in
+  let rec is_branching (written : Syntax.expression) =
+    match written.kind with
+    | If _ | Match _ | Block _ -> true
+    | Parenthesized inner -> is_branching inner
+    | _ -> false
+  in
+  let is_value_construction (written : Syntax.expression) =
     match written.kind with
     | List _ | Map _ -> true
     | Call ({ kind = Name { case = Upper; _ } | Member (_, { case = Upper; _ }); _ }, _) -> true
-    | Parenthesized inner -> is_construction inner
     | _ -> false
   in
+  let is_dataless_variant (written : Syntax.expression) =
+    match written.kind with
+    | Name { case = Upper; _ } | Member (_, { case = Upper; _ }) -> true
+    | _ -> false
+  in
+  let is_diverging_tail (written : Syntax.expression) =
+    match written.kind with Return _ | Break | Continue | Unreachable | Todo -> true | _ -> false
+  in
   let expected =
-    match (mode, inner.kind) with
-    | Read, (If _ | Match _ | Block _)
-      when Types.is_viewable (Conversions.read_expected_head state type_) ->
-        Types.make_view type_
-    | Read, _ when is_construction inner -> view_parts type_
-    | _ -> type_
+    match mode with
+    | Read ->
+        let head = Conversions.read_expected_head state type_ in
+        let live_tails =
+          List.filter (fun tail -> not (is_diverging_tail tail)) (list_tail_expressions inner)
+        in
+        let has_construction = List.exists is_value_construction live_tails in
+        if Types.is_viewable head then
+          if is_branching inner then
+            let viewed = if has_construction then view_parts type_ else type_ in
+            Types.make_view viewed
+          else if has_construction then view_parts type_
+          else type_
+        else if
+          has_construction
+          && List.for_all
+               (fun tail -> is_value_construction tail || is_dataless_variant tail)
+               live_tails
+        then view_parts type_
+        else type_
+    | Mut | Own -> type_
   in
   let actual = Hooks.check_expression state env ~expected inner in
   if inner != value then begin

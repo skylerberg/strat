@@ -1048,6 +1048,20 @@ let list_changes (database : t) (other : t) =
                    (Recipes.list_definition_facts ())))
        replaced)
 
+let export_package (database : t) ~into =
+  let temporary = Printf.sprintf "%s.%d.export" into (Unix.getpid ()) in
+  Fun.protect
+    ~finally:(fun () -> remove_database_file temporary)
+    (fun () ->
+      Store.save database.store ~into:temporary;
+      let copy = Store.open_file temporary in
+      Fun.protect
+        ~finally:(fun () -> Store.close copy)
+        (fun () ->
+          Store.keep_for_dependents copy ~markers:(Kind.encode_markers [ Calls ]);
+          Store.commit copy;
+          Store.save copy ~into))
+
 let build_package ~loaded ?(check = ignore) (package : Project.package) ~into =
   let database = create_in_memory ~loaded ~records_reads:false [ package ] in
   Fun.protect

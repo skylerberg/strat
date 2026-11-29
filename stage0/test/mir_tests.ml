@@ -1306,4 +1306,236 @@ let () =
           let short = count_edges operator 40 and long = count_edges operator 80 in
           if long > (2 * short) + 8 then
             Harness.fail "40 operands make %d edges, and 80 make %d" short long))
-    [ " && "; " || " ]
+    [ " && "; " || " ];
+  Harness.test "implication with `is` bindings lowers to valid MIR across scopes and exits"
+    (fun () ->
+      ignore
+        (lower_graph
+           "fn g(a: Option[Int64], b: Option[Option[Int64]], items: mut List[Int64]) -> Bool {\n\
+           \  let direct = a is Some(value) ==> value > 0\n\
+           \  let nested = b is Some(inner) ==> (inner is Some(value) ==> value > 0)\n\
+           \  if items.get(0) is Some(first) ==> first > 0 {\n\
+           \    mut items.push(1)\n\
+           \  }\n\
+           \  let exited = items.get(0) is Some(first) ==> {\n\
+           \    if first < 0 {\n\
+           \      return false\n\
+           \    }\n\
+           \    first > 0\n\
+           \  }\n\
+           \  direct && nested && exited\n\
+            }\n");
+      ignore
+        (lower_graph
+           "fn make_text(flag: Bool) -> Option[String] {\n\
+           \  if flag { Some(\"hi\") } else { None }\n\
+            }\n\
+            fn g(flag: Bool) -> Bool {\n\
+           \  make_text(flag) is Some(text) ==> text.length() > 0\n\
+            }\n"));
+  Harness.test "extended temporaries in branches, collection literals, and calls lower to valid MIR"
+    (fun () ->
+      ignore
+        (lower_graph
+           "fn take(text: String) -> UInt64 {\n\
+           \  text.length()\n\
+            }\n\n\
+            fn g(ok: Bool, flag: Bool, comment: String) -> UInt64 {\n\
+           \  let direct = take(if ok { comment } else { \"${comment}!\" })\n\
+           \  let matched = take(match ok {\n\
+           \    true => comment\n\
+           \    false => \"${comment}!\"\n\
+           \  })\n\
+           \  let blocked = take({\n\
+           \    let count = 1\n\
+           \    \"${comment}${count}\"\n\
+           \  })\n\
+           \  let message: view String = if ok { comment } else { \"${comment}!\" }\n\
+           \  if flag {\n\
+           \    return direct\n\
+           \  }\n\
+           \  var total = direct + matched + blocked + message.length()\n\
+           \  for i in 0..3 {\n\
+           \    let branch_message: view String = if i == 0 { comment } else { \"${comment}${i}\" }\n\
+           \    total += branch_message.length()\n\
+           \  }\n\
+           \  total\n\
+            }\n");
+      ignore
+        (lower_graph
+           "fn make_text(text: String) -> String {\n\
+           \  \"  ${text}  \"\n\
+            }\n\n\
+            fn g(name: String, other: String) -> UInt64 {\n\
+           \  let xs = [\"${name}!\", name]\n\
+           \  let ys = [name, \"${name}!\"]\n\
+           \  let m = [\"${name}!\": other, name: \"${other}!\"]\n\
+           \  let trimmed = make_text(name).trim()\n\
+           \  let part = [1, 2, 3].split_at(1).first\n\
+           \  xs.length() + ys.length() + m.length() + trimmed.length() + part.length()\n\
+            }\n"))
+
+let () =
+  let decide_termination text names =
+    let lookups = make_call_edge_lookups text in
+    let paths = List.map (Support.make_top_path "app.main") names in
+    Mir.Size_change.decide
+      (List.map (fun path -> (path, Mir.Size_change.summarize lookups path)) paths)
+  in
+  let expect_terminates text names =
+    List.iter
+      (fun (path, (verdict : Mir.Size_change.verdict)) ->
+        if verdict.calls_without_decrease <> [] then
+          Harness.fail "%s has %d calls without decrease" (Path.show path)
+            (List.length verdict.calls_without_decrease))
+      (decide_termination text names)
+  in
+  let expect_fails_termination text names =
+    let failing =
+      List.concat_map
+        (fun (_, (verdict : Mir.Size_change.verdict)) -> verdict.calls_without_decrease)
+        (decide_termination text names)
+    in
+    if failing = [] then Harness.fail "expected size-change termination to fail"
+  in
+  let expr_type =
+    "type Expression =\n\
+    \  | Number(value: Int64)\n\
+    \  | indirect Add(left: Expression, right: Expression)\n\
+    \  | Call(arguments: List[Expression])\n\n"
+  in
+  Harness.test "size-change propagates through Iterable.map on List and view List" (fun () ->
+      expect_terminates
+        (expr_type
+       ^ "fn show_expression(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => show_expression(left).saturating_add(show_expression(right))\n\
+         \    Call(arguments) => {\n\
+         \      let parts = arguments.map(show_expression)\n\
+         \      parts.length()\n\
+         \    }\n\
+         \  }\n\
+          }\n")
+        [ "show_expression" ];
+      expect_terminates
+        (expr_type
+       ^ "fn show_lambda(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => show_lambda(left).saturating_add(show_lambda(right))\n\
+         \    Call(arguments) => {\n\
+         \      let parts = arguments.map(fn(child) { show_lambda(child) })\n\
+         \      parts.length()\n\
+         \    }\n\
+         \  }\n\
+          }\n")
+        [ "show_lambda" ];
+      expect_terminates
+        (expr_type
+       ^ "fn show_viewed(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => show_viewed(left).saturating_add(show_viewed(right))\n\
+         \    Call(arguments) => show_viewed_list(arguments)\n\
+         \  }\n\
+          }\n\
+          fn show_viewed_list(arguments: view List[Expression]) -> UInt64 {\n\
+         \  let parts = arguments.map(show_viewed)\n\
+         \  parts.length()\n\
+          }\n")
+        [ "show_viewed"; "show_viewed_list" ];
+      expect_terminates
+        (expr_type
+       ^ "fn show_viewed_lambda(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => show_viewed_lambda(left).saturating_add(show_viewed_lambda(right))\n\
+         \    Call(arguments) => show_viewed_lambda_list(arguments)\n\
+         \  }\n\
+          }\n\
+          fn show_viewed_lambda_list(arguments: view List[Expression]) -> UInt64 {\n\
+         \  let parts = arguments.map(fn(child) { show_viewed_lambda(child) })\n\
+         \  parts.length()\n\
+          }\n")
+        [ "show_viewed_lambda"; "show_viewed_lambda_list" ];
+      expect_terminates
+        (expr_type
+       ^ "fn map_each[Items: Iterable, Output](items: Items, transform: fn(Items.Element) -> \
+          Output) -> List[Output] {\n\
+         \  items.map(transform)\n\
+          }\n\
+          fn show_via_generic(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => show_via_generic(left).saturating_add(show_via_generic(right))\n\
+         \    Call(arguments) => {\n\
+         \      let parts = map_each(arguments, show_via_generic)\n\
+         \      parts.length()\n\
+         \    }\n\
+         \  }\n\
+          }\n")
+        [ "show_via_generic" ];
+      expect_terminates
+        (expr_type
+       ^ "fn has_zero(expression: Expression) -> Bool {\n\
+         \  match expression {\n\
+         \    Number(value) => value == 0\n\
+         \    Add(left, right) => has_zero(left) || has_zero(right)\n\
+         \    Call(arguments) => arguments.find(has_zero) is Some(_)\n\
+         \  }\n\
+          }\n\
+          fn sum_values(expression: Expression) -> Int64 {\n\
+         \  match expression {\n\
+         \    Number(value) => value\n\
+         \    Add(left, right) => sum_values(left).saturating_add(sum_values(right))\n\
+         \    Call(arguments) =>\n\
+         \      arguments.fold(0, fn(total, child) { total.saturating_add(sum_values(child)) })\n\
+         \  }\n\
+          }\n")
+        [ "has_zero"; "sum_values" ]);
+  Harness.test "size-change rejects Iterable.map on an impl whose element bound makes values"
+    (fun () ->
+      let text =
+        "type Node(children: MakingBox[Node])\n\
+         impl Default for Node {\n\
+        \  fn default() -> Node {\n\
+        \    Node(children: MakingBox(items: []))\n\
+        \  }\n\
+         }\n\
+         type MakingBox[Element: Default](items: List[Element])\n\
+         impl Iterable for MakingBox[Element: Default] {\n\
+        \  type Element = Element\n\
+        \  fn count(self) -> UInt64 { self.items.length() }\n\
+        \  fn element(self, position: UInt64) lends Element {\n\
+        \    self.items[position]\n\
+        \  }\n\
+         }\n\
+         fn walk_node(node: Node) -> UInt64 {\n\
+        \  let counts = node.children.map(walk_node)\n\
+        \  counts.length()\n\
+         }\n"
+      in
+      expect_fails_termination text [ "walk_node" ]);
+  Harness.test "size-change rejects a projection through a trait that can fabricate Self" (fun () ->
+      let text =
+        "trait Fabricating {\n\
+        \  type Element\n\
+        \  fn fabricate() -> Self\n\
+        \  fn each(self, step: fn(Self.Element)) {\n\
+        \    let _ = Self.fabricate()\n\
+        \  }\n\
+         }\n\
+         type Tree(children: List[Tree])\n\
+         impl Fabricating for List[Element] {\n\
+        \  type Element = Element\n\
+        \  fn fabricate() -> List[Element] { [] }\n\
+         }\n\
+         fn walk_generic[Items: Fabricating](items: Items, step: fn(Items.Element)) {\n\
+        \  items.each(step)\n\
+         }\n\
+         fn walk_tree(tree: Tree) {\n\
+        \  walk_generic(tree.children, walk_tree)\n\
+         }\n"
+      in
+      expect_fails_termination text [ "walk_tree" ])

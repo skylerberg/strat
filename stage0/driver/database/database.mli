@@ -8,6 +8,7 @@ val create : ?on_bug:(Compiler_bug.t -> unit) -> ?loaded:string list -> Project.
 val build_package :
   loaded:string list -> ?check:(t -> unit) -> Project.package -> into:string -> unit
 
+val export_package : t -> into:string -> unit
 val update : ?on_bug:(Compiler_bug.t -> unit) -> t -> (Path.file * string option) list -> unit
 
 val relayout :

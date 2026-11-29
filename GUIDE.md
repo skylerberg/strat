@@ -32,11 +32,10 @@ Four decisions shape the language, and you will meet each of them early.
   `uses Console`. A function with no `uses` clause is pure. Tests replace
   the real console, file system, and clock with fakes, so every test is
   deterministic.
-- **Every operation that can fail is a proof obligation.** Where the
+- **Every operation that can fail is a proof obligation.** When the
   compiler cannot prove that an addition fits its type, the code does not
-  compile until you show why it fits or handle the case where it does not.
-  Stopping the program is one way to handle it, which the code writes out
-  and declares with `uses Panic`.
+  compile until you show why it fits or handle the overflow. Stopping the
+  program is one option, written explicitly and declared with `uses Panic`.
 
 Truss has no comments. A comment can go stale without the compiler
 noticing, so what a comment would say lives in a form the compiler checks:
@@ -50,7 +49,7 @@ The chapters fall into three parts:
 |---|---|
 | 1 to 3 | Getting a program running, a first project, and the basics every language has |
 | 4 to 11 | What makes Truss Truss: ownership, types, modules, collections, errors, traits, functions as values, and capabilities |
-| 12 to 16 | Testing, contracts and proofs, parallel and concurrent code, advanced features, and a larger project |
+| 12 to 15 | Testing, contracts and proofs, parallel and concurrent code, and advanced features |
 
 Code in this guide comes in two kinds. A block of Truss code compiles: it is
 a whole file, or one file of a larger program that the chapter shows in
@@ -92,11 +91,8 @@ runs Truss code. It needs two other programs on your `PATH`:
 | A C compiler, `clang` or `cc` | Building programs | `TRUSS_CC` |
 | Z3 5.3.3, as `z3` | Proving programs correct | `TRUSS_Z3` |
 
-Truss builds programs for Linux and macOS, on x86-64 and ARM64. A program
-built on x86-64 needs a CPU of the x86-64-v3 level, which Intel's CPUs have
-had since Haswell (2013) and AMD's since Excavator (2015). A project's
-manifest can name another level ([Projects](#projects)). Check that the
-toolchain runs:
+Truss builds programs for Linux and macOS, on x86-64 and ARM64. Check that
+the toolchain runs:
 
 ```text
 $ truss --version
@@ -203,12 +199,12 @@ main.truss:3:3: error[capabilities.not_available]: This call uses `Console`, whi
 A diagnostic gives the file, line, and column; a code, such as
 `capabilities.not_available`, that names the kind of error; and a message
 that says how to fix it. Many diagnostics also carry a `fix:`, an edit that
-makes the code compile. `truss check --fix` applies every fix that is its
-diagnostic's only fix, then reports what is left. When a check reports
-errors, run it first, then read what it changed: a misspelled label or a
-misplaced `own` is gone, and a diagnostic with a choice of fixes is left for
-you to decide. A fix can add a `.copy()`, which allocates, so keep only the
-copies you want.
+makes the code compile. Read the error before accepting a fix so you address
+the cause rather than a symptom: for an ownership error, the mechanical fix
+may insert `.copy()` when changing a parameter mode or moving with `own` is
+better. For routine edits such as a misspelled label or missing parentheses,
+`truss check --fix` applies every fix that is its diagnostic's only fix and
+leaves diagnostics with multiple choices for you to decide.
 
 ## 2. Programming a Guessing Game
 
@@ -309,19 +305,18 @@ main.truss:6:16: error[capabilities.not_available]: This call uses `Random`, whi
 
 ```text
 $ truss show standard.random.below
-standard/random/random.truss:258
+standard/random/random.truss:283
 public fn below(bound: UInt64) -> UInt64
-  uses Random
-  requires bound > 0
+  uses Random, Panic unless bound > 0
   ensures result < bound
 ```
 
-The signature is more than types. `requires bound > 0` is a precondition
-that every call must meet, and `ensures result < bound` is a postcondition
-that every caller may rely on. That is why `random.below(100) + 1`
-compiles: the compiler proves that a value below 100, plus 1, fits in a
-`UInt64`. An addition it could not prove safe would be an error. You will
-see that happen in [Chapter 3](#integer-overflow).
+The signature is more than types. `Panic unless bound > 0` means a caller
+without `Panic` must prove `bound > 0`, and `ensures result < bound` is a
+postcondition that every caller may rely on. That is why
+`random.below(100) + 1` compiles: the compiler proves that a value below
+100, plus 1, fits in a `UInt64`. An addition the compiler cannot prove safe
+is an error. You will see that happen in [Chapter 3](#integer-overflow).
 
 ### Comparing the guess
 
@@ -402,11 +397,10 @@ main.truss:8:3: error[capabilities.not_available]: This loop has no measure, so 
 ```
 
 Nothing guarantees that the player ever guesses right, so this loop may run
-forever. **In Truss, every function terminates unless it says otherwise**, and
-running forever is a capability like printing: a function that may do it
-declares `uses RunForever`. A loop that the compiler can see ends, such as a
-`for` loop over a range, needs nothing. [Chapter 13](#termination) covers
-termination.
+forever. **In Truss, every function terminates unless it declares `RunForever`**,
+which is a capability like `Console`. A loop that the compiler proves
+terminates, such as a `for` loop over a range, needs no `uses` clause.
+[Chapter 13](#termination) covers termination.
 
 ```truss
 use standard.random
@@ -552,11 +546,11 @@ A few rules about names hold everywhere in Truss:
   1 error
   ```
 
-- **Every variable is used.** A binding that nothing reads is an error. Write
-  `_` in place of a name you do not need.
+- **Unused variables produce a warning.** Write `_` in place of a name you do
+  not need.
 - **Every value is used.** A statement whose value is not `Unit` is an error,
   so a result cannot be dropped by accident. `let _ = expression` discards
-  one on purpose.
+  a value on purpose.
 
 ### Constants
 
@@ -571,13 +565,13 @@ test "a constant" {
 }
 ```
 
-A constant's value can call functions. `truss check` runs them, and the
-program holds the result as data, so a table costs nothing when the program
-starts:
+A constant's value can call functions. `truss check` evaluates them at
+compile time, and the program stores the result as data, so a lookup table
+costs nothing at startup:
 
 ```truss
 fn to_seconds(hours: UInt64) -> UInt64
-  requires hours <= 24
+  requires hours * 60 * 60 <= UInt64.maximum
 {
   hours * 60 * 60
 }
@@ -591,12 +585,12 @@ test "constants that call functions" {
 }
 ```
 
-- **The value is made of literals, other constants, operators, and calls,**
-  and of the records, variants, collections, and strings built from them.
-  An `if` or a loop goes in a function that the value calls.
-- **A function that a constant calls uses no capability.** The compiler has
-  no clock, console, or file to give it, and such a function cannot panic or
-  run forever. A call of `Clock.now()` in a constant is an error:
+- **The value is built from literals, other constants, operators, and calls,**
+  and from records, variants, collections, and strings built from them.
+  An `if` or a loop goes in a function that the constant calls.
+- **A constant's calls use no capability.** The compiler has no clock,
+  console, or file to give them, and a constant cannot panic or run forever.
+  Calling `Clock.now()` in a constant is an error:
 
   ```text
   main.truss:1:24: error[capabilities.not_available]: This call uses `Clock`, but the value of a constant may use no capability. A constant is computed when the program is compiled, and a build has no capabilities.
@@ -606,16 +600,13 @@ test "constants that call functions" {
   1 error
   ```
 
-- **A proof knows the value.** A function that returns `seconds_per_day`
-  can ensure `result == 86400`, although `to_seconds` has no `ensures`,
-  because the check has run it. A proof knows a number, a `Bool`, a
-  `Character`, and the fields of a record or a variant that it can see. It
-  knows a collection, and a type whose fields are hidden from it, by the
-  contracts of the calls that build it.
+- **Proofs know constant values.** Because the compiler evaluates constants
+  when checking the program, contracts and proofs can rely on their values
+  ([Chapter 13](#13-contracts-and-proofs)).
 - **A constant is data,** so its type holds no function and nothing that
-  exists only while the program runs, such as an open file.
-- **A constant cannot depend on itself,** through another constant or
-  through a function that it calls.
+  exists only at run time, such as an open file.
+- **A constant cannot depend on itself,** directly or through a function
+  that it calls.
 
 Truss has no mutable global variables: a top-level `let` never changes, and
 `var` appears only inside functions. State that changes lives in variables,
@@ -710,58 +701,73 @@ Nothing in scope bounds `left` or `right`, so the prover cannot rule out an
 overflow, and the message lists the ways to fix it. Each makes a different promise:
 
 ```truss
-fn add_small(left: UInt8, right: UInt8) -> UInt8
-  requires left <= 100 && right <= 100
+fn add_in_range(left: UInt8, right: UInt8) -> UInt8
+  requires left + right <= UInt8.maximum
 {
   left + right
 }
 
-fn add_or_stay(left: UInt8, right: UInt8) -> UInt8 {
-  if left <= 100 && right <= 100 { left + right } else { left }
-}
-
-fn add_saturating(left: UInt8, right: UInt8) -> UInt8 {
-  left.saturating_add(right)
+fn add_if_fits(left: UInt8, right: UInt8) -> Option[UInt8] {
+  if left <= UInt8.maximum - right { Some(left + right) } else { None }
 }
 
 fn add_checked(left: UInt8, right: UInt8) -> Option[UInt8] {
   left.checked_add(right)
 }
 
-fn add_wrapping(left: UInt8, right: UInt8) -> UInt8 {
-  left.wrapping_add(right)
+fn add_clamped(left: UInt8, right: UInt8) -> UInt8 {
+  left.saturating_add(right)
 }
 
-fn add_or_stop(left: UInt8, right: UInt8) -> UInt8
-  uses Panic
+fn add(left: UInt8, right: UInt8) -> UInt8
+  uses Panic unless left + right <= UInt8.maximum
 {
   left + right
 }
 
-test "the ways an addition can fit" uses Panic {
-  assert add_small(100, right: 100) == 200
-  assert add_or_stay(200, right: 100) == 200
-  assert add_saturating(200, right: 100) == 255
-  assert add_checked(200, right: 100) == None
-  assert add_wrapping(200, right: 100) == 44
-  assert add_or_stop(1, right: 2) == 3
+fn increment(value: UInt8) -> UInt8
+  uses Panic
+{
+  add(value, right: 1)
+}
+
+test "ways to handle a sum that may not fit" {
+  assert add_in_range(100, right: 155) == 255
+  assert add_if_fits(200, right: 100) == None
+  assert add_checked(200, right: 55) == Some(255)
+  assert add_clamped(200, right: 100) == 255
+  assert add(100, right: 155) == 255
+}
+
+test "a caller that may overflow declares Panic" uses Panic {
+  assert increment(41) == 42
 }
 ```
 
 | Function | Promise |
 |---|---|
-| `add_small` | Every caller proves that its arguments are at most 100: a `requires` clause is a precondition |
-| `add_or_stay` | The `if` establishes the bound before adding |
-| `add_saturating` | The result stops at the type's maximum |
-| `add_checked` | The result is `None` when the sum does not fit |
-| `add_wrapping` | The result wraps around, as hardware arithmetic does |
-| `add_or_stop` | The program stops when the sum does not fit |
+| `add_in_range` | Every caller proves that the sum fits: a `requires` clause is a precondition |
+| `add_if_fits` | The `if` establishes the bound before adding, and the `else` branch returns `None` when the sum does not fit |
+| `add_checked` | Standard-library checked arithmetic: returns `None` when the sum does not fit |
+| `add_clamped` | Standard-library saturating arithmetic: clamps at `UInt8.maximum` instead of overflowing |
+| `add` | Stops the program if the sum does not fit, and only when the caller did not prove the condition |
 
-`uses Panic` declares that a function may stop the program, and the test
-that calls `add_or_stop` declares it too. In code that has `Panic`, an
-addition that does not fit stops the program with `arithmetic overflow`, so
-nothing about it is proven. Code without `Panic` proves every addition, and
-its release build checks none. To stop with a message of your own, write
+**Prefer `requires` when every caller should prove the bound, or return
+`Option` / use `checked_*` or `saturating_*` when overflow is a normal
+case.** Use `uses Panic unless` only when a function must serve both callers
+that prove the condition and callers, such as scripts or prototypes, that
+accept a crash. The compiler proves the body without `Panic` whenever the
+condition holds, so a caller that proves it needs no `Panic`. A caller that
+cannot, such as `increment`, declares `uses Panic`, and plain `Panic`
+propagates to every caller.
+
+Arithmetic in a contract is exact, so `left + right <= UInt8.maximum` states
+the condition itself rather than a smaller bound that implies it.
+
+In code that has `Panic`, an addition that does not fit stops the program
+with `arithmetic overflow`, so nothing about it is proven. Code without
+`Panic` proves every addition, and its release build checks none. To stop
+with a message of your own, write
 `left.checked_add(right).expect("the sum fits in a UInt8")`.
 [Chapter 8](#8-error-handling) covers failure in detail.
 
@@ -841,7 +847,7 @@ result type after `->`:
 
 ```truss
 fn area(width: UInt64, height: UInt64) -> UInt64
-  requires width <= 1000 && height <= 1000
+  requires width * height <= UInt64.maximum
 {
   width * height
 }
@@ -883,8 +889,9 @@ test "calling functions" {
   variable named like a field needs no label: `Interval(start, stop)`.
   [Chapter 5](#5-records-and-sum-types) covers records.
 - **Clauses between the signature and the body** state what the function
-  promises. `requires` is one. [Chapter 13](#13-contracts-and-proofs) covers
-  them all.
+  requires and promises. `requires width * height <= UInt64.maximum` is a
+  precondition that every call proves, as the test's calls do.
+  [Chapter 13](#13-contracts-and-proofs) covers clauses.
 
 Truss has no overloading by argument types: one name in a scope is one
 function. The order of definitions in a file never matters, so a function
@@ -1110,24 +1117,25 @@ every place it passes:
 
 | Parameter | Call | The function may |
 |---|---|---|
-| `items: List[Int64]` | `total(items)` | Read the caller's value, which it sees without a copy |
+| `items: List[Int64]` | `has_negative(items)` | Read the caller's value, which it sees without a copy |
 | `items: mut List[Int64]` | `clear(mut items)` | Change the caller's value, which the caller sees afterward |
 | `item: own String` | `keep(own item)` | Keep the value: the caller gives it up |
 
 A read-only parameter copies nothing, so a `List`, a list literal, an
-`Array`, and a range of a list such as `numbers[1..]` all pass to a
-parameter declared `List`. A `mut` parameter takes a whole `List`. It takes
-a range such as `mut numbers[1..]` too when its function declares
-`modifies numbers[..]`: the function then changes elements and never the
-length, as `sort` does and `push` does not.
+`Array`, and a slice such as `numbers[1..]` all pass to a parameter declared
+`List`. A `mut` parameter takes a whole `List`, or a slice such as
+`mut numbers[1..]` when the function's contract guarantees it does not change
+the list's length ([Chapter 13](#preconditions-and-postconditions)), as `sort` does and
+`push` does not.
 
 ```truss
-fn total(numbers: List[Int64]) -> Int64 {
-  var sum: Int64 = 0
+fn has_negative(numbers: List[Int64]) -> Bool {
   for number in numbers {
-    sum = sum.saturating_add(number)
+    if number < 0 {
+      return true
+    }
   }
-  sum
+  false
 }
 
 fn reset(numbers: mut List[Int64]) {
@@ -1137,9 +1145,9 @@ fn reset(numbers: mut List[Int64]) {
 }
 
 test "parameter modes" {
-  var numbers = [3, 4, 5]
-  assert total(numbers) == 12
-  assert total(numbers[1..]) == 9
+  var numbers = [3, -4, 5]
+  assert has_negative(numbers)
+  assert !has_negative(numbers[2..])
   reset(mut numbers)
   assert numbers == [0, 0, 0]
 }
@@ -1274,6 +1282,11 @@ A `Plain` part, such as the `UInt64` in `count_of`, can be bound, because
 binding it copies it. Indexing a place, as in `names[0]`, gives a place, not
 a lent part, so `let first = names[0]` binds a view of the element.
 
+A temporary is dropped at the end of its statement unless a `let` binding
+views it: `let middle = make_list()[1..4]` and `let trimmed = make_text().trim()`
+extend their temporary's lifetime to the end of the `let`'s block. A `var`
+does not extend a temporary's lifetime.
+
 ### Moving out of a place
 
 A field can be moved out of a value with `own`, and the value is whole again
@@ -1326,21 +1339,15 @@ Without `own`, `name` is a view of `entry`, and `Some(own name)` is an error.
 `is` and `let ... else` take `own` the same way, as in `if own entry is
 Named(name, ..)`.
 
-### Temporaries
-
-A temporary is dropped at the end of its statement, unless a `let` keeps
-it. `let middle = make_list()[1..4]` keeps the list as long as `middle` can
-be used, because `middle` views it.
-
 ### Why ownership works this way
 
 | Bug | What prevents it |
 |---|---|
 | A function changes a list its caller still reads | Only a `mut` argument can change, and the call says `mut` |
-| Use after free | A value is freed only when its one owner is done with it, and no view outlives it |
+| Use after free | A value is freed only when its sole owner is done with it, and no view outlives it |
 | A dangling pointer into a grown list | A list cannot change while a view of it is live |
 | A data race | Parallel branches cannot share a value that one of them mutates ([Chapter 14](#14-parallelism-and-concurrency)) |
-| A hidden expensive copy | A non-`Plain` value copies only where `copy()` is written |
+| A hidden expensive copy | A non-`Plain` value copies only when `copy()` is written |
 
 ## 5. Records and Sum Types
 
@@ -1352,7 +1359,7 @@ null.
 ### Records
 
 ```truss
-type Rectangle(width: UInt64, height: UInt64)
+type Rectangle(width: UInt32, height: UInt32)
   derives Equal
 
 test "building and reading a record" {
@@ -1409,13 +1416,14 @@ field of that name:
 ```truss
 type Point(x: Int64, y: Int64)
 
-fn sum(point: Point) -> Int64 {
+fn is_on_diagonal(point: Point) -> Bool {
   let (x, y) = point
-  x.saturating_add(y)
+  x == y
 }
 
 test "a record pattern" {
-  assert sum(Point(x: 1, y: 2)) == 3
+  assert is_on_diagonal(Point(x: 2, y: 2))
+  assert !is_on_diagonal(Point(x: 1, y: 2))
 }
 ```
 
@@ -1425,10 +1433,9 @@ fields by position, so each binding takes the name you choose:
 
 ```truss
 tuple type Span(start: UInt64, end: UInt64)
+  invariant start <= end
 
-fn width(span: Span) -> UInt64
-  requires span.start <= span.end
-{
+fn width(span: Span) -> UInt64 {
   let low, high = span
   high - low
 }
@@ -1438,6 +1445,10 @@ test "a tuple pattern" {
   assert width(Span(2, end: 7)) == 5
 }
 ```
+
+`invariant start <= end` guarantees that no invalid `Span` can be constructed
+([Chapter 13](#invariants)), so `width` needs no runtime check and cannot
+overflow or panic.
 
 - A tuple type is built as a function is called: positional arguments in
   the order of the fields, then labeled ones in any order, so `Span(2, 7)`
@@ -1456,38 +1467,42 @@ A method is a function whose name is its type's name, a dot, and its own
 name:
 
 ```truss
-type Rectangle(width: UInt64, height: UInt64)
+type Rectangle(width: UInt32, height: UInt32)
   derives Equal
 
-fn Rectangle.square(size: UInt64) -> Rectangle {
+fn Rectangle.square(size: UInt32) -> Rectangle {
   Rectangle(width: size, height: size)
 }
 
 fn Rectangle.area(self) -> UInt64 {
-  self.width.saturating_multiply(self.height)
+  UInt64.from_integer(self.width) * UInt64.from_integer(self.height)
 }
 
 fn Rectangle.can_hold(self, other: Rectangle) -> Bool {
   self.width > other.width && self.height > other.height
 }
 
-fn Rectangle.double_width(mut self) {
-  self.width = self.width.saturating_multiply(2)
+fn Rectangle.rotate(mut self) {
+  let width = self.width
+  self.width = self.height
+  self.height = width
 }
 
 test "methods" {
   var frame = Rectangle(width: 30, height: 50)
   assert frame.area() == 1500
   assert frame.can_hold(Rectangle.square(10))
-  mut frame.double_width()
-  assert frame.width == 60
-  assert Rectangle.area(frame) == 3000
+  mut frame.rotate()
+  assert frame.width == 50
+  assert Rectangle.area(frame) == 1500
 }
 ```
 
 - A method whose first parameter is `self` is called on a value:
   `frame.area()`. `self` takes a mode as any parameter does: `self`,
   `mut self`, or `own self`.
+- `area` returns a `UInt64`, which holds the product of any two `UInt32`s,
+  so the types alone prove that the multiplication fits.
 - A method without `self`, such as `Rectangle.square`, is called on the
   type. It is how Truss writes a constructor.
 - Every method can also be called through its type's name, as
@@ -1722,12 +1737,10 @@ main.truss:4:5: warning[patterns.unreachable_arm]: Earlier arms already match ev
 #### is
 
 `value is pattern` is `true` when the value matches. The names the pattern
-binds can be used where the test is known to be true: later in an `&&`
-chain, and in the block of the `if` or `while`:
+binds are in scope where the test holds: later in an `&&` chain, on the right
+of `==>`, and in the block of the `if` or `while`:
 
 ```truss
-use standard.console
-
 fn first_long_word(words: List[String]) -> Option[UInt64] {
   if words.get(0) is Some(word) && word.length() > 3 {
     return Some(word.length())
@@ -1735,28 +1748,26 @@ fn first_long_word(words: List[String]) -> Option[UInt64] {
   None
 }
 
-fn count_lines() -> UInt64
-  uses Console, RunForever
-{
-  var count: UInt64 = 0
-  while Console.read_line() is Some(_) {
-    count = count.saturating_add(1)
+fn sum_popped(items: own List[UInt64]) -> UInt64 {
+  var remaining = own items
+  var total: UInt64 = 0
+  while mut remaining.pop() is Some(value)
+    decreases remaining.length()
+  {
+    total = total.saturating_add(value)
   }
-  count
+  total
 }
 
-test "is" uses RunForever {
+test "is" {
   assert first_long_word(["truss", "go"]) == Some(5)
-  var screen = console.CapturedConsole.new(input: ["first", "second"])
-  let count = provide mut screen {
-    count_lines()
-  }
-  assert count == 2
+  assert sum_popped([2, 3, 5]) == 10
 }
 ```
 
-`count_lines` reads until the input ends, which nothing guarantees will
-happen, so it declares `uses RunForever`, and so does its test.
+`decreases remaining.length()` proves that the `while` loop terminates
+([Chapter 13](#termination)), and `saturating_add` clamps the sum instead of
+overflowing, so `sum_popped` needs neither `RunForever` nor `Panic`.
 
 #### let else
 
@@ -1816,7 +1827,7 @@ file of its module changes nothing.
 `point.truss`:
 
 ```truss
-public type Point(x: Int64, y: Int64)
+public type Point(x: UInt32, y: UInt32)
   derives Equal
 
 public fn origin() -> Point {
@@ -1835,16 +1846,12 @@ public fn report(point: Point)
 ```truss
 use geometry
 
-public fn manhattan(from: geometry.Point, to: geometry.Point) -> Int64 {
-  span(from.x, second: to.x).saturating_add(span(from.y, second: to.y))
+public fn manhattan(from: geometry.Point, to: geometry.Point) -> UInt64 {
+  UInt64.from_integer(span(from.x, second: to.x)) + UInt64.from_integer(span(from.y, second: to.y))
 }
 
-fn span(first: Int64, second: Int64) -> Int64 {
-  if first > second {
-    first.saturating_subtract(second)
-  } else {
-    second.saturating_subtract(first)
-  }
+fn span(first: UInt32, second: UInt32) -> UInt32 {
+  if first > second { first - second } else { second - first }
 }
 ```
 
@@ -2122,20 +2129,22 @@ test "reading elements" {
 #### Changing elements
 
 ```truss
-fn double_each(numbers: mut List[Int64]) {
+fn zero_negatives(numbers: mut List[Int64]) {
   for number in mut numbers {
-    number = number.saturating_multiply(2)
+    if number < 0 {
+      number = 0
+    }
   }
 }
 
 test "changing elements" {
-  var numbers = [3, 1, 2]
+  var numbers = [3, -1, 2]
   mut numbers.sort()
-  assert numbers == [1, 2, 3]
-  double_each(mut numbers)
-  assert numbers == [2, 4, 6]
+  assert numbers == [-1, 2, 3]
+  zero_negatives(mut numbers)
+  assert numbers == [0, 2, 3]
   numbers[0] = 10
-  assert numbers == [10, 4, 6]
+  assert numbers == [10, 2, 3]
 }
 ```
 
@@ -2150,11 +2159,16 @@ test "changing elements" {
 | `for item in items.reversed()` | Reads the elements from the last to the first |
 
 ```truss
-fn longest(names: own List[String]) -> String {
-  var best = ""
+fn longest(names: own List[String]) -> Option[String] {
+  var best: Option[String] = None
   for name in own names {
-    if name.length() > best.length() {
-      best = own name
+    match best {
+      None => best = Some(own name)
+      Some(current) => {
+        if name.length() > current.length() {
+          best = Some(own name)
+        }
+      }
     }
   }
   best
@@ -2172,7 +2186,8 @@ test "iterating" {
     mut backwards.push(value)
   }
   assert backwards == [9, 8, 7]
-  assert longest(["Ada", "Grace", "Alan"]) == "Grace"
+  assert longest(["Ada", "Grace", "Alan"]) == Some("Grace")
+  assert longest([]) == None
 }
 ```
 
@@ -2198,15 +2213,17 @@ fn parsed(texts: List[String]) -> List[Int64] {
   texts.filter_map(fn(text) { Int64.parse(text).ok() })
 }
 
-fn total_length(words: List[String]) -> UInt64 {
-  words.fold[UInt64](0, combine: fn(total, word) { total.saturating_add(word.length()) })
+fn longest_length(words: List[String]) -> UInt64 {
+  words.fold[UInt64](0, combine: fn(longest, word) {
+    if word.length() > longest { word.length() } else { longest }
+  })
 }
 
 test "transforming" {
   assert evens([1, 2, 3, 4]) == [2, 4]
   assert lengths(["a", "abc"]) == [1, 3]
   assert parsed(["1", "x", "3"]) == [1, 3]
-  assert total_length(["ab", "cde"]) == 5
+  assert longest_length(["ab", "cde"]) == 3
 }
 ```
 
@@ -2224,20 +2241,21 @@ test "transforming" {
   alone would be an `Int64`.
 - **A lambda knows that its argument is an element of the collection,** and
   nothing more. In `numbers.map(fn(number) { number * 2 })`, the
-  multiplication fits only where the caller's `requires` bounds every
-  element. Otherwise use `saturating_multiply`.
+  multiplication fits only when the caller's `requires` bounds every
+  element. Otherwise `numbers.map(fn(number) { number.checked_multiply(2) })`
+  returns `None` for each element whose double does not fit.
 
 ### Strings
 
 Truss has one text type, `String`: growable UTF-8 text. A function that only
-reads text takes a `String`, which copies nothing. A method that gives part
+reads text takes a `String`, which copies nothing. A method that returns part
 of a text, such as `trim` or `split`, returns a `view String`: a view of the
 receiver's bytes, with every read-only method of a `String`. A `String` and
 a `view String` compare with `==` directly, and `viewed.copy()` copies
 a view into a new `String`.
 
 **A string literal is a constant,** so reading it and binding it with `let`
-cost nothing: the `let` views the constant's text. Where an owned `String`
+cost nothing: the `let` views the constant's text. When an owned `String`
 is needed, as in a `var`, an `own` argument, or a returned value, the
 literal is copied:
 
@@ -2401,9 +2419,9 @@ test "maps" {
   reads a value, and the compiler proves the key is present; `get` returns
   an `Option`.
 - `update` changes the value for a key in place, inserting the default
-  first when the key is missing. Its lambda takes the value `mut`. Nothing
-  bounds how often a word repeats, so the count saturates rather than
-  overflowing.
+  first when the key is missing. Its lambda takes the value `mut`. Using
+  `saturating_add(1)` instead of `+= 1` keeps `count_words` free of
+  `uses Panic` even though no contract bounds the per-word count.
 - `get_or_insert` also inserts the default when the key is missing, then
   lends the value `mut` for the rest of the statement. `group_by_lowercase`
   pushes onto each key's list this way, with no index into a separate list.
@@ -2607,18 +2625,20 @@ every function and every test.** The compiler proves the operation is safe,
 or the code is an error.
 
 You saw the overflow in [Chapter 3](#integer-overflow). Wherever the
-compiler cannot prove such an operation safe, one of three changes makes the
+compiler cannot prove such an operation safe, one of four changes makes the
 code compile:
 
 | Approach | Example |
 |---|---|
-| Establish the fact locally, with an `if` | `if index < items.length() { items[index] } else { 0 }` |
-| Require it of every caller, with `requires` | `requires divisor != 0` |
-| Call a method that returns an `Option` or a `Result` | `items.get(index)`, `total.checked_add(item)` |
+| Establish the fact locally with an `if` | `if index < items.length() { items[index] } else { 0 }` |
+| Require it of every caller with `requires` | `requires divisor != 0` |
+| Call a method that returns an `Option`, a `Result`, or a clamped value | `items.get(index)`, `total.checked_add(item)`, `count.saturating_add(1)` |
+| Stop the program when it fails with `uses Panic unless` | `uses Panic unless divisor != 0` |
 
-The third approach hands the failure back as a value, and the code decides
-what to do with it, including stopping the program, as the next section
-shows.
+The third approach hands the failure back as a value (or clamps it) instead
+of stopping the program; the fourth lets callers that prove the condition
+omit `Panic` while callers that cannot declare `uses Panic`, as the next
+section shows.
 
 `unreachable` marks code that should never run. It is a proof obligation
 too, and only the first approach meets it: you must show the point cannot be
@@ -2640,7 +2660,7 @@ call may end the program, and a server that must keep running can require
 handlers whose types have no `Panic`.
 
 `uses Panic` permits a crash. An integer operation that fails stops the
-program there, as in `add_or_stop` above. Indexing is still proven, so code
+program there, as in `increment` in [Chapter 3](#integer-overflow). Indexing is still proven, so code
 that should stop on a missing element writes the stop, with the checked
 form of the operation:
 
@@ -2651,25 +2671,19 @@ fn third(items: List[Int64]) -> Int64
   items.get(2).expect("the list holds at least three items")
 }
 
-fn parse_known_port(text: String) -> UInt16
+fn average(total: UInt64, count: UInt64) -> UInt64
   uses Panic
 {
-  UInt16.parse(text).expect("the port is a constant of this program")
-}
-
-fn checked_count(count: UInt64) -> UInt64
-  uses Panic
-{
-  if count > 1000 {
-    Panic.crash("more than a thousand items is a bug in the caller")
+  if count == 0 {
+    Panic.crash("average requires at least one sample")
   }
-  count
+  total / count
 }
 
 fn main(arguments: List[String]) -> ExitCode
   uses Console, Panic
 {
-  Console.print_line("${parse_known_port("8080")} ${checked_count(3)}")
+  Console.print_line("${average(20, count: 4)}")
   Console.print_line("${third([1, 2])}")
   ExitCode.success
 }
@@ -2677,11 +2691,11 @@ fn main(arguments: List[String]) -> ExitCode
 
 ```text
 $ truss run
-8080 3
+5
 panic: the list holds at least three items
-  at standard/option/option.truss:239:13
+  at standard/option/option.truss:270:13
   called at main.truss:4:3
-  called at main.truss:26:25
+  called at main.truss:20:25
 $ echo $?
 101
 ```
@@ -2691,19 +2705,23 @@ $ echo $?
   `items.get(2).expect(...)` where `items[2]` would need a proof that the
   list is long enough.
 - **`expect` declares `uses Panic unless self is Some(_)`.** A function that
-  proves the value present calls `expect` without `uses Panic`. One that
-  cannot declares `uses Panic`, as `third` does.
+  proves the value present calls `expect` without `uses Panic`. A function
+  that cannot declares `uses Panic`, as `third` does.
 - **The standard library's other checked functions do the same.**
   `List.remove_at` declares `uses Panic unless index < self.length()`, and
-  `Duration.seconds` that the count of nanoseconds fits an `Int64`. Code
-  without `Panic` proves the condition, and code with `Panic` calls them
-  as they are.
+  `Duration.seconds` declares that the count of nanoseconds fits in an
+  `Int64`. Code without `Panic` proves the condition; code with `Panic`
+  calls them directly.
 - **`Panic.crash(message)`** stops the program on purpose. The panic's
-  message goes to standard error with where it happened and the chain of
-  calls that led there, and the program exits with status 101.
-- **A panic cannot be caught.** Code that caught one could go on with a
-  value whose invariant was broken partway through an update. A program that
-  must not stop proves that it cannot panic instead.
+  message goes to standard error with its location and call stack, and the
+  program exits with status 101. Because a crash never returns, the prover
+  knows after the `if` in `average` that `count` is nonzero, so `total /
+  count` compiles. In library code, write `requires count > 0` instead so
+  every caller proves the precondition at compile time, or return
+  `Option[UInt64]` when an empty input is a normal case.
+- **A panic cannot be caught.** Catching a panic could resume execution with
+  a value whose invariant was broken partway through an update. A program
+  that must not stop proves that it cannot panic instead.
 - **A test that calls code that may panic declares `uses Panic`**, as
   [Chapter 12](#12-writing-tests) shows.
 
@@ -2711,15 +2729,18 @@ $ echo $?
 
 | Situation | Approach |
 |---|---|
-| The input comes from outside the program: a user, a file, the network | Return a `Result`, and say what went wrong |
+| Input comes from outside the program: a user, a file, or the network | Return a `Result`, and say what went wrong |
 | A value may be absent as a normal case | Return an `Option` |
-| The caller can be expected to know the fact | `requires`, so every caller proves it |
-| The code just checked the fact | Nothing: the prover knows it |
-| A failure would be a bug, and proving otherwise is not worth it | `uses Panic`: an integer operation then stops the program, and `expect` does for a checked one |
+| Every valid value of a type must satisfy a rule | Add an `invariant` to the type so invalid values cannot be constructed |
+| Every caller must establish a precondition | Add `requires` so every caller proves it at compile time |
+| The code just checked the fact | Nothing: the prover already knows it |
+| A general-purpose operation must serve both callers that prove its precondition and callers that accept a crash | `uses Panic unless` the condition: a caller that proves it needs no `Panic`, and a caller that cannot declares it |
+| A quick script or prototype where proving safety is deferred | `uses Panic`, with `expect` or `Panic.crash` |
 
-`expect` is a fine choice for a script or a prototype. Code that others
-depend on usually proves its operations safe, since `Panic` in a signature
-spreads to every caller.
+`expect` and `uses Panic` are convenient in scripts and prototypes, but
+production and library code should avoid plain `Panic` in signatures because
+it spreads to every caller. Prefer type invariants, `requires`, `Option`,
+and `Result`.
 
 ## 9. Generics, Traits, and Laws
 
@@ -2766,19 +2787,20 @@ A lowercase type parameter is a `UInt64` known when the code is compiled. An
 array's length is one:
 
 ```truss
-fn sum_array[count: UInt64](values: Array[Int64, count]) -> Int64 {
-  var total: Int64 = 0
-  for value in values {
-    total = total.saturating_add(value)
-  }
-  total
+fn last_of[count: UInt64](values: Array[Int64, count]) -> Int64
+  requires count > 0
+{
+  values[count - 1]
 }
 
 test "a value parameter" {
   let triple: Array[Int64, 3] = [1, 2, 3]
-  assert sum_array(triple) == 6
+  assert last_of(triple) == 3
 }
 ```
+
+`count` is a value in the body and in the contract, so `values[count - 1]`
+is in bounds wherever `count > 0`.
 
 ### Generic types
 
@@ -2789,8 +2811,8 @@ needs. The method exists only for the types that meet them:
 type Pair[Value](first: Value, second: Value)
   derives Equal
 
-fn Pair[Value: Ordered + Copyable].larger(self) -> Value {
-  if self.first >= self.second { self.first.copy() } else { self.second.copy() }
+fn Pair[Value: Ordered].larger(self) lends Value {
+  if self.first >= self.second { self.first } else { self.second }
 }
 
 test "a generic type" {
@@ -2799,7 +2821,9 @@ test "a generic type" {
 }
 ```
 
-`Pair[Value]` derives `Equal` only where `Value` has it.
+`Pair[Value]` derives `Equal` only when `Value` implements `Equal`. `larger`
+lends the larger field instead of copying it, so it works for any `Ordered`
+type, not only `Copyable` ones.
 
 ### Traits
 
@@ -2889,6 +2913,11 @@ test "a conditional impl" {
 }
 ```
 
+A dot call searches the type's own methods and the methods of every trait the
+type implements from the standard library, the calling package, and its
+manifest dependencies. When two traits define the same method name, qualify
+the call with the trait: `Ordered.compare(first, second)`.
+
 ### Standard traits
 
 | Trait | Gives | Usually |
@@ -2900,7 +2929,7 @@ test "a conditional impl" {
 | `Display` | Use in `"${...}"` | Written by hand |
 | `From[Source]`, `TryFrom[Source]` | `Type.from(value)`, `Type.try_from(value)` | Written by hand |
 | `Add[Right]`, `Subtract[Right]`, `Multiply[Right]`, `Divide[Right]`, `Remainder[Right]`, `Negate` | The arithmetic operators | Written by hand |
-| `Index`, `IndexMut`, `IndexAssign` | `collection[key]` | Written by hand ([Chapter 15](#indexing-your-own-types)) |
+| `Index`, `IndexMut`, `IndexAssign` | `collection[key]` | Written by hand ([Chapter 15](#indexing-and-looping-over-your-own-types)) |
 | `Cursor` | Use in a `for` loop, one value at a time | Written by hand ([Chapter 15](#cursors)) |
 
 `Copyable`, `Plain`, and `Storable` are traits too, but the compiler gives
@@ -2921,7 +2950,7 @@ type Settings(retries: UInt64 = 3, name: String = "default")
 type Account(owner: String, balance: Int64)
   derives Equal, serialization.Serialize, serialization.Deserialize
 
-test "derived implementations" uses RunForever {
+test "derived implementations" {
   assert Settings.default() == Settings(retries: 3, name: "default")
   let account = Account(owner: "Ada", balance: 10)
   let text = json.encode(account)
@@ -2939,9 +2968,6 @@ test "derived implementations" uses RunForever {
 | `Default` | Each field's default, or its type's `default()` |
 | `serialization.Serialize`, `serialization.Deserialize` | The type's form in JSON, TOML, and the other formats of the standard library |
 
-`json.decode` declares `uses RunForever`, so the test that calls it does
-too.
-
 A derived trait needs every field to have it, and `Ordered` and `Hash` need
 a derived `Equal` too.
 
@@ -2949,7 +2975,8 @@ A derived method costs what its fields' methods cost, plus a constant. A
 record of numbers compares in constant time, so sorting a list of them
 proves `cost time O(n * log(n))`. A `String` field compares in time that
 grows with its text, so a record that holds one has no constant bound on
-`compare`.
+`compare`. `max`, `min`, and `clamp` cost `O(time(Self.compare))`, so they
+take constant time on an integer and on a record of numbers.
 
 #### Display
 
@@ -3004,9 +3031,9 @@ test "an operator of your own" {
 - The `ensures` on `add_is_defined` tells callers exactly when the addition
   is defined, so the prover can show that `Cents(250) + Cents(100)` is. Code
   without `Panic` proves it, and code with `Panic` adds without a proof.
-- `add` repeats the condition after its own `Panic unless`. Where the
+- `add` repeats the condition after its own `Panic unless`. When the
   condition holds, the prover shows `self.amount + right.amount` fits.
-  Where it fails, the `Int64` addition panics, since `add` has `Panic`.
+  When it fails, the `Int64` addition panics, since `add` has `Panic`.
   Arithmetic inside a contract is exact, so `self.amount + right.amount`
   there cannot overflow.
 - `derives Ordered` gives `Cents` its comparisons.
@@ -3080,10 +3107,10 @@ impl Combine for Maximum {
   }
 }
 
-fn combine_all[Item: Combine + Copyable](items: List[Item]) -> Item {
+fn combine_all[Item: Combine](items: List[Item]) -> Item {
   var total = Item.empty()
   for item in items {
-    total = total.combine(item.copy())
+    total = total.combine(item)
   }
   total
 }
@@ -3119,6 +3146,8 @@ When one list must hold values of different types, a sum type names them,
 and implements the trait by passing each call on to the value it holds:
 
 ```truss
+use standard.math
+
 trait Shape {
   fn area(self) -> Float64
 }
@@ -3136,7 +3165,7 @@ impl Shape for Square {
 impl Shape for Circle {
   fn area(self) -> Float64
   {
-    3.14159 * self.radius * self.radius
+    math.pi * self.radius * self.radius
   }
 }
 
@@ -3176,13 +3205,6 @@ test "values of different types in one list" {
 - Truss has no type that stands for "any type with this trait", such as an
   interface value in Go or `dyn Trait` in Rust.
 
-### Method names
-
-A call with a dot finds the type's own methods and the methods of every
-trait the type implements from the standard library, the calling package,
-and the packages its manifest lists. When two traits give one name, the call
-writes the trait: `Ordered.compare(first, second)`.
-
 ## 10. Lambdas and Function Types
 
 Functions are values in Truss. A function can take another function as an
@@ -3200,7 +3222,7 @@ fn above(numbers: List[Int64], threshold: Int64) -> List[Int64] {
 }
 
 test "lambdas" {
-  assert apply_twice(5, step: fn(value) { value.saturating_multiply(2) }) == 20
+  assert apply_twice(20, step: fn(value) { value / 2 }) == 5
   assert above([1, 5, 10], threshold: 4) == [5, 10]
   var scores = [10, 20, 30]
   mut scores.update_each(fn(score) { score = score / 2 })
@@ -3227,8 +3249,8 @@ test "lambdas" {
 
 - **A parameter can declare its type,** as a function's parameter does.
   `halve` is passed nowhere, so its annotation gives it the type
-  `fn(Int64) -> Int64`. Where a lambda is passed, its annotation must state
-  the type and the mode that the function type gives, as `score: mut Int64`
+  `fn(Int64) -> Int64`. When a lambda is passed to a parameter, its
+  annotation must match the parameter's type and mode, as `score: mut Int64`
   would for `update_each`. A lambda declares no result type: its result is
   its body's value.
 
@@ -3290,7 +3312,7 @@ element of the list. The result holds the elements for which it answered
 
 ```text
 $ truss show List.filter
-standard/list/elements.truss:532
+standard/list/elements.truss:514
 public fn List[Element: Copyable].filter(
   self,
   keep: (fn(element: Element) -> Bool uses generic Granted requires self.model().contains(element)),
@@ -3443,13 +3465,13 @@ rules of [views](#views): it cannot outlive the function that made it. A
 lambda that reads nothing from around it can be returned and stored:
 
 ```truss
-fn incrementer() -> fn(Int64) -> Int64 {
-  fn(value) { value.saturating_add(1) }
+fn parity_check() -> fn(Int64) -> Bool {
+  fn(value) { value % 2 == 0 }
 }
 
 test "a returned lambda" {
-  let next = incrementer()
-  assert next(41) == 42
+  let is_even = parity_check()
+  assert is_even(42)
 }
 ```
 
@@ -3505,7 +3527,7 @@ test "fake files and a fake console" uses RunForever {
   let size = provide mut disk, mut screen {
     archive("notes.txt")
   }
-  assert size.ok() == Some(5)
+  assert size == Ok(5)
   assert disk.text(Path.new("notes.txt.bak")) == Some("hello")
   assert screen.output() == "archived notes.txt\n"
 }
@@ -3605,14 +3627,14 @@ test "a handle on a memory file" uses RunForever {
   let counted = provide mut disk {
     count_lines("a.txt")
   }
-  assert counted.ok() == Some(2)
+  assert counted == Ok(2)
 }
 ```
 
-Reading until the end of a file has no measure the compiler can see, so
-`count_lines` declares `uses RunForever`. A handle is closed when its owner
-is done with it, on every path, and closing it never fails. A handle is not `Copyable`, so it has exactly one
-owner.
+Reading until the end of a file has no termination measure, so `count_lines`
+declares `uses RunForever`, while `saturating_add(1)` avoids `uses Panic` on
+the counter. A handle is closed automatically on every exit path, and closing
+it never fails. A handle is not `Copyable`, so it has exactly one owner.
 
 ### Implementing a capability
 
@@ -3660,13 +3682,12 @@ type StockRoom(counts: Map[String, UInt64])
 
 impl Inventory for StockRoom {
   fn count(self, item: String) -> UInt64 {
-    self.counts.get(item.copy()).unwrap_or(0)
+    self.counts.get(item).unwrap_or(0)
   }
 
   fn take(mut self, item: String) -> Bool {
-    let key = item.copy()
-    if self.counts.get(key) is Some(count) && count > 0 {
-      self.counts[own key] = count - 1
+    if self.counts.get(item) is Some(count) && count > 0 {
+      self.counts[item.copy()] = count - 1
       true
     } else {
       false
@@ -3743,7 +3764,7 @@ passes once passes every time, until its code changes.
 
 ```truss
 fn price_with_tax(cents: UInt64) -> UInt64
-  requires cents <= 1_000_000
+  requires cents + cents / 10 <= UInt64.maximum
 {
   cents + cents / 10
 }
@@ -3763,7 +3784,7 @@ test "tax rounds down" {
   appears only in tests and proofs. After an `assert`, the rest of the test
   can rely on the asserted fact.
 - **A test is code like any other.** `truss check` type-checks and proves it,
-  so the call `price_with_tax(1005)` must meet the function's `requires`.
+  so the call `price_with_tax(1005)` proves the function's precondition.
 
 ```text
 $ truss test
@@ -3797,13 +3818,12 @@ does.
 | `truss test --rerun` | Every selected test, ignoring cached results |
 | `truss test --timings` | The tests, then each one's duration, slowest first |
 
-`truss test` runs the tests only once every proof passes. To run them while
-you are still working on a proof, write `todo` in the proof, as
-[Chapter 13](#theorems-and-proof-blocks) shows. A test build checks each
-operation that could fail, so a test that reaches a real bug stops at the
-operation, and `truss build` refuses the `todo` until the proof is written.
-Each test has a time limit, 10 seconds unless the project's manifest sets
-another, and a test that runs past it fails.
+`truss test` runs the tests only after every proof passes. While debugging
+a failing proof, a temporary `todo` inside a `proof` block lets you run
+tests against the implementation (a test build checks each unproven
+operation at run time), and `truss build` refuses any program that reaches a
+`todo`. Each test has a time limit, 10 seconds unless the project's manifest
+sets another, and a test that runs past it fails.
 
 ### Deterministic tests and caching
 
@@ -3929,7 +3949,7 @@ code does:
 
 ```truss
 fn price_with_tax(cents: UInt64) -> UInt64
-  requires cents <= 1_000_000
+  requires cents + cents / 10 <= UInt64.maximum
 {
   cents + (echo cents / 10)
 }
@@ -3972,18 +3992,22 @@ A `requires` clause is a *precondition*: every caller proves it. An
 `ensures` clause is a *postcondition*: the function's body proves it, and
 every caller may rely on it. `result` names the returned value. A
 postcondition that may not hold is reported at the return that breaks it,
-with a note at the clause.
+with a note at the clause. When a general-purpose operation must serve both
+callers that prove the condition and callers that accept a crash,
+`uses Panic unless` takes the place of `requires`
+([Chapter 3](#integer-overflow)): a caller that proves the condition needs no
+`Panic`, and a caller that cannot declares `uses Panic`.
 
 ```truss
 fn double(value: Int64) -> Int64
-  requires value >= -1000 && value <= 1000
+  requires Int64.minimum <= value * 2 && value * 2 <= Int64.maximum
   ensures result == value * 2
 {
   value * 2
 }
 
 fn quadruple(value: Int64) -> Int64
-  requires value >= -500 && value <= 500
+  requires Int64.minimum <= value * 4 && value * 4 <= Int64.maximum
   ensures result == value * 4
 {
   double(double(value))
@@ -3997,15 +4021,20 @@ test "contracts" {
 **A caller knows a function only by its signature.** The prover never looks
 inside `double` when it checks `quadruple`. Without `ensures result == value
 * 2`, nothing tells it that `double(value)` is small enough to pass to
-`double` again:
+`double` again, or that `quadruple` returns `value * 4`:
 
 ```text
-main.truss:10:3: error[prover.requires]: `value >= -1000 && value <= 1000` may not hold for this call to `double`.
+main.truss:11:3: error[prover.requires]: `Int64.minimum <= value * 2 && value * 2 <= Int64.maximum` may not hold for this call to `double`.
   |   double(double(value))
   |   ^^^^^^^^^^^^^^^^^^^^^
   note: main.truss:2:12: This is the clause that must hold.
 
-1 error
+main.truss:11:3: error[prover.ensures]: `result == value * 4` may not hold when the function returns here.
+  |   double(double(value))
+  |   ^^^^^^^^^^^^^^^^^^^^^
+  note: main.truss:9:11: This is the clause that must hold.
+
+2 errors
 ```
 
 This rule is what makes Truss scale. Each function is proven once, against
@@ -4027,14 +4056,14 @@ which is how a contract describes a change:
 type Counter(count: UInt64)
 
 fn Counter.increment(mut self)
-  requires self.count < 100
+  requires self.count < UInt64.maximum
   ensures self.count == old(self.count) + 1
 {
   self.count += 1
 }
 
 fn add_two(counter: mut Counter)
-  requires counter.count < 50
+  requires counter.count + 2 <= UInt64.maximum
   ensures counter.count == old(counter.count) + 2
 {
   mut counter.increment()
@@ -4078,6 +4107,12 @@ Without `modifies`, nothing would say so. A body that changes a part the
 clause does not name is an error, and `truss check --fix` adds the part to
 the clause. A part that the clause names and the body never changes is a
 warning, whose fix removes the part.
+
+`modifies` also narrows the borrow checker's mutation of a `mut` argument to
+the listed parts while treating the whole argument as read. A caller can
+keep a view of an unmodified field live across the call or pass that field
+as a read-only sibling argument, while still being prevented from mutating
+or moving out of unlisted fields during the call.
 
 ### Invariants
 
@@ -4182,7 +4217,7 @@ otherwise. A loop invariant says how large `total` can be:
 
 ```truss
 fn sum_below(limit: UInt64) -> UInt64
-  requires limit <= 1000
+  requires limit * limit <= UInt64.maximum
   ensures result <= limit * limit
 {
   var total: UInt64 = 0
@@ -4301,11 +4336,11 @@ positive, or doubling it would not bring it closer to `limit`:
 
 ```truss
 fn first_power_of_two_above(limit: UInt64) -> UInt64
-  requires limit < 1_000_000
+  requires limit <= UInt64.maximum / 2
 {
   var power: UInt64 = 1
   while power <= limit
-    invariant power >= 1 && power <= 2_000_000
+    invariant power >= 1
   {
     power *= 2
   }
@@ -4337,31 +4372,37 @@ A `cost` clause bounds a resource that a call uses, and the compiler proves
 it from the body and from the cost clauses of the calls the body makes:
 
 ```truss
-fn gain(change: Int64) -> Int64
+fn is_gain(change: Int64) -> Bool
   cost time O(1)
 {
-  if change > 0 { change } else { 0 }
+  change > 0
 }
 
-fn total_gain(changes: List[Int64]) -> Int64
+fn count_gains(changes: List[Int64]) -> UInt64
   cost time O(changes.length())
 {
-  var total: Int64 = 0
-  for change in changes {
-    total = total.saturating_add(gain(change))
+  var count: UInt64 = 0
+  for change in changes
+    invariant count <= visited.length()
+  {
+    if is_gain(change) {
+      count += 1
+    }
   }
-  total
+  count
 }
 
 test "a cost bound" {
-  assert total_gain([3, -2, 4]) == 7
+  assert count_gains([3, -2, 4]) == 2
 }
 ```
 
 **A function that a cost-bounded function calls states a cost too.** The
 prover bounds a call only by the callee's `cost` clause, as it knows the
-callee's result only by its `ensures`. Without `cost time O(1)` on `gain`,
-`total_gain` proves no bound.
+callee's result only by its `ensures`. Without `cost time O(1)` on `is_gain`,
+`count_gains` proves no bound. The invariant is what keeps `count += 1` from
+overflowing: a count of the iterations so far is at most the length of
+`changes`.
 
 | Clause | Promises |
 |---|---|
@@ -4380,7 +4421,7 @@ amortized time O(1)`.
 
 #### Costs of loops
 
-A loop needs no `cost` clause of its own where the prover can count its
+A loop needs no `cost` clause of its own when the prover can compute its
 cost. The prover counts each call at the callee's stated cost, amortized
 calls such as `List.push` and `List.pop` included, so this loop needs no
 clause:
@@ -4416,11 +4457,11 @@ test "a zero undoes the entry before it" {
   prover then counts the potential that `push` may spend, which is none for
   a list the function creates empty.
 
-A loop needs a `cost` clause where that count fails: where it is too large,
-or where one iteration's cost depends on a value the loop mutates. A loop
+A loop needs a `cost` clause when that estimate fails: when it is too large,
+or when one iteration's cost varies with the element or mutated state. A loop
 that halves a value is the first case. It runs `O(log(value))` times, but
 its measure, `remaining`, allows `value` iterations. The loop's `cost`
-clause states the loop's cost so far:
+clause states the loop's cumulative cost so far:
 
 ```truss
 fn halvings(value: UInt64) -> UInt64
@@ -4445,31 +4486,42 @@ test "a value halves once for each bit" {
 }
 ```
 
-- **A loop's `cost` holds at the start of every iteration and where the
-  loop ends,** as an invariant does. On entry, `remaining` is `value`, so
+- **A loop's `cost` holds at the start of every iteration and when the
+  loop ends,** just as an invariant does. On entry, `remaining` is `value`, so
   the bound is 0. Each iteration halves `remaining`, which lowers
-  `log(remaining)` by 1 and so raises the bound by 1, enough for the
-  iteration's constant cost. Where the loop ends, `remaining` is 0, so the
-  bound is `log(value)`, the function's own bound.
+  `log(remaining)` by 1 and raises the bound by 1, covering the iteration's
+  constant cost. When the loop ends, `remaining` is 0, so the bound is
+  `log(value)`, matching the function's bound.
 - Without the clause, the prover counts up to `value` iterations, and
-  `halvings` proves no `O(log(value))` bound. The invariant keeps
-  `count += 1` from overflowing.
-- The clause's bound can name the variables in scope at the loop, a
-  range's index, and `visited`. In a range loop, `visited` is a `Sequence`
-  too, so the number of iterations so far is `visited.length()`.
-- **An inner loop that pops what earlier iterations pushed is the second
-  case.** One iteration's cost depends on the length of the stack, which
-  the outer loop mutates, so the prover cannot bound one iteration. The
-  loops' clauses state the totals instead. Where each outer iteration
-  pushes once onto a stack that starts empty, the pops so far number
-  `visited.length() - stack.length()`, so the outer loop states
-  `cost time O(2 * visited.length() - stack.length())`.
-  The inner loop states `cost time O(depth - stack.length())`, with
-  `let depth = stack.length()` before it.
-- **A loop's `cost` is never `amortized`.** The compiler rejects
-  `cost amortized` on a loop as `parser.loop_cost_bound`. The function's
-  own `cost` accounts for potential: in a function whose `cost` is
-  `amortized`, a loop's clause counts each call at its amortized cost.
+  `halvings` fails to prove `O(log(value))`. The invariant keeps `count += 1`
+  from overflowing.
+- **A nested loop whose inner bound varies per iteration is the second case.**
+  The outer loop's `cost` clause can name `visited` (the `Sequence` of
+  elements processed so far) to sum each iteration's work:
+
+```truss
+fn count_cells(rows: List[List[Int64]]) -> UInt64
+  cost time O(rows.length() + rows.model().sum(fn(cells) { cells.length() }))
+{
+  var count: UInt64 = 0
+  for row in rows
+    cost time O(visited.length() + visited.sum(fn(cells) { cells.length() }))
+  {
+    for _ in row {
+      count = count.saturating_add(1)
+    }
+  }
+  count
+}
+
+test "nested loop cost" {
+  assert count_cells([[1, 2], [], [3, 4, 5]]) == 5
+}
+```
+
+- **A loop's `cost` is never `amortized`.** The function's own `cost` clause
+  accounts for potential: in a function whose `cost` is `amortized`, a loop's
+  clause counts each call at its amortized cost.
 
 ### Theorems and proof blocks
 
@@ -4485,39 +4537,32 @@ theorems, and `assert`s, which in a proof are proven, not checked at run
 time. A proof block is removed from the compiled program.
 
 ```truss
-fn double(value: Int64) -> Int64
-  requires value >= -1000 && value <= 1000
-  ensures result == value * 2
+theorem power_of_two_exceeds(exponent: UInt64)
+  ensures power(2, exponent) > exponent
+  decreases exponent
 {
-  value * 2
-}
-
-theorem doubling_is_even(value: Int64)
-  requires value >= -1000 && value <= 1000
-  ensures double(value) % 2 == 0
-{
-}
-
-theorem doubles_are_even(values: view List[Int64])
-  requires forall i in 0..values.length() => values[i] >= -1000 && values[i] <= 1000
-  ensures forall i in 0..values.length() => double(values[i]) % 2 == 0
-{
-  assert forall i in 0..values.length() => {
-    doubling_is_even(values[i])
-    double(values[i]) % 2 == 0
+  if exponent > 0 {
+    power_of_two_exceeds(exponent - 1)
   }
 }
 
-fn half_of_double(value: Int64) -> Int64
-  requires value >= -1000 && value <= 1000
-  ensures result == value
+theorem powers_exceed(exponents: view List[UInt64])
+  ensures forall i in 0..exponents.length() => power(2, exponents[i]) > exponents[i]
 {
-  let doubled = double(value)
+  assert forall i in 0..exponents.length() => {
+    power_of_two_exceeds(exponents[i])
+    power(2, exponents[i]) > exponents[i]
+  }
+}
+
+fn capacity_exceeds_bits(bits: UInt64) -> UInt64
+  ensures result == bits
+  ensures power(2, result) > bits
+{
   proof {
-    doubling_is_even(value)
-    assert doubled % 2 == 0
+    power_of_two_exceeds(bits)
   }
-  doubled / 2
+  bits
 }
 
 fn low_bit(value: UInt64) -> UInt64
@@ -4530,61 +4575,76 @@ fn low_bit(value: UInt64) -> UInt64
 }
 
 test "proofs" {
-  assert half_of_double(21) == 21
+  assert capacity_exceeds_bits(10) == 10
   assert low_bit(7) == 1
 }
 ```
 
-- A theorem that calls itself on smaller input is a proof by induction.
-- A theorem called in a quantifier's body proves its fact for every value,
-  as in `doubles_are_even`. The prover proves the theorem's `requires` for
-  each value, and the quantifier's body states the fact.
-- `assert condition by bit_vector` proves a fact about bitwise operations,
-  treating the integers it names as bits. It names only integers and
-  booleans, and states as a hypothesis any fact it needs from around it.
-- `assert condition by evaluation` proves a fact by running it, as the
-  next section shows.
-- A theorem is called only in specifications and proofs. It has no compiled
-  body.
+- **A theorem that calls itself on smaller input is a proof by induction.**
+  `power_of_two_exceeds` proves `power(2, exponent) > exponent` for every
+  `UInt64`, a fact the solver cannot deduce without induction.
+- **A theorem called inside a quantifier proves its fact for every element,**
+  as in `powers_exceed`. The prover checks the theorem's `requires` for each
+  element, and the quantifier body states the conclusion.
+- **`assert condition by bit_vector`** proves a fact about bitwise operations,
+  treating the integers it names as bit vectors. It names only integers and
+  booleans, and states as a hypothesis any surrounding fact it needs.
+- **`assert condition by evaluation`** proves a fact about compile-time
+  constants by running it, as the next section shows.
+- **A theorem is called only in specifications and proofs.** It has no
+  compiled body.
 
 ### Proving a fact by running it
 
-Some facts are about data that code computes, and no contract states them.
-`assert condition by evaluation` asks the compiler to run the condition when
-it checks the code. If the result is `true`, the proof can use the fact:
+Some compile-time constants, such as lookup tables computed by a helper
+function, have properties that are straightforward to verify by evaluation
+but tedious to prove algebraically. `assert condition by evaluation` asks the
+compiler to evaluate the condition during checking; if it returns `true`, the
+proof may rely on it. For ordinary functions whose postconditions can be
+stated directly, write `ensures` instead of falling back on `by evaluation`.
 
 ```truss
-fn build_squares() -> List[UInt64] {
-  var squares: List[UInt64] = []
-  for index in 0..16
-    invariant squares.length() == index
+fn count_bits(nibble: UInt64) -> UInt64 {
+  var value = nibble
+  var bits: UInt64 = 0
+  while value > 0
+    decreases value
   {
-    mut squares.push(index * index)
+    bits = bits.saturating_add(value & 1)
+    value = value >> 1
   }
-  squares
+  bits
 }
 
-let squares: List[UInt64] = build_squares()
+fn build_nibble_bits() -> List[UInt64] {
+  var table: List[UInt64] = []
+  for nibble in 0..16 {
+    mut table.push(count_bits(nibble))
+  }
+  table
+}
 
-fn square_of_five() -> UInt64
-  ensures result == 25
+let nibble_bits: List[UInt64] = build_nibble_bits()
+
+fn nibble_popcount(nibble: UInt64) -> UInt64
+  requires nibble < 16
+  ensures result <= 4
 {
   proof {
-    assert squares.length() == 16 by evaluation
-    assert forall index in 0..16 => squares[index] == index * index by evaluation
+    assert nibble_bits.length() == 16 by evaluation
+    assert forall index in 0..16 => nibble_bits[index] <= 4 by evaluation
   }
-  squares[5]
+  nibble_bits[nibble]
 }
 
 test "a fact proven by evaluation" {
-  assert square_of_five() == 25
+  assert nibble_popcount(0b1011) == 3
 }
 ```
 
-- **`build_squares` has no `ensures`,** so without the two assertions the
-  prover knows nothing about the table, not even that `squares[5]` is in
-  bounds. The first assertion gives its length, and the second gives every
-  element.
+- **The two assertions verify the lookup table's length and element bounds**
+  at compile time, so `nibble_bits[nibble]` is proven in bounds and
+  `ensures result <= 4` holds without writing a bit-counting loop invariant.
 - **The condition is what the value of a constant can be:** literals,
   constants, operators, calls, and quantifiers over ranges and collections.
   It names no variable and no parameter, because it is run before the
@@ -4598,9 +4658,9 @@ test "a fact proven by evaluation" {
 - **A condition that is false is an error:**
 
   ```text
-  main.truss:17:12: error[prover.assertion]: `squares.length() == 17` may not hold. This fails every time the code reaches it.
-    |     assert squares.length() == 17 by evaluation
-    |            ^^^^^^^^^^^^^^^^^^^^^^
+  main.truss:28:12: error[prover.assertion]: `nibble_bits.length() == 17` may not hold. This fails every time the code reaches it.
+    |     assert nibble_bits.length() == 17 by evaluation
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
   1 error
   ```
@@ -4609,12 +4669,12 @@ test "a fact proven by evaluation" {
 
 | The error says | Try |
 |---|---|
-| "may not hold" or "may overflow", and nothing about the solver | The facts in scope allow the failure: add a `requires`, an `if`, or a checked operation. If the code reads a callee's result or a variable that a loop changes, add an `ensures` to the callee or an `invariant` to the loop |
+| "may not hold" or "may overflow", and nothing about the solver | The facts in scope allow the failure: add a `requires`, an `if`, a checked or saturating operation, or (when callers should be allowed to panic) `uses Panic unless`. If the code reads a callee's result or a variable that a loop changes, add an `ensures` to the callee or an `invariant` to the loop |
 | "This fails every time the code reaches it" | The facts on this path refute it, so no `proof` block about the step can help: change the code, or prove that the path is not taken |
 | "The solver reached its step limit before it decided whether this holds" | Break the step into smaller ones: an `assert` in a `proof` block, or a theorem |
 | An `ensures` "may not hold when the function returns here" | The path that ends at that return breaks the clause; the note points at the clause |
 | A `requires` of a callee "may not hold" | Find which fact the caller lacks; the note points at the clause |
-| A `forall` "may not hold", though a theorem proves its body for one value | Call the theorem in the quantifier's body, then state the body, as `doubles_are_even` does |
+| A `forall` "may not hold", though a theorem proves its body for one value | Call the theorem in the quantifier's body, then state the body, as `powers_exceed` does |
 
 The prover never guesses. It knows the facts in scope: the `requires` of
 the function, the conditions of the `if`s around the code, the `ensures` of
@@ -4639,34 +4699,35 @@ A `parallel` block runs each statement directly inside it, a *branch*, at
 the same time, and ends when every branch has ended:
 
 ```truss
-fn sum(numbers: List[Int64]) -> Int64 {
+fn sum(numbers: List[Int64]) -> Option[Int64] {
   var total: Int64 = 0
   for number in numbers {
-    total = total.saturating_add(number)
+    total = total.checked_add(number)?
   }
-  total
+  Some(total)
 }
 
-fn parallel_sum(numbers: List[Int64]) -> Int64 {
+fn parallel_sum(numbers: List[Int64]) -> Option[Int64] {
   let halves = numbers.split_at(numbers.length() / 2)
   parallel {
     let left = sum(halves.first)
     let right = sum(halves.second)
   }
-  left.saturating_add(right)
+  left?.checked_add(right?)
 }
 
-fn square_all(numbers: mut List[Int64]) {
+fn halve_all(numbers: mut List[Int64]) {
   parallel for number in mut numbers {
-    number = number.saturating_multiply(number)
+    number = number / 2
   }
 }
 
 test "parallel code" {
-  assert parallel_sum([1, 2, 3, 4]) == 10
-  var numbers = [1, 2, 3]
-  square_all(mut numbers)
-  assert numbers == [1, 4, 9]
+  assert parallel_sum([1, 2, 3, 4]) == Some(10)
+  assert parallel_sum([Int64.maximum, 1]) == None
+  var numbers = [2, 4, 6]
+  halve_all(mut numbers)
+  assert numbers == [1, 2, 3]
 }
 ```
 
@@ -4708,24 +4769,24 @@ function declares `uses Tasks`:
 use standard.files
 use standard.tasks
 
-fn total_size(first: String, second: String) -> Result[UInt64, SystemError]
+fn same_contents(first: String, second: String) -> Result[Bool, SystemError]
   uses Tasks, FileRead
 {
   concurrent {
     let one = FileRead.read_text(Path.new(first))?
     let two = FileRead.read_text(Path.new(second))?
   }
-  Ok(one.length().saturating_add(two.length()))
+  Ok(one == two)
 }
 
 test "concurrent reads" uses Panic, RunForever {
   var disk = files.MemoryFiles.new()
     .with_text(Path.new("a"), contents: "abc")
     .with_text(Path.new("b"), contents: "de")
-  let size = provide mut disk, tasks.SeededTasks.new(1) {
-    total_size("a", second: "b")
+  let same = provide mut disk, tasks.SeededTasks.new(1) {
+    same_contents("a", second: "b")
   }
-  assert size.ok() == Some(5)
+  assert same == Ok(false)
 }
 ```
 
@@ -4733,7 +4794,7 @@ test "concurrent reads" uses Panic, RunForever {
   use the capabilities of the code around them, and may leave the block.
 - **A branch that leaves the block with `?`, `return`, or `break` cancels
   the others,** waits for them to end, and then leaves. Here, if the first
-  read fails, the second is cancelled and `total_size` returns the error.
+  read fails, the second is cancelled and `same_contents` returns the error.
 - **In a cancelled task, a standard capability call that would wait returns
   at once,** with `Err(SystemError.Cancelled)`, `None`, or nothing.
   `Tasks.cancelled()` tells a task whether it is cancelled.
@@ -4760,23 +4821,25 @@ The standard library's `tasks` module holds the tools tasks share:
 ```truss
 use standard.tasks
 
-fn produce_and_consume() -> Int64
+fn produce_and_consume() -> List[Int64]
   uses Tasks, RunForever
 {
   let channel: tasks.Channel[Int64] = tasks.Channel.new()
   concurrent {
     {
       for number in 1..=3 {
-        let _ = channel.send(number)
+        if channel.send(number) is Err(_) {
+          break
+        }
       }
       channel.close()
     }
     let received = {
-      var total: Int64 = 0
+      var numbers: List[Int64] = []
       while channel.receive() is Some(number) {
-        total = total.saturating_add(number)
+        mut numbers.push(number)
       }
-      total
+      own numbers
     }
   }
   received
@@ -4786,7 +4849,7 @@ test "a channel between two tasks" uses Panic, RunForever {
   let received = provide tasks.SeededTasks.new(7) {
     produce_and_consume()
   }
-  assert received == 6
+  assert received == [1, 2, 3]
 }
 ```
 
@@ -4799,13 +4862,11 @@ no task ever sends on or closes waits forever, so nothing proves that the
 call returns. `Cell` and `Counter` hold their lock only while a callback that
 uses no capability runs, so their calls terminate.
 
-### Shared capabilities
-
-A capability implementation provided `mut` to code that can use `Tasks`
-handles one call at a time: each call holds the implementation's lock from
-start to end. Such an implementation can take no callback that uses a
-capability, so these locks cannot deadlock. One provided without `mut` has
-no lock, because nothing in it changes.
+A capability implementation provided `mut` to code that uses `Tasks` handles
+one call at a time: each call holds the implementation's lock from start to
+end, and such an implementation can take no callback that uses a capability,
+preventing deadlock. An implementation provided without `mut` needs no lock
+because nothing in it changes.
 
 ## 15. Advanced Features
 
@@ -4865,11 +4926,11 @@ test "a cursor's provided methods" {
   assert Countdown(left: 5).take(2).to_list() == [4, 3]
   assert Countdown(left: 5).skip(3).to_list() == [1, 0]
   assert Countdown(left: 4).count() == 4
-  var sums: List[UInt64] = []
-  for left, right in Countdown(left: 2).zip(Countdown(left: 2)) {
-    mut sums.push(left.saturating_add(right))
+  var pairs: List[String] = []
+  for left, right in Countdown(left: 2).zip(Countdown(left: 3)) {
+    mut pairs.push("${left}-${right}")
   }
-  assert sums == [2, 0]
+  assert pairs == ["1-2", "0-1"]
 }
 ```
 
@@ -4899,62 +4960,36 @@ test "a cursor's provided methods" {
 - **The provided methods that pull a cursor to its end use `RunForever`
   unless the cursor is a `FiniteCursor`.** `to_list` declares
   `uses Self.Uses, RunForever unless Self: FiniteCursor`, so the second
-  test, over a `Countdown`, needs no `RunForever`. A call over a channel's
-  `Messages`, which may never end, uses it.
-- **Over a `FiniteCursor`, the same methods state their costs.** `to_list`
-  declares
-  `cost amortized time O((self.remaining() + 1) * time(Self.next)) when Self: FiniteCursor`
-  and `ensures result.length() <= old(self.remaining())` under the same
-  condition. `text.characters()` starts with `remaining()` equal to
-  `text.length()`, and its `next` costs `O(1)`, so
-  `text.characters().to_list()` costs `O(text.length())`, and a loop over
-  the list it returns runs at most `text.length()` times. `count`, `last`,
-  and `find` state the same bound, and `find` adds the time of its
-  predicate. The bounds are `amortized`, so the function that calls them
-  states `cost amortized`. `fold` states no cost: its total may hold
-  potential that no bound counts.
-- `time(Self.next)` has a value only where the cursor's `next` states a
-  bound that reads no parameter, and the cursor holds no potential.
-  `Characters` qualifies. A list's cursor holds the list, and `skip`'s
-  `next` reads how many values it has left to skip, so `to_list` over
-  either proves no bound.
-- `take` gives a `FiniteCursor` over any cursor, and `skip`, `step_by`,
-  `enumerate`, and `zip` give one where their source does, `zip` where its
-  first cursor does. `chain` and `peekable` give a plain `Cursor`: their
-  count of remaining values could overflow a `UInt64`.
-- A function generic over a cursor writes the same condition. One that
-  collects `own items` of type `Items: Cursor` declares
-  `uses Items.Uses, RunForever unless Items: FiniteCursor`, and its caller
-  passes on the condition or meets it.
-- `capability Uses` is an *associated capability set*: the capabilities
-  `next` uses. A cursor that reads lines from a file has `Uses = FileRead,
-  Handles`, and a function that pulls a generic cursor declares `uses
-  Source.Uses`.
-- An adapter whose `next` pulls its source in a loop, until a value
-  matches, defines `capability Uses = Source.Uses, RunForever unless
-  Source: FiniteCursor` and measures the loop
-  `decreases self.source.remaining() when Source: FiniteCursor`. Over a
-  list's cursor it then ends, and its callers need no `RunForever`.
-- `items.cursor()`, the method of the prelude trait `IntoCursor`, makes a
-  cursor that owns a collection's elements, which is what
-  `for item in own items` pulls. It measures itself, as `text.characters()`
-  does.
+  test over a `Countdown` needs no `RunForever`, while a call over a
+  channel's `Messages` requires it.
+- **Adapters preserve finiteness when they can.** `take` always produces a
+  `FiniteCursor`; `skip`, `step_by`, `enumerate`, and `zip` produce one when
+  their source does (`zip` when its first cursor does). `chain` and
+  `peekable` return a plain `Cursor`.
+- **Generic code over cursors writes the same conditional clauses.** A
+  function taking `own items` of type `Items: Cursor` declares
+  `uses Items.Uses, RunForever unless Items: FiniteCursor`.
+- **`capability Uses` is an *associated capability set*:** the capabilities
+  that `next` uses. A cursor reading lines from a file has
+  `Uses = FileRead, Handles`, and a caller over a generic cursor declares
+  `uses Source.Uses`.
+- **`items.cursor()`**, from the prelude trait `IntoCursor`, produces a
+  finite cursor that owns a collection's elements; `for item in own items`
+  pulls from it.
 
-### Loops over your own types
+### Indexing and looping over your own types
 
-A `for` loop over a value that is not a cursor reads it by position,
-through the methods of a prelude trait:
+A `for` loop over a non-cursor type reads it by position through a prelude
+trait, while `collection[key]` calls `Index` (or `IndexMut` on the left of
+an assignment):
 
-| Loop | Trait | Methods |
+| Syntax | Trait | Key methods |
 |---|---|---|
-| `for item in items` | `Iterable` | `count(self) -> UInt64`, and `element(self, position: UInt64)`, which lends the element at a position |
-| `for item in mut items` | `IterableMut` | `element(mut self, position: UInt64)`, which lends the element `mut` |
-| `for item in own items` | `IntoCursor` | `cursor(own self)`, which returns a cursor that owns the elements |
-
-### Indexing your own types
-
-`collection[key]` calls the `Index` trait, and `collection[key]` on the left
-of a change calls `IndexMut`:
+| `for item in items` | `Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) lends Element` |
+| `for item in mut items` | `IterableMut` | `element(mut self, position: UInt64) lends mut Element` |
+| `for item in own items` | `IntoCursor` | `cursor(own self)` returning a cursor that owns the elements |
+| `collection[key]` | `Index` / `IndexMut` | `contains_key(self, key)`, `at(self, key) lends Output` |
+| `collection[key] = value` | `IndexAssign` | Inserts or replaces a key-value entry, as `Map` does |
 
 ```truss
 type Board(cells: List[Bool])
@@ -4993,9 +5028,11 @@ impl Iterable for Board {
 
 fn filled(board: Board) -> UInt64 {
   var total: UInt64 = 0
-  for cell in board {
+  for cell in board
+    invariant total <= visited.length()
+  {
     if cell {
-      total = total.saturating_add(1)
+      total += 1
     }
   }
   total
@@ -5064,12 +5101,15 @@ compiled:
 use standard.html
 use standard.regex
 
+fn greeting_page(name: own String) -> html.Html {
+  html.Html"<p>Hello, ${own name}</p>"
+}
+
 test "tagged templates" {
   let word = regex.Regex"[a-z]+"
   assert word.is_full_match("truss")
   assert !word.is_full_match("Truss")
-  let name = "<script>"
-  let page = html.Html"<p>Hello, ${name.copy()}</p>"
+  let page = greeting_page("<script>")
   assert page.text() == "<p>Hello, &lt;script&gt;</p>"
 }
 ```
@@ -5130,7 +5170,7 @@ assert break capability concurrent continue cost decreases derives echo else
 ensures exists false fn for forall if impl in indirect internal invariant is law
 lends let match modifies mut opaque own parallel proof provide public requires
 return self Self test theorem todo trait true type unless unreachable use uses
-var when while with
+var view when while with
 ```
 
 These are reserved for later use, and are an error if written:
@@ -5153,6 +5193,7 @@ elsewhere:
 | `log(n)`, `power(base, exponent)` | Functions on exact integers, in a specification |
 | `by bit_vector`, `by evaluation` | After an `assert`'s condition |
 | `generic` | In a `uses` list, before the name of a capability parameter |
+| `tuple` | Before `type`, to declare a tuple type |
 
 ## Appendix B: Operators
 
@@ -5213,34 +5254,14 @@ From the tightest binding to the loosest:
 - **The exit status** is 0 when the code has no error, 1 when it has one,
   and 2 when the command could not run.
 - **The commands share a background process** that keeps the project's
-  checked state in memory, so a command after a small edit is fast. If a
-  command reports that the database "is open in another process", the
-  `truss` executable was rebuilt while the old process ran. It exits within
-  a minute, or at once with `truss stop`. `--no-server`, or
-  `TRUSS_NO_SERVER=1`, runs a command in its own process.
-- **A project's checked state is `.truss/database.sqlite`** in its root.
-  It holds the proofs and the passing tests, so a new checkout of the
-  project, such as a git worktree, proves and tests everything once. Copy
-  the database from another checkout, here `../main`, to start from its
-  state. Use SQLite's backup, since a background process may have the file
-  open:
-  `mkdir -p .truss && sqlite3 ../main/.truss/database.sqlite ".backup .truss/database.sqlite"`.
-  The first command then checks only the files that differ between the two
-  checkouts. A database made by another build of `truss` is ignored.
-- **`TRUSS_CC`** names the C compiler, and **`TRUSS_Z3`** the Z3 executable.
-- **An x86-64 program is built for the x86-64-v3 level** unless the
-  project's manifest names another ([Projects](#projects)). Before `main`
-  runs, the program checks the CPU for each feature of its level. Where one
-  is missing, it prints the feature's name and the level to write in the
-  manifest, and exits with status 126.
-- **A release build has a line table,** so a profiler, a debugger, and
-  `objdump -S` attribute machine code to the Truss line it came from. Run
-  `objdump -S` in the project's directory, where the table's file names
-  resolve. Code that Truss generates, such as a drop, is on `<generated>`,
-  and the runtime is on `<runtime>`. A release build keeps frame pointers,
-  so `perf record -g` records call stacks. On macOS, `truss build` writes
-  the line table to `PATH.dSYM` beside the program, where profilers and
-  debuggers find it.
+  checked state in memory so incremental checks are fast. `--no-server`, or
+  `TRUSS_NO_SERVER=1`, runs a command in its own process instead.
+- **`TRUSS_CC`** names the C compiler, and **`TRUSS_Z3`** names the Z3
+  executable.
+- **Target CPU levels** for x86-64 builds are configured under `[build]` in
+  the project manifest ([Projects](#projects)).
+- **Release builds include debug line tables and frame pointers**, so
+  debuggers and profilers attribute machine code to Truss source lines.
 
 `truss show` takes a path to any definition, including the standard
 library's, and a prelude name alone:

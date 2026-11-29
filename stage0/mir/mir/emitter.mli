@@ -23,6 +23,7 @@ val bind_source :
 val register_binding : t -> Tree.local -> unit
 val note_bound_to_place : t -> Tree.local -> unit
 val allocate_place_temporary : t -> node:Core.id -> Types.ty -> Core.origin -> Tree.local
+val extend_operand : t -> node:Core.id -> Tree.operand -> Types.ty -> Core.origin -> Tree.operand
 val free_locals : t -> Tree.local list
 val emit : t -> Tree.statement_kind -> Core.origin -> unit
 val assign : t -> Tree.place -> Tree.rvalue -> Core.origin -> unit
@@ -60,7 +61,8 @@ val list_unmatched_ends : scope -> scrutinee:scope -> Core.origin -> Tree.statem
 val run_in_old : t -> (unit -> 'a) -> 'a
 val reads_entry : t -> Core.local -> bool
 val run_binding_to_statement : t -> (unit -> 'a) -> 'a
-val run_extending : t -> Core.id list -> (unit -> 'a) -> 'a
+val run_extending_to_binding_scope : t -> Core.id list -> (unit -> 'a) -> 'a
+val run_extending_to_current_scope : t -> Core.id list -> (unit -> 'a) -> 'a
 val run_deferring : t -> (unit -> 'a) -> 'a * Tree.local list
 val with_compound_target : t -> Tree.place -> (unit -> 'a) -> 'a
 val compound_target : t -> Tree.place option

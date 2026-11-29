@@ -4,8 +4,8 @@ let () =
   match Array.to_list Sys.argv with
   | _ :: (_ :: _ as arguments) ->
       Printf.eprintf
-        "%s takes no arguments, and was given %s. Set TRUSS_TEST to run only the tests whose names \
-         contain its value.\n"
+        "%s takes no arguments, and was given %s. Set TRUSS_TEST to a comma-separated list of \
+         substrings to run only the tests whose names match one of them.\n"
         suite
         (String.concat " " (List.map (Printf.sprintf "`%s`") arguments));
       exit 2
@@ -52,9 +52,10 @@ let fail format =
 let is_wanted =
   match Sys.getenv_opt "TRUSS_TEST" with
   | None | Some "" -> fun _ -> true
-  | Some filter ->
-      let affixes = List.filter (( <> ) "") (String.split_on_char '|' filter) in
-      fun name -> List.exists (fun affix -> String.includes ~affix name) affixes
+  | Some value -> (
+      match List.filter (fun part -> part <> "") (String.split_on_char ',' value) with
+      | [] -> fun _ -> true
+      | patterns -> fun name -> List.exists (fun affix -> String.includes ~affix name) patterns)
 
 let read_environment () =
   List.filter_map (String.split_first ~sep:"=") (Array.to_list (Unix.environment ()))

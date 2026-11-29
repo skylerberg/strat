@@ -17,6 +17,7 @@ type decided_type = {
 
 type context = {
   lookups : Lookups.t;
+  package : Path.package;
   list_bounds : Interface.Impls.bounds;
   mode_keywords : (Syntax.id, Core.mode_keyword) Hashtbl.t;
   bare_names : (Syntax.id, string) Hashtbl.t Lazy.t;
@@ -40,7 +41,7 @@ type context = {
 let is_copyable context type_ =
   Interface.Impls.is_copyable context.lookups.interface ~list_bounds:context.list_bounds type_
 
-let rec decide context (type_ : Types.ty) =
+let decide context (type_ : Types.ty) =
   match Type_table.find_opt context.decided_types type_ with
   | Some decided -> decided
   | None ->
@@ -50,38 +51,13 @@ let rec decide context (type_ : Types.ty) =
           plain = lazy (Interface.Impls.is_plain interface ~list_bounds type_);
           view = lazy (Interface.Impls.is_view interface ~list_bounds type_);
           holds_function = lazy (Interface.Impls.holds_function interface ~list_bounds type_);
-          holds_array = lazy (compute_holds_array context type_);
+          holds_array = lazy (Interface.Impls.holds_array interface type_);
         }
       in
       Type_table.replace context.decided_types type_ decided;
       decided
 
-and holds_array context type_ = Lazy.force (decide context type_).holds_array
-
-and compute_holds_array ?(containing = []) context (type_ : Types.ty) =
-  match type_ with
-  | Named _ when List.exists (Types.equal type_) containing -> false
-  | Named { path; arguments } -> (
-      Types.is_builtin Array type_
-      ||
-      match Interface.Definition.find_type_interface context.lookups.interface path with
-      | Some interface ->
-          let holds_array_in fields =
-            List.exists
-              (fun (field : Types.field) ->
-                compute_holds_array ~containing:(type_ :: containing) context field.field_type)
-              fields
-          in
-          Option.fold ~none:false ~some:holds_array_in
-            (Types.instantiate_fields interface arguments)
-          || List.exists
-               (fun (variant : Types.variant) ->
-                 Option.fold ~none:false ~some:holds_array_in variant.fields)
-               (Option.value ~default:[] (Types.instantiate_variants interface arguments))
-      | None -> false)
-  | Parameter _ | Projection _ -> true
-  | Function _ | Never | Integer | Variable _ | Hole | Error _ -> false
-
+let holds_array context type_ = Lazy.force (decide context type_).holds_array
 let is_plain context type_ = Lazy.force (decide context type_).plain
 let is_view context type_ = Lazy.force (decide context type_).view
 let holds_function context type_ = Lazy.force (decide context type_).holds_function
@@ -114,6 +90,41 @@ let stores_function context (callee : Mir.callee) position =
   match callee.target with
   | Indirect _ -> true
   | _ -> List.exists is_declared (list_callee_signatures context callee)
+
+let list_modified_parts context (callee : Mir.callee) position (argument_type : Types.ty)
+    (place : Place.t) =
+  let interface = context.lookups.interface in
+  match
+    Mir.list_callee_modified_parts
+      ~read_signature:(Interface.Impls.read_signature interface)
+      interface Types.no_substitution callee position
+  with
+  | None -> None
+  | Some parts ->
+      if List.exists (fun (part : Types.modified) -> part.field_path = []) parts then None
+      else
+        let argument_type =
+          Interface.Impls.normalize interface ~list_bounds:context.list_bounds argument_type
+        in
+        let rec resolve_parts resolved = function
+          | [] -> Some (List.rev resolved)
+          | (part : Types.modified) :: rest -> (
+              match
+                Interface.Definition.find_field_path_type interface ~package:context.package
+                  argument_type part.field_path
+              with
+              | Ok part_type ->
+                  let part_place : Place.t =
+                    {
+                      place with
+                      steps =
+                        place.steps @ List.map (fun field -> Place.Field field) part.field_path;
+                    }
+                  in
+                  resolve_parts ((part_place, part_type) :: resolved) rest
+              | Error _ -> None)
+        in
+        resolve_parts [] parts
 
 let find_mode_keyword context (place : Core.origin) =
   Hashtbl.find_opt context.mode_keywords (Core_walk.locate_origin place)

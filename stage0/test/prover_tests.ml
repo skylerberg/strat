@@ -1390,6 +1390,12 @@ let () =
       expect_proven Fixtures.Prover.range_loop_with_an_index_cost_clause);
   Harness.test "an element that a cursor gives has the range of its type" (fun () ->
       expect_proven Fixtures.Prover.cursor_element_keeps_its_range);
+  Harness.test "an index that `enumerate` gives is below `UInt64.maximum`, so adding one fits"
+    (fun () ->
+      expect_proven Fixtures.Prover.index_from_enumerating_characters_incremented;
+      expect_proven Fixtures.Prover.index_from_enumerating_a_list_incremented;
+      expect_proven Fixtures.Prover.index_from_enumerating_a_generic_cursor_incremented;
+      expect_proven Fixtures.Prover.index_from_enumerating_an_endless_cursor_incremented);
   Harness.test "a loop over a type's own cursor calls its next" (fun () ->
       expect_proven Fixtures.Prover.countdown_loop);
   Harness.test "a loop over a cursor in a field calls its next and keeps the other fields"
@@ -1609,27 +1615,22 @@ let () =
       expect_not_proven
         (span ^ Fixtures.Prover.span_var_field_passed_mut_past_its_invariant)
         "prover.invariant");
-  Harness.test "a var that a step of an update leaves broken must meet its invariant" (fun () ->
-      expect_not_proven (span ^ Fixtures.Prover.span_var_left_broken_by_a_step) "prover.invariant");
   Harness.test "a value passed to a call must meet its invariant" (fun () ->
       expect_not_proven
         (span ^ Fixtures.Prover.span_passed_after_breaking_its_invariant)
         "prover.invariant");
-  Harness.test "a private method that takes mut self is a step of an update" (fun () ->
-      expect_proven (span ^ Fixtures.Prover.span_restore));
-  Harness.test "a step of an update assumes the invariants of its fields" (fun () ->
-      expect_proven (span ^ Fixtures.Prover.step_passing_a_field_that_meets_its_invariant));
-  Harness.test "a step of an update leaves its fields meeting their invariants" (fun () ->
+  Harness.test "a private mut self method assumes and preserves its invariant" (fun () ->
+      expect_proven (span ^ Fixtures.Prover.private_mut_method_assumes_and_preserves_invariant));
+  Harness.test "a private mut self method must preserve its invariant on return" (fun () ->
       expect_not_proven
-        (span ^ Fixtures.Prover.step_leaving_a_field_past_its_invariant)
+        (span ^ Fixtures.Prover.private_mut_method_breaking_invariant)
         "prover.invariant");
-  Harness.test "a public method that takes mut self is not a step of an update" (fun () ->
-      expect_not_proven (span ^ Fixtures.Prover.span_restored_by_a_public_method) "prover.invariant");
-  Harness.test "a method of a private trait that takes mut self is not a step of an update"
-    (fun () ->
+  Harness.test "a receiver passed to a private mut self method must meet its invariant" (fun () ->
       expect_not_proven
-        (span ^ Fixtures.Prover.span_restored_by_a_method_of_a_private_trait)
-        "prover.invariant")
+        (span ^ Fixtures.Prover.private_mut_method_called_with_broken_invariant)
+        "prover.invariant");
+  Harness.test "a private mut self method can be passed as a function value" (fun () ->
+      expect_proven (span ^ Fixtures.Prover.private_mut_method_passed_as_a_function_value))
 
 let run = Fixtures.Prover.run
 
@@ -2627,17 +2628,6 @@ let () =
       expect_not_proven Fixtures.Prover.span_low_raised_through_a_lend "prover.invariant");
   Harness.test "an element mutated through a lend that keeps its invariant proves" (fun () ->
       expect_proven Fixtures.Prover.span_high_raised_through_a_lend);
-  Harness.test "an element meets its invariant when a step on it returns" (fun () ->
-      expect_not_proven Fixtures.Prover.step_on_a_list_element_breaking_its_invariant
-        "prover.invariant";
-      expect_not_proven Fixtures.Prover.step_on_the_element_of_a_loop_breaking_its_invariant
-        "prover.invariant");
-  Harness.test "a value that a step left breaking its invariant is checked when it is passed"
-    (fun () ->
-      expect_not_proven Fixtures.Prover.value_passed_to_a_call_after_a_step_broke_its_invariant
-        "prover.invariant");
-  Harness.test "a step on an element that restores its invariant proves" (fun () ->
-      expect_proven Fixtures.Prover.step_on_a_list_element_restoring_its_invariant);
   Harness.test "an element's invariant is proven from the ensures of a call that changes a part"
     (fun () ->
       expect_proven Fixtures.Prover.call_changing_a_part_of_a_list_element_within_its_invariant;
@@ -2881,7 +2871,46 @@ let () =
   Harness.test "a generic function whose bound makes values is not compared by parts" (fun () ->
       expect_one_termination_failure
         ~says:"`standard.core.Default.default` makes new values of `Item`"
-        Fixtures.Prover.tree_equal_through_a_generic_function_that_makes_values);
+        Fixtures.Prover.tree_equal_through_a_generic_function_that_makes_values;
+      let packages =
+        Support.setup
+          ~dependencies:[ ("app", "lib") ]
+          [
+            ( "lib.tools",
+              "public fn starts_with_default[Item: Equal + Default](items: List[Item]) -> Bool {\n\
+              \  items.length() > 0 && items[0] == Item.default()\n\
+               }\n" );
+            ( "app.main",
+              "use lib.tools\n\
+               type Tree(value: Int64, children: List[Tree])\n\
+               impl Default for Tree {\n\
+              \  fn default() -> Tree {\n\
+              \    Tree(value: 0, children: [])\n\
+              \  }\n\
+               }\n\
+               impl Equal for Tree {\n\
+              \  fn equal(self, other: Tree) -> Bool {\n\
+              \    self.value == other.value && tools.starts_with_default(self.children)\n\
+              \  }\n\
+               }\n" );
+          ]
+      in
+      let messages =
+        List.filter_map
+          (fun (diagnostic : Diagnostic.t) ->
+            if Diagnostic.Code.name diagnostic.code = "prover.termination" then
+              Some diagnostic.message
+            else None)
+          (Support.run_check ~check packages "app.main")
+      in
+      match messages with
+      | [ message ]
+        when String.includes ~affix:"`standard.core.Default.default` makes new values of `Item`"
+               message ->
+          ()
+      | _ ->
+          Harness.fail "expected cross-package Makes_values termination failure, got [%s]"
+            (String.concat "; " messages));
   Harness.test "a function passed to a generic function is called on parts" (fun () ->
       expect_proven Fixtures.Prover.tree_searched_through_a_function_value);
   Harness.test "a lambda passed to a generic function is called on parts" (fun () ->
@@ -3630,6 +3659,8 @@ let () =
       expect_proven Fixtures.Prover.range_count_and_element_in_constant_time);
   Harness.test "a string's characters collect into a list in time linear in its length" (fun () ->
       expect_proven Fixtures.Prover.characters_collected_in_linear_time);
+  Harness.test "the time of the next of an adapter over a string's characters is constant"
+    (fun () -> expect_proven Fixtures.Prover.next_of_adapters_over_characters_in_constant_time);
   Harness.test "List.collect and String.collect of a string's characters are linear in its length"
     (fun () -> expect_proven Fixtures.Prover.characters_collected_into_a_list_and_a_string);
   Harness.test "a copy of a string or a list costs time in its length and one allocation" (fun () ->
@@ -3787,6 +3818,14 @@ let () =
       let actual = list_codes Fixtures.Prover.contains_without_the_time_of_equal in
       if not (List.mem "prover.cost" actual) then
         Harness.fail "found [%s]" (String.concat "; " actual));
+  Harness.test "max, min, clamp, and not_equal of an integer take constant time" (fun () ->
+      expect_proven Fixtures.Prover.max_min_clamp_and_not_equal_of_an_integer_in_constant_time);
+  Harness.test "an integer's max in a loop is linear, and a derived Ordered's max is constant"
+    (fun () -> expect_proven Fixtures.Prover.latest_stop_of_intervals_through_max_in_linear_time);
+  Harness.test "max through a bound spends the time of the bound's compare" (fun () ->
+      expect_proven Fixtures.Prover.max_of_a_bound_in_the_time_of_its_compare);
+  Harness.test "max through a bound is not free" (fun () ->
+      expect_not_proven Fixtures.Prover.max_of_a_bound_without_the_time_of_its_compare "prover.cost");
   Harness.test "log of a number is its bit length" (fun () ->
       expect_proven Fixtures.Prover.integer_square_root);
   Harness.test "log of a bounded integer is at most its width" (fun () ->
@@ -4895,4 +4934,128 @@ let () =
       expect_codes Fixtures.Prover.bit_vector_assertion_under_conditional_capability
         [ "prover.assertion" ]);
   Harness.test "a failing bit-vector assertion in a parallel branch is reported once" (fun () ->
-      expect_codes Fixtures.Prover.bit_vector_assertion_in_parallel_branch [ "prover.assertion" ])
+      expect_codes Fixtures.Prover.bit_vector_assertion_in_parallel_branch [ "prover.assertion" ]);
+  Harness.test "a postcondition using `is` over `==>` is proved and assumed by callers" (fun () ->
+      expect_proven
+        "fn positive(value: Int64) -> Option[Int64]\n\
+        \  ensures result is Some(x) ==> x > 0\n\
+         {\n\
+        \  if value > 0 {\n\
+        \    Some(value)\n\
+        \  } else {\n\
+        \    None\n\
+        \  }\n\
+         }\n\n\
+         fn divide_by_positive(dividend: Int64, value: Int64) -> Int64 {\n\
+        \  if positive(value) is Some(divisor) {\n\
+        \    dividend / divisor\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n";
+      expect_not_proven
+        "fn non_negative(value: Int64) -> Option[Int64]\n\
+        \  ensures result is Some(x) ==> x > 0\n\
+         {\n\
+        \  if value >= 0 {\n\
+        \    Some(value)\n\
+        \  } else {\n\
+        \    None\n\
+        \  }\n\
+         }\n"
+        "prover.ensures");
+  Harness.test "a postcondition with `is` over `==>` quantifies over the bound value" (fun () ->
+      expect_proven
+        "fn positive_pair(a: Int64, b: Int64) -> Result[List[Int64], Int64]\n\
+        \  ensures result is Ok(items) ==> items.length() == 2 && forall i in 0..items.length() => \
+         items[i] > 0\n\
+         {\n\
+        \  if a > 0 && b > 0 {\n\
+        \    Ok([a, b])\n\
+        \  } else {\n\
+        \    Err(0)\n\
+        \  }\n\
+         }\n\n\
+         fn first_quotient(dividend: Int64, a: Int64, b: Int64) -> Int64 {\n\
+        \  if positive_pair(a, b) is Ok(items) {\n\
+        \    dividend / items[0]\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n");
+  Harness.test "a precondition, loop invariant, and nested `==>` prove with `is` bindings"
+    (fun () ->
+      expect_proven
+        "fn divide_when_present(dividend: Int64, divisor: Option[Int64]) -> Int64\n\
+        \  requires divisor is Some(d) ==> d > 0\n\
+         {\n\
+        \  if divisor is Some(d) {\n\
+        \    dividend / d\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n\n\
+         fn find_positive(items: List[Int64]) -> Option[Int64]\n\
+        \  ensures result is Some(x) ==> x > 0\n\
+         {\n\
+        \  var chosen: Option[Int64] = None\n\
+        \  for index in 0..items.length()\n\
+        \    invariant chosen is Some(x) ==> x > 0\n\
+        \  {\n\
+        \    if items[index] > 0 {\n\
+        \      chosen = Some(items[index])\n\
+        \    }\n\
+        \  }\n\
+        \  chosen\n\
+         }\n\n\
+         fn call_with_chosen(items: List[Int64]) -> Int64 {\n\
+        \  divide_when_present(100, find_positive(items))\n\
+         }\n\n\
+         fn nested_positive(value: Option[Option[Int64]]) -> Int64\n\
+        \  requires value is Some(inner) ==> (inner is Some(d) ==> d > 0)\n\
+         {\n\
+        \  if value is Some(inner) && inner is Some(d) {\n\
+        \    100 / d\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n");
+  Harness.test
+    "a generic impl method inherits a generic trait method's contract over a specification-only \
+     trait method" (fun () ->
+      expect_proven Fixtures.Prover.generic_trait_method_with_inherited_spec_ensures)
+
+let () =
+  let expr_type =
+    "type Expression =\n\
+    \  | Number(value: Int64)\n\
+    \  | indirect Add(left: Expression, right: Expression)\n\
+    \  | Call(arguments: List[Expression])\n\n"
+  in
+  Harness.test
+    "recursive functions prove termination through Iterable.map with a function reference or lambda"
+    (fun () ->
+      expect_proven
+        (expr_type
+       ^ "fn show_expression(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => show_expression(left).saturating_add(show_expression(right))\n\
+         \    Call(arguments) => {\n\
+         \      let parts = arguments.map(show_expression)\n\
+         \      parts.length()\n\
+         \    }\n\
+         \  }\n\
+          }\n\n\
+          fn show_expression_lambda(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => \
+          show_expression_lambda(left).saturating_add(show_expression_lambda(right))\n\
+         \    Call(arguments) => show_viewed_lambda_list(arguments)\n\
+         \  }\n\
+          }\n\n\
+          fn show_viewed_lambda_list(arguments: view List[Expression]) -> UInt64 {\n\
+         \  let parts = arguments.map(fn(child) { show_expression_lambda(child) })\n\
+         \  parts.length()\n\
+          }\n"))

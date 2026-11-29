@@ -219,18 +219,10 @@ let may_abort (environment : State.environment) (definition : definition) =
   || Option.is_some definition.trait_method
      && Path.equal definition.path definition.declaration
      && not
-          (Types.states_no_allocation
-             (match Contracts.read_signature environment definition.declaration with
-             | Some signature -> signature.costs
-             | None -> []))
-
-let is_update_step (environment : State.environment) (callee : t) =
-  match callee.target with
-  | Definition { path; trait_method = None; capability_method = None; _ } -> (
-      match Contracts.read_signature environment path with
-      | Some signature -> signature.is_update_step
-      | None -> false)
-  | Definition _ | Function_value | Intrinsic _ -> false
+          (match Contracts.read_signature environment definition.declaration with
+          | Some signature ->
+              signature.specification_only || Types.states_no_allocation signature.costs
+          | None -> false)
 
 let find_parameter_type (environment : State.environment) (callee : t) index =
   match callee.target with

@@ -1137,8 +1137,22 @@ let count_differing_rows store ~other =
 let keep_for_dependents store ~markers =
   Sql.run store.sql "UPDATE main.edge SET markers = markers & ?1" [ Integer markers ];
   Sql.run store.sql "DELETE FROM main.edge WHERE markers = 0" [];
-  Sql.run store.sql "DELETE FROM main.stale" [];
-  Sql.run store.sql "DELETE FROM main.item" []
+  List.iter
+    (fun table -> Sql.run store.sql (Printf.sprintf "DELETE FROM main.\"%s\"" table) [])
+    [
+      "proof";
+      "hole";
+      "verdict";
+      "solver_run";
+      "lowered";
+      "test_key";
+      "evaluation";
+      "test_run";
+      "unit";
+      "unit_text";
+      "stale";
+      "item";
+    ]
 
 let mark_stale store ~stage ~ids =
   match List.sort_uniq Int.compare ids with

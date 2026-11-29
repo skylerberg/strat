@@ -80,7 +80,7 @@ let rec run_blocking ?blocked_holders translate =
   with Counters.Blocks_credited_potential blocked_holders ->
     run_blocking ~blocked_holders translate
 
-let bind_parameters (empty : State.frame) (parameters : Mir.parameter list) ~is_update_step =
+let bind_parameters (empty : State.frame) (parameters : Mir.parameter list) =
   let bound =
     List.fold_left
       (fun frame (parameter : Mir.parameter) ->
@@ -88,7 +88,7 @@ let bind_parameters (empty : State.frame) (parameters : Mir.parameter list) ~is_
         match parameter.local with
         | Self ->
             let self = Encoding.arrive frame "self" ty in
-            Validity.assume_valid frame ~includes_invariants:(not is_update_step) ty self;
+            Validity.assume_valid frame ty self;
             { (note_entry frame self ~name:None) with self = Some self; self_type = Some ty }
         | local ->
             let name = Facts.read_parameter_name parameter in
@@ -228,13 +228,11 @@ type entered_function = {
   code : Mir.t;
   parameters : Mir.parameter list;
   output : Types.ty option;
-  is_update_step : bool;
 }
 
 type run = {
   environment : State.environment;
   signature : Types.signature option;
-  is_update_step : bool;
   is_specification_only : bool;
   available : Types.capability_set;
   declared_uses : Types.capability_set;
@@ -247,10 +245,10 @@ let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Loo
       (Types.map_signature (Types.substitute_erased substitution))
       (Interface.Impls.read_signature lookups.interface path)
   in
-  let is_update_step, is_specification_only =
+  let is_specification_only =
     match signature with
-    | Some (signature : Types.signature) -> (signature.is_update_step, signature.specification_only)
-    | None -> (false, false)
+    | Some (signature : Types.signature) -> signature.specification_only
+    | None -> false
   in
   let uses =
     match signature with
@@ -307,7 +305,7 @@ let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Loo
       ~inherits_precondition:
         (Option.is_some (Interface.Impls.find_implemented_method lookups.interface path))
   in
-  { environment; signature; is_update_step; is_specification_only; available; declared_uses = uses }
+  { environment; signature; is_specification_only; available; declared_uses = uses }
 
 let resolve_clause_sets (environment : State.environment) (query : Query.t) (source : State.source)
     ~path (contract : Mir.contract) =
@@ -341,9 +339,7 @@ let resolve_clause_sets (environment : State.environment) (query : Query.t) (sou
 
 let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~substitution ~condition
     (contract : Mir.contract) =
-  let { environment; signature; is_update_step; is_specification_only; available; declared_uses } =
-    run
-  in
+  let { environment; signature; is_specification_only; available; declared_uses } = run in
   let lookups = environment.lookups and parameters = contract.parameters in
   let output = match signature with Some { output = Returns ty; _ } -> Some ty | _ -> None in
   let start =
@@ -355,7 +351,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
         capabilities =
           { Facts.empty_capabilities with available; declared_uses = Some declared_uses };
       }
-      parameters ~is_update_step
+      parameters
   in
   let start =
     Callbacks.bind_own start
@@ -489,7 +485,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
     (fun (measure : Mir.formula) ->
       Validity.check_defined start ~holds_when:measure.holds_when measure)
     environment.measures;
-  { start; cases; code = mir; parameters; output; is_update_step = run.is_update_step }
+  { start; cases; code = mir; parameters; output }
 
 let check_ensures entered (frame : State.frame) location ~is_checked ~moment =
   List.iter
@@ -551,8 +547,7 @@ let check_returned_values entered ({ frame; returned; return_origin } : State.fu
     mut_parameters;
   match (mut_self, frame.self, frame.self_type) with
   | _ :: _, Some self, Some self_type ->
-      Validity.check_valid frame exit_location self_type self ~deep:true
-        ~includes_invariants:(not entered.is_update_step) ~moment:Self_at_return
+      Validity.check_valid frame exit_location self_type self ~deep:true ~moment:Self_at_return
   | _ -> ()
 
 let check_return entered ({ frame; returned; return_origin } : State.function_exit) =
@@ -799,8 +794,7 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
         | _ :: _ as circular -> List.iter (Cycles.reject_circular_proof start) circular
         | [] ->
             let value_ = Encoding.arrive start "value" ty in
-            Facts.assume start
-              (Validity.make_validity start ~assuming:true ~includes_invariants:false ty value_);
+            Validity.assume_parts_valid start ty value_;
             let at_value = { start with self = Some value_; old_self = Some value_ } in
             List.iter
               (fun (invariant : Mir.requirement) ->

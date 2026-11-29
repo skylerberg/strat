@@ -34,7 +34,7 @@ type t = {
   lambdas : Tree.body list ref;
   mutable loan_count : int;
   mutable deferred : Tree.local list option;
-  mutable extended : Core.id list;
+  mutable extended : (Core.id * scope) list;
   mutable binds_to_statement : bool;
   mutable tasks : (Tree.task * int) list;
   groups : (Core.id, group) Hashtbl.t;
@@ -509,11 +509,26 @@ let run_binding_to_statement builder build =
     ~set:(fun () -> builder.binds_to_statement <- true)
     ~restore:(fun () -> builder.binds_to_statement <- enclosing)
 
-let run_extending builder extended build =
-  let enclosing = builder.extended in
-  with_set build
-    ~set:(fun () -> builder.extended <- extended)
-    ~restore:(fun () -> builder.extended <- enclosing)
+let run_extending_to_scope builder scope extended build =
+  match (scope, extended) with
+  | None, _ | _, [] -> build ()
+  | Some target, extended ->
+      let enclosing = builder.extended in
+      let added =
+        List.filter_map
+          (fun id -> if List.mem_assoc id enclosing then None else Some (id, target))
+          extended
+      in
+      with_set build
+        ~set:(fun () -> builder.extended <- added @ enclosing)
+        ~restore:(fun () -> builder.extended <- enclosing)
+
+let run_extending_to_binding_scope builder extended build =
+  run_extending_to_scope builder (find_binding_scope builder) extended build
+
+let run_extending_to_current_scope builder extended build =
+  let current = match builder.scopes with scope :: _ -> Some scope | [] -> None in
+  run_extending_to_scope builder current extended build
 
 let run_deferring builder build =
   let enclosing = builder.deferred in
@@ -533,11 +548,34 @@ let compound_target builder = builder.compound_target
 
 let allocate_place_temporary builder ~node type_ origin =
   let local = allocate_local builder Temporary type_ origin in
-  (match find_binding_scope builder with
-  | Some scope when List.mem node builder.extended ->
-      scope.temporaries <- local :: scope.temporaries
-  | _ -> add_temporary builder local);
+  (match List.assoc_opt node builder.extended with
+  | Some scope -> scope.temporaries <- local :: scope.temporaries
+  | None -> add_temporary builder local);
   local
+
+let extend_operand builder ~node (operand : Tree.operand) type_ origin =
+  match List.assoc_opt node builder.extended with
+  | None -> operand
+  | Some target -> (
+      match operand with
+      | Use { place = { root = Local local; projections = [] }; _ }
+        when (Hashtbl.find builder.infos local).kind = Temporary ->
+          if not (List.mem local target.temporaries) then begin
+            List.iter
+              (fun scope ->
+                if scope != target then
+                  scope.temporaries <-
+                    List.filter (fun temporary -> temporary <> local) scope.temporaries)
+              builder.scopes;
+            target.temporaries <- local :: target.temporaries
+          end;
+          operand
+      | Use _ ->
+          let local = allocate_local builder Temporary type_ origin in
+          target.temporaries <- local :: target.temporaries;
+          assign builder (make_local_place local) (Operand operand) origin;
+          Use { place = make_local_place local; type_; origin }
+      | Immediate _ | Borrow _ | Take _ -> operand)
 
 let note_bound_to_place builder local =
   if Hashtbl.mem builder.bound_to_places local then

@@ -22,6 +22,7 @@ type here = {
   views : Dataflow.held_views;
   loans : Actions.loan list;
   is_live_after : Core.local -> bool;
+  is_temporary_live_after : Mir.local -> bool;
   origin : Core.origin;
 }
 
@@ -76,6 +77,8 @@ let check_body context (actions : Actions.t) moves =
     match Context.Local_table.find_opt mir_local core with
     | Some local -> is_live_after block index local
     | None -> false
+  and is_temporary_live_after ({ block; index } : Actions.position) local =
+    is_live_after block index local
   in
   let resolve = Dataflow.resolve context in
   let list_viewed_places here views =
@@ -94,6 +97,7 @@ let check_body context (actions : Actions.t) moves =
                     views;
                     loans = List.concat_map (fun (_, loans) -> List.rev loans) loans;
                     is_live_after = is_live_after position;
+                    is_temporary_live_after = is_temporary_live_after position;
                     origin = step.origin;
                   }
                   step)
@@ -127,17 +131,27 @@ let check_body context (actions : Actions.t) moves =
     | Some (loan, is_through_view) ->
         Context.report context
           (Conflicting_loan
-             (find_loan context ~at:here.origin loan ~is_through_view place ~verb:Be_used))
-    | None -> ()
+             (find_loan context ~at:here.origin loan ~is_through_view place ~verb:Be_used));
+        true
+    | None -> false
   in
-  let check_mutation (here : here) (place : Place.t) ~verb =
+  let check_mutations (here : here) (places : Place.t list) ~verb =
     let at = here.origin in
-    let covering = list_covering_loans here place in
-    match (List.find_opt is_mut covering, covering) with
-    | Some (loan, is_through_view), _ ->
+    let covering =
+      List.concat_map
+        (fun place ->
+          List.map
+            (fun (loan, is_through_view) -> (place, loan, is_through_view))
+            (list_covering_loans here place))
+        places
+    in
+    match
+      (List.find_opt (fun (_, (loan : Actions.loan), _) -> loan.mode = Mut) covering, covering)
+    with
+    | Some (place, loan, is_through_view), _ ->
         Context.report context
           (Conflicting_loan (find_loan context ~at loan ~is_through_view place ~verb))
-    | None, (loan, is_through_view) :: _ ->
+    | None, (place, loan, is_through_view) :: _ ->
         Context.report context
           (Mutated_while_lent (find_loan context ~at loan ~is_through_view place ~verb))
     | None, [] ->
@@ -147,40 +161,44 @@ let check_body context (actions : Actions.t) moves =
               match holder with
               | Local local when not (outlives_function context { root = holder; steps = [] }) ->
                   here.is_live_after local
-              | Local _ | Temporary _ | Constant _ | Environment -> true
+              | Temporary _ -> false
+              | Local _ | Constant _ | Environment -> true
             in
-            if
-              in_use
-              && List.exists
-                   (fun view ->
-                     Place.classify_overlap (Actions.extract_viewed_place view) place <> Disjoint)
-                   viewed
-            then
-              Context.report context
-                (Mutated_while_viewed
-                   {
-                     at;
-                     place = Context.find_place context place;
-                     verb;
-                     holder = Context.find_root context holder;
-                   }))
+            if in_use then
+              Option.iter
+                (fun place ->
+                  Context.report context
+                    (Mutated_while_viewed
+                       {
+                         at;
+                         place = Context.find_place context place;
+                         verb;
+                         holder = Context.find_root context holder;
+                       }))
+                (List.find_opt
+                   (fun place ->
+                     List.exists
+                       (fun view ->
+                         Place.classify_overlap (Actions.extract_viewed_place view) place
+                         <> Disjoint)
+                       viewed)
+                   places))
           here.views
   in
   check_each_step all_positions (fun here (step : Actions.step) ->
       let at = here.origin in
       match step.action with
-      | Read place -> check_use here place
-      | Mutate place ->
-          check_use here place;
-          check_mutation here place ~verb:Be_passed_mut
-      | Assign place -> check_mutation here place ~verb:Be_assigned
+      | Read place -> ignore (check_use here place)
+      | Mutate { place; modified } ->
+          if not (check_use here place) then check_mutations here modified ~verb:Be_passed_mut
+      | Assign place -> check_mutations here [ place ] ~verb:Be_assigned
       | Move { place; type_; is_returned; is_captured } -> (
-          check_use here place;
+          ignore (check_use here place);
           match
             Move_rules.decide_move context place ~origin:here.origin ~type_ ~is_returned
               ~is_captured
           with
-          | Moves -> check_mutation here place ~verb:Be_moved
+          | Moves -> check_mutations here [ place ] ~verb:Be_moved
           | Reads -> ()
           | Refused refuse -> refuse context at type_)
       | Move_out_of_lent type_ ->
@@ -191,20 +209,25 @@ let check_body context (actions : Actions.t) moves =
             (fun first_index (first : Actions.borrowed_argument) ->
               List.iteri
                 (fun second_index (second : Actions.borrowed_argument) ->
-                  if second_index > first_index && (first.mode = Mut || second.mode = Mut) then
-                    check_disjoint context first.place second.place ~on_overlap:(fun () ->
-                        let exclusive, also =
-                          if first.mode = Mut then (first, second) else (second, first)
-                        in
-                        Context.report context
-                          (Arguments_overlap
-                             {
-                               at = Context.cover_with_mode_keyword context second.origin;
-                               exclusive = Context.find_place context exclusive.place;
-                               also = Context.find_place context also.place;
-                               call = here.origin;
-                               is_yielded;
-                             })))
+                  if second_index > first_index then begin
+                    let reported = ref false in
+                    let check_pair exclusive also =
+                      if not !reported then
+                        check_disjoint context exclusive also ~on_overlap:(fun () ->
+                            reported := true;
+                            Context.report context
+                              (Arguments_overlap
+                                 {
+                                   at = Context.cover_with_mode_keyword context second.origin;
+                                   exclusive = Context.find_place context exclusive;
+                                   also = Context.find_place context also;
+                                   call = here.origin;
+                                   is_yielded;
+                                 }))
+                    in
+                    List.iter (fun exclusive -> check_pair exclusive second.place) first.modified;
+                    List.iter (fun exclusive -> check_pair exclusive first.place) second.modified
+                  end)
                 borrowed_arguments)
             borrowed_arguments;
           List.iter
@@ -212,18 +235,26 @@ let check_body context (actions : Actions.t) moves =
               let viewed = list_viewed_places here argument.views in
               List.iter
                 (fun (passed : Actions.borrowed_argument) ->
-                  if passed.position <> argument.position && passed.mode = Mut then
+                  if passed.position <> argument.position && passed.modified <> [] then begin
+                    let reported = ref false in
                     List.iter
-                      (fun viewed_place ->
-                        check_disjoint context viewed_place passed.place ~on_overlap:(fun () ->
-                            Context.report context
-                              (View_argument_overlap
-                                 {
-                                   at = Context.cover_with_mode_keyword context argument.origin;
-                                   passed = Context.find_place context passed.place;
-                                   call = here.origin;
-                                 })))
-                      viewed)
+                      (fun modified ->
+                        List.iter
+                          (fun viewed_place ->
+                            if not !reported then
+                              check_disjoint context viewed_place modified ~on_overlap:(fun () ->
+                                  reported := true;
+                                  Context.report context
+                                    (View_argument_overlap
+                                       {
+                                         at =
+                                           Context.cover_with_mode_keyword context argument.origin;
+                                         passed = Context.find_place context modified;
+                                         call = here.origin;
+                                       })))
+                          viewed)
+                      passed.modified
+                  end)
                 borrowed_arguments)
             view_arguments
       | Drop dropped ->
@@ -234,7 +265,8 @@ let check_body context (actions : Actions.t) moves =
                   | Local local ->
                       here.is_live_after local
                       && not (outlives_function context { root = holder; steps = [] })
-                  | Temporary _ | Constant _ | Environment -> false)
+                  | Temporary local -> here.is_temporary_live_after local
+                  | Constant _ | Environment -> false)
                 && List.exists (is_borrow_of_root dropped.owner) viewed
               in
               match List.find_opt views_owner here.views with
@@ -378,9 +410,13 @@ let check_body context (actions : Actions.t) moves =
         let list_viewed place = list_viewed_places here [ Copy_of_view_in place ] in
         match step.action with
         | Read place -> uses := (place :: list_viewed place) @ !uses
-        | Mutate place ->
+        | Mutate { place; modified } ->
             uses := (place :: list_viewed place) @ !uses;
-            mutations := (place, here.origin) :: !mutations
+            List.iter
+              (fun part ->
+                uses := (part :: list_viewed part) @ !uses;
+                mutations := (part, here.origin) :: !mutations)
+              modified
         | Assign place -> mutations := (place, here.origin) :: !mutations
         | Move { place; type_; is_returned; is_captured } -> (
             uses := place :: !uses;
@@ -401,6 +437,7 @@ let check_body context (actions : Actions.t) moves =
       let branches = List.map list_effects branches in
       List.iteri
         (fun index (mutations, _) ->
+          let reported_origins = Hashtbl.create 4 in
           List.iteri
             (fun other (other_mutations, other_uses) ->
               if other <> index then
@@ -409,10 +446,16 @@ let check_body context (actions : Actions.t) moves =
                   (fun (place, origin) ->
                     List.iter
                       (fun used_place ->
-                        check_disjoint context place used_place ~on_overlap:(fun () ->
-                            Context.report context
-                              (Branch_data_race
-                                 { at = origin; schedule; place = Context.find_place context place })))
+                        if not (Hashtbl.mem reported_origins origin) then
+                          check_disjoint context place used_place ~on_overlap:(fun () ->
+                              Hashtbl.replace reported_origins origin ();
+                              Context.report context
+                                (Branch_data_race
+                                   {
+                                     at = origin;
+                                     schedule;
+                                     place = Context.find_place context place;
+                                   })))
                       used)
                   mutations)
             branches)

@@ -8,6 +8,7 @@ type decided_type
 
 type context = {
   lookups : Lookups.t;
+  package : Path.package;
   list_bounds : Interface.Impls.bounds;
   mode_keywords : (Syntax.id, Core.mode_keyword) Hashtbl.t;
   bare_names : (Syntax.id, string) Hashtbl.t Lazy.t;
@@ -33,6 +34,10 @@ val is_view : context -> Types.ty -> bool
 val holds_function : context -> Types.ty -> bool
 val lends_nothing : context -> Types.ty -> bool
 val stores_function : context -> Mir.callee -> int -> bool
+
+val list_modified_parts :
+  context -> Mir.callee -> int -> Types.ty -> Place.t -> (Place.t * Types.ty) list option
+
 val find_place_without_keyword : context -> Core.origin -> Language.Mode.t option
 val report : context -> Catalog.Ownership.t -> unit
 val classify_binding_mode : context -> Place.root -> Language.Mode.t

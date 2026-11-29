@@ -50,6 +50,7 @@ let check_definition (lookups : Lookups.t) (key : Resolve.Names.key) : result =
   let context : Context.context =
     {
       lookups;
+      package = Path.locate_package key.path;
       list_bounds = Interface.Properties.Bounds.of_known scope.bounds;
       mode_keywords = Hashtbl.create 8;
       bare_names = lazy (collect_bare_names (lookups.interface.names.read_definition key));

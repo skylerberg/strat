@@ -764,7 +764,6 @@ type signature = {
   costs : cost list;
   modifies : modified list;
   specification_only : bool;
-  is_update_step : bool;
   capture_free_parameters : string list;
 }
 

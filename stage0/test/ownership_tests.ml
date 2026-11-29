@@ -1001,9 +1001,17 @@ let () =
   Harness.test "an element given after an owned argument decided the type is not moved" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.element_given_after_an_owned_argument
         "ownership.not_owned" ~fixed:("names[0]", "names[0].copy()"));
-  Harness.test "a temporary given after a place decided the type is viewed, and dropped too soon"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.temporary_given_after_a_borrowed_argument
+  Harness.test "a temporary given after a place decided the type is kept by `let`" (fun () ->
+      expect_fine Fixtures.Ownership.temporary_given_after_a_borrowed_argument);
+  Harness.test "a temporary given after a place decided the type is dropped for `var`" (fun () ->
+      expect_one_diagnostic
+        "fn pick[Value](first: own Value, second: own Value) -> Value {\n\
+        \  second\n\
+         }\n\n\
+         fn length_of_the_second(names: List[String]) -> UInt64 {\n\
+        \  var chosen = pick(names[0], second: \"fig\".copy())\n\
+        \  chosen.length()\n\
+         }\n"
         "ownership.views_temporary")
 
 let () =
@@ -1050,10 +1058,8 @@ let () =
       expect_fine Fixtures.Ownership.range_of_a_name_bound_to_a_parameter_returned);
   Harness.test "a `let` keeps a temporary that a record field it constructs views" (fun () ->
       expect_fine (make ^ Fixtures.Ownership.let_of_a_record_viewing_a_temporary));
-  Harness.test "a `let` does not keep a temporary that is a method's receiver" (fun () ->
-      expect_one_diagnostic
-        (make ^ Fixtures.Ownership.let_of_a_view_of_a_temporary_receiver)
-        "ownership.views_temporary");
+  Harness.test "a `let` keeps a temporary that is a method's receiver" (fun () ->
+      expect_fine (make ^ Fixtures.Ownership.let_of_a_view_of_a_temporary_receiver));
   Harness.test "a range of a temporary cannot outlive the `let` that keeps the temporary" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.range_of_a_kept_temporary_outliving_its_block
         "ownership.views_temporary");
@@ -1549,6 +1555,7 @@ let () =
   in
   expect_moved_twice "`&&`" "flag && take(%s)";
   expect_moved_twice "`||`" "flag || take(%s)";
+  expect_moved_twice "`==>`" "flag ==> take(%s)";
   expect_moved_twice "a negated `&&`" "!(flag && take(%s))";
   Harness.test "an operand that is evaluated last sees the moves of the operands before it"
     (fun () ->
@@ -1574,4 +1581,638 @@ let () =
         "ownership.needs_owned"
         ~fixed:("own config with (name: name)", "own config with (name: own name)")
         ~alternatives:[ ("own config with (name: name)", "own config with (name: name.copy())") ];
-      expect_fine Fixtures.Ownership.record_update_shorthand_passed_own)
+      expect_fine Fixtures.Ownership.record_update_shorthand_passed_own);
+  Harness.test "a lending call on the left of ==> ends its loan after the implication" (fun () ->
+      expect_fine
+        "fn f(items: mut List[Int64]) -> Bool {\n\
+        \  let holds = items.get(0) is Some(first) ==> first > 0\n\
+        \  mut items.push(1)\n\
+        \  holds\n\
+         }\n";
+      expect_fine
+        "fn f(items: mut List[Int64]) {\n\
+        \  if items.get(0) is Some(first) ==> first > 0 {\n\
+        \    mut items.push(1)\n\
+        \  }\n\
+         }\n";
+      expect_fine
+        "fn f(items: mut List[Int64]) -> Bool {\n\
+        \  (items.get(0) is Some(first) ==> first > 0) && (items.get(0) is Some(second) ==> second \
+         < 10)\n\
+         }\n";
+      expect_fine
+        "fn f(flag: Option[Int64], items: mut List[Int64]) -> Bool {\n\
+        \  let holds = flag is Some(limit) ==> items.get(0) is Some(first) && first < limit\n\
+        \  mut items.push(1)\n\
+        \  holds\n\
+         }\n");
+  Harness.test "a lending call on the left of ==> keeps its loan during the right operand"
+    (fun () ->
+      expect_one_diagnostic
+        "fn f(items: mut List[Int64]) -> Bool {\n\
+        \  items.get(0) is Some(first) ==> {\n\
+        \    mut items.push(1)\n\
+        \    first > 0\n\
+        \  }\n\
+         }\n"
+        "ownership.mutated_while_viewed");
+  Harness.test "a viewed local on the left of ==> cannot change while live on the right" (fun () ->
+      expect_one_diagnostic
+        "fn f(entry: mut Option[String]) -> Bool {\n\
+        \  entry is Some(text) ==> {\n\
+        \    entry = None\n\
+        \    text.length() > 0\n\
+        \  }\n\
+         }\n"
+        "ownership.mutated_while_viewed";
+      expect_fine
+        "fn f(entry: mut Option[String]) {\n\
+        \  if entry is Some(text) ==> text.length() > 0 {\n\
+        \    entry = None\n\
+        \  }\n\
+         }\n")
+
+let () =
+  Harness.test "read-only arguments with view parts inside if, match, and blocks pass ownership"
+    (fun () ->
+      expect_fine
+        "fn take_option(value: Option[String]) -> UInt64 {\n\
+        \  match value {\n\
+        \    Some(text) => text.length()\n\
+        \    None => 0\n\
+        \  }\n\
+         }\n\n\
+         fn take_list(items: List[String]) -> UInt64 {\n\
+        \  items.length()\n\
+         }\n\n\
+         fn f(cond: Bool, a: String, b: String, item: Option[String]) -> UInt64 {\n\
+        \  let first = take_option(if cond { Some(a) } else { None })\n\
+        \  let second = take_option(match item {\n\
+        \    Some(text) => Some(text)\n\
+        \    None => None\n\
+        \  })\n\
+        \  let third = take_option({\n\
+        \    let alias = a\n\
+        \    Some(alias)\n\
+        \  })\n\
+        \  let fourth = take_list(if cond { [a] } else { [b] })\n\
+        \  first + second + third + fourth\n\
+         }\n");
+  Harness.test "branch-tail temporaries converted to views stay alive for calls and annotated let"
+    (fun () ->
+      expect_fine
+        "fn report(message: String) -> UInt64 {\n\
+        \  message.length()\n\
+         }\n\n\
+         fn f(ok: Bool, comment: String, items: List[Int64]) -> UInt64 {\n\
+        \  let a = report(if ok { comment } else { \"${comment}!\" })\n\
+        \  let b = report(match ok {\n\
+        \    true => comment\n\
+        \    false => \"${comment}!\"\n\
+        \  })\n\
+        \  let c = report({\n\
+        \    let n = 1\n\
+        \    \"${comment}${n}\"\n\
+        \  })\n\
+        \  let message: view String = if ok { comment } else { \"${comment}!\" }\n\
+        \  let matched: view String = match ok {\n\
+        \    true => comment\n\
+        \    false => \"${comment}!\"\n\
+        \  }\n\
+        \  let list_view: view List[Int64] = if ok { items } else { [1, 2, 3] }\n\
+        \  a + b + c + message.length() + matched.length() + list_view.length()\n\
+         }\n");
+  Harness.test "a local declared inside a branch still cannot be viewed outside the branch"
+    (fun () ->
+      expect_one_diagnostic
+        "fn f(ok: Bool, comment: String) -> UInt64 {\n\
+        \  let message: view String = if ok {\n\
+        \    comment\n\
+        \  } else {\n\
+        \    let local = \"${comment}!\"\n\
+        \    local.trim()\n\
+        \  }\n\
+        \  message.length()\n\
+         }\n"
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        "fn report(message: String) -> UInt64 {\n\
+        \  message.length()\n\
+         }\n\n\
+         fn f(ok: Bool, comment: String) -> UInt64 {\n\
+        \  report(if ok {\n\
+        \    comment\n\
+        \  } else {\n\
+        \    let local = \"${comment}!\"\n\
+        \    local\n\
+        \  })\n\
+         }\n"
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        "fn report(message: String) -> UInt64 {\n\
+        \  message.length()\n\
+         }\n\n\
+         fn f(ok: Bool, comment: String) -> UInt64 {\n\
+        \  report(if ok {\n\
+        \    comment\n\
+        \  } else {\n\
+        \    let inner = \"${comment}!\".trim()\n\
+        \    inner\n\
+        \  })\n\
+         }\n"
+        "ownership.views_temporary";
+      expect_one_diagnostic
+        "fn f(ok: Bool, comment: view String) -> view String {\n\
+        \  if ok { comment } else { \"${comment}!\" }\n\
+         }\n"
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        "fn f(ok: Bool, comment: String) -> UInt64 {\n\
+        \  var message: view String = if ok { comment } else { \"${comment}!\" }\n\
+        \  message.length()\n\
+         }\n"
+        "ownership.views_temporary");
+  Harness.test "list and map literals extend temporary elements in either order for let" (fun () ->
+      expect_fine
+        "fn f(name: String, other: String) -> UInt64 {\n\
+        \  let first = [name, \"${other}!\"]\n\
+        \  let second = [\"${other}!\", name]\n\
+        \  let first_map = [name: \"${other}!\", \"${name}!\": other]\n\
+        \  let second_map = [\"${name}!\": other, name: \"${other}!\"]\n\
+        \  first.length() + second.length() + first_map.length() + second_map.length()\n\
+         }\n";
+      expect_one_diagnostic
+        "fn f(name: String, other: String) -> UInt64 {\n\
+        \  var held: view String = name\n\
+        \  {\n\
+        \    let xs = [\"${other}!\", name]\n\
+        \    held = xs[0]\n\
+        \  }\n\
+        \  held.length()\n\
+         }\n"
+        "ownership.views_temporary");
+  Harness.test "let extends temporary receivers and arguments of view-returning calls" (fun () ->
+      expect_fine
+        "fn make_text(text: String) -> String {\n\
+        \  \"  ${text}  \"\n\
+         }\n\n\
+         fn strip_leading_zeros(text: String) -> view String {\n\
+        \  text.trim()\n\
+         }\n\n\
+         fn make_list() -> List[Int64] {\n\
+        \  [1, 2, 3]\n\
+         }\n\n\
+         fn head(values: List[Int64]) -> view List[Int64] {\n\
+        \  values[..2]\n\
+         }\n\n\
+         fn make_array() -> Array[Int64, 4] {\n\
+        \  [1, 2, 3, 4]\n\
+         }\n\n\
+         fn f(whole: String, fraction: String) -> UInt64 {\n\
+        \  let trimmed = make_text(whole).trim()\n\
+        \  let part = make_list().split_at(1).first\n\
+        \  let stripped = strip_leading_zeros(\"${whole}${fraction}\")\n\
+        \  let viewed = head(make_array())\n\
+        \  trimmed.length() + part.length() + stripped.length() + viewed.length()\n\
+         }\n";
+      expect_one_diagnostic
+        "fn make_text() -> String {\n\
+        \  \"  hi  \".copy()\n\
+         }\n\n\
+         fn f() -> view String {\n\
+        \  let trimmed = make_text().trim()\n\
+        \  trimmed\n\
+         }\n"
+        "ownership.view_escapes";
+      expect_one_diagnostic
+        "fn make_text() -> String {\n\
+        \  \"  hi  \".copy()\n\
+         }\n\n\
+         fn f() -> UInt64 {\n\
+        \  var trimmed = make_text().trim()\n\
+        \  trimmed.length()\n\
+         }\n"
+        "ownership.views_temporary";
+      expect_one_diagnostic
+        "fn make_text() -> String {\n\
+        \  \"  hi  \".copy()\n\
+         }\n\n\
+         fn f(other: String) -> UInt64 {\n\
+        \  var held: view String = other\n\
+        \  {\n\
+        \    let trimmed = make_text().trim()\n\
+        \    held = trimmed\n\
+        \  }\n\
+        \  held.length()\n\
+         }\n"
+        "ownership.views_temporary")
+
+let () =
+  let scanner =
+    "type Scanner(source: String, diagnostics: List[String], position: UInt64)\n\n\
+     fn report(scanner: mut Scanner, message: String)\n\
+    \  modifies scanner.diagnostics\n\
+     {\n\
+    \  mut scanner.diagnostics.push(message.copy())\n\
+     }\n\n\
+     fn report_after(message: String, scanner: mut Scanner)\n\
+    \  modifies scanner.diagnostics\n\
+     {\n\
+    \  mut scanner.diagnostics.push(message.copy())\n\
+     }\n\n\
+     fn Scanner.record(mut self, message: String)\n\
+    \  modifies self.diagnostics\n\
+     {\n\
+    \  mut self.diagnostics.push(message.copy())\n\
+     }\n\n\
+     fn Scanner.diagnostics_mut(mut self) lends mut List[String]\n\
+    \  modifies self.diagnostics\n\
+     {\n\
+    \  mut self.diagnostics\n\
+     }\n\n\
+     fn bump(scanner: mut Scanner)\n\
+    \  modifies scanner.position\n\
+     {\n\
+    \  scanner.position += 1\n\
+     }\n\n\
+     fn mutate_unframed(scanner: mut Scanner, message: String) {\n\
+    \  mut scanner.diagnostics.push(message.copy())\n\
+     }\n\n\
+     fn read_whole(scanner: Scanner) -> UInt64 {\n\
+    \  scanner.source.length() + scanner.diagnostics.length()\n\
+     }\n\n\
+     fn read_text(text: String) -> UInt64 {\n\
+    \  text.length()\n\
+     }\n"
+  in
+  let nested =
+    "type Inner(left: String, right: String)\n\
+     type Outer(inner: Inner, label: String)\n\n\
+     fn edit_left(outer: mut Outer)\n\
+    \  modifies outer.inner.left\n\
+     {\n\
+    \  mut outer.inner.left.push_byte(33)\n\
+     }\n\n\
+     fn edit_inner(outer: mut Outer)\n\
+    \  modifies outer.inner\n\
+     {\n\
+    \  mut outer.inner.left.push_byte(33)\n\
+     }\n\n\
+     fn view_inner(inner: Inner) -> view String {\n\
+    \  inner.left\n\
+     }\n\n\
+     fn view_outer(outer: Outer) -> view String {\n\
+    \  outer.label\n\
+     }\n"
+  in
+  let triple =
+    "type Triple(first: String, second: String, third: String)\n\n\
+     fn edit_two(triple: mut Triple)\n\
+    \  modifies triple.first, triple.second\n\
+     {\n\
+    \  mut triple.first.push_byte(33)\n\
+    \  mut triple.second.push_byte(33)\n\
+     }\n\n\
+     fn view_triple(triple: Triple) -> view String {\n\
+    \  triple.first\n\
+     }\n"
+  in
+  Harness.test "a view of an unmodified field stays live across a mut call with modifies" (fun () ->
+      expect_fine
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  let word = scanner.source.substring(0, to: 3)\n\
+         \  report(mut scanner, message: \"bad\")\n\
+         \  mut scanner.record(\"worse\")\n\
+         \  word.length()\n\
+          }\n"));
+  Harness.test "an unmodified field or view of it can be passed beside mut with modifies" (fun () ->
+      expect_fine
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  let word = scanner.source.substring(0, to: 3)\n\
+         \  report(mut scanner, message: scanner.source)\n\
+         \  report(mut scanner, message: scanner.source.substring(0, to: 3))\n\
+         \  report(mut scanner, message: word)\n\
+         \  report_after(scanner.source, mut scanner)\n\
+         \  mut scanner.record(scanner.source)\n\
+         \  word.length()\n\
+          }\n"));
+  Harness.test "nested and multiple disjoint fields work across mut calls with modifies" (fun () ->
+      expect_fine
+        (nested
+       ^ "fn check(outer: mut Outer) -> UInt64 {\n\
+         \  let right = outer.inner.right.substring(0, to: 2)\n\
+         \  edit_left(mut outer)\n\
+         \  right.length()\n\
+          }\n");
+      expect_fine
+        (triple
+       ^ "fn check(triple: mut Triple) -> UInt64 {\n\
+         \  let third = triple.third.substring(0, to: 2)\n\
+         \  edit_two(mut triple)\n\
+         \  third.length()\n\
+          }\n"));
+  Harness.test "modifies on elements of a field leaves sibling fields viewable" (fun () ->
+      expect_fine
+        "type Holder(items: List[Int64], label: String)\n\n\
+         fn zero_first(holder: mut Holder)\n\
+        \  modifies holder.items[..]\n\
+         {\n\
+        \  if holder.items.length() > 0 {\n\
+        \    holder.items[0] = 0\n\
+        \  }\n\
+         }\n\n\
+         fn check(holder: mut Holder) -> UInt64 {\n\
+        \  let label = holder.label.substring(0, to: 1)\n\
+        \  zero_first(mut holder)\n\
+        \  label.length()\n\
+         }\n";
+      expect_one_diagnostic
+        "type Holder(items: List[Int64], label: String)\n\n\
+         fn zero_first(holder: mut Holder)\n\
+        \  modifies holder.items[..]\n\
+         {\n\
+        \  if holder.items.length() > 0 {\n\
+        \    holder.items[0] = 0\n\
+        \  }\n\
+         }\n\n\
+         fn check(holder: mut Holder) -> UInt64 {\n\
+        \  let part = holder.items[0..1]\n\
+        \  zero_first(mut holder)\n\
+        \  part.length()\n\
+         }\n"
+        "ownership.mutated_while_viewed";
+      expect_one_diagnostic
+        "fn zero_first(items: mut List[Int64])\n\
+        \  modifies items[..]\n\
+         {\n\
+        \  if items.length() > 0 {\n\
+        \    items[0] = 0\n\
+        \  }\n\
+         }\n\n\
+         fn check(items: mut List[Int64]) -> UInt64 {\n\
+        \  let part = items[0..1]\n\
+        \  zero_first(mut items)\n\
+        \  part.length()\n\
+         }\n"
+        "ownership.mutated_while_viewed");
+  Harness.test "a view of a modified field conflicts with a mut call" (fun () ->
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  let part = scanner.diagnostics[0..1]\n\
+         \  report(mut scanner, message: \"bad\")\n\
+         \  part.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed";
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) {\n\
+         \  report(mut scanner, message: scanner.diagnostics[0])\n\
+          }\n")
+        "ownership.conflicting_loan";
+      expect_one_diagnostic
+        (nested
+       ^ "fn check(outer: mut Outer) -> UInt64 {\n\
+         \  let left = outer.inner.left.substring(0, to: 1)\n\
+         \  edit_inner(mut outer)\n\
+         \  left.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed";
+      expect_one_diagnostic
+        (nested
+       ^ "fn check(outer: mut Outer) -> UInt64 {\n\
+         \  let viewed = view_inner(outer.inner)\n\
+         \  edit_left(mut outer)\n\
+         \  viewed.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed";
+      expect_one_diagnostic
+        (nested
+       ^ "fn check(outer: mut Outer) -> UInt64 {\n\
+         \  let viewed = view_outer(outer)\n\
+         \  edit_left(mut outer)\n\
+         \  viewed.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed";
+      expect_one_diagnostic
+        (triple
+       ^ "fn check(triple: mut Triple) -> UInt64 {\n\
+         \  let viewed = view_triple(triple)\n\
+         \  edit_two(mut triple)\n\
+         \  viewed.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed");
+  Harness.test "a mut call without modifies still conflicts with sibling field views" (fun () ->
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  let word = scanner.source.substring(0, to: 3)\n\
+         \  mutate_unframed(mut scanner, message: \"bad\")\n\
+         \  word.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed");
+  Harness.test "moving out of an unmodified field still prevents passing mut with modifies"
+    (fun () ->
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) {\n\
+         \  let saved = own scanner.source\n\
+         \  report(mut scanner, message: \"bad\")\n\
+         \  scanner.source = own saved\n\
+          }\n")
+        "ownership.use_after_move"
+        ~fixed:("let saved = own scanner.source", "let saved = scanner.source.copy()"));
+  Harness.test "sibling mut arguments still conflict when a callee may read the whole parameter"
+    (fun () ->
+      expect_one_diagnostic
+        (scanner
+       ^ "fn clash_field(scanner: mut Scanner, text: mut String)\n\
+         \  modifies scanner.diagnostics\n\
+          {\n\
+         \  mut scanner.diagnostics.push(\"bad\".copy())\n\
+         \  mut text.push_byte(33)\n\
+          }\n\n\
+          fn check(scanner: mut Scanner) {\n\
+         \  clash_field(mut scanner, text: mut scanner.source)\n\
+          }\n")
+        "ownership.conflicting_loan";
+      expect_one_diagnostic
+        (scanner
+       ^ "fn clash_both(first: mut Scanner, second: mut Scanner)\n\
+         \  modifies first.diagnostics, second.source\n\
+          {\n\
+         \  mut first.diagnostics.push(\"bad\".copy())\n\
+         \  mut second.source.push_byte(33)\n\
+          }\n\n\
+          fn check(scanner: mut Scanner) {\n\
+         \  clash_both(mut scanner, second: mut scanner)\n\
+          }\n")
+        "ownership.conflicting_loan");
+  Harness.test
+    "parallel branches allow reading unmodified fields alongside modifies and reject races"
+    (fun () ->
+      expect_fine
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  let word = scanner.source.substring(0, to: 3)\n\
+         \  parallel {\n\
+         \    report(mut scanner, message: \"bad\")\n\
+         \    let a = read_text(scanner.source)\n\
+         \    let b = word.length()\n\
+         \  }\n\
+         \  a + b\n\
+          }\n");
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) {\n\
+         \  parallel {\n\
+         \    report(mut scanner, message: \"bad\")\n\
+         \    mut scanner.source.push_byte(33)\n\
+         \  }\n\
+          }\n")
+        "ownership.data_race";
+      Support.expect_codes ~check
+        (scanner
+       ^ "fn check(scanner: mut Scanner) {\n\
+         \  parallel {\n\
+         \    report(mut scanner, message: \"bad\")\n\
+         \    bump(mut scanner)\n\
+         \  }\n\
+          }\n")
+        [ "ownership.data_race"; "ownership.data_race" ];
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  parallel {\n\
+         \    report(mut scanner, message: \"bad\")\n\
+         \    let n = scanner.diagnostics.length()\n\
+         \  }\n\
+         \  n\n\
+          }\n")
+        "ownership.data_race";
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  parallel {\n\
+         \    report(mut scanner, message: \"bad\")\n\
+         \    let n = read_whole(scanner)\n\
+         \  }\n\
+         \  n\n\
+          }\n")
+        "ownership.data_race");
+  Harness.test "lends mut with modifies allows reading unmodified fields and blocks conflicts"
+    (fun () ->
+      expect_fine
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  let word = scanner.source.substring(0, to: 3)\n\
+         \  mut scanner.diagnostics_mut().push(scanner.source.copy())\n\
+         \  word.length()\n\
+          }\n");
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) {\n\
+         \  mut scanner.diagnostics_mut().push(scanner.diagnostics[0].copy())\n\
+          }\n")
+        "ownership.conflicting_loan";
+      expect_one_diagnostic
+        (scanner
+       ^ "fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  let part = scanner.diagnostics[0..1]\n\
+         \  mut scanner.diagnostics_mut().push(\"bad\".copy())\n\
+         \  part.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed";
+      expect_one_diagnostic
+        (scanner
+       ^ "fn mutate_source(text: mut String) -> String {\n\
+         \  mut text.push_byte(33)\n\
+         \  text.copy()\n\
+          }\n\n\
+          fn check(scanner: mut Scanner) {\n\
+         \  mut scanner.diagnostics_mut().push(mutate_source(mut scanner.source))\n\
+          }\n")
+        "ownership.mutated_while_viewed");
+  Harness.test "a view returned by a mut call with modifies still borrows the whole argument"
+    (fun () ->
+      expect_one_diagnostic
+        (scanner
+       ^ "fn peek_and_log(scanner: mut Scanner) -> view String\n\
+         \  modifies scanner.diagnostics\n\
+          {\n\
+         \  mut scanner.diagnostics.push(\"peek\".copy())\n\
+         \  scanner.source.substring(0, to: 1)\n\
+          }\n\n\
+          fn check(scanner: mut Scanner) -> UInt64 {\n\
+         \  let first = peek_and_log(mut scanner)\n\
+         \  let second = peek_and_log(mut scanner)\n\
+         \  first.length() + second.length()\n\
+          }\n")
+        "ownership.mutated_while_viewed");
+  Harness.test "modifies refines view storage checks on mut arguments" (fun () ->
+      expect_fine
+        "type ViewScanner(source: view String, diagnostics: List[String])\n\n\
+         fn report(scanner: mut ViewScanner, message: view String)\n\
+        \  modifies scanner.diagnostics\n\
+         {\n\
+        \  mut scanner.diagnostics.push(message.copy())\n\
+         }\n\n\
+         fn check(scanner: mut ViewScanner) {\n\
+        \  let local_message = \"bad\".copy()\n\
+        \  report(mut scanner, message: local_message)\n\
+         }\n";
+      expect_one_diagnostic
+        "type Cached(source: String, notes: List[view String])\n\n\
+         fn record(cached: mut Cached, note: view String)\n\
+        \  modifies cached.notes\n\
+         {\n\
+        \  mut cached.notes.push(note)\n\
+         }\n\n\
+         fn check(cached: mut Cached) {\n\
+        \  let word = cached.source.substring(0, to: 3)\n\
+        \  record(mut cached, note: word)\n\
+         }\n"
+        "ownership.self_referential");
+  Harness.test "a caller treats a foreign opaque type as modified as a whole" (fun () ->
+      let lib =
+        ( "lib.secret",
+          "public opaque type Secret(source: String, diagnostics: List[String])\n\
+           public type Wrapper(secret: Secret, title: String)\n\n\
+           public fn Secret.report(mut self, message: String)\n\
+          \  modifies self.diagnostics\n\
+           {\n\
+          \  mut self.diagnostics.push(message.copy())\n\
+           }\n\n\
+           public fn touch_nested(wrapper: mut Wrapper, message: String)\n\
+          \  modifies wrapper.secret.diagnostics\n\
+           {\n\
+          \  mut wrapper.secret.report(message)\n\
+           }\n\n\
+           public fn touch_field(wrapper: mut Wrapper, message: String)\n\
+          \  modifies wrapper.secret\n\
+           {\n\
+          \  mut wrapper.secret.report(message)\n\
+           }\n" )
+      in
+      expect_one_diagnostic
+        ~setup:(Support.setup ~dependencies:[ ("app", "lib") ])
+        ~others:[ lib ]
+        "use lib.secret\n\n\
+         public fn check(wrapper: mut secret.Wrapper) -> UInt64 {\n\
+        \  let title = wrapper.title.substring(0, to: 2)\n\
+        \  secret.touch_nested(mut wrapper, message: \"bad\")\n\
+        \  title.length()\n\
+         }\n"
+        "ownership.mutated_while_viewed";
+      Support.expect_codes ~check
+        ~setup:(Support.setup ~dependencies:[ ("app", "lib") ])
+        ~others:[ lib ]
+        "use lib.secret\n\n\
+         public fn check(wrapper: mut secret.Wrapper) -> UInt64 {\n\
+        \  let title = wrapper.title.substring(0, to: 2)\n\
+        \  secret.touch_field(mut wrapper, message: \"bad\")\n\
+        \  title.length()\n\
+         }\n"
+        [])

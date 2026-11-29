@@ -133,7 +133,7 @@ type changed_part = {
 
 type passed_place = {
   read : frame -> Logic.term;
-  write : frame -> is_valid:bool -> Logic.term -> frame * (frame -> unit);
+  write : frame -> Logic.term -> frame * (frame -> unit);
 }
 
 type passed = {
@@ -141,7 +141,6 @@ type passed = {
   mode : Language.Mode.t;
   origin : Core.origin option;
   passed_place : passed_place option;
-  is_step_self : bool;
   type_ : Types.ty;
   declared_type : Types.ty;
   term : Logic.term;

@@ -112,6 +112,73 @@ let () =
       expect_one_diagnostic Fixtures.Resolve.is_binding_read_in_the_else "resolve.unknown_name");
   Harness.test "a name bound by is is not in scope after ||" (fun () ->
       expect_one_diagnostic Fixtures.Resolve.is_binding_read_after_or "resolve.unknown_name");
+  Harness.test "a name bound by is is in scope on the right of ==>" (fun () ->
+      expect_binding_reference
+        "fn f(a: Option[Int64]) -> Bool {\n  a is Some(value) ==> value > 0\n}\n" ~use:("value", 2)
+        ~binding:("value", 1);
+      expect_binding_reference
+        "fn f(a: Option[Int64]) -> Bool {\n  (a is Some(value)) ==> value > 0\n}\n"
+        ~use:("value", 2) ~binding:("value", 1);
+      expect_binding_reference
+        "fn f(a: Option[Int64]) -> Option[Int64]\n\
+        \  ensures result is Some(value) ==> value > 0\n\
+         {\n\
+        \  a\n\
+         }\n"
+        ~use:("value", 2) ~binding:("value", 1));
+  Harness.test "names bound by is in an && chain on the left of ==> are in scope on the right"
+    (fun () ->
+      let source =
+        "fn f(a: Option[Int64], b: Option[Int64]) -> Bool {\n\
+        \  a is Some(left) && b is Some(right) ==> left < right\n\
+         }\n"
+      in
+      expect_binding_reference source ~use:("left", 2) ~binding:("left", 1);
+      expect_binding_reference source ~use:("right", 2) ~binding:("right", 1));
+  Harness.test "a name bound by is on the left of ==> is in scope in a nested ==>" (fun () ->
+      let source =
+        "fn f(a: Option[Option[Int64]]) -> Bool {\n\
+        \  a is Some(inner) ==> (inner is Some(value) ==> value > 0)\n\
+         }\n"
+      in
+      expect_binding_reference source ~use:("inner", 2) ~binding:("inner", 1);
+      expect_binding_reference source ~use:("value", 2) ~binding:("value", 1));
+  Harness.test "a name bound by is in ==> does not escape past ==>" (fun () ->
+      expect_one_diagnostic
+        "fn f(a: Option[Int64]) -> Int64 {\n\
+        \  if a is Some(value) ==> value > 0 {\n\
+        \    value\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n"
+        "resolve.unknown_name";
+      expect_one_diagnostic
+        "fn f(a: Option[Int64], b: Option[Int64]) -> Int64 {\n\
+        \  if a is Some(left) ==> b is Some(right) {\n\
+        \    right\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n"
+        "resolve.unknown_name";
+      expect_one_diagnostic
+        "fn f(a: Option[Int64]) -> Bool {\n  (a is Some(value) ==> value > 0) && value > 0\n}\n"
+        "resolve.unknown_name";
+      expect_no_diagnostics
+        [
+          ( "app.main",
+            "fn f(a: Option[Int64], b: Option[Int64]) -> Bool {\n\
+            \  (a is Some(value) ==> value > 0) && (b is Some(value) ==> value < 10)\n\
+             }\n" );
+        ]);
+  Harness.test "a name bound by is inside || on the left of ==> is not in scope on the right"
+    (fun () ->
+      expect_one_diagnostic
+        "fn f(a: Option[Int64], b: Option[Int64]) -> Bool {\n\
+        \  (a is Some(value) || b is Some(other)) ==> value > 0\n\
+         }\n"
+        "resolve.unknown_name");
   Harness.test "a name bound by let else is in scope after it" (fun () ->
       expect_binding_reference Fixtures.Resolve.let_else_binding_read_after_it ~use:("value", 2)
         ~binding:("value", 1));

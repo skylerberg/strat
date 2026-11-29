@@ -16,6 +16,11 @@ val check_mode :
 val note_place_without_keyword :
   State.state -> State.env -> Syntax.expression -> needs:Language.Mode.t -> unit
 
+val find_view_of_borrowed_place :
+  State.state -> State.env -> Syntax.expression -> actual:Types.ty -> Types.ty option
+
+val view_satisfies_goals : State.state -> int -> Types.ty -> bool
+
 val infer_view_of_borrowed_place :
   State.state -> State.env -> Syntax.expression -> actual:Types.ty -> expected:Types.ty -> unit
 
