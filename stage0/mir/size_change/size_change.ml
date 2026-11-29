@@ -34,8 +34,8 @@ type walk = {
   recorded : recorded Site_table.t;
   lambda_alternatives : bound list list Lambda_table.t;
   code_number : int;
-  lambdas : Tree.body array;
-  scope : Tree.local_info array;
+  lambdas : Mir.body array;
+  scope : Mir.local_info array;
   count_codes : int ref;
 }
 
@@ -55,23 +55,23 @@ let normalize (arcs : graph) =
 
 let strengthen bounds = List.map (fun (bound : bound) -> { bound with is_strict = true }) bounds
 
-let relate_place state (place : Tree.place) =
+let relate_place state (place : Mir.place) =
   match place.root with
   | Local local ->
       let bounds = Option.value (Locals.find_opt local state) ~default:[] in
       if
         List.exists
-          (function Tree.Field _ | Variant_field _ | Element _ -> true | Range _ -> false)
+          (function Mir.Field _ | Variant_field _ | Element _ -> true | Range _ -> false)
           place.projections
       then strengthen bounds
       else bounds
   | Constant _ | Literal _ -> []
 
-let relate_operand state : Tree.operand -> bound list = function
+let relate_operand state : Mir.operand -> bound list = function
   | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> relate_place state place
   | Immediate _ -> []
 
-let relate_rvalue state : Tree.rvalue -> bound list = function
+let relate_rvalue state : Mir.rvalue -> bound list = function
   | Operand value | Copy value | Convert { conversion = To_view; value; _ } ->
       relate_operand state value
   | Convert { conversion = Widen | To_integer | From_integer; _ }
@@ -82,7 +82,7 @@ let relate_rvalue state : Tree.rvalue -> bound list = function
 let assign state local bounds = Locals.add local bounds state
 let forget state local = Locals.add local [] state
 
-let find_root (place : Tree.place) =
+let find_root (place : Mir.place) =
   match place.root with Local local -> Some local | Constant _ | Literal _ -> None
 
 let join_bounds left right =
@@ -106,17 +106,17 @@ let join left right =
              | None, None -> None)
            left right)
 
-let list_mut_argument_places (call : Tree.call) =
+let list_mut_argument_places (call : Mir.call) =
   List.filter_map
-    (fun (argument : Tree.argument) ->
+    (fun (argument : Mir.argument) ->
       match (argument.mode, argument.value) with
       | _, Borrow { place; mode = Mut; _ } | Mut, (Use { place; _ } | Take { place; _ }) ->
           Some place
       | _ -> None)
     call.arguments
 
-let list_written_places (statement : Tree.statement) : Tree.place list =
-  let mut_borrow : Tree.operand -> Tree.place list = function
+let list_written_places (statement : Mir.statement) : Mir.place list =
+  let mut_borrow : Mir.operand -> Mir.place list = function
     | Borrow { place; mode = Mut; _ } -> [ place ]
     | Use _ | Borrow _ | Take _ | Immediate _ -> []
   in
@@ -138,11 +138,11 @@ let list_written_places (statement : Tree.statement) : Tree.place list =
   | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ | Jump _ ->
       []
 
-let rec list_written_locals (block : Tree.block) =
+let rec list_written_locals (block : Mir.block) =
   List.concat_map
     (fun statement ->
       List.filter_map find_root (list_written_places statement)
-      @ List.concat_map list_written_locals (Walk.list_nested_blocks statement))
+      @ List.concat_map list_written_locals (Mir.list_nested_blocks statement))
     block.statements
 
 let forget_locals state locals = List.fold_left forget state locals
@@ -379,9 +379,9 @@ let list_self_positions interface method_ =
 
 type resolved_operand = Result_value | Formula_parameter of int | Other
 
-let rec find_assignment local (statements : Tree.statement list) =
+let rec find_assignment local (statements : Mir.statement list) =
   List.find_map
-    (fun (statement : Tree.statement) ->
+    (fun (statement : Mir.statement) ->
       match statement.kind with
       | Basic (Assign { target = { root = Local target; projections = [] }; value })
         when target = local ->
@@ -393,10 +393,10 @@ let rec find_assignment local (statements : Tree.statement list) =
 
 and find_assignment_in_nested local statement =
   List.find_map
-    (fun (block : Tree.block) -> find_assignment local block.statements)
-    (Walk.list_nested_blocks statement)
+    (fun (block : Mir.block) -> find_assignment local block.statements)
+    (Mir.list_nested_blocks statement)
 
-let rec resolve_formula_local (formula : Tree.formula) statements local =
+let rec resolve_formula_local (formula : Mir.formula) statements local =
   match List.find_index (Int.equal local) formula.parameters with
   | Some position -> Formula_parameter position
   | None -> (
@@ -408,7 +408,7 @@ let rec resolve_formula_local (formula : Tree.formula) statements local =
           resolve_formula_operand formula statements value
       | Some _ | None -> Other)
 
-and resolve_formula_operand formula statements (operand : Tree.operand) =
+and resolve_formula_operand formula statements (operand : Mir.operand) =
   match operand with
   | Use { place = { root = Local local; projections = [] }; _ }
   | Borrow { place = { root = Local local; projections = [] }; _ }
@@ -416,7 +416,7 @@ and resolve_formula_operand formula statements (operand : Tree.operand) =
       resolve_formula_local formula statements local
   | Use _ | Borrow _ | Take _ | Immediate _ -> Other
 
-let rec list_identical_parameters (formula : Tree.formula) statements (operand : Tree.operand) =
+let rec list_identical_parameters (formula : Mir.formula) statements (operand : Mir.operand) =
   match operand with
   | Use { place = { root = Local local; projections = [] }; _ } -> (
       match find_assignment local statements with
@@ -431,7 +431,7 @@ let rec list_identical_parameters (formula : Tree.formula) statements (operand :
       | Some (`Value (Operand value | Copy value)) ->
           list_identical_parameters formula statements value
       | Some (`Choice (Connective { connective = Or; left; right })) -> (
-          let read (block : Tree.block) =
+          let read (block : Mir.block) =
             Option.bind block.value
               (list_identical_parameters formula (block.statements @ statements))
           in
@@ -442,10 +442,10 @@ let rec list_identical_parameters (formula : Tree.formula) statements (operand :
   | Use _ | Borrow _ | Take _ | Immediate _ -> None
 
 let returns_one_of_its_arguments (lookups : Call_edges.lookups) declaration ~self_positions =
-  match Parts.read_contract lookups.mir declaration with
+  match Mir.read_contract lookups.mir declaration with
   | Some { form = contract; _ } ->
       List.exists
-        (fun (formula : Tree.formula) ->
+        (fun (formula : Mir.formula) ->
           formula.holds_when = []
           &&
           match
@@ -735,10 +735,10 @@ let list_function_argument_alternatives walk (signature : Types.signature) call_
       | _ -> None)
     (find_function_inputs ty)
 
-let record_function_arguments walk signature call_substitution arguments (call : Tree.call) =
+let record_function_arguments walk signature call_substitution arguments (call : Mir.call) =
   let declared = list_declared_types signature in
   List.iteri
-    (fun position (argument : Tree.argument) ->
+    (fun position (argument : Mir.argument) ->
       match (argument.function_, List.nth_opt declared position) with
       | Some (Lambda_expression { body; _ }), Some ty ->
           List.iteri
@@ -764,7 +764,7 @@ let record_function_arguments walk signature call_substitution arguments (call :
       | _ -> ())
     call.arguments
 
-let record_call walk ~origin (callee : Tree.callee) arguments (call : Tree.call option) =
+let record_call walk ~origin (callee : Mir.callee) arguments (call : Mir.call option) =
   let interface = walk.lookups.interface in
   let resolution = Call_edges.resolve_callee interface walk.instance callee.target in
   Option.iter
@@ -792,7 +792,7 @@ let record_call walk ~origin (callee : Tree.callee) arguments (call : Tree.call 
             (Call_edges.list_dictionary_methods dictionary))
         dictionaries
 
-let rec walk_block walk state (block : Tree.block) =
+let rec walk_block walk state (block : Mir.block) =
   let state =
     List.fold_left
       (fun state statement ->
@@ -807,12 +807,12 @@ let rec walk_block walk state (block : Tree.block) =
     match (state, block.value) with Some state, Some value -> relate_operand state value | _ -> []
   )
 
-and walk_choice walk state (choice : Tree.choice) =
+and walk_choice walk state (choice : Mir.choice) =
   let ends =
     match choice with
     | Cases cases ->
         List.map
-          (fun (case : Tree.case) ->
+          (fun (case : Mir.case) ->
             let tested, _ = walk_block walk state case.tests in
             let guarded =
               match (tested, case.guard) with
@@ -843,12 +843,12 @@ and walk_choice walk state (choice : Tree.choice) =
   in
   (joined_state, value)
 
-and walk_lambda walk state body (captures : Tree.capture list) =
+and walk_lambda walk state body (captures : Mir.capture list) =
   let lambda = walk.lambdas.(body) in
   let walk = { walk with scope = lambda.locals } in
   let start =
     List.fold_left2
-      (fun start local (capture : Tree.capture) ->
+      (fun start local (capture : Mir.capture) ->
         assign start local (relate_place state capture.place))
       Locals.empty lambda.captures captures
   in
@@ -867,7 +867,7 @@ and walk_lambda walk state body (captures : Tree.capture list) =
   in
   ignore (walk_block walk start lambda.code)
 
-and walk_nested_code walk state (code : Tree.t) =
+and walk_nested_code walk state (code : Mir.t) =
   let nested =
     {
       walk with
@@ -901,7 +901,7 @@ and walk_nested_code walk state (code : Tree.t) =
   in
   ignore (walk_block nested start code.body.code)
 
-and walk_statement walk state (statement : Tree.statement) =
+and walk_statement walk state (statement : Mir.statement) =
   let origin = Call_edges.locate_call statement in
   let forget_written state =
     List.fold_left
@@ -909,8 +909,8 @@ and walk_statement walk state (statement : Tree.statement) =
         match find_root place with Some local -> forget state local | None -> state)
       state (list_written_places statement)
   in
-  let relate_arguments (call : Tree.call) =
-    List.map (fun (argument : Tree.argument) -> relate_operand state argument.value) call.arguments
+  let relate_arguments (call : Mir.call) =
+    List.map (fun (argument : Mir.argument) -> relate_operand state argument.value) call.arguments
   in
   match statement.kind with
   | Basic (Assign { target; value }) ->
@@ -937,11 +937,11 @@ and walk_statement walk state (statement : Tree.statement) =
         forget_locals (forget_written state)
           (list_written_locals bindings @ list_written_locals body
           @ Option.fold ~none:[]
-              ~some:(fun (elements : Tree.elements) -> list_written_locals elements.count)
+              ~some:(fun (elements : Mir.elements) -> list_written_locals elements.count)
               elements)
       in
       Option.iter
-        (fun (elements : Tree.elements) -> ignore (walk_block walk looping elements.count))
+        (fun (elements : Mir.elements) -> ignore (walk_block walk looping elements.count))
         elements;
       (match fst (walk_block walk looping bindings) with
       | Some bound -> ignore (walk_block walk bound body)
@@ -974,7 +974,7 @@ and walk_statement walk state (statement : Tree.statement) =
   | Provide { body; _ } -> Option.map forget_written (fst (walk_block walk state body))
   | Resume { exits; _ } ->
       List.fold_left
-        (fun joined (exit : Tree.early_exit) ->
+        (fun joined (exit : Mir.early_exit) ->
           join joined (fst (walk_block walk state exit.resumed)))
         None exits
   | Assert_by_bit_vector { code; _ } -> fst (walk_block walk state code)
@@ -1037,9 +1037,9 @@ let rec expand_graph walk ~depth (raw : raw_arc list) : graph list =
         (fun alternative -> expand_graph walk ~depth:(depth + 1) (substitute alternative))
         (match alternatives with [] -> [ None ] | _ -> List.map Option.some alternatives)
 
-let rec iter_called_statements visit (code : Tree.t) =
-  Walk.iter_run_code
-    (fun (statement : Tree.statement) ->
+let rec iter_called_statements visit (code : Mir.t) =
+  Mir.iter_run_code
+    (fun (statement : Mir.statement) ->
       visit statement;
       match statement.kind with
       | Basic (Proof nested | Evaluated_assert nested) -> iter_called_statements visit nested
@@ -1047,11 +1047,11 @@ let rec iter_called_statements visit (code : Tree.t) =
     code
 
 let states_decreases (lookups : Call_edges.lookups) path =
-  match Parts.read_contract lookups.mir path with
+  match Mir.read_contract lookups.mir path with
   | Some { form; _ } -> form.decreases <> []
   | None -> false
 
-let list_sites (lookups : Call_edges.lookups) ~instance (code : Tree.t) =
+let list_sites (lookups : Call_edges.lookups) ~instance (code : Mir.t) =
   let walk =
     {
       lookups;

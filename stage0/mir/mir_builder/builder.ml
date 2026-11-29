@@ -1,17 +1,17 @@
 let raise_bug format = Compiler_bug.raise_bug ~stage:"MIR" format
 
-let rec holds_break (block : Tree.block) =
+let rec holds_break (block : Mir.block) =
   List.exists
-    (fun (statement : Tree.statement) ->
+    (fun (statement : Mir.statement) ->
       match statement.kind with
       | Jump Break -> true
       | While _ | For _ -> false
       | Basic _ | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _
       | Jump (Return _ | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
-          List.exists holds_break (Walk.list_nested_blocks statement))
+          List.exists holds_break (Mir.list_nested_blocks statement))
     block.statements
 
-let project (place : Tree.place) projection =
+let project (place : Mir.place) projection =
   { place with projections = place.projections @ [ projection ] }
 
 let ( let* ) = Option.bind
@@ -108,7 +108,7 @@ let rec is_function_expression (written : Core.expression) =
 let is_unit (type_ : Types.ty) = Types.equal type_ Types.unit
 let diverges (type_ : Types.ty) = type_ = Types.Never
 
-let rec make_field_path (place : Tree.place) = function
+let rec make_field_path (place : Mir.place) = function
   | [] -> place
   | field :: rest -> make_field_path (project place (Field field)) rest
 
@@ -164,12 +164,12 @@ let list_names (written : Core.expression) =
     written;
   List.rev !names
 
-let make_literal_place value type_ = { Tree.root = Literal { value; type_ }; projections = [] }
+let make_literal_place value type_ = { Mir.root = Literal { value; type_ }; projections = [] }
 
 let read_literal value type_ origin =
-  Tree.Borrow { place = make_literal_place value type_; type_; mode = Read; origin }
+  Mir.Borrow { place = make_literal_place value type_; type_; mode = Read; origin }
 
-let lower_pattern_constant (pattern : Core.pattern) (value : Core.pattern_constant) : Tree.operand =
+let lower_pattern_constant (pattern : Core.pattern) (value : Core.pattern_constant) : Mir.operand =
   let type_ = pattern.type_ in
   match value with
   | Boolean_constant value -> Immediate { value = Boolean value; type_ }
@@ -184,14 +184,13 @@ let lower_pattern_constant (pattern : Core.pattern) (value : Core.pattern_consta
           origin = pattern.origin;
         }
 
-let lower_range_bound (pattern : Core.pattern) (bound : Core.range_bound) : Tree.operand =
+let lower_range_bound (pattern : Core.pattern) (bound : Core.range_bound) : Mir.operand =
   lower_pattern_constant pattern
     (match bound with
     | Integer_bound value -> Integer_constant value
     | Constant_bound path -> Named_constant path)
 
-let rec find_compared (tested : Core.expression) (statements : Tree.statement list) : Tree.compared
-    =
+let rec find_compared (tested : Core.expression) (statements : Mir.statement list) : Mir.compared =
   match (tested.kind, List.rev statements) with
   | Compare _, { kind = Basic (Assign { value = Compare { comparison; left; right }; _ }); _ } :: _
     ->
@@ -202,12 +201,12 @@ let rec find_compared (tested : Core.expression) (statements : Tree.statement li
       find_compared first (List.rev_append earlier first_block.statements)
   | _ -> raise_bug "the comparison that measures a `while` loop is missing from its condition"
 
-let emit_statements builder (statements : Tree.statement list) =
+let emit_statements builder (statements : Mir.statement list) =
   List.iter
-    (fun (statement : Tree.statement) -> Emitter.emit builder statement.kind statement.origin)
+    (fun (statement : Mir.statement) -> Emitter.emit builder statement.kind statement.origin)
     statements
 
-let lower_condition_block builder build : Tree.block option =
+let lower_condition_block builder build : Mir.block option =
   let block = Emitter.build_block builder build in
   match block.value with
   | Some _ -> Some block
@@ -216,7 +215,7 @@ let lower_condition_block builder build : Tree.block option =
       Emitter.mark_unreachable builder;
       None
 
-let rec lower_expression ?final_return builder (node : Core.expression) : Tree.operand option =
+let rec lower_expression ?final_return builder (node : Core.expression) : Mir.operand option =
   let origin = node.origin in
   let hold value = Emitter.hold builder node.type_ origin value in
   if not (Emitter.reaches builder) then None
@@ -228,7 +227,7 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Tree.o
     | Literal value -> hold (Copy (read_literal value node.type_ origin))
     | Use place_ ->
         let* place_ = lower_place builder place_ in
-        Some (Tree.Use { place = place_; type_ = node.type_; origin = node.origin })
+        Some (Mir.Use { place = place_; type_ = node.type_; origin = node.origin })
     | Copy copied ->
         let* copied = lower_operand builder Read copied in
         hold (Copy copied)
@@ -264,7 +263,7 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Tree.o
               (Operand value) written.origin)
           update_values;
         Some
-          (Tree.Use
+          (Mir.Use
              { place = Emitter.make_local_place local; type_ = node.type_; origin = node.origin })
     | Call called -> lower_call_value builder node called
     | Operator { operation; arguments } ->
@@ -312,7 +311,7 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Tree.o
                         Emitter.assign builder (Emitter.make_local_place local) (Operand value)
                           origin;
                         Some
-                          (Tree.Use
+                          (Mir.Use
                              { place = Emitter.make_local_place local; type_ = node.type_; origin })
                     | Some None, _ -> None
                     | (Some (Some _) | None), _ -> Some Emitter.unit_value))
@@ -327,7 +326,7 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Tree.o
                 Emitter.run_in_scope builder origin lower)
               else_
           in
-          lower_choice builder node [ then_; else_ ] (Tree.Conditional { condition; then_; else_ })
+          lower_choice builder node [ then_; else_ ] (Mir.Conditional { condition; then_; else_ })
         in
         if Option.is_some final_return then lower ()
         else Emitter.run_extending_to_current_scope builder (list_extended_by node) lower
@@ -353,7 +352,7 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Tree.o
                         In_order.map
                           (fun value ->
                             {
-                              Tree.mode = implementation.mode;
+                              Mir.mode = implementation.mode;
                               value;
                               type_ = implementation.type_;
                               provides = implementation.provides;
@@ -369,7 +368,7 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Tree.o
               Emitter.build_block builder (fun () ->
                   Emitter.run_in_value_scope builder origin (fun () ->
                       List.iter
-                        (fun (provided : Tree.provided) ->
+                        (fun (provided : Mir.provided) ->
                           match provided.value with
                           | Borrow _ ->
                               ignore
@@ -433,7 +432,7 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Tree.o
                    })))
           origin;
         Some
-          (Tree.Use
+          (Mir.Use
              { place = Emitter.make_local_place local; type_ = node.type_; origin = node.origin })
     | Current_target -> (
         match Emitter.compound_target builder with
@@ -519,7 +518,7 @@ and construct_fields builder fields =
                  (compute_core_operand_type field) (compute_operand_origin field)))
           fields))
 
-and lower_yielded builder (mode : Language.Mode.t) (part : Core.operand) : Tree.yielded option =
+and lower_yielded builder (mode : Language.Mode.t) (part : Core.operand) : Mir.yielded option =
   let rec lends : Core.operand -> bool = function
     | Place _ -> true
     | Value { kind = Construct { fields; _ }; _ } ->
@@ -528,20 +527,20 @@ and lower_yielded builder (mode : Language.Mode.t) (part : Core.operand) : Tree.
   in
   match part with
   | Value { kind = Construct _; _ } when lends part ->
-      let rec plan_part (field : Core.operand) : Tree.yielded In_order.t =
+      let rec plan_part (field : Core.operand) : Mir.yielded In_order.t =
         match field with
         | Value ({ kind = Construct { variant; fields }; _ } as node) when lends field ->
             In_order.map
-              (fun fields -> Tree.Built { variant; fields; type_ = node.type_ })
+              (fun fields -> Mir.Built { variant; fields; type_ = node.type_ })
               (In_order.all
                  (List.map
                     (fun (name, field) ->
                       In_order.map (fun built -> (name, built)) (plan_part field))
                     fields))
-        | _ -> In_order.map (fun value -> Tree.Part value) (plan_operand builder mode field)
+        | _ -> In_order.map (fun value -> Mir.Part value) (plan_operand builder mode field)
       in
       In_order.run builder (plan_part part)
-  | _ -> Option.map (fun value -> Tree.Part value) (lower_operand builder mode part)
+  | _ -> Option.map (fun value -> Mir.Part value) (lower_operand builder mode part)
 
 and lower_operand builder (mode : Language.Mode.t) (passed : Core.operand) =
   match passed with
@@ -555,7 +554,7 @@ and lower_operand builder (mode : Language.Mode.t) (passed : Core.operand) =
            Emitter.extend_operand builder ~node:value.id operand value.type_ value.origin
          else operand)
 
-and make_borrow (written : Core.place) (place : Tree.place) mode =
+and make_borrow (written : Core.place) (place : Mir.place) mode =
   Borrow
     {
       place;
@@ -564,7 +563,7 @@ and make_borrow (written : Core.place) (place : Tree.place) mode =
       origin = Core_walk.compute_place_origin written;
     }
 
-and lower_place builder (written : Core.place) : Tree.place option =
+and lower_place builder (written : Core.place) : Mir.place option =
   if not (Emitter.reaches builder) then None
   else
     match written with
@@ -606,7 +605,7 @@ and lower_place builder (written : Core.place) : Tree.place option =
                   sequence = Core_walk.compute_place_type sequence_place;
                   origin;
                 }))
-    | Lent lending -> lower_lent builder lending ~duration:Tree.Rest_of_statement
+    | Lent lending -> lower_lent builder lending ~duration:Mir.Rest_of_statement
     | Temporary { kind = Literal value; type_; _ } -> Some (make_literal_place value type_)
     | Temporary written ->
         let* value = lower_expression builder written in
@@ -621,7 +620,7 @@ and lower_held_expression builder (value : Core.expression) =
     (fun operand -> Emitter.hold_operand builder operand value.type_ value.origin)
     (lower_expression builder value)
 
-and lower_lent builder (lending : Core.expression) ~duration : Tree.place option =
+and lower_lent builder (lending : Core.expression) ~duration : Mir.place option =
   match lending.kind with
   | Call ({ lends = Some mode; _ } as called) ->
       let* call = lower_call builder called ~node:lending.id ~origin:lending.origin in
@@ -640,13 +639,13 @@ and lower_lent builder (lending : Core.expression) ~duration : Tree.place option
   | _ -> raise_bug "a lent place that is not a call"
 
 and lower_function_expression builder (node : Core.expression) ~is_argument :
-    (Tree.operand * Tree.function_argument) option =
+    (Mir.operand * Mir.function_argument) option =
   let origin = node.origin in
   let hold value = Emitter.hold builder node.type_ origin value in
   match node.kind with
   | Function_value { path; instantiation } ->
       let* value = hold (Function_value { path; instantiation; is_argument }) in
-      Some (value, Tree.Function_reference { path; origin })
+      Some (value, Mir.Function_reference { path; origin })
   | Lambda { parameters; captures; body; _ } ->
       let modifies =
         match Types.strip_view node.type_ with
@@ -664,7 +663,7 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
                  List.map
                    (fun (capture : Core.capture) ->
                      {
-                       Tree.local = capture.local;
+                       Mir.local = capture.local;
                        type_ = capture.type_;
                        place =
                          Emitter.make_local_place
@@ -674,7 +673,7 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
                    captures;
              })
       in
-      Some (value, Tree.Lambda_expression { body = index; origin; type_ = node.type_ })
+      Some (value, Mir.Lambda_expression { body = index; origin; type_ = node.type_ })
   | Convert { conversion = Widen as conversion; value = converted } ->
       let* value, function_ = lower_function_expression builder converted ~is_argument in
       let* value =
@@ -690,22 +689,20 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
       Some (value, function_)
   | _ -> raise_bug "a function expression that is no function and no lambda"
 
-and lower_target builder (target : Core.operand Core.target) : Tree.operand Core.target option =
+and lower_target builder (target : Core.operand Core.target) : Mir.operand Core.target option =
   Core_walk.traverse_indirect (lower_operand builder Read) target
 
-and lower_callee builder (callee : Core.callee) : Tree.callee option =
-  Option.map
-    (fun target -> { Tree.target; uses = callee.uses })
-    (lower_target builder callee.target)
+and lower_callee builder (callee : Core.callee) : Mir.callee option =
+  Option.map (fun target -> { Mir.target; uses = callee.uses }) (lower_target builder callee.target)
 
-and lower_call builder (called : Core.call) ~node ~origin : Tree.call option =
+and lower_call builder (called : Core.call) ~node ~origin : Mir.call option =
   let* callee = lower_callee builder called.callee in
   let* arguments = In_order.run_arguments builder called (plan_argument builder) in
-  Some { Tree.callee; arguments; node; origin }
+  Some { Mir.callee; arguments; node; origin }
 
 and plan_argument builder ({ mode; value } : Core.argument) =
   In_order.map
-    (fun (value, function_) : Tree.argument -> { mode; value; function_ })
+    (fun (value, function_) : Mir.argument -> { mode; value; function_ })
     (In_order.evaluate_operand_with builder
        (fun () ->
          match value with
@@ -745,8 +742,8 @@ and lower_call_value builder (node : Core.expression) (called : Core.call) =
         Some
           (Use { place = Emitter.make_local_place local; type_ = node.type_; origin = node.origin })
 
-and lower_choice builder (node : Core.expression) (blocks : Tree.block list) choice =
-  let has_value = List.exists (fun (block : Tree.block) -> block.value <> None) blocks in
+and lower_choice builder (node : Core.expression) (blocks : Mir.block list) choice =
+  let has_value = List.exists (fun (block : Mir.block) -> block.value <> None) blocks in
   let type_ = if has_value && not (diverges node.type_) then node.type_ else Types.unit in
   let held = Emitter.hold_choice builder type_ node.origin choice in
   if has_value then held
@@ -755,11 +752,11 @@ and lower_choice builder (node : Core.expression) (blocks : Tree.block list) cho
     None
   end
 
-and lower_condition builder scope (tested : Core.expression) : Tree.block option =
+and lower_condition builder scope (tested : Core.expression) : Mir.block option =
   Emitter.run_in_condition builder scope (fun () ->
       lower_condition_block builder (fun () -> lower_expression builder tested))
 
-and lower_truth builder (node : Core.expression) : Tree.operand option =
+and lower_truth builder (node : Core.expression) : Mir.operand option =
   match node.kind with
   | Connective { connective = Implies; left; right } ->
       let scope = Emitter.make_block_scope () in
@@ -787,7 +784,7 @@ and lower_truth builder (node : Core.expression) : Tree.operand option =
   | _ -> raise_bug "a condition that is no short-circuit operator and no `is`"
 
 and lower_pattern_tests ~bind_matched builder (patterns : Core.pattern list) places :
-    Tree.operand option =
+    Mir.operand option =
   let tested = ref [] in
   let branch_on value origin =
     match value with
@@ -802,7 +799,7 @@ and lower_pattern_tests ~bind_matched builder (patterns : Core.pattern list) pla
       let statements = Emitter.resume_block builder enclosing in
       match (holds, statements) with
       | None, _ -> None
-      | Some (Tree.Immediate { value = Boolean true; _ }), [] -> Some left
+      | Some (Mir.Immediate { value = Boolean true; _ }), [] -> Some left
       | Some _, _ ->
           Emitter.hold_choice builder Types.bool origin
             (Connective
@@ -815,7 +812,7 @@ and lower_pattern_tests ~bind_matched builder (patterns : Core.pattern list) pla
     !tested
 
 and match_patterns ?(covers = false) ?owned builder (patterns : Core.pattern list) scrutinees origin
-    : Tree.operand option =
+    : Mir.operand option =
   let places = List.map fst scrutinees in
   let bind_matched patterns () =
     List.iter2
@@ -826,7 +823,7 @@ and match_patterns ?(covers = false) ?owned builder (patterns : Core.pattern lis
     | [] -> raise_bug "a pattern with no alternative"
     | [ patterns ] when covers ->
         bind_matched patterns ();
-        Some (Tree.Immediate { value = Boolean true; type_ = Types.bool })
+        Some (Mir.Immediate { value = Boolean true; type_ = Types.bool })
     | [ patterns ] ->
         lower_pattern_tests builder patterns places ~bind_matched:(bind_matched patterns)
     | patterns :: later ->
@@ -840,7 +837,7 @@ and match_patterns ?(covers = false) ?owned builder (patterns : Core.pattern lis
   lower_alternatives (expand_patterns patterns)
 
 and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Core.arm list) :
-    Tree.operand option =
+    Mir.operand option =
   let origin = node.origin in
   let scrutinee_values, scrutinee_lends =
     Emitter.run_in_scrutinee_frame builder (fun () ->
@@ -868,7 +865,7 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
   let scrutinee_places = List.map snd scrutinee_values in
   let result = allocate_value_local ?final_return builder node in
   let unmatched_ends = ref [] in
-  let lower_case (arm : Core.arm) : Tree.case =
+  let lower_case (arm : Core.arm) : Mir.case =
     let scope = Emitter.make_arm_scope ~scrutinee:scrutinee_lends in
     let tests, guard =
       Emitter.run_in_condition builder scope (fun () ->
@@ -885,7 +882,7 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
                       List.filter_map
                         (fun value ->
                           match value with
-                          | Tree.Immediate _ -> None
+                          | Mir.Immediate _ -> None
                           | _ ->
                               Some
                                 (Emitter.start_loan builder value Read Operand_evaluation arm.origin))
@@ -906,26 +903,26 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
               | Some value, Some local ->
                   Emitter.assign builder (Emitter.make_local_place local) (Operand value) arm.origin;
                   Some
-                    (Tree.Use { place = Emitter.make_local_place local; type_ = node.type_; origin })
+                    (Mir.Use { place = Emitter.make_local_place local; type_ = node.type_; origin })
               | Some _, None -> Some Emitter.unit_value
               | None, _ -> None))
     in
-    { Tree.tests; guard; value }
+    { Mir.tests; guard; value }
   in
   let cases = List.map lower_case arms in
-  lower_choice builder node (List.map (fun (case : Tree.case) -> case.value) cases) (Cases cases)
+  lower_choice builder node (List.map (fun (case : Mir.case) -> case.value) cases) (Cases cases)
 
 and allocate_value_local ?final_return builder (node : Core.expression) =
   if Option.is_some final_return || is_unit node.type_ || diverges node.type_ then None
   else Some (Emitter.allocate_temporary builder node.type_ node.origin)
 
-and lower_block builder (body : Core.block) : Tree.operand option =
+and lower_block builder (body : Core.block) : Mir.operand option =
   List.iter (lower_statement builder) body.statements;
   match body.value with
   | Some value -> lower_expression builder value
   | None -> if Emitter.reaches builder then Some Emitter.unit_value else None
 
-and lower_branch ?final_return builder (body : Core.block) ~enclosing : Tree.operand option =
+and lower_branch ?final_return builder (body : Core.block) ~enclosing : Mir.operand option =
   match final_return with
   | Some return_ ->
       lower_final_block builder body ~return_ ~enclosing;
@@ -959,7 +956,7 @@ and lower_body builder (body : Core.block) ~returns ~origin =
   lower_final_block builder body ~enclosing:origin ~return_:(fun origin value ->
       Emitter.return_ builder (if returns then Some value else None) origin)
 
-and lower_scrutinee builder (matched : Core.operand) : Tree.place option =
+and lower_scrutinee builder (matched : Core.operand) : Mir.place option =
   match matched with
   | Place written -> lower_place builder written
   | Value value ->
@@ -973,7 +970,7 @@ and lower_scrutinee builder (matched : Core.operand) : Tree.place option =
         (compute_operand_origin matched);
       Some (Emitter.make_local_place local)
 
-and lower_scrutinee_place builder (value : Tree.operand) type_ origin : Tree.place =
+and lower_scrutinee_place builder (value : Mir.operand) type_ origin : Mir.place =
   match value with
   | Borrow { place; _ } -> place
   | Use { place = { root = Local local; projections = [] } as place; _ }
@@ -984,10 +981,10 @@ and lower_scrutinee_place builder (value : Tree.operand) type_ origin : Tree.pla
       Emitter.assign builder (Emitter.make_local_place local) (Operand value) origin;
       Emitter.make_local_place local
 
-and test builder (pattern : Core.pattern) (scrutinee : Tree.place) ~branch_on =
+and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
   let origin = pattern.origin in
   let branch value = branch_on value origin in
-  let read = Tree.Use { place = scrutinee; type_ = pattern.type_; origin = pattern.origin } in
+  let read = Mir.Use { place = scrutinee; type_ = pattern.type_; origin = pattern.origin } in
   match pattern.kind with
   | Wildcard | Bind _ -> ()
   | Variant { variant; fields } ->
@@ -1066,11 +1063,11 @@ and test builder (pattern : Core.pattern) (scrutinee : Tree.place) ~branch_on =
       | _ -> ())
   | Alternatives _ -> raise_bug "alternatives are expanded before they are tested"
 
-and bind ?(owned = false) builder (pattern : Core.pattern) (scrutinee : Tree.place)
-    ~scrutinee_origin =
+and bind ?(owned = false) builder (pattern : Core.pattern) (scrutinee : Mir.place) ~scrutinee_origin
+    =
   let bind = bind ~owned ~scrutinee_origin in
   match pattern.kind with
-  | Wildcard when Walk.is_in_sequence scrutinee ->
+  | Wildcard when Mir.is_in_sequence scrutinee ->
       ignore
         (Emitter.hold_operand builder
            (Borrow
@@ -1208,7 +1205,7 @@ and lower_statement builder (node : Core.statement) =
               let bound_value =
                 match right_value with
                 | Borrow _ ->
-                    Tree.Borrow
+                    Mir.Borrow
                       {
                         place = Emitter.make_local_place local;
                         type_ = compute_core_operand_type right;
@@ -1241,7 +1238,7 @@ and lower_statement builder (node : Core.statement) =
       | For { pattern; iteration; clauses; body; mode } -> (
           let loop =
             {
-              Tree.node = node.id;
+              Mir.node = node.id;
               clauses = lower_loop_clauses builder clauses;
               schedule = mode;
               origin;
@@ -1255,7 +1252,7 @@ and lower_statement builder (node : Core.statement) =
                   ignore (lower_block builder body))
             in
             if mode = Concurrent then
-              Emitter.run_in_task builder (Tree.Iteration { loop = node.id }) lower_iteration
+              Emitter.run_in_task builder (Mir.Iteration { loop = node.id }) lower_iteration
             else lower_iteration ()
           in
           match iteration with
@@ -1274,7 +1271,7 @@ and lower_statement builder (node : Core.statement) =
       | While { condition = tested; clauses; body } ->
           let loop =
             {
-              Tree.node = node.id;
+              Mir.node = node.id;
               clauses = lower_loop_clauses builder clauses;
               schedule = Sequential;
               origin;
@@ -1319,7 +1316,7 @@ and lower_statement builder (node : Core.statement) =
                 Emitter.build_block builder (fun () ->
                     if concurrent then
                       Emitter.run_in_task builder
-                        (Tree.Branch { fork = node.id; index })
+                        (Mir.Branch { fork = node.id; index })
                         (fun () -> lower_statement builder branch)
                     else lower_statement builder branch;
                     if Emitter.reaches builder then Some Emitter.unit_value else None))
@@ -1328,7 +1325,7 @@ and lower_statement builder (node : Core.statement) =
           Emitter.start_group builder node.id origin;
           Emitter.emit builder (Fork { fork = node.id; concurrent; branches }) origin;
           Emitter.resume_group builder node.id origin;
-          if List.exists (fun (branch : Tree.block) -> branch.value = None) branches then
+          if List.exists (fun (branch : Mir.block) -> branch.value = None) branches then
             Emitter.jump builder Unreachable origin
       | Proof proof ->
           Emitter.emit builder
@@ -1384,7 +1381,7 @@ and lower_for_loop ?cursor_type ?(elements = ref None) ?matched builder ~origin
                   Some
                     (Emitter.build_block builder (fun () ->
                          (match iteration with
-                         | Tree.Pull { cursor; _ } ->
+                         | Mir.Pull { cursor; _ } ->
                              ignore
                                (Emitter.start_loan builder
                                   (Borrow
@@ -1411,7 +1408,7 @@ and lower_for_loop ?cursor_type ?(elements = ref None) ?matched builder ~origin
     | Some bindings -> bindings
     | None -> raise_bug "a loop whose iterations bind no part"
   in
-  let (loop : Tree.loop) = loop () in
+  let (loop : Mir.loop) = loop () in
   Emitter.start_group builder loop.node origin;
   Emitter.emit builder (For { loop; iteration; part; elements = !elements; bindings; body }) origin;
   Emitter.resume_group builder loop.node origin
@@ -1438,7 +1435,7 @@ and lower_elements_loop ?matched builder ~origin ~(pattern : Core.pattern)
   in
   match counted.value with
   | Some stop ->
-      let start = Tree.Immediate { value = Integer Z.zero; type_ = count.type_ } in
+      let start = Mir.Immediate { value = Integer Z.zero; type_ = count.type_ } in
       let iterated = ref None in
       lower_for_loop ~elements:iterated builder ~origin ~pattern:position
         ~iteration:(Range { start; stop; inclusive = false })
@@ -1447,21 +1444,21 @@ and lower_elements_loop ?matched builder ~origin ~(pattern : Core.pattern)
           each (fun () ->
               bind_position ();
               Option.iter
-                (fun (place, (iterated_element : Tree.elements)) ->
+                (fun (place, (iterated_element : Mir.elements)) ->
                   iterated := Some iterated_element;
                   bind_or_match ?matched builder pattern place ~origin)
                 (lower_loop_element builder element ~lends ~count:counted)))
   | None -> ()
 
 and lower_loop_element builder (element : Core.place) ~lends ~count :
-    (Tree.place * Tree.elements) option =
+    (Mir.place * Mir.elements) option =
   match element with
   | Lent lending -> (
       let* part = lower_lent builder lending ~duration:Loop_body in
       match part.root with
       | Local local -> (
           match find_lent_place builder local with
-          | Some collection -> Some (part, { Tree.element = Lent_by_call local; collection; count })
+          | Some collection -> Some (part, { Mir.element = Lent_by_call local; collection; count })
           | None -> raise_bug "a loop over elements whose collection no call borrows")
       | Constant _ | Literal _ -> raise_bug "a loop over elements that a constant lends")
   | Element { id; base; index = position; origin; _ } ->
@@ -1474,14 +1471,14 @@ and lower_loop_element builder (element : Core.place) ~lends ~count :
       in
       Some
         ( place,
-          { Tree.element = Sequence_element { place; mode = lends }; collection = sequence; count }
+          { Mir.element = Sequence_element { place; mode = lends }; collection = sequence; count }
         )
   | Local _ | Constant _ | Field _ | Range _ | Temporary _ ->
       raise_bug "a loop over elements that are neither lent by a call nor elements of a sequence"
 
 and find_lent_place builder part =
   List.find_map
-    (fun (statement : Tree.statement) ->
+    (fun (statement : Mir.statement) ->
       match statement.kind with
       | Basic
           (Lend
@@ -1517,12 +1514,12 @@ and lower_quantifier_loop builder (node : Core.expression) (quantifier : Languag
     (Operand (Immediate { value = Boolean (quantifier = Forall); type_ = Types.bool }))
     origin;
   let make_loop () =
-    { Tree.node = node.id; clauses = []; schedule = Sequential; origin; quantified = !quantified }
+    { Mir.node = node.id; clauses = []; schedule = Sequential; origin; quantified = !quantified }
   in
   let matched = ref None in
   let lower_element_decision () =
     match !matched with
-    | Some (Tree.Immediate { value = Boolean true; _ }) -> lower_expression builder body
+    | Some (Mir.Immediate { value = Boolean true; _ }) -> lower_expression builder body
     | Some left ->
         let right = Emitter.build_block builder (fun () -> lower_expression builder body) in
         let connective : Language.Connective.t =
@@ -1537,7 +1534,7 @@ and lower_quantifier_loop builder (node : Core.expression) (quantifier : Languag
           bind_part ();
           Option.iter
             (fun holds ->
-              quantified := Some { Tree.quantifier; decides };
+              quantified := Some { Mir.quantifier; decides };
               Emitter.assign builder (Emitter.make_local_place decides) (Operand holds) origin)
             (lower_element_decision ())));
   Some (Use { place = Emitter.make_local_place decides; type_ = Types.bool; origin })
@@ -1547,16 +1544,16 @@ and lower_quantified builder (node : Core.expression) (quantifier : Language.Qua
   let origin = node.origin in
   let range, value_type =
     match binder with
-    | Over_type { type_; _ } -> (Some (Tree.Over_type type_), type_)
+    | Over_type { type_; _ } -> (Some (Mir.Over_type type_), type_)
     | Over_range { pattern; start; stop; inclusive } ->
         ( Option.map
-            (fun (start, stop) -> Tree.Over_range { start; stop; inclusive })
+            (fun (start, stop) -> Mir.Over_range { start; stop; inclusive })
             (evaluate_pair builder start stop),
           pattern.type_ )
     | Over_elements { elements; _ } ->
         ( Option.map
             (fun stop ->
-              Tree.Over_range
+              Mir.Over_range
                 {
                   start = Immediate { value = Integer Z.zero; type_ = elements.count.type_ };
                   stop;
@@ -1571,7 +1568,7 @@ and lower_quantified builder (node : Core.expression) (quantifier : Language.Qua
     | Over_type { local; type_ } ->
         ( Emitter.bind_source builder local Own type_ origin,
           {
-            Tree.statements = [];
+            Mir.statements = [];
             value = Some (Immediate { value = Boolean true; type_ = Types.bool });
           } )
     | Over_range { pattern; _ } ->
@@ -1661,7 +1658,7 @@ and of_proof ~entry_locals ~origin (written : Core.block) =
   let body = Emitter.finish builder ~parameters:(Emitter.free_locals builder) in
   { body; lambdas = Emitter.lambdas builder }
 
-and lower_free_formula ~entry_locals ~origin ~type_ (build : Emitter.t -> Tree.operand option) =
+and lower_free_formula ~entry_locals ~origin ~type_ (build : Emitter.t -> Mir.operand option) =
   let builder = Emitter.create ~is_specification:true ~entry_locals ~takes_free_locals:true () in
   Emitter.build_formula builder ~origin ~type_ (fun () ->
       let value = build builder in
@@ -1679,8 +1676,8 @@ and lower_attached_formula builder (written : Core.expression) =
   of_specification ~entry_locals:(Emitter.entry_locals builder) written
 
 and lower_loop_clauses builder (clauses : Core.loop_clause Core.conditional list) :
-    Tree.loop_clause list =
-  let lower_bound : Core.bound -> Tree.bound = function
+    Mir.loop_clause list =
+  let lower_bound : Core.bound -> Mir.bound = function
     | Order_of amount -> Order_of (lower_attached_formula builder amount)
     | At_most amount -> At_most (lower_attached_formula builder amount)
     | Exactly amount -> Exactly (lower_attached_formula builder amount)
@@ -1689,7 +1686,7 @@ and lower_loop_clauses builder (clauses : Core.loop_clause Core.conditional list
     (fun ({ holds_when; clause } : Core.loop_clause Core.conditional) ->
       let lower_formula written = { (lower_attached_formula builder written) with holds_when } in
       match clause with
-      | Core.Invariant invariant -> Tree.Invariant (lower_formula invariant)
+      | Core.Invariant invariant -> Mir.Invariant (lower_formula invariant)
       | Decreases measures -> Decreases (List.map lower_formula measures)
       | Cost { origin; amortized; resource; bound = written } ->
           Cost { origin; amortized; resource; bound = lower_bound written; holds_when })
@@ -1701,7 +1698,7 @@ and build_expression_body (written : Core.expression) ~return =
       Emitter.run_in_statement builder written.origin (fun () ->
           Option.iter (return builder) (lower_expression builder written)));
   let body = Emitter.finish builder ~parameters:[] in
-  { Tree.body; lambdas = Emitter.lambdas builder }
+  { Mir.body; lambdas = Emitter.lambdas builder }
 
 and of_expression (written : Core.expression) =
   build_expression_body written ~return:(fun builder value ->
@@ -1757,5 +1754,5 @@ let of_definition ~is_specification ~origin (definition : Core.definition) =
       in
       let origin = compute_end_origin ~enclosing:origin body in
       Emitter.run_in_scope builder origin (fun () -> lower_body builder body ~returns ~origin);
-      { Tree.body = Emitter.finish builder ~parameters:locals; lambdas = Emitter.lambdas builder })
+      { Mir.body = Emitter.finish builder ~parameters:locals; lambdas = Emitter.lambdas builder })
     code

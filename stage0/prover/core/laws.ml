@@ -31,7 +31,7 @@ let bound_law_parameters (frame : State.frame) symbols types ~below =
         List.map2
           (fun symbol ty ->
             match
-              Mir.Size_change.classify_holding environment.lookups.interface
+              Size_change.classify_holding environment.lookups.interface
                 ~heads:environment.inductive_heads ty
             with
             | Whole | Within ->
@@ -127,7 +127,7 @@ let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Type
     (fun (required : Types.trait_reference) ->
       let impl = Option.map fst (Encoding.find_impl environment required ty) in
       let impls, assumptions =
-        Mir.Call_edges.list_impls_of_bounds environment.lookups.interface [ (ty, required) ]
+        Call_edges.list_impls_of_bounds environment.lookups.interface [ (ty, required) ]
       in
       let assume key ?below () =
         Facts.run_once_at_top_level frame key @@ fun top_level ->

@@ -336,7 +336,7 @@ let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Loo
   let environment =
     make_environment lookups ~condition ~keeps ?ruled_out ?blocked_holders ~home ~current:path
       ~node:
-        (Mir.Call_edges.resolve_node
+        (Call_edges.resolve_node
            { interface = lookups.interface; mir = lookups.mir }
            path substitution)
       ~terminates ~measures

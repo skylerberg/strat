@@ -179,7 +179,7 @@ let ownership : (Core.id list * Core.id list) list Tracker.fact =
     ~encode:(fun pairs -> [ Tracker.marshal pairs ])
     ~decode:(fun cells -> Tracker.unmarshal cells.(0))
 
-type call_node = { callees : Path.t list; size_changes : Mir.Size_change.summary }
+type call_node = { callees : Path.t list; size_changes : Size_change.summary }
 
 let call_node : call_node Tracker.fact =
   Tracker.make_fact ~stage:List_calls ~table:"call_node" ~id_column:"path" ~fixed:[]
@@ -195,7 +195,7 @@ let make_call_node_view target column =
 
 let callees : Path.t list Tracker.view = make_call_node_view Callees "callees"
 
-let size_changes : Mir.Size_change.summary Tracker.view =
+let size_changes : Size_change.summary Tracker.view =
   make_call_node_view Size_changes "size_changes"
 
 let make_group ~table target : Path.t list Tracker.fact =
@@ -211,7 +211,7 @@ let make_group ~table target : Path.t list Tracker.fact =
 let recursion_group = make_group ~table:"recursion_group" Recursion_group
 let proof_group = make_group ~table:"proof_group" Proof_group
 
-let termination : Mir.Size_change.verdict Tracker.fact =
+let termination : Size_change.verdict Tracker.fact =
   make_marshaled ~stage:Group_recursion ~table:"termination" ~id_column:"path" Termination
 
 let make_abort_fact ~table target : bool Tracker.fact =

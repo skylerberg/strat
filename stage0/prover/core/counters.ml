@@ -205,7 +205,7 @@ let rec list_reached_types (environment : State.environment) ?(entered = []) (ty
       Path.show path
       :: List.concat_map
            (list_reached_types environment ~entered:(path :: entered))
-           (Mir.Call_edges.list_instance_field_types environment.lookups.interface ty
+           (Call_edges.list_instance_field_types environment.lookups.interface ty
            @ List.filter_map (function Types.Type argument -> Some argument | _ -> None) arguments)
   | _ -> []
 

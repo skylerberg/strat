@@ -1,16 +1,16 @@
 let raise_bug format = Compiler_bug.raise_bug ~stage:"MIR" format
 
 type jump_targets = {
-  break_ : Graph.block option;
-  continue_ : Graph.terminator option;
+  break_ : Mir.Graph.block option;
+  continue_ : Mir.Graph.terminator option;
   loop_provides : int;
-  task_ends : (Tree.task * Graph.block) list;
-  task_provides : (Tree.task * int) list;
+  task_ends : (Mir.task * Mir.Graph.block) list;
+  task_provides : (Mir.task * int) list;
   provides : int;
 }
 
-let expand_body (body : Tree.body) : Graph.body =
-  let blocks : Graph.basic_block option Dynarray.t = Dynarray.create () in
+let expand_body (body : Mir.body) : Mir.Graph.body =
+  let blocks : Mir.Graph.basic_block option Dynarray.t = Dynarray.create () in
   let take_fresh_number () =
     Dynarray.add_last blocks None;
     Dynarray.length blocks - 1
@@ -20,29 +20,29 @@ let expand_body (body : Tree.body) : Graph.body =
   in
   let close (index, emitted) terminator origin =
     Dynarray.set blocks index
-      (Some { Graph.statements = List.rev emitted; terminator; terminator_origin = origin })
+      (Some { Mir.Graph.statements = List.rev emitted; terminator; terminator_origin = origin })
   in
-  let make_assignment target value origin : Graph.statement =
+  let make_assignment target value origin : Mir.Graph.statement =
     { kind = Basic (Assign { target; value = Operand value }); origin }
   in
-  let find_place_local : Tree.place -> Tree.local option = function
+  let find_place_local : Mir.place -> Mir.local option = function
     | { root = Local local; projections = [] } -> Some local
     | _ -> None
   in
-  let find_whole_local : Tree.operand -> Tree.local option = function
+  let find_whole_local : Mir.operand -> Mir.local option = function
     | Use { place; _ } -> find_place_local place
     | Borrow _ | Take _ | Immediate _ -> None
   in
-  let is_use_of target (value : Tree.operand) =
+  let is_use_of target (value : Mir.operand) =
     Option.is_some (find_whole_local value) && find_place_local target = find_whole_local value
   in
-  let branch_on current (value : Tree.operand) ~yes ~no origin =
+  let branch_on current (value : Mir.operand) ~yes ~no origin =
     match value with
     | Immediate { value = Boolean true; _ } -> close current (Goto yes) origin
     | Immediate { value = Boolean false; _ } -> close current (Goto no) origin
     | _ -> close current (Branch { condition = value; yes; no }) origin
   in
-  let rec emit targets current (statements : Tree.statement list) =
+  let rec emit targets current (statements : Mir.statement list) =
     match statements with
     | [] -> Some current
     | statement :: rest -> (
@@ -81,7 +81,7 @@ let expand_body (body : Tree.body) : Graph.body =
             let joined = take_fresh_number () in
             let unmatched, reaches =
               List.fold_left
-                (fun (current, reaches) (case : Tree.case) ->
+                (fun (current, reaches) (case : Mir.case) ->
                   let matched = take_fresh_number () and next = take_fresh_number () in
                   branch targets current case.tests.statements case.tests.value ~yes:matched
                     ~no:next origin;
@@ -141,7 +141,7 @@ let expand_body (body : Tree.body) : Graph.body =
                 task_provides =
                   (match loop.schedule with
                   | Concurrent ->
-                      (Tree.Iteration { loop = loop.node }, targets.provides)
+                      (Mir.Iteration { loop = loop.node }, targets.provides)
                       :: targets.task_provides
                   | Sequential | Parallel -> targets.task_provides);
               }
@@ -154,7 +154,7 @@ let expand_body (body : Tree.body) : Graph.body =
                     let next_iteration = take_fresh_number () in
                     close (next_iteration, []) (Iteration_end { loop = index }) origin;
                     let decision =
-                      Tree.Use
+                      Mir.Use
                         {
                           place = { root = Local decides; projections = [] };
                           type_ = Types.bool;
@@ -175,7 +175,7 @@ let expand_body (body : Tree.body) : Graph.body =
                    part;
                    elements =
                      Option.map
-                       (fun (elements : Tree.elements) ->
+                       (fun (elements : Mir.elements) ->
                          { elements with count = { elements.count with statements = [] } })
                        elements;
                    body = inside;
@@ -190,7 +190,7 @@ let expand_body (body : Tree.body) : Graph.body =
             let entries = List.map (fun _ -> take_fresh_number ()) branches in
             let branches =
               List.mapi
-                (fun index (branch : Tree.block) ->
+                (fun index (branch : Mir.block) ->
                   let entry = List.nth entries index in
                   let next =
                     if index + 1 = List.length entries then join else List.nth entries (index + 1)
@@ -202,9 +202,9 @@ let expand_body (body : Tree.body) : Graph.body =
                     | Some branch_end ->
                         {
                           targets with
-                          task_ends = (Tree.Branch { fork; index }, branch_end) :: targets.task_ends;
+                          task_ends = (Mir.Branch { fork; index }, branch_end) :: targets.task_ends;
                           task_provides =
-                            (Tree.Branch { fork; index }, targets.provides) :: targets.task_provides;
+                            (Mir.Branch { fork; index }, targets.provides) :: targets.task_provides;
                         }
                     | None -> targets
                   in
@@ -215,7 +215,7 @@ let expand_body (body : Tree.body) : Graph.body =
                       close (branch_end, []) (Join { fork; next }) origin
                   | None ->
                       Option.iter (fun ended -> close ended (Join { fork; next }) origin) ended);
-                  { Graph.entry; blocks = entry :: list_blocks_since first })
+                  { Mir.Graph.entry; blocks = entry :: list_blocks_since first })
                 branches
             in
             close current (Fork { fork; concurrent; branches; join = Some join }) origin;
@@ -223,7 +223,8 @@ let expand_body (body : Tree.body) : Graph.body =
         | Provide { target; provided; can_use_tasks; body } -> (
             let index, emitted = current in
             let started =
-              (index, { Graph.kind = Provide_start { provided; can_use_tasks }; origin } :: emitted)
+              ( index,
+                { Mir.Graph.kind = Provide_start { provided; can_use_tasks }; origin } :: emitted )
             in
             match
               ( emit { targets with provides = targets.provides + 1 } started body.statements,
@@ -242,12 +243,12 @@ let expand_body (body : Tree.body) : Graph.body =
             let next = take_fresh_number () in
             let exits =
               List.map
-                (fun (exit : Tree.early_exit) ->
+                (fun (exit : Mir.early_exit) ->
                   let entry = take_fresh_number () in
                   (match emit targets (entry, []) exit.resumed.statements with
                   | Some ended -> close ended (Goto next) origin
                   | None -> ());
-                  { Graph.resume = entry; returned = exit.returned })
+                  { Mir.Graph.resume = entry; returned = exit.returned })
                 exits
             in
             close current (Resume { winner; exits; next }) origin;
@@ -259,7 +260,7 @@ let expand_body (body : Tree.body) : Graph.body =
         | Jump jump ->
             let terminator, left_provides =
               match jump with
-              | Return returned -> (Graph.Return returned, targets.provides)
+              | Return returned -> (Mir.Graph.Return returned, targets.provides)
               | Break -> (
                   match targets.break_ with
                   | Some after -> (Goto after, targets.provides - targets.loop_provides)
@@ -288,19 +289,20 @@ let expand_body (body : Tree.body) : Graph.body =
             let index, emitted = current in
             close
               ( index,
-                List.init left_provides (fun _ : Graph.statement -> { kind = Provide_end; origin })
+                List.init left_provides (fun _ : Mir.Graph.statement ->
+                    { kind = Provide_end; origin })
                 @ emitted )
               terminator origin;
             None
         | Basic basic ->
             let index, emitted = current in
             emit targets (index, { kind = Basic basic; origin } :: emitted) rest)
-  and expand_block targets current (statements : Tree.statement list) =
+  and expand_block targets current (statements : Mir.statement list) =
     match emit targets current statements with
     | Some current -> current
     | None -> raise_bug "statements that control leaves, where it goes on after them"
-  and branch targets current (statements : Tree.statement list) (value : Tree.operand option) ~yes
-      ~no origin =
+  and branch targets current (statements : Mir.statement list) (value : Mir.operand option) ~yes ~no
+      origin =
     match value with
     | None -> (
         match emit targets current statements with
@@ -318,14 +320,14 @@ let expand_body (body : Tree.body) : Graph.body =
           when is_use_of target value ->
             branch targets current (List.rev before) (Some negated) ~yes:no ~no:yes origin
         | _ -> branch_on (expand_block targets current statements) value ~yes ~no origin)
-  and branch_connective targets connective (right : Tree.block) ~left ~yes ~no origin =
+  and branch_connective targets connective (right : Mir.block) ~left ~yes ~no origin =
     let evaluated = take_fresh_number () in
     (match connective with
     | And -> left ~yes:evaluated ~no
     | Or -> left ~yes ~no:evaluated
     | Implies -> left ~yes:evaluated ~no:yes);
     branch targets (evaluated, []) right.statements right.value ~yes ~no origin
-  and expand_arm targets entry (block : Tree.block) ~target ~joined origin =
+  and expand_arm targets entry (block : Mir.block) ~target ~joined origin =
     match (emit targets (entry, []) block.statements, block.value) with
     | Some (index, emitted), Some value ->
         close (index, make_assignment target value origin :: emitted) (Goto joined) origin;
@@ -352,8 +354,8 @@ let expand_body (body : Tree.body) : Graph.body =
     parameters = body.parameters;
     captures = body.captures;
     locals = body.locals;
-    blocks = Graph.canonicalize (Dynarray.to_array blocks);
+    blocks = Mir.Graph.canonicalize (Dynarray.to_array blocks);
   }
 
-let expand (code : Tree.t) : Graph.t =
+let expand (code : Mir.t) : Mir.Graph.t =
   { body = expand_body code.body; lambdas = Array.map expand_body code.lambdas }

@@ -1,4 +1,4 @@
-type lookups = { interface : Interface.Lookups.t; mir : Parts.lookups }
+type lookups = { interface : Interface.Lookups.t; mir : Mir.lookups }
 
 type assumption = {
   assumer : Path.t;
@@ -31,17 +31,17 @@ val list_callee_modified_parts :
   read_signature:(Path.t -> Types.signature option) ->
   Interface.Lookups.t ->
   Types.substitution ->
-  Tree.callee ->
+  Mir.callee ->
   int ->
   Types.modified list option
 
 val find_instance : lookups -> Path.t -> Types.substitution
-val find_code : lookups -> Path.t -> Tree.t option
+val find_code : lookups -> Path.t -> Mir.t option
 
 type higher_order_argument = Dictionary | Function_value of Path.t | Handler
 type edge = Calls of Path.t | Passes of { argument : higher_order_argument; code : Path.t list }
 
-val list_statement_edges : Interface.Lookups.t -> Types.substitution -> Tree.statement -> edge list
+val list_statement_edges : Interface.Lookups.t -> Types.substitution -> Mir.statement -> edge list
 
 val list_code_passed_to_self :
   Interface.Lookups.t -> trait:Path.t -> Types.substitution -> Path.t list
@@ -55,7 +55,7 @@ val list_code_passed_to_generics :
 
 type dependency_kind = Read | Direct_call | Passed of higher_order_argument
 
-val locate_call : Tree.statement -> Core.origin
+val locate_call : Mir.statement -> Core.origin
 
 type dependency = {
   path : Path.t;
@@ -64,7 +64,7 @@ type dependency = {
   default : Path.t option;
 }
 
-val list_dependencies : lookups -> Types.substitution -> Tree.t -> dependency list
+val list_dependencies : lookups -> Types.substitution -> Mir.t -> dependency list
 val list_contract_dependencies : lookups -> Path.t -> dependency list
 val list_inherited_contract_dependencies : lookups -> Path.t -> dependency list
 val list_invariant_dependencies : lookups -> Path.t -> dependency list
@@ -100,8 +100,8 @@ val has_abort_site : lookups -> Path.t -> bool
 val body_may_abort :
   lookups ->
   Types.substitution ->
-  lambdas:Tree.body array ->
-  Tree.body ->
+  lambdas:Mir.body array ->
+  Mir.body ->
   may_abort:(Path.t -> bool) ->
   bool
 

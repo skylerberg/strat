@@ -397,7 +397,7 @@ let run_check_contract database (row : Store.definition) =
                   key.path
             | Function _ | Trait _ | Constant _ | Test _ | Law_proof _ | Empty -> None
           in
-          let mir = Mir.make_contract_part ?type_interface key.path checked.form in
+          let mir = Mir_builder.make_contract_part ?type_interface key.path checked.form in
           (Value { Facts.form = checked.form; mir }, diagnostics)
       | Failed, diagnostics -> (Failed, diagnostics)
       | Blocked, diagnostics -> (Blocked, diagnostics))
@@ -432,7 +432,7 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
                 if grows then note Grows)
               (Package_checks.list_instantiations key checked.form);
           let interface = elaboration.interface.read_interface key in
-          let mir = Mir.make_body_part ~interface checked.form in
+          let mir = Mir_builder.make_body_part ~interface checked.form in
           let usage_diagnostics =
             try
               let resolved =
@@ -459,11 +459,11 @@ let run_list_calls database (row : Store.definition) =
   let path = (Declarations.decode_key row.key).path in
   run_fact database List_calls Facts.call_node row ~id:row.path (fun recorder ->
       let lookups = Lookups.make_call_edges database recorder in
-      let callees = Mir.Call_edges.list_path_edges lookups path in
+      let callees = Call_edges.list_path_edges lookups path in
       let note marker target = recorder.note marker (Entity Definition) (Ids.of_path target) "" in
       List.iter (note Calls) callees;
-      List.iter (note Assumes) (Mir.Call_edges.list_assumed_paths lookups path);
-      (Value { Facts.callees; size_changes = Mir.Size_change.summarize lookups path }, []))
+      List.iter (note Assumes) (Call_edges.list_assumed_paths lookups path);
+      (Value { Facts.callees; size_changes = Size_change.summarize lookups path }, []))
 
 module Integer_node = struct
   type t = int
@@ -536,7 +536,7 @@ let group_recursion (database : Tracker.t) ~is_node (rows : Store.definition lis
           | Some decided -> decided
           | None ->
               let decided =
-                Mir.Size_change.decide
+                Size_change.decide
                   (List.filter_map
                      (fun member ->
                        Option.map
@@ -548,7 +548,7 @@ let group_recursion (database : Tracker.t) ~is_node (rows : Store.definition lis
                              with
                              | Some (Value summary) -> summary
                              | Some (Failed | Blocked) | None ->
-                                 { Mir.Size_change.sites = []; ranked_parameters = [] } ))
+                                 { Size_change.sites = []; ranked_parameters = [] } ))
                          (Hashtbl.find_opt paths member))
                      members)
               in
@@ -561,7 +561,7 @@ let group_recursion (database : Tracker.t) ~is_node (rows : Store.definition lis
                (Option.bind (Hashtbl.find_opt recursion_groups node) (fun members ->
                     Option.bind (Hashtbl.find_opt paths node) (fun path ->
                         Option.map
-                          (fun verdict : Mir.Size_change.verdict Tracker.outcome -> Value verdict)
+                          (fun verdict : Size_change.verdict Tracker.outcome -> Value verdict)
                           (Option.map snd
                              (List.find_opt
                                 (fun (member, _) -> Path.equal member path)
@@ -950,11 +950,11 @@ let run_find_aborts database (row : Store.definition) =
             (not (List.exists (Path.equal callee) members))
             && (not (Path.equal callee path))
             && Lookups.may_abort database recorder callee)
-          (Mir.Call_edges.list_callees_that_run lookups path)
+          (Call_edges.list_callees_that_run lookups path)
       in
       ( Value
-          ((not (Mir.Call_edges.is_specification_only lookups path))
-          && (Mir.Call_edges.has_abort_site lookups path || has_aborting_callee ())),
+          ((not (Call_edges.is_specification_only lookups path))
+          && (Call_edges.has_abort_site lookups path || has_aborting_callee ())),
         [] ))
 
 let write_lowered (database : Tracker.t) ~id outcome =

@@ -906,7 +906,7 @@ let () =
            (find_status_where_ended body moves
               { local = locate_named body "both"; projections = [ Field "first" ] })))
 
-let make_call_edge_lookups text : Mir.Call_edges.lookups =
+let make_call_edge_lookups text : Call_edges.lookups =
   let database = Support.make_database (Support.setup [ ("app.main", text) ]) in
   let file = Support.parse_file "app.main" in
   (match
@@ -939,7 +939,7 @@ let () =
     lazy (make_call_edge_lookups Fixtures.Mir.types_deriving_over_written_and_derived_fields)
   in
   let expect_edges path ~expected =
-    expect_paths ~expected (Mir.Call_edges.list_path_edges (Lazy.force lookups) path)
+    expect_paths ~expected (Call_edges.list_path_edges (Lazy.force lookups) path)
   in
   let equal_of type_name =
     Well_known.make_impl_method_path Equal_equal ~impl:(make_derived_impl type_name Equal)
@@ -988,7 +988,7 @@ let () =
         (Support.make_top_path "app.main" "make")
         ~expected:[ "app.main.impl standard.core.Default for app.main.Config.default" ]);
   let expect_assumed path ~expected =
-    expect_paths ~expected (Mir.Call_edges.list_assumed_paths (Lazy.force lookups) path)
+    expect_paths ~expected (Call_edges.list_assumed_paths (Lazy.force lookups) path)
   in
   let meters_impl = "app.main.impl standard.core.Equal for app.main.Meters" in
   Harness.test "a derived impl assumes its own method, and its method assumes the fields' impls"
@@ -1039,8 +1039,7 @@ let () =
     expect_paths ~expected
       (List.filter
          (fun (path : Path.t) -> Path.locate_package path <> Path.standard_package)
-         (Mir.Call_edges.list_path_edges (Lazy.force lookups)
-            (Support.make_top_path "app.main" name)))
+         (Call_edges.list_path_edges (Lazy.force lookups) (Support.make_top_path "app.main" name)))
   in
   Harness.test
     "code has an edge to each constant that it returns, indexes, names in a pattern, or reads \
@@ -1064,8 +1063,8 @@ let () =
       in
       match
         List.filter
-          (fun (dependency : Mir.Call_edges.dependency) -> dependency.kind = Read)
-          (Mir.Call_edges.list_dependencies (Lazy.force lookups) Types.no_substitution code)
+          (fun (dependency : Call_edges.dependency) -> dependency.kind = Read)
+          (Call_edges.list_dependencies (Lazy.force lookups) Types.no_substitution code)
       with
       | [ { path; default = Some (Default { name = "size"; _ }); _ } ] ->
           expect_paths ~expected:[ "app.main.limit" ] [ path ]
@@ -1078,8 +1077,8 @@ let () =
       in
       match
         List.filter
-          (fun (dependency : Mir.Call_edges.dependency) -> dependency.kind = Read)
-          (Mir.Call_edges.list_dependencies (Lazy.force lookups) Types.no_substitution code)
+          (fun (dependency : Call_edges.dependency) -> dependency.kind = Read)
+          (Call_edges.list_dependencies (Lazy.force lookups) Types.no_substitution code)
       with
       | [ { path; default = Some (Default { name = "size"; _ }); _ } ] ->
           expect_paths ~expected:[ "app.main.limit" ] [ path ]
@@ -1111,8 +1110,7 @@ let () =
         ~expected:[ method_of "from_template"; method_of "is_valid_template" ]
         (List.filter
            (fun (path : Path.t) -> Path.locate_package path <> Path.standard_package)
-           (Mir.Call_edges.list_path_edges (Lazy.force lookups)
-              (Support.make_top_path "app.main" "f")));
+           (Call_edges.list_path_edges (Lazy.force lookups) (Support.make_top_path "app.main" "f")));
       let literals : Language.Literal.t = Elements [ Text "hey" ] in
       (match (Lazy.force code).evaluated_asserts with
       | [ _ ] -> ()
@@ -1123,7 +1121,7 @@ let () =
 let () =
   let lookups = lazy (make_call_edge_lookups Fixtures.Mir.code_asserting_by_evaluation) in
   let expect_edges path ~expected =
-    expect_paths ~expected (Mir.Call_edges.list_path_edges (Lazy.force lookups) path)
+    expect_paths ~expected (Call_edges.list_path_edges (Lazy.force lookups) path)
   in
   Harness.test
     "a function and a theorem have an edge to each function and constant of their assertions by \
@@ -1135,7 +1133,7 @@ let () =
 
 let () =
   let lookups = lazy (make_call_edge_lookups Fixtures.Mir.impls_inheriting_a_provided_method) in
-  let list_edges path = Mir.Call_edges.list_path_edges (Lazy.force lookups) path in
+  let list_edges path = Call_edges.list_path_edges (Lazy.force lookups) path in
   let level = Support.make_top_path "app.main" "Level" in
   let method_of type_name name =
     "app.main.impl app.main.Level for app.main." ^ type_name ^ "." ^ name
@@ -1290,7 +1288,7 @@ let () =
         (List.filter
            (fun (path : Path.t) ->
              match path with Method { name = "next"; _ } -> true | _ -> false)
-           (Mir.Call_edges.list_path_edges (make_call_edge_lookups program)
+           (Call_edges.list_path_edges (make_call_edge_lookups program)
               (Support.make_top_path "app.main" "g"))));
   Harness.test
     "a `provide` whose body uses `Tasks` only through a pulled `next` can use tasks, so it locks \
@@ -1400,12 +1398,11 @@ let () =
   let decide_termination text names =
     let lookups = make_call_edge_lookups text in
     let paths = List.map (Support.make_top_path "app.main") names in
-    Mir.Size_change.decide
-      (List.map (fun path -> (path, Mir.Size_change.summarize lookups path)) paths)
+    Size_change.decide (List.map (fun path -> (path, Size_change.summarize lookups path)) paths)
   in
   let expect_terminates text names =
     List.iter
-      (fun (path, (verdict : Mir.Size_change.verdict)) ->
+      (fun (path, (verdict : Size_change.verdict)) ->
         if verdict.calls_without_decrease <> [] then
           Harness.fail "%s has %d calls without decrease" (Path.show path)
             (List.length verdict.calls_without_decrease))
@@ -1414,7 +1411,7 @@ let () =
   let expect_fails_termination text names =
     let failing =
       List.concat_map
-        (fun (_, (verdict : Mir.Size_change.verdict)) -> verdict.calls_without_decrease)
+        (fun (_, (verdict : Size_change.verdict)) -> verdict.calls_without_decrease)
         (decide_termination text names)
     in
     if failing = [] then Harness.fail "expected size-change termination to fail"

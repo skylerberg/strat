@@ -17,8 +17,7 @@ let is_in_recursion_group (environment : State.environment) node =
 
 let find_group_member (frame : State.frame) callee =
   match
-    (Mir.Call_edges.resolve_callee frame.environment.lookups.interface frame.substitution callee)
-      .target
+    (Call_edges.resolve_callee frame.environment.lookups.interface frame.substitution callee).target
   with
   | Some target when is_in_recursion_group frame.environment target -> Some target
   | Some _ | None -> None
@@ -48,8 +47,8 @@ let is_evaluated_constant (environment : State.environment) path code =
        (Types.find_specification_only_type
           (Interface.Definition.read_constant_type environment.lookups.interface path))
 
-let make_catalog_dependency (environment : State.environment)
-    (dependency : Mir.Call_edges.dependency) : Catalog.Prover.dependency =
+let make_catalog_dependency (environment : State.environment) (dependency : Call_edges.dependency) :
+    Catalog.Prover.dependency =
   {
     kind = (match dependency.kind with Read -> Reads | Direct_call -> Calls | Passed _ -> Uses);
     path = dependency.path;
@@ -69,7 +68,7 @@ let reject_constant_cycle (frame : State.frame) ~is_constant (code : Mir.t) =
   let environment = frame.environment in
   if environment.lookups.list_recursion_group environment.node <> [] then
     List.iter
-      (fun (dependency : Mir.Call_edges.dependency) ->
+      (fun (dependency : Call_edges.dependency) ->
         let reject cyclic =
           Obligations.oblige frame (Node dependency.origin)
             (Constant_cycle { cyclic; dependency = make_catalog_dependency environment dependency })
@@ -81,7 +80,7 @@ let reject_constant_cycle (frame : State.frame) ~is_constant (code : Mir.t) =
         | true, true, _ -> reject environment.node
         | true, false, Some default -> reject default
         | true, false, None | false, _, _ -> ())
-      (Mir.Call_edges.list_dependencies
+      (Call_edges.list_dependencies
          { interface = environment.lookups.interface; mir = environment.lookups.mir }
          Types.no_substitution code)
 
@@ -91,7 +90,7 @@ let list_inductive_heads (lookups : Lookups.t) node =
       match member with
       | Impl _ -> (
           match Interface.Definition.find_impl_interface lookups.interface member with
-          | Some impl when Mir.Size_change.holds_itself lookups.interface impl.for_type -> (
+          | Some impl when Size_change.holds_itself lookups.interface impl.for_type -> (
               match Types.strip_view impl.for_type with Named { path; _ } -> Some path | _ -> None)
           | Some _ | None -> None)
       | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ ->
@@ -117,7 +116,7 @@ let has_proof_cycle (environment : State.environment) =
 
 let list_circular_dependencies (environment : State.environment) ~make_proof dependencies =
   List.filter_map
-    (fun (dependency : Mir.Call_edges.dependency) ->
+    (fun (dependency : Call_edges.dependency) ->
       if is_in_proof_cycle environment dependency.path then
         Some
           {
@@ -130,7 +129,7 @@ let list_circular_dependencies (environment : State.environment) ~make_proof dep
 let list_circular_instance_uses (frame : State.frame) lookups =
   let reported = ref [] in
   List.filter_map
-    (fun (instance : Mir.Call_edges.instance_use) ->
+    (fun (instance : Call_edges.instance_use) ->
       match List.find_opt (is_in_proof_cycle frame.environment) instance.dependencies with
       | Some dependency when not (List.exists (Path.equal dependency) !reported) ->
           reported := dependency :: !reported;
@@ -145,7 +144,7 @@ let list_circular_instance_uses (frame : State.frame) lookups =
                   { type_ = instance.used.type_; dependency; cyclic = frame.environment.node };
             }
       | Some _ | None -> None)
-    (Mir.Call_edges.list_instance_uses lookups frame.environment.node)
+    (Call_edges.list_instance_uses lookups frame.environment.node)
 
 let list_impls_of_required_traits (environment : State.environment) =
   match Interface.Definition.find_impl_interface environment.lookups.interface environment.node with
@@ -164,13 +163,13 @@ let proves_laws (environment : State.environment) =
         (Interface.Definition.find_impl_interface environment.lookups.interface environment.node)
 
 let list_circular_laws (frame : State.frame) =
-  let lookups : Mir.Call_edges.lookups =
+  let lookups : Call_edges.lookups =
     { interface = frame.environment.lookups.interface; mir = frame.environment.lookups.mir }
   in
   let required = list_impls_of_required_traits frame.environment in
   let assumes_its_own = proves_laws frame.environment in
   List.filter_map
-    (fun (laws : Mir.Call_edges.assumed_laws) ->
+    (fun (laws : Call_edges.assumed_laws) ->
       if
         is_in_proof_cycle frame.environment laws.impl
         && (not (is_proven_by_induction frame.environment laws.impl))
@@ -186,10 +185,10 @@ let list_circular_laws (frame : State.frame) =
             proof = Circular_laws { trait = laws.trait; type_ = laws.type_ };
           }
       else None)
-    (Mir.Call_edges.list_assumed_laws lookups frame.environment.node)
+    (Call_edges.list_assumed_laws lookups frame.environment.node)
 
 let list_circular_clauses (frame : State.frame) ~type_ =
-  let lookups : Mir.Call_edges.lookups =
+  let lookups : Call_edges.lookups =
     { interface = frame.environment.lookups.interface; mir = frame.environment.lookups.mir }
   in
   let make_proof clause dependency : Catalog.Prover.circular_proof =
@@ -197,28 +196,28 @@ let list_circular_clauses (frame : State.frame) ~type_ =
   in
   if has_proof_cycle frame.environment then
     list_circular_dependencies frame.environment ~make_proof:(make_proof Invariant_clause)
-      (Mir.Call_edges.list_invariant_dependencies lookups frame.environment.node)
+      (Call_edges.list_invariant_dependencies lookups frame.environment.node)
     @ list_circular_dependencies frame.environment ~make_proof:(make_proof Potential_clause)
-        (Mir.Call_edges.list_potential_dependencies lookups frame.environment.node)
+        (Call_edges.list_potential_dependencies lookups frame.environment.node)
     @ list_circular_instance_uses frame lookups
   else []
 
 let has_circular_clause lookups group member =
   List.exists
-    (fun (dependency : Mir.Call_edges.dependency) -> List.exists (Path.equal dependency.path) group)
-    (Mir.Call_edges.list_invariant_dependencies lookups member
-    @ Mir.Call_edges.list_potential_dependencies lookups member)
+    (fun (dependency : Call_edges.dependency) -> List.exists (Path.equal dependency.path) group)
+    (Call_edges.list_invariant_dependencies lookups member
+    @ Call_edges.list_potential_dependencies lookups member)
 
 let list_circular_contracts (frame : State.frame) =
   if not (has_proof_cycle frame.environment) then []
   else
-    let lookups : Mir.Call_edges.lookups =
+    let lookups : Call_edges.lookups =
       { interface = frame.environment.lookups.interface; mir = frame.environment.lookups.mir }
     in
-    let written = Mir.Call_edges.list_contract_dependencies lookups frame.environment.node in
-    let is_written (inherited : Mir.Call_edges.dependency) =
+    let written = Call_edges.list_contract_dependencies lookups frame.environment.node in
+    let is_written (inherited : Call_edges.dependency) =
       List.exists
-        (fun (dependency : Mir.Call_edges.dependency) -> Path.equal dependency.path inherited.path)
+        (fun (dependency : Call_edges.dependency) -> Path.equal dependency.path inherited.path)
         written
     in
     match
@@ -233,7 +232,7 @@ let list_circular_contracts (frame : State.frame) =
                Circular_inherited_contract { cyclic = frame.environment.node; dependency })
              (List.filter
                 (fun inherited -> not (is_written inherited))
-                (Mir.Call_edges.list_inherited_contract_dependencies lookups frame.environment.node)))
+                (Call_edges.list_inherited_contract_dependencies lookups frame.environment.node)))
       @ list_circular_instance_uses frame lookups
     with
     | [] -> []

@@ -328,7 +328,7 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
   if List.length written.code.parameters <> List.length function_type.inputs then
     Facts.raise_bug "a lambda whose parameters do not match %s" (Types.show ty);
   let may_abort =
-    Mir.Call_edges.body_may_abort
+    Call_edges.body_may_abort
       { interface = frame.environment.lookups.interface; mir = frame.environment.lookups.mir }
       frame.substitution ~lambdas:written.lambdas written.code
       ~may_abort:frame.environment.lookups.may_abort
