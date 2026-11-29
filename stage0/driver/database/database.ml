@@ -290,6 +290,7 @@ let merge_packages paths ~into = Store.merge paths ~into
 type checker = Kind.Checker.t =
   | Parse
   | Resolve
+  | Derive
   | Interface
   | Infer
   | Usage
@@ -401,7 +402,7 @@ let list_blocking_diagnostics database file =
     (list_located database file ~is_selected:(fun checker located ->
          match checker with
          | Parse -> true
-         | Resolve | Interface | Infer | Usage | Ownership ->
+         | Resolve | Derive | Interface | Infer | Usage | Ownership ->
              Option.is_some located.definition && not located.is_in_test
          | Package_checks | Unexported -> false))
 
@@ -1121,6 +1122,7 @@ module For_testing = struct
   type nonrec checker = checker =
     | Parse
     | Resolve
+    | Derive
     | Interface
     | Infer
     | Usage
@@ -1131,7 +1133,7 @@ module For_testing = struct
   let list_diagnostics = list_diagnostics
 
   let fragment_checkers : checker list =
-    [ Parse; Resolve; Interface; Infer; Usage; Ownership; Package_checks ]
+    [ Parse; Resolve; Derive; Interface; Infer; Usage; Ownership; Package_checks ]
 
   let make_unchecked_interface_lookups database =
     Lookups.make_interface database Tracker.untracked ~is_checked:false

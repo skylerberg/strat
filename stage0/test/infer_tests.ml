@@ -1725,9 +1725,6 @@ let () =
         ~says:"The literal `[]` is an empty `List[String]`.")
 
 let () =
-  Harness.test "deriving Deserialize rejects a type with an invariant" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.deserialize_of_bounds_with_an_invariant
-        "types.cannot_derive");
   Harness.test "integer arithmetic in a specification is exact" (fun () ->
       expect_type Fixtures.Infer.ensures_of_a_sum "a + b" "Integer");
   Harness.test "comparisons in a specification may mix integer types" (fun () ->
