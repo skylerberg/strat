@@ -21,7 +21,6 @@ type t = {
   instance : Catalog.Prover.instance;
   location : location;
   cited : (Resolve.Names.key * Core.origin) option;
-  fixes : Catalog.Prover.fix list;
   query : Logic.query;
   has_untriggered_written_fact : bool;
   withheld : Path.t list;

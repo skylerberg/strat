@@ -44,24 +44,9 @@ let opens_raw_string cursor index =
 let is_ordinary_special character = character = '"' || character = '\\' || character = '$'
 let is_raw_special character = character = '"' || character = '$'
 
-let make_next_input kind start stop ~ending =
+let make_next_input kind start stop =
   Layout.Next
-    {
-      kind;
-      span = Source.make_span start stop;
-      first_line_break = None;
-      blank_line = false;
-      unterminated_string = ending = Cursor.Unterminated;
-    }
-
-let ends_in_closer cursor ~text_start stop =
-  let rec locate_last position =
-    if position > text_start && Cursor.is_space (Cursor.lookup_char cursor (position - 1)) then
-      locate_last (position - 1)
-    else position - 1
-  in
-  let index = locate_last stop in
-  index >= text_start && String.contains ")]}" (Cursor.lookup_char cursor index)
+    { kind; span = Source.make_span start stop; first_line_break = None; blank_line = false }
 
 let rec scan_interpolation (cursor : Cursor.t) ~scan ~nesting ~delimiter_length =
   let start = cursor.position in
@@ -126,29 +111,13 @@ let rec scan_interpolation (cursor : Cursor.t) ~scan ~nesting ~delimiter_length 
               finished := true;
               ending := Unterminated
             end;
-            make_next_input token.kind token.start token.stop ~ending:token.ending
+            make_next_input token.kind token.start token.stop
     in
     let tokens =
       Layout.lex_interpolation ~source:cursor.source ~diagnostics:cursor.diagnostics read_next_input
     in
     let interpolation_span = Source.make_span start cursor.position in
-    if !closed && !count = 0 then begin
-      let rec is_blank position =
-        position >= cursor.position - 1
-        || (Cursor.is_space (Cursor.lookup_char cursor position) && is_blank (position + 1))
-      in
-      Cursor.report cursor
-        ~fixes:
-          (if is_blank (start + delimiter_length) then
-             [
-               {
-                 action = Remove_empty_interpolation;
-                 edits = [ { replaced = interpolation_span; code = Removed } ];
-               };
-             ]
-           else [])
-        interpolation_span Empty_interpolation
-    end;
+    if !closed && !count = 0 then Cursor.report cursor interpolation_span Empty_interpolation;
     ({ tokens; span = interpolation_span; is_closed = !closed }, !ending)
   end
 
@@ -181,27 +150,10 @@ and scan_ordinary ?(closing = '"') cursor ~scan ~tag ~nesting =
     Source_text.copy_plain cursor builder.buffer ~is_special:(fun character ->
         is_ordinary_special character || character = closing);
     let position = cursor.position in
-    if Cursor.is_end_of_line cursor position then
-      begin if nesting = 0 then begin
-        Cursor.report cursor
-          ~fixes:
-            (if ends_in_closer cursor ~text_start:(literal_start + 1) position then []
-             else
-               [
-                 {
-                   action = Close_string;
-                   edits = [ { replaced = Source.make_zero_width position; code = Quote_marks 1 } ];
-                 };
-               ])
-          (Source.make_span literal_start position)
-          Unclosed_ordinary_string;
-        (Cursor.Unterminated, position)
-      end
-      else begin
-        Cursor.report cursor (Source.make_span literal_start position) Unclosed_ordinary_string;
-        (Unterminated, position)
-      end
-      end
+    if Cursor.is_end_of_line cursor position then begin
+      Cursor.report cursor (Source.make_span literal_start position) Unclosed_ordinary_string;
+      (Cursor.Unterminated, position)
+    end
     else if Cursor.is_at cursor position closing then begin
       cursor.position <- position + 1;
       (Closed, position)
@@ -351,21 +303,7 @@ and scan_one_line_raw cursor ~scan ~tag ~form ~nesting ~literal_start ~dollars ~
     Source_text.copy_plain cursor builder.buffer ~is_special:is_raw_special;
     let position = cursor.position in
     if Cursor.is_end_of_line cursor position then begin
-      let fixes =
-        if
-          nesting = 0
-          && Cursor.lookup_char cursor (position - 1) <> '"'
-          && not (ends_in_closer cursor ~text_start:builder.text_start position)
-        then
-          [
-            {
-              Syntax_catalog.Lexing.action = Close_string_with_quotes quotes;
-              edits = [ { replaced = Source.make_zero_width position; code = Quote_marks quotes } ];
-            };
-          ]
-        else []
-      in
-      Cursor.report cursor ~fixes
+      Cursor.report cursor
         (Source.make_span literal_start position)
         (Unclosed_one_line_raw_string { delimiter });
       (Cursor.Unterminated, position)
@@ -526,22 +464,7 @@ and build_multi_line cursor ~tag ~form ~quotes ~delimiter_stop lines closing =
     | `Own_line (indentation, delimiter_start) -> (indentation, delimiter_start)
     | `After_text start ->
         let indentation = compute_common_indentation lines in
-        Cursor.report cursor
-          ~fixes:
-            [
-              {
-                action = Move_closing_delimiter;
-                edits =
-                  [
-                    {
-                      replaced = Source.make_zero_width start;
-                      code = Line_break_indented indentation;
-                    };
-                  ];
-              };
-            ]
-          (Source.make_span start (start + quotes))
-          Raw_closing_not_alone;
+        Cursor.report cursor (Source.make_span start (start + quotes)) Raw_closing_not_alone;
         (indentation, start)
     | `Unterminated position -> (compute_common_indentation lines, position)
   in
@@ -574,19 +497,6 @@ and build_multi_line cursor ~tag ~form ~quotes ~delimiter_stop lines closing =
                 (String.sub cursor.text first.span.start (whitespace_stop - first.span.start))
           in
           Cursor.report cursor
-            ~fixes:
-              [
-                {
-                  action = Indent_like_delimiter;
-                  edits =
-                    [
-                      {
-                        replaced = Source.make_span first.span.start whitespace_stop;
-                        code = Spelled indentation;
-                      };
-                    ];
-                };
-              ]
             (Source.make_span source_at (source_at + 1))
             (Raw_string_indentation { expected = indentation; found = line_whitespace });
           String.drop_first at value

@@ -82,38 +82,14 @@ type macro =
 type visibility_owner = Test_owner | Law_proof_owner | Impl_owner
 type range_part = Range_start | Range_stop
 type chain = Range_chain | Comparison_chain | Implication_chain
-type angle_bracket = Opening_angle | Closing_angle | Double_closing_angle
 type float_type = Float32 | Float64
-type insertion = Open_parenthesis | Close_parenthesis | Repeated_operand of Source.span
-
-type regrouping_kind =
-  | Group_first_two
-  | Group_last_two
-  | Add_parentheses
-  | Join_comparisons
-  | Negate_test
-  | Negate_value
-
-type regrouping = {
-  expression : Source.span;
-  insertions : (int * insertion) list;
-  kind : regrouping_kind;
-}
-
-type pipe = { value : Source.span; callee : Source.span }
-type trailing_call = { callee_gap : Source.span; closing : Source.span; uses : Source.span list }
 
 type problem =
   | Unexpected of { expected : expected; found : Token.kind }
   | Reserved_word of { word : string }
   | Nesting_too_deep of { limit : int }
   | Chain_too_long of { limit : int }
-  | Misspelled_cost_word of {
-      category : cost_word;
-      words : string list;
-      found : string;
-      correction : string option;
-    }
+  | Misspelled_cost_word of { category : cost_word; words : string list; found : string }
   | Echo_in_specification
   | Try_in_parallel
   | Return_in_parallel
@@ -138,63 +114,47 @@ type problem =
   | Function_named_old
   | Function_named_identical
   | Increment of { is_increment : bool; target : Source.span }
-  | Double_negation of { operand : Source.span }
-  | Match_arm_comma of { next_arm : Source.span option }
-  | Conditional_operator of { condition : Source.span; then_ : Source.span; else_ : Source.span }
-  | Let_mut of { let_mut : Source.span }
-  | Address_of of { is_mut : bool; removed : Source.span; needs_space : bool }
-  | Closure_bars of {
-      closing : Source.span;
-      body : Source.span;
-      has_parameters : bool;
-      is_block : bool;
-      is_before_else : bool;
-    }
-  | Brace_record of { opening : Source.span; closing : Source.span }
-  | Turbofish of { opening : Source.span; closing : Source.span }
-  | Angle_brackets of (Source.span * angle_bracket) list
+  | Double_negation
+  | Match_arm_comma
+  | Conditional_operator
+  | Let_mut
+  | Address_of of { is_mut : bool }
+  | Closure_bars
+  | Brace_record
+  | Turbofish
+  | Angle_brackets
   | Qualified_variant of { variant : string }
-  | Macro_call of { name : string; macro : macro; list_call : Source.span option }
-  | Keyword_macro of { call : Source.span option }
+  | Macro_call of { name : string; macro : macro }
+  | Keyword_macro
   | Tuple
   | Tuple_field
   | Power_operator
-  | Short_declaration of { name : Source.span option }
-  | Pipe_operator of { call : pipe option }
+  | Short_declaration
+  | Pipe_operator
   | Lambda_result_type
-  | Impl_parameters of { parameters : Source.span option }
-  | Null_coalescing of {
-      written : string;
-      value : Source.span;
-      default : Source.span;
-      needs_parentheses : bool;
-    }
-  | Trailing_lambda of { receiver : string option; call : trailing_call option }
-  | As_conversion of { value : Source.span; target : Source.span; conversion : conversion }
-  | As_float_conversion of {
-      value : Source.span;
-      target : Source.span;
-      float_type : float_type;
-      is_simple : bool;
-    }
+  | Impl_parameters
+  | Null_coalescing of { written : string }
+  | Trailing_lambda of { receiver : string option }
+  | As_conversion of { target : Source.span; conversion : conversion }
+  | As_float_conversion of { float_type : float_type }
   | As_unknown_conversion
-  | Elif of { replaced : Source.span }
+  | Elif
   | Loop_keyword
   | Constant_keyword of { word : string }
-  | Misplaced_visibility of { owner : visibility_owner; removed : Source.span }
+  | Misplaced_visibility of { owner : visibility_owner }
   | Self_outside_method
   | Self_not_first
   | Self_in_capability
-  | Lends_own of { removed : Source.span }
+  | Lends_own
   | Repeated_uses
   | Repeated_decreases
   | Repeated_modifies
   | Repeated_loop_decreases
-  | Missing_body of { can_add_todo : bool }
-  | One_field_tuple of { removed : Source.span }
+  | Missing_body
+  | One_field_tuple
   | Interpolated_test_name
-  | Misplaced_opaque of { removed : Source.span }
-  | Misplaced_tuple_word of { written : string; is_misspelled : bool; removed : Source.span }
+  | Misplaced_opaque
+  | Misplaced_tuple_word of { written : string }
   | Statement_at_top_level
   | Empty_type_arguments
   | Function_type_condition
@@ -212,18 +172,18 @@ type problem =
   | Update_label
   | Mixed_collection
   | Tuple_pattern_annotation
-  | Let_else_brace of { value : Source.span }
+  | Let_else_brace
   | Amortized_loop_cost
   | Amortized_bound
   | Interpolated_pattern
   | Float_pattern
   | Rest_not_last
-  | Use_after_definition of { moved : Source.span; destination : Source.span }
-  | Lowest_operand of regrouping list
-  | Chained of { chain : chain; regroupings : regrouping list }
-  | Mixed_and_or of regrouping list
-  | Unordered_operators of regrouping list
-  | Mixed_bitwise of regrouping list
-  | Negation_and_is of regrouping list
+  | Use_after_definition
+  | Lowest_operand
+  | Chained of chain
+  | Mixed_and_or
+  | Unordered_operators
+  | Mixed_bitwise
+  | Negation_and_is
 
-type t = { at : Source.span; problem : problem; has_lexer_errors : bool }
+type t = { at : Source.span; problem : problem }

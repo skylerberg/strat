@@ -41,7 +41,6 @@ val is_derivable : Path.t -> bool
 
 type lookups = {
   find : Path.module_ -> string -> entry option;
-  list_entries : Path.module_ -> entry list;
   list_imports : key -> (string * Path.module_) list;
   module_exists : Path.module_ -> bool;
   split_module : string list -> Path.module_ option;
@@ -91,7 +90,6 @@ module Scope : sig
   val extract_last_name : Path.module_ -> string
   val is_type_kind : named -> bool
   val is_value_kind : named -> bool
-  val is_visible : from:Path.module_ -> Path.module_ -> visibility -> bool
   val is_restricted_module : from:Path.module_ -> Path.module_ -> bool
 
   type module_lookup =

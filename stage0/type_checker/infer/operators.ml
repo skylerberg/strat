@@ -107,10 +107,8 @@ and check_operator_call state call ~method_ ~output ~left:((left : Syntax.expres
     (Operator
        {
          at = Written call;
-         operands =
-           Option.map
-             (fun ((right : Syntax.expression), _) -> (Core.Written left.id, Core.Written right.id))
-             right;
+         right_operand =
+           Option.map (fun ((right : Syntax.expression), _) -> Core.Written right.id) right;
        })
     ~outputs:[ (Well_known.show_associated output, result) ]
     left_type reference;
@@ -185,8 +183,7 @@ and check_binary state (env : State.env) ?expected (value : Syntax.expression) o
             let left_fits = view_as_compared left left_self left_type in
             if not (left_fits && view_as_compared right right_self right_type) then
               ignore
-                (Failures.add_operand_mismatch state ~at:(Written value.id)
-                   ~left:(Core.Written left.id, left_type)
+                (Failures.add_operand_mismatch state ~at:(Written value.id) ~left:left_type
                    ~right:(Core.Written right.id, right_type));
             let method_, result =
               match comparison with
@@ -209,27 +206,7 @@ and check_binary state (env : State.env) ?expected (value : Syntax.expression) o
       | Some (left_type, right_type) ->
           check_literal_operands state ~left:left_type ~right:right_type;
           if arithmetic = Add && (is_string state left left_type || is_string state right right_type)
-          then begin
-            let list_pieces (side : Syntax.expression) : Catalog.Inference.joined_piece list option
-                =
-              match side.kind with
-              | String { tag = None; form = Ordinary; first = { value = ""; _ }; rest = []; _ } ->
-                  Some []
-              | String { tag = None; form = Ordinary; first; rest = []; _ } ->
-                  Some [ Fragment (Written first.id) ]
-              | String _ -> None
-              | _ -> Some [ Interpolated (Written side.id) ]
-            in
-            State.make_error_type state
-              (String_addition
-                 {
-                   at = Written value.id;
-                   join =
-                     (match (list_pieces left, list_pieces right) with
-                     | Some left, Some right -> Some (left @ right)
-                     | _ -> None);
-                 })
-          end
+          then State.make_error_type state (String_addition { at = Written value.id })
           else
             begin if
               env.specification

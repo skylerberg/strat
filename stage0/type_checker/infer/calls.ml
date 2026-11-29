@@ -47,9 +47,7 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
           (fun (argument : Syntax.argument) ->
             Option.map
               (fun (label : Syntax.name) ->
-                State.make_error_type state
-                  (Label_in_indirect_call
-                     { label = Written label.id; value = Written argument.value.id }))
+                State.make_error_type state (Label_in_indirect_call { label = Written label.id }))
               argument.label)
           arguments
       in
@@ -357,12 +355,7 @@ and construct state env ?expected ?type_arguments (value : Syntax.expression) ty
     Error
       (State.make_error_type state
          (Unknown_variant
-            {
-              at = Written value.id;
-              type_ = State.normalize_known state type_;
-              variant;
-              candidates = [];
-            }))
+            { at = Written value.id; type_ = State.normalize_known state type_; variant }))
   in
   let fields =
     match variant with

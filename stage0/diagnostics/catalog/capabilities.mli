@@ -71,7 +71,7 @@ type t =
     }
   | Not_an_implementation of { implementation : Source.origin; type_ : Types.ty }
   | Provide_missing_mut of { implementation : Source.origin }
-  | Provide_needless_mut of { implementation : Source.origin; place : Source.origin }
+  | Provide_needless_mut of { implementation : Source.origin }
   | Monitor_needs_tasks of { implementation : Source.origin; type_ : Types.ty }
   | Callback_may_deadlock of {
       implementation : Source.origin;

@@ -28,17 +28,11 @@ let of_token (kind : Token.kind) =
 let resources = List.map (fun metric -> Metric metric) Language.Metric.all @ [ Calls ]
 
 let correct_misspelling cursor (token : Token.t) name ~words ~category =
-  let report correction =
-    Cursor.report cursor token.span
-      (Misspelled_cost_word { category; words = List.map spell words; found = name; correction })
-  in
+  Cursor.report cursor token.span
+    (Misspelled_cost_word { category; words = List.map spell words; found = name });
   match List.filter (fun word -> String.edit_distance name (spell word) <= 2) words with
-  | [ word ] ->
-      report (Some (spell word));
-      word
-  | _ ->
-      report None;
-      raise Cursor.Failed
+  | [ word ] -> word
+  | _ -> raise Cursor.Failed
 
 let expect ?suggested cursor ~accepted ~category ~expected =
   let token = Cursor.peek cursor in

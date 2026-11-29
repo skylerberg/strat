@@ -30,7 +30,6 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
       list_bounds = Interface.Properties.Bounds.of_known scope.bounds;
       mode_keywords = Hashtbl.create 8;
       bare_names = lazy (make_table (lookups.list_bare_names key));
-      parameter_types = lazy (make_table (lookups.list_parameter_types key));
       places_without_keyword = Hashtbl.create 8;
       names = Context.Local_table.create 32;
       origins = Context.Local_table.create 32;

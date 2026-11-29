@@ -1,5 +1,5 @@
-let make ?(fixes = []) code location message =
-  { Description.code = Prover code; severity = Error; location; message; notes = []; fixes }
+let make code location message =
+  { Description.code = Prover code; severity = Error; location; message; notes = [] }
 
 let say text : _ Description.piece list = [ Text text ]
 let quote_in { Prover.key; origin } = Description.Quote (Nodes.In_definition (key, origin))
@@ -696,127 +696,6 @@ let advise_other_ways : Diagnostic.Code.prover -> _ = function
       say " It can also be checked first with an `if`, or, for one element, read with `get`."
   | _ -> []
 
-let show_comparison : Language.Comparison.t -> string = function
-  | Equal -> "=="
-  | Not_equal -> "!="
-  | Less -> "<"
-  | Less_equal -> "<="
-  | Greater -> ">"
-  | Greater_equal -> ">="
-
-let negate : Language.Comparison.t -> Language.Comparison.t = function
-  | Equal -> Not_equal
-  | Not_equal -> Equal
-  | Less -> Greater_equal
-  | Less_equal -> Greater
-  | Greater -> Less_equal
-  | Greater_equal -> Less
-
-let is_negation (first : Code.t) (second : Code.t) =
-  match (first, second) with
-  | Compared first, Compared second ->
-      first.left = second.left && first.right = second.right
-      && negate first.comparison = second.comparison
-  | Not negated, other | other, Not negated -> negated = other
-  | _ -> false
-
-let rec show_value level (code : Code.t) =
-  let parenthesize inner text = if inner < level then "(" ^ text ^ ")" else text in
-  match code with
-  | Name name -> name
-  | Integer value when Z.sign value < 0 && level > 0 -> "(" ^ Z.to_string value ^ ")"
-  | Integer value -> Z.to_string value
-  | Boolean value -> if value then "true" else "false"
-  | Field { receiver; field } -> show_value 4 receiver ^ "." ^ field
-  | Limit { type_; limit } -> (
-      Types.show type_ ^ match limit with Minimum -> ".minimum" | Maximum -> ".maximum")
-  | Negated inner -> parenthesize 3 ("-" ^ show_value 4 inner)
-  | Sum parts -> parenthesize 1 (String.concat " + " (List.map (show_value 1) parts))
-  | Product parts -> parenthesize 2 (String.concat " * " (List.map (show_value 2) parts))
-  | Difference (left, right) -> parenthesize 1 (show_value 1 left ^ " - " ^ show_value 2 right)
-  | Quotient (left, right) -> parenthesize 2 (show_value 2 left ^ " / " ^ show_value 3 right)
-  | Compared _ | Not _ | All _ | Any _ | Implies _ -> "(" ^ show_code code ^ ")"
-
-and show_goal ~is_nested (code : Code.t) =
-  let join separator parts =
-    let text = String.concat separator (List.map (show_goal ~is_nested:true) parts) in
-    if is_nested then "(" ^ text ^ ")" else text
-  in
-  match code with
-  | Compared { left; comparison; right } ->
-      Printf.sprintf "%s %s %s" (show_value 0 left) (show_comparison comparison)
-        (show_value 0 right)
-  | Not (Compared compared) ->
-      show_goal ~is_nested (Compared { compared with comparison = negate compared.comparison })
-  | Not inner -> "!" ^ show_value 4 inner
-  | All parts -> join " && " parts
-  | Any parts -> join " || " parts
-  | Implies { premise; conclusion } ->
-      Printf.sprintf "(%s) ==> (%s)" (show_code premise) (show_code conclusion)
-  | value -> show_value 0 value
-
-and show_code code = show_goal ~is_nested:false code
-
-let show_argument (code : Code.t) =
-  match code with
-  | Name _ | Field _ | Boolean _ | Limit _ -> show_code code
-  | Integer value when Z.sign value >= 0 -> show_code code
-  | _ -> "(" ^ show_code code ^ ")"
-
-let describe_required = function
-  | Prover.Clause code -> Description.Text (show_code code)
-  | Substituted_clause { clause = { key; origin }; replacements; type_names } ->
-      Substituted
-        {
-          clause = Nodes.In_definition (key, origin);
-          replacements =
-            List.map
-              (fun (replaced, code) -> (Nodes.In_definition (key, replaced), show_argument code))
-              replacements;
-          type_names = List.map (fun (name, type_) -> (name, Types.show type_)) type_names;
-        }
-
-let add_clause (place : Prover.clause_place) line : _ Description.edit =
-  match place with
-  | Before_clause clause -> Build.insert_before clause (line @ [ Description.Text "\n  " ])
-  | Before_body body -> Add_line_before (Nodes.Node body, line)
-
-let describe_fix = function
-  | Prover.Add_requires { place; required; premise; condition } ->
-      let premise =
-        match (premise, required) with
-        | Some premise, [ Clause clause ] when is_negation premise clause -> None
-        | _ -> premise
-      in
-      let required = List.map describe_required required in
-      let required =
-        match condition with
-        | [] -> required
-        | condition -> required @ [ Text (" when " ^ Types.show_condition condition) ]
-      in
-      let required =
-        match premise with
-        | Some premise ->
-            (Description.Text ("(" ^ show_code premise ^ ") ==> (") :: required) @ [ Text ")" ]
-        | None -> required
-      in
-      {
-        Description.title = (Description.Text "Add `requires " :: required) @ [ Text "`" ];
-        edits = [ add_clause place (Text "requires " :: required) ];
-      }
-  | Add_uses { capability; place } ->
-      let shown = Types.show_capability capability in
-      {
-        title = say (Printf.sprintf "Add `uses %s`" shown);
-        edits = [ add_clause place [ Text ("uses " ^ shown) ] ];
-      }
-  | Add_to_uses { capability; uses } ->
-      let shown = Types.show_capability capability in
-      {
-        title = say (Printf.sprintf "Add `uses %s`" shown);
-        edits = [ Build.insert_after uses [ Text (", " ^ shown) ] ];
-      }
-
 let show_construct = function
   | Prover.Potential_of_elements -> "the potential of a collection's elements"
   | Metric_of_non_trait_method metric ->
@@ -867,9 +746,9 @@ let describe : Prover.t -> Nodes.description = function
   | Proves { location; instance; obligation } ->
       make (find_code obligation) (locate location)
         (describe_instance instance @ describe_obligation obligation)
-  | Unproven { location; instance; obligation; failure; fixes; withheld; cited = _ } ->
+  | Unproven { location; instance; obligation; failure; withheld; cited = _ } ->
       let code = find_code obligation in
-      make code (locate location) ~fixes:(List.map describe_fix fixes)
+      make code (locate location)
         (describe_instance instance @ describe_obligation obligation @ describe_failure code failure
        @ describe_withheld withheld @ advise_other_ways code)
   | Unreadable { location; construct; foreign } ->

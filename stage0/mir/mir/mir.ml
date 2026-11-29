@@ -88,11 +88,7 @@ let find_contract (definition : Core.definition) =
                   unless =
                     List.map
                       (fun value ->
-                        {
-                          clause = Builder.of_clause ~parameters value;
-                          is_executable = false;
-                          names = Builder.list_names value;
-                        })
+                        { clause = Builder.of_clause ~parameters value; is_executable = false })
                       unless;
                 })
               contract.conditional_uses;
@@ -107,7 +103,6 @@ let find_contract (definition : Core.definition) =
                       holds_when;
                     };
                   is_executable = written.executable;
-                  names = Builder.list_names written.value;
                 })
               contract.requires;
           ensures = List.map (of_conditional_clause ~parameters) contract.ensures;
@@ -205,7 +200,6 @@ let find_type_clauses ~type_interface path (definition : Core.definition) =
                       Builder.of_clause ~is_executable:invariant.executable ~parameters:[ self ]
                         invariant.value;
                     is_executable = invariant.executable;
-                    names = Builder.list_names invariant.value;
                   })
                 invariants;
             potential = Option.map (Builder.of_specification ~entry_locals:[]) potential;

@@ -244,21 +244,7 @@ let elaborate_modifies context ~(parameters : clause_parameter list) (clauses : 
                       numbered_parts
                   with
                   | Some (container : Types.modified) ->
-                      report
-                        (Repeated_part
-                           {
-                             at = Written value.id;
-                             parameter;
-                             part;
-                             container;
-                             siblings =
-                               Catalog.read_entry_siblings
-                                 (List.map
-                                    (fun (entry : Syntax.expression) ->
-                                      { Catalog.covering = [ Source.Written entry.id ] })
-                                    entries)
-                                 index;
-                           });
+                      report (Repeated_part { at = Written value.id; parameter; part; container });
                       None
                   | None ->
                       record_application context value.id

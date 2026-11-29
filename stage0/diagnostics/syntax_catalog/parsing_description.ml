@@ -127,36 +127,36 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Function_type_argument _ -> Misplaced_function_type
   | Constraint_on_trait _ -> Misplaced_constraint
   | Increment _ -> Increment
-  | Double_negation _ -> Double_negation
-  | Match_arm_comma _ -> Match_arm_comma
-  | Conditional_operator _ -> Conditional_operator
-  | Let_mut _ -> Let_mut
+  | Double_negation -> Double_negation
+  | Match_arm_comma -> Match_arm_comma
+  | Conditional_operator -> Conditional_operator
+  | Let_mut -> Let_mut
   | Address_of _ -> Address_of
-  | Closure_bars _ -> Closure_bars
-  | Brace_record _ -> Brace_record
-  | Turbofish _ -> Turbofish
-  | Angle_brackets _ -> Angle_brackets
+  | Closure_bars -> Closure_bars
+  | Brace_record -> Brace_record
+  | Turbofish -> Turbofish
+  | Angle_brackets -> Angle_brackets
   | Qualified_variant _ -> Qualified_variant
-  | Macro_call _ | Keyword_macro _ -> Macro_call
+  | Macro_call _ | Keyword_macro -> Macro_call
   | Tuple | Tuple_field -> Tuple
   | Power_operator -> Power_operator
-  | Short_declaration _ -> Short_declaration
-  | Pipe_operator _ -> Pipe_operator
+  | Short_declaration -> Short_declaration
+  | Pipe_operator -> Pipe_operator
   | Lambda_result_type -> Lambda_result_type
-  | Impl_parameters _ -> Impl_parameters
+  | Impl_parameters -> Impl_parameters
   | Null_coalescing _ -> Null_coalescing
   | Trailing_lambda _ -> Trailing_lambda
   | As_conversion _ | As_float_conversion _ | As_unknown_conversion -> As_conversion
-  | Elif _ -> Elif
+  | Elif -> Elif
   | Misplaced_visibility _ -> Misplaced_visibility
   | Self_outside_method | Self_not_first | Self_in_capability -> Misplaced_self
-  | Lends_own _ -> Lends_own
+  | Lends_own -> Lends_own
   | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_loop_decreases ->
       Repeated_clause
-  | Missing_body _ -> Missing_body
-  | One_field_tuple _ | Misplaced_tuple_word _ -> Misplaced_tuple
+  | Missing_body -> Missing_body
+  | One_field_tuple | Misplaced_tuple_word _ -> Misplaced_tuple
   | Interpolated_test_name | Interpolated_pattern -> Interpolation_not_allowed
-  | Misplaced_opaque _ -> Misplaced_opaque
+  | Misplaced_opaque -> Misplaced_opaque
   | Statement_at_top_level -> Statement_at_top_level
   | Empty_type_arguments | Parenthesized_type | Empty_generic_parameters | Update_label
   | Mixed_collection | Tuple_pattern_annotation | Rest_not_last ->
@@ -168,13 +168,13 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Inclusive_range_without_end | Open_range_outside_brackets _ | Open_range_comma
   | Open_range_with_items ->
       Open_range
-  | Let_else_brace _ -> Let_else_brace
+  | Let_else_brace -> Let_else_brace
   | Amortized_loop_cost -> Loop_cost_bound
   | Amortized_bound -> Amortized_bound
   | Float_pattern -> Float_pattern
-  | Use_after_definition _ -> Use_after_definition
-  | Lowest_operand _ | Chained _ | Mixed_and_or _ | Unordered_operators _ | Mixed_bitwise _
-  | Negation_and_is _ ->
+  | Use_after_definition -> Use_after_definition
+  | Lowest_operand | Chained _ | Mixed_and_or | Unordered_operators | Mixed_bitwise
+  | Negation_and_is ->
       Needs_parentheses
 
 let show_conversions : Parsing.conversion -> string * string = function
@@ -215,7 +215,7 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
            "This chains more than %d operations, each of which nests one level deeper. Give parts \
             of it names with `let`."
            limit)
-  | Misspelled_cost_word { category; words; found; _ } ->
+  | Misspelled_cost_word { category; words; found } ->
       say
         (Printf.sprintf "Expected %s, one of %s, found `%s`."
            (match category with
@@ -306,21 +306,20 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
         Quote target;
         Text (Printf.sprintf " %s= 1`." sign);
       ]
-  | Double_negation _ -> say "Truss has no `--`; to negate twice, write `-(-x)`."
-  | Match_arm_comma _ -> say "`match` arms are separated by line breaks, not commas."
-  | Conditional_operator _ ->
-      say "Truss has no conditional operator; write `if x { a } else { b }`."
-  | Let_mut _ -> say "A mutable variable is declared with `var`, not `let mut`."
-  | Address_of { is_mut; _ } ->
+  | Double_negation -> say "Truss has no `--`; to negate twice, write `-(-x)`."
+  | Match_arm_comma -> say "`match` arms are separated by line breaks, not commas."
+  | Conditional_operator -> say "Truss has no conditional operator; write `if x { a } else { b }`."
+  | Let_mut -> say "A mutable variable is declared with `var`, not `let mut`."
+  | Address_of { is_mut } ->
       say
         (Printf.sprintf
            "Truss has no `&`; write %s, with `mut` or `own` before a place only when it is mutated \
             or moved."
            (if is_mut then "`mut x`" else "`x`"))
-  | Closure_bars _ -> say "A lambda is written `fn(x) { x + 1 }`."
-  | Brace_record _ -> say "Records are built with parentheses: `Point(x: 1.0, y: 2.0)`."
-  | Turbofish _ -> say "Type arguments go in square brackets: `parse[Int64](text)`."
-  | Angle_brackets _ ->
+  | Closure_bars -> say "A lambda is written `fn(x) { x + 1 }`."
+  | Brace_record -> say "Records are built with parentheses: `Point(x: 1.0, y: 2.0)`."
+  | Turbofish -> say "Type arguments go in square brackets: `parse[Int64](text)`."
+  | Angle_brackets ->
       say
         "Type arguments and generic parameters go in square brackets: `List[String]`, `fn \
          first[Element](...)`."
@@ -330,12 +329,11 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
            "A pattern names a variant alone: `%s`. The type of the scrutinee says which type's \
             variant it is."
            variant)
-  | Macro_call { name; macro; _ } ->
+  | Macro_call { name; macro } ->
       say
         (Printf.sprintf "Truss has no macros, so `%s!` is not a call.%s" name
            (show_macro_advice macro))
-  | Keyword_macro _ ->
-      say "Truss has no macros. `todo` and `unreachable` are written without `!()`."
+  | Keyword_macro -> say "Truss has no macros. `todo` and `unreachable` are written without `!()`."
   | Tuple ->
       say
         "Parentheses do not make a tuple: every tuple type has a name and named fields. Values \
@@ -349,28 +347,28 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "Truss has no power operator. Multiply, as in `x * x`, or call the type's own method for a \
          power."
-  | Short_declaration _ -> say "Truss has no `:=`. A new name is declared with `let name = value`."
-  | Pipe_operator _ ->
+  | Short_declaration -> say "Truss has no `:=`. A new name is declared with `let name = value`."
+  | Pipe_operator ->
       say "Truss has no `|>`. A function is called with its argument: `function(value)`."
   | Lambda_result_type ->
       say "A lambda declares no result type. Its result type is the type of its body's value."
-  | Impl_parameters _ ->
+  | Impl_parameters ->
       say
         "An `impl` has no parameters of its own. The type after `for` declares them, with their \
          bounds: `impl Trait for Box[Item: Ordered]`."
-  | Null_coalescing { written; _ } ->
+  | Null_coalescing { written } ->
       say
         (Printf.sprintf
            "Truss has no `%s`. An `Option`'s value, or a default when it has none, is \
             `option.unwrap_or(default)`."
            written)
-  | Trailing_lambda { receiver; _ } ->
+  | Trailing_lambda { receiver } ->
       let parameter = derive_parameter_name receiver in
       say
         (Printf.sprintf
            "A lambda is passed inside the parentheses, with a named parameter: `fn(%s) { ... }`."
            parameter)
-  | As_conversion { target; conversion; _ } ->
+  | As_conversion { target; conversion } ->
       let checked, fallible = show_conversions conversion in
       [
         Text "Truss has no `as`; write `";
@@ -379,7 +377,7 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
         Quote target;
         Text (Printf.sprintf ".%s(x)` when the value may not fit." fallible);
       ]
-  | As_float_conversion { float_type; _ } ->
+  | As_float_conversion { float_type } ->
       say
         (let method_ = show_float_method float_type in
          Printf.sprintf "Truss has no `as`; write `x.%s()`." method_)
@@ -387,15 +385,15 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "Truss has no `as`; call a conversion of the target type, such as `from_integer` or \
          `try_from_integer` for an integer, or `from` or `try_from` for a library type."
-  | Elif _ -> say "Truss writes `else if`, not `elif`."
+  | Elif -> say "Truss writes `else if`, not `elif`."
   | Loop_keyword -> say "Truss has no `loop`; write `while true`."
   | Constant_keyword { word } ->
       say (Printf.sprintf "Truss has no `%s`; a constant is a `let` at the top level." word)
-  | Misplaced_visibility { owner = Test_owner; _ } ->
+  | Misplaced_visibility { owner = Test_owner } ->
       say "A test takes no visibility: nothing refers to it by name."
-  | Misplaced_visibility { owner = Law_proof_owner; _ } ->
+  | Misplaced_visibility { owner = Law_proof_owner } ->
       say "A law's proof takes no visibility: nothing refers to it by name."
-  | Misplaced_visibility { owner = Impl_owner; _ } ->
+  | Misplaced_visibility { owner = Impl_owner } ->
       say
         "An `impl` takes no visibility: it applies wherever its trait and the types it names are \
          visible."
@@ -406,7 +404,7 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A capability's methods take no `self`; they are called as `Capability.method(...)`, and \
          only an implementation's methods take `self`."
-  | Lends_own _ ->
+  | Lends_own ->
       say
         "A part a `lends` method lends stays with `self`, so it cannot be `own`. A method that \
          hands over an owned value returns it with `->`."
@@ -426,15 +424,14 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A loop has at most one `decreases` clause; list several measures in one, separated by \
          commas."
-  | Missing_body _ ->
-      say "A function needs a body; write `{ todo }` for one that is not written yet."
-  | One_field_tuple _ ->
+  | Missing_body -> say "A function needs a body; write `{ todo }` for one that is not written yet."
+  | One_field_tuple ->
       say
         "Only a record with two or more fields can be a tuple type. A record with one field \
          already takes a bare pattern, and a sum type's fields belong to its variants."
   | Interpolated_test_name -> say "A test's name cannot have interpolations."
-  | Misplaced_opaque _ -> say "Only a type can be `opaque`."
-  | Misplaced_tuple_word { written; _ } ->
+  | Misplaced_opaque -> say "Only a type can be `opaque`."
+  | Misplaced_tuple_word { written } ->
       say (Printf.sprintf "Only `tuple` can come before `type`, not `%s`." written)
   | Statement_at_top_level ->
       say "Statements must be inside a function, a test, or another definition with a body."
@@ -490,7 +487,7 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A tuple pattern takes no type annotation: the value's tuple type gives each pattern the \
          type of its field."
-  | Let_else_brace _ ->
+  | Let_else_brace ->
       say
         "The expression before the `else` of a `let ... else` cannot end with `}`; put it in \
          parentheses."
@@ -509,242 +506,30 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
         "A float literal cannot be a pattern, since `==` on floats treats `-0.0` and `0.0` as \
          equal; match with a guard instead, as in `value if value == 0.0`."
   | Rest_not_last -> say "`..` must be the last field of a pattern."
-  | Use_after_definition _ -> say "`use` lines come before every definition in a file."
-  | Lowest_operand _ ->
+  | Use_after_definition -> say "`use` lines come before every definition in a file."
+  | Lowest_operand ->
       say
         "This takes everything after it, so as an operand it must be in parentheses, except that \
          `forall` and `exists` may be the last operand of `&&`, `||`, or `==>`."
-  | Chained { chain = Range_chain; _ } -> say "Ranges do not chain."
-  | Chained { chain = Comparison_chain; _ } -> say "Comparisons do not chain."
-  | Chained { chain = Implication_chain; _ } -> say "`==>` does not chain."
-  | Mixed_and_or _ -> say "`&&` and `||` cannot be mixed without parentheses."
-  | Unordered_operators _ -> say "These operators need parentheses to say which applies first."
-  | Mixed_bitwise _ ->
+  | Chained Range_chain -> say "Ranges do not chain."
+  | Chained Comparison_chain -> say "Comparisons do not chain."
+  | Chained Implication_chain -> say "`==>` does not chain."
+  | Mixed_and_or -> say "`&&` and `||` cannot be mixed without parentheses."
+  | Unordered_operators -> say "These operators need parentheses to say which applies first."
+  | Mixed_bitwise ->
       say "Shifts and bitwise operators combine only with themselves; add parentheses."
-  | Negation_and_is _ ->
+  | Negation_and_is ->
       say
         "`!` and `is` have no relative precedence. Add parentheses to say whether the test or the \
          value is negated."
 
-let longest_titled_expression = 80
-let write code : Source.span Description.piece list = [ Text (Printf.sprintf "Write `%s`" code) ]
-let fix title edits : Source.span Description.fix = { title; edits }
-let replace span code = Description.Replace (span, say code)
-let insert_before span code = Description.Insert_before (span, say code)
-let insert_after span code = Description.Insert_after (span, say code)
-let delete span = Description.Delete (Start span, Stop span)
-let between (left : Source.span) (right : Source.span) = Source.make_span left.stop right.start
-
-let show_insertion : Parsing.insertion -> Source.span Description.piece list = function
-  | Open_parenthesis -> [ Text "(" ]
-  | Close_parenthesis -> [ Text ")" ]
-  | Repeated_operand operand -> [ Text " && "; Quote operand ]
-
-let show_regrouping_kind : Parsing.regrouping_kind -> string = function
-  | Group_first_two -> "Group the first two operands"
-  | Group_last_two -> "Group the last two operands"
-  | Add_parentheses -> "Add parentheses"
-  | Join_comparisons -> "Join the comparisons with `&&`"
-  | Negate_test -> "Negate the test"
-  | Negate_value -> "Negate the value"
-
-let describe_regrouping ({ expression; insertions; kind } : Parsing.regrouping) =
-  let title =
-    if expression.stop - expression.start > longest_titled_expression then
-      say (show_regrouping_kind kind)
-    else
-      let quote start stop =
-        if start = stop then [] else [ Description.Quote (Source.make_span start stop) ]
-      in
-      let rec quote_from start = function
-        | [] -> quote start expression.stop
-        | (position, insertion) :: rest ->
-            quote start position @ show_insertion insertion @ quote_from position rest
-      in
-      Description.Text "Write `"
-      :: quote_from expression.start
-           (List.stable_sort (fun (left, _) (right, _) -> compare left right) insertions)
-      @ [ Text "`" ]
-  in
-  fix title
-    (List.map
-       (fun (position, insertion) ->
-         Description.Insert_before (Source.make_zero_width position, show_insertion insertion))
-       insertions)
-
-let describe_fixes (at : Source.span) : Parsing.problem -> Source.span Description.fix list =
-  function
-  | Increment { is_increment; target } ->
-      let operation = if is_increment then "+= 1" else "-= 1" in
-      [
-        fix
-          [ Text "Write `"; Quote target; Text (Printf.sprintf " %s`" operation) ]
-          [ replace at (" " ^ operation) ];
-      ]
-  | Double_negation { operand } ->
-      [ fix (write "-(-x)") [ replace at "-(-"; insert_after operand ")" ] ]
-  | Match_arm_comma { next_arm = None } -> [ fix (say "Remove the comma") [ delete at ] ]
-  | Match_arm_comma { next_arm = Some next } ->
-      [
-        fix
-          (say "Put the next arm on its own line")
-          [ replace (Source.make_span at.start next.start) "\n" ];
-      ]
-  | Conditional_operator { condition; then_; else_ } ->
-      [
-        fix (say "Write an `if` expression")
-          [
-            insert_before condition "if ";
-            replace (between condition then_) " { ";
-            replace (between then_ else_) " } else { ";
-            insert_after else_ " }";
-          ];
-      ]
-  | Let_mut { let_mut } -> [ fix (write "var") [ replace let_mut "var" ] ]
-  | Address_of { removed; needs_space; _ } ->
-      [ fix (say "Remove the `&`") [ replace removed (if needs_space then " " else "") ] ]
-  | Closure_bars { closing; body; has_parameters; is_block; is_before_else } ->
-      let edits =
-        if has_parameters then
-          [ replace at "fn("; replace (Source.make_span closing.start body.start) ") " ]
-        else [ replace (Source.make_span at.start body.start) "fn() " ]
-      in
-      let edits =
-        if is_block then edits else edits @ [ insert_before body "{ "; insert_after body " }" ]
-      in
-      let edits =
-        if is_before_else then (insert_before at "(" :: edits) @ [ insert_after body ")" ]
-        else edits
-      in
-      [ fix (say "Write `fn(...) { ... }`") edits ]
-  | Brace_record { opening; closing } ->
-      [ fix (say "Use parentheses") [ replace opening "("; replace closing ")" ] ]
-  | Turbofish { opening; closing } ->
-      [ fix (say "Use square brackets") [ replace opening "["; replace closing "]" ] ]
-  | Angle_brackets brackets ->
-      [
-        fix (say "Use square brackets")
-          (List.map
-             (fun (span, (bracket : Parsing.angle_bracket)) ->
-               replace span
-                 (match bracket with
-                 | Opening_angle -> "["
-                 | Closing_angle -> "]"
-                 | Double_closing_angle -> "]]"))
-             brackets);
-      ]
-  | Qualified_variant _ -> [ fix (say "Remove the qualifier") [ delete at ] ]
-  | Macro_call { list_call = Some removed; _ } -> [ fix (say "Write a list") [ delete removed ] ]
-  | Keyword_macro { call = Some call } -> [ fix (say "Remove `!()`") [ delete call ] ]
-  | Short_declaration { name = Some name } ->
-      [ fix (say "Declare the name with `let`") [ insert_before name "let "; replace at "=" ] ]
-  | Pipe_operator { call = Some { value; callee } } ->
-      [
-        fix (say "Write the call")
-          [
-            Insert_before (value, [ Quote callee; Text "(" ]);
-            replace (Source.make_span value.stop callee.stop) ")";
-          ];
-      ]
-  | Lambda_result_type -> [ fix (say "Remove the result type") [ delete at ] ]
-  | Impl_parameters { parameters = Some parameters } ->
-      [ fix (say "Remove the parameters") [ delete parameters ] ]
-  | Null_coalescing { value; default; needs_parentheses; _ } ->
-      [
-        fix (say "Call `unwrap_or`")
-          ((if needs_parentheses then [ insert_before value "(" ] else [])
-          @ [
-              replace (between value default)
-                (if needs_parentheses then ").unwrap_or(" else ".unwrap_or(");
-              insert_after default ")";
-            ]);
-      ]
-  | Trailing_lambda { receiver; call = Some { callee_gap; closing; uses } } ->
-      let parameter = derive_parameter_name receiver in
-      [
-        fix (say "Pass a lambda")
-          (replace callee_gap (Printf.sprintf "(fn(%s) " parameter)
-          :: insert_after closing ")"
-          :: List.map (fun use -> replace use parameter) uses);
-      ]
-  | As_conversion { value; target; conversion } ->
-      let checked, fallible = show_conversions conversion in
-      List.map
-        (fun name ->
-          fix
-            [ Text "Write `"; Quote target; Text (Printf.sprintf ".%s(...)`" name) ]
-            [
-              Insert_before (value, [ Quote target; Text (Printf.sprintf ".%s(" name) ]);
-              replace (Source.make_span value.stop target.stop) ")";
-            ])
-        [ checked; fallible ]
-  | As_float_conversion { value; target; float_type; is_simple } ->
-      let method_ = show_float_method float_type in
-      [
-        fix
-          (say (Printf.sprintf "Write `.%s()`" method_))
-          ((if is_simple then [] else [ insert_before value "(" ])
-          @ [
-              replace
-                (Source.make_span value.stop target.stop)
-                ((if is_simple then "" else ")") ^ "." ^ method_ ^ "()");
-            ]);
-      ]
-  | Elif { replaced } -> [ fix (write "else if") [ replace replaced " else if" ] ]
-  | Loop_keyword -> [ fix (write "while true") [ replace at "while true" ] ]
-  | Constant_keyword _ -> [ fix (write "let") [ replace at "let" ] ]
-  | Misplaced_visibility { removed; _ } -> [ fix (say "Remove it") [ delete removed ] ]
-  | Lends_own { removed } -> [ fix (say "Remove `own`") [ delete removed ] ]
-  | Missing_body { can_add_todo = true } ->
-      [ fix (say "Add `{ todo }`") [ insert_after at " { todo }" ] ]
-  | One_field_tuple { removed } -> [ fix (say "Remove `tuple`") [ delete removed ] ]
-  | Misplaced_opaque { removed } -> [ fix (say "Remove `opaque`") [ delete removed ] ]
-  | Misplaced_tuple_word { is_misspelled = true; _ } ->
-      [ fix (write "tuple") [ replace at "tuple" ] ]
-  | Misplaced_tuple_word { written; is_misspelled = false; removed } ->
-      [ fix (say (Printf.sprintf "Remove `%s`" written)) [ delete removed ] ]
-  | Misspelled_cost_word { correction = Some correction; _ } ->
-      [ fix (write correction) [ replace at correction ] ]
-  | Open_range_comma -> [ fix (say "Remove the comma") [ delete at ] ]
-  | Let_else_brace { value } ->
-      [
-        fix
-          (say "Put the expression in parentheses")
-          [ insert_before value "("; insert_after value ")" ];
-      ]
-  | Use_after_definition { moved; destination } ->
-      [
-        fix
-          (say "Move it up to the other `use` lines")
-          [ Insert_before (destination, [ Quote at; Text "\n" ]); delete moved ];
-      ]
-  | Lowest_operand regroupings
-  | Chained { regroupings; _ }
-  | Mixed_and_or regroupings
-  | Unordered_operators regroupings
-  | Mixed_bitwise regroupings
-  | Negation_and_is regroupings ->
-      List.map describe_regrouping regroupings
-  | _ -> []
-
-let describe ({ at; problem; has_lexer_errors } : Parsing.t) : Source.span Description.t =
+let describe ({ at; problem } : Parsing.t) : Source.span Description.t =
   {
     code = Parser (find_code problem);
     severity = Error;
     location = At at;
     message = describe_problem problem;
     notes = [];
-    fixes = (if has_lexer_errors then [] else describe_fixes at problem);
   }
 
-let joins_neighbors ~text (edit : Source.span Diagnostic.edit) =
-  let read_character position =
-    if position < 0 || position >= String.length text then None
-    else match text.[position] with ' ' | '\t' | '\n' | '\r' -> None | character -> Some character
-  in
-  Token.joins_neighbor
-    ~before:(read_character (edit.span.start - 1))
-    ~after:(read_character edit.span.stop) edit.replacement
-
-let render ~text diagnostic =
-  Description.render_file ~text ~rejects_edit:(joins_neighbors ~text) (describe diagnostic)
+let render ~text diagnostic = Description.render_file ~text (describe diagnostic)

@@ -109,13 +109,7 @@ let rec lex_foreign_number text : Numbers.checked option =
   let make_problem problem start stop = Some { Numbers.problem; start; stop } in
   let make_translation problem start stop translation =
     let (checked : Numbers.checked) = check translation in
-    Some
-      {
-        Numbers.value = checked.value;
-        problem = make_problem problem start stop;
-        fixes =
-          (if checked.problem = None then [ { replacement = translation; reading = None } ] else []);
-      }
+    Some { Numbers.value = checked.value; problem = make_problem problem start stop }
   in
   let stop = compute_number_end text in
   let suffix = String.sub text stop (length - stop) in
@@ -134,7 +128,6 @@ let rec lex_foreign_number text : Numbers.checked option =
           {
             value = (check (String.sub text 0 stop) : Numbers.checked).value;
             problem = make_problem Hexadecimal_float 0 length;
-            fixes = [];
           }
       else if is_radix text && Char.uppercase_ascii text.[1] = text.[1] then
         let prefix = "0" ^ String.of_char (Char.lowercase_ascii text.[1]) in
@@ -155,11 +148,7 @@ let rec lex_foreign_number text : Numbers.checked option =
               else "Int64"
         in
         Some
-          {
-            value;
-            problem = make_problem (Type_suffix { suffix; type_name; number }) stop length;
-            fixes = [];
-          }
+          { value; problem = make_problem (Type_suffix { suffix; type_name; number }) stop length }
       else
         match String.index_opt text 'E' with
         | Some marker when (not (is_radix text)) && marker < stop ->
@@ -183,19 +172,6 @@ let rec lex_foreign_number text : Numbers.checked option =
                 whole = length
                 && String.for_all (fun character -> character >= '0' && character <= '7') digits
               in
-              let clean translation = (check translation : Numbers.checked).problem = None in
-              let alternatives =
-                if octal_possible then
-                  let octal = "0o" ^ without_zeros in
-                  if clean octal && clean decimal then
-                    [
-                      { Numbers.replacement = octal; reading = Some Octal_reading };
-                      { replacement = decimal; reading = Some Decimal_reading };
-                    ]
-                  else []
-                else if clean decimal then [ { Numbers.replacement = decimal; reading = None } ]
-                else []
-              in
               Some
                 {
                   value = (check decimal : Numbers.checked).value;
@@ -208,7 +184,6 @@ let rec lex_foreign_number text : Numbers.checked option =
                               else None);
                          })
                       0 whole;
-                  fixes = alternatives;
                 })
 
 and check text =
@@ -216,18 +191,17 @@ and check text =
 
 let lex_trailing_point cursor ~start ~stop (checked : Numbers.checked) =
   match checked with
-  | { value = Integer _; problem = None; _ }
+  | { value = Integer _; problem = None }
     when Cursor.is_at cursor stop '.'
          && not (is_radix (String.sub cursor.text start (stop - start))) -> (
       match check (String.sub cursor.text start (stop + 1 - start) ^ "0") with
-      | { value = Float _ as value; problem = None; _ } -> Some value
+      | { value = Float _ as value; problem = None } -> Some value
       | _ -> None)
   | _ -> None
 
 let report_trailing_point (cursor : Cursor.t) ~start ~point =
   let written = String.sub cursor.text start (point + 1 - start) in
   Cursor.report cursor
-    ~fixes:(Cursor.list_code_fixes cursor (Source.make_span start (point + 1)) [ written ^ "0" ])
     (Source.make_span point (point + 1))
     (Number (Missing_digit_after_point { written }))
 
@@ -239,13 +213,8 @@ let lex_leading_dot (cursor : Cursor.t) =
   match checked.value with
   | Float _ ->
       cursor.position <- stop;
-      let fixed = "0" ^ written in
-      let fixes, shown =
-        match checked.problem with
-        | None -> (Cursor.list_code_fixes cursor (Source.make_span start stop) [ fixed ], Some fixed)
-        | Some _ -> ([], None)
-      in
-      Cursor.report cursor ~fixes
+      let shown = match checked.problem with None -> Some ("0" ^ written) | Some _ -> None in
+      Cursor.report cursor
         (Source.make_span start (start + 1))
         (Number (Missing_digit_before_point { fixed = shown }));
       Some checked.value

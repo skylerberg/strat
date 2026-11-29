@@ -22,14 +22,6 @@ let show_diagnostic (diagnostic : Diagnostic.t) =
          (fun ((span : Source.span), message) ->
            Printf.sprintf "  note %s \"%s\"" (show_span span) (escape message))
          diagnostic.notes
-    @ List.concat_map
-        (fun (fix : Source.span Diagnostic.fix) ->
-          Printf.sprintf "  fix \"%s\"" (escape fix.title)
-          :: List.map
-               (fun (edit : Source.span Diagnostic.edit) ->
-                 Printf.sprintf "    edit %s \"%s\"" (show_span edit.span) (escape edit.replacement))
-               fix.edits)
-        diagnostic.fixes
   in
   String.concat "\n" lines
 

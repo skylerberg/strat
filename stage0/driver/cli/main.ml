@@ -75,21 +75,11 @@ let make_command name ~doc ?(man = []) term =
   Cmdliner.Cmd.v (Cmdliner.Cmd.info name ~doc ~man ~exits) term
 
 let check =
-  let fix =
-    Cmdliner.Arg.(
-      value & flag
-      & info [ "fix" ]
-          ~doc:
-            "Apply every fix that is its diagnostic's only fix, check again, and repeat until no \
-             such fix remains, then report the remaining diagnostics. A fix for an obligation that \
-             the prover could not prove is never applied, since it changes the contract.")
-  in
   make_command "check"
     ~doc:
       "Report every diagnostic of the packages and of the project's packages they depend on, the \
        prover's included."
-    (make_project_term
-       Cmdliner.Term.(const (fun fix () -> Outcome.Exit (Check_command.run ~fix)) $ fix))
+    (make_project_term Cmdliner.Term.(const (fun () -> Outcome.Exit (Check_command.run ()))))
 
 let test =
   let match_ =

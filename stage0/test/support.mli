@@ -47,9 +47,6 @@ val expect_codes :
 
 val expect_diagnostic :
   list_diagnostics:(string -> Diagnostic.t list) ->
-  ?fixed:string * string ->
-  ?alternatives:(string * string) list ->
-  ?left_after_fix:string list ->
   ?says:string ->
   ?at:string * int ->
   ?notes:(string * (string * int)) list ->
@@ -62,9 +59,6 @@ val expect_one_diagnostic :
   ?setup:((string * string) list -> Project.package list) ->
   ?file:string ->
   ?others:(string * string) list ->
-  ?fixed:string * string ->
-  ?alternatives:(string * string) list ->
-  ?left_after_fix:string list ->
   ?says:string ->
   ?at:string * int ->
   ?notes:(string * (string * int)) list ->

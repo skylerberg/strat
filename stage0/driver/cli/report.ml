@@ -74,19 +74,6 @@ let count_warnings report =
 
 let has_errors report = count_errors report > 0
 
-let count_fixable report =
-  List.fold_left
-    (fun total file -> total + List.length (Diagnostic.list_machine_applicable file.diagnostics))
-    0 report.checked
-
-let describe_fixable report =
-  match count_fixable report with
-  | 0 -> ""
-  | fixable when fixable = count_errors report + count_warnings report ->
-      if fixable = 1 then ". `truss check --fix` fixes it."
-      else ". `truss check --fix` fixes all of them."
-  | fixable -> Printf.sprintf ". `truss check --fix` fixes %d of them." fixable
-
 let to_json report =
   List.concat_map
     (fun file ->
@@ -102,7 +89,7 @@ let make_document report fields =
          (List.map (fun problem -> Json.String (Project.show_problem problem)) report.problems) )
     :: fields)
 
-let print ?(offers_fix = true) report =
+let print report =
   let is_colored = Output.is_colored () in
   let print_files =
     List.iter (fun file ->
@@ -119,12 +106,12 @@ let print ?(offers_fix = true) report =
   and warnings =
     Diagnostic.paint_severity ~is_colored Warning
       (Diagnostic.show_count (count_warnings report) "warning" "warnings")
-  and fixable = if offers_fix then describe_fixable report else "" in
+  in
   match (count_errors report, count_warnings report) with
   | 0, 0 -> ()
-  | _, 0 -> Output.eprintf "%s%s\n" errors fixable
-  | 0, _ -> Output.eprintf "%s%s\n" warnings fixable
-  | _ -> Output.eprintf "%s and %s%s\n" errors warnings fixable
+  | _, 0 -> Output.eprintf "%s\n" errors
+  | 0, _ -> Output.eprintf "%s\n" warnings
+  | _ -> Output.eprintf "%s and %s\n" errors warnings
 
 exception Errors of t
 

@@ -101,13 +101,13 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
                   (Fieldless_part { at; parameter; prefix; fields; type_; has_variants = true });
               ]
           | Error (Hidden_fields type_) -> [ Catalog.Typing (Opaque_part { at; type_ }) ]
-          | Error (Unknown_field { type_; field; candidates }) ->
+          | Error (Unknown_field { type_; field }) ->
               let at : Source.origin =
                 match List.find_opt (fun (_, text) -> text = field) named_fields with
                 | Some (field_id, _) -> Written field_id
                 | None -> at
               in
-              [ Catalog.Typing (Unknown_part_field { at; type_; field; candidates }) ]))
+              [ Catalog.Typing (Unknown_part_field { at; type_; field }) ]))
     applications
 
 let check_bounds (state : Checking.state) =
@@ -234,19 +234,6 @@ let check_main state resolved (clauses : Syntax.clause list) (signature : Types.
          | _ -> [])
        clauses)
 
-let find_siblings ~(clause : Syntax.type_clause) (elements : Syntax.id list) (removed : Syntax.id) :
-    Source.origin Catalog.siblings =
-  let rec find_neighbors previous = function
-    | element :: next :: _ when element = removed -> (previous, Some next)
-    | [ element ] when element = removed -> (previous, None)
-    | element :: rest -> find_neighbors (Some element) rest
-    | [] -> Compiler_bug.raise_bug ~stage:"Interface" "the removed element is not in its list"
-  in
-  match find_neighbors None elements with
-  | _, Some next -> Next { covering = [ Written next ] }
-  | Some previous, None -> Previous { covering = [ Written previous ] }
-  | None, None -> Alone { clause = Written clause.id; is_only_clause = false }
-
 let check_duplicates state member_kind (names : Syntax.name list) =
   ignore
     (List.fold_left
@@ -286,25 +273,15 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
   in
   let entries = Definition.list_derives_entries resolved clauses in
   List.iteri
-    (fun index ((clause : Syntax.type_clause), (written : Syntax.path_type), trait) ->
+    (fun index (_, (written : Syntax.path_type), trait) ->
       let shown = Resolve.Names.cover_path written.path in
-      let entry : Source.origin Catalog.range = { covering = [ Written written.id ] } in
-      let siblings () =
-        find_siblings ~clause
-          (match clause.kind with
-          | Derives traits -> List.map (fun (trait : Syntax.path_type) -> trait.id) traits
-          | Type_invariant _ | Potential _ -> [])
-          written.id
-      in
       let is_repeated =
         List.exists
           (fun (_, _, earlier) -> Path.equal earlier trait)
           (List.filteri (fun earlier _ -> earlier < index) entries)
       in
       if is_repeated then
-        Checking.report state
-          (Repeated_derive
-             { at = Written written.id; written = shown; entry; siblings = siblings () })
+        Checking.report state (Repeated_derive { at = Written written.id; written = shown })
       else if
         not
           (Resolve.Names.is_derivable trait || Well_known.is Copyable trait
@@ -312,9 +289,7 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
       then Checking.report state (Not_derivable { at = Written written.id; written = shown })
       else if Well_known.is Copyable trait || Well_known.is Plain trait then
         begin if not interface.opaque then
-          Checking.report state
-            (Derives_inferred
-               { at = Written written.id; written = shown; entry; siblings = siblings () })
+          Checking.report state (Derives_inferred { at = Written written.id; written = shown })
         else
           let self : Types.ty =
             Named
@@ -514,15 +489,8 @@ let check_defaults_without_body (state : Checking.state) (signature : Syntax.sig
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { type_; default = Some default; _ } ->
-          Checking.report state
-            (Default_without_body
-               {
-                 at = Written default.id;
-                 type_ = Written type_.id;
-                 default = Written default.id;
-                 name = name.text;
-               })
+      | Named_parameter { default = Some default; _ } ->
+          Checking.report state (Default_without_body { at = Written default.id; name = name.text })
       | Named_parameter { default = None; _ } | Self_parameter _ | Parameter_error -> ())
     signature.parameters
 

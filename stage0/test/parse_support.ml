@@ -51,15 +51,15 @@ let expect_statements text expected =
 
 let expect_statement text expected = expect_statements text [ expected ]
 
-let expect_error ?fixed ?alternatives ?(occurrence = 1) text ~code ~at =
+let expect_error ?(occurrence = 1) text ~code ~at =
   Support.expect_diagnostic
     ~list_diagnostics:(fun text -> snd (parse text))
-    ?fixed ?alternatives ~at:(at, occurrence) text
+    ~at:(at, occurrence) text
     (Diagnostic.Code.name (Parser code))
 
-let expect_body_error ?fixed ?alternatives ?occurrence text ~code ~at =
+let expect_body_error ?occurrence text ~code ~at =
   let wrap text = "fn example() {\n" ^ text ^ "\n}" in
-  expect_error ?fixed ?alternatives ?occurrence (wrap text) ~code ~at
+  expect_error ?occurrence (wrap text) ~code ~at
 
 let expect_codes expected diagnostics =
   Option.iter

@@ -10,21 +10,7 @@ val expect_statements : string -> string list -> unit
 val expect_statement : string -> string -> unit
 val expect_recovered_definitions : ?codes:string list -> string -> string list -> unit
 val expect_recovered_statements : ?codes:string list -> string -> string list -> unit
-
-val expect_error :
-  ?fixed:string * string ->
-  ?alternatives:(string * string) list ->
-  ?occurrence:int ->
-  string ->
-  code:Diagnostic.Code.parser ->
-  at:string ->
-  unit
+val expect_error : ?occurrence:int -> string -> code:Diagnostic.Code.parser -> at:string -> unit
 
 val expect_body_error :
-  ?fixed:string * string ->
-  ?alternatives:(string * string) list ->
-  ?occurrence:int ->
-  string ->
-  code:Diagnostic.Code.parser ->
-  at:string ->
-  unit
+  ?occurrence:int -> string -> code:Diagnostic.Code.parser -> at:string -> unit

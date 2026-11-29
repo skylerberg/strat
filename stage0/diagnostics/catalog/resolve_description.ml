@@ -1,5 +1,5 @@
-let make ?(fixes = []) code location message : Nodes.description =
-  { code = Resolve code; severity = Error; location; message; notes = []; fixes }
+let make code location message : Nodes.description =
+  { code = Resolve code; severity = Error; location; message; notes = [] }
 
 let say text : _ Description.piece list = [ Text text ]
 
@@ -41,25 +41,15 @@ let describe_path_start module_ =
 let restricted_module = "Only the `standard` package can use `standard.intrinsic`."
 
 let describe : Resolve.t -> Nodes.description = function
-  | Unknown { name; written; expected; candidates } ->
+  | Unknown { name; written; expected } ->
       make Unknown_name (Build.at name)
-        ~fixes:(Build.list_spelling_fixes name ~written candidates)
         (say (Printf.sprintf "Nothing named `%s` is %s." written (show_expected expected)))
-  | Unknown_value_or_module { name; written; candidates } ->
+  | Unknown_value_or_module { name; written } ->
       make Unknown_name (Build.at name)
-        ~fixes:(Build.list_spelling_fixes name ~written candidates)
         (say (Printf.sprintf "Nothing named `%s` is a value or a module here." written))
   | Bare_variant { name; written; owner; other_owners } ->
       let qualify owner = owner ^ "." ^ written in
       make Unknown_name (Build.at name)
-        ~fixes:
-          (List.map
-             (fun owner ->
-               {
-                 Description.title = say (Printf.sprintf "Write `%s`." (qualify owner));
-                 edits = [ Build.replace name [ Text (qualify owner) ] ];
-               })
-             (owner :: other_owners))
         (say
            (Printf.sprintf
               "`%s` is a variant of %s, and in an expression a variant is written under its type, \
@@ -70,13 +60,6 @@ let describe : Resolve.t -> Nodes.description = function
               (qualify owner)))
   | Capability_parameter_without_generic { name; written } ->
       make Unknown_name (Build.at name)
-        ~fixes:
-          [
-            {
-              title = say (Printf.sprintf "Write `generic %s`." written);
-              edits = [ Build.replace name [ Text ("generic " ^ written) ] ];
-            };
-          ]
         (say
            (Printf.sprintf
               "`%s` is a capability parameter of this signature, which is written `generic %s` at \
@@ -141,7 +124,6 @@ let describe : Resolve.t -> Nodes.description = function
               "`%s` in a type argument must be a value generic parameter or a constant." written))
   | Null { name; written } ->
       make Null (Build.at name)
-        ~fixes:[ { title = say "Write `None`."; edits = [ Build.replace name [ Text "None" ] ] } ]
         (say
            (Printf.sprintf
               "Truss has no `%s`. A value that may be missing is an `Option`, and `None` is its \
@@ -154,15 +136,8 @@ let describe : Resolve.t -> Nodes.description = function
               "`%s` is a function without generic parameters, so `[...]` cannot give it type \
                arguments, and a function cannot be indexed."
               function_))
-  | Not_a_place { written; inner } ->
+  | Not_a_place { written } ->
       make Not_a_place (Build.at written)
-        ~fixes:
-          [
-            {
-              title = say "Remove the keyword.";
-              edits = [ Build.delete (Start written) (Start inner) ];
-            };
-          ]
         (say
            "Only a place, such as a variable, a field, or an element, can take `mut` or `own`. A \
             temporary value is always passed as owned.")
@@ -218,14 +193,13 @@ let describe : Resolve.t -> Nodes.description = function
               (Path.show_module submodule) (Path.show_module module_) written
               (Path.show_module submodule)))
 
-let make_import ?(severity = Diagnostic.Error) ?(fixes = []) code item message =
+let make_import ?(severity = Diagnostic.Error) code item message =
   {
     Description.code = Resolve code;
     severity;
     location = At item;
     message = say message;
     notes = [];
-    fixes;
   }
 
 let describe_import = function
@@ -250,6 +224,4 @@ let describe_import = function
            last (Path.show_module module_) last last)
   | Unused_import { item; module_ } ->
       make_import Unused_import item ~severity:Warning
-        ~fixes:
-          [ { title = say "Delete the `use`."; edits = [ Remove_lines { covering = [ item ] } ] } ]
         (Printf.sprintf "Nothing in this file uses `%s`." (Path.show_module module_))

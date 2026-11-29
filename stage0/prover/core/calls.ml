@@ -67,8 +67,7 @@ let find_lacked_capability (frame : State.frame) (callee : Callee.t) substitutio
              (Types.make_capability_set [ conditional.capability ]))))
 
 let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : State.contract)
-    (values : State.passed list) ~location ~origin ~path ~substitution_of ~recursive_callee
-    ~read_entry_frame =
+    ~location ~origin ~path ~substitution_of ~recursive_callee ~read_entry_frame =
   Option.iter
     (fun recursive ->
       Termination.check_recursive_call frame location ~origin ~path contract.callee_clauses
@@ -80,11 +79,7 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
       (fun (requirement : Mir.requirement) ->
         let clause = requirement.clause in
         let _, term = Validity.read_specification entry clause in
-        let fixes =
-          Fixes.list_required_fixes frame clauses requirement term values
-            ~type_names:(Fixes.list_type_names (substitution_of clauses))
-        in
-        make_obligation clause ~fixes
+        make_obligation clause
           ~cited:(clauses.callee.key, clause.origin)
           ~quoted:(Facts.quote clauses.callee clause.origin)
           term;
@@ -110,8 +105,8 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
                 };
             })
            precondition_clauses.requires
-           ~make_obligation:(fun (clause : Mir.formula) ~fixes ~cited ~quoted term ->
-             Obligations.oblige ~cited ~fixes ~holds_when:clause.holds_when frame location
+           ~make_obligation:(fun (clause : Mir.formula) ~cited ~quoted term ->
+             Obligations.oblige ~cited ~holds_when:clause.holds_when frame location
                (Precondition_may_fail { clause = quoted; call })
                term))
   in
@@ -123,8 +118,8 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
       | Some capability ->
           ignore
             (oblige_each contract.callee_clauses (read_entry_frame frame contract.callee_clauses)
-               conditional.unless ~make_obligation:(fun _ ~fixes ~cited ~quoted term ->
-                 Obligations.oblige ~cited ~fixes frame location
+               conditional.unless ~make_obligation:(fun _ ~cited ~quoted term ->
+                 Obligations.oblige ~cited frame location
                    (Precondition_may_use { capability; clause = quoted; call })
                    term))
       | None -> ())
@@ -363,7 +358,7 @@ let call_contract (frame : State.frame) (site : Invocation.site) (callee : Calle
     else values
   in
   let required =
-    oblige_preconditions frame callee contract values ~location:(Facts.locate frame site.origin)
+    oblige_preconditions frame callee contract ~location:(Facts.locate frame site.origin)
       ~origin:site.origin ~path:definition.path ~substitution_of:definition.substitution_of
       ~recursive_callee
       ~read_entry_frame:(read_entry_frame definition values)

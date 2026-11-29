@@ -170,17 +170,6 @@ let collect_bare_names (definition : Syntax.definition) =
     definition;
   List.rev !entries
 
-let collect_parameter_types (definition : Syntax.definition) =
-  match definition.kind with
-  | Function { signature; _ } ->
-      List.filter_map
-        (fun (parameter : Syntax.parameter) ->
-          match parameter.kind with
-          | Named_parameter { name; type_; _ } -> Some (name.id, type_.id)
-          | Self_parameter _ | Parameter_error -> None)
-        signature.parameters
-  | _ -> []
-
 let find_written_modifies (definition : Syntax.definition) =
   match definition.kind with
   | Function { signature; _ } | Method_declaration signature ->
@@ -220,7 +209,6 @@ let make_ownership database recorder : Ownership.Lookups.t =
       (fun key -> fst (read_of_key database recorder Facts.ownership_modes key));
     list_mode_keywords = (fun key -> snd (read_of_key database recorder Facts.ownership_modes key));
     list_bare_names = (fun key -> collect_bare_names (names.read_definition key));
-    list_parameter_types = (fun key -> collect_parameter_types (names.read_definition key));
     find_written_modifies = (fun key -> find_written_modifies (names.read_definition key));
     interface = make_interface_with database recorder ~is_checked:true names;
   }
@@ -257,27 +245,6 @@ let read_source (database : Tracker.t) (recorder : Tracker.recorder) (file : Pat
   | None ->
       Compiler_bug.raise_bug ~stage:"Database" "%s is not a file of the build" (Path.show_file file)
 
-let find_fix_places (definition : Syntax.definition) : Prover.Lookups.fix_places option =
-  match definition.kind with
-  | Function { signature; body; _ } ->
-      let uses =
-        List.find_map
-          (fun (clause : Syntax.clause) ->
-            match clause.kind with Uses _ -> Some (Core.Written clause.id) | _ -> None)
-          signature.clauses
-      and first_clause =
-        match signature.clauses with first :: _ -> Some (Core.Written first.id) | [] -> None
-      and requires_clauses =
-        List.filter_map
-          (fun (clause : Syntax.clause) ->
-            match clause.kind with
-            | Requires written -> Some (written.id, Core.Written clause.id)
-            | _ -> None)
-          signature.clauses
-      in
-      Some { uses; first_clause; body = Core.Written body.id; requires_clauses }
-  | _ -> None
-
 let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Lookups.t =
   let names = make_names database recorder in
   {
@@ -295,7 +262,6 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
     may_abort = may_abort database recorder;
     list_contained = names.list_contained;
     is_private = (fun key -> (names.read_declaration key).visibility = Resolve.Names.Private);
-    find_fix_places = (fun key -> find_fix_places (names.read_definition key));
   }
 
 let make_package_checks (database : Tracker.t) (recorder : Tracker.recorder) :

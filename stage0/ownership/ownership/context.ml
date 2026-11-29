@@ -21,7 +21,6 @@ type context = {
   list_bounds : Interface.Impls.bounds;
   mode_keywords : (Core.id, Core.mode_keyword) Hashtbl.t;
   bare_names : (Core.id, string) Hashtbl.t Lazy.t;
-  parameter_types : (Core.id, Core.id) Hashtbl.t Lazy.t;
   places_without_keyword : (Core.id, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
   origins : Core.origin Local_table.t;
@@ -37,9 +36,6 @@ type context = {
   mutable diagnostics : Catalog.diagnostic list;
   mutable must_be_disjoint : (Core.id list * Core.id list) list;
 }
-
-let is_copyable context type_ =
-  Interface.Impls.is_copyable context.lookups.interface ~list_bounds:context.list_bounds type_
 
 let decide context (type_ : Types.ty) =
   match Type_table.find_opt context.decided_types type_ with
@@ -209,7 +205,7 @@ let find_owned_scrutinee context (root : Place.root) : Catalog.Ownership.scrutin
       | Some owned ->
           let scrutinee = find_root context (Local owned.scrutinee) in
           if is_written_as context owned.written scrutinee then
-            Some { scrutinee; written = owned.written; is_part = owned.is_part }
+            Some { scrutinee; is_part = owned.is_part }
           else None
       | None -> None)
   | Temporary _ | Constant _ | Environment -> None
@@ -272,33 +268,7 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
            | Temporary | Lent _ -> None)
          mir.body.parameters)
 
-let find_copy context type_ (moved : Core.origin) : Catalog.Ownership.copy option =
-  if is_copyable context type_ then
-    Some
-      {
-        moved;
-        own_keyword =
-          (match find_mode_keyword context moved with
-          | Some { mode = Own; written; operand; _ } -> Some (Written written, Written operand)
-          | Some { mode = Read | Mut; _ } | None -> None);
-      }
-  else None
-
 let cover_with_mode_keyword context (place : Core.origin) : Core.origin Catalog.range =
   match find_mode_keyword context place with
   | Some { written; _ } -> { covering = [ Written written; place ] }
   | None -> { covering = [ place ] }
-
-let find_view_declaration context (root : Place.root) : Catalog.Ownership.view_declaration option =
-  match root with
-  | Local local when classify_binding_mode context root = Read -> (
-      match
-        (Local_table.find_opt context.origins local, Local_table.find_opt context.types local)
-      with
-      | Some (Written name), Some type_ when Types.is_viewable type_ ->
-          Option.map
-            (fun type_node : Catalog.Ownership.view_declaration ->
-              { type_node = Written type_node; view_type = Types.make_view type_ })
-            (Hashtbl.find_opt (Lazy.force context.parameter_types) name)
-      | _ -> None)
-  | Local _ | Temporary _ | Constant _ | Environment -> None

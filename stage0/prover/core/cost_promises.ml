@@ -93,7 +93,6 @@ let check_promise ?cited (frame : State.frame) promise ~(at : State.frame) ~loca
     match promise.counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
   and clause = Facts.quote promise.written_in promise.clause.origin in
   Obligations.oblige ?cited frame location ~holds_when:promise.clause.holds_when
-    ~can_be_required:(promise.counter.counting <> Units)
     (Cost_promise
        {
          unstated;

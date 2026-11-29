@@ -67,16 +67,7 @@ let skip_angle_brackets cursor =
   match Cursor.find_angle_closer cursor with
   | None -> ()
   | Some closer ->
-      let rec collect_angles index =
-        if index > closer then []
-        else
-          let token = Cursor.lookup_token cursor index in
-          match token.kind with
-          | Punctuation (Less | Greater | Shift_right) -> token :: collect_angles (index + 1)
-          | Punctuation (Open _) -> collect_angles (Cursor.lookup_closer cursor index + 1)
-          | _ -> collect_angles (index + 1)
-      in
-      Habits.report_angle_brackets cursor ~angles:(collect_angles (Cursor.index cursor));
+      Habits.report_angle_brackets cursor ~opening:(Cursor.peek cursor);
       Cursor.skip_to cursor (closer + 1)
 
 let macro_follows cursor ~name_stop =
@@ -534,12 +525,12 @@ and parse_expression ?(open_range = false) cursor =
       let value = parse_pipes cursor start (parse_binary cursor ~level:0 ~open_range) in
       match Cursor.peek cursor with
       | { kind = Punctuation Question; _ } when coalescing_follows cursor ->
-          parse_coalescing cursor start value
+          parse_coalescing cursor start
       | { kind = Punctuation Question; _ } as question -> (
           match conditional_follows (Cursor.peek_ahead cursor 1) with
           | true ->
               Cursor.advance cursor;
-              parse_conditional cursor start value question
+              parse_conditional cursor start question
           | false -> value)
       | _ -> value)
 
@@ -547,16 +538,16 @@ and parse_pipes cursor start (value : Syntax.expression) =
   match Cursor.peek cursor with
   | { kind = Foreign Pipe_greater; _ } as operator ->
       Cursor.advance cursor;
-      let callee = parse_binary cursor ~level:0 ~open_range:false in
-      Habits.pipe_operator cursor ~value ~operator ~callee;
+      ignore (parse_binary cursor ~level:0 ~open_range:false);
+      Habits.pipe_operator cursor ~operator;
       parse_pipes cursor start (Atoms.make_error_expression cursor start)
   | _ -> value
 
-and parse_coalescing cursor start (value : Syntax.expression) =
+and parse_coalescing cursor start =
   let first = Cursor.take cursor in
   let second = Cursor.take cursor in
-  let default = parse_binary cursor ~level:0 ~open_range:false in
-  Habits.report_null_coalescing cursor ~value ~first ~second ~default;
+  ignore (parse_binary cursor ~level:0 ~open_range:false);
+  Habits.report_null_coalescing cursor ~first ~second;
   Atoms.make_error_expression cursor start
 
 and parse_binary cursor ~level ~open_range =
@@ -657,13 +648,12 @@ and parse_prefix cursor : Syntax.expression =
         Atoms.make_expression_node cursor start (Return value)
     | Foreign Minus_minus ->
         let operator = Cursor.take cursor in
-        let operand = Cursor.run_nested cursor parse_prefix in
-        Habits.report_double_negation cursor ~operator ~operand;
+        ignore (Cursor.run_nested cursor parse_prefix);
+        Habits.report_double_negation cursor ~operator;
         Atoms.make_error_expression cursor start
     | Punctuation Ampersand ->
-        let before = Cursor.find_previous_token cursor in
         let ampersand = Cursor.take cursor in
-        Habits.report_address_of cursor ~before ~ampersand ~next:(Cursor.peek cursor);
+        Habits.report_address_of cursor ~ampersand ~next:(Cursor.peek cursor);
         Cursor.run_nested cursor parse_prefix
     | Punctuation (Bar | Or_or) -> parse_closure_bars cursor
     | _ -> parse_postfix cursor
@@ -672,7 +662,7 @@ and parse_prefix cursor : Syntax.expression =
   | Reserved As when not (Cursor.lookup_token cursor (Cursor.index cursor + 1)).line_break_before ->
       let as_token = Cursor.take cursor in
       let target = parse_type_expression cursor in
-      Habits.report_as_conversion cursor ~value ~as_token ~target;
+      Habits.report_as_conversion cursor ~as_token ~target;
       Atoms.make_error_expression cursor start
   | _ -> value
 
@@ -704,22 +694,19 @@ and parse_quantified cursor =
 and parse_closure_bars cursor =
   let start = Cursor.index cursor in
   let opening = Cursor.take cursor in
-  let closing =
-    if opening.kind = Punctuation Or_or then opening
-    else
-      let rec skip_parameters () =
-        if Cursor.is_punctuation cursor Bar then Cursor.take cursor
-        else begin
-          ignore (Parse_pattern.parse_primary cursor);
-          if not (Cursor.is_punctuation cursor Bar) then Cursor.expect_punctuation cursor Comma;
-          skip_parameters ()
-        end
-      in
-      skip_parameters ()
-  in
-  let body = parse_expression cursor in
-  Habits.report_closure_bars cursor ~opening ~closing ~body
-    ~is_before_else:(Cursor.is_keyword cursor Else);
+  if opening.kind <> Punctuation Or_or then begin
+    let rec skip_parameters () =
+      if Cursor.is_punctuation cursor Bar then Cursor.advance cursor
+      else begin
+        ignore (Parse_pattern.parse_primary cursor);
+        if not (Cursor.is_punctuation cursor Bar) then Cursor.expect_punctuation cursor Comma;
+        skip_parameters ()
+      end
+    in
+    skip_parameters ()
+  end;
+  ignore (parse_expression cursor);
+  Habits.report_closure_bars cursor ~opening;
   Atoms.make_error_expression cursor start
 
 and parse_postfix cursor : Syntax.expression =
@@ -805,11 +792,11 @@ and conditional_follows = function
   | Punctuation (Open _ | Minus | Dot_dot | Dot_dot_equal) -> false
   | kind -> Atoms.begins_expression kind
 
-and parse_conditional cursor start condition question =
-  let then_ = parse_expression cursor in
+and parse_conditional cursor start question =
+  ignore (parse_expression cursor);
   Cursor.expect_punctuation cursor Colon;
-  let else_ = parse_expression cursor in
-  Habits.report_conditional cursor ~condition ~then_ ~else_ ~question;
+  ignore (parse_expression cursor);
+  Habits.report_conditional cursor ~question;
   Atoms.make_error_expression cursor start
 
 and parse_bracket_item cursor =
@@ -936,7 +923,7 @@ and tagged_string_follows_path cursor =
 
 and parse_type_name_habits cursor start (type_name : Syntax.expression) =
   let value = parse_angle_arguments cursor start type_name in
-  if brace_record_follows cursor then parse_brace_record cursor start value else value
+  if brace_record_follows cursor then parse_brace_record cursor start else value
 
 and parse_angle_arguments cursor start (value : Syntax.expression) =
   let follows_closer closer =
@@ -953,7 +940,7 @@ and parse_angle_arguments cursor start (value : Syntax.expression) =
 and parse_macro cursor start (name : Syntax.name) =
   let bang = Cursor.take cursor in
   let opening = Cursor.peek cursor in
-  Habits.report_macro_call cursor ~name ~bang ~opening;
+  Habits.report_macro_call cursor ~name ~bang;
   (match opening.kind with
   | Punctuation (Open Square) -> ignore (parse_collection cursor)
   | _ -> ignore (parse_arguments cursor));
@@ -963,9 +950,7 @@ and parse_keyword_macro cursor (value : Syntax.expression) =
   if macro_follows cursor ~name_stop:(Cursor.compute_previous_stop cursor) then begin
     let bang = Cursor.take cursor in
     let closer = Cursor.lookup_closer cursor (Cursor.index cursor) in
-    Habits.report_keyword_macro cursor ~bang
-      ~closing:(Cursor.lookup_token cursor closer)
-      ~has_arguments:(closer > Cursor.index cursor + 1);
+    Habits.report_keyword_macro cursor ~bang;
     Cursor.skip_to cursor (closer + 1)
   end;
   value
@@ -979,11 +964,10 @@ and brace_record_follows cursor =
   | Lower _, Punctuation Colon -> true
   | _ -> false
 
-and parse_brace_record cursor start (record : Syntax.expression) =
+and parse_brace_record cursor start =
   let opening = Cursor.peek cursor in
   let closer = Cursor.lookup_closer cursor (Cursor.index cursor) in
   Cursor.advance cursor;
-  let first = Cursor.peek cursor in
   let rec skip_arguments () =
     if Cursor.index cursor < closer then begin
       ignore (parse_argument cursor);
@@ -992,20 +976,16 @@ and parse_brace_record cursor start (record : Syntax.expression) =
     end
   in
   skip_arguments ();
-  let last_stop = Cursor.compute_previous_stop cursor in
-  let closing = Cursor.lookup_token cursor closer in
   Cursor.skip_to cursor (closer + 1);
-  Habits.report_brace_record cursor ~name_stop:(Cursor.read_file_span cursor record.id).stop
-    ~opening ~first ~last_stop ~closing;
+  Habits.report_brace_record cursor ~opening;
   Atoms.make_error_expression cursor start
 
 and parse_turbofish cursor start =
-  let colons = Cursor.lookup_token cursor (Cursor.index cursor - 1) in
   let less = Cursor.take cursor in
   ignore (Cursor.parse_separated cursor ~separator:Comma parse_type_expression);
   if not (Cursor.is_punctuation cursor Greater) then Cursor.fail cursor Type_arguments_end;
-  let greater = Cursor.take cursor in
-  Habits.report_turbofish cursor ~colons ~less ~greater;
+  Cursor.advance cursor;
+  Habits.report_turbofish cursor ~less;
   Atoms.make_error_expression cursor start
 
 and parse_string_literal cursor ~start ~modules literal =
@@ -1144,8 +1124,7 @@ and parse_arm cursor : Syntax.arm =
   let body = parse_statement cursor in
   (match Cursor.peek cursor with
   | { kind = Punctuation Comma; _ } as comma ->
-      Habits.match_arm_comma cursor ~comma
-        ~next:(Cursor.lookup_token cursor (Cursor.index cursor + 1));
+      Habits.match_arm_comma cursor ~comma;
       Cursor.advance cursor
   | _ -> ());
   { patterns; guard; body; id = Cursor.allocate_id_from cursor start }
@@ -1181,12 +1160,10 @@ and parse_block cursor : Syntax.block =
 
 and parse_statement_line cursor ~previous : Syntax.statement =
   match (Cursor.peek cursor, previous) with
-  | ( ({ kind = Lower "elif"; _ } as elif_token),
-      Some ({ kind = Expression { kind = If _; _ }; _ } as previous_if) )
+  | ({ kind = Lower "elif"; _ } as elif_token), Some { kind = Expression { kind = If _; _ }; _ }
     when Atoms.begins_expression (Cursor.peek_ahead cursor 1) ->
       let start = Cursor.index cursor in
-      Habits.report_elif cursor ~previous_stop:(Cursor.read_file_span cursor previous_if.id).stop
-        ~elif_token;
+      Habits.report_elif cursor ~elif_token;
       Cursor.advance cursor;
       let condition = parse_expression cursor in
       let then_ = parse_body cursor in
@@ -1227,27 +1204,25 @@ and find_trailing_callee (statement : Syntax.statement) =
   | Expression value | Let { value; _ } | Assignment { value; _ } -> find_rightmost value
   | _ -> None
 
-and list_uses_of_it (tokens : Token.t array) =
-  List.concat_map
+and contains_it (tokens : Token.t array) =
+  Array.exists
     (fun (token : Token.t) ->
       match token.kind with
-      | Lower "it" -> [ token ]
+      | Lower "it" -> true
       | String literal ->
-          List.concat_map
-            (fun (inner : Token.interpolation) -> list_uses_of_it inner.tokens)
-            (Array.to_list (Token.list_interpolations literal))
-      | _ -> [])
-    (Array.to_list tokens)
+          Array.exists
+            (fun (inner : Token.interpolation) -> contains_it inner.tokens)
+            (Token.list_interpolations literal)
+      | _ -> false)
+    tokens
 
 and parse_trailing_lambda cursor (statement : Syntax.statement) =
   let opening = Cursor.peek cursor in
   let closer = Cursor.lookup_closer cursor (Cursor.index cursor) in
   let closing = Cursor.lookup_token cursor closer in
-  match (list_uses_of_it (Cursor.group cursor), find_trailing_callee statement) with
-  | (_ :: _ as uses), Some callee ->
-      Habits.report_trailing_lambda cursor ~callee ~opening ~closing
-        ~next:(Cursor.lookup_token cursor (closer + 1))
-        ~uses;
+  match (contains_it (Cursor.group cursor), find_trailing_callee statement) with
+  | true, Some callee ->
+      Habits.report_trailing_lambda cursor ~callee ~opening;
       ignore (parse_block cursor);
       parse_statement_error_through cursor statement
         (Cursor.make_definition_span cursor closing.span)
@@ -1260,10 +1235,10 @@ and parse_statement cursor : Syntax.statement =
   in
   match Cursor.peek_kind cursor with
   | Keyword Let ->
-      let let_token = Cursor.take cursor in
+      Cursor.advance cursor;
       if Cursor.is_keyword cursor Mut then begin
         let mut_token = Cursor.take cursor in
-        Habits.report_let_mut cursor ~let_token ~mut_token;
+        Habits.report_let_mut cursor ~mut_token;
         make_statement_node (parse_binding cursor ~is_var:true)
       end
       else make_statement_node (parse_binding cursor ~is_var:false)
@@ -1321,7 +1296,7 @@ and parse_statement cursor : Syntax.statement =
           make_statement_node (Assignment { target; operator; value = parse_expression cursor })
       | None, ({ kind = Foreign Colon_equal; _ } as operator) ->
           Cursor.advance cursor;
-          Habits.report_short_declaration cursor ~target ~operator;
+          Habits.report_short_declaration cursor ~operator;
           make_statement_node
             (Assignment { target; operator = Assign; value = parse_expression cursor })
       | None, _ -> make_statement_node (Expression target))
@@ -1343,8 +1318,7 @@ and parse_binding cursor ~is_var =
     if Cursor.is_keyword cursor Else then begin
       (match Cursor.find_previous_token cursor with
       | Some { kind = Punctuation (Close Curly); _ } ->
-          Cursor.report cursor (Cursor.peek cursor).span
-            (Let_else_brace { value = Cursor.read_file_span cursor value.id })
+          Cursor.report cursor (Cursor.peek cursor).span Let_else_brace
       | _ -> ());
       Cursor.advance cursor;
       Some (parse_body cursor)

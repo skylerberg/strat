@@ -14,7 +14,6 @@ exception Malformed of { line : int; problem : Project_catalog.Problem.manifest 
 val parse : string -> t
 val has_project_table : string -> bool
 val add_dependency : string -> Path.package -> string
-val remove_dependency : string -> Path.package -> string
 val is_valid_name : string -> bool
 val parse_name : string -> Path.package option
 val truss_version : string

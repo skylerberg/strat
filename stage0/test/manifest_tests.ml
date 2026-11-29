@@ -190,30 +190,6 @@ let () =
       expect_malformed_at 2 "[package]\nname = \"a\n")
 
 let () =
-  let text =
-    "[package]\n\
-     name = \"a\"\n\n\
-     [dependencies]\n\
-     json = []\n\
-     http = [\n\
-    \  \"NetworkClient\",\n\
-     ]\n\
-     \"truss.toml\" = []\n"
-  in
-  Harness.test "a manifest without a dependency loses that entry's lines and no others" (fun () ->
-      let without = Manifest.remove_dependency text { Path.owner = None; name = "http" } in
-      if without <> "[package]\nname = \"a\"\n\n[dependencies]\njson = []\n\"truss.toml\" = []\n"
-      then Harness.fail "wrote %S" without;
-      let without = Manifest.remove_dependency text { Path.owner = Some "truss"; name = "toml" } in
-      if
-        String.includes ~affix:"toml" without
-        || not (String.includes ~affix:"NetworkClient" without)
-      then Harness.fail "wrote %S" without);
-  Harness.test "a manifest without a dependency it does not list is unchanged" (fun () ->
-      if Manifest.remove_dependency text { Path.owner = None; name = "yaml" } <> text then
-        Harness.fail "changed")
-
-let () =
   Harness.test "a dependency is added after a manifest's other entries, granted nothing" (fun () ->
       let text =
         "[package]\n\

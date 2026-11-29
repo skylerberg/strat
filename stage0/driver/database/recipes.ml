@@ -39,7 +39,6 @@ let replace_entries (database : Tracker.t) ~source (module_ : Path.module_) ~fil
         if names.find module_ name <> before then
           Tracker.mark_readers database (Lookup Entry) module_id name)
       touched entries_found_before;
-    Tracker.mark_readers database (Lookup Entries) module_id "";
     if names.module_exists module_ <> existed then
       Tracker.mark_readers database (Lookup Module) module_id ""
   end;

@@ -45,11 +45,6 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
       List.concat_map (fun (outcome : Obligation.outcome) -> outcome.evaluated_constants) outcomes;
   }
 
-let note_entry (frame : State.frame) term ~name =
-  match term with
-  | Logic.Symbol symbol -> { frame with entry = (symbol, name) :: frame.entry }
-  | _ -> frame
-
 let start_proof ?blocked_holders ?proven_laws (lookups : Lookups.t) (source : State.source) ~current
     =
   Facts.make_empty_frame
@@ -67,14 +62,6 @@ let is_capability_implementation (lookups : Lookups.t) (path : Path.t) =
       | None -> false)
   | _ -> false
 
-let read_requires (frame : State.frame) (requirement : Mir.formula) =
-  let after, term =
-    Validity.read_specification ~holds_when:requirement.holds_when
-      { frame with reading = { frame.reading with requires_being_read = Some requirement.origin } }
-      requirement
-  in
-  ({ after with reading = frame.reading }, term)
-
 let rec run_blocking ?blocked_holders translate =
   try translate ?blocked_holders ()
   with Counters.Blocks_credited_potential blocked_holders ->
@@ -89,12 +76,12 @@ let bind_parameters (empty : State.frame) (parameters : Mir.parameter list) =
         | Self ->
             let self = Encoding.arrive frame "self" ty in
             Validity.assume_valid frame ty self;
-            { (note_entry frame self ~name:None) with self = Some self; self_type = Some ty }
+            { frame with self = Some self; self_type = Some ty }
         | local ->
             let name = Facts.read_parameter_name parameter in
             let term = Encoding.arrive frame ("parameter." ^ name) ty in
             Validity.assume_valid frame ty term;
-            Facts.bind (note_entry frame term ~name:(Some name)) (Core_local local) ty term)
+            Facts.bind frame (Core_local local) ty term)
       empty parameters
   in
   { bound with old_locals = bound.locals; old_self = bound.self }
@@ -136,7 +123,9 @@ let assume_precondition (start : State.frame) (source : State.source) ~(own : St
   let assume_own () =
     List.fold_left
       (fun frame (requirement : Mir.formula) ->
-        let frame, term = read_requires frame requirement in
+        let frame, term =
+          Validity.read_specification ~holds_when:requirement.holds_when frame requirement
+        in
         Facts.assume frame term;
         frame)
       start declared_requires
@@ -235,7 +224,6 @@ type run = {
   signature : Types.signature option;
   is_specification_only : bool;
   available : Types.capability_set;
-  declared_uses : Types.capability_set;
 }
 
 let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Lookups.t)
@@ -305,7 +293,7 @@ let make_run ~substitution ~condition ?ruled_out ?blocked_holders (lookups : Loo
       ~inherits_precondition:
         (Option.is_some (Interface.Impls.find_implemented_method lookups.interface path))
   in
-  { environment; signature; is_specification_only; available; declared_uses = uses }
+  { environment; signature; is_specification_only; available }
 
 let resolve_clause_sets (environment : State.environment) (query : Query.t) (source : State.source)
     ~path (contract : Mir.contract) =
@@ -339,7 +327,7 @@ let resolve_clause_sets (environment : State.environment) (query : Query.t) (sou
 
 let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~substitution ~condition
     (contract : Mir.contract) =
-  let { environment; signature; is_specification_only; available; declared_uses } = run in
+  let { environment; signature; is_specification_only; available } = run in
   let lookups = environment.lookups and parameters = contract.parameters in
   let output = match signature with Some { output = Returns ty; _ } -> Some ty | _ -> None in
   let start =
@@ -348,8 +336,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
         (Facts.make_empty_frame environment query source) with
         substitution;
         is_ghost = is_specification_only;
-        capabilities =
-          { Facts.empty_capabilities with available; declared_uses = Some declared_uses };
+        capabilities = { Facts.empty_capabilities with available };
       }
       parameters
   in

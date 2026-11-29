@@ -1,18 +1,11 @@
-let make ?(severity = Diagnostic.Warning) ?(fixes = []) code location message : Nodes.description =
-  { code = Usage code; severity; location; message; notes = []; fixes }
+let make ?(severity = Diagnostic.Warning) code location message : Nodes.description =
+  { code = Usage code; severity; location; message; notes = [] }
 
 let describe_removal name = function
-  | Usage.Wildcard -> ("Replace it with `_`.", "Write `_`.")
-  | Field_wildcard ->
-      (Printf.sprintf "Match its field with `%s: _`." name, Printf.sprintf "Write `%s: _`." name)
-  | Field_deletion _ ->
-      ("Delete it, since `..` matches its field.", Printf.sprintf "Delete `%s`." name)
-
-let make_removal_edit name (occurrence : Usage.occurrence) =
-  match occurrence.removal with
-  | Wildcard -> Build.replace occurrence.binding [ Text "_" ]
-  | Field_wildcard -> Build.replace occurrence.binding [ Text (name ^ ": _") ]
-  | Field_deletion { field; next } -> Build.delete (Start field) (Start next)
+  | Usage.Wildcard -> "Replace it with `_`."
+  | Field_wildcard -> Printf.sprintf "Match its field with `%s: _`." name
+  | Field_deletion -> "Delete it, since `..` matches its field."
+  | Every_alternative -> "Remove it from every alternative of the pattern."
 
 let show_comparison : Language.Comparison.t -> string * bool = function
   | Equal -> ("==", true)
@@ -50,35 +43,11 @@ let describe : Usage.t -> Nodes.description = function
             (Printf.sprintf
                "`%s` is assigned but never read. Delete it and its assignments, or read it." name);
         ]
-  | Unused_variable { name; binding; alternatives; constant } -> (
-      let occurrences = binding :: alternatives in
-      let instruction, title =
-        match alternatives with
-        | [] -> describe_removal name binding.removal
-        | _ :: _ ->
-            ( "Remove it from every alternative of the pattern.",
-              Printf.sprintf "Remove `%s` from every alternative." name )
-      in
-      let removal =
-        {
-          Description.title = [ Text title ];
-          edits = List.map (make_removal_edit name) occurrences;
-        }
-      in
+  | Unused_variable { name; binding; removal; constant } -> (
       match constant with
       | Some constant ->
           let written = Path.show constant in
-          let qualification =
-            {
-              Description.title = [ Text (Printf.sprintf "Write `%s`." written) ];
-              edits =
-                List.map
-                  (fun (occurrence : Usage.occurrence) ->
-                    Build.replace occurrence.binding [ Text written ])
-                  occurrences;
-            }
-          in
-          make Unused_variable (Build.at binding.binding) ~fixes:[ qualification; removal ]
+          make Unused_variable (Build.at binding)
             [
               Text
                 (Printf.sprintf
@@ -87,17 +56,10 @@ let describe : Usage.t -> Nodes.description = function
                    name written);
             ]
       | None ->
-          make Unused_variable (Build.at binding.binding) ~fixes:[ removal ]
-            [ Text (Printf.sprintf "`%s` is never used. %s" name instruction) ])
-  | Unreachable_code { first; last } ->
+          make Unused_variable (Build.at binding)
+            [ Text (Printf.sprintf "`%s` is never used. %s" name (describe_removal name removal)) ])
+  | Unreachable_code { first } ->
       make Unreachable_code (Build.at first)
-        ~fixes:
-          [
-            {
-              title = [ Text "Delete the unreachable code." ];
-              edits = [ Build.remove_lines { covering = [ first; last ] } ];
-            };
-          ]
         [ Text "This code is unreachable: the statement before it diverges." ]
   | Self_comparison { comparison; operand; operator; is_float } -> (
       let shown, is_always_true = show_comparison operator in
@@ -113,30 +75,15 @@ let describe : Usage.t -> Nodes.description = function
       match operator with
       | (Equal | Not_equal) when is_float ->
           let test = [ Build.quote operand; Text ".is_nan()" ] in
-          let replacement = if operator = Equal then Description.Text "!" :: test else test in
           make Self_comparison (Build.at comparison) ~severity:Error
-            ~fixes:
-              [
-                {
-                  title = (Description.Text "Write `" :: replacement) @ [ Text "`." ];
-                  edits = [ Build.replace comparison replacement ];
-                };
-              ]
             (outcome
             @ Description.Text
                 " `==` treats every NaN as equal to itself, so a test for NaN calls `" :: test
             @ [ Text "`." ])
       | _ -> make Self_comparison (Build.at comparison) ~severity:Error outcome)
-  | Unused_capability { definition; entry; siblings } ->
+  | Unused_capability { definition; entry } ->
       let capability = [ Description.Text "`"; Build.quote_over entry; Text "`" ] in
       make Unused_capability (Build.over entry)
-        ~fixes:
-          [
-            {
-              title = Description.Text "Remove " :: capability;
-              edits = [ Build.remove_entry entry siblings ];
-            };
-          ]
         (match definition with
         | Test { name; _ } ->
             (Description.Text (Printf.sprintf "Nothing in the test %S uses " name) :: capability)
@@ -145,31 +92,20 @@ let describe : Usage.t -> Nodes.description = function
             let shown = Path.show definition in
             (Description.Text (Printf.sprintf "Nothing in `%s` uses " shown) :: capability)
             @ [ Text (Printf.sprintf ", so no caller of `%s` needs it. Remove it." shown) ])
-  | Unmodified_part { entry; function_; parameter; part; change } ->
+  | Unmodified_part { entry; function_; parameter; part; is_parameter_changed } ->
       let shown = Types.show_modified_part ~root:parameter part in
       let function_name = Build.show_callee function_ in
       make Unmodified_part (Build.at entry)
-        ~fixes:
-          (match change with
-          | Named_part_changed siblings ->
-              [
-                {
-                  title = [ Text (Printf.sprintf "Remove `%s` from the `modifies` clause." shown) ];
-                  edits = [ Build.remove_entry { covering = [ entry ] } siblings ];
-                };
-              ]
-          | Unnamed_part_changed | Parameter_unchanged -> [])
         [
           Text
-            (match change with
-            | Named_part_changed _ | Unnamed_part_changed ->
-                Printf.sprintf
-                  "`%s` never changes `%s`, so the proofs of its callers do not learn that `%s` \
-                   keeps its value. Remove it from `modifies`."
-                  function_name shown shown
-            | Parameter_unchanged ->
-                Printf.sprintf
-                  "`%s` changes no part of `%s` that its `modifies` clause names, nor any other: \
-                   `%s` need not be `mut`."
-                  function_name parameter parameter);
+            (if is_parameter_changed then
+               Printf.sprintf
+                 "`%s` never changes `%s`, so the proofs of its callers do not learn that `%s` \
+                  keeps its value. Remove it from `modifies`."
+                 function_name shown shown
+             else
+               Printf.sprintf
+                 "`%s` changes no part of `%s` that its `modifies` clause names, nor any other: \
+                  `%s` need not be `mut`."
+                 function_name parameter parameter);
         ]

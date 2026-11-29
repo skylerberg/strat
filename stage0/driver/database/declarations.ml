@@ -156,11 +156,6 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
         let id = Ids.of_module module_ in
         note Entry id name;
         Option.map decode_entry (Store.find_entry store (locate module_.package) ~module_:id ~name));
-    list_entries =
-      (fun module_ ->
-        note Entries (Ids.of_module module_) "";
-        List.map decode_entry
-          (Store.list_module_entries store (locate module_.package) ~module_:(Ids.of_module module_)));
     list_imports =
       (fun key ->
         look_up Imports key (fun schema id ->
@@ -308,7 +303,7 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
     | [| Integer id; Integer module_ |] -> [ (Kind.Source, id, ""); (Files, module_, "") ]
     | _ -> fail "file")
   @ list_differing "entry" [ "module"; "name" ] (function
-    | [| Integer module_; Text name |] -> [ (Kind.Entry, module_, name); (Entries, module_, "") ]
+    | [| Integer module_; Text name |] -> [ (Kind.Entry, module_, name) ]
     | _ -> fail "entry")
   @ list_differing "definition"
       [ "id"; "package"; "module"; "kind"; "owner"; "member"; "container"; "file" ] (function

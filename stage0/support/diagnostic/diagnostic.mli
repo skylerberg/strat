@@ -295,7 +295,6 @@ module Code : sig
 end
 
 type 'span edit = { span : 'span; replacement : string }
-type 'span fix = private { title : string; edits : 'span edit list }
 type severity = Error | Warning
 
 type 'span diagnostic = private {
@@ -304,24 +303,18 @@ type 'span diagnostic = private {
   message : string;
   span : 'span;
   notes : ('span * string) list;
-  fixes : 'span fix list;
 }
 
 type t = Source.span diagnostic
 
 val is_error : _ diagnostic -> bool
 val replace : 'span -> string -> 'span edit
-val insert : 'span -> string -> 'span edit
-val delete : 'span -> 'span edit
-val find_closest : string -> string list -> string option
 val show_count : int -> string -> string -> string
 
 type reported
 
 val reported_elsewhere : reported
-val map_spans : ('a -> 'b) -> 'a diagnostic -> 'b diagnostic
 val apply_edits : string -> Source.span edit list -> string
-val list_machine_applicable : t list -> t list
 val paint_severity : is_colored:bool -> severity -> string -> string
 val render : is_colored:bool -> Source.t -> t -> string
 val to_json_object : Source.t -> t -> string
@@ -332,11 +325,8 @@ module For_rendering : sig
   val make :
     ?severity:severity ->
     ?notes:('span * string) list ->
-    ?fixes:'span fix list ->
     code:Code.t ->
     'span ->
     string ->
     'span diagnostic
-
-  val fix : string -> 'span edit list -> 'span fix
 end

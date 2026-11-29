@@ -30,12 +30,7 @@ let check_resource state (resource : Syntax.resource) =
                     (Path.make_capability_method capability method_.text)) ->
             State.report state
               (No_method
-                 {
-                   at = Written method_.id;
-                   owner = Path_owner capability;
-                   name = method_.text;
-                   candidates = [];
-                 })
+                 { at = Written method_.id; owner = Path_owner capability; name = method_.text })
         | _ -> ())
     | Some (Unknown _) -> ()
     | _ ->
@@ -73,15 +68,7 @@ let check_cost_operand state (cost : Syntax.cost) (operand : Interface.Elaborato
   in
   (match cost.resource with
   | Metric bounded when bounded = operand.metric -> ()
-  | Metric bounded ->
-      State.report state
-        (Cost_of_other_metric
-           {
-             at;
-             operand = described;
-             cost_function_name = Written operand.cost_function.id;
-             bounded;
-           })
+  | Metric bounded -> State.report state (Cost_of_other_metric { at; operand = described; bounded })
   | Calls _ -> State.report state (Cost_of_calls { at; operand = described }));
   match cost.bound with
   | Exactly _ -> State.report state (Upper_bound_in_exact_bound { at; operand = described })
@@ -103,13 +90,7 @@ let check_time_terminates state (clause : Syntax.clause) ~uses =
            || Interface.Impls.decide_condition state.State.lookups.interface
                 ~list_bounds:(State.lookup_bounds state) unless
               = Some []) ->
-      State.report state
-        (Unbounded_time
-           {
-             clause = Written clause.id;
-             condition = unless;
-             has_condition = Option.is_some clause.condition;
-           })
+      State.report state (Unbounded_time { clause = Written clause.id; condition = unless })
   | _ -> ()
 
 let check_under_condition state ~id (written : Syntax.condition option) check =

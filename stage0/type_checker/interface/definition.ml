@@ -35,7 +35,7 @@ type field_path_error =
   | No_fields of { type_ : Types.ty; prefix : string list }
   | Variant_fields of { type_ : Types.ty; prefix : string list }
   | Hidden_fields of Types.ty
-  | Unknown_field of { type_ : Types.ty; field : string; candidates : string list }
+  | Unknown_field of { type_ : Types.ty; field : string }
 
 let find_field_path_type lookups ~package (parameter_type : Types.ty) field_path =
   let rec walk (ty : Types.ty) prefix = function
@@ -58,17 +58,7 @@ let find_field_path_type lookups ~package (parameter_type : Types.ty) field_path
                       fields_of_type
                   with
                   | Some written -> walk written.field_type (prefix @ [ field ]) fields
-                  | None ->
-                      Error
-                        (Unknown_field
-                           {
-                             type_ = ty;
-                             field;
-                             candidates =
-                               List.map
-                                 (fun (written : Types.field) -> written.field_name)
-                                 fields_of_type;
-                           }))
+                  | None -> Error (Unknown_field { type_ = ty; field }))
             | Some { shape = Sum _; _ } -> Error (Variant_fields { type_ = ty; prefix })
             | Some { shape = Todo_type | Builtin_type _; _ } | None ->
                 Error (No_fields { type_ = ty; prefix }))

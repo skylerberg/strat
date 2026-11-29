@@ -32,8 +32,7 @@ let collect_bindings (definition : Syntax.definition) =
       | [] -> ()
       | (field : Syntax.pattern_field) :: following ->
           (match (field.kind, following) with
-          | Field { kind = Binding name; _ }, next :: _ when has_rest ->
-              bind ~site name (Field_deletion { field = Written field.id; next = Written next.id })
+          | Field { kind = Binding name; _ }, _ :: _ when has_rest -> bind ~site name Field_deletion
           | Field { kind = Binding name; _ }, _ when has_rest || has_several_fields ->
               bind ~site name Field_wildcard
           | (Named_field (_, inner) | Field inner), _ -> visit_pattern ~site inner
@@ -81,7 +80,10 @@ let collect_bindings (definition : Syntax.definition) =
 let find_shadowed_constant context (occurrences : binding list) =
   let may_be_constant (occurrence : binding) =
     occurrence.site.is_refutable_position
-    && match occurrence.removal with Wildcard -> true | Field_wildcard | Field_deletion _ -> false
+    &&
+    match occurrence.removal with
+    | Wildcard -> true
+    | Field_wildcard | Field_deletion | Every_alternative -> false
   in
   match occurrences with
   | first :: _ when List.for_all may_be_constant occurrences ->
@@ -136,15 +138,15 @@ let check_unused context (definition : Syntax.definition) =
           report context (Unread_variable { binding = Written name.id; name = name.text })
         else
           let alternatives = List.rev (Hashtbl.find_all later_alternatives name.id) in
-          let occurrence (binding : binding) : Catalog.Usage.occurrence =
-            { binding = Written binding.name.id; removal = binding.removal }
+          let removal : Catalog.Usage.removal =
+            if alternatives <> [] then Every_alternative else binding.removal
           in
           report context
             (Unused_variable
                {
                  name = name.text;
-                 binding = occurrence binding;
-                 alternatives = List.map occurrence alternatives;
+                 binding = Written name.id;
+                 removal;
                  constant = find_shadowed_constant context (binding :: alternatives);
                }))
     bindings
@@ -152,10 +154,8 @@ let check_unused context (definition : Syntax.definition) =
 let check_block context (written : Syntax.block) =
   let rec check_statements = function
     | first :: (next :: _ as rest) ->
-        if Infer.statement_diverges context.tables first then begin
-          let last = List.nth rest (List.length rest - 1) in
-          report context (Unreachable_code { first = Written next.id; last = Written last.id })
-        end
+        if Infer.statement_diverges context.tables first then
+          report context (Unreachable_code { first = Written next.id })
         else check_statements rest
     | _ -> ()
   in

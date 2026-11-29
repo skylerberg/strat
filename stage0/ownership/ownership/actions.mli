@@ -18,7 +18,7 @@ type dropped_owner = { owner : Place.root; origin : Core.origin }
 type action =
   | Read of Place.t
   | Move of { place : Place.t; type_ : Types.ty; is_returned : bool; is_captured : bool }
-  | Move_out_of_lent of Types.ty
+  | Move_out_of_lent
   | Mutate of { place : Place.t; modified : Place.t list }
   | Assign of Place.t
   | Bind of Core.local list
@@ -27,7 +27,7 @@ type action =
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list
   | Drop of dropped_owner list
-  | Bind_lent_part of { scrutinee : Core.origin; lent_part_type : Types.ty }
+  | Bind_lent_part
   | Pass_owned_function of view list
   | Start_loan of { loan : int; loans : loan list }
   | End_loans of int list

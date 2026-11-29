@@ -18,7 +18,7 @@ type dropped_owner = { owner : Place.root; origin : Core.origin }
 type action =
   | Read of Place.t
   | Move of { place : Place.t; type_ : Types.ty; is_returned : bool; is_captured : bool }
-  | Move_out_of_lent of Types.ty
+  | Move_out_of_lent
   | Mutate of { place : Place.t; modified : Place.t list }
   | Assign of Place.t
   | Bind of Core.local list
@@ -27,7 +27,7 @@ type action =
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list
   | Drop of dropped_owner list
-  | Bind_lent_part of { scrutinee : Core.origin; lent_part_type : Types.ty }
+  | Bind_lent_part
   | Pass_owned_function of view list
   | Start_loan of { loan : int; loans : loan list }
   | End_loans of int list
@@ -66,12 +66,7 @@ type reach = Place_of of view | Views of view list
 
 let list_reach_views = function Place_of view -> [ view ] | Views views -> views
 
-type lent_part_binding = {
-  binding : Mir.local;
-  part : Mir.local;
-  origin : Core.origin;
-  scrutinee : Core.origin;
-}
+type lent_part_binding = { binding : Mir.local; part : Mir.local; origin : Core.origin }
 
 type builder = {
   context : Context.context;
@@ -324,7 +319,7 @@ let evaluate builder ~is_returned (use : Moves.use) =
             origin
       | None ->
           if Option.is_some (find_untracked_lent_part builder place) then
-            emit builder (Move_out_of_lent type_) origin)
+            emit builder Move_out_of_lent origin)
   | Some (Use { place; origin; _ } | Take { place; origin; _ }) -> read place origin
   | Some (Borrow { place; mode = Read | Own; origin; _ }) -> (
       match place.root with Local local when is_alias builder local -> () | _ -> read place origin)
@@ -528,7 +523,7 @@ let emit_bound_value builder (local : Mir.local) (core : Core.local) (value : Mi
   let holds_views = Context.is_view builder.context type_ in
   let views =
     match value with
-    | Operand (Borrow { place; type_ = part_type; origin = scrutinee; _ } as borrowed) ->
+    | Operand (Borrow { place; type_ = part_type; _ } as borrowed) ->
         let is_loop_part = is_loop_part builder place in
         (match find_untracked_lent_part builder place with
         | Some part
@@ -536,7 +531,7 @@ let emit_bound_value builder (local : Mir.local) (core : Core.local) (value : Mi
                && ((not (Context.is_plain builder.context part_type))
                   || Context.is_view builder.context part_type) ->
             builder.lent_part_bindings <-
-              { binding = local; part; origin; scrutinee } :: builder.lent_part_bindings
+              { binding = local; part; origin } :: builder.lent_part_bindings
         | _ -> ());
         if
           holds_views || is_temporary builder place || is_loop_part
@@ -651,13 +646,7 @@ let emit_statement builder (statement : Mir.Graph.statement) =
           List.iter
             (fun (bound : lent_part_binding) ->
               if List.mem bound.part locals && not (List.mem bound.binding locals) then
-                emit builder
-                  (Bind_lent_part
-                     {
-                       scrutinee = bound.scrutinee;
-                       lent_part_type = (lookup_local_info builder bound.part).type_;
-                     })
-                  bound.origin)
+                emit builder Bind_lent_part bound.origin)
             builder.lent_part_bindings;
           let dropped =
             List.filter_map

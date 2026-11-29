@@ -156,7 +156,6 @@ type lookup =
   | Dependencies
   | Module
   | Entry
-  | Entries
   | Imports
   | Declaration
   | Tree
@@ -181,7 +180,6 @@ let lookups =
     Dependencies;
     Module;
     Entry;
-    Entries;
     Imports;
     Declaration;
     Tree;
@@ -301,7 +299,6 @@ let show_lookup = function
   | Dependencies -> "dependencies"
   | Module -> "module"
   | Entry -> "namespace entry"
-  | Entries -> "namespace entries of its module"
   | Imports -> "imports"
   | Declaration -> "declaration"
   | Tree -> "source tree"

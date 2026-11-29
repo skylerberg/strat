@@ -1,14 +1,9 @@
-let make_deletion cursor ~start ~stop ~line_break : Syntax_catalog.Lexing.fix =
-  { action = Delete_comment; edits = [ Source_text.remove_trivia cursor ~start ~stop ~line_break ] }
-
 let lex_line_comment (cursor : Cursor.t) =
   let start = cursor.position in
   let stop = Cursor.compute_end_of_line cursor start in
-  let deletion = make_deletion cursor ~start ~stop ~line_break:false in
   cursor.position <- stop;
   cursor.line_is_blank <- false;
-  Cursor.report cursor ~fixes:[ deletion ] (Source.make_span start stop)
-    (Comment { is_closed = true })
+  Cursor.report cursor (Source.make_span start stop) (Comment { is_closed = true })
 
 let lex_block_comment (cursor : Cursor.t) =
   let start = cursor.position in
@@ -27,11 +22,6 @@ let lex_block_comment (cursor : Cursor.t) =
     end
   in
   let stop, closed = loop 1 (start + 2) in
-  let fixes =
-    if closed then
-      [ make_deletion cursor ~start ~stop ~line_break:(Option.is_some !first_line_break) ]
-    else []
-  in
   cursor.position <- stop;
   if not closed then cursor.unterminated_at_end <- true;
   cursor.line_is_blank <- false;
@@ -39,7 +29,7 @@ let lex_block_comment (cursor : Cursor.t) =
   | Some line_break when cursor.first_line_break = None ->
       cursor.first_line_break <- Some line_break
   | _ -> ());
-  Cursor.report cursor ~fixes (Source.make_span start stop) (Comment { is_closed = closed })
+  Cursor.report cursor (Source.make_span start stop) (Comment { is_closed = closed })
 
 let record_semicolon (cursor : Cursor.t) =
   cursor.semicolons <- cursor.position :: cursor.semicolons;
@@ -54,17 +44,7 @@ let report_semicolons (cursor : Cursor.t) ~line_break =
       if line_break && cursor.first_line_break = None then
         cursor.first_line_break <- Some (Source.make_span first (first + 1));
       List.iter
-        (fun start ->
-          Cursor.report cursor
-            ~fixes:
-              [
-                {
-                  action = (if line_break then Replace_semicolon else Remove_semicolon);
-                  edits = [ Source_text.remove_trivia cursor ~start ~stop:(start + 1) ~line_break ];
-                };
-              ]
-            (Source.make_span start (start + 1))
-            Semicolon)
+        (fun start -> Cursor.report cursor (Source.make_span start (start + 1)) Semicolon)
         semicolons
 
 let lex_attribute (cursor : Cursor.t) =

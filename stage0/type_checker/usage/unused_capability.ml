@@ -1,7 +1,6 @@
 type written_entry = {
   capability : Syntax.capability_reference;
   entry : Source.origin Catalog.range;
-  siblings : Source.origin Catalog.siblings;
 }
 
 let cover_use (use : Syntax.capability_use) : Source.origin Catalog.range =
@@ -19,44 +18,17 @@ let list_signature_entries (signature : Syntax.signature) =
     (fun (clause : Syntax.clause) ->
       match clause.kind with
       | Uses uses ->
-          let entries = List.map cover_use uses in
-          List.mapi
-            (fun index (use : Syntax.capability_use) ->
-              {
-                capability = use.capability;
-                entry = List.nth entries index;
-                siblings =
-                  (match uses with
-                  | [ _ ] ->
-                      Alone
-                        {
-                          clause = Written clause.id;
-                          is_only_clause = signature.clauses = [ clause ];
-                        }
-                  | _ -> Catalog.read_entry_siblings entries index);
-              })
+          List.map
+            (fun (use : Syntax.capability_use) ->
+              { capability = use.capability; entry = cover_use use })
             uses
       | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> [])
     signature.clauses
 
-let list_test_entries (name : Syntax.string_literal)
-    (capabilities : Syntax.capability_reference list) =
-  let entries =
-    List.map
-      (fun (capability : Syntax.capability_reference) : Source.origin Catalog.range ->
-        { covering = [ Written capability.id ] })
-      capabilities
-  in
-  List.mapi
-    (fun index capability ->
-      {
-        capability;
-        entry = List.nth entries index;
-        siblings =
-          (match capabilities with
-          | [ _ ] -> Previous { covering = [ Written name.id ] }
-          | _ -> Catalog.read_entry_siblings entries index);
-      })
+let list_test_entries (capabilities : Syntax.capability_reference list) =
+  List.map
+    (fun (capability : Syntax.capability_reference) ->
+      { capability; entry = { covering = [ Written capability.id ] } })
     capabilities
 
 let is_checked (interface : Interface.Lookups.t) (key : Resolve.Names.key) =
@@ -69,7 +41,7 @@ let find (interface : Interface.Lookups.t) ~elaboration (key : Resolve.Names.key
   let entries =
     match definition.kind with
     | Function { signature; _ } -> list_signature_entries signature
-    | Test { name; uses; _ } -> list_test_entries name uses
+    | Test { uses; _ } -> list_test_entries uses
     | _ -> []
   in
   match entries with
@@ -93,9 +65,6 @@ let find (interface : Interface.Lookups.t) ~elaboration (key : Resolve.Names.key
           in
           if is_broken || List.exists (fun base -> List.mem base used) declared then None
           else
-            Some
-              (Catalog.Usage
-                 (Unused_capability
-                    { definition = key.path; entry = entry.entry; siblings = entry.siblings })))
+            Some (Catalog.Usage (Unused_capability { definition = key.path; entry = entry.entry })))
         entries
   | _ -> []

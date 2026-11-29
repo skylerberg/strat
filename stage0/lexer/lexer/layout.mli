@@ -4,7 +4,6 @@ type input =
       span : Source.span;
       first_line_break : Source.span option;
       blank_line : bool;
-      unterminated_string : bool;
     }
   | End of {
       position : int;

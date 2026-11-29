@@ -7,9 +7,6 @@ let touches_word_before (cursor : Cursor.t) index =
       | _ -> false)
   | _ -> false
 
-let quote_joins_before cursor index =
-  touches_word_before cursor index || (index > 0 && Cursor.is_at cursor (index - 1) '"')
-
 let is_name_character cursor position =
   (not (Cursor.is_at_end cursor position))
   &&
@@ -74,13 +71,6 @@ let lex_character_literal (cursor : Cursor.t) ~tag ~literal_start ~stop =
   in
   let replacement = tag ^ "\"" ^ as_ordinary ^ "\"" in
   Cursor.report cursor
-    ~fixes:
-      [
-        {
-          action = Write replacement;
-          edits = [ { replaced = Source.make_span literal_start stop; code = Spelled replacement } ];
-        };
-      ]
     (Source.make_span literal_start stop)
     (Character_literal { is_byte = tag = "UInt8"; replacement });
   cursor.position <- stop;
@@ -92,41 +82,6 @@ let lex_character_literal (cursor : Cursor.t) ~tag ~literal_start ~stop =
       rest = [||];
     }
 
-let format_field_edits cursor ~start ~stop =
-  let is_plain current =
-    Cursor.is_ascii_name_byte current || Cursor.is_space current
-    || List.mem current [ '.'; ','; '('; ')'; '['; ']'; '+'; '-'; '*'; '/' ]
-  in
-  let rec find_field_end position =
-    if position >= stop then None
-    else if Cursor.is_at cursor position '}' then Some position
-    else if is_plain (Cursor.lookup_char cursor position) then find_field_end (position + 1)
-    else None
-  in
-  let rec find_edits position reversed_edits =
-    if position >= stop then Some (List.rev reversed_edits)
-    else
-      let current = Cursor.lookup_char cursor position in
-      match current with
-      | '\\' -> find_edits (position + 2) reversed_edits
-      | ('{' | '}') when Cursor.is_at cursor (position + 1) current ->
-          find_edits (position + 2)
-            ({
-               Syntax_catalog.Lexing.replaced = Source.make_span position (position + 2);
-               code = Single_brace { is_opening = current = '{' };
-             }
-            :: reversed_edits)
-      | '{' -> (
-          match find_field_end (position + 1) with
-          | Some close when Cursor.skip_spaces cursor (position + 1) < close ->
-              find_edits (close + 1)
-                ({ Syntax_catalog.Lexing.replaced = Source.make_zero_width position; code = Dollar }
-                :: reversed_edits)
-          | _ -> None)
-      | _ -> find_edits (position + 1) reversed_edits
-  in
-  find_edits start []
-
 type prefix_kind = Format | Raw_text | Bytes
 
 let classify_prefix = function "f" | "$" -> Format | "r" | "@" -> Raw_text | _ -> Bytes
@@ -134,11 +89,7 @@ let classify_prefix = function "f" | "$" -> Format | "r" | "@" -> Raw_text | _ -
 let lex_prefixed_string (cursor : Cursor.t) ~scan ~prefix ~start ~nesting =
   let quote_start = cursor.position in
   let quotes = Cursor.run_length cursor quote_start '"' in
-  let empty = quotes = 2 in
   let kind_of_prefix = classify_prefix prefix in
-  let remove_prefix : Syntax_catalog.Lexing.edit =
-    { replaced = Source.make_span start quote_start; code = Removed }
-  in
   let kind, ending =
     if kind_of_prefix = Raw_text && quotes = 1 then begin
       cursor.position <- quote_start + 1;
@@ -148,64 +99,13 @@ let lex_prefixed_string (cursor : Cursor.t) ~scan ~prefix ~start ~nesting =
     end
     else Strings.scan_string cursor ~scan ~tag:None ~nesting
   in
-  let delimiter = if empty then 1 else quotes in
-  let text_start = quote_start + delimiter and text_stop = cursor.position - delimiter in
-  let closed =
-    ending = Closed && text_stop >= text_start
-    && Cursor.run_length cursor text_stop '"' >= delimiter
-  in
-  let has_interpolations =
-    match kind with String { rest; _ } -> Array.length rest > 0 | _ -> false
-  in
-  let closes_on_doubled_quote = Cursor.is_at cursor (text_stop - 1) '"' in
-  let contains character =
-    let rec search position =
-      position < text_stop && (Cursor.is_at cursor position character || search (position + 1))
-    in
-    search text_start
-  in
-  let remove_prefix_fix : Syntax_catalog.Lexing.fix =
-    { action = Remove_prefix; edits = [ remove_prefix ] }
-  in
-  let (problem : Syntax_catalog.Lexing.string_prefix), (fixes : Syntax_catalog.Lexing.fix list) =
+  let problem : Syntax_catalog.Lexing.string_prefix =
     match kind_of_prefix with
-    | Format ->
-        ( Format_prefix prefix,
-          if (not closed) || has_interpolations then []
-          else if empty then [ remove_prefix_fix ]
-          else if quotes >= 3 && contains '\\' then []
-          else
-            match format_field_edits cursor ~start:text_start ~stop:text_stop with
-            | Some edits ->
-                [
-                  {
-                    action = (if quotes = 1 then Write_ordinary_string else Write_raw_string);
-                    edits = remove_prefix :: edits;
-                  };
-                ]
-            | None -> [] )
-    | Raw_text ->
-        ( Raw_prefix prefix,
-          if (not closed) || has_interpolations then []
-          else if empty || quotes >= 3 then [ remove_prefix_fix ]
-          else if Cursor.is_at cursor (text_stop - 1) '\\' || closes_on_doubled_quote then []
-          else
-            [
-              {
-                action = Write_raw_string;
-                edits =
-                  [
-                    { replaced = Source.make_span start text_start; code = Quote_marks 3 };
-                    { replaced = Source.make_span text_stop (text_stop + 1); code = Quote_marks 3 };
-                  ];
-              };
-            ] )
-    | Bytes -> (Byte_prefix, [])
+    | Format -> Format_prefix prefix
+    | Raw_text -> Raw_prefix prefix
+    | Bytes -> Byte_prefix
   in
-  Cursor.report cursor
-    ~fixes:(if quote_joins_before cursor start then [] else fixes)
-    (Source.make_span start quote_start)
-    (String_prefix problem);
+  Cursor.report cursor (Source.make_span start quote_start) (String_prefix problem);
   (kind, ending)
 
 let read_hash_raw_text (cursor : Cursor.t) ~text_start ~text_stop =
@@ -233,7 +133,6 @@ let hash_raw_string cursor ~start =
     match close text_start with
     | None -> None
     | Some text_stop ->
-        let written = String.sub cursor.text text_start (text_stop - text_start) in
         let rec measure_longest_run position longest =
           if position >= text_stop then longest
           else
@@ -241,28 +140,8 @@ let hash_raw_string cursor ~start =
             measure_longest_run (position + max run 1) (max longest run)
         in
         let quotes = max 3 (measure_longest_run text_start 0 + 1) in
-        let interpolates = String.includes ~affix:"${" written in
         let stop = text_stop + 1 + hashes in
-        Cursor.report cursor
-          ~fixes:
-            (if
-               interpolates || quote_joins_before cursor start
-               || String.starts_with ~prefix:"\"" written
-               || String.ends_with ~suffix:"\"" written
-             then []
-             else
-               [
-                 {
-                   action = Write_raw_string;
-                   edits =
-                     [
-                       { replaced = Source.make_span start text_start; code = Quote_marks quotes };
-                       { replaced = Source.make_span text_stop stop; code = Quote_marks quotes };
-                     ];
-                 };
-               ])
-          (Source.make_span start text_start)
-          Raw_hash_string;
+        Cursor.report cursor (Source.make_span start text_start) Raw_hash_string;
         let value = read_hash_raw_text cursor ~text_start ~text_stop in
         cursor.position <- stop;
         Some
@@ -286,42 +165,8 @@ let find_closing_delimiter cursor ~start ~delimiter =
 let lex_quoted_string (cursor : Cursor.t) ~scan ~nesting ~delimiter =
   let start = cursor.position in
   let kind, ending = Strings.scan_ordinary cursor ~closing:delimiter ~scan ~tag:None ~nesting in
-  let stop = cursor.position in
-  let is_inside_interpolation position =
-    match kind with
-    | String { rest; _ } ->
-        Array.exists
-          (fun ((inner : Token.interpolation), _) ->
-            inner.span.start <= position && position < inner.span.stop)
-          rest
-    | _ -> false
-  in
-  let rec quote_edits position reversed_edits =
-    if position >= stop - 1 then List.rev reversed_edits
-    else if Cursor.is_at cursor position '\\' then quote_edits (position + 2) reversed_edits
-    else if Cursor.is_at cursor position '"' && not (is_inside_interpolation position) then
-      quote_edits (position + 1)
-        ({ Syntax_catalog.Lexing.replaced = Source.make_zero_width position; code = Backslash }
-        :: reversed_edits)
-    else quote_edits (position + 1) reversed_edits
-  in
   let template = delimiter = '`' in
   Cursor.report cursor
-    ~fixes:
-      (if ending = Closed && not (quote_joins_before cursor start) then
-         [
-           {
-             action = Write_between_quotes;
-             edits =
-               {
-                 Syntax_catalog.Lexing.replaced = Source.make_span start (start + 1);
-                 code = Quote_marks 1;
-               }
-               :: quote_edits (start + 1) []
-               @ [ { replaced = Source.make_span (stop - 1) stop; code = Quote_marks 1 } ];
-           };
-         ]
-       else [])
     (Source.make_span start (start + 1))
     (if template then Template_literal else Quoted_string);
   (kind, ending)
@@ -338,28 +183,7 @@ let lex_curly_quoted_string (cursor : Cursor.t) ~opening_length ~closing =
       let value = String.sub rest_of_line 0 value_length in
       let text_stop = text_start + value_length in
       let stop = text_stop + String.length closing in
-      let reads_differently =
-        String.exists
-          (fun character -> character = '\\' || character = '$' || character = '"')
-          value
-        || quote_joins_before cursor start
-      in
-      Cursor.report cursor
-        ~fixes:
-          (if reads_differently then []
-           else
-             [
-               {
-                 action = Write_between_quotes;
-                 edits =
-                   [
-                     { replaced = Source.make_span start text_start; code = Quote_marks 1 };
-                     { replaced = Source.make_span text_stop stop; code = Quote_marks 1 };
-                   ];
-               };
-             ])
-        (Source.make_span start text_start)
-        Curly_quote;
+      Cursor.report cursor (Source.make_span start text_start) Curly_quote;
       cursor.position <- stop;
       Some
         (Token.String

@@ -17,17 +17,15 @@ let () =
          length)) (call time visit)))) (cost allocations (<= 1)) (cost (calls visit) (== 2)) (cost \
          (calls FileRead.read) (== 3)) (cost (calls FileRead) (== 4)) (block))");
   Harness.test "parsing continues after a misspelled cost word" (fun () ->
-      Parse_support.expect_error "fn f() cost tme O(1) {}" ~code:Cost_word ~at:"tme"
-        ~fixed:("tme", "time");
+      Parse_support.expect_error "fn f() cost tme O(1) {}" ~code:Cost_word ~at:"tme";
       let _, diagnostics = Parse_support.parse "fn f() cost tme fnite {}" in
       if Support.list_codes diagnostics <> [ "parser.cost_word"; "parser.cost_word" ] then
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
   Harness.test "a trait's body on the next line" (fun () ->
       Parse_support.expect_definition Fixtures.Parser_rules.trait_with_its_body_on_the_next_line
         "(trait T (type K))");
-  Harness.test "a misspelled cost word has a fix" (fun () ->
-      Parse_support.expect_error "fn f() cost allocation == 0 {}" ~code:Cost_word ~at:"allocation"
-        ~fixed:("allocation", "allocations"));
+  Harness.test "a misspelled cost word is reported" (fun () ->
+      Parse_support.expect_error "fn f() cost allocation == 0 {}" ~code:Cost_word ~at:"allocation");
   Harness.test "cost potential belongs to a type" (fun () ->
       Parse_support.expect_error "fn f() cost potential x {}" ~code:Misplaced_potential
         ~at:"potential");
@@ -46,9 +44,8 @@ let () =
         ~code:Function_type_names ~at:"fn(mut A) modifies a.b";
       Parse_support.expect_error "fn f(visit: (fn(a: mut A) modifies a.b modifies a.c)) {}"
         ~code:Repeated_clause ~at:"modifies a.c");
-  Harness.test "a missing body gets { todo }" (fun () ->
-      Parse_support.expect_error "fn f() -> Int64\nfn g() {}" ~code:Missing_body ~at:"\nfn g"
-        ~fixed:("Int64", "Int64 { todo }"));
+  Harness.test "a missing body is reported" (fun () ->
+      Parse_support.expect_error "fn f() -> Int64\nfn g() {}" ~code:Missing_body ~at:"\nfn g");
   Harness.test "self only in a method" (fun () ->
       Parse_support.expect_error "fn f(self) {}" ~code:Misplaced_self ~at:"self");
   Harness.test "self only first" (fun () ->
@@ -107,7 +104,7 @@ let () =
         ~code:Misplaced_self ~at:"self");
   Harness.test "an impl's methods need bodies" (fun () ->
       Parse_support.expect_error Fixtures.Parser_rules.impl_method_without_a_body ~code:Missing_body
-        ~at:"\n}" ~fixed:("Instant", "Instant { todo }"));
+        ~at:"\n}");
   Harness.test "constants" (fun () ->
       Parse_support.expect_definition "public let UInt8.maximum: UInt8 = 255"
         "(public (let UInt8.maximum : UInt8 255))";
@@ -126,8 +123,7 @@ let () =
   Harness.test "a test's name is a plain string" (fun () ->
       Parse_support.expect_error "test \"a${b}\" {}" ~code:Interpolation_not_allowed ~at:"\"a");
   Harness.test "an impl takes no visibility" (fun () ->
-      Parse_support.expect_error "public impl A for B {}" ~code:Misplaced_visibility ~at:"public"
-        ~fixed:("public impl", "impl"));
+      Parse_support.expect_error "public impl A for B {}" ~code:Misplaced_visibility ~at:"public");
   Harness.test
     "an impl's trait arguments declare no generic parameter, as the recursive type check assumes"
     (fun () ->
@@ -168,89 +164,69 @@ let () =
       Parse_support.expect_definition "impl From[Array[UInt8, 32]] for Digest {}"
         "(impl From[Array[UInt8, 32]] for Digest)");
   Harness.test "a test takes no visibility" (fun () ->
-      Parse_support.expect_error "internal test \"a\" {}" ~code:Misplaced_visibility ~at:"internal"
-        ~fixed:("internal test", "test"));
+      Parse_support.expect_error "internal test \"a\" {}" ~code:Misplaced_visibility ~at:"internal");
   Harness.test "a law's proof takes no visibility" (fun () ->
-      Parse_support.expect_error "public proof A.b for C {}" ~code:Misplaced_visibility ~at:"public"
-        ~fixed:("public proof", "proof"));
+      Parse_support.expect_error "public proof A.b for C {}" ~code:Misplaced_visibility ~at:"public");
   Harness.test "a tuple type" (fun () ->
       Parse_support.expect_definition "tuple type Span(start: UInt64, end: UInt64)"
         "(tuple type Span ((start: UInt64) (end: UInt64)))";
       Parse_support.expect_definition "public tuple type Span(start: UInt64, end: UInt64)"
         "(public (tuple type Span ((start: UInt64) (end: UInt64))))");
   Harness.test "only a record with two or more fields is a tuple type" (fun () ->
-      Parse_support.expect_error "tuple type Id(number: UInt64)" ~code:Misplaced_tuple ~at:"tuple"
-        ~fixed:("tuple type", "type");
-      Parse_support.expect_error "tuple type Bit = Zero | One" ~code:Misplaced_tuple ~at:"tuple"
-        ~fixed:("tuple type", "type"));
+      Parse_support.expect_error "tuple type Id(number: UInt64)" ~code:Misplaced_tuple ~at:"tuple";
+      Parse_support.expect_error "tuple type Bit = Zero | One" ~code:Misplaced_tuple ~at:"tuple");
   Harness.test "only `tuple` comes before `type`" (fun () ->
       Parse_support.expect_error "tupel type Span(start: UInt64, end: UInt64)" ~code:Misplaced_tuple
-        ~at:"tupel" ~fixed:("tupel", "tuple");
+        ~at:"tupel";
       Parse_support.expect_error "record type Span(start: UInt64, end: UInt64)"
-        ~code:Misplaced_tuple ~at:"record" ~fixed:("record type", "type"));
+        ~code:Misplaced_tuple ~at:"record");
   Harness.test "a tuple pattern takes no type annotation" (fun () ->
       Parse_support.expect_body_error "let low, high: Span = span" ~code:Unexpected_token ~at:":");
   Harness.test "only a type is opaque" (fun () ->
-      Parse_support.expect_error "public opaque fn f() {}" ~code:Misplaced_opaque ~at:"opaque"
-        ~fixed:("opaque fn", "fn"));
+      Parse_support.expect_error "public opaque fn f() {}" ~code:Misplaced_opaque ~at:"opaque");
   Harness.test "an impl with a visibility and a modifier has one diagnostic" (fun () ->
       Parse_support.expect_error "public opaque impl A for B {}" ~code:Misplaced_visibility
-        ~at:"public" ~fixed:("public opaque impl", "impl"))
+        ~at:"public")
 
 let () =
-  let expect_combination text ~at ~code ~fixes =
-    match fixes with
-    | fixed :: alternatives ->
-        Parse_support.expect_body_error ("let x = " ^ text) ~code ~at ~fixed:(text, fixed)
-          ~alternatives:(List.map (fun alternative -> (text, alternative)) alternatives)
-    | [] -> Parse_support.expect_body_error ("let x = " ^ text) ~code ~at
+  let expect_combination text ~at ~code =
+    Parse_support.expect_body_error ("let x = " ^ text) ~code ~at
   in
-  Harness.test "bitwise and comparison: Rust's reading, then C's" (fun () ->
-      expect_combination "flags & mask == 0" ~at:"==" ~code:Needs_parentheses
-        ~fixes:[ "(flags & mask) == 0"; "flags & (mask == 0)" ]);
-  Harness.test "shift and addition: C and Rust's reading, then Go and Swift's" (fun () ->
-      expect_combination "a << b + 1" ~at:"<<" ~code:Needs_parentheses
-        ~fixes:[ "a << (b + 1)"; "(a << b) + 1" ]);
-  Harness.test "a reading whose parentheses would mix operators inside them is not offered"
-    (fun () ->
-      expect_combination "a + b * c << d" ~at:"<<" ~code:Needs_parentheses
-        ~fixes:[ "(a + b * c) << d" ]);
-  Harness.test "& and | read the same everywhere" (fun () ->
-      expect_combination "a & b | c" ~at:"|" ~code:Needs_parentheses ~fixes:[ "(a & b) | c" ]);
-  Harness.test "& and | read the same on the right" (fun () ->
-      expect_combination "c | a & b" ~at:"|" ~code:Needs_parentheses ~fixes:[ "c | (a & b)" ]);
-  Harness.test "a reading that needs more parentheses inside && gets them" (fun () ->
-      expect_combination "a & b == c && d" ~at:"==" ~code:Needs_parentheses
-        ~fixes:[ "(a & b) == c && d"; "(a & (b == c)) && d" ]);
-  Harness.test "the other reading takes the operand next to the operator" (fun () ->
-      expect_combination "s & a + b + c" ~at:"&" ~code:Needs_parentheses
-        ~fixes:[ "s & (a + b + c)"; "(s & a) + b + c" ]);
+  Harness.test "bitwise and comparison need parentheses" (fun () ->
+      expect_combination "flags & mask == 0" ~at:"==" ~code:Needs_parentheses);
+  Harness.test "shift and addition need parentheses" (fun () ->
+      expect_combination "a << b + 1" ~at:"<<" ~code:Needs_parentheses);
+  Harness.test "arithmetic and shift need parentheses" (fun () ->
+      expect_combination "a + b * c << d" ~at:"<<" ~code:Needs_parentheses);
+  Harness.test "& and | need parentheses" (fun () ->
+      expect_combination "a & b | c" ~at:"|" ~code:Needs_parentheses);
+  Harness.test "| and & need parentheses" (fun () ->
+      expect_combination "c | a & b" ~at:"|" ~code:Needs_parentheses);
+  Harness.test "bitwise and comparison inside && need parentheses" (fun () ->
+      expect_combination "a & b == c && d" ~at:"==" ~code:Needs_parentheses);
+  Harness.test "bitwise and repeated addition need parentheses" (fun () ->
+      expect_combination "s & a + b + c" ~at:"&" ~code:Needs_parentheses);
   Harness.test "the same bitwise operator chains" (fun () ->
       Parse_support.expect_statement "let x = a | b | c" "(let x (| (| a b) c))");
   Harness.test "shifts chain" (fun () ->
       Parse_support.expect_statement "let x = a << 1 >> 2" "(let x (>> (<< a 1) 2))");
   Harness.test "&& and || cannot be mixed" (fun () ->
-      expect_combination "a && b || c" ~at:"||" ~code:Needs_parentheses
-        ~fixes:[ "(a && b) || c"; "a && (b || c)" ]);
+      expect_combination "a && b || c" ~at:"||" ~code:Needs_parentheses);
   Harness.test "comparisons do not chain" (fun () ->
-      expect_combination "a < b < c" ~at:"< c" ~code:Needs_parentheses ~fixes:[ "a < b && b < c" ]);
-  Harness.test "comparisons joined under || get parentheses" (fun () ->
-      expect_combination "a || b <= c < d" ~at:"< d" ~code:Needs_parentheses
-        ~fixes:[ "a || (b <= c && c < d)" ]);
-  Harness.test "a chained comparison without a simple middle has no fix" (fun () ->
-      expect_combination "a < f(b) < c" ~at:"< c" ~code:Needs_parentheses ~fixes:[]);
+      expect_combination "a < b < c" ~at:"< c" ~code:Needs_parentheses);
+  Harness.test "chained comparisons under ||" (fun () ->
+      expect_combination "a || b <= c < d" ~at:"< d" ~code:Needs_parentheses);
+  Harness.test "chained comparison with a call operand" (fun () ->
+      expect_combination "a < f(b) < c" ~at:"< c" ~code:Needs_parentheses);
   Harness.test "is does not chain" (fun () ->
-      expect_combination "a is B == c" ~at:"==" ~code:Needs_parentheses ~fixes:[]);
-  Harness.test "is beside & has no fix that puts & inside the pattern" (fun () ->
-      expect_combination "value is Ready & mask" ~at:"&" ~code:Needs_parentheses
-        ~fixes:[ "(value is Ready) & mask" ]);
+      expect_combination "a is B == c" ~at:"==" ~code:Needs_parentheses);
+  Harness.test "is beside & needs parentheses" (fun () ->
+      expect_combination "value is Ready & mask" ~at:"&" ~code:Needs_parentheses);
   Harness.test "ranges do not chain" (fun () ->
-      expect_combination "0..10..20" ~at:"..20" ~code:Needs_parentheses ~fixes:[]);
-  Harness.test "==> does not chain: Dafny's reading first" (fun () ->
+      expect_combination "0..10..20" ~at:"..20" ~code:Needs_parentheses);
+  Harness.test "==> does not chain" (fun () ->
       Parse_support.expect_error "fn f() requires a ==> b ==> c {}" ~code:Needs_parentheses
-        ~at:"==> c"
-        ~fixed:("fn f() requires a ==> b ==> c {}", "fn f() requires a ==> (b ==> c) {}")
-        ~alternatives:[ ("fn f() requires a ==> b ==> c {}", "fn f() requires (a ==> b) ==> c {}") ]);
+        ~at:"==> c");
   Harness.test "parentheses settle a combination" (fun () ->
       Parse_support.expect_statement "let x = (flags & mask) == 0"
         "(let x (== (paren (& flags mask)) 0))");
@@ -259,25 +235,9 @@ let () =
         "(fn f () (requires (&& a (exists (in x s) x))) (block))");
   Harness.test "a quantifier elsewhere needs parentheses" (fun () ->
       Parse_support.expect_error "fn f() requires count + forall x in s => x {}"
-        ~code:Needs_parentheses ~at:"forall"
-        ~fixed:("forall x in s => x", "(forall x in s => x)"));
+        ~code:Needs_parentheses ~at:"forall");
   Harness.test "echo as an operand needs parentheses" (fun () ->
-      Parse_support.expect_body_error "let x = count + echo x" ~code:Needs_parentheses ~at:"echo"
-        ~fixed:("echo x", "(echo x)"));
-  Harness.test "a fix's title spells the fixed expression only when it is short" (fun () ->
-      let list_titles text =
-        List.concat_map
-          (fun (diagnostic : Diagnostic.t) ->
-            List.map (fun (fix : Source.span Diagnostic.fix) -> fix.title) diagnostic.fixes)
-          (snd (Parse_support.parse_body text))
-      in
-      Harness.expect_strings ~expected:[ "Write `a < b && b < c`" ]
-        (list_titles "let x = a < b < c");
-      Harness.expect_strings
-        ~expected:[ "Join the comparisons with `&&`" ]
-        (list_titles
-           "let x = first_operand_with_a_long_name < second_operand_with_a_long_name < \
-            third_operand_with_a_long_name"));
+      Parse_support.expect_body_error "let x = count + echo x" ~code:Needs_parentheses ~at:"echo");
   Harness.test "each combination in a chain is reported" (fun () ->
       let _, diagnostics = Parse_support.parse_body "let x = a < b < c < d" in
       if List.length diagnostics <> 2 then
@@ -333,7 +293,7 @@ let () =
         "(fn yields ((yield: Int64)) -> Int64 (block yield))");
   Harness.test "lends own" (fun () ->
       Parse_support.expect_error "fn T.part(own self) lends own Part {}" ~code:Lends_own
-        ~at:"own Part" ~fixed:("own Part", "Part"));
+        ~at:"own Part");
   Harness.test "break outside a loop" (fun () ->
       Parse_support.expect_body_error "break" ~code:Misplaced_loop_exit ~at:"break");
   Harness.test "continue across a lambda" (fun () ->
@@ -410,100 +370,59 @@ let () =
       Parse_support.expect_error "fn f[T]() where T: Hash {}" ~code:Reserved_word ~at:"where")
 
 let () =
-  Harness.test "i++" (fun () ->
-      Parse_support.expect_body_error "count++" ~code:Increment ~at:"++"
-        ~fixed:("count++", "count += 1"));
+  Harness.test "i++" (fun () -> Parse_support.expect_body_error "count++" ~code:Increment ~at:"++");
   Harness.test "i--" (fun () ->
-      Parse_support.expect_body_error "items[0]--" ~code:Increment ~at:"--"
-        ~fixed:("items[0]--", "items[0] -= 1"));
+      Parse_support.expect_body_error "items[0]--" ~code:Increment ~at:"--");
   Harness.test "--x" (fun () ->
-      Parse_support.expect_body_error "let y = --x" ~code:Double_negation ~at:"--"
-        ~fixed:("let y = --x", "let y = -(-x)"));
-  Harness.test "a fix that would add an error is withheld" (fun () ->
-      let list_fixes text code =
-        match
-          List.find_opt
-            (fun (diagnostic : Diagnostic.t) -> diagnostic.code = Parser code)
-            (snd (Parse_support.parse ("fn example() {\n" ^ text ^ "\n}")))
-        with
-        | Some diagnostic -> diagnostic.fixes
-        | None -> Harness.fail "no %s for %S" (Diagnostic.Code.name (Parser code)) text
-      in
-      if list_fixes "count :=== 0" Short_declaration <> [] then Harness.fail "offered the `let` fix");
-  Harness.test "a comma between arms on one line becomes a line break" (fun () ->
+      Parse_support.expect_body_error "let y = --x" ~code:Double_negation ~at:"--");
+  Harness.test "a comma between arms on one line" (fun () ->
       List.iter
-        (fun (written, expected) ->
-          let text = "fn example() {\n" ^ written ^ "\n}" in
-          match
-            List.find_opt
-              (fun (diagnostic : Diagnostic.t) -> diagnostic.code = Parser Match_arm_comma)
-              (snd (Parse_support.parse text))
-          with
-          | Some { fixes = [ fix ]; _ } ->
-              let fixed = Diagnostic.apply_edits text fix.edits in
-              if fixed <> "fn example() {\n" ^ expected ^ "\n}" then Harness.fail "fixed %S" fixed;
-              if snd (Parse_support.parse fixed) <> [] then Harness.fail "%S does not parse" fixed
-          | _ -> Harness.fail "no single comma fix for %S" written)
-        [
-          ("match a { A => 1, B => 2 }", "match a { A => 1\nB => 2 }");
-          ("match a {\n  A => 0,B(b) => 1\n}", "match a {\n  A => 0\nB(b) => 1\n}");
-        ]);
+        (fun written ->
+          let _, diagnostics = Parse_support.parse_body written in
+          if not (List.mem "parser.match_arm_comma" (Support.list_codes diagnostics)) then
+            Harness.fail "no parser.match_arm_comma for %S" written)
+        [ "match a { A => 1, B => 2 }"; "match a {\n  A => 0,B(b) => 1\n}" ]);
   Harness.test "a comma after a match arm" (fun () ->
       Parse_support.expect_body_error "match a {\n  A => 1,\n  B => 2\n}" ~code:Match_arm_comma
-        ~at:"," ~fixed:("A => 1,", "A => 1"));
+        ~at:",");
   Harness.test "x ? a : b" (fun () ->
       Parse_support.expect_body_error "let y = ready ? first : second" ~code:Conditional_operator
-        ~at:"?"
-        ~fixed:("ready ? first : second", "if ready { first } else { second }"));
+        ~at:"?");
   Harness.test "x ? a : b takes the whole left side as the condition" (fun () ->
       Parse_support.expect_body_error "let larger = a > b ? a : b" ~code:Conditional_operator
-        ~at:"?"
-        ~fixed:("a > b ? a : b", "if a > b { a } else { b }"));
+        ~at:"?");
   Harness.test "let mut" (fun () ->
-      Parse_support.expect_body_error "let mut count = 0" ~code:Let_mut ~at:"mut"
-        ~fixed:("let mut", "var"));
-  Harness.test "&x" (fun () ->
-      Parse_support.expect_body_error "f(&x)" ~code:Address_of ~at:"&" ~fixed:("f(&x)", "f(x)"));
+      Parse_support.expect_body_error "let mut count = 0" ~code:Let_mut ~at:"mut");
+  Harness.test "&x" (fun () -> Parse_support.expect_body_error "f(&x)" ~code:Address_of ~at:"&");
   Harness.test "& between two names" (fun () ->
-      Parse_support.expect_body_error "match& value {\n  _ => todo\n}" ~code:Address_of ~at:"&"
-        ~fixed:("match&", "match"));
+      Parse_support.expect_body_error "match& value {\n  _ => todo\n}" ~code:Address_of ~at:"&");
   Harness.test "&mut x" (fun () ->
-      Parse_support.expect_body_error "sort(&mut items)" ~code:Address_of ~at:"&"
-        ~fixed:("&mut", "mut"));
+      Parse_support.expect_body_error "sort(&mut items)" ~code:Address_of ~at:"&");
   Harness.test "|x| x + 1" (fun () ->
       Parse_support.expect_body_error "let f = items.map(|item| item + 1)" ~code:Closure_bars
-        ~at:"|"
-        ~fixed:("|item| item + 1", "fn(item) { item + 1 }"));
+        ~at:"|");
   Harness.test "|x| with a block" (fun () ->
       Parse_support.expect_body_error "let f = items.map(|item| { item })" ~code:Closure_bars
-        ~at:"|" ~fixed:("|item|", "fn(item)"));
+        ~at:"|");
   Harness.test "|x| before let ... else" (fun () ->
       Parse_support.expect_body_error Fixtures.Parser_rules.closure_before_let_else
-        ~code:Closure_bars ~at:"||"
-        ~fixed:("let Some(f) = || g() else {", "let Some(f) = (fn() { g() }) else {"));
+        ~code:Closure_bars ~at:"||");
   Harness.test "|| x" (fun () ->
-      Parse_support.expect_body_error "let f = run(|| 1)" ~code:Closure_bars ~at:"||"
-        ~fixed:("let f = run(|| 1)", "let f = run(fn() { 1 })"));
+      Parse_support.expect_body_error "let f = run(|| 1)" ~code:Closure_bars ~at:"||");
   Harness.test "Point { x: 1.0 }" (fun () ->
       Parse_support.expect_body_error "let p = Point { x: 1.0, y: 2.0 }" ~code:Brace_record
-        ~at:"{ x"
-        ~fixed:("Point { x: 1.0, y: 2.0 }", "Point(x: 1.0, y: 2.0)"));
+        ~at:"{ x");
   Harness.test "parse::<Int64>(text)" (fun () ->
-      Parse_support.expect_body_error "let n = parse::<Int64>(text)" ~code:Turbofish ~at:"<"
-        ~fixed:("parse::<Int64>", "parse[Int64]"));
+      Parse_support.expect_body_error "let n = parse::<Int64>(text)" ~code:Turbofish ~at:"<");
   Harness.test "List<String> in a type" (fun () ->
-      Parse_support.expect_body_error "let names: List<String> = []" ~code:Angle_brackets ~at:"<"
-        ~fixed:("List<String>", "List[String]");
+      Parse_support.expect_body_error "let names: List<String> = []" ~code:Angle_brackets ~at:"<";
       Parse_support.expect_body_error "let table: Map<String, List<Int64>> = [:]"
-        ~code:Angle_brackets ~at:"<"
-        ~fixed:("Map<String, List<Int64>>", "Map[String, List[Int64]]"));
+        ~code:Angle_brackets ~at:"<");
   Harness.test "fn first<T> in a definition" (fun () ->
       Parse_support.expect_error
         "fn first<Element: Ordered>(items: List[Element]) -> Element { todo }" ~code:Angle_brackets
-        ~at:"<"
-        ~fixed:("first<Element: Ordered>", "first[Element: Ordered]");
-      Parse_support.expect_error "type Box<Item>(item: Item)" ~code:Angle_brackets ~at:"<"
-        ~fixed:("Box<Item>", "Box[Item]"));
+        ~at:"<";
+      Parse_support.expect_error "type Box<Item>(item: Item)" ~code:Angle_brackets ~at:"<");
   Harness.test "a comparison after a type is not angle brackets" (fun () ->
       let _, diagnostics = Parse_support.parse_body "let small = count as Int64 < limit" in
       if Support.list_codes diagnostics <> [ "parser.as_conversion" ] then
@@ -521,12 +440,12 @@ let () =
         [ "(let items (call (. error new)))" ]);
   Harness.test "a variant with its type in a pattern" (fun () ->
       Parse_support.expect_body_error Fixtures.Parser_rules.match_on_a_type_qualified_variant
-        ~code:Qualified_variant ~at:"Shape." ~fixed:("Shape.Circle", "Circle");
+        ~code:Qualified_variant ~at:"Shape.";
       Parse_support.expect_body_error "let empty = shape is geometry.Shape.Empty"
-        ~code:Qualified_variant ~at:"geometry.Shape." ~fixed:("geometry.Shape.Empty", "Empty"));
+        ~code:Qualified_variant ~at:"geometry.Shape.");
   Harness.test "a variant with its module in a pattern" (fun () ->
       Parse_support.expect_body_error "let round = shape is geometry.Circle(radius)"
-        ~code:Qualified_variant ~at:"geometry." ~fixed:("geometry.Circle", "Circle"));
+        ~code:Qualified_variant ~at:"geometry.");
   Harness.test "a constant of a type in a pattern is not a variant" (fun () ->
       List.iter
         (fun text ->
@@ -535,12 +454,11 @@ let () =
             Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)))
         [ "let teapot = status is Status.teapot"; "let teapot = status is http.Status.teapot" ]);
   Harness.test "vec![...]" (fun () ->
-      Parse_support.expect_body_error "let items = vec![1, 2]" ~code:Macro_call ~at:"!"
-        ~fixed:("vec!", ""));
-  Harness.test "println!(...) has no fix" (fun () ->
+      Parse_support.expect_body_error "let items = vec![1, 2]" ~code:Macro_call ~at:"!");
+  Harness.test "println!(...)" (fun () ->
       Parse_support.expect_body_error "println!(\"total: {}\", total)" ~code:Macro_call ~at:"!");
   Harness.test "todo!()" (fun () ->
-      Parse_support.expect_body_error "todo!()" ~code:Macro_call ~at:"!" ~fixed:("todo!()", "todo");
+      Parse_support.expect_body_error "todo!()" ~code:Macro_call ~at:"!";
       Parse_support.expect_body_error "unreachable!(\"never\")" ~code:Macro_call ~at:"!");
   Harness.test "a negation after a name is not a macro" (fun () ->
       let _, diagnostics = Parse_support.parse_body "let different = a != (b)" in
@@ -555,52 +473,40 @@ let () =
       Parse_support.expect_body_error "let square = x ** 2" ~code:Power_operator ~at:"**";
       Parse_support.expect_recovered_statements "let y = a + x ** 2" [ "(let y (+ a error))" ]);
   Harness.test "name := value" (fun () ->
-      Parse_support.expect_body_error "count := 0" ~code:Short_declaration ~at:":="
-        ~fixed:("count := 0", "let count = 0");
+      Parse_support.expect_body_error "count := 0" ~code:Short_declaration ~at:":=";
       Parse_support.expect_body_error "point.x := 0" ~code:Short_declaration ~at:":=");
   Harness.test "value |> function" (fun () ->
-      Parse_support.expect_body_error "let total = items |> sum" ~code:Pipe_operator ~at:"|>"
-        ~fixed:("items |> sum", "sum(items)");
+      Parse_support.expect_body_error "let total = items |> sum" ~code:Pipe_operator ~at:"|>";
       Parse_support.expect_body_error "let total = items\n  |> list.sum" ~code:Pipe_operator
-        ~at:"|>"
-        ~fixed:("let total = items\n  |> list.sum", "let total = list.sum(items)");
+        ~at:"|>";
       Parse_support.expect_body_error "let total = items |> take(3)" ~code:Pipe_operator ~at:"|>");
   Harness.test "a lambda with a result type" (fun () ->
       Parse_support.expect_body_error "let double = fn(x: Int64) -> Int64 { x * 2 }"
-        ~code:Lambda_result_type ~at:" -> Int64" ~fixed:(" -> Int64", ""));
+        ~code:Lambda_result_type ~at:" -> Int64");
   Harness.test "List<String>.new() in an expression" (fun () ->
-      Parse_support.expect_body_error "let names = List<String>.new()" ~code:Angle_brackets ~at:"<"
-        ~fixed:("List<String>", "List[String]"));
+      Parse_support.expect_body_error "let names = List<String>.new()" ~code:Angle_brackets ~at:"<");
   Harness.test "a comparison of uppercase names is not angle brackets" (fun () ->
       let _, diagnostics = Parse_support.parse_body "let between = Low < value && value > High" in
       if Support.list_codes diagnostics <> [] then
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
   Harness.test "impl<T>" (fun () ->
-      Parse_support.expect_error "impl<Item> Shown for Box[Item] {}" ~code:Impl_parameters ~at:"<"
-        ~fixed:("impl<Item>", "impl");
+      Parse_support.expect_error "impl<Item> Shown for Box[Item] {}" ~code:Impl_parameters ~at:"<";
       Parse_support.expect_error "impl<Item: Shown> Shown for Box[Item] {}" ~code:Impl_parameters
         ~at:"<");
   Harness.test "!value is Pattern needs parentheses" (fun () ->
       Parse_support.expect_body_error "let failed = !response is Ok(_)" ~code:Needs_parentheses
-        ~at:"is"
-        ~fixed:("let failed = !response is Ok(_)", "let failed = !(response is Ok(_))")
-        ~alternatives:[ ("!response", "(!response)") ];
+        ~at:"is";
       Parse_support.expect_body_error "let off = !flags.ready is true" ~code:Needs_parentheses
-        ~at:"is"
-        ~fixed:("flags.ready is true", "(flags.ready is true)")
-        ~alternatives:[ ("!flags.ready", "(!flags.ready)") ]);
+        ~at:"is");
   Harness.test "a negation that is not the whole left operand of is needs none" (fun () ->
       let _, diagnostics = Parse_support.parse_body Fixtures.Parser_rules.negations_around_is in
       if Support.list_codes diagnostics <> [] then
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
   Harness.test "a ?? b" (fun () ->
       Parse_support.expect_body_error "let name = user.name ?? \"guest\"" ~code:Null_coalescing
-        ~at:"?"
-        ~fixed:("name ?? \"guest\"", "name.unwrap_or(\"guest\")");
-      Parse_support.expect_body_error "let port = settings.port ?: 80" ~code:Null_coalescing ~at:"?"
-        ~fixed:("port ?: 80", "port.unwrap_or(80)");
-      Parse_support.expect_body_error "let total = a + b ?? 0" ~code:Null_coalescing ~at:"?"
-        ~fixed:("a + b ?? 0", "(a + b).unwrap_or(0)"));
+        ~at:"?";
+      Parse_support.expect_body_error "let port = settings.port ?: 80" ~code:Null_coalescing ~at:"?";
+      Parse_support.expect_body_error "let total = a + b ?? 0" ~code:Null_coalescing ~at:"?");
   Harness.test "a ? after a call is still a try" (fun () ->
       let _, diagnostics =
         Parse_support.parse_body Fixtures.Parser_rules.question_marks_after_calls_and_names
@@ -609,39 +515,27 @@ let () =
         Harness.fail "got [%s]" (String.concat "; " (Support.list_codes diagnostics)));
   Harness.test "items.map { it.name }" (fun () ->
       Parse_support.expect_body_error "let names = items.map { it.name }" ~code:Trailing_lambda
-        ~at:"{ it"
-        ~fixed:("map { it.name }", "map(fn(item) { item.name })"));
-  Harness.test "it in an interpolation is renamed too" (fun () ->
+        ~at:"{ it");
+  Harness.test "it in an interpolation triggers trailing lambda" (fun () ->
       Parse_support.expect_body_error "let x = items.map { \"${it.name}\" }" ~code:Trailing_lambda
-        ~at:"{ \""
-        ~fixed:("map { \"${it.name}\" }", "map(fn(item) { \"${item.name}\" })"));
-  Harness.test "a trailing lambda followed by more of its line has no fix" (fun () ->
+        ~at:"{ \"");
+  Harness.test "a trailing lambda followed by more of its line" (fun () ->
       let _, diagnostics = Parse_support.parse_body "let total = items.map { it.size }.sum()" in
       Harness.expect_strings
         ~expected:[ "parser.trailing_lambda"; "parser.unexpected_token" ]
-        (Support.list_codes diagnostics);
-      if List.exists (fun (diagnostic : Diagnostic.t) -> diagnostic.fixes <> []) diagnostics then
-        Harness.fail "a diagnostic has a fix");
-  Harness.test "the lambda's parameter is a plain singular, or element" (fun () ->
+        (Support.list_codes diagnostics));
+  Harness.test "the lambda's parameter in the message is a plain singular, or element" (fun () ->
       Parse_support.expect_body_error "let x = entries.map { it.key }" ~code:Trailing_lambda
-        ~at:"{ it"
-        ~fixed:("map { it.key }", "map(fn(entry) { entry.key })");
+        ~at:"{ it";
       Parse_support.expect_body_error "let x = statuses.map { it.code }" ~code:Trailing_lambda
-        ~at:"{ it"
-        ~fixed:("map { it.code }", "map(fn(element) { element.code })"));
+        ~at:"{ it");
   Harness.test "x as Int64" (fun () ->
-      Parse_support.expect_body_error "let n = size as Int64" ~code:As_conversion ~at:"as"
-        ~fixed:("size as Int64", "Int64.from_integer(size)")
-        ~alternatives:[ ("size as Int64", "Int64.try_from_integer(size)") ]);
+      Parse_support.expect_body_error "let n = size as Int64" ~code:As_conversion ~at:"as");
   Harness.test "x as Float64" (fun () ->
-      Parse_support.expect_body_error "let ratio = count as Float64" ~code:As_conversion ~at:"as"
-        ~fixed:("count as Float64", "count.to_float64()"));
+      Parse_support.expect_body_error "let ratio = count as Float64" ~code:As_conversion ~at:"as");
   Harness.test "loop" (fun () ->
-      Parse_support.expect_body_error "loop {\n  todo\n}" ~code:Reserved_word ~at:"loop"
-        ~fixed:("loop", "while true"));
+      Parse_support.expect_body_error "loop {\n  todo\n}" ~code:Reserved_word ~at:"loop");
   Harness.test "const" (fun () ->
-      Parse_support.expect_error "const pi: Float64 = 3.14" ~code:Reserved_word ~at:"const"
-        ~fixed:("const", "let"));
+      Parse_support.expect_error "const pi: Float64 = 3.14" ~code:Reserved_word ~at:"const");
   Harness.test "elif" (fun () ->
-      Parse_support.expect_body_error "if a {\n  f()\n}\nelif b {\n  g()\n}" ~code:Elif ~at:"elif"
-        ~fixed:("}\nelif b {", "} else if b {"))
+      Parse_support.expect_body_error "if a {\n  f()\n}\nelif b {\n  g()\n}" ~code:Elif ~at:"elif")

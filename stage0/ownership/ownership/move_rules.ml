@@ -2,56 +2,40 @@ module Place_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Moves.path
 end))
 
-type verdict = Moves | Reads | Refused of (Context.context -> Core.origin -> Types.ty -> unit)
+type verdict = Moves | Reads | Refused of Catalog.Ownership.t
 
 let decide_move context (place : Place.t) ~origin ~type_ ~is_returned ~is_captured : verdict =
   let shown = Context.find_place context place in
-  let refuse make =
-    Refused
-      (fun context at type_ ->
-        Context.report context (make at (Context.find_copy context type_ origin)))
-  in
   let root_mode : Language.Mode.t =
     if is_captured then Read else Context.classify_binding_mode context place.root
   in
   let views_literal = (not is_captured) && Context.views_literal context place.root in
   if Context.find_place_without_keyword context origin = Some Mut then
-    refuse (fun at copy -> Needs_lent_mut { at; place = shown; copy })
+    Refused (Needs_lent_mut { at = origin; place = shown })
   else if is_returned && root_mode <> Own then
     if Context.is_view context type_ then Reads
     else
-      refuse (fun at copy ->
-          match Context.find_owned_scrutinee context place.root with
-          | Some scrutinee -> Returned_view_of_scrutinee { at; place = shown; scrutinee; copy }
-          | None -> Returned_unowned { at; place = shown; views_literal; copy })
+      Refused
+        (match Context.find_owned_scrutinee context place.root with
+        | Some scrutinee -> Returned_view_of_scrutinee { at = origin; place = shown; scrutinee }
+        | None -> Returned_unowned { at = origin; place = shown; views_literal })
   else if List.exists (function Place.Element _ | Range _ -> true | Field _ -> false) place.steps
   then
     match List.rev place.steps with
     | Range _ :: _ ->
-        Refused
-          (fun context at type_ ->
-            Context.report context
-              (Moved_range
-                 {
-                   at;
-                   place = shown;
-                   copy = Context.find_copy context type_ origin;
-                   view_type = Types.make_view type_;
-                 }))
-    | Element _ :: _ | Field _ :: _ | [] ->
-        refuse (fun at copy -> Moved_element { at; place = shown; copy })
+        Refused (Moved_range { at = origin; place = shown; view_type = Types.make_view type_ })
+    | Element _ :: _ | Field _ :: _ | [] -> Refused (Moved_element { at = origin; place = shown })
   else
     match (root_mode, place.root) with
-    | Read, Constant _ -> refuse (fun at copy -> Moved_constant { at; place = shown; copy })
-    | Read, _ when views_literal ->
-        refuse (fun at copy -> Moved_literal_view { at; place = shown; copy })
+    | Read, Constant _ -> Refused (Moved_constant { at = origin; place = shown })
+    | Read, _ when views_literal -> Refused (Moved_literal_view { at = origin; place = shown })
     | Read, _ ->
-        refuse (fun at copy ->
-            match Context.find_owned_scrutinee context place.root with
-            | Some scrutinee -> Moved_view_of_scrutinee { at; place = shown; scrutinee; copy }
-            | None -> Moved_view { at; place = shown; copy })
+        Refused
+          (match Context.find_owned_scrutinee context place.root with
+          | Some scrutinee -> Moved_view_of_scrutinee { at = origin; place = shown; scrutinee }
+          | None -> Moved_view { at = origin; place = shown })
     | (Own | Mut), _ when Context.find_place_without_keyword context origin = Some Own ->
-        refuse (fun at copy -> Needs_own_keyword { at; place = shown; copy })
+        Refused (Needs_own_keyword { at = origin; place = shown })
     | (Own | Mut), _ -> Moves
 
 let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
@@ -77,26 +61,6 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
     | origin :: _ -> Some origin
     | [] -> None
   in
-  let moved_types = Hashtbl.create 8 in
-  let record_moved_type (use : Moves.use) =
-    match use.operand with
-    | Some (Use { type_; _ } | Borrow { type_; _ } | Take { type_; _ } | Immediate { type_; _ })
-      when use.moves ->
-        Hashtbl.replace moved_types use.origin type_
-    | Some _ | None -> ()
-  in
-  Array.iter
-    (fun (basic : Mir.Graph.basic_block) ->
-      List.iter
-        (fun statement -> List.iter record_moved_type (Moves.list_statement_uses moves statement))
-        basic.statements;
-      List.iter record_moved_type (Moves.list_terminator_uses moves basic))
-    body.blocks;
-  let read_moved_type origin =
-    match Hashtbl.find_opt moved_types origin with
-    | Some type_ -> type_
-    | None -> Compiler_bug.raise_bug ~stage:"Ownership" "a move has no moving use"
-  in
   let reported_use_after_move = Place_table.create 8 in
   let check_use_after_move state (place : Mir.place) origin =
     match Moves.find_place_path place with
@@ -109,12 +73,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
                 Place_table.replace reported_use_after_move moved ();
                 Context.report context
                   (Use_after_move
-                     {
-                       at = origin;
-                       place = Context.find_place context shown;
-                       moved = moved_origin;
-                       copy = Context.find_copy context (read_moved_type moved_origin) moved_origin;
-                     })
+                     { at = origin; place = Context.find_place context shown; moved = moved_origin })
             | _ -> ())
         | _ -> ())
   in

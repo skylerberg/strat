@@ -43,12 +43,6 @@ let show_tokens tokens =
 
 let list_tokens text = show_tokens (fst (lex text))
 
-let list_recovered_tokens text =
-  List.map
-    (fun shown ->
-      if String.length shown > 1 && shown.[0] = '+' then String.drop_first 1 shown else shown)
-    (list_tokens text)
-
 let expect_tokens text expected =
   List.iter (fun code -> Harness.fail "unexpected %s" code) (list_codes text);
   expect_equal_lists Fun.id "tokens" expected (list_tokens text)
@@ -63,34 +57,11 @@ let list_interpolation_tokens text index =
   | Some literal -> show_tokens (Token.list_interpolations literal).(index).tokens
   | None -> []
 
-let expect_error ?fixed ?(alternatives = []) ?(occurrence = 1) text ~code ~at =
+let expect_error ?(occurrence = 1) text ~code ~at =
   Support.expect_diagnostic
     ~list_diagnostics:(fun text -> snd (lex text))
-    ?fixed ~alternatives ~at:(at, occurrence) text
-    (Diagnostic.Code.name (Lexer code));
-  match (fixed, alternatives) with
-  | Some fixed, [] ->
-      let recovered = list_recovered_tokens text in
-      if list_recovered_tokens (Support.apply_edit text fixed) <> recovered then
-        Harness.fail "%S recovers as [%s], which no fix writes" text (String.concat "; " recovered)
-  | _ -> ()
-
-let list_fixed_texts text ~code =
-  List.concat_map
-    (fun (diagnostic : Diagnostic.t) ->
-      if diagnostic.code = Lexer code then
-        List.map
-          (fun (fix : Source.span Diagnostic.fix) -> Diagnostic.apply_edits text fix.edits)
-          diagnostic.fixes
-      else [])
-    (snd (lex text))
-
-let apply_machine_fixes text =
-  Diagnostic.apply_edits text
-    (List.concat_map
-       (fun (diagnostic : Diagnostic.t) ->
-         match diagnostic.fixes with [ fix ] -> fix.edits | _ -> [])
-       (Diagnostic.list_machine_applicable (snd (lex text))))
+    ~at:(at, occurrence) text
+    (Diagnostic.Code.name (Lexer code))
 
 let () =
   Harness.test "two sources of the same text are equal" (fun () ->
@@ -99,8 +70,7 @@ let () =
   Harness.test "a byte order mark at the start is skipped" (fun () ->
       expect_tokens "\xEF\xBB\xBFx" [ "x"; "NL" ]);
   Harness.test "a byte order mark elsewhere is forbidden" (fun () ->
-      expect_error "a \xEF\xBB\xBF b" ~code:Forbidden_character ~at:"\xEF"
-        ~fixed:("a \xEF\xBB\xBF b", "a b"));
+      expect_error "a \xEF\xBB\xBF b" ~code:Forbidden_character ~at:"\xEF");
   Harness.test "the first line starts after a byte order mark" (fun () ->
       let source = Source.create ~path:"test.truss" "\xEF\xBB\xBFab\ncd" in
       let show_offset offset =
@@ -128,22 +98,17 @@ let () =
   Harness.test "a carriage return and line feed is one line break" (fun () ->
       expect_tokens "a\r\nb\r\n" [ "a"; "NL"; "b"; "NL" ]);
   Harness.test "a carriage return on its own is an error and a line break" (fun () ->
-      expect_error "a\rb" ~code:Carriage_return ~at:"\r" ~fixed:("a\x0db", "a\nb");
+      expect_error "a\rb" ~code:Carriage_return ~at:"\r";
       expect_equal_lists Fun.id "tokens" [ "a"; "NL"; "b"; "NL" ] (list_tokens "a\rb"));
-  Harness.test "a forbidden character in code is deleted" (fun () ->
-      expect_error "let b\xE2\x80\x8B = 1" ~code:Forbidden_character ~at:"\xE2"
-        ~fixed:("b\xE2\x80\x8B", "b"));
-  Harness.test "a forbidden character at the end of the text is deleted" (fun () ->
-      expect_error "let b = 1\xE2\x80\x8B" ~code:Forbidden_character ~at:"\xE2"
-        ~fixed:("1\xE2\x80\x8B", "1"));
-  Harness.test "a forbidden character between names becomes a space" (fun () ->
-      expect_error "a\x01b" ~code:Forbidden_character ~at:"\x01" ~fixed:("a\x01b", "a b"));
-  Harness.test "a forbidden character in a string becomes an escape" (fun () ->
-      expect_error "\"\xE2\x80\xAE\"" ~code:Forbidden_character ~at:"\xE2"
-        ~fixed:("\xE2\x80\xAE", "\\u{202E}");
-      expect_equal_lists Fun.id "tokens" (list_tokens "\"\\u{202E}\"")
-        (list_tokens "\"\xE2\x80\xAE\""));
-  Harness.test "a forbidden character in a raw string has no fix" (fun () ->
+  Harness.test "a forbidden character in code is reported" (fun () ->
+      expect_error "let b\xE2\x80\x8B = 1" ~code:Forbidden_character ~at:"\xE2");
+  Harness.test "a forbidden character at the end of the text is reported" (fun () ->
+      expect_error "let b = 1\xE2\x80\x8B" ~code:Forbidden_character ~at:"\xE2");
+  Harness.test "a forbidden character between names is reported" (fun () ->
+      expect_error "a\x01b" ~code:Forbidden_character ~at:"\x01");
+  Harness.test "a forbidden character in a string is reported" (fun () ->
+      expect_error "\"\xE2\x80\xAE\"" ~code:Forbidden_character ~at:"\xE2");
+  Harness.test "a forbidden character in a raw string is reported" (fun () ->
       expect_error "\"\"\"\xE2\x80\x8Bx\"\"\"" ~code:Forbidden_character ~at:"\xE2");
   Harness.test "joiners and variation selectors are allowed in strings" (fun () ->
       expect_tokens "\"\xE2\x80\x8D\xEF\xB8\x8F\"" [ "\"\xE2\x80\x8D\xEF\xB8\x8F\""; "NL" ]);
@@ -166,46 +131,28 @@ let () =
       expect_tokens "fn Self self loop result time O _"
         [ "fn"; "Self"; "self"; "reserved loop"; "result"; "time"; "O"; "_"; "NL" ]);
   Harness.test "userName is lower_snake_case" (fun () ->
-      expect_error "userName" ~code:Name_case ~at:"userName" ~fixed:("userName", "user_name"));
+      expect_error "userName" ~code:Name_case ~at:"userName");
   Harness.test "an acronym in a name" (fun () ->
-      expect_error "parseHTTPResponse" ~code:Name_case ~at:"parse"
-        ~fixed:("parseHTTPResponse", "parse_http_response"));
+      expect_error "parseHTTPResponse" ~code:Name_case ~at:"parse");
   Harness.test "MAX_SIZE is a constant from another language" (fun () ->
-      expect_error "MAX_SIZE" ~code:Name_case ~at:"MAX" ~fixed:("MAX_SIZE", "max_size"));
+      expect_error "MAX_SIZE" ~code:Name_case ~at:"MAX");
   Harness.test "Http_Client is UpperCamelCase" (fun () ->
-      expect_error "Http_Client" ~code:Name_case ~at:"Http" ~fixed:("Http_Client", "HttpClient"));
+      expect_error "Http_Client" ~code:Name_case ~at:"Http");
   Harness.test "underscores at the ends and doubled" (fun () ->
-      expect_error "count_" ~code:Name_case ~at:"count" ~fixed:("count_", "count");
-      expect_error "user__name" ~code:Name_case ~at:"user" ~fixed:("user__name", "user_name");
-      expect_error "_unused" ~code:Name_case ~at:"_" ~fixed:("_unused", "unused"));
-  Harness.test "no fix that would make a keyword" (fun () ->
+      expect_error "count_" ~code:Name_case ~at:"count";
+      expect_error "user__name" ~code:Name_case ~at:"user";
+      expect_error "_unused" ~code:Name_case ~at:"_");
+  Harness.test "a leading underscore before a keyword is a case error" (fun () ->
       expect_error "_type" ~code:Name_case ~at:"_");
-  Harness.test "no fix that would make a name a string's prefix or tag" (fun () ->
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts "_f\"a\"" ~code:Name_case);
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts "HTTP_OK\"a\"" ~code:Name_case);
-      expect_equal_lists Fun.id "fixed" [ "HttpClient\"a\"" ]
-        (list_fixed_texts "Http_Client\"a\"" ~code:Name_case));
-  Harness.test "no fix that would rename to a name the file already has" (fun () ->
+  Harness.test "a name with wrong case is kept as written" (fun () ->
       expect_error "my_var + myVar" ~code:Name_case ~at:"myVar";
       expect_equal_lists Fun.id "tokens" [ "my_var"; "+"; "myVar"; "NL" ]
-        (list_tokens "my_var + myVar");
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts "myVar + my_Var" ~code:Name_case));
+        (list_tokens "my_var + myVar"));
   Harness.test "a name with a letter outside ASCII is one name with one error" (fun () ->
       expect_error "let caf\xC3\xA9 = 1" ~code:Name_not_ascii ~at:"caf";
       expect_equal_lists Fun.id "tokens"
         [ "let"; "caf\xC3\xA9"; "="; "1"; "NL" ]
-        (list_tokens "let caf\xC3\xA9 = 1"));
-  Harness.test "every use of a misspelled name gets the same fix" (fun () ->
-      let replacements =
-        List.concat_map
-          (fun (diagnostic : Diagnostic.t) ->
-            List.concat_map
-              (fun (fix : _ Diagnostic.fix) ->
-                List.map (fun (edit : _ Diagnostic.edit) -> edit.replacement) fix.edits)
-              diagnostic.fixes)
-          (snd (lex "userName(userName)"))
-      in
-      expect_equal_lists Fun.id "replacements" [ "user_name"; "user_name" ] replacements)
+        (list_tokens "let caf\xC3\xA9 = 1"))
 
 let () =
   Harness.test "integer literals" (fun () ->
@@ -218,7 +165,7 @@ let () =
       expect_tokens "1..2" [ "1"; ".."; "2"; "NL" ];
       expect_tokens "1.max" [ "1"; "."; "max"; "NL" ];
       expect_tokens "1.0.max" [ "1e0"; "."; "max"; "NL" ]);
-  Harness.test "a type suffix has no fix" (fun () ->
+  Harness.test "a type suffix is rejected" (fun () ->
       expect_error "3u8" ~code:Number_suffix ~at:"u8";
       expect_error "1.5f" ~code:Number_suffix ~at:"f";
       expect_error "3f" ~code:Number_suffix ~at:"f";
@@ -227,21 +174,20 @@ let () =
       expect_equal_lists Fun.id "tokens" [ "3e0"; "NL" ] (list_tokens "3f");
       expect_equal_lists Fun.id "tokens" [ "5e0"; "NL" ] (list_tokens "5d"));
   Harness.test "prefixes and exponents are lowercase" (fun () ->
-      expect_error "0X1F" ~code:Number_uppercase_prefix ~at:"0X" ~fixed:("0X1F", "0x1F");
-      expect_error "1E9" ~code:Number_uppercase_exponent ~at:"E" ~fixed:("1E9", "1e9"));
+      expect_error "0X1F" ~code:Number_uppercase_prefix ~at:"0X";
+      expect_error "1E9" ~code:Number_uppercase_exponent ~at:"E");
   Harness.test "underscores go between digits" (fun () ->
-      expect_error "1__000" ~code:Number_underscore ~at:"_" ~fixed:("1__000", "1_000");
-      expect_error "0x_FF" ~code:Number_underscore ~at:"_" ~fixed:("0x_FF", "0xFF"));
-  Harness.test "one fix corrects every problem in a literal" (fun () ->
-      expect_error "1__0__0" ~code:Number_underscore ~at:"_" ~fixed:("1__0__0", "1_0_0"));
-  Harness.test "a form of another language with another problem has no fix" (fun () ->
+      expect_error "1__000" ~code:Number_underscore ~at:"_";
+      expect_error "0x_FF" ~code:Number_underscore ~at:"_");
+  Harness.test "repeated misplaced underscores report one error" (fun () ->
+      expect_error "1__0__0" ~code:Number_underscore ~at:"_");
+  Harness.test "an uppercase prefix with a misplaced underscore reports the prefix" (fun () ->
       expect_error "0X_FF" ~code:Number_uppercase_prefix ~at:"0X");
   Harness.test "a leading zero" (fun () ->
-      expect_error "0755" ~code:Number_leading_zero ~at:"0755" ~fixed:("0755", "0o755")
-        ~alternatives:[ ("0755", "755") ];
-      expect_error "09" ~code:Number_leading_zero ~at:"09" ~fixed:("09", "9");
-      expect_error "00.5" ~code:Number_leading_zero ~at:"00" ~fixed:("00.5", "0.5"));
-  Harness.test "errors without a fix" (fun () ->
+      expect_error "0755" ~code:Number_leading_zero ~at:"0755";
+      expect_error "09" ~code:Number_leading_zero ~at:"09";
+      expect_error "00.5" ~code:Number_leading_zero ~at:"00");
+  Harness.test "invalid number forms" (fun () ->
       expect_error "0b102" ~code:Number_invalid_digit ~at:"2";
       expect_error "0o8" ~code:Number_invalid_digit ~at:"8";
       expect_error "0x" ~code:Number_missing_digits ~at:"0x";
@@ -268,13 +214,12 @@ let () =
       expect_tokens {|Regex "x"|} [ "Regex"; {|"x"|}; "NL" ];
       expect_tokens {|return"x"|} [ "return"; {|"x"|}; "NL" ]);
   Harness.test "an unterminated string closes at the end of its line" (fun () ->
-      expect_error "\"never closed\nx" ~code:Unterminated_string ~at:"\""
-        ~fixed:("\"never closed", "\"never closed\""));
+      expect_error "\"never closed\nx" ~code:Unterminated_string ~at:"\"");
   Harness.test "escapes that do not exist" (fun () ->
       expect_error {|"\q"|} ~code:Invalid_escape ~at:"\\";
       expect_error {|"\u{D800}"|} ~code:Invalid_escape ~at:"\\");
   Harness.test "an empty interpolation" (fun () ->
-      expect_error {|"a${}b"|} ~code:Empty_interpolation ~at:"$" ~fixed:("\"a${}b\"", "\"ab\""));
+      expect_error {|"a${}b"|} ~code:Empty_interpolation ~at:"$");
   Harness.test "a line break ends an interpolation and its string" (fun () ->
       expect_error "\"${a\nlet b = 1" ~code:Line_break_in_interpolation ~at:"$";
       expect_equal_lists Fun.id "tokens"
@@ -288,116 +233,86 @@ let () =
       expect_equal_lists Fun.id "codes"
         [ "lexer.interpolation_too_deep" ]
         (list_codes (make_nested 33)));
-  Harness.test "a character literal becomes a tagged string" (fun () ->
-      expect_error "'a'" ~code:Character_literal ~at:"'" ~fixed:("'a'", "Character\"a\"");
-      expect_error {|'\n'|} ~code:Character_literal ~at:"'" ~fixed:("'\\n'", "Character\"\\n\"");
-      expect_error {|'"'|} ~code:Character_literal ~at:"'" ~fixed:("'\"'", "Character\"\\\"\""));
-  Harness.test "an escape of another language becomes a code point" (fun () ->
-      expect_error {|"\x41"|} ~code:Invalid_escape ~at:"\\" ~fixed:("x41", "u{41}");
-      expect_error {|"\u00E9"|} ~code:Invalid_escape ~at:"\\" ~fixed:("u00E9", "u{E9}");
-      expect_error {|"\U0001F600"|} ~code:Invalid_escape ~at:"\\" ~fixed:("U0001F600", "u{1F600}");
-      expect_error {|"\a"|} ~code:Invalid_escape ~at:"\\" ~fixed:("\"\\a\"", "\"\\u{7}\""));
+  Harness.test "a character literal is rejected" (fun () ->
+      expect_error "'a'" ~code:Character_literal ~at:"'";
+      expect_error {|'\n'|} ~code:Character_literal ~at:"'";
+      expect_error {|'"'|} ~code:Character_literal ~at:"'");
+  Harness.test "an escape of another language is rejected" (fun () ->
+      expect_error {|"\x41"|} ~code:Invalid_escape ~at:"\\";
+      expect_error {|"\u00E9"|} ~code:Invalid_escape ~at:"\\";
+      expect_error {|"\U0001F600"|} ~code:Invalid_escape ~at:"\\";
+      expect_error {|"\a"|} ~code:Invalid_escape ~at:"\\");
   Harness.test "an escape of another language gives the string its character" (fun () ->
       expect_equal_lists Fun.id "tokens" [ {|"A\x1Bé"|}; "NL" ] (list_tokens {|"\x41\e\u00E9"|}));
   Harness.test "an escaped single quote needs no escape" (fun () ->
-      expect_error {|"it\'s"|} ~code:Invalid_escape ~at:"\\" ~fixed:("\"it\\'s\"", "\"it's\""));
-  Harness.test "a surrogate written with four digits has no fix" (fun () ->
+      expect_error {|"it\'s"|} ~code:Invalid_escape ~at:"\\");
+  Harness.test "a surrogate written with four digits is rejected" (fun () ->
       expect_error {|"\uD800"|} ~code:Invalid_escape ~at:"\\");
-  Harness.test "an f-string becomes an ordinary string" (fun () ->
-      expect_error {|f"Hello {name}"|} ~code:String_prefix ~at:"f"
-        ~fixed:("f\"Hello {name}\"", "\"Hello ${name}\"");
-      expect_error {|f"{{{user.name}}}"|} ~code:String_prefix ~at:"f"
-        ~fixed:("f\"{{{user.name}}}\"", "\"{${user.name}}\"");
-      expect_error {|f""|} ~code:String_prefix ~at:"f" ~fixed:("f\"\"", "\"\""));
-  Harness.test "an f-string with a format specification has no fix" (fun () ->
+  Harness.test "an f-string is rejected" (fun () ->
+      expect_error {|f"Hello {name}"|} ~code:String_prefix ~at:"f";
+      expect_error {|f"{{{user.name}}}"|} ~code:String_prefix ~at:"f";
+      expect_error {|f""|} ~code:String_prefix ~at:"f");
+  Harness.test "an f-string with a format specification is rejected" (fun () ->
       expect_error {|f"{value:.2f}"|} ~code:String_prefix ~at:"f";
       expect_error {|f"{}"|} ~code:String_prefix ~at:"f");
-  Harness.test "an f-string recovers as the string its fix writes" (fun () ->
-      expect_equal_lists Fun.id "tokens" [ "x"; "="; {|"a ${}"|}; "NL" ]
-        (list_tokens {|x = f"a {b}"|}));
-  Harness.test "an r-string becomes a raw string" (fun () ->
-      expect_error {|r"\d+"|} ~code:String_prefix ~at:"r" ~fixed:("r\"\\d+\"", "\"\"\"\\d+\"\"\"");
+  Harness.test "an r-string is rejected and recovers as a raw string" (fun () ->
+      expect_error {|r"\d+"|} ~code:String_prefix ~at:"r";
       expect_equal_lists Fun.id "tokens" [ {|"\\d+"|}; "NL" ] (list_tokens {|r"\d+"|}));
-  Harness.test "a byte string has no fix" (fun () ->
+  Harness.test "a byte string is rejected" (fun () ->
       expect_error {|b"abc"|} ~code:String_prefix ~at:"b";
       expect_equal_lists Fun.id "tokens" [ {|"abc"|}; "NL" ] (list_tokens {|b"abc"|}));
-  Harness.test "a byte literal becomes a tagged string" (fun () ->
-      expect_error "b'a'" ~code:Character_literal ~at:"b" ~fixed:("b'a'", "UInt8\"a\""));
+  Harness.test "a byte literal is rejected" (fun () ->
+      expect_error "b'a'" ~code:Character_literal ~at:"b");
   Harness.test "a name before a string that is not a prefix is a name" (fun () ->
       expect_equal_lists Fun.id "tokens" [ "g"; {|"a"|}; "NL" ] (list_tokens {|g"a"|}));
-  Harness.test "a Rust raw string with hashes becomes a raw string" (fun () ->
-      expect_error {|r#"\d+"#|} ~code:String_prefix ~at:"r"
-        ~fixed:("r#\"\\d+\"#", "\"\"\"\\d+\"\"\"");
-      expect_error {|r##"say "hi" now"##|} ~code:String_prefix ~at:"r"
-        ~fixed:("r##\"say \"hi\" now\"##", "\"\"\"say \"hi\" now\"\"\"");
-      expect_error {|r#"a"""b"#|} ~code:String_prefix ~at:"r"
-        ~fixed:("r#\"a\"\"\"b\"#", "\"\"\"\"a\"\"\"b\"\"\"\"");
+  Harness.test "a Rust raw string with hashes is rejected and recovers its text" (fun () ->
+      expect_error {|r#"\d+"#|} ~code:String_prefix ~at:"r";
+      expect_error {|r##"say "hi" now"##|} ~code:String_prefix ~at:"r";
+      expect_error {|r#"a"""b"#|} ~code:String_prefix ~at:"r";
       expect_equal_lists Fun.id "tokens" [ {|"say \"hi\" now"|}; "NL" ]
         (list_tokens {|r#"say "hi" now"#|}));
-  Harness.test "a Rust raw string whose fix would interpolate has no fix" (fun () ->
-      expect_error {|r#"a${b}"#|} ~code:String_prefix ~at:"r");
-  Harness.test "a Rust raw string that starts with a quote has no fix" (fun () ->
-      expect_error {|r#""a"#|} ~code:String_prefix ~at:"r");
-  Harness.test "a Rust raw string outside ASCII becomes a raw string" (fun () ->
-      expect_error "r#\"caf\u{E9}\"#" ~code:String_prefix ~at:"r"
-        ~fixed:("r#\"caf\u{E9}\"#", "\"\"\"caf\u{E9}\"\"\""));
-  Harness.test "a Rust raw string that ends with a quote has no fix" (fun () ->
+  Harness.test "a Rust raw string with interpolation syntax or boundary quotes" (fun () ->
+      expect_error {|r#"a${b}"#|} ~code:String_prefix ~at:"r";
+      expect_error {|r#""a"#|} ~code:String_prefix ~at:"r";
+      expect_error "r#\"caf\u{E9}\"#" ~code:String_prefix ~at:"r";
       expect_error {|r#"say "hi""#|} ~code:String_prefix ~at:"r");
-  Harness.test "a Rust raw string reports invalid UTF-8 in its text, as its fix would" (fun () ->
+  Harness.test "a Rust raw string reports invalid UTF-8 in its text" (fun () ->
       expect_equal_lists Fun.id "codes"
         [ "lexer.string_prefix"; "lexer.invalid_utf8" ]
         (list_codes "r#\"a\xFFb\"#");
-      expect_equal_lists Fun.id "codes" [ "lexer.invalid_utf8" ]
-        (list_codes (apply_machine_fixes "r#\"a\xFFb\"#"));
       expect_equal_lists Fun.id "tokens" [ {|"ab"|}; "NL" ] (list_tokens "r#\"a\xFFb\"#"));
   Harness.test "a Rust raw string reports a bidirectional control in its text" (fun () ->
       expect_equal_lists Fun.id "codes"
         [ "lexer.string_prefix"; "lexer.forbidden_character" ]
         (list_codes "r#\"a\xE2\x80\xAEb\"#"));
-  Harness.test "a Python string with three quotes loses its prefix" (fun () ->
-      expect_error "f\"\"\"\n  Hello {name}\n  \"\"\"" ~code:String_prefix ~at:"f"
-        ~fixed:("f\"\"\"\n  Hello {name}", "\"\"\"\n  Hello ${name}");
-      expect_error {|r"""\d+"""|} ~code:String_prefix ~at:"r"
-        ~fixed:("r\"\"\"\\d+\"\"\"", "\"\"\"\\d+\"\"\""));
-  Harness.test "a Python string with three quotes and a backslash has no fix" (fun () ->
+  Harness.test "a Python string with three quotes is rejected" (fun () ->
+      expect_error "f\"\"\"\n  Hello {name}\n  \"\"\"" ~code:String_prefix ~at:"f";
+      expect_error {|r"""\d+"""|} ~code:String_prefix ~at:"r";
       expect_error "f\"\"\"\n  a\\nb\n  \"\"\"" ~code:String_prefix ~at:"f");
-  Harness.test "a C# verbatim string with a doubled quote has no fix" (fun () ->
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts {|@"a""b"|} ~code:String_prefix));
-  Harness.test "a C# string becomes a Truss string" (fun () ->
-      expect_error {|$"Hello {name}"|} ~code:String_prefix ~at:"$"
-        ~fixed:("$\"Hello {name}\"", "\"Hello ${name}\"");
-      expect_error {|@"C:\logs"|} ~code:String_prefix ~at:"@"
-        ~fixed:("@\"C:\\logs\"", "\"\"\"C:\\logs\"\"\"");
+  Harness.test "a C# string is rejected" (fun () ->
+      expect_error {|$"Hello {name}"|} ~code:String_prefix ~at:"$";
+      expect_error {|@"C:\logs"|} ~code:String_prefix ~at:"@";
       expect_error {|Path$"{name}"|} ~code:String_prefix ~at:"$");
-  Harness.test "a template literal becomes an ordinary string" (fun () ->
-      expect_error "`Hello ${name}`" ~code:String_delimiter ~at:"`"
-        ~fixed:("`Hello ${name}`", "\"Hello ${name}\"");
-      expect_error "`say \"hi\"`" ~code:String_delimiter ~at:"`"
-        ~fixed:("`say \"hi\"`", "\"say \\\"hi\\\"\"");
+  Harness.test "a template literal is rejected and recovers as an ordinary string" (fun () ->
+      expect_error "`Hello ${name}`" ~code:String_delimiter ~at:"`";
+      expect_error "`say \"hi\"`" ~code:String_delimiter ~at:"`";
       expect_equal_lists Fun.id "tokens" [ {|"Hello ${}"|}; "NL" ] (list_tokens "`Hello ${name}`"));
-  Harness.test "a string between single quotes becomes an ordinary string" (fun () ->
-      expect_error "'abc'" ~code:String_delimiter ~at:"'" ~fixed:("'abc'", "\"abc\"");
-      expect_error "''" ~code:String_delimiter ~at:"'" ~fixed:("''", "\"\"");
-      expect_equal_lists Fun.id "fixed"
-        [ {|print("say \"hi\"", 'x y')|}; {|print('say "hi"', "x y")|} ]
-        (list_fixed_texts {|print('say "hi"', 'x y')|} ~code:String_delimiter));
-  Harness.test "a lifetime has no fix" (fun () ->
+  Harness.test "a string between single quotes is rejected" (fun () ->
+      expect_error "'abc'" ~code:String_delimiter ~at:"'";
+      expect_error "''" ~code:String_delimiter ~at:"'");
+  Harness.test "a lifetime is rejected" (fun () ->
       expect_error "x: &'a str" ~code:Lifetime ~at:"'";
       expect_equal_lists Fun.id "codes"
         [ "lexer.lifetime"; "lexer.lifetime" ]
         (list_codes "f<'a>(x: &'a str)"));
-  Harness.test "Swift's interpolation becomes ${...}" (fun () ->
-      expect_error {|"Hello \(user.name)"|} ~code:Invalid_escape ~at:"\\"
-        ~fixed:("\\(user.name)", "${user.name}"));
-  Harness.test "curly quotes around text that a string reads differently have no fix" (fun () ->
+  Harness.test "Swift's interpolation is rejected" (fun () ->
+      expect_error {|"Hello \(user.name)"|} ~code:Invalid_escape ~at:"\\");
+  Harness.test "curly quotes are rejected and recover as a string" (fun () ->
       expect_error "\u{201C}a\\nb\u{201D}" ~code:Confusable_character ~at:"\u{201C}";
       expect_error "\u{201C}a${b}\u{201D}" ~code:Confusable_character ~at:"\u{201C}";
-      expect_error "\u{201C}say \"hi\"\u{201D}" ~code:Confusable_character ~at:"\u{201C}");
-  Harness.test "curly quotes become straight quotes" (fun () ->
-      expect_error "\u{201C}text\u{201D}" ~code:Confusable_character ~at:"\u{201C}"
-        ~fixed:("“text”", "\"text\"");
-      expect_error "\u{2018}text\u{2019}" ~code:Confusable_character ~at:"\u{2018}"
-        ~fixed:("‘text’", "\"text\"");
+      expect_error "\u{201C}say \"hi\"\u{201D}" ~code:Confusable_character ~at:"\u{201C}";
+      expect_error "\u{201C}text\u{201D}" ~code:Confusable_character ~at:"\u{201C}";
+      expect_error "\u{2018}text\u{2019}" ~code:Confusable_character ~at:"\u{2018}";
       expect_equal_lists Fun.id "tokens" [ {|"text"|}; "NL" ] (list_tokens "\u{201C}text\u{201D}"));
   Harness.test "quotes touching a name are not a character literal" (fun () ->
       expect_equal_lists Fun.id "codes"
@@ -424,22 +339,20 @@ let () =
       expect_tokens "\"\"\"\r\n  a\r\n  b\r\n  \"\"\"" [ {|"a\nb"|}; "NL" ]);
   Harness.test "a run of more quotes than the delimiter" (fun () ->
       expect_error {|"""a""""|} ~code:Raw_string_quotes ~at:{|""""|});
-  Harness.test "a closing delimiter after text moves to its own line" (fun () ->
+  Harness.test "a closing delimiter after text is reported" (fun () ->
       expect_error
         (join_lines [ {|"""|}; {|  text"""|} ])
-        ~code:Raw_string_closing_not_alone ~at:{|"""|} ~occurrence:2
-        ~fixed:({|text"""|}, "text\n  \"\"\""));
+        ~code:Raw_string_closing_not_alone ~at:{|"""|} ~occurrence:2);
   Harness.test "a line that does not start with the indentation" (fun () ->
       expect_error
         (join_lines [ {|"""|}; "  spaces"; "\ttab"; {|  """|} ])
-        ~code:Raw_string_indentation ~at:"\ttab" ~fixed:("\ttab", "  tab"));
+        ~code:Raw_string_indentation ~at:"\ttab");
   Harness.test "Python's empty triple-quoted string gets a note" (fun () ->
       match snd (lex {|x = """"""|}) with
       | [ { notes = [ (_, note) ]; _ } ] when String.ends_with ~suffix:{|`""`.|} note -> ()
       | _ -> Harness.fail "expected one diagnostic, with a note suggesting an empty string");
   Harness.test "an unterminated one-line raw string closes at the end of its line" (fun () ->
-      expect_error "\"\"\"abc\nx" ~code:Unterminated_string ~at:"\""
-        ~fixed:("\"\"\"abc", "\"\"\"abc\"\"\""));
+      expect_error "\"\"\"abc\nx" ~code:Unterminated_string ~at:"\"");
   Harness.test "an unterminated multi-line raw string runs to the end of the file" (fun () ->
       let text = join_lines [ "fn f() {"; {|  let s = """|}; "    text"; "}"; "fn g() {}" ] in
       expect_error text ~code:Unterminated_string ~at:{|"""|};
@@ -448,39 +361,36 @@ let () =
       | _ -> Harness.fail "expected a note at the line where the string seems to end")
 
 let () =
-  Harness.test "a comment at the end of a line is deleted with the spaces before it" (fun () ->
-      expect_error "let a = 1 // one" ~code:Comment ~at:"//" ~fixed:("let a = 1 // one", "let a = 1"));
-  Harness.test "a comment on its own line is deleted with its line" (fun () ->
-      expect_error "a\n// note\nb" ~code:Comment ~at:"//" ~fixed:("a\n// note\nb", "a\nb");
-      expect_error "a\n# note\nb" ~code:Comment ~at:"#" ~fixed:("a\n# note\nb", "a\nb"));
-  Harness.test "a block comment between tokens is replaced by a space" (fun () ->
-      expect_error "a /* x */ + b" ~code:Comment ~at:"/*" ~fixed:("a /* x */ + b", "a + b");
-      expect_error "a /* x /* y */ */ b" ~code:Comment ~at:"/*" ~fixed:("a /* x /* y */ */ b", "a b"));
-  Harness.test "a block comment across lines between tokens is replaced by a line break" (fun () ->
-      expect_error "a /* x\n */ b" ~code:Comment ~at:"/*" ~fixed:("a /* x\n */ b", "a\nb"));
-  Harness.test "an unterminated block comment has no fix" (fun () ->
+  Harness.test "a comment at the end of a line is reported" (fun () ->
+      expect_error "let a = 1 // one" ~code:Comment ~at:"//");
+  Harness.test "a comment on its own line is reported" (fun () ->
+      expect_error "a\n// note\nb" ~code:Comment ~at:"//";
+      expect_error "a\n# note\nb" ~code:Comment ~at:"#");
+  Harness.test "a block comment between tokens is reported" (fun () ->
+      expect_error "a /* x */ + b" ~code:Comment ~at:"/*";
+      expect_error "a /* x /* y */ */ b" ~code:Comment ~at:"/*");
+  Harness.test "a block comment across lines between tokens is reported" (fun () ->
+      expect_error "a /* x\n */ b" ~code:Comment ~at:"/*");
+  Harness.test "an unterminated block comment is reported" (fun () ->
       expect_error "a /* never closed\nb" ~code:Comment ~at:"/*");
   Harness.test "a block comment across lines separates statements" (fun () ->
       expect_equal_lists Fun.id "tokens" [ "a"; "NL"; "b"; "NL" ] (list_tokens "a /* x\n */ b"));
   Harness.test "a semicolon" (fun () ->
-      expect_error "let a = 1;" ~code:Semicolon ~at:";" ~fixed:("let a = 1;", "let a = 1");
-      expect_error "  a; b" ~code:Semicolon ~at:";" ~fixed:("a; b", "a\n  b");
-      expect_error "{ a; }" ~code:Semicolon ~at:";" ~fixed:("{ a; }", "{ a }"));
+      expect_error "let a = 1;" ~code:Semicolon ~at:";";
+      expect_error "  a; b" ~code:Semicolon ~at:";";
+      expect_error "{ a; }" ~code:Semicolon ~at:";");
   Harness.test "a semicolon mid-line separates statements" (fun () ->
       expect_equal_lists Fun.id "tokens" [ "a"; "NL"; "b"; "NL" ] (list_tokens "a; b"));
-  Harness.test "a semicolon before a comment ends no statement" (fun () ->
-      expect_equal_lists Fun.id "fixed" [ "a // note" ]
-        (list_fixed_texts "a; // note" ~code:Semicolon));
   Harness.test "a semicolon before a multi-line comment separates statements once" (fun () ->
       expect_equal_lists Fun.id "tokens" [ "a"; "NL"; "b"; "NL" ] (list_tokens "a; /* x\n */ b"));
   Harness.test "an apostrophe after a name is not a string" (fun () ->
       expect_equal_lists Fun.id "codes"
         [ "lexer.unexpected_character"; "lexer.unexpected_character" ]
         (list_codes "don't it's");
-      expect_error "f('ab')" ~code:String_delimiter ~at:"'" ~fixed:("f('ab')", "f(\"ab\")"));
+      expect_error "f('ab')" ~code:String_delimiter ~at:"'");
   Harness.test "strict equality" (fun () ->
-      expect_error "a === b" ~code:Strict_equality ~at:"===" ~fixed:("a === b", "a == b");
-      expect_error "a !== b" ~code:Strict_equality ~at:"!==" ~fixed:("a !== b", "a != b"));
+      expect_error "a === b" ~code:Strict_equality ~at:"===";
+      expect_error "a !== b" ~code:Strict_equality ~at:"!==");
   Harness.test "a longer run of = is not strict equality" (fun () ->
       expect_tokens "a ==== b" [ "a"; "=="; "=="; "b"; "NL" ]);
   Harness.test "characters Truss does not use" (fun () ->
@@ -505,12 +415,10 @@ let () =
 
 let () =
   Harness.test "a float with no digit on one side of its point" (fun () ->
-      expect_error "x = 1." ~code:Number_missing_digits ~at:"." ~fixed:("x = 1.", "x = 1.0");
-      expect_error "x = .5" ~code:Number_missing_digits ~at:"." ~fixed:("x = .5", "x = 0.5");
-      expect_error "f(.5e3, y)" ~code:Number_missing_digits ~at:"."
-        ~fixed:("f(.5e3, y)", "f(0.5e3, y)");
-      expect_error "return .25" ~code:Number_missing_digits ~at:"."
-        ~fixed:("return .25", "return 0.25");
+      expect_error "x = 1." ~code:Number_missing_digits ~at:".";
+      expect_error "x = .5" ~code:Number_missing_digits ~at:".";
+      expect_error "f(.5e3, y)" ~code:Number_missing_digits ~at:".";
+      expect_error "return .25" ~code:Number_missing_digits ~at:".";
       expect_equal_lists Fun.id "tokens" [ "x"; "="; "1e0"; "NL" ] (list_tokens "x = 1."));
   Harness.test "a point after an operand is a member access" (fun () ->
       expect_tokens "1.max(2)" [ "1"; "."; "max"; "("; "2"; ")"; "NL" ];
@@ -518,41 +426,37 @@ let () =
       expect_tokens "1..2" [ "1"; ".."; "2"; "NL" ];
       expect_tokens "pair.5" [ "pair"; "."; "5"; "NL" ];
       expect_tokens "items[0].5" [ "items"; "["; "0"; "]"; "."; "5"; "NL" ]);
-  Harness.test "C++'s digit separator becomes an underscore" (fun () ->
-      expect_error "1'000'000" ~code:Number_digit_separator ~at:"'" ~fixed:("1'000'000", "1_000_000");
+  Harness.test "C++'s digit separator is rejected and recovers as an integer" (fun () ->
+      expect_error "1'000'000" ~code:Number_digit_separator ~at:"'";
       expect_equal_lists Fun.id "tokens" [ "1000000"; "NL" ] (list_tokens "1'000'000"));
-  Harness.test "a hexadecimal float has no fix" (fun () ->
+  Harness.test "a hexadecimal float is rejected" (fun () ->
       expect_error "0x1p3" ~code:Number_hexadecimal_float ~at:"0";
       expect_error "0x1.8p-3" ~code:Number_hexadecimal_float ~at:"0";
       expect_equal_lists Fun.id "tokens" [ "1"; "NL" ] (list_tokens "0x1.8p3"));
   Harness.test "a method call on a hexadecimal literal is not a hexadecimal float" (fun () ->
       expect_tokens "0xFF.abs()" [ "255"; "."; "abs"; "("; ")"; "NL" ];
       expect_tokens "0x1.bad" [ "1"; "."; "bad"; "NL" ]);
-  Harness.test "an attribute has no fix" (fun () ->
+  Harness.test "an attribute is rejected" (fun () ->
       expect_error "#[derive(Debug)]\ntype Point(x: Int64)" ~code:Attribute ~at:"#";
       expect_error "#![allow(unused)]\nx" ~code:Attribute ~at:"#");
-  Harness.test "an operator of another language becomes Truss's" (fun () ->
-      expect_error "a <> b" ~code:Foreign_operator ~at:"<>" ~fixed:("a <> b", "a != b");
-      expect_error "0..<count" ~code:Foreign_operator ~at:"..<" ~fixed:("<count", "count");
+  Harness.test "an operator of another language is rejected and recovers" (fun () ->
+      expect_error "a <> b" ~code:Foreign_operator ~at:"<>";
+      expect_error "0..<count" ~code:Foreign_operator ~at:"..<";
       expect_equal_lists Fun.id "tokens" [ "a"; "!="; "b"; "NL" ] (list_tokens "a <> b"));
-  Harness.test "a path written with `::` becomes a path written with `.`" (fun () ->
-      expect_error "json::parse(text)" ~code:Path_separator ~at:"::"
-        ~fixed:("json::parse", "json.parse");
-      expect_error "Shape::Circle" ~code:Path_separator ~at:"::"
-        ~fixed:("Shape::Circle", "Shape.Circle");
+  Harness.test "a path written with `::` is rejected and recovers with `.`" (fun () ->
+      expect_error "json::parse(text)" ~code:Path_separator ~at:"::";
+      expect_error "Shape::Circle" ~code:Path_separator ~at:"::";
       expect_equal_lists Fun.id "tokens" [ "json"; "."; "parse"; "NL" ] (list_tokens "json::parse");
       expect_equal_lists Fun.id "tokens"
         [ "parse"; "::"; "<"; "Int64"; ">" ]
         (list_tokens "parse::<Int64>"));
-  Harness.test "three dots between operands are either range" (fun () ->
-      expect_error "1...5" ~code:Foreign_operator ~at:"..." ~fixed:("1...5", "1..5")
-        ~alternatives:[ ("1...5", "1..=5") ];
+  Harness.test "three dots between operands are a range" (fun () ->
+      expect_error "1...5" ~code:Foreign_operator ~at:"...";
       expect_equal_lists Fun.id "tokens" [ "a"; "..="; "b"; "NL" ] (list_tokens "a...b"));
-  Harness.test "three dots alone are todo" (fun () ->
-      expect_error "fn f() { ... }" ~code:Foreign_operator ~at:"..."
-        ~fixed:("fn f() { ... }", "fn f() { todo }");
+  Harness.test "three dots alone recover as todo" (fun () ->
+      expect_error "fn f() { ... }" ~code:Foreign_operator ~at:"...";
       expect_equal_lists Fun.id "tokens" [ "{"; "todo"; "}"; "NL" ] (list_tokens "{ ... }"));
-  Harness.test "three dots before an operand have no fix" (fun () ->
+  Harness.test "three dots before an operand are rejected" (fun () ->
       expect_error "f(...items)" ~code:Foreign_operator ~at:"...";
       expect_equal_lists Fun.id "tokens" [ "f"; "("; "items"; ")"; "NL" ]
         (list_tokens "f(...items)"));
@@ -566,42 +470,22 @@ let () =
       expect_tokens "a := b" [ "a"; ":="; "b"; "NL" ];
       expect_tokens "a |> b" [ "a"; "|>"; "b"; "NL" ];
       expect_tokens "a\n  |> b" [ "a"; "|>"; "b"; "NL" ]);
-  Harness.test "a character that looks like punctuation becomes it" (fun () ->
-      expect_error "f\u{FF08}x)" ~code:Confusable_character ~at:"\u{FF08}" ~fixed:("f（x)", "f(x)");
-      expect_error "a \u{2264} b" ~code:Confusable_character ~at:"\u{2264}"
-        ~fixed:("a ≤ b", "a <= b");
-      expect_error "a\u{00A0}b" ~code:Confusable_character ~at:"\u{00A0}"
-        ~fixed:("a\u{00A0}b", "a b");
-      expect_error "\u{2200} x" ~code:Confusable_character ~at:"\u{2200}" ~fixed:("∀ x", "forall x");
+  Harness.test "a character that looks like punctuation is rejected and recovers" (fun () ->
+      expect_error "f\u{FF08}x)" ~code:Confusable_character ~at:"\u{FF08}";
+      expect_error "a \u{2264} b" ~code:Confusable_character ~at:"\u{2264}";
+      expect_error "a\u{00A0}b" ~code:Confusable_character ~at:"\u{00A0}";
+      expect_error "\u{2200} x" ~code:Confusable_character ~at:"\u{2200}";
       expect_equal_lists Fun.id "tokens" [ "a"; "<="; "b"; "NL" ] (list_tokens "a \u{2264} b"));
-  Harness.test "a string fix right after a string is withheld" (fun () ->
-      List.iter
-        (fun (text, code) ->
-          expect_equal_lists Fun.id ("fixed " ^ text) [] (list_fixed_texts text ~code))
-        [
-          ("x = \"\"$\"\"", Diagnostic.Code.String_prefix);
-          ("x = \"\"f\"a\"", String_prefix);
-          ("x = \"\"@\"a\"", String_prefix);
-          ("x = \"\"r#\"a\"#", String_prefix);
-          ("x = \"\"`a`", String_delimiter);
-          ("x = \"\"\u{201C}a\u{201D}", Confusable_character);
-        ]);
-  Harness.test "a fix whose code would join a neighbor is withheld" (fun () ->
+  Harness.test "habits adjacent to neighboring tokens are still reported" (fun () ->
       expect_error "p\u{2200}x" ~code:Confusable_character ~at:"\u{2200}";
       expect_error "a\u{2013}>b" ~code:Confusable_character ~at:"\u{2013}";
-      expect_error "a\u{2013}b" ~code:Confusable_character ~at:"\u{2013}" ~fixed:("a–b", "a-b");
+      expect_error "a\u{2013}b" ~code:Confusable_character ~at:"\u{2013}";
       expect_error "fn.5" ~code:Number_missing_digits ~at:".";
       expect_error "a<>=b" ~code:Foreign_operator ~at:"<>";
       expect_error "a..<.b" ~code:Foreign_operator ~at:"..<";
       expect_error "Co@\"x\"" ~code:String_prefix ~at:"@";
       expect_error "Co`x`" ~code:String_delimiter ~at:"`";
-      expect_error "x = 1u8.4" ~code:Number_suffix ~at:"u8";
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts "x =..<.y" ~code:Foreign_operator);
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts "f(01.: 0)" ~code:Number_leading_zero);
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts "x = 0..<.0" ~code:Foreign_operator);
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts "x = 0.'a" ~code:Number_missing_digits);
-      expect_equal_lists Fun.id "fixed" [ "a !=\u{21D2} b" ]
-        (list_fixed_texts "a \u{2260}\u{21D2} b" ~code:Confusable_character));
+      expect_error "x = 1u8.4" ~code:Number_suffix ~at:"u8");
   Harness.test "a float with no digit before its `.` and a suffix" (fun () ->
       expect_error "x = .5f" ~code:Number_missing_digits ~at:".";
       expect_equal_lists Fun.id "tokens" [ "x"; "="; "5e-1"; "NL" ] (list_tokens "x = .5f"));
@@ -621,36 +505,14 @@ let () =
         || lex_kind "100.0" <> lex_kind "1e2"
       then Harness.fail "equal floats lex as different tokens");
   Harness.test "`1.` at the end of a line is a float" (fun () ->
-      expect_error "x = 1.\nmax" ~code:Number_missing_digits ~at:"." ~fixed:("x = 1.", "x = 1.0"));
+      expect_error "x = 1.\nmax" ~code:Number_missing_digits ~at:".");
   Harness.test "`1.` in an interpolation is a float" (fun () ->
       expect_equal_lists Fun.id "tokens"
         (list_interpolation_tokens "\"${1.0}\"" 0)
         (list_interpolation_tokens "\"${1.}\"" 0));
   Harness.test "`1.` before a member is an integer" (fun () ->
       expect_tokens "1.max" [ "1"; "."; "max"; "NL" ];
-      expect_tokens "1..2" [ "1"; ".."; "2"; "NL" ]);
-  Harness.test "a file recovers as its machine-applicable fixes write" (fun () ->
-      List.iter
-        (fun text ->
-          expect_equal_lists Fun.id
-            ("recovered tokens of " ^ String.escaped text)
-            (list_recovered_tokens (apply_machine_fixes text))
-            (list_recovered_tokens text))
-        [
-          "f(a\n\u{202E}let x = 1\n";
-          "let middle = items[;let total = 1\n";
-          "a = 1\n\u{2003}\nlet b = 2\n";
-          "x = f\"a {b} c\"\n";
-          "if a === b \u{2264} c { f(x\u{FF09} }\n";
-          "push(item: name\u{2192}'e)\n";
-        ]);
-  Harness.test "an interpolation that holds a rejected character has no fix" (fun () ->
-      expect_equal_lists Fun.id "fixed" []
-        (list_fixed_texts "\"a ${\\} b\"" ~code:Empty_interpolation));
-  Harness.test "the indentation fix keeps a forbidden character whole" (fun () ->
-      expect_equal_lists Fun.id "fixed"
-        [ "x = \"\"\"\n  \u{0085} a\n  \"\"\"\n" ]
-        (list_fixed_texts "x = \"\"\"\n\u{0085} a\n  \"\"\"\n" ~code:Raw_string_indentation))
+      expect_tokens "1..2" [ "1"; ".."; "2"; "NL" ])
 
 let () =
   Harness.test "a line break ends a statement" (fun () ->
@@ -675,46 +537,29 @@ let () =
       if tokens.(2).blank_line_before then Harness.fail "b has no blank line before it")
 
 let () =
-  Harness.test "two unclosed brackets inside another each close before its closer" (fun () ->
-      expect_equal_lists Fun.id "fixed" [ "f({[1, 2})"; "f({[1, 2])" ]
-        (list_fixed_texts "f({[1, 2)" ~code:Unclosed_bracket));
   Harness.test "a closer with no opener among open brackets is dropped" (fun () ->
       expect_error "f(1 ] , 2)" ~code:Unmatched_closing_bracket ~at:"]";
       expect_equal_lists Fun.id "tokens"
         [ "f"; "("; "1"; ","; "2"; ")"; "NL" ]
         (list_tokens "f(1 ] , 2)"));
   Harness.test "an unclosed bracket inside another" (fun () ->
-      expect_error "f(1, [2)" ~code:Unclosed_bracket ~at:"[" ~fixed:("f(1, [2)", "f(1, [2])");
+      expect_error "f(1, [2)" ~code:Unclosed_bracket ~at:"[";
       expect_equal_lists Fun.id "tokens"
         [ "f"; "("; "1"; ","; "["; "2"; "+]"; ")"; "NL" ]
         (list_tokens "f(1, [2)"));
-  Harness.test "the indentation says where a bracket was meant to close" (fun () ->
-      expect_error "fn f() {\n  let x = [1, 2\n  g(x)\n}\n" ~code:Unclosed_bracket ~at:"["
-        ~fixed:("let x = [1, 2", "let x = [1, 2]");
-      expect_error "f(\n  a,\n  b\n" ~code:Unclosed_bracket ~at:"(" ~fixed:("b", "b)"));
-  Harness.test "a closer goes after the last token, not inside a comment that ends the line"
-    (fun () ->
-      expect_equal_lists Fun.id "fixed" [ "f(a, b) // note\n" ]
-        (list_fixed_texts "f(a, b // note\n" ~code:Unclosed_bracket));
-  Harness.test "a closer goes after a nested group, not inside it" (fun () ->
-      expect_equal_lists Fun.id "fixed" [ "x = m(a {\n  b\n})\n" ]
-        (list_fixed_texts "x = m(a {\n  b\n}\n" ~code:Unclosed_bracket));
-  Harness.test "a bracket whose closer a cut-off string swallowed has no fix" (fun () ->
-      expect_equal_lists Fun.id "fixed" [] (list_fixed_texts "f(a, \"b)\n" ~code:Unclosed_bracket);
-      expect_equal_lists Fun.id "fixed" []
-        (list_fixed_texts "f(a, \"b)\n" ~code:Unterminated_string);
-      expect_equal_lists Fun.id "fixed" [ "f(a, \"b\"\n" ]
-        (list_fixed_texts "f(a, \"b\n" ~code:Unterminated_string));
-  Harness.test "a missing } goes on a line of its own" (fun () ->
-      expect_error "fn f() {\n  body\n" ~code:Unclosed_bracket ~at:"{" ~fixed:("body\n", "body\n}\n"));
+  Harness.test "unclosed brackets in indented blocks are reported" (fun () ->
+      expect_error "fn f() {\n  let x = [1, 2\n  g(x)\n}\n" ~code:Unclosed_bracket ~at:"[";
+      expect_error "f(\n  a,\n  b\n" ~code:Unclosed_bracket ~at:"(");
+  Harness.test "a missing } is reported" (fun () ->
+      expect_error "fn f() {\n  body\n" ~code:Unclosed_bracket ~at:"{");
   Harness.test "a closer that matches nothing is dropped" (fun () ->
       expect_error "a }" ~code:Unmatched_closing_bracket ~at:"}";
       expect_equal_lists Fun.id "tokens" [ "a"; "NL" ] (list_tokens "a }"));
   Harness.test "a bracket still open at the end of the file" (fun () ->
-      expect_error "let x = (1\n" ~code:Unclosed_bracket ~at:"(" ~fixed:("let x = (1", "let x = (1)"));
+      expect_error "let x = (1\n" ~code:Unclosed_bracket ~at:"(");
   Harness.test "a definition in column 0 closes open brackets" (fun () ->
       let text = "fn a() {\n  f(1,\nfn b() {}\n" in
-      expect_error text ~code:Unclosed_bracket ~at:"(" ~occurrence:2 ~fixed:("f(1,", "f(1,)\n}");
+      expect_error text ~code:Unclosed_bracket ~at:"(" ~occurrence:2;
       expect_equal_lists Fun.id "tokens"
         [
           "fn";
@@ -738,7 +583,7 @@ let () =
           "NL";
         ]
         (list_tokens text));
-  Harness.test "a closer before a deleted character stays inside its interpolation" (fun () ->
+  Harness.test "a closer before a forbidden character stays inside its interpolation" (fun () ->
       let text = "x = \"${f(a\u{200B}\n" in
       match (fst (lex text)).(2).kind with
       | String { rest = [| (interpolation, _) |]; _ } ->
@@ -769,22 +614,7 @@ let () =
         Harness.fail "%d shown" (List.length shown);
       match List.rev shown with
       | last :: _ when last.code = Too_many_diagnostics -> ()
-      | _ -> Harness.fail "the last one counts the rest");
-  Harness.test "diagnostics past the limit do not cost the shown ones their fixes" (fun () ->
-      let text = String.concat "" (List.init 250 (Printf.sprintf "a%d;\n")) in
-      List.iteri
-        (fun index (diagnostic : Diagnostic.t) ->
-          if index < Description.For_testing.limit && diagnostic.fixes = [] then
-            Harness.fail "diagnostic %d has no fix" index)
-        (snd (lex text)));
-  Harness.test "overlapping edits are refused" (fun () ->
-      let fix =
-        Diagnostic.For_rendering.fix "x"
-          [ Diagnostic.delete (Source.make_span 0 2); Diagnostic.delete (Source.make_span 1 3) ]
-      in
-      match Diagnostic.apply_edits "abc" fix.edits with
-      | _ -> Harness.fail "expected Invalid_argument"
-      | exception Invalid_argument _ -> ())
+      | _ -> Harness.fail "the last one counts the rest")
 
 let semicolon_source = Source.create ~path:"test.truss" "let a = 1;\n"
 
@@ -792,7 +622,6 @@ let make_semicolon_diagnostic severity =
   let semicolon = Source.make_span 9 10 in
   Diagnostic.For_rendering.make ~severity ~code:(Lexer Semicolon)
     ~notes:[ (Source.make_span 0 3, "The statement starts here.") ]
-    ~fixes:[ Diagnostic.For_rendering.fix "Delete the semicolon." [ Diagnostic.delete semicolon ] ]
     semicolon "A semicolon ends no statement."
 
 let remove_escapes text =
@@ -822,8 +651,7 @@ let has_line_ending_in_color text =
   scan 0 ~is_open:false
 
 let () =
-  Harness.test "a diagnostic renders as its header, line, notes, and fixes, then a blank line"
-    (fun () ->
+  Harness.test "a diagnostic renders as its header, line, and notes, then a blank line" (fun () ->
       Harness.expect_string
         ~expected:
           (String.concat "\n"
@@ -832,8 +660,6 @@ let () =
                "  | let a = 1;";
                "  |          ^";
                "  note: test.truss:1:1: The statement starts here.";
-               "  fix: Delete the semicolon.";
-               "    delete \";\" at test.truss:1:10";
                "";
                "";
              ])
@@ -854,30 +680,6 @@ let () =
           (Diagnostic.Error, "\027[1;31merror[lexer.semicolon]\027[0m");
           (Warning, "\027[1;33mwarning[lexer.semicolon]\027[0m");
         ])
-
-let () =
-  Harness.test "the fixes for errors in two definitions each remove only their own error" (fun () ->
-      let text =
-        "fn a() {\n  let userName = 1;\n  f(1,\n}\nfn b() {\n  let x = 0755 // note\n}\n"
-      in
-      let before = List.sort compare (list_codes text) in
-      List.iter
-        (fun (diagnostic : Diagnostic.t) ->
-          List.iter
-            (fun (fix : Source.span Diagnostic.fix) ->
-              let expected =
-                let rec remove_one = function
-                  | [] -> []
-                  | code :: rest ->
-                      if code = Diagnostic.Code.name diagnostic.code then rest
-                      else code :: remove_one rest
-                in
-                remove_one before
-              in
-              expect_equal_lists Fun.id "codes after the fix" expected
-                (List.sort compare (list_codes (Diagnostic.apply_edits text fix.edits))))
-            diagnostic.fixes)
-        (snd (lex text)))
 
 let read_document = Parse_support.read_document
 let list_block_after = Documents.list_block_after
