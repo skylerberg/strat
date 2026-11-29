@@ -203,18 +203,7 @@ and parse_function_type cursor ~clauses:with_clauses =
   let output =
     if Cursor.accept_punctuation cursor Arrow then Some (parse_type_expression cursor) else None
   in
-  let clauses =
-    if with_clauses then
-      let rec gather clauses =
-        match Cursor.peek_kind cursor with
-        | Keyword (Uses | Cost | Requires | Ensures) -> gather (parse_clause cursor :: clauses)
-        | Keyword Decreases -> Cursor.fail cursor (Function_type_clause Token.Decreases)
-        | Keyword Modifies -> Cursor.fail cursor (Function_type_clause Token.Modifies)
-        | _ -> List.rev clauses
-      in
-      gather []
-    else []
-  in
+  let clauses = if with_clauses then parse_clauses cursor ~in_function_type:true else [] in
   List.iter
     (fun (clause : Syntax.clause) ->
       let has_unless =
@@ -243,12 +232,12 @@ and parse_function_type cursor ~clauses:with_clauses =
       | Requires _ | Ensures _ | Decreases _ | Modifies _ | Uses _ | Clause_error -> ())
     clauses;
   let is_named (input : Syntax.function_input) = Option.is_some input.name in
-  let has_callback_contract =
+  let needs_named_inputs =
     List.exists (fun (clause : Syntax.clause) ->
-        match clause.kind with Requires _ | Ensures _ -> true | _ -> false)
+        match clause.kind with Requires _ | Ensures _ | Modifies _ -> true | _ -> false)
   in
   let span = (Cursor.lookup_token cursor start).span in
-  if has_callback_contract clauses then
+  if needs_named_inputs clauses then
     begin if not (List.for_all is_named inputs) then
       Cursor.report cursor span Function_type_needs_names
     end
@@ -402,6 +391,50 @@ and parse_condition_atoms cursor =
 
 and parse_expression_list cursor =
   Cursor.parse_separated cursor ~separator:Comma (fun cursor -> parse_expression cursor)
+
+and reject_repeated_clause cursor ~start clauses (clause : Syntax.clause) =
+  let reject_repeated is_same problem =
+    if List.exists (fun (earlier : Syntax.clause) -> is_same earlier.kind) clauses then
+      Cursor.report cursor (Cursor.lookup_token cursor start).span problem
+  in
+  match clause.kind with
+  | Uses _ -> reject_repeated (function Uses _ -> true | _ -> false) Repeated_uses
+  | Decreases _ -> reject_repeated (function Decreases _ -> true | _ -> false) Repeated_decreases
+  | Modifies _ -> reject_repeated (function Modifies _ -> true | _ -> false) Repeated_modifies
+  | Requires _ | Ensures _ | Cost _ | Clause_error -> ()
+
+and parse_clauses cursor ~in_function_type =
+  let rec gather clauses =
+    let start = Cursor.index cursor in
+    match Cursor.peek_kind cursor with
+    | Keyword Decreases when in_function_type ->
+        Cursor.fail cursor (Function_type_clause Token.Decreases)
+    | kind when is_clause_keyword kind ->
+        let clause =
+          if in_function_type then parse_clause cursor
+          else
+            match parse_clause cursor with
+            | clause -> clause
+            | exception Cursor.Failed ->
+                let rec skip () =
+                  match Cursor.peek_kind cursor with
+                  | kind when is_clause_keyword kind -> ()
+                  | Punctuation (Open Curly) | End_of_file -> ()
+                  | Newline when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) -> ()
+                  | _ ->
+                      Cursor.skip_one cursor;
+                      skip ()
+                in
+                skip ();
+                { kind = Clause_error; condition = None; id = Cursor.allocate_id_from cursor start }
+        in
+        reject_repeated_clause cursor ~start clauses clause;
+        gather (clause :: clauses)
+    | _ -> List.rev clauses
+  in
+  gather []
+
+and parse_signature_clauses cursor = parse_clauses cursor ~in_function_type:false
 
 and parse_clause cursor : Syntax.clause =
   let start = Cursor.index cursor in

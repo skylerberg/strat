@@ -157,6 +157,124 @@ let find_literal_bound (bound : Syntax.bound) : Types.cost_bound option =
   | Exactly { kind = Integer amount; _ } -> Some (Exactly_cost amount)
   | Big_o _ | At_most _ | Exactly _ -> None
 
+type clause_parameter = { name : string option; mode : Language.Mode.t; type_ : Types.ty }
+
+let rec split_field_path (value : Syntax.expression) =
+  match value.kind with
+  | Name name -> Some (name.text, [])
+  | Self_value -> Some ("self", [])
+  | Member (base, field) ->
+      Option.map (fun (root, fields) -> (root, fields @ [ field ])) (split_field_path base)
+  | _ -> None
+
+let split_part (value : Syntax.expression) =
+  match value.kind with
+  | Bracket (base, [ Item { kind = Range { start = None; stop = None; _ }; _ } ]) ->
+      Option.map (fun (root, fields) -> (root, fields, true)) (split_field_path base)
+  | _ -> Option.map (fun (root, fields) -> (root, fields, false)) (split_field_path value)
+
+let elaborate_modifies context ~(parameters : clause_parameter list) (clauses : Syntax.clause list)
+    =
+  let report diagnostic = ignore (record_diagnostic context.diagnostics diagnostic) in
+  let rec has_index (value : Syntax.expression) =
+    match value.kind with
+    | Bracket _ -> true
+    | Member (base, _) | Call (base, _) | Parenthesized base -> has_index base
+    | _ -> false
+  in
+  let rec is_resolved (value : Syntax.expression) =
+    match value.kind with
+    | Name name -> Option.is_some (find_target context name)
+    | Member (base, _) -> is_resolved base
+    | _ -> true
+  in
+  let find_parameter name =
+    List.find_mapi
+      (fun position (parameter : clause_parameter) ->
+        if parameter.name = Some name then Some (position, parameter) else None)
+      parameters
+  in
+  let elaborate_entry (value : Syntax.expression) =
+    let at : Source.origin = Written value.id in
+    match split_part value with
+    | None ->
+        report
+          (if has_index value then Indexed_modified_part { at } else Not_a_modified_part { at });
+        None
+    | Some (parameter, names, is_elements) -> (
+        let fields = List.map (fun (name : Syntax.name) -> name.text) names in
+        let part position : Types.modified = { position; field_path = fields; is_elements } in
+        match find_parameter parameter with
+        | None ->
+            if is_resolved value then report (Modified_non_parameter { at; name = parameter });
+            None
+        | Some (position, info) when info.mode <> Mut ->
+            report (Read_only_part { at; parameter; part = part position });
+            None
+        | Some _ when fields = [] && not is_elements ->
+            report (Modified_whole_parameter { at; parameter });
+            None
+        | Some (position, info) -> Some (value, parameter, info.type_, names, part position))
+  in
+  let is_contained ~index (part : Types.modified) ~other_index (other : Types.modified) =
+    other_index <> index
+    && Types.is_part_within ~container:other part
+    && (other <> part || other_index < index)
+  in
+  List.concat_map
+    (fun (clause : Syntax.clause) ->
+      match clause.kind with
+      | Modifies entries -> (
+          let entry_parts = List.map elaborate_entry entries in
+          match List.filter_map Fun.id entry_parts with
+          | parts when List.length parts < List.length entry_parts -> []
+          | parts ->
+              let numbered_parts = List.mapi (fun index part -> (index, part)) parts in
+              List.filter_map
+                (fun ( index,
+                       ( (value : Syntax.expression),
+                         parameter,
+                         root_type,
+                         names,
+                         (part : Types.modified) ) ) ->
+                  match
+                    List.find_map
+                      (fun (other_index, (_, _, _, _, other)) ->
+                        if is_contained ~index part ~other_index other then Some other else None)
+                      numbered_parts
+                  with
+                  | Some (container : Types.modified) ->
+                      report
+                        (Repeated_part
+                           {
+                             at = Written value.id;
+                             parameter;
+                             part;
+                             container;
+                             siblings =
+                               Catalog.read_entry_siblings
+                                 (List.map
+                                    (fun (entry : Syntax.expression) ->
+                                      { Catalog.covering = [ Source.Written entry.id ] })
+                                    entries)
+                                 index;
+                           });
+                      None
+                  | None ->
+                      record_application context value.id
+                        (Modified_part_application
+                           {
+                             parameter;
+                             root_type;
+                             fields =
+                               List.map (fun (name : Syntax.name) -> (name.id, name.text)) names;
+                             is_elements = part.is_elements;
+                           });
+                      Some part)
+                numbered_parts)
+      | Uses _ | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error -> [])
+    clauses
+
 let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
   match written.kind with
   | Path_type path -> elaborate_path_type context path
@@ -495,6 +613,12 @@ and elaborate_mode = function
   | Some Syntax.Mut -> Language.Mode.Mut
   | Some Own -> Language.Mode.Own
 
+and elaborate_common_clauses context ~parameters clauses =
+  let uses = elaborate_uses context clauses in
+  report_time_of_run_forever context ~uses clauses;
+  let modifies = elaborate_modifies context ~parameters clauses in
+  (uses, modifies)
+
 and elaborate_function_type context (written : Syntax.function_type) :
     (Types.function_type, Catalog.reported) Stdlib.result =
   let inputs =
@@ -507,10 +631,23 @@ and elaborate_function_type context (written : Syntax.function_type) :
   let output =
     match written.output with Some output -> elaborate_type context output | None -> Types.unit
   in
-  let uses = elaborate_uses context written.clauses in
-  report_time_of_run_forever context ~uses written.clauses;
+  let parameters =
+    List.map2
+      (fun (input : Syntax.function_input) (mode, type_) ->
+        { name = Option.map (fun (name : Syntax.name) -> name.text) input.name; mode; type_ })
+      written.inputs inputs
+  in
+  let uses, modifies = elaborate_common_clauses context ~parameters written.clauses in
   match elaborate_costs context written.clauses with
-  | Ok costs -> Ok { inputs; output; uses; costs = List.sort_uniq compare costs }
+  | Ok costs ->
+      Ok
+        {
+          inputs;
+          output;
+          uses;
+          costs = List.sort_uniq compare costs;
+          modifies = List.sort_uniq compare modifies;
+        }
   | Error report -> Error report
 
 and report_time_of_run_forever context ~uses (clauses : Syntax.clause list) =
@@ -859,100 +996,6 @@ let report_time_of_parameters_that_run_forever context ~(parameters : Types.para
       | _ -> ())
     clauses
 
-let rec split_field_path (value : Syntax.expression) =
-  match value.kind with
-  | Name name -> Some (name.text, [])
-  | Self_value -> Some ("self", [])
-  | Member (base, field) ->
-      Option.map (fun (root, fields) -> (root, fields @ [ field ])) (split_field_path base)
-  | _ -> None
-
-let split_part (value : Syntax.expression) =
-  match value.kind with
-  | Bracket (base, [ Item { kind = Range { start = None; stop = None; _ }; _ } ]) ->
-      Option.map (fun (root, fields) -> (root, fields, true)) (split_field_path base)
-  | _ -> Option.map (fun (root, fields) -> (root, fields, false)) (split_field_path value)
-
-let elaborate_modifies context (signature : Types.signature) (clauses : Syntax.clause list) =
-  let report diagnostic = ignore (record_diagnostic context.diagnostics diagnostic) in
-  let rec has_index (value : Syntax.expression) =
-    match value.kind with
-    | Bracket _ -> true
-    | Member (base, _) | Call (base, _) | Parenthesized base -> has_index base
-    | _ -> false
-  in
-  let rec is_resolved (value : Syntax.expression) =
-    match value.kind with
-    | Name name -> Option.is_some (find_target context name)
-    | Member (base, _) -> is_resolved base
-    | _ -> true
-  in
-  let elaborate_entry (value : Syntax.expression) =
-    let at : Source.origin = Written value.id in
-    match split_part value with
-    | None ->
-        report
-          (if has_index value then Indexed_modified_part { at } else Not_a_modified_part { at });
-        None
-    | Some (parameter, names, is_elements) -> (
-        let fields = List.map (fun (name : Syntax.name) -> name.text) names in
-        let part position : Types.modified = { position; field_path = fields; is_elements } in
-        match Types.find_parameter_position signature parameter with
-        | None ->
-            if is_resolved value then report (Modified_non_parameter { at; name = parameter });
-            None
-        | Some position when (Types.read_parameter_at signature position).mode <> Mut ->
-            report (Read_only_part { at; parameter; part = part position });
-            None
-        | Some _ when fields = [] && not is_elements ->
-            report (Modified_whole_parameter { at; parameter });
-            None
-        | Some position -> Some (value, parameter, part position))
-  in
-  let is_contained ~index (part : Types.modified) ~other_index (other : Types.modified) =
-    other_index <> index
-    && Types.is_part_within ~container:other part
-    && (other <> part || other_index < index)
-  in
-  List.concat_map
-    (fun (clause : Syntax.clause) ->
-      match clause.kind with
-      | Modifies entries -> (
-          let entry_parts = List.map elaborate_entry entries in
-          match List.filter_map Fun.id entry_parts with
-          | parts when List.length parts < List.length entry_parts -> []
-          | parts ->
-              let numbered_parts = List.mapi (fun index part -> (index, part)) parts in
-              List.filter_map
-                (fun (index, ((value : Syntax.expression), parameter, (part : Types.modified))) ->
-                  match
-                    List.find_map
-                      (fun (other_index, (_, _, other)) ->
-                        if is_contained ~index part ~other_index other then Some other else None)
-                      numbered_parts
-                  with
-                  | Some (container : Types.modified) ->
-                      report
-                        (Repeated_part
-                           {
-                             at = Written value.id;
-                             parameter;
-                             part;
-                             container;
-                             siblings =
-                               Catalog.read_entry_siblings
-                                 (List.map
-                                    (fun (entry : Syntax.expression) ->
-                                      { Catalog.covering = [ Source.Written entry.id ] })
-                                    entries)
-                                 index;
-                           });
-                      None
-                  | None -> Some part)
-                numbered_parts)
-      | Uses _ | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error -> [])
-    clauses
-
 let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signature) :
     Types.signature =
   let own = elaborate_generics context owner written.generics in
@@ -985,35 +1028,40 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
     | Some (Returns result) -> Types.Returns (elaborate_type context result)
     | Some (Lends (mode, result)) -> Types.Lends (elaborate_mode mode, elaborate_type context result)
   in
-  let uses = elaborate_uses context written.clauses in
-  report_time_of_run_forever context ~uses written.clauses;
-  report_time_of_parameters_that_run_forever context ~parameters written.clauses;
-  let signature : Types.signature =
-    {
-      generics = generics_;
-      capability_parameters =
-        Array.fold_left
-          (fun listed -> function
-            | Some (Resolve.Capability_parameter (parameter : Types.parameter))
-              when Path.equal parameter.owner owner && not (List.mem parameter listed) ->
-                listed @ [ parameter ]
-            | _ -> listed)
-          [] context.resolved.names;
-      receiver;
-      parameters;
-      output;
-      uses;
-      costs = list_constant_costs written.clauses;
-      modifies = [];
-      specification_only =
-        Well_known.is Model owner
-        || Types.mentions_specification_only_type parameters output
-        || Option.is_some
-             (Option.bind receiver (fun (_, self) -> Types.find_specification_only_type self));
-      capture_free_parameters = Types.list_capture_free_parameters parameters;
-    }
+  let clause_parameters =
+    Option.to_list (Option.map (fun (mode, type_) -> { name = Some "self"; mode; type_ }) receiver)
+    @ List.map
+        (fun (parameter : Types.parameter_info) ->
+          { name = Some parameter.name; mode = parameter.mode; type_ = parameter.type_ })
+        parameters
   in
-  { signature with modifies = elaborate_modifies context signature written.clauses }
+  let uses, modifies =
+    elaborate_common_clauses context ~parameters:clause_parameters written.clauses
+  in
+  report_time_of_parameters_that_run_forever context ~parameters written.clauses;
+  {
+    generics = generics_;
+    capability_parameters =
+      Array.fold_left
+        (fun listed -> function
+          | Some (Resolve.Capability_parameter (parameter : Types.parameter))
+            when Path.equal parameter.owner owner && not (List.mem parameter listed) ->
+              listed @ [ parameter ]
+          | _ -> listed)
+        [] context.resolved.names;
+    receiver;
+    parameters;
+    output;
+    uses;
+    costs = list_constant_costs written.clauses;
+    modifies;
+    specification_only =
+      Well_known.is Model owner
+      || Types.mentions_specification_only_type parameters output
+      || Option.is_some
+           (Option.bind receiver (fun (_, self) -> Types.find_specification_only_type self));
+    capture_free_parameters = Types.list_capture_free_parameters parameters;
+  }
 
 let elaborate_type_head context owner (head : Syntax.type_head) =
   let generics = elaborate_generics context owner head.generics in

@@ -111,7 +111,7 @@ type t =
   | Resized_range of { at : Source.origin; call : Source.origin }
   | Undeclared_change of {
       at : Source.origin;
-      function_ : Path.t;
+      function_ : Path.t option;
       parameter : string;
       part : Types.modified;
       last_entry : Source.origin option;

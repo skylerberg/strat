@@ -3167,4 +3167,60 @@ let () =
       expect_fine map_program;
       expect_type map_program "first" ~occurrence:2 "Map[view String, view String]";
       expect_type map_program "second" ~occurrence:2 "Map[view String, view String]";
-      expect_type map_program "owned" ~occurrence:2 "Map[String, Int64]")
+      expect_type map_program "owned" ~occurrence:2 "Map[String, Int64]");
+  Harness.test "function type modifies widens from subsets and rejects wider functions" (fun () ->
+      let base =
+        "type Inner(x: Int64, y: Int64)\n\
+         type State(a: Inner, b: Int64, items: List[Int64])\n\n\
+         fn touch_ax(s: mut State) modifies s.a.x { s.a.x += 1 }\n\
+         fn touch_a(s: mut State) modifies s.a { s.a.x += 1 }\n\
+         fn touch_ab(s: mut State) modifies s.a, s.b { s.a.x += 1\n\
+        \  s.b += 1 }\n\
+         fn touch_elems(s: mut State) modifies s.items[..] {\n\
+        \  if s.items.length() > 0 { s.items[0] = 1 }\n\
+         }\n\
+         fn touch_all(s: mut State) { s.b += 1 }\n\n\
+         fn take_a(s: mut State, f: (fn(s: mut State) modifies s.a)) { f(mut s) }\n\
+         fn take_ab(s: mut State, f: (fn(s: mut State) modifies s.a, s.b)) { f(mut s) }\n\
+         fn take_ba(s: mut State, f: (fn(s: mut State) modifies s.b, s.a)) { f(mut s) }\n\
+         fn take_elems(s: mut State, f: (fn(s: mut State) modifies s.items[..])) { f(mut s) }\n\
+         fn take_items(s: mut State, f: (fn(s: mut State) modifies s.items)) { f(mut s) }\n\
+         fn take_any(s: mut State, f: fn(mut State)) { f(mut s) }\n"
+      in
+      expect_fine
+        (base
+       ^ "fn ok(s: mut State, cb: (fn(s: mut State) modifies s.a)) {\n\
+         \  take_a(mut s, touch_a)\n\
+         \  take_a(mut s, touch_ax)\n\
+         \  take_ab(mut s, touch_a)\n\
+         \  take_ba(mut s, touch_ab)\n\
+         \  take_ab(mut s, cb)\n\
+         \  take_any(mut s, touch_a)\n\
+         \  take_any(mut s, cb)\n\
+         \  take_elems(mut s, touch_elems)\n\
+         \  take_items(mut s, touch_elems)\n\
+         \  let stored: (fn(s: mut State) modifies s.a) = touch_ax\n\
+         \  take_ab(mut s, stored)\n\
+          }\n");
+      expect_one_diagnostic
+        (base ^ "fn bad(s: mut State) {\n  take_a(mut s, touch_ab)\n}\n")
+        "types.mismatch";
+      expect_one_diagnostic
+        (base ^ "fn bad(s: mut State) {\n  take_a(mut s, touch_all)\n}\n")
+        "types.mismatch";
+      expect_one_diagnostic
+        (base ^ "fn bad(s: mut State) {\n  take_elems(mut s, touch_all)\n}\n")
+        "types.mismatch";
+      expect_one_diagnostic
+        (base
+       ^ "fn bad(s: mut State, cb: (fn(s: mut State) modifies s.items)) {\n\
+         \  take_elems(mut s, cb)\n\
+          }\n")
+        "types.mismatch";
+      expect_one_diagnostic
+        (base
+       ^ "fn bad(s: mut State) {\n\
+         \  let f: (fn(s: mut State) modifies s.missing) = fn(_) {}\n\
+         \  f(mut s)\n\
+          }\n")
+        "types.unknown_member")

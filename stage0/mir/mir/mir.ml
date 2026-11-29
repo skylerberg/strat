@@ -28,7 +28,11 @@ let list_callee_modified_parts ~read_signature (lookups : Interface.Lookups.t) s
       list_parts_of (Path.make_capability_method capability name)
   | Intrinsic { operation = Buffer Storage_swap | Lend Storage_at; _ } when position = 0 ->
       Some [ { position; field_path = []; is_elements = true } ]
-  | Intrinsic _ | Indirect _ -> None
+  | Intrinsic _ -> None
+  | Indirect function_value -> (
+      match Types.strip_view (Walk.extract_operand_type function_value) with
+      | Types.Function function_type -> Types.list_function_modified_parts function_type position
+      | _ -> None)
 
 let make_code tree : Parts.code = { tree; graph = Expansion.expand tree }
 

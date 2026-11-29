@@ -12,194 +12,227 @@ let is_trait_method (interface : Interface.Lookups.t) key =
       Option.is_some (Interface.Definition.find_trait_interface interface container.path)
   | None -> false
 
+let check_body (context : Context.context) ~package ~function_ ~(modifies : Types.modified list)
+    ~parameter_type ~parameter_name ~written_entries ~check_unused (body : Mir.body) =
+  let interface = context.lookups.interface in
+  let has_valid_parts position =
+    List.for_all
+      (fun (part : Types.modified) ->
+        part.position <> position
+        ||
+        match
+          Interface.Definition.find_field_path_type interface ~package (parameter_type position)
+            part.field_path
+        with
+        | Ok _ | Error (Hidden_fields _) -> true
+        | Error (Broken_type | No_fields _ | Variant_fields _ | Unknown_field _) -> false)
+      modifies
+  in
+  let framed =
+    List.filter has_valid_parts
+      (List.sort_uniq compare (List.map (fun (part : Types.modified) -> part.position) modifies))
+  in
+  match framed with
+  | [] -> ()
+  | _ :: _ -> (
+      let find_storage_field (container : Types.modified) =
+        match
+          Interface.Definition.find_field_path_type interface ~package
+            (parameter_type container.position)
+            container.field_path
+        with
+        | Ok (Named { path; arguments }) -> (
+            match
+              Option.bind (Interface.Definition.find_type_interface interface path)
+                (fun type_interface -> Types.instantiate_fields type_interface arguments)
+            with
+            | Some [ field ] when Types.is_builtin Storage field.field_type -> Some field.field_name
+            | _ -> None)
+        | Ok _ | Error _ -> None
+      in
+      let is_named_by (container : Types.modified) (part : Types.modified) =
+        Types.is_part_within ~container part
+        || container.is_elements && part.is_elements
+           &&
+           match find_storage_field container with
+           | Some storage -> part.field_path = container.field_path @ [ storage ]
+           | None -> false
+      in
+      let changes =
+        List.filter_map
+          (fun (changed : Mir.changed) ->
+            match changed.place.root with
+            | Local local ->
+                Option.map
+                  (fun position ->
+                    let field_path, is_elements = Mir.classify_changed_part changed in
+                    (changed.origin, { Types.position; field_path; is_elements }))
+                  (List.find_index (Int.equal local) body.parameters)
+            | Constant _ | Literal _ -> None)
+          (Mir.list_changed_places
+             ~list_modified:
+               (Mir.list_callee_modified_parts
+                  ~read_signature:(Interface.Impls.read_signature interface)
+                  interface Types.no_substitution)
+             [ body.code ])
+      in
+      let reported = ref [] in
+      List.iter
+        (fun (origin, (part : Types.modified)) ->
+          let allowed =
+            List.filter
+              (fun (allowed : Types.modified) -> allowed.position = part.position)
+              modifies
+          in
+          if
+            List.mem part.position framed
+            && not
+                 (List.exists (fun container -> is_named_by container part) allowed
+                 || List.mem part !reported)
+          then begin
+            reported := part :: !reported;
+            let last_entry, replaced_entry, removed_entries =
+              match written_entries with
+              | Some (entries, read_written_part) -> (
+                  let ranges =
+                    List.map
+                      (fun (entry : Lookups.written_modifies_entry) ->
+                        { Catalog.covering = [ entry.origin ] })
+                      entries
+                  in
+                  let contained =
+                    List.filter
+                      (fun (_, entry) ->
+                        match read_written_part entry with
+                        | Some (written, _) -> Types.is_part_within ~container:part written
+                        | None -> false)
+                      (List.mapi (fun index entry -> (index, entry)) entries)
+                  in
+                  ( Option.map
+                      (fun (last : Lookups.written_modifies_entry) -> last.origin)
+                      (List.nth_opt entries (List.length entries - 1)),
+                    (match contained with
+                    | (index, _) :: _ -> Some (List.nth entries index).origin
+                    | [] -> None),
+                    match contained with
+                    | _ :: rest ->
+                        List.map
+                          (fun (index, (entry : Lookups.written_modifies_entry)) ->
+                            (entry.origin, Catalog.read_entry_siblings ranges index))
+                          rest
+                    | [] -> [] ))
+              | None -> (None, None, [])
+            in
+            Context.report context
+              (Undeclared_change
+                 {
+                   at = origin;
+                   function_;
+                   parameter = parameter_name part.position;
+                   part;
+                   last_entry;
+                   replaced_entry;
+                   removed_entries;
+                 })
+          end)
+        changes;
+      match (check_unused, function_, written_entries) with
+      | true, Some function_, Some (entries, read_written_part) ->
+          let is_changed (written : Types.modified) =
+            List.exists
+              (fun (_, (changed : Types.modified)) ->
+                changed.position = written.position
+                && (Types.is_field_path_prefix written.field_path changed.field_path
+                   || Types.is_field_path_prefix changed.field_path written.field_path))
+              changes
+          in
+          let written_parts = List.map read_written_part entries in
+          List.iteri
+            (fun index written_part ->
+              match written_part with
+              | Some ((written : Types.modified), root)
+                when List.mem written.position framed && List.mem written modifies
+                     && not (is_changed written) ->
+                  let has_changed_part =
+                    List.exists
+                      (function
+                        | Some ((other : Types.modified), _) ->
+                            other.position = written.position && is_changed other
+                        | None -> false)
+                      written_parts
+                  in
+                  let change : Catalog.Usage.part_change =
+                    if has_changed_part then
+                      Named_part_changed
+                        (Catalog.read_entry_siblings
+                           (List.map
+                              (fun (entry : Lookups.written_modifies_entry) ->
+                                { Catalog.covering = [ entry.origin ] })
+                              entries)
+                           index)
+                    else if
+                      List.exists
+                        (fun (_, (changed : Types.modified)) -> changed.position = written.position)
+                        changes
+                    then Unnamed_part_changed
+                    else Parameter_unchanged
+                  in
+                  context.diagnostics <-
+                    Catalog.Usage
+                      (Unmodified_part
+                         {
+                           entry = (List.nth entries index).origin;
+                           function_;
+                           parameter = root;
+                           part = written;
+                           change;
+                         })
+                    :: context.diagnostics
+              | Some _ | None -> ())
+            written_parts
+      | _ -> ())
+
+let name_lambda_parameter (body : Mir.body) position =
+  match List.nth_opt body.parameters position with
+  | Some local -> (
+      match body.locals.(local).kind with
+      | Source { local; _ } ->
+          Option.value (Mir.find_local_name local) ~default:(Printf.sprintf "input%d" position)
+      | Temporary | Lent _ -> Printf.sprintf "input%d" position)
+  | None -> Printf.sprintf "input%d" position
+
 let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
   let interface = context.lookups.interface in
-  match Interface.Impls.read_signature interface key.path with
-  | None -> ()
-  | Some signature -> (
-      let package = Path.locate_package key.path in
-      let has_valid_parts position =
-        List.for_all
-          (fun (part : Types.modified) ->
-            part.position <> position
-            ||
-            match
-              Interface.Definition.find_field_path_type interface ~package
-                (Types.read_parameter_at signature position).type_ part.field_path
-            with
-            | Ok _ | Error (Hidden_fields _) -> true
-            | Error (Broken_type | No_fields _ | Variant_fields _ | Unknown_field _) -> false)
-          signature.modifies
+  let package = Path.locate_package key.path in
+  Option.iter
+    (fun (signature : Types.signature) ->
+      let read_written_part (entry : Lookups.written_modifies_entry) =
+        Option.bind entry.part (fun { root; field_path; is_elements } ->
+            Option.map
+              (fun position -> ({ Types.position; field_path; is_elements }, root))
+              (Types.find_parameter_position signature root))
       in
-      let framed =
-        List.filter has_valid_parts
-          (List.sort_uniq compare
-             (List.map (fun (part : Types.modified) -> part.position) signature.modifies))
+      let written_entries =
+        Option.map
+          (fun entries -> (entries, read_written_part))
+          (context.lookups.find_written_modifies key)
       in
-      match framed with
-      | [] -> ()
-      | _ :: _ -> (
-          let name_parameter position = (Types.read_parameter_at signature position).name in
-          let written_entries = context.lookups.find_written_modifies key in
-          let find_storage_field (container : Types.modified) =
-            match
-              Interface.Definition.find_field_path_type interface ~package
-                (Types.read_parameter_at signature container.position).type_ container.field_path
-            with
-            | Ok (Named { path; arguments }) -> (
-                match
-                  Option.bind (Interface.Definition.find_type_interface interface path)
-                    (fun type_interface -> Types.instantiate_fields type_interface arguments)
-                with
-                | Some [ field ] when Types.is_builtin Storage field.field_type ->
-                    Some field.field_name
-                | _ -> None)
-            | Ok _ | Error _ -> None
-          in
-          let is_named_by (container : Types.modified) (part : Types.modified) =
-            Types.is_part_within ~container part
-            || container.is_elements && part.is_elements
-               &&
-               match find_storage_field container with
-               | Some storage -> part.field_path = container.field_path @ [ storage ]
-               | None -> false
-          in
-          let changes =
-            List.filter_map
-              (fun (changed : Mir.changed) ->
-                match changed.place.root with
-                | Local local ->
-                    Option.map
-                      (fun position ->
-                        let field_path, is_elements = Mir.classify_changed_part changed in
-                        (changed.origin, { Types.position; field_path; is_elements }))
-                      (List.find_index (Int.equal local) tree.body.parameters)
-                | Constant _ | Literal _ -> None)
-              (Mir.list_changed_places
-                 ~list_modified:
-                   (Mir.list_callee_modified_parts
-                      ~read_signature:(Interface.Impls.read_signature interface)
-                      interface Types.no_substitution)
-                 [ tree.body.code ])
-          in
-          let read_written_part (entry : Lookups.written_modifies_entry) =
-            Option.bind entry.part (fun { root; field_path; is_elements } ->
-                Option.map
-                  (fun position -> ({ Types.position; field_path; is_elements }, root))
-                  (Types.find_parameter_position signature root))
-          in
-          let reported = ref [] in
-          List.iter
-            (fun (origin, (part : Types.modified)) ->
-              let allowed =
-                Option.value ~default:[] (Types.list_modified_parts signature part.position)
-              in
-              if
-                List.mem part.position framed
-                && not
-                     (List.exists (fun container -> is_named_by container part) allowed
-                     || List.mem part !reported)
-              then begin
-                reported := part :: !reported;
-                let entries = Option.value written_entries ~default:[] in
-                let ranges =
-                  List.map
-                    (fun (entry : Lookups.written_modifies_entry) ->
-                      { Catalog.covering = [ entry.origin ] })
-                    entries
-                in
-                let contained =
-                  List.filter
-                    (fun (_, entry) ->
-                      match read_written_part entry with
-                      | Some (written, _) -> Types.is_part_within ~container:part written
-                      | None -> false)
-                    (List.mapi (fun index entry -> (index, entry)) entries)
-                in
-                Context.report context
-                  (Undeclared_change
-                     {
-                       at = origin;
-                       function_ = key.path;
-                       parameter = name_parameter part.position;
-                       part;
-                       last_entry =
-                         Option.bind written_entries (fun entries ->
-                             Option.map
-                               (fun (last : Lookups.written_modifies_entry) -> last.origin)
-                               (List.nth_opt entries (List.length entries - 1)));
-                       replaced_entry =
-                         (match contained with
-                         | (index, _) :: _ -> Some (List.nth entries index).origin
-                         | [] -> None);
-                       removed_entries =
-                         (match contained with
-                         | _ :: rest ->
-                             List.map
-                               (fun (index, (entry : Lookups.written_modifies_entry)) ->
-                                 (entry.origin, Catalog.read_entry_siblings ranges index))
-                               rest
-                         | [] -> []);
-                     })
-              end)
-            changes;
-          match written_entries with
-          | Some entries when not (is_trait_method interface key || has_todo tree) ->
-              let is_changed (written : Types.modified) =
-                List.exists
-                  (fun (_, (changed : Types.modified)) ->
-                    changed.position = written.position
-                    && (Types.is_field_path_prefix written.field_path changed.field_path
-                       || Types.is_field_path_prefix changed.field_path written.field_path))
-                  changes
-              in
-              let written_parts = List.map read_written_part entries in
-              List.iteri
-                (fun index written_part ->
-                  match written_part with
-                  | Some ((written : Types.modified), root)
-                    when List.mem written.position framed
-                         && List.mem written signature.modifies
-                         && not (is_changed written) ->
-                      let has_changed_part =
-                        List.exists
-                          (function
-                            | Some ((other : Types.modified), _) ->
-                                other.position = written.position && is_changed other
-                            | None -> false)
-                          written_parts
-                      in
-                      let change : Catalog.Usage.part_change =
-                        if has_changed_part then
-                          Named_part_changed
-                            (Catalog.read_entry_siblings
-                               (List.map
-                                  (fun (entry : Lookups.written_modifies_entry) ->
-                                    { Catalog.covering = [ entry.origin ] })
-                                  entries)
-                               index)
-                        else if
-                          List.exists
-                            (fun (_, (changed : Types.modified)) ->
-                              changed.position = written.position)
-                            changes
-                        then Unnamed_part_changed
-                        else Parameter_unchanged
-                      in
-                      context.diagnostics <-
-                        Catalog.Usage
-                          (Unmodified_part
-                             {
-                               entry = (List.nth entries index).origin;
-                               function_ = key.path;
-                               parameter = root;
-                               part = written;
-                               change;
-                             })
-                        :: context.diagnostics
-                  | Some _ | None -> ())
-                written_parts
-          | Some _ | None -> ()))
+      check_body context ~package ~function_:(Some key.path) ~modifies:signature.modifies
+        ~parameter_type:(fun position -> (Types.read_parameter_at signature position).type_)
+        ~parameter_name:(fun position -> (Types.read_parameter_at signature position).name)
+        ~written_entries
+        ~check_unused:(not (is_trait_method interface key || has_todo tree))
+        tree.body)
+    (Interface.Impls.read_signature interface key.path);
+  Array.iter
+    (fun (lambda : Mir.body) ->
+      if lambda.modifies <> [] then
+        check_body context ~package ~function_:None ~modifies:lambda.modifies
+          ~parameter_type:(fun position ->
+            lambda.locals.(List.nth lambda.parameters position).type_)
+          ~parameter_name:(name_lambda_parameter lambda) ~written_entries:None ~check_unused:false
+          lambda)
+    tree.lambdas
 
 let check_ranges (context : Context.context) (tree : Mir.t) =
   let interface = context.lookups.interface in

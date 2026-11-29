@@ -655,7 +655,12 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
       let* value = hold (Function_value { path; instantiation; is_argument }) in
       Some (value, Tree.Function_reference { path; origin })
   | Lambda { parameters; captures; body; _ } ->
-      let index = lower_lambda builder ~origin parameters captures body in
+      let modifies =
+        match Types.strip_view node.type_ with
+        | Types.Function function_type -> function_type.modifies
+        | _ -> []
+      in
+      let index = lower_lambda builder ~origin ~modifies parameters captures body in
       let* value =
         hold
           (Lambda
@@ -1597,8 +1602,8 @@ and lower_quantified builder (node : Core.expression) (quantifier : Language.Qua
   Emitter.hold builder node.type_ origin
     (Specification (Quantified { quantifier; range; parameter; matches; body }))
 
-and lower_lambda builder ~origin (parameters : Core.pattern list) (captures : Core.capture list)
-    (body : Core.block) =
+and lower_lambda builder ~origin ~modifies (parameters : Core.pattern list)
+    (captures : Core.capture list) (body : Core.block) =
   let inner = Emitter.make_lambda_builder builder in
   let capture_locals =
     List.map
@@ -1649,6 +1654,7 @@ and lower_lambda builder ~origin (parameters : Core.pattern list) (captures : Co
     Emitter.finish inner ~parameters:parameter_locals ~captures:capture_locals
       ~is_functional:(Core_walk.is_functional (fun visit -> Core_walk.walk_block visit body))
       ?value_type:(Option.map compute_unconverted_type body.value)
+      ~modifies
   in
   Emitter.add_lambda builder body
 

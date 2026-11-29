@@ -519,6 +519,28 @@ let () =
   Harness.test "a function type has no decreases" (fun () ->
       Parse_support.expect_error "fn f(value: (fn(item: Item) decreases 1)) {}"
         ~code:Unexpected_token ~at:"decreases");
+  Harness.test "a function type takes modifies with named inputs" (fun () ->
+      Parse_support.expect_definition
+        "fn parse_lines(cursor: mut Cursor, parse_item: (fn(cursor: mut Cursor) -> Int64 modifies \
+         cursor.index, cursor.errors)) {}"
+        "(fn parse_lines ((cursor: mut Cursor) (parse_item: (fn (cursor: mut Cursor) -> Int64 \
+         (modifies (. cursor index) (. cursor errors))))) (block))";
+      Parse_support.expect_definition
+        "fn run(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies items[..])) {}"
+        "(fn run ((items: mut List[Int64]) (f: (fn (items: mut List[Int64]) (modifies ([] items \
+         (.. _ _)))))) (block))";
+      Parse_support.expect_definition
+        "type Runner(step: (fn(state: mut State) modifies state.count))"
+        "(type Runner ((step: (fn (state: mut State) (modifies (. state count))))))");
+  Harness.test "modifies in a function type needs every input named" (fun () ->
+      Parse_support.expect_error "fn f(step: (fn(mut State) modifies state.count)) {}"
+        ~code:Function_type_names ~at:"fn(mut State)");
+  Harness.test "a function type rejects repeated uses and modifies" (fun () ->
+      Parse_support.expect_error "fn f(step: (fn() uses Clock uses Random)) {}"
+        ~code:Repeated_clause ~at:"uses Random";
+      Parse_support.expect_error
+        "fn f(step: (fn(state: mut State) modifies state.a modifies state.b)) {}"
+        ~code:Repeated_clause ~at:"modifies state.b");
   Harness.test "ensures on a function type that is not a parameter's" (fun () ->
       Parse_support.expect_error "type T(visit: (fn(index: UInt64) ensures index < 3))"
         ~code:Misplaced_callback_contract ~at:"ensures");

@@ -1118,8 +1118,14 @@ fn Reader.start_word(mut self) -> UInt64
   parameter as modified.
 - **An `impl` method may modify only a subset of its trait method's
   `modifies` parts** (inheriting the trait's clause if omitted).
-- Function types carry no `modifies`, so calling a function value may modify
-  any part of its `mut` arguments.
+- **Function types may declare `modifies`**, naming their inputs as with
+  `requires` and `ensures`. Calling a function value preserves unnamed
+  parts of `mut` arguments and permits passing a range `mut` when the
+  function type declares `modifies items[..]`. A function or function value
+  widens to a function type when its `modifies` parts are a subset of the
+  target's (or when the target omits `modifies` for that parameter); a
+  lambda checked against a function type with `modifies` may mutate only
+  the listed parts.
 
 ### Termination
 
@@ -1388,12 +1394,14 @@ fn List[Element].push(mut self, item: own Element)
 ```ebnf
 function_type        = "fn" "(" list([ LOWER_NAME ":" ] [ mode ] type) ")" [ "->" type ] ;
 function_type_clause = "uses" capability_list | "cost" cost
+                     | "modifies" modifies_target { "," modifies_target }
                      | "requires" expression | "ensures" expression ;
 ```
 
 ```truss
 fn sort_by(items: mut List[Item], compare: fn(Item, Item) -> Ordering)
 fn serve(handle: (fn(Request) -> Response uses Database, Log))
+fn transform_slice(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies items[..]))
 ```
 
 - A function type without `uses` is pure; its `uses` cannot reference
@@ -1404,6 +1412,10 @@ fn serve(handle: (fn(Request) -> Response uses Database, Log))
 - **A function type accepts only functions whose capabilities are a subset
   of its `uses`** (so omitting `RunForever` accepts only terminating
   functions).
+- **A function type with `modifies` names every input and accepts only
+  functions whose modified parts for each constrained `mut` parameter are a
+  subset of its `modifies` clause.** A function type omitting `modifies`
+  for a `mut` parameter accepts any function for that parameter.
 - Function-type cost bounds match only bounds of the same kind (plain with
   plain, amortized with amortized).
 - Clauses written after a definition's return type belong to the definition,

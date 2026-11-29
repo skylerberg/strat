@@ -87,6 +87,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
         output = Types.unit;
         uses = Types.make_capability_set [ Built_in Run_forever ];
         costs = [];
+        modifies = [];
       }
   in
   let with_storage ?(mode = Language.Mode.Read) ?(output = Types.Returns Types.unit) rest =
@@ -238,6 +239,7 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
               output = make_parameter_type "Result";
               uses = Types.make_capability_set [ Built_in Run_forever ];
               costs = [];
+              modifies = [];
             }
           in
           {

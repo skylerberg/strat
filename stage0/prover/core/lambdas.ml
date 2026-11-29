@@ -500,7 +500,8 @@ let make_passed_values (frame : State.frame) ~at (callee : Callee.t)
     (List.fold_left_map
        (fun known -> function
          | State.Value_argument passed ->
-             Callbacks.check_passed frame ~at callee passed ~arguments:known;
+             Callbacks.check_passed frame ~at ~havoc_modified:Intrinsics.havoc_modified_parts callee
+               passed ~arguments:known;
              (known, passed)
          | Lambda_argument { position; mode; site; lambda = written } ->
              let _, term =

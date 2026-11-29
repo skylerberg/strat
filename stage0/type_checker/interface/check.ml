@@ -78,7 +78,36 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
               [
                 Catalog.Typing (Ambiguous_associated { at; base; name; associated = kind; traits });
               ]
-          | [] | [ _ ] -> []))
+          | [] | [ _ ] -> [])
+      | Modified_part_application { parameter; root_type; fields = named_fields; is_elements } -> (
+          let fields = List.map snd named_fields in
+          match Definition.find_field_path_type lookups ~package root_type fields with
+          | Ok type_
+            when is_elements
+                 && not
+                      (Types.is_error type_
+                      || Option.is_some (Types.find_sequence_element type_)
+                      || Types.is_builtin Storage type_) ->
+              [ Catalog.Typing (Part_without_elements { at; parameter; fields; type_ }) ]
+          | Ok _ | Error Broken_type -> []
+          | Error (No_fields { type_; prefix }) ->
+              [
+                Catalog.Typing
+                  (Fieldless_part { at; parameter; prefix; fields; type_; has_variants = false });
+              ]
+          | Error (Variant_fields { type_; prefix }) ->
+              [
+                Catalog.Typing
+                  (Fieldless_part { at; parameter; prefix; fields; type_; has_variants = true });
+              ]
+          | Error (Hidden_fields type_) -> [ Catalog.Typing (Opaque_part { at; type_ }) ]
+          | Error (Unknown_field { type_; field; candidates }) ->
+              let at : Source.origin =
+                match List.find_opt (fun (_, text) -> text = field) named_fields with
+                | Some (field_id, _) -> Written field_id
+                | None -> at
+              in
+              [ Catalog.Typing (Unknown_part_field { at; type_; field; candidates }) ]))
     applications
 
 let check_bounds (state : Checking.state) =
@@ -530,70 +559,6 @@ let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)
       (List.combine generics impl.impl_generics)
   end
 
-let check_modifies (state : Checking.state) (written : Syntax.signature)
-    (signature : Types.signature) =
-  let package = Path.locate_package state.key.path in
-  let check_entry (value : Syntax.expression) =
-    match Elaborator.split_part value with
-    | None -> ()
-    | Some (parameter, names, is_elements) -> (
-        let fields = List.map (fun (name : Syntax.name) -> name.text) names in
-        match Types.find_parameter_position signature parameter with
-        | Some position
-          when List.mem { Types.position; field_path = fields; is_elements } signature.modifies -> (
-            match
-              Definition.find_field_path_type state.lookups ~package
-                (Types.read_parameter_at signature position).type_ fields
-            with
-            | Ok type_
-              when is_elements
-                   && not
-                        (Types.is_error type_
-                        || Option.is_some (Types.find_sequence_element type_)
-                        || Types.is_builtin Storage type_) ->
-                Checking.report state
-                  (Part_without_elements { at = Written value.id; parameter; fields; type_ })
-            | Ok _ | Error Broken_type -> ()
-            | Error (No_fields { type_; prefix }) ->
-                Checking.report state
-                  (Fieldless_part
-                     {
-                       at = Written value.id;
-                       parameter;
-                       prefix;
-                       fields;
-                       type_;
-                       has_variants = false;
-                     })
-            | Error (Variant_fields { type_; prefix }) ->
-                Checking.report state
-                  (Fieldless_part
-                     {
-                       at = Written value.id;
-                       parameter;
-                       prefix;
-                       fields;
-                       type_;
-                       has_variants = true;
-                     })
-            | Error (Hidden_fields type_) ->
-                Checking.report state (Opaque_part { at = Written value.id; type_ })
-            | Error (Unknown_field { type_; field; candidates }) ->
-                let at : Source.origin =
-                  match List.find_opt (fun (name : Syntax.name) -> name.text = field) names with
-                  | Some name -> Written name.id
-                  | None -> Written value.id
-                in
-                Checking.report state (Unknown_part_field { at; type_; field; candidates }))
-        | Some _ | None -> ())
-  in
-  List.iter
-    (fun (clause : Syntax.clause) ->
-      match clause.kind with
-      | Modifies entries -> List.iter check_entry entries
-      | Uses _ | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error -> ())
-    written.clauses
-
 let check (state : Checking.state) =
   let lookups = state.lookups in
   let elaboration = state.elaboration in
@@ -602,11 +567,6 @@ let check (state : Checking.state) =
   let is_broken part = Resolve.Names.is_broken elaboration.names state.key part in
   check_bounds state;
   let resolved = elaboration.read_resolved Interface state.key in
-  (match (definition.kind, state.elaborated.interface) with
-  | (Function { signature; _ } | Method_declaration signature), Function_interface written
-    when not (is_broken Header) ->
-      check_modifies state signature written
-  | _ -> ());
   if not (is_broken Header) then
     match (lookups.find_container state.key, definition.kind, state.elaborated.interface) with
     | ( Some container,

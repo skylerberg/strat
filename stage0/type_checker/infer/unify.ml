@@ -262,6 +262,7 @@ let rec unify ?(modulo_views = false) unifier (left : Types.ty) (right : Types.t
   | Parameter left, Parameter right -> left = right
   | Function left, Function right ->
       List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
+      && List.sort_uniq compare left.modifies = List.sort_uniq compare right.modifies
       && List.length left.inputs = List.length right.inputs
       && List.for_all2
            (fun (left_mode, left) (right_mode, right) ->

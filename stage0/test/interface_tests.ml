@@ -1412,4 +1412,38 @@ let () =
         "the trait",
         Fixtures.Interface.trait_law_parameter_naming_a_function_type_input,
         "parser.function_type_names" );
-    ]
+    ];
+  Harness.test "a function type's modifies validates parts like a function signature" (fun () ->
+      let check_one text expected_code =
+        let database = Support.make_database (Support.setup [ ("app.main", text) ]) in
+        match
+          Support.list_codes
+            (Database.For_testing.list_diagnostics [ Parse; Resolve; Interface ] database
+               (Support.parse_file "app.main"))
+        with
+        | [ code ] when code = expected_code -> ()
+        | codes -> Harness.fail "expected [%s], got [%s]" expected_code (String.concat "; " codes)
+      in
+      check_one "type State(a: Int64, b: Int64)\nfn f(step: (fn(s: State) modifies s.a)) {}\n"
+        "types.read_only_part";
+      check_one "type State(a: Int64, b: Int64)\nfn f(step: (fn(s: mut State) modifies s)) {}\n"
+        "types.not_a_field_path";
+      check_one
+        "type State(a: Int64, b: Int64)\nfn f(step: (fn(s: mut State) modifies s.missing)) {}\n"
+        "types.unknown_member";
+      check_one
+        "type State(a: Int64, b: Int64)\nfn f(step: (fn(s: mut State) modifies s.a[..])) {}\n"
+        "types.not_a_field_path";
+      check_one
+        "type State(a: Int64, b: Int64)\ntype Runner(step: (fn(s: mut State) modifies s.missing))\n"
+        "types.unknown_member";
+      check_one
+        "type State(a: Int64, b: Int64)\n\
+         trait Stepper {\n\
+        \  fn run(self, s: mut State, f: (fn(s: mut State) modifies s.a))\n\
+         }\n\
+         type Box()\n\
+         impl Stepper for Box {\n\
+        \  fn run(self, s: mut State, f: (fn(s: mut State) modifies s.b)) {}\n\
+         }\n"
+        "types.signature_mismatch")

@@ -417,6 +417,7 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
             output = Unify.make_fresh_type state.unifier;
             uses = Unify.make_fresh_capability_variable state.unifier;
             costs = [];
+            modifies = [];
           }
   in
   state.lambdas <- List.tl state.lambdas;

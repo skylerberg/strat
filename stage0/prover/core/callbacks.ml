@@ -146,18 +146,23 @@ let declare_arguments (frame : State.frame) inputs =
       term)
     inputs
 
-let declare_results (frame : State.frame) (function_type : Types.function_type) entries =
+let declare_results (frame : State.frame) (function_type : Types.function_type) ~havoc_modified
+    ~list_modified entries =
   let exits =
-    List.map2
-      (fun ((mode : Language.Mode.t), input) entry ->
+    List.mapi
+      (fun position (((mode : Language.Mode.t), input), entry) ->
         match mode with
         | Mut ->
             let input = Encoding.substitute_type frame input in
-            let exit_ = Encoding.arrive frame "changed" input in
+            let exit_ =
+              match Option.bind (list_modified position) (havoc_modified frame input entry) with
+              | Some term -> term
+              | None -> Encoding.arrive frame "changed" input
+            in
             Validity.assume_valid frame input exit_;
             exit_
         | Read | Own -> entry)
-      function_type.inputs entries
+      (List.combine function_type.inputs entries)
   in
   let output = Encoding.substitute_type frame function_type.output in
   let result = Encoding.arrive frame "result" output in
@@ -302,7 +307,8 @@ let check_read (frame : State.frame) term =
         check_escaping frame (Facts.locate frame first.origin) known function_type
     | Some (_, (Own _ | Named _)) | None -> ()
 
-let check_passed (frame : State.frame) ~at (callee : Callee.t) (passed : State.passed) ~arguments =
+let check_passed (frame : State.frame) ~at ~havoc_modified (callee : Callee.t)
+    (passed : State.passed) ~arguments =
   let known = find_known frame passed.term in
   let location = Facts.locate frame (Option.value passed.origin ~default:at) in
   match (Callee.find_parameter_type frame.environment callee passed.position, passed.type_) with
@@ -318,6 +324,22 @@ let check_passed (frame : State.frame) ~at (callee : Callee.t) (passed : State.p
           | Some (Own { name; _ }) -> Type_may_not_promise name
           | None -> Nothing_promises
         in
+        let list_modified position =
+          match known with
+          | Some (Named { path; _ }) ->
+              Contracts.list_modified_parts frame.environment path position
+          | Some (Own _) -> (
+              match find_typed frame passed.term with
+              | Some (known_type, _) -> Types.list_function_modified_parts known_type position
+              | None -> Types.list_function_modified_parts expected position)
+          | None -> (
+              match passed.type_ with
+              | Types.Function passed_type -> (
+                  match Types.list_function_modified_parts passed_type position with
+                  | Some _ as parts -> parts
+                  | None -> Types.list_function_modified_parts expected position)
+              | _ -> Types.list_function_modified_parts expected position)
+        in
         let entries = declare_arguments supposed expected.inputs in
         Specification.refine supposed location
           ~by:
@@ -327,7 +349,8 @@ let check_passed (frame : State.frame) ~at (callee : Callee.t) (passed : State.p
                    describe_requirement location known ~use:(Not_called Passed_for_parameter) ))
                known)
           stated entries
-          ~havoc:(fun () -> declare_results supposed expected entries)
+          ~havoc:(fun () ->
+            declare_results supposed expected ~havoc_modified ~list_modified entries)
           ~describe_ensures:(fun promise -> Callback_promise { promise; unpromised })
       end
   | _, Types.Function passed_type ->
