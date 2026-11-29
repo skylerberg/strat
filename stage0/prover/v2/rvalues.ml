@@ -150,10 +150,12 @@ let lower vc (ctx : Places.context) (store : Store.t) (value : Mir.rvalue) ~orig
       | None -> Env.raise_bug "`%s` reads the entry value of an unbound local" (Resolve.Names.show_key ctx.source.key))
   | Specification (Identical (first, second)) ->
       let l = read first and r = read second in
-      let first_ty = Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type first) in
-      Option.iter
-        (fun elem -> Vc.emit_assume vc (Sequence_theory.make_extensionality symbols elem l r))
-        (Encoding.find_sequence_type_element first_ty);
+      let in_axiom = match ctx.spec with Some s -> s.in_axiom | None -> false in
+      if not in_axiom then (
+        let first_ty = Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type first) in
+        Option.iter
+          (fun elem -> Vc.emit_assume vc (Sequence_theory.make_extensionality symbols elem l r))
+          (Encoding.find_sequence_type_element first_ty));
       (store, Logic.equal l r)
   | Specification (Applied { function_; arguments; unconverted }) -> (
       let values = List.map read arguments in

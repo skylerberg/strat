@@ -613,19 +613,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
             ~declared_part_type ~mode callee passed_args
       in
       Places.continue_with (Store.bind store part_key part_type lent_term)
-  | Basic (Loan_start { loan; borrowed; _ }) ->
-      let store =
-        match borrowed with
-        | Use { place = { root = Local local; projections = [] }; _ }
-        | Borrow { place = { root = Local local; projections = [] }; _ }
-        | Take { place = { root = Local local; projections = [] }; _ } ->
-            Store.attach_loan store loan (Locals.make_key ctx.infos local)
-        | _ -> store
-      in
-      Places.continue_with store
-  | Basic (Loan_end loans) ->
-      let popped, store = Store.pop_lends_for_loans store loans in
-      Places.continue_with (Calls.finish_lends vc ctx store popped)
+  | Basic (Loan_start _ | Loan_end _) -> Places.continue_with store
   | Basic (Dead locals) when not is_spec ->
       if not ctx.is_ghost then
         List.iter
@@ -730,7 +718,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
         Vc.emit_assume vc (Logic.Boolean false);
         Places.terminated)
       else Places.continue_with store
-  | Basic (Evaluated_assert code) when not is_spec ->
+  | Basic (Evaluated_assert code) ->
       let eval_sym =
         Logic.Symbol.Evaluated
           (Assertion { definition = ctx.source.key.path; condition = Source.locate_origin statement.origin })
@@ -741,9 +729,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
         {
           ctx with
           is_ghost = true;
-          spec = Some (empty_spec_state Logic.Bool);
           charges = None;
-          termination = None;
           infos = code.body.locals;
           lambdas = code.lambdas;
           path = [];
@@ -782,7 +768,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       Vc.emit_assert vc (Vc.make_check ~is_proven_by_evaluation:true location obligation holds);
       Vc.emit_assume vc holds;
       Places.continue_with store
-  | Basic (Assert _ | Ghost_assert _ | Proof _ | Evaluated_assert _) -> Places.continue_with store
+  | Basic (Assert _ | Ghost_assert _ | Proof _) -> Places.continue_with store
   | Choose { target; choice } -> (
       let from = if is_spec then Some ctx.source.definition else None in
       let target_ty = Encoding.compute_place_type ?from env ctx.substitution ctx.infos target in
@@ -972,7 +958,9 @@ let eval_spec ~in_axiom (spec_ctx : Spec.context) (formula : Mir.formula) : Vc.e
   let term =
     match (out.value, !returned) with
     | Some (_, t), _ | None, Some t -> t
-    | None, None -> Logic.Symbol (Symbols.fresh spec_ctx.runner.symbols "spec.none" expected_sort)
+    | None, None ->
+        if expected_sort = Logic.Bool then Logic.Boolean true
+        else Logic.Symbol (Symbols.fresh spec_ctx.runner.symbols "spec.none" expected_sort)
   in
   Vc.flatten_to_evaluated vc term
 
@@ -990,10 +978,13 @@ let lower_body vc (runner : Spec.runner) ~lambda_costs ~source ~substitution ~is
 
 let eval_initializer (runner : Spec.runner) ~source ~substitution (code : Mir.t) =
   try
+    let init_runner =
+      { runner with induction_bound = None; find_induction_premise = None; check_spec_call = None }
+    in
     let returned = ref None in
     let vc =
       Vc.build_block (fun b ->
-          lower_body b runner ~lambda_costs:(Charges.create_lambda_costs ()) ~source ~substitution
+          lower_body b init_runner ~lambda_costs:(Charges.create_lambda_costs ()) ~source ~substitution
             ~is_ghost:true ~lambdas:code.lambdas ~termination:None
             ~exits:
               { Places.no_exits with on_return = (fun _ _ _ v _ -> Option.iter (fun t -> returned := Some t) v) }

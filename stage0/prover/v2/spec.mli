@@ -63,6 +63,9 @@ val eval_requirements :
   entry_clauses:Contracts.clauses ->
   entry_sub:Types.substitution ->
   req_ctx:context ->
+  callee_clauses:Contracts.clauses ->
+  callee_sub:Types.substitution ->
+  callee_ctx:context ->
   filter_capability:(Types.capability -> bool) ->
   requirement_result list * requirement_result list * Vc.note list
 

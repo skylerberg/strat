@@ -84,9 +84,15 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
         | Some iso_facts -> (Logic.Boolean true, iso_facts)
         | None -> (Logic.conjunction (List.rev path), List.rev facts)
       in
+      let has_evaluated_assertion =
+        List.exists
+          (function Logic.Constant (Logic.Symbol.Evaluated (Assertion _), _) -> true | _ -> false)
+          (Symbols.list_declarations runner.symbols)
+      in
       let initial_goal = Logic.( ==> ) condition check.goal in
       if
         (not check.is_proven_by_evaluation)
+        && (not has_evaluated_assertion)
         && Option.is_none check.cost_comparison
         && is_trivially_valid initial_goal
       then None
@@ -112,7 +118,11 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
           | None -> (check.obligation, check.goal)
         in
         let goal = Logic.( ==> ) condition effective_check_goal in
-        if (not check.is_proven_by_evaluation) && is_trivially_valid goal then None
+        if
+          (not check.is_proven_by_evaluation)
+          && (not has_evaluated_assertion)
+          && is_trivially_valid goal
+        then None
         else
           let raw_query : Logic.query =
             {

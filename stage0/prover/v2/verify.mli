@@ -6,3 +6,4 @@ val verify_function :
 val verify_constant : Lookups.t -> Env.source -> path:Path.t -> Obligation.outcome
 val verify_type : Lookups.t -> Env.source -> path:Path.t -> Obligation.outcome
 val verify_impl : Lookups.t -> Env.source -> path:Path.t -> Obligation.outcome option
+val verify_law_proof : Lookups.t -> Env.source -> path:Path.t -> Obligation.outcome option

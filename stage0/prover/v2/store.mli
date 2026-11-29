@@ -55,7 +55,6 @@ type lend_target =
 and active_lend = {
   part_key : Locals.local;
   part_type : Types.ty;
-  loan_id : int option;
   target : lend_target;
 }
 
@@ -96,8 +95,6 @@ val push_provided : t -> Mir.provided list -> t
 val bind : t -> Locals.local -> Types.ty -> Logic.term -> t
 val with_visited : t -> Logic.term option -> t
 val add_lend : t -> active_lend -> t
-val attach_loan : t -> int -> Locals.local -> t
-val pop_lends_for_loans : t -> int list -> active_lend list * t
 val pop_lends_for_locals : t -> Locals.local list -> active_lend list * t
 val pop_all_lends : t -> active_lend list * t
 val record_element_access : t -> element_access -> t

@@ -743,15 +743,7 @@ let verify_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
                   ~proven_laws:(interface.implements, interface.for_type)
                   ~terminates:false ~measures:[] ~inherits_precondition:false
               in
-              let cycle_vc =
-                Vc.scope (Cycles.check_impl env source path)
-                @ List.concat_map
-                    (fun (_, ((proof_source : Env.source), _)) ->
-                      Vc.scope
-                        (Cycles.check_impl { env with node = proof_source.key.path } proof_source
-                           proof_source.key.path))
-                    explicit_proofs
-              in
+              let cycle_vc = Vc.scope (Cycles.check_impl env source path) in
               let substitution =
                 Contracts.make_trait_substitution lookups interface.implements interface.for_type
               in
@@ -836,3 +828,15 @@ let verify_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
                 outcome_of_generated (Vc_gen.generate runner ~lambda_costs vc)
               in
               Some (merge_outcomes (List.mapi (fun idx law -> prove_law law (idx = 0)) laws))))
+
+let verify_law_proof (lookups : Lookups.t) (source : Env.source) ~path : Obligation.outcome option =
+  let env =
+    Env.make lookups ~home:source.key ~current:path ~terminates:false ~measures:[]
+      ~inherits_precondition:false
+  in
+  match Cycles.check_impl env source path with
+  | [] -> None
+  | cycle_vc ->
+      let symbols = Symbols.create () and lambda_costs = Charges.create_lambda_costs () in
+      let runner = Lower.make_runner env symbols in
+      Some (outcome_of_generated (Vc_gen.generate runner ~lambda_costs cycle_vc))

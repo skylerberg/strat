@@ -106,54 +106,35 @@ let find_defining_term (fn_symbol : Logic.symbol) (applied : Logic.term) (term :
 let assume_contract_ensures vc (runner : Spec.runner) (definition : Callee.definition)
     (contract : Contracts.contract) ~is_spec ~spec_binders ~entries ~exits ~result ?final_result
     ?logic_applied ~required ?(predicate = fun _ -> true) () =
-  let env = runner.env and inputs = List.map snd entries in
+  let env = runner.env in
   let defining = ref None in
+  let guard = if is_spec then Logic.Boolean true else required in
   List.iter
     (fun (clauses : Contracts.clauses) ->
       let sub = definition.substitution_of clauses in
-      let ind_premise_opt =
-        if is_spec then Some (Logic.Boolean true)
-        else
-          let law_ind =
-            Contract_theory.find_law_induction_premise env ~induction_bound:runner.induction_bound
-              ~make_rank:Encoding.make_rank_term clauses ~substitution:sub ~inputs
-          in
-          let rec_ind =
-            if Env.is_in_recursion_group env definition.path then
-              match runner.find_induction_premise with
-              | Some finder -> finder ~callee:definition.path clauses ~substitution:sub ~inputs
-              | None -> Some (Logic.Boolean true)
-            else Some (Logic.Boolean true)
-          in
-          match (law_ind, rec_ind) with Some a, Some b -> Some (Logic.( &&& ) a b) | _ -> None
+      let ctx =
+        Spec.bind_clauses runner clauses ~substitution:sub ~entries ~exits ~result ?final_result
+          ~binders:spec_binders ()
       in
-      Option.iter
-        (fun ind_premise ->
-          let guard = if is_spec then Logic.Boolean true else Logic.( &&& ) required ind_premise in
-          let ctx =
-            Spec.bind_clauses runner clauses ~substitution:sub ~entries ~exits ~result ?final_result
-              ~binders:spec_binders ()
-          in
-          List.iter
-            (fun (ensured : Mir.formula) ->
-              if predicate ensured then
-                match Conditions.decide env ~substitution:sub ensured.holds_when with
-                | Elsewhere (Some undecided) -> Vc.emit_note vc (Undecided undecided)
-                | Elsewhere None -> ()
-                | Always | In_run _ -> (
-                    try
-                      let ev = Spec.eval ctx ensured in
-                      Vc.emit_notes vc ev.notes;
-                      List.iter (fun a -> Vc.emit_assume vc (Logic.( ==> ) guard a)) ev.assumptions;
-                      Vc.emit_assume vc (Logic.( ==> ) guard ev.term);
-                      if Option.is_none !defining then
-                        Option.iter
-                          (fun (fn_sym, applied) ->
-                            defining := find_defining_term fn_sym applied ev.term)
-                          logic_applied
-                    with Env.Unsupported _ -> ()))
-            clauses.ensures)
-        ind_premise_opt)
+      List.iter
+        (fun (ensured : Mir.formula) ->
+          if predicate ensured then
+            match Conditions.decide env ~substitution:sub ensured.holds_when with
+            | Elsewhere (Some undecided) -> Vc.emit_note vc (Undecided undecided)
+            | Elsewhere None -> ()
+            | Always | In_run _ -> (
+                try
+                  let ev = Spec.eval ctx ensured in
+                  Vc.emit_notes vc ev.notes;
+                  List.iter (fun a -> Vc.emit_assume vc (Logic.( ==> ) guard a)) ev.assumptions;
+                  Vc.emit_assume vc (Logic.( ==> ) guard ev.term);
+                  if Option.is_none !defining then
+                    Option.iter
+                      (fun (fn_sym, applied) ->
+                        defining := find_defining_term fn_sym applied ev.term)
+                      logic_applied
+                with Env.Unsupported _ -> ()))
+        clauses.ensures)
     (Contracts.list_clause_sets contract);
   !defining
 
@@ -170,8 +151,19 @@ let eval_contract_requirements vc (runner : Spec.runner) ~location ~callee_path 
       evaluating_requires;
     }
   in
+  let callee_clauses = contract.callee_clauses in
+  let callee_sub = definition.substitution_of callee_clauses in
+  let callee_ctx =
+    {
+      (Spec.bind_clauses runner callee_clauses ~substitution:callee_sub ~entries ~exits:entries
+         ~result:None ~binders:spec_binders ())
+      with
+      evaluating_requires;
+    }
+  in
   let reqs, cond_uses, notes =
-    Spec.eval_requirements ~location ~callee_path ~entry_clauses ~entry_sub ~req_ctx ~filter_capability
+    Spec.eval_requirements ~location ~callee_path ~entry_clauses ~entry_sub ~req_ctx ~callee_clauses
+      ~callee_sub ~callee_ctx ~filter_capability
   in
   Vc.emit_notes vc notes;
   let emit ({ evaluated; check } : Spec.requirement_result) =
@@ -507,7 +499,6 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
               {
                 part_key;
                 part_type;
-                loan_id = None;
                 target =
                   Storage_element
                     { storage_place; storage_type = storage.type_; element_type = part_type; index = index.term; origin; location };
@@ -541,7 +532,6 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
               {
                 part_key;
                 part_type;
-                loan_id = None;
                 target =
                   Contract_call
                     { origin; location; callee; definition; contract; passed_args = values; lent_term; part_type; declared_part_type; is_recursive };

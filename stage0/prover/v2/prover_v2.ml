@@ -60,7 +60,11 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
     | (Function_interface _ | Test_interface _)
       when Mir.find_code (lookups.mir.read_body_part key) = None ->
         Not_proven_here
-    | Trait_interface _ | Law_proof_interface _ | Error_interface _ -> Not_proven_here
+    | Trait_interface _ | Error_interface _ -> Not_proven_here
+    | Law_proof_interface _ -> (
+        match Verify.verify_law_proof lookups source ~path:key.path with
+        | Some outcome -> Obligations outcome
+        | None -> Not_proven_here)
     | Impl_interface _ -> (
         match Verify.verify_impl lookups source ~path:key.path with
         | Some outcome -> Obligations outcome

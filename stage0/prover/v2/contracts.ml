@@ -26,7 +26,11 @@ let make_trait_substitution (lookups : Lookups.t) (trait : Types.trait_reference
 
 let keep_holding (env : Env.t) ~substitution (clauses : clauses) =
   let decide holds_when =
-    Conditions.find_obligation_condition (Conditions.decide env ~substitution holds_when)
+    match Conditions.decide env ~substitution holds_when with
+    | Always -> Some []
+    | In_run condition -> Some condition
+    | Elsewhere (Some _) -> Some holds_when
+    | Elsewhere None -> None
   in
   let keep (clause : Mir.formula) =
     Option.map (fun holds_when -> { clause with holds_when }) (decide clause.holds_when)

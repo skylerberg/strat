@@ -55,7 +55,6 @@ type lend_target =
 and active_lend = {
   part_key : Locals.local;
   part_type : Types.ty;
-  loan_id : int option;
   target : lend_target;
 }
 
@@ -147,26 +146,9 @@ let bind store key ty term =
 let with_visited store visited = { store with visited }
 let add_lend store lend = { store with active_lends = lend :: store.active_lends }
 
-let attach_loan store loan_id part_key =
-  let active_lends =
-    List.map
-      (fun lend ->
-        if lend.part_key = part_key && lend.loan_id = None then { lend with loan_id = Some loan_id }
-        else lend)
-      store.active_lends
-  in
-  { store with active_lends }
-
 let pop_lends predicate store =
   let matching, remaining = List.partition predicate store.active_lends in
   (matching, { store with active_lends = remaining })
-
-let pop_lends_for_loans store loan_ids =
-  if loan_ids = [] then ([], store)
-  else
-    pop_lends
-      (fun lend -> match lend.loan_id with Some id -> List.mem id loan_ids | None -> false)
-      store
 
 let pop_lends_for_locals store keys =
   if keys = [] then ([], store)

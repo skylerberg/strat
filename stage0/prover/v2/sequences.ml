@@ -197,7 +197,11 @@ let read_range (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost seq
           if Types.is_well_known String seq_ty then seq_ty
           else Types.make_named (Well_known.make_path List) [ element ]
         in
-        let result = Logic.Symbol (Symbols.fresh symbols "slice" (Encoding.sort_of result_ty)) in
+        let symbol = Logic.Symbol.Range_of seq_ty in
+        Symbols.declare symbols
+          (Logic.Function
+             (symbol, [ Encoding.sort_of seq_ty; Logic.Int; Logic.Int ], Encoding.sort_of result_ty));
+        let result = Logic.Apply (symbol, [ seq_term; start_term; stop_term ]) in
         let result_valid = Validity_theory.make_valid_term env result_ty result in
         let result_model =
           match model_of env result_ty result with

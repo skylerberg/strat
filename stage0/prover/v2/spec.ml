@@ -124,29 +124,31 @@ let eval_formula (runner : runner) ?(in_axiom = true) ?(limiting = []) ~source ~
   (ev.term, ev.assumptions, ev.notes)
 
 let eval_requirements ~location ~callee_path ~(entry_clauses : Contracts.clauses) ~entry_sub
-    ~(req_ctx : context) ~filter_capability =
+    ~(req_ctx : context) ~(callee_clauses : Contracts.clauses) ~callee_sub ~(callee_ctx : context)
+    ~filter_capability =
   let env = req_ctx.runner.env in
   let req_ctx = { req_ctx with evaluating_requires = callee_path :: req_ctx.evaluating_requires } in
+  let callee_ctx = { callee_ctx with evaluating_requires = callee_path :: callee_ctx.evaluating_requires } in
   let undecided_notes = ref [] in
-  let eval_one make_obligation (req : Mir.requirement) =
-    match Conditions.decide env ~substitution:entry_sub req.clause.holds_when with
+  let eval_one (clauses : Contracts.clauses) sub ctx make_obligation (req : Mir.requirement) =
+    match Conditions.decide env ~substitution:sub req.clause.holds_when with
     | Elsewhere (Some undecided) ->
         if undecided <> [] then undecided_notes := Vc.Undecided undecided :: !undecided_notes;
         None
     | Elsewhere None -> None
     | Always | In_run _ ->
-        let ev = eval req_ctx req.clause in
+        let ev = eval ctx req.clause in
         let check =
           Vc.make_check
-            ~cited:(entry_clauses.callee.key, req.clause.origin)
-            ~holds_when:(Types.substitute_condition entry_sub req.clause.holds_when)
+            ~cited:(clauses.callee.key, req.clause.origin)
+            ~holds_when:(Types.substitute_condition sub req.clause.holds_when)
             location (make_obligation req) ev.term
         in
         Some { evaluated = ev; check }
   in
   let reqs =
     List.filter_map
-      (eval_one (fun req ->
+      (eval_one entry_clauses entry_sub req_ctx (fun req ->
            Catalog.Prover.Precondition_may_fail
              {
                clause = Env.quote entry_clauses.callee req.clause.origin;
@@ -159,7 +161,7 @@ let eval_requirements ~location ~callee_path ~(entry_clauses : Contracts.clauses
       (fun (conditional : Mir.conditional_use) ->
         let capabilities =
           Types.list_capabilities
-            (Types.substitute_capabilities entry_sub
+            (Types.substitute_capabilities callee_sub
                (Types.make_capability_set [ conditional.capability ]))
           |> List.filter filter_capability
         in
@@ -167,15 +169,15 @@ let eval_requirements ~location ~callee_path ~(entry_clauses : Contracts.clauses
         | [] -> []
         | capability :: _ ->
             List.filter_map
-              (eval_one (fun req ->
+              (eval_one callee_clauses callee_sub callee_ctx (fun req ->
                    Catalog.Prover.Precondition_may_use
                      {
                        capability = Types.find_base capability;
-                       clause = Env.quote entry_clauses.callee req.clause.origin;
+                       clause = Env.quote callee_clauses.callee req.clause.origin;
                        call = { at = location; callee = Some callee_path };
                      }))
               conditional.unless)
-      entry_clauses.conditional_uses
+      callee_clauses.conditional_uses
   in
   (reqs, cond_uses, List.rev !undecided_notes)
 
