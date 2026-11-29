@@ -41,9 +41,20 @@ let emit_bit_vector_check vc (ctx : Places.context) ~location ~origin ?(holds_wh
 let close_check_under_binder binder sort guard (check : Vc.check) =
   { check with goal = Logic.forall ([ (binder, sort) ], Logic.( ==> ) guard check.goal) }
 
+let rec is_trigger_arg binder = function
+  | Logic.Symbol _ | Integer _ | Boolean _ | Bits _ -> true
+  | Apply ((Can_call _ | Valid _ | Rank _), _) -> false
+  | Apply (_, args) -> List.for_all (is_trigger_arg binder) args
+  | (Operation _ | Is _ | Forall _ | Exists _) as term ->
+      (not (Logic.mentions [ binder ] term)) && Logic.is_matchable term
+
 let has_binder_application binder term =
   Logic.exists_subterm
-    (function Logic.Apply (_, args) -> List.exists (Logic.mentions [ binder ]) args | _ -> false)
+    (function
+      | Logic.Apply ((Can_call _ | Valid _ | Rank _), _) -> false
+      | Logic.Apply (_, args) as app ->
+          List.exists (Logic.mentions [ binder ]) args && is_trigger_arg binder app
+      | _ -> false)
     term
 
 let lift_quantified_assumptions binder sort domain match_term match_assumes body_assumes =
@@ -54,8 +65,11 @@ let lift_quantified_assumptions binder sort domain match_term match_assumes body
       match assumption with
       | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) ->
           let fn_term = Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args) in
-          let trigger = if Logic.is_matchable fn_term then [ fn_term ] else [] in
-          Some (Logic.forall ~trigger ([ (binder, sort) ], Logic.( ==> ) cond assumption))
+          if is_trigger_arg binder fn_term then
+            Some
+              (Logic.forall ~trigger:[ fn_term ]
+                 ([ (binder, sort) ], Logic.( ==> ) cond assumption))
+          else None
       | Logic.Operation (Implies, [ _; conclusion ]) when not (Logic.mentions [ binder ] conclusion)
         ->
           None
@@ -115,17 +129,18 @@ let eval_quantifier vc (ctx : Places.context) (store : Store.t) ~quantifier ~par
   in
   if scoped_facts <> [] then Vc.emit_note vc (Quantifier_facts (formula, scoped_facts));
   Vc.emit_notes vc (extra_prefix_ev.notes @ match_ev.notes @ body_ev.notes);
-  Vc.emit_asserts vc
-    (extra_prefix_ev.checks
-    @ List.map
-        (close_check_under_binder binder sort
-           (Logic.conjunction (prefix_assumes @ [ domain_term ])))
-        match_ev.checks
-    @ List.map
-        (close_check_under_binder binder sort
-           (Logic.conjunction
-              (prefix_assumes @ (domain_term :: match_ev.term :: match_ev.assumptions))))
-        body_ev.checks);
+  Vc.emit_scope vc (fun inner ->
+      Vc.emit_asserts inner
+        (extra_prefix_ev.checks
+        @ List.map
+            (close_check_under_binder binder sort
+               (Logic.conjunction (prefix_assumes @ [ domain_term ])))
+            match_ev.checks
+        @ List.map
+            (close_check_under_binder binder sort
+               (Logic.conjunction
+                  (prefix_assumes @ (domain_term :: match_ev.term :: match_ev.assumptions))))
+            body_ev.checks));
   Vc.emit_assumes vc
     (prefix_assumes
     @ lift_quantified_assumptions binder sort domain_term match_ev.term match_ev.assumptions
