@@ -357,25 +357,3 @@ let expand_body (body : Tree.body) : Graph.body =
 
 let expand (code : Tree.t) : Graph.t =
   { body = expand_body code.body; lambdas = Array.map expand_body code.lambdas }
-
-let expand_formula (formula : Tree.formula) : Graph.t =
-  expand
-    {
-      body =
-        {
-          parameters = formula.parameters;
-          captures = [];
-          locals = formula.locals;
-          is_functional = false;
-          value_type = None;
-          modifies = [];
-          code =
-            {
-              statements =
-                formula.value.statements
-                @ [ { kind = Jump (Return formula.value.value); origin = formula.origin } ];
-              value = None;
-            };
-        };
-      lambdas = formula.lambdas;
-    }

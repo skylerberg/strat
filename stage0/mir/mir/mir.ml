@@ -5,14 +5,31 @@ module Size_change = Size_change
 include Walk
 include Parts
 
-let expand_formula = Expansion.expand_formula
-
 let find_local_name : Core.local -> string option = function
   | Declared { name; _ } | Trait_parameter { name; _ } -> Some name
   | Self -> Some "self"
   | Synthetic _ -> None
 
-let make_code tree : Parts.code = { tree; graph = Expansion.expand tree }
+let list_evaluated_asserts (code : Tree.t) =
+  let evaluated = ref [] in
+  Walk.iter_code
+    (fun (statement : Tree.statement) ->
+      match statement.kind with
+      | Basic (Evaluated_assert asserted) ->
+          evaluated := (Source.locate_origin statement.origin, asserted) :: !evaluated
+      | _ -> ())
+    code;
+  List.rev !evaluated
+
+let make_code tree : Parts.code =
+  {
+    tree;
+    graph = Expansion.expand tree;
+    evaluated_asserts =
+      List.map
+        (fun (node, asserted) -> (node, Expansion.expand asserted))
+        (list_evaluated_asserts tree);
+  }
 
 let make_body_part ?interface (form : Core.t) : body_part =
   match form.definition with
@@ -191,5 +208,3 @@ let make_contract_part ?type_interface path (form : Core.t) : contract_part =
     laws = list_laws form.definition;
     type_clauses = find_type_clauses ~type_interface path form.definition;
   }
-
-let expand = Expansion.expand

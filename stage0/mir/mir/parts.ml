@@ -1,4 +1,4 @@
-type code = { tree : Tree.t; graph : Graph.t }
+type code = { tree : Tree.t; graph : Graph.t; evaluated_asserts : (int * Graph.t) list }
 type body_part = Body of code | Initializer of code | No_code
 
 type contract_part = {
@@ -18,6 +18,7 @@ type 'form sourced = { source : Path.key; form : 'form }
 
 let find_code = function Body code -> Some code.tree | Initializer _ | No_code -> None
 let find_graph = function Body code -> Some code.graph | Initializer _ | No_code -> None
+let find_body_code = function Body code -> Some code | Initializer _ | No_code -> None
 
 let read_body_part lookups path =
   Option.map
@@ -63,3 +64,11 @@ let read_from_contract_part read lookups path =
 let read_contract = read_from_contract_part (fun part -> part.contract)
 let read_type_clauses = read_from_contract_part (fun part -> part.type_clauses)
 let read_defaults = read_from_contract_part (fun part -> Some part.defaults)
+
+let read_evaluated_assert lookups path node =
+  let code =
+    match read_from_body_part find_body_code lookups path with
+    | Some _ as code -> code
+    | None -> read_initializer_code lookups path
+  in
+  Option.bind code (select (fun (code : code) -> List.assoc_opt node code.evaluated_asserts))

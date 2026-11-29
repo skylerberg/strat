@@ -200,17 +200,6 @@ let iter_locals visit code = visit_code ~on_locals:(Array.iter visit) ~on_value:
 let iter_formula_locals visit formula =
   visit_formula ~on_locals:(Array.iter visit) ~on_value:ignore ignore formula
 
-let list_evaluated_asserts (code : Tree.t) =
-  let evaluated = ref [] in
-  iter_code
-    (fun statement ->
-      match statement.kind with
-      | Basic (Evaluated_assert asserted) ->
-          evaluated := (Source.locate_origin statement.origin, asserted) :: !evaluated
-      | _ -> ())
-    code;
-  List.rev !evaluated
-
 let rec list_leading_fields : Tree.projection list -> string list = function
   | Field field :: projections -> field :: list_leading_fields projections
   | (Variant_field _ | Element _ | Range _) :: _ | [] -> []

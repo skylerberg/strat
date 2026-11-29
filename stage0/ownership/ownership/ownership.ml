@@ -74,8 +74,8 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
         Modified_parts.check_ranges context code.tree
       end;
       List.iter
-        (fun (_, asserted) -> check_graph (Mir.expand asserted) ~returns_to_caller:false)
-        (Mir.list_evaluated_asserts code.tree))
+        (fun (_, asserted) -> check_graph asserted ~returns_to_caller:false)
+        code.evaluated_asserts)
     (lookups.find_code key);
   {
     diagnostics = List.rev context.diagnostics;

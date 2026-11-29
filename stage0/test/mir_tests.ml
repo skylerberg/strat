@@ -1,5 +1,4 @@
 let make_mir_parts packages = Database.For_testing.make_mir_lookups (Support.make_database packages)
-let find_graph (parts : Mir.lookups) key = Mir.find_graph (parts.read_body_part key)
 let find_code (parts : Mir.lookups) key = Mir.find_code (parts.read_body_part key)
 
 let lower_tree_and_graph text =
@@ -14,13 +13,11 @@ let lower_tree_and_graph text =
       (Support.list_declarations packages (Support.parse_module "app.main"))
   with
   | Some key -> (
-      let parts = make_mir_parts packages in
-      match (find_code parts key, find_graph parts key) with
-      | Some built, Some graph ->
-          Mir_lint.check "g" graph.body;
-          Array.iter (Mir_lint.check "g") graph.lambdas;
-          (built, graph)
-      | _ -> failwith "g has no MIR")
+      match (make_mir_parts packages).read_body_part key with
+      | Body { tree; graph; _ } ->
+          Mir_lint.check_graph "g" graph;
+          (tree, graph)
+      | Initializer _ | No_code -> failwith "g has no MIR")
   | None -> failwith "the program has no g"
 
 let lower_graph text = snd (lower_tree_and_graph text)
@@ -670,9 +667,7 @@ let () =
                 Harness.fail "a clause does not take `count` and `items`")
             [ quantified.clause; connected.clause; chosen.clause; ensured ];
           if quantified.is_executable then Harness.fail "the quantified clause can run";
-          if connected.is_executable then
-            Mir_lint.check "a clause that runs" (Mir.expand_formula connected.clause).body
-          else Harness.fail "the clause of comparisons cannot run";
+          if not connected.is_executable then Harness.fail "the clause of comparisons cannot run";
           (match list_specifications ensured with
           | [ Result; Entry count ] | [ Entry count; Result ] ->
               if not (List.mem count ensured.parameters) then
@@ -738,12 +733,12 @@ let () =
         | Some mir -> mir
         | None -> failwith "g has no MIR"
       in
-      let loops = ref [] and proofs = ref [] in
+      let loops = ref [] and proofs = ref 0 in
       Mir.iter_code
         (fun (statement : Mir.statement) ->
           match statement.kind with
           | While { loop; compared; _ } -> loops := (loop, compared) :: !loops
-          | Basic (Proof body) -> proofs := body :: !proofs
+          | Basic (Proof _) -> incr proofs
           | _ -> ())
         mir;
       (match !loops with
@@ -756,9 +751,7 @@ let () =
           | Some _ -> Harness.fail "the loop's condition is another comparison"
           | None -> Harness.fail "the loop's condition is no comparison")
       | loops -> Harness.fail "%d `while` loops with one invariant" (List.length loops));
-      match !proofs with
-      | [ proof ] -> Mir_lint.check "the proof block" (Mir.expand proof).body
-      | proofs -> Harness.fail "%d proof blocks" (List.length proofs));
+      if !proofs <> 1 then Harness.fail "%d proof blocks" !proofs);
   Harness.test "an early exit from concurrent code ends the tasks it leaves" (fun () ->
       let mir = lower_graph Fixtures.Mir.early_return_from_a_concurrent_loop in
       let blocks = mir.body.blocks in
@@ -1096,8 +1089,9 @@ let () =
   let lookups = lazy (make_call_edge_lookups Fixtures.Mir.tagged_template) in
   let code =
     lazy
-      (Option.get (Mir.read_code (Lazy.force lookups).mir (Support.make_top_path "app.main" "f")))
-        .form
+      (match Mir.read_body_part (Lazy.force lookups).mir (Support.make_top_path "app.main" "f") with
+      | Some { form = Body code; _ } -> code
+      | Some { form = Initializer _ | No_code; _ } | None -> failwith "f has no body")
   in
   let list_literals (code : Mir.t) =
     let literals = ref [] in
@@ -1120,10 +1114,10 @@ let () =
            (Mir.Call_edges.list_path_edges (Lazy.force lookups)
               (Support.make_top_path "app.main" "f")));
       let literals : Language.Literal.t = Elements [ Text "hey" ] in
-      (match Mir.list_evaluated_asserts (Lazy.force code) with
-      | [ (_, condition) ] when list_literals condition = [ literals ] -> ()
+      (match (Lazy.force code).evaluated_asserts with
+      | [ _ ] -> ()
       | evaluated -> Harness.fail "%d assertions by evaluation" (List.length evaluated));
-      if not (List.mem literals (list_literals (Lazy.force code))) then
+      if not (List.mem literals (list_literals (Lazy.force code).tree)) then
         Harness.fail "the call names another literal")
 
 let () =

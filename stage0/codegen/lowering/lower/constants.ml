@@ -144,19 +144,12 @@ let make_evaluated_state (context : Definitions.context) (evaluated : Lowered.It
               substitution )
         | None -> Definitions.raise_bug "%s is not a constant" (Path.show path))
     | Assertion { definition; condition } -> (
-        match
-          match Mir.read_code context.lookups.mir definition with
-          | Some _ as code -> code
-          | None -> Mir.read_initializer context.lookups.mir definition
-        with
-        | Some { source; form = code } -> (
-            match List.assoc_opt condition (Mir.list_evaluated_asserts code) with
-            | Some asserted ->
-                (source, Mir.expand asserted, Ground.make_builtin Bool, Types.no_substitution)
-            | None ->
-                Definitions.raise_bug "%s has no assertion by evaluation at %d"
-                  (Path.show definition) condition)
-        | None -> Definitions.raise_bug "%s has no code" (Path.show definition))
+        match Mir.read_evaluated_assert context.lookups.mir definition condition with
+        | Some { source; form = mir } ->
+            (source, mir, Ground.make_builtin Bool, Types.no_substitution)
+        | None ->
+            Definitions.raise_bug "%s has no assertion by evaluation at %d" (Path.show definition)
+              condition)
     | item -> Definitions.raise_bug "%s is not evaluated" (Lowered.Item.to_string item)
   in
   (enter_evaluated context ~item:(Evaluator evaluated) ~source ~substitution, mir, ty)

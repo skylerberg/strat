@@ -15,7 +15,5 @@ include module type of struct
 end
 
 val find_local_name : Core.local -> string option
-val expand_formula : formula -> Graph.t
 val make_body_part : ?interface:Interface.Environment.interface -> Core.t -> body_part
 val make_contract_part : ?type_interface:Types.type_interface -> Path.t -> Core.t -> contract_part
-val expand : t -> Graph.t
