@@ -22,6 +22,10 @@ module Lambda_table = Hashtbl.Make (Structural_key.Make (struct
   type t = int * int * int
 end))
 
+module Type_table = Hashtbl.Make (Structural_key.Make (struct
+  type t = Types.ty
+end))
+
 type recorded = { mutable raw_graphs : raw_arc list list; passage : Catalog.Prover.passage }
 
 type walk = {
@@ -237,44 +241,101 @@ let rec classify interface ~parameter ~visiting (ty : Types.ty) =
     | Function { output; _ } -> if mentions parameter output then Out_of_reach ty else Consumed
     | Projection _ | Never | Integer | Variable _ | Hole | Error _ -> Out_of_reach ty
 
-let rec classify_holding interface ~heads ~visiting (ty : Types.ty) =
-  let classify_each ~visiting types =
-    List.fold_left
-      (fun occurrence ty ->
-        combine occurrence (enclose (classify_holding interface ~heads ~visiting ty)))
-      Absent types
-  in
-  match Types.strip_view ty with
-  | Named { path; _ } when List.exists (Path.equal path) heads -> Whole
-  | Named { path; arguments } -> (
-      let elements () =
-        classify_each ~visiting
-          (List.filter_map
-             (function Types.Type element -> Some element | Value _ -> None)
-             arguments)
-      in
-      if Well_known.is_built_from_elements path then elements ()
-      else if List.exists (Path.equal path) visiting then Absent
-      else
-        match Interface.Definition.find_type_interface interface path with
-        | Some type_interface ->
-            classify_each ~visiting:(path :: visiting)
-              (list_instance_fields type_interface arguments)
-        | None -> ( match elements () with Absent -> Absent | _ -> Out_of_reach ty))
-  | Function { inputs; output; _ } -> (
-      match classify_holding interface ~heads ~visiting output with
-      | Absent ->
-          if
-            List.exists
-              (fun (_, input) -> classify_holding interface ~heads ~visiting input <> Absent)
-              inputs
-          then Consumed
-          else Absent
-      | Whole | Within | Consumed | Out_of_reach _ -> Out_of_reach ty)
-  | Projection _ -> Out_of_reach ty
-  | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> Absent
+type holding_node =
+  | Constant of occurrence
+  | Enclosing of int list
+  | Opaque_elements of { ty : Types.ty; elements : int list }
+  | Function_node of { ty : Types.ty; inputs : int list; output : int }
 
-let classify_holding interface ~heads ty = classify_holding interface ~heads ~visiting:[] ty
+let rank_occurrence = function
+  | Absent -> 0
+  | Consumed -> 1
+  | Within -> 2
+  | Whole -> 3
+  | Out_of_reach _ -> 4
+
+let classify_holding interface ~heads (root : Types.ty) =
+  let index_of = Type_table.create 32 in
+  let nodes = Dynarray.create () in
+  let rec discover ~visiting (ty : Types.ty) =
+    let ty = Types.strip_view ty in
+    match Type_table.find_opt index_of ty with
+    | Some index -> index
+    | None -> (
+        match ty with
+        | Named { path; _ }
+          when (not (List.exists (Path.equal path) heads))
+               && (not (Well_known.is_built_from_elements path))
+               && List.exists (Path.equal path) visiting ->
+            let index = Dynarray.length nodes in
+            Dynarray.add_last nodes (Constant Absent);
+            index
+        | _ ->
+            let index = Dynarray.length nodes in
+            Dynarray.add_last nodes (Constant Absent);
+            Type_table.replace index_of ty index;
+            let list_element_indices arguments =
+              List.filter_map
+                (function
+                  | Types.Type element -> Some (discover ~visiting element) | Value _ -> None)
+                arguments
+            in
+            let node =
+              match ty with
+              | Named { path; _ } when List.exists (Path.equal path) heads -> Constant Whole
+              | Named { path; arguments } -> (
+                  if Well_known.is_built_from_elements path then
+                    Enclosing (list_element_indices arguments)
+                  else
+                    match Interface.Definition.find_type_interface interface path with
+                    | Some type_interface ->
+                        let next_visiting = path :: visiting in
+                        Enclosing
+                          (List.map
+                             (discover ~visiting:next_visiting)
+                             (list_instance_fields type_interface arguments))
+                    | None -> Opaque_elements { ty; elements = list_element_indices arguments })
+              | Function { inputs; output; _ } ->
+                  let output = discover ~visiting output in
+                  let inputs = List.map (fun (_, input) -> discover ~visiting input) inputs in
+                  Function_node { ty; inputs; output }
+              | Projection _ -> Constant (Out_of_reach ty)
+              | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> Constant Absent
+            in
+            Dynarray.set nodes index node;
+            index)
+  in
+  let root_index = discover ~visiting:[] root in
+  let count = Dynarray.length nodes in
+  let values = Array.make count Absent in
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    for index = count - 1 downto 0 do
+      let next =
+        match Dynarray.get nodes index with
+        | Constant occurrence -> occurrence
+        | Enclosing children ->
+            List.fold_left
+              (fun occurrence child -> combine occurrence (enclose values.(child)))
+              Absent children
+        | Opaque_elements { ty; elements } ->
+            if List.exists (fun child -> values.(child) <> Absent) elements then Out_of_reach ty
+            else Absent
+        | Function_node { ty; inputs; output } -> (
+            match values.(output) with
+            | Absent ->
+                if List.exists (fun child -> values.(child) <> Absent) inputs then Consumed
+                else Absent
+            | Whole | Within | Consumed | Out_of_reach _ -> Out_of_reach ty)
+      in
+      if rank_occurrence next > rank_occurrence values.(index) then begin
+        values.(index) <- next;
+        changed := true
+      end
+    done
+  done;
+  values.(root_index)
 
 let holds_itself interface (ty : Types.ty) =
   match Types.strip_view ty with
