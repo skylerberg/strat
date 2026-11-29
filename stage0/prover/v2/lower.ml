@@ -24,20 +24,27 @@ let emit_bit_vector_check vc (ctx : Places.context) ~location ~origin ?(holds_wh
 let close_check_under_binder binder sort guard (check : Vc.check) =
   { check with goal = Logic.forall ([ (binder, sort) ], Logic.( ==> ) guard check.goal) }
 
+let has_binder_application binder term =
+  Logic.exists_subterm
+    (function Logic.Apply (_, args) -> List.exists (Logic.mentions [ binder ]) args | _ -> false)
+    term
+
 let lift_quantified_assumptions binder sort domain match_term match_assumes body_assumes =
   let guard = Logic.( &&& ) domain match_term in
   let lift cond assumption =
-    if Logic.mentions [ binder ] assumption then
-      let trigger =
-        match assumption with
-        | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) ->
-            [ Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args) ]
-        | _ -> []
-      in
-      Logic.forall ~trigger ([ (binder, sort) ], Logic.( ==> ) cond assumption)
-    else assumption
+    if not (Logic.mentions [ binder ] assumption) then Some assumption
+    else
+      match assumption with
+      | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) ->
+          let trigger = [ Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args) ] in
+          Some (Logic.forall ~trigger ([ (binder, sort) ], Logic.( ==> ) cond assumption))
+      | Logic.Operation (Implies, [ _; conclusion ]) when not (Logic.mentions [ binder ] conclusion) ->
+          None
+      | _ when has_binder_application binder assumption ->
+          Some (Logic.forall ([ (binder, sort) ], Logic.( ==> ) cond assumption))
+      | _ -> None
   in
-  List.map (lift domain) match_assumes @ List.map (lift guard) body_assumes
+  List.filter_map (lift domain) match_assumes @ List.filter_map (lift guard) body_assumes
 
 let with_spec_sort (ctx : Places.context) expected_sort =
   match ctx.spec with
@@ -322,8 +329,7 @@ and eval_quantifier vc (ctx : Places.context) (store : Store.t) ~quantifier ~par
         body_ev.assumptions);
   formula
 
-and build_canonical_lambda vc (ctx : Places.context) ~(lambda_body : Mir.body) ~captures ~result_type
-    =
+and build_canonical_lambda (ctx : Places.context) ~(lambda_body : Mir.body) ~captures ~result_type =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let start_mark = Symbols.mark symbols in
   let param_binders =
@@ -350,11 +356,13 @@ and build_canonical_lambda vc (ctx : Places.context) ~(lambda_body : Mir.body) ~
   let out_sort =
     match result_type with Types.Function { output; _ } -> Encoding.sort_of output | _ -> Encoding.sort_of result_type
   in
+  let own_syms = List.map (fun (_, _, sym, _, _) -> sym) param_binders in
   let returned = ref None in
   let lam_ctx : Places.context =
     {
       ctx with
       is_ghost = true;
+      bound_vars = own_syms @ ctx.bound_vars;
       spec =
         Some
           {
@@ -382,45 +390,64 @@ and build_canonical_lambda vc (ctx : Places.context) ~(lambda_body : Mir.body) ~
   | None -> Env.raise_unsupported Whole_definition Unreadable_function_value
   | Some body_term ->
       let ev = Vc.flatten_to_evaluated body_vc body_term in
-      let own_syms = List.map (fun (_, _, sym, _, _) -> sym) param_binders in
       let has_fresh_body_symbol term =
-        Logic.exists_subterm
-          (function
-            | Logic.Symbol (Logic.Symbol.Variable { numbers = [ id ]; _ } as sym) ->
-                id > start_mark && not (List.mem sym own_syms)
-            | Logic.Symbol (Logic.Symbol.Lambda { definition; _ }) ->
-                Symbols.mentions_fresh_since start_mark definition
-            | _ -> false)
-          term
+        let result = ref false in
+        Logic.iter_subterms
+          (fun ~bound -> function
+            | Logic.Symbol (Logic.Symbol.Variable { numbers = [ id ]; _ } as sym)
+              when id > start_mark && (not (List.mem sym own_syms)) && not (List.mem_assoc sym bound) ->
+                result := true
+            | Logic.Symbol (Logic.Symbol.Lambda { definition; _ })
+              when Symbols.mentions_fresh_since start_mark definition ->
+                result := true
+            | _ -> ())
+          term;
+        !result
       in
-      if has_fresh_body_symbol body_term then
+      if has_fresh_body_symbol body_term || Logic.mentions ctx.bound_vars body_term then
         Env.raise_unsupported Whole_definition Unreadable_function_value;
-      Vc.emit_notes vc ev.notes;
       let rename_pairs = List.map (fun (_, _, sym, canon, _) -> (sym, Logic.Symbol canon)) param_binders in
       let canonical_def = Logic.substitute rename_pairs body_term in
       let sorts = List.map (fun (_, _, _, _, s) -> s) param_binders @ [ out_sort ] in
       let lam_sym = Logic.Symbol.Lambda { sorts; definition = canonical_def } in
-      Symbols.declare symbols (Logic.Constant (lam_sym, Encoding.sort_of result_type));
-      let lam_val = Logic.Symbol lam_sym in
-      let binders = List.map (fun (_, _, sym, _, s) -> (sym, s)) param_binders in
-      let arg_terms = List.map (fun (sym, _) -> Logic.Symbol sym) binders in
-      let applied = Logic.Apply (Logic.Symbol.Apply sorts, lam_val :: arg_terms) in
-      Vc.emit_assume vc (Logic.forall ~trigger:[ applied ] (binders, Logic.equal applied body_term));
-      let valid_premise =
-        Logic.conjunction
-          (List.map
-             (fun (_, ty, sym, _, _) ->
-               Logic.( &&& ) (Encoding.make_in_range ty (Logic.Symbol sym))
-                 (Validity_theory.make_valid_term env ty (Logic.Symbol sym)))
-             param_binders)
+      let mentioned_binders =
+        match ctx.spec with
+        | Some spec ->
+            List.rev
+              (List.filter
+                 (fun (binder_sym, _, _) -> Logic.mentions [ binder_sym ] canonical_def)
+                 spec.binders)
+        | None -> []
       in
-      List.iter
-        (fun fact ->
-          if Logic.mentions own_syms fact then
-            Vc.emit_assume vc (Logic.forall (binders, Logic.( ==> ) valid_premise fact))
-          else Vc.emit_assume vc fact)
-        ev.assumptions;
-      lam_val
+      let lam_val =
+        match mentioned_binders with
+        | [] ->
+            Symbols.declare symbols (Logic.Constant (lam_sym, Encoding.sort_of result_type));
+            Logic.Symbol lam_sym
+        | binders ->
+            let binder_sorts = List.map (fun (_, s, _) -> s) binders in
+            let binder_terms = List.map (fun (sym, _, _) -> Logic.Symbol sym) binders in
+            Symbols.declare symbols
+              (Logic.Function (lam_sym, binder_sorts, Encoding.sort_of result_type));
+            Logic.Apply (lam_sym, binder_terms)
+      in
+      let def_vc =
+        Vc.build_block (fun b ->
+            Vc.emit_notes b ev.notes;
+            List.iter
+              (fun fact ->
+                if (not (has_fresh_body_symbol fact)) && not (Logic.mentions own_syms fact) then
+                  Vc.emit_assume b fact)
+              ev.assumptions;
+            let binders = List.map (fun (_, _, sym, _, s) -> (sym, s)) param_binders in
+            let arg_terms = List.map (fun (sym, _) -> Logic.Symbol sym) binders in
+            let applied = Logic.Apply (Logic.Symbol.Apply sorts, lam_val :: arg_terms) in
+            Vc.emit_assume b (Logic.forall ~trigger:[ applied ] (binders, Logic.equal applied body_term));
+            match result_type with
+            | Types.Function fn_type -> Lambdas.emit_logic_link b symbols fn_type result_type lam_val
+            | _ -> ())
+      in
+      (lam_val, def_vc)
 
 and bind_or_write vc ctx ~is_spec store target ty term =
   match (target, is_spec) with
@@ -487,30 +514,34 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
             (cap.local, ty, term, Store.is_known_valid store ty term))
           captures
       in
+      let canonical =
+        if body_index < Array.length ctx.lambdas then
+          let lambda_body = ctx.lambdas.(body_index) in
+          match result_type with
+          | Types.Function { uses; inputs; _ }
+            when lambda_body.is_functional
+                 && uses = Types.no_capabilities
+                 && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) inputs -> (
+              try
+                let cap_vals = List.map (fun (l, ty, t, _) -> (l, ty, t)) eval_captures in
+                let candidate, def_vc =
+                  build_canonical_lambda ctx ~lambda_body ~captures:cap_vals ~result_type
+                in
+                if
+                  (not is_spec) && store.costs.spent <> []
+                  && (Option.is_some (Store.find_callable store candidate)
+                     || List.exists
+                          (fun m -> Option.is_some (Charges.find_lambda_cost ctx.lambda_costs candidate m))
+                          [ Language.Metric.Time; Allocations; Allocated_bytes ])
+                then None
+                else (
+                  Vc.emit_block vc def_vc;
+                  Some candidate)
+              with Env.Unsupported _ -> None)
+          | _ -> None
+        else None
+      in
       let lam_term =
-        let canonical =
-          if body_index < Array.length ctx.lambdas then
-            let lambda_body = ctx.lambdas.(body_index) in
-            match result_type with
-            | Types.Function { uses; inputs; _ }
-              when lambda_body.is_functional
-                   && uses = Types.no_capabilities
-                   && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) inputs -> (
-                try
-                  let cap_vals = List.map (fun (l, ty, t, _) -> (l, ty, t)) eval_captures in
-                  let candidate = build_canonical_lambda vc ctx ~lambda_body ~captures:cap_vals ~result_type in
-                  if
-                    (not is_spec) && store.costs.spent <> []
-                    && (Option.is_some (Store.find_callable store candidate)
-                       || List.exists
-                            (fun m -> Option.is_some (Charges.find_lambda_cost ctx.lambda_costs candidate m))
-                            [ Language.Metric.Time; Allocations; Allocated_bytes ])
-                  then None
-                  else Some candidate
-                with Env.Unsupported _ -> None)
-            | _ -> None
-          else None
-        in
         Option.value canonical
           ~default:(Logic.Symbol (Symbols.fresh symbols "lambda" (Encoding.sort_of result_type)))
       in
@@ -519,7 +550,10 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
         Store.record_callable store lam_term
           (Lambda_body { body = body_index; captures = eval_captures; type_ = result_type })
       in
-      if (not is_spec) && not is_argument then
+      if is_spec && Option.is_none canonical then
+        Lambdas.generalize_spec_lambda ~lower_statements vc ctx store ~body_index
+          ~captures:eval_captures ~lam_ty:result_type ~lam_term
+      else if (not is_spec) && not is_argument then
         Lambdas.verify_lambda ~lower_statements vc ctx store ~body_index ~captures:eval_captures
           ~lam_ty:result_type ~lam_term ~cb_opt:None ~lam_origin:statement.origin;
       Places.continue_with store
@@ -535,8 +569,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
           ~cb_opt:None ~check_escaping:true ~origin:statement.origin;
       Places.continue_with store
   | Basic (Assign { target; value }) ->
-      let from = if is_spec then Some ctx.source.definition else None in
-      let result_type = Encoding.compute_place_type ?from env ctx.substitution ctx.infos target in
+      let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
       let store, term = Rvalues.lower vc ctx store value ~origin:statement.origin ~result_type in
       let is_temp_target =
         match (target, value) with
@@ -551,10 +584,9 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       let store, callee, is_recursive, passed_args, arg_origins =
         prepare_call vc ctx store ~lends:None call
       in
-      let from = if is_spec then Some ctx.source.definition else None in
       let declared_result_type =
         match destination with
-        | Some place -> Encoding.compute_declared_place_type ?from env ctx.substitution ctx.infos place
+        | Some place -> Encoding.compute_declared_place_type env ctx.substitution ctx.infos place
         | None -> Types.unit
       in
       let result_type = Types.erase_views declared_result_type in
@@ -598,15 +630,17 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       let mode =
         match ctx.infos.(part).kind with Lent m | Source { mode = m; _ } -> m | Temporary -> Read
       in
-      let store, callee, is_recursive, passed_args, _ =
+      let store, callee, is_recursive, passed_args, arg_origins =
         prepare_call vc ctx store ~lends:(Some mode) call
       in
-      if not is_spec then
+      if not is_spec then (
         Option.iter
           (fun term ->
             let entries = List.map (fun (a : Store.passed_arg) -> (a.position, a.term)) passed_args in
             Vc.emit_block vc (Termination.check_call term ~origin:statement.origin callee entries))
           ctx.termination;
+        Lambdas.verify_callback_arguments ~lower_statements vc ctx store callee passed_args
+          ~arg_origins ~call_origin:statement.origin);
       let declared_part_type = Encoding.substitute_declared_type env ctx.substitution ctx.infos.(part).type_ in
       let part_type = Types.erase_views declared_part_type in
       let part_key = Locals.make_key ctx.infos part in
@@ -776,8 +810,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       Places.continue_with store
   | Basic (Assert _ | Ghost_assert _ | Proof _) -> Places.continue_with store
   | Choose { target; choice } -> (
-      let from = if is_spec then Some ctx.source.definition else None in
-      let target_ty = Encoding.compute_place_type ?from env ctx.substitution ctx.infos target in
+      let target_ty = Encoding.compute_place_type env ctx.substitution ctx.infos target in
       let choice_out = lower_choice vc (with_spec_sort ctx (Encoding.sort_of target_ty)) store choice in
       match choice_out.value with
       | None ->

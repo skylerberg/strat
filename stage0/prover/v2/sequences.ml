@@ -49,17 +49,22 @@ let model_of (env : Env.t) (ty : Types.ty) term =
           match Encoding.find_storage_element ty with
           | Some element -> Some (element, Logic.Apply (Logic.Symbol.Model ty, [ term ]))
           | None -> (
+              let storage_or_trait_model element =
+                if Option.is_some (Encoding.find_constructors env ty) then
+                  let storage_ty = make_storage_type element in
+                  let storage = Encoding.select_field env ty None "storage" term in
+                  Some (element, Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ]))
+                else
+                  Option.map
+                    (fun (sym, _, _) -> (element, Logic.Apply (sym, [ term ])))
+                    (Sequence_theory.find_model_symbol env ty ~model:(Encoding.make_sequence_type element))
+              in
               match ty with
               | Types.Named { path; arguments = [ Types.Type element ] }
                 when Well_known.is List path ->
-                  let storage_ty = make_storage_type element in
-                  let storage = Encoding.select_field ~from:path env ty None "storage" term in
-                  Some (element, Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ]))
+                  storage_or_trait_model element
               | Types.Named { path; arguments = [] } when Well_known.is String path ->
-                  let element = Types.make_builtin UInt8 in
-                  let storage_ty = make_storage_type element in
-                  let storage = Encoding.select_field ~from:path env ty None "storage" term in
-                  Some (element, Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ]))
+                  storage_or_trait_model (Types.make_builtin UInt8)
               | _ -> None)))
 
 let read_element_checked (env : Env.t) ~source ~origin ~is_ghost ~make_check seq_ty seq_term
@@ -71,7 +76,13 @@ let read_element_checked (env : Env.t) ~source ~origin ~is_ghost ~make_check seq
       let len = make_length element model in
       let in_bounds = Logic.(less_equal (int 0) index_term &&& less index_term len) in
       let checks = if is_ghost then [] else [ make_check location in_bounds ] in
-      Vc.make_evaluated ~checks (make_at element model index_term)
+      let elem = make_at element model index_term in
+      let assumptions =
+        match Encoding.make_in_range element elem with
+        | Logic.Boolean true -> []
+        | range -> [ range ]
+      in
+      Vc.make_evaluated ~assumptions ~checks ~notes:[ Register_sequence_elements element ] elem
 
 let read_element (env : Env.t) ~source ~origin ~is_ghost seq_ty seq_term index_term : Vc.evaluated =
   read_element_checked env ~source ~origin ~is_ghost
@@ -334,16 +345,17 @@ let build_array (env : Env.t) (symbols : Symbols.t) array_ty element_terms =
     | None -> (
         match Encoding.find_array_shape array_ty with
         | Some (element, _) ->
-            let direct = sequence_element_facts element (Logic.Apply (Logic.Symbol.Model array_ty, [ term ])) element_terms in
-            let trait_model =
+            let direct_model = Logic.Apply (Logic.Symbol.Model array_ty, [ term ]) in
+            let direct = sequence_element_facts element direct_model element_terms in
+            let trait_link =
               match
                 Sequence_theory.find_model_function env symbols array_ty
                   ~model:(Encoding.make_sequence_type element)
               with
-              | Some model_fn -> sequence_element_facts element (model_fn term) element_terms
+              | Some model_fn -> [ Logic.equal (model_fn term) direct_model ]
               | None -> []
             in
-            direct @ trait_model
+            direct @ trait_link
         | None -> (
             match array_ty with
             | Types.Named { path; arguments = [ Types.Type element ] } when Well_known.is Finite_set path ->
@@ -409,15 +421,19 @@ let rec eval_literal (env : Env.t) (symbols : Symbols.t) (literal : Language.Lit
           in
           len_fact :: item_facts
         in
-        let trait_facts =
-          match Sequence_theory.find_model_function env symbols ty ~model:(Encoding.make_sequence_type elem) with
-          | Some model_fn -> facts_for (model_fn term)
-          | None -> []
+        let trait_model =
+          Option.map
+            (fun model_fn -> model_fn term)
+            (Sequence_theory.find_model_function env symbols ty ~model:(Encoding.make_sequence_type elem))
         in
-        let direct_facts =
-          match model_of env ty term with
-          | Some (_, model) -> facts_for model
-          | None -> []
+        let direct_model = Option.map snd (model_of env ty term) in
+        let model_facts =
+          match (direct_model, trait_model) with
+          | Some direct, Some trait when direct = trait -> facts_for direct
+          | Some direct, Some trait -> Logic.equal trait direct :: facts_for direct
+          | Some direct, None -> facts_for direct
+          | None, Some trait -> facts_for trait
+          | None, None -> []
         in
         let wrapper_facts =
           match Encoding.find_constructors env ty with
@@ -425,7 +441,7 @@ let rec eval_literal (env : Env.t) (symbols : Symbols.t) (literal : Language.Lit
               let part = Encoding.select_field env ty None field term in
               match Encoding.find_storage_element field_type with
               | Some stored when Types.equal stored elem ->
-                  if direct_facts <> [] then []
+                  if Option.is_some direct_model then []
                   else facts_for (Logic.Apply (Logic.Symbol.Model field_type, [ part ]))
               | Some _ -> []
               | None ->
@@ -433,7 +449,7 @@ let rec eval_literal (env : Env.t) (symbols : Symbols.t) (literal : Language.Lit
                   Logic.equal part inner_term :: inner_assumes)
           | _ -> []
         in
-        nested_assumes @ trait_facts @ direct_facts @ wrapper_facts
+        nested_assumes @ model_facts @ wrapper_facts
   in
   (term, valid :: assumes)
 

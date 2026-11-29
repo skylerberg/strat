@@ -167,7 +167,8 @@ let eval_contract_requirements vc (runner : Spec.runner) ~location ~callee_path 
   in
   Vc.emit_notes vc notes;
   let emit ({ evaluated; check } : Spec.requirement_result) =
-    Vc.emit_evaluated vc evaluated;
+    Vc.emit_notes vc evaluated.notes;
+    Vc.emit_assumes vc evaluated.assumptions;
     Vc.emit_assert vc check
   in
   List.iter emit reqs;
@@ -290,6 +291,7 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         Encoding.find_sequence_type_element self_type
     | _ -> None
   in
+  Option.iter (fun elem -> Vc.emit_note vc (Register_sequence_elements elem)) sequence_at_element;
   let values =
     if is_spec then values
     else

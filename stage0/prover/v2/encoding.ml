@@ -74,27 +74,23 @@ let find_type_interface (env : Env.t) (ty : Types.ty) =
       | _ -> None)
   | _ -> None
 
-let find_visible_type ?from (env : Env.t) (ty : Types.ty) =
+let find_visible_type (env : Env.t) (ty : Types.ty) =
   let ty = Types.erase_views ty in
   match ty with
   | Named { path; _ } when Types.find_builtin ty = None -> (
-      match from with
-      | Some viewer when Path.locate_package path = Path.locate_package viewer ->
-          find_type_interface env ty
-      | _ -> (
-          match Tables.Type_table.find_opt env.visible_types ty with
-          | Some visible -> visible
-          | None ->
-              let visible =
-                Option.bind (find_type_interface env ty) (fun ((interface, _) as definition) ->
-                    if
-                      (not interface.opaque)
-                      || Path.locate_package path = Path.locate_package env.current
-                    then Some definition
-                    else None)
-              in
-              Tables.Type_table.replace env.visible_types ty visible;
-              visible))
+      match Tables.Type_table.find_opt env.visible_types ty with
+      | Some visible -> visible
+      | None ->
+          let visible =
+            Option.bind (find_type_interface env ty) (fun ((interface, _) as definition) ->
+                if
+                  (not interface.opaque)
+                  || Path.locate_package path = Path.locate_package env.current
+                then Some definition
+                else None)
+          in
+          Tables.Type_table.replace env.visible_types ty visible;
+          visible)
   | _ -> None
 
 let unpack_constructors ?(erase_views = true) (interface : Types.type_interface) substitution =
@@ -117,8 +113,8 @@ let unpack_constructors ?(erase_views = true) (interface : Types.type_interface)
               variants))
   | Todo_type | Builtin_type _ -> None
 
-let find_constructors ?from (env : Env.t) ty =
-  Option.bind (find_visible_type ?from env ty) (fun (interface, substitution) ->
+let find_constructors (env : Env.t) ty =
+  Option.bind (find_visible_type env ty) (fun (interface, substitution) ->
       unpack_constructors interface substitution)
 
 let find_declared_fields (env : Env.t) (declared : Types.ty) =
@@ -151,8 +147,8 @@ let find_storage_wrapper ?(visible_only = true) (env : Env.t) (ty : Types.ty) =
       Option.map (fun element -> (field, field_type, element)) (find_storage_element field_type)
   | _ -> None
 
-let find_field_type ?from (env : Env.t) ty variant field =
-  Option.bind (find_constructors ?from env ty) (fun shape ->
+let find_field_type (env : Env.t) ty variant field =
+  Option.bind (find_constructors env ty) (fun shape ->
       Option.bind (List.assoc_opt variant shape) (List.assoc_opt field))
 
 let sort_of (ty : Types.ty) : Logic.sort =
@@ -176,8 +172,7 @@ let list_constructors (env : Env.t) (ty : Types.ty) =
                (fun (field, field_type) ->
                  (make_selector_symbol ty variant field, sort_of field_type))
                fields )))
-      (Option.bind (find_type_interface env ty) (fun (interface, substitution) ->
-           unpack_constructors interface substitution))
+      (find_constructors env ty)
 
 let is_equality_identity (ty : Types.ty) =
   is_numeric ty || is_bool ty || Types.is_builtin Character ty || Types.equal ty Types.unit
@@ -208,8 +203,8 @@ let find_impl (env : Env.t) (trait : Types.trait_reference) (ty : Types.ty) =
       Some (impl, substitution)
   | Bound -> None
 
-let select_field ?from (env : Env.t) ty variant field term =
-  match (term, find_constructors ?from env ty) with
+let select_field (env : Env.t) ty variant field term =
+  match (term, find_constructors env ty) with
   | Logic.Apply (name, arguments), Some shape when name = make_constructor_symbol ty variant -> (
       let fields = Option.value (List.assoc_opt variant shape) ~default:[] in
       match List.find_index (fun (named, _) -> named = field) fields with
@@ -217,14 +212,14 @@ let select_field ?from (env : Env.t) ty variant field term =
       | _ -> Logic.Apply (make_selector_symbol ty variant field, [ term ]))
   | _ -> Logic.Apply (make_selector_symbol ty variant field, [ term ])
 
-let replace_field ?from (env : Env.t) ty variant field whole new_value =
-  match Option.bind (find_constructors ?from env ty) (List.assoc_opt variant) with
+let replace_field (env : Env.t) ty variant field whole new_value =
+  match Option.bind (find_constructors env ty) (List.assoc_opt variant) with
   | Some fields ->
       Logic.Apply
         ( make_constructor_symbol ty variant,
           List.map
             (fun (name, _) ->
-              if name = field then new_value else select_field ?from env ty variant name whole)
+              if name = field then new_value else select_field env ty variant name whole)
             fields )
   | None -> Env.raise_unsupported Whole_definition (Fields_of ty)
 
@@ -267,7 +262,7 @@ let find_sequence_type_element (ty : Types.ty) =
       Some element
   | _ -> None
 
-let rec compute_place_type ?from (env : Env.t) substitution (locals : Mir.local_info array)
+let rec compute_place_type (env : Env.t) substitution (locals : Mir.local_info array)
     (place : Mir.place) =
   match place.Mir.projections with
   | [] -> (
@@ -282,9 +277,9 @@ let rec compute_place_type ?from (env : Env.t) substitution (locals : Mir.local_
       let base =
         { place with Mir.projections = List.rev (List.tl (List.rev place.Mir.projections)) }
       in
-      let base_type = compute_place_type ?from env substitution locals base in
+      let base_type = compute_place_type env substitution locals base in
       let find_field_type variant field =
-        match find_field_type ?from env base_type variant field with
+        match find_field_type env base_type variant field with
         | Some field_type -> substitute_type env substitution field_type
         | None -> Env.raise_unsupported Whole_definition (Field field)
       in
@@ -299,12 +294,12 @@ let rec compute_place_type ?from (env : Env.t) substitution (locals : Mir.local_
             Types.make_named (Well_known.make_path List)
               [ find_sequence_element env substitution base_type ])
 
-let compute_declared_place_type ?from (env : Env.t) substitution (locals : Mir.local_info array)
+let compute_declared_place_type (env : Env.t) substitution (locals : Mir.local_info array)
     (place : Mir.place) =
   match place with
   | { root = Local local; projections = [] } ->
       substitute_declared_type env substitution locals.(local).type_
-  | _ -> compute_place_type ?from env substitution locals place
+  | _ -> compute_place_type env substitution locals place
 
 let list_method_type_arguments (trait : Types.trait_reference) ~self_type arguments =
   Types.Type self_type :: (trait.trait_arguments @ arguments)

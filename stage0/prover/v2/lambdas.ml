@@ -389,6 +389,83 @@ let generalize_lambda vc symbols ~(fn_type : Types.function_type) ~lam_ty ~lam_t
     if returns <> [] then
       emit_rel (Logic.disjunction (List.map (fun (p, _, _) -> lift (Logic.conjunction p)) returns)))
 
+let generalize_spec_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store : Store.t)
+    ~body_index ~captures ~lam_ty ~lam_term =
+  if body_index >= Array.length ctx.lambdas then ()
+  else
+    let lambda_body = ctx.lambdas.(body_index) in
+    let env = ctx.runner.env and symbols = ctx.runner.symbols in
+    match lam_ty with
+    | Types.Function fn_type ->
+        let body_may_abort =
+          Mir.Call_edges.body_may_abort
+            { interface = env.lookups.interface; mir = env.lookups.mir }
+            ctx.substitution ~lambdas:ctx.lambdas lambda_body ~may_abort:env.lookups.may_abort
+        in
+        let cap_store =
+          List.fold_left
+            (fun acc (cap_local, cap_ty, cap_term, is_valid) ->
+              let acc = Store.bind acc (Locals.Core_local cap_local) cap_ty cap_term in
+              let acc =
+                match Store.find_callable enclosing_store cap_term with
+                | Some k -> Store.record_callable acc cap_term k
+                | None -> acc
+              in
+              if is_valid then Store.note_valid acc cap_ty cap_term else acc)
+            Store.empty captures
+        in
+        let lam_mark = Symbols.mark symbols and lam_decl_mark = Symbols.decl_mark symbols in
+        let pre_vc, (lam_store, param_entries) =
+          Vc.build (fun pre ->
+              let lam_store, param_entries =
+                List.fold_left
+                  (fun (s, entries) param_local ->
+                    let info = lambda_body.locals.(param_local) in
+                    let ty = Encoding.substitute_type env ctx.substitution info.type_ in
+                    let key = Locals.make_key lambda_body.locals param_local in
+                    let mode =
+                      match info.kind with Source { mode; _ } -> mode | Temporary | Lent _ -> Read
+                    in
+                    let ty, term = fresh_valid_term pre env symbols "lam_param" ty in
+                    ( Store.note_valid (Store.bind s key ty term) ty term,
+                      entries @ [ (key, mode, ty, term) ] ))
+                  (cap_store, []) lambda_body.parameters
+              in
+              (Store.snapshot_old lam_store, param_entries))
+        in
+        let param_syms =
+          List.filter_map (function _, _, _, Logic.Symbol sym -> Some sym | _ -> None) param_entries
+        in
+        let recorded_returns = ref [] in
+        let on_return _ ret_path ret_store ret_val _ =
+          recorded_returns := (ret_path, ret_store, ret_val) :: !recorded_returns
+        in
+        let lam_ctx : Places.context =
+          {
+            ctx with
+            is_ghost = true;
+            bound_vars = param_syms @ ctx.bound_vars;
+            charges = None;
+            termination = None;
+            infos = lambda_body.locals;
+            provided_mut = [];
+            path = [];
+            exits = { Places.no_exits with on_return };
+          }
+        in
+        let body_vc, _ =
+          Vc.build (fun b -> lower_statements b lam_ctx lam_store lambda_body.code.statements)
+        in
+        let lam_end_mark = Symbols.mark symbols in
+        let ev = Vc.flatten_to_evaluated body_vc (Logic.Boolean true) in
+        Vc.emit_notes vc ev.notes;
+        generalize_lambda vc symbols ~fn_type ~lam_ty ~lam_term ~start_mark:lam_mark
+          ~end_mark:lam_end_mark ~start_decl_mark:lam_decl_mark ~param_entries
+          ~premises:(Vc.collect_assumptions pre_vc)
+          ~body_facts:(Vc.collect_assumptions body_vc)
+          ~returns:(List.rev !recorded_returns) ~may_abort:body_may_abort
+    | _ -> ()
+
 let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store : Store.t)
     ~body_index ~captures ~lam_ty ~lam_term ~cb_opt ~lam_origin =
   if body_index >= Array.length ctx.lambdas then ()

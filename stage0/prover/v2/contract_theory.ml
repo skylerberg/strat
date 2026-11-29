@@ -487,15 +487,7 @@ let list_bound_law_requests (env : Env.t) ~induction_bound ~(trait : Types.trait
     (Interface.Properties.list_bound_closure env.lookups.interface ~self:for_type trait)
 
 let list_assumed_bounds (env : Env.t) =
-  let call_lookups : Mir.Call_edges.lookups =
-    { interface = env.lookups.interface; mir = env.lookups.mir }
-  in
   let proven = Option.to_list env.proven_laws in
-  let assumed =
-    List.map
-      (fun (a : Mir.Call_edges.assumed_laws) -> (a.trait, a.type_))
-      (Mir.Call_edges.list_assumed_laws call_lookups env.node)
-  in
   let generics =
     let impl_generics path =
       match Interface.Definition.find_impl_interface env.lookups.interface path with
@@ -529,4 +521,4 @@ let list_assumed_bounds (env : Env.t) =
           (Interface.Properties.Bounds.list env.bounds generic.generic))
       generics
   in
-  proven @ assumed @ generic_bounds
+  proven @ generic_bounds

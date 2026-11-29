@@ -27,6 +27,7 @@ type note =
       substitution : Types.substitution;
       try_inline : bool;
     }
+  | Register_sequence_elements of Types.ty
 
 type arm = { guard : Logic.term; body : block }
 

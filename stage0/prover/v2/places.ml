@@ -177,26 +177,25 @@ let rec read_root vc (ctx : context) (store : Store.t) = function
 and walk_resolved vc (ctx : context) (store : Store.t) ~record_accesses ~guard ~emit_checks
     (place : Mir.place) =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
-  let from = if Option.is_some ctx.spec then Some ctx.source.definition else None in
   let store, root_term = read_root vc ctx store place.root in
   let _, store, term =
     List.fold_left
       (fun (prefix, store, current) (projection : Mir.projection) ->
         let base_type =
-          Encoding.compute_place_type ?from env ctx.substitution ctx.infos { place with projections = prefix }
+          Encoding.compute_place_type env ctx.substitution ctx.infos { place with projections = prefix }
         in
         let next_prefix = prefix @ [ projection ] in
         match projection with
         | Field field | Variant_field { field; _ } ->
-            if emit_checks && Encoding.find_constructors ?from env base_type = None then
+            if Encoding.find_constructors env base_type = None then
               Env.raise_unsupported Whole_definition (Hidden_field_of base_type);
             let variant =
               match projection with Variant_field { variant; _ } -> Some variant | _ -> None
             in
-            let selected = Encoding.select_field ?from env base_type variant field current in
+            let selected = Encoding.select_field env base_type variant field current in
             if emit_checks then (
               let field_type =
-                Encoding.compute_place_type ?from env ctx.substitution ctx.infos
+                Encoding.compute_place_type env ctx.substitution ctx.infos
                   { place with projections = next_prefix }
               in
               Vc.emit_assume vc (Encoding.make_in_range field_type selected));

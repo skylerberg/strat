@@ -30,6 +30,24 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Function { callee; type_arguments = [ Type element ] }
     when Path.equal callee (Well_known.make_method_path Sequence_sum) ->
       Some ([ Encoding.sort_of (Encoding.make_sequence_type element); Function_sort 1 ], Int)
+  | Function
+      {
+        callee = Path.Method { owner = Path.Impl { trait = { path = trait_path; _ }; _ }; name = "model" };
+        type_arguments = [ Type self_ty ];
+      }
+    when Well_known.is Model trait_path -> (
+      match Types.erase_views self_ty with
+      | Types.Named { path; arguments = [ Types.Type element ] } when Well_known.is List path ->
+          Some ([ Encoding.sort_of self_ty ], Encoding.sort_of (Encoding.make_sequence_type element))
+      | ty when Types.is_well_known String ty ->
+          Some
+            ( [ Encoding.sort_of self_ty ],
+              Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) )
+      | ty -> (
+          match Encoding.find_array_shape ty with
+          | Some (element, _) ->
+              Some ([ Encoding.sort_of self_ty ], Encoding.sort_of (Encoding.make_sequence_type element))
+          | None -> None))
   | Compare_bytes_order ->
       let bytes = Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) in
       Some ([ bytes; bytes ], Int)

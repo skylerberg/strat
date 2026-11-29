@@ -1,4 +1,5 @@
-let axioms_for_sequence (env : Env.t) ~make_validity (element : Types.ty) : Logic.term list =
+let axioms_for_sequence (env : Env.t) ~make_validity ~include_ranges (element : Types.ty) :
+    Logic.term list =
   let element = Types.erase_views element in
   let seq_ty = Encoding.make_sequence_type element in
   let seq_sort = Encoding.sort_of seq_ty in
@@ -17,8 +18,7 @@ let axioms_for_sequence (env : Env.t) ~make_validity (element : Types.ty) : Logi
   let at s i = Logic.Apply (at_sym, [ s; i ]) in
   let range s a b = Logic.Apply (range_sym, [ s; a; b ]) in
   let elem_valid_axioms =
-    if not (Contracts.has_deep_validity env element) then []
-    else
+    if Contracts.has_invariants env element then
       match make_validity element (at seq idx) with
       | Logic.Boolean true -> []
       | elem_valid ->
@@ -28,6 +28,12 @@ let axioms_for_sequence (env : Env.t) ~make_validity (element : Types.ty) : Logi
               ( [ (seq_var, seq_sort); (idx_var, Logic.Int) ],
                 Logic.(less_equal (int 0) idx &&& less idx (len seq) ==> elem_valid) );
           ]
+    else if not include_ranges then []
+    else
+      match Encoding.make_in_range element (at seq idx) with
+      | Logic.Boolean true -> []
+      | range ->
+          [ Logic.forall ~trigger:[ at seq idx ] ([ (seq_var, seq_sort); (idx_var, Logic.Int) ], range) ]
   in
   let sliced = range seq start stop in
   let valid_slice =

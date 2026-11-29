@@ -34,6 +34,7 @@ type t = {
   potential_cache : Logic.term list Potential_table.t;
   callback_cost_cache : Logic.term list Callback_cost_table.t;
   law_cache : (Logic.term * Logic.symbol list) list Law_request_table.t;
+  sequence_elements : unit Tables.Type_table.t;
   mutable law_bounds : (Types.trait_reference * Types.ty) list;
   mutable law_requests : (Types.trait_reference * Types.ty * Logic.term option) list;
   mutable holes : (Resolve.Names.key * Obligation.location) list;
@@ -62,6 +63,13 @@ let rec register_note cache (note : Vc.note) =
       | _ -> ());
       if not (Tables.Symbol_table.mem cache.constants symbol) then
         Tables.Symbol_table.add cache.constants symbol { path; substitution; try_inline }
+  | Register_sequence_elements element ->
+      let element = Types.erase_views element in
+      if not (Tables.Type_table.mem cache.sequence_elements element) then begin
+        Tables.Type_table.add cache.sequence_elements element ();
+        Tables.Symbol_table.remove cache.symbol_cache (Encoding.make_sequence_at_symbol element);
+        Tables.Symbol_table.remove cache.symbol_cache (Encoding.make_sequence_length_symbol element)
+      end
 
 and add_law_bound cache ~trait ~for_type =
   let for_type = Types.erase_views for_type in
@@ -97,6 +105,7 @@ let create (runner : Spec.runner) ~lambda_costs =
       potential_cache = Potential_table.create 16;
       callback_cost_cache = Callback_cost_table.create 8;
       law_cache = Law_request_table.create 16;
+      sequence_elements = Tables.Type_table.create 8;
       law_bounds = [];
       law_requests = [];
       holes = [];
@@ -188,6 +197,24 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
         match symbol with
         | Logic.Symbol.Named_term inner -> ([ Logic.equal (Logic.Symbol symbol) inner ], [])
         | Logic.Symbol.Valid ty -> (Validity_theory.axioms_for_valid env ~eval_formula ty, [])
+        | Field { type_; variant = None; field }
+          when Tables.Type_table.mem cache.sequence_elements (Types.erase_views type_)
+               && not (Contracts.has_invariants env type_) -> (
+            let elem = Types.erase_views type_ in
+            match Encoding.find_field_type env elem None field with
+            | Some field_ty -> (
+                let seq_var = Symbols.make_variable "seq.value" in
+                let idx_var = Symbols.make_variable "seq.index" in
+                let seq_sort = Encoding.sort_of (Encoding.make_sequence_type elem) in
+                let at_term =
+                  Logic.Apply (Encoding.make_sequence_at_symbol elem, [ Logic.Symbol seq_var; Logic.Symbol idx_var ])
+                in
+                let proj = Encoding.select_field env elem None field at_term in
+                match Encoding.make_in_range field_ty proj with
+                | Logic.Boolean true -> ([], [])
+                | range ->
+                    ([ Logic.forall ~trigger:[ proj ] ([ (seq_var, seq_sort); (idx_var, Logic.Int) ], range) ], []))
+            | None -> ([], []))
         | Rank ty ->
             let _deps, rank_axioms =
               Arithmetic_theory.axioms_for_rank env ~declare:(Symbols.declare symbols) ty
@@ -196,12 +223,14 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
         | Sequence_range elem ->
             ( Sequence_theory.axioms_for_sequence env
                 ~make_validity:(Validity_theory.make_valid_term env)
+                ~include_ranges:(Tables.Type_table.mem cache.sequence_elements (Types.erase_views elem))
                 elem,
               [] )
         | Function { callee; type_arguments = [ Types.Type elem ] } when is_sequence_symbol callee
           ->
             ( Sequence_theory.axioms_for_sequence env
                 ~make_validity:(Validity_theory.make_valid_term env)
+                ~include_ranges:(Tables.Type_table.mem cache.sequence_elements (Types.erase_views elem))
                 elem,
               [] )
         | Model ty | Capacity ty ->
@@ -211,6 +240,8 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
               | Some elem ->
                   Sequence_theory.axioms_for_sequence env
                     ~make_validity:(Validity_theory.make_valid_term env)
+                    ~include_ranges:
+                      (Tables.Type_table.mem cache.sequence_elements (Types.erase_views elem))
                     elem
               | None -> []
             in
@@ -246,6 +277,8 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
                       axiom
                       :: Sequence_theory.axioms_for_sequence env
                            ~make_validity:(Validity_theory.make_valid_term env)
+                           ~include_ranges:
+                             (Tables.Type_table.mem cache.sequence_elements (Types.erase_views elem))
                            elem
                   | None -> [])
               | _ -> []

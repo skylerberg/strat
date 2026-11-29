@@ -5,10 +5,10 @@ val make_sequence_type : Types.ty -> Types.ty
 val find_type_interface : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
 
 val find_visible_type :
-  ?from:Path.t -> Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
+  Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
 
 val find_constructors :
-  ?from:Path.t -> Env.t -> Types.ty -> (string option * (string * Types.ty) list) list option
+  Env.t -> Types.ty -> (string option * (string * Types.ty) list) list option
 
 val find_declared_fields : Env.t -> Types.ty -> ((string option * string) * Types.ty) list option
 
@@ -16,7 +16,7 @@ val find_storage_wrapper :
   ?visible_only:bool -> Env.t -> Types.ty -> (string * Types.ty * Types.ty) option
 
 val find_field_type :
-  ?from:Path.t -> Env.t -> Types.ty -> string option -> string -> Types.ty option
+  Env.t -> Types.ty -> string option -> string -> Types.ty option
 
 val sort_of : Types.ty -> Logic.sort
 
@@ -37,10 +37,9 @@ val substitute_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
 val find_impl : Env.t -> Types.trait_reference -> Types.ty -> (Path.t * Types.substitution) option
 
 val select_field :
-  ?from:Path.t -> Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term
+  Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term
 
 val replace_field :
-  ?from:Path.t ->
   Env.t ->
   Types.ty ->
   string option ->
@@ -62,10 +61,10 @@ val find_storage_element : Types.ty -> Types.ty option
 val find_sequence_type_element : Types.ty -> Types.ty option
 
 val compute_place_type :
-  ?from:Path.t -> Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
+  Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
 
 val compute_declared_place_type :
-  ?from:Path.t -> Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
+  Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
 
 val list_method_type_arguments :
   Types.trait_reference -> self_type:Types.ty -> Types.argument list -> Types.argument list

@@ -1,3 +1,16 @@
+val emit_logic_link : Vc.builder -> Symbols.t -> Types.function_type -> Types.ty -> Logic.term -> unit
+
+val generalize_spec_lambda :
+  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  Vc.builder ->
+  Places.context ->
+  Store.t ->
+  body_index:int ->
+  captures:(Core.local * Types.ty * Logic.term * bool) list ->
+  lam_ty:Types.ty ->
+  lam_term:Logic.term ->
+  unit
+
 val verify_lambda :
   lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Vc.builder ->
