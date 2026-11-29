@@ -74,7 +74,6 @@ let find_derived_default_type = function
       {
         owner = Impl { for_type; trait = { path = trait; _ }; is_derived = true; _ };
         name = "default";
-        receiver = Static;
       }
     when Well_known.is Default trait ->
       Some for_type

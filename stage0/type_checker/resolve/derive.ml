@@ -280,12 +280,7 @@ let make_cost_clauses writer (method_ : Well_known.method_) fields : Syntax.clau
   let field_cost metric (field : field_info) =
     expression writer
       (Method_cost_of
-         {
-           metric;
-           trait;
-           method_ = name;
-           self_type = clone_type_expression writer field.type_;
-         })
+         { metric; trait; method_ = name; self_type = clone_type_expression writer field.type_ })
   in
   let sum_costs metric ~start =
     List.fold_left

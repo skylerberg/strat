@@ -35,36 +35,6 @@ let derived_generics (generics : Types.generic list) (trait_reference : Types.tr
       | Value_generic -> generic)
     generics
 
-<<<<<<< HEAD
-=======
-let derive_interface lookups ~type_ ~trait =
-  match
-    (Definition.find_type_interface lookups type_, Definition.find_trait_interface lookups trait)
-  with
-  | Some type_interface, Some trait_interface ->
-      let trait_reference : Types.trait_reference =
-        { trait; trait_arguments = []; associated = [] }
-      in
-      let impl_generics = derived_generics type_interface.type_generics trait_reference in
-      let for_type =
-        Types.Named
-          { path = type_; arguments = Types.list_generic_arguments type_interface.type_generics }
-      in
-      Some
-        {
-          Types.impl_generics;
-          implements = trait_reference;
-          for_type;
-          impl_uses = Types.no_capabilities;
-          capability_sets = [];
-          impl_methods =
-            List.map
-              (fun (method_ : Types.trait_method) -> method_.method_name)
-              trait_interface.methods;
-        }
-  | _ -> None
-
->>>>>>> 7e82de75f (Remove receiver-mode method overloading)
 type implementation = {
   impl : Types.impl_interface;
   trait : Types.trait_interface;
