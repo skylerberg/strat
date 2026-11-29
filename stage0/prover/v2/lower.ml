@@ -471,7 +471,9 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
         (callee_vc @ Vc.assume (Encoding.make_in_range result_type term), store, term)
     | Some spec, _, _ ->
         let arg_origins =
-          List.map (fun (arg : Mir.argument) -> Eval.find_operand_origin arg.value) call.arguments
+          List.map
+            (fun (arg : Mir.argument) -> Lower_state.find_operand_origin arg.value)
+            call.arguments
         in
         Calls.apply ctx.theory ~is_recursive ~is_spec:true ~spec_binders:spec.binders ~arg_origins
           ~source:ctx.source ~substitution:ctx.substitution ~is_ghost:true store ~origin:call.origin

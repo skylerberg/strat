@@ -231,6 +231,20 @@ let note_element_access (ctx : context) (store : Store.t) ~(node : Core.id) ~(or
         in
         (checks, store)
 
+let eval_constant (ty : Types.ty) (constant : Mir.constant) =
+  match constant with
+  | Unit -> Logic.Apply (Logic.Symbol.Unit, [])
+  | Integer number -> Logic.Integer number
+  | Boolean truth -> Logic.Boolean truth
+  | Float number -> (
+      match Encoding.find_float_format ty with
+      | Some format -> Operations.make_float_literal format number
+      | None -> Env.raise_unsupported Whole_definition Float_literal_without_type)
+
+let find_operand_origin : Mir.operand -> Core.origin option = function
+  | Use { origin; _ } | Borrow { origin; _ } | Take { origin; _ } -> Some origin
+  | Immediate _ -> None
+
 let read_local (ctx : context) (store : Store.t) (local : Mir.local) =
   match Locals.make_key ctx.infos local with
   | Core_local Self -> (
@@ -245,38 +259,79 @@ let read_local (ctx : context) (store : Store.t) (local : Mir.local) =
       | None -> Env.raise_bug "`%s` reads an unbound local" (Resolve.Names.show_key ctx.source.key))
 
 let rec read_root (ctx : context) (store : Store.t) (root : Mir.root) : Vc.block * Logic.term =
-  let ev =
-    Eval.read_root ctx.theory ~substitution:ctx.substitution ~read_local:(read_local ctx store) root
-  in
-  (Vc.of_evaluated ev, ev.term)
+  let env = Theory.env ctx.theory in
+  match root with
+  | Local local -> ([], read_local ctx store local)
+  | Constant { path; substitution = const_sub } ->
+      let combined = Types.substitute_substitution ctx.substitution const_sub in
+      ([], Theory.evaluate_constant ctx.theory path combined)
+  | Literal { value; type_ } ->
+      let ty = Encoding.substitute_type env ctx.substitution type_ in
+      let term, assumptions = Sequences.eval_literal ctx.theory value ty in
+      (Vc.assume_all assumptions, term)
 
-and read_place_eval (ctx : context) (store : Store.t) (place : Mir.place) : Vc.evaluated =
+and read_resolved_place (ctx : context) (store : Store.t) (place : Mir.place) :
+    Vc.block * Logic.term =
+  let env = Theory.env ctx.theory in
   let from = if Option.is_some ctx.spec then Some ctx.source.definition else None in
-  let read_resolved resolved =
-    Eval.read_resolved_place ctx.theory ~source:ctx.source ~substitution:ctx.substitution
-      ~infos:ctx.infos ?from ~read_local:(read_local ctx store)
-      ~read_place:(read_place_eval ctx store) resolved
+  let root_vc, root_term = read_root ctx store place.root in
+  let _, vc, term =
+    List.fold_left
+      (fun (prefix, vc, current) (projection : Mir.projection) ->
+        let base = { place with projections = prefix } in
+        let base_type = Encoding.compute_place_type ?from env ctx.substitution ctx.infos base in
+        let next_prefix = prefix @ [ projection ] in
+        let projected = { place with projections = next_prefix } in
+        match projection with
+        | Field field | Variant_field { field; _ } ->
+            if Encoding.find_constructors ?from env base_type = None then
+              Env.raise_unsupported Whole_definition (Hidden_field_of base_type);
+            let variant =
+              match projection with Variant_field { variant; _ } -> Some variant | _ -> None
+            in
+            let field_type =
+              Encoding.compute_place_type ?from env ctx.substitution ctx.infos projected
+            in
+            let selected = Encoding.select_field ?from env base_type variant field current in
+            (next_prefix, vc @ Vc.assume (Encoding.make_in_range field_type selected), selected)
+        | Element { index; origin; _ } ->
+            let idx_vc, idx_term = read_operand ctx store index in
+            let elem_ev =
+              Sequences.read_element ctx.theory ~source:ctx.source ~origin ~is_ghost:false base_type
+                current idx_term
+            in
+            (next_prefix, vc @ idx_vc @ Vc.of_evaluated elem_ev, elem_ev.term)
+        | Range { start; stop; origin; _ } ->
+            let start_vc, start_term = read_operand ctx store start in
+            let stop_vc, stop_term_opt =
+              match stop with
+              | Some op ->
+                  let v, t = read_operand ctx store op in
+                  (v, Some t)
+              | None -> ([], None)
+            in
+            let range_ev =
+              Sequences.read_range ctx.theory ~source:ctx.source ~origin ~is_ghost:false base_type
+                current start_term stop_term_opt
+            in
+            (next_prefix, vc @ start_vc @ stop_vc @ Vc.of_evaluated range_ev, range_ev.term))
+      ([], root_vc, root_term) place.projections
   in
-  if Option.is_some ctx.spec then read_resolved place
+  (vc, term)
+
+and read_place (ctx : context) (store : Store.t) (place : Mir.place) : Vc.block * Logic.term =
+  if Option.is_some ctx.spec then read_resolved_place ctx store place
   else
     match List.rev (resolve_aliases ctx store place) with
     | [] -> Env.raise_bug "a place with no alias resolution"
-    | [ (_, resolved) ] -> read_resolved resolved
+    | [ (_, resolved) ] -> read_resolved_place ctx store resolved
     | (_, last) :: earlier ->
-        let last_eval = read_resolved last in
+        let last_vc, last_term = read_resolved_place ctx store last in
         List.fold_left
-          (fun (acc : Vc.evaluated) (condition, resolved) ->
-            let arm_eval = read_resolved resolved in
-            {
-              term = Logic.ite condition arm_eval.term acc.term;
-              assumptions = acc.assumptions @ arm_eval.assumptions;
-              checks = acc.checks @ arm_eval.checks;
-            })
-          last_eval earlier
-
-and read_place (ctx : context) (store : Store.t) (place : Mir.place) : Vc.block * Logic.term =
-  let ev = read_place_eval ctx store place in
-  (Vc.of_evaluated ev, ev.term)
+          (fun (vc, term) (condition, resolved) ->
+            let arm_vc, arm_term = read_resolved_place ctx store resolved in
+            (vc @ arm_vc, Logic.ite condition arm_term term))
+          (last_vc, last_term) earlier
 
 and write_resolved_staged (ctx : context) (store : Store.t) (place : Mir.place) (value : Logic.term)
     : Calls.write_stage =
@@ -450,11 +505,11 @@ and write_place (ctx : context) (store : Store.t) (place : Mir.place) (value : L
   (stage.setup @ fin_vc, store)
 
 and read_operand (ctx : context) (store : Store.t) (operand : Mir.operand) : Vc.block * Logic.term =
-  let ev =
-    Eval.eval_operand ctx.theory ~substitution:ctx.substitution
-      ~read_place:(read_place_eval ctx store) operand
-  in
-  (Vc.of_evaluated ev, ev.term)
+  let env = Theory.env ctx.theory in
+  match operand with
+  | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> read_place ctx store place
+  | Immediate { value; type_ } ->
+      ([], eval_constant (Encoding.substitute_type env ctx.substitution type_) value)
 
 let make_passed_place (ctx : context) (place : Mir.place) : Calls.passed_place =
   {
@@ -532,218 +587,288 @@ let lower_rvalue (ctx : context) (store : Store.t) (value : Mir.rvalue) ~origin 
   let env = Theory.env ctx.theory in
   let location = Env.locate env ctx.source origin in
   let is_spec = Option.is_some ctx.spec in
-  match
-    Eval.eval_pure_rvalue ctx.theory ~source:ctx.source ~substitution:ctx.substitution
-      ~infos:ctx.infos ~is_spec ~read_place:(read_place_eval ctx store) ~origin ~result_type value
-  with
-  | Some ev -> (
-      match value with
-      | Construct { variant; type_; _ } when not is_spec ->
-          let ty = Encoding.substitute_type env ctx.substitution type_ in
-          if Types.equal ty Types.unit then (Vc.of_evaluated ev, store, ev.term)
-          else
-            let valid_vc, store =
-              if not (Theory.has_invariants ctx.theory ty) then ([], store)
-              else
-                let goal, assumes =
-                  Theory.make_validity_with_assumptions ctx.theory ~includes_ranges:false
-                    ~deep:false ty ev.term
-                in
-                match goal with
-                | Logic.Boolean true -> (Vc.assume_all assumes, Store.note_valid store ty ev.term)
-                | goal ->
-                    let obligation : Catalog.Prover.obligation =
-                      match ctx.derived_default_for with
-                      | Some derived_ty
-                        when Types.equal (Types.erase_views derived_ty) (Types.erase_views ty) ->
-                          Derived_default_invariant
-                      | _ -> Invariant_may_fail { type_ = ty; moment = Built_here }
-                    in
-                    ( Vc.assume_all assumes
-                      @ Vc.assert_check (Vc.make_check location obligation goal)
-                      @ Vc.assume (Theory.make_validity ctx.theory ty ev.term),
-                      Store.note_valid store ty ev.term )
-            in
-            let store =
-              match ctx.charges with
-              | Some tracker when not ctx.is_ghost ->
-                  let store = Charges.spend_construction tracker store ty variant in
-                  Charges.spend_declared_potential tracker store ty ev.term
-              | _ -> store
-            in
-            (Vc.of_evaluated ev @ valid_vc, store, ev.term)
-      | Function_value { path; instantiation; _ } when is_spec ->
-          let type_arguments =
-            List.map
-              (function
-                | Types.Type ty -> Types.Type (Encoding.substitute_type env ctx.substitution ty)
-                | other -> other)
-              instantiation.type_arguments
+  let read_operands operands =
+    List.fold_left
+      (fun (vc, acc) op ->
+        let v, t = read_operand ctx store op in
+        (vc @ v, acc @ [ t ]))
+      ([], []) operands
+  in
+  match (value, ctx.spec) with
+  | Compare { comparison; left; right }, _ ->
+      let left_ty = Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type left) in
+      let l_vc, l_term = read_operand ctx store left in
+      let r_vc, r_term = read_operand ctx store right in
+      (l_vc @ r_vc, store, Operations.compare_terms left_ty comparison l_term r_term)
+  | Not inner, _ ->
+      let vc, term = read_operand ctx store inner in
+      (vc, store, Logic.not_ term)
+  | Is_variant { place; variant }, _ ->
+      let ty = Encoding.compute_place_type env ctx.substitution ctx.infos place in
+      if Encoding.find_constructors env ty = None then
+        Env.raise_unsupported location (Hidden_variant_of ty);
+      let vc, term = read_place ctx store place in
+      (vc, store, Logic.Is (Encoding.make_constructor_symbol ty (Some variant), term))
+  | Value_parameter parameter, _ ->
+      let symbol = Logic.Symbol.Generic_value { owner = parameter.owner; name = parameter.name } in
+      ([], store, Logic.Symbol symbol)
+  | Convert { conversion = Widen | To_integer | To_view; value; _ }, _ ->
+      let vc, term = read_operand ctx store value in
+      (vc, store, term)
+  | Convert { conversion = From_integer; value; _ }, _ ->
+      let inner_vc, inner_term = read_operand ctx store value in
+      let converted =
+        Operations.convert_from_integer ~is_spec ctx.theory ~source:ctx.source ~origin result_type
+          inner_term
+      in
+      (inner_vc @ Vc.of_evaluated converted, store, converted.term)
+  | Operation { operation; operands; type_arguments }, _ ->
+      let types =
+        let substituted =
+          List.filter_map
+            (function
+              | Types.Type ty -> Some (Encoding.substitute_type env ctx.substitution ty) | _ -> None)
+            type_arguments
+        in
+        match substituted with [] -> [ result_type ] | types -> types
+      in
+      let op_vc, op_terms = read_operands operands in
+      let res =
+        Operations.eval_primitive ~is_spec ctx.theory ~source:ctx.source ~origin operation types
+          op_terms ~arguments:(List.map find_operand_origin operands) ~fallback:(fun () ->
+            let prefix = if is_spec then "spec_op" else "result" in
+            Logic.Symbol
+              (Symbols.fresh (Theory.symbols ctx.theory) prefix (Encoding.sort_of result_type)))
+      in
+      (op_vc @ Vc.of_evaluated res, store, res.term)
+  | Construct { variant; fields; type_ }, _ ->
+      let ty = Encoding.substitute_type env ctx.substitution type_ in
+      if Types.equal ty Types.unit then ([], store, Logic.Apply (Logic.Symbol.Unit, []))
+      else
+        let fields_vc, field_terms =
+          List.fold_left
+            (fun (vc, acc) (name, op) ->
+              let v, t = read_operand ctx store op in
+              (vc @ v, acc @ [ (name, t) ]))
+            ([], []) fields
+        in
+        let built =
+          match Encoding.find_constructors env ty with
+          | Some shape ->
+              let shaped = Option.value (List.assoc_opt variant shape) ~default:[] in
+              let args =
+                List.map
+                  (fun (name, _) ->
+                    match List.assoc_opt name field_terms with
+                    | Some term -> term
+                    | None ->
+                        Env.raise_bug "a construction of %s without its field %s" (Types.show ty)
+                          name)
+                  shaped
+              in
+              Logic.Apply (Encoding.make_constructor_symbol ty variant, args)
+          | None ->
+              Logic.Symbol (Symbols.fresh (Theory.symbols ctx.theory) "built" (Encoding.sort_of ty))
+        in
+        if is_spec then (fields_vc, store, built)
+        else
+          let valid_vc, store =
+            if not (Theory.has_invariants ctx.theory ty) then ([], store)
+            else
+              let goal, assumes =
+                Theory.make_validity_with_assumptions ctx.theory ~includes_ranges:false ~deep:false
+                  ty built
+              in
+              match goal with
+              | Logic.Boolean true -> (Vc.assume_all assumes, Store.note_valid store ty built)
+              | goal ->
+                  let obligation : Catalog.Prover.obligation =
+                    match ctx.derived_default_for with
+                    | Some derived_ty
+                      when Types.equal (Types.erase_views derived_ty) (Types.erase_views ty) ->
+                        Derived_default_invariant
+                    | _ -> Invariant_may_fail { type_ = ty; moment = Built_here }
+                  in
+                  ( Vc.assume_all assumes
+                    @ Vc.assert_check (Vc.make_check location obligation goal)
+                    @ Vc.assume (Theory.make_validity ctx.theory ty built),
+                    Store.note_valid store ty built )
           in
-          let bridge =
-            match (Contracts.find_function_contract env path, result_type) with
-            | Some contract, Types.Function { inputs; output; _ } when contract.is_logic_function ->
-                let fn_sym = Logic.Symbol.Function { callee = path; type_arguments } in
-                let can_call_sym = Logic.Symbol.Can_call { callee = path; type_arguments } in
-                let in_sorts = List.map (fun (_, ty) -> Encoding.sort_of ty) inputs in
-                let out_sort = Encoding.sort_of output in
-                Symbols.declare (Theory.symbols ctx.theory)
-                  (Logic.Function (fn_sym, in_sorts, out_sort));
-                Symbols.declare (Theory.symbols ctx.theory)
-                  (Logic.Function (can_call_sym, in_sorts, Logic.Bool));
-                let binders =
-                  List.mapi
-                    (fun index (_, ty) ->
-                      (Symbols.make_variable "fn_arg" ~numbers:[ index ], Encoding.sort_of ty))
-                    inputs
-                in
-                let arg_terms = List.map (fun (sym, _) -> Logic.Symbol sym) binders in
-                let applied =
-                  Logic.Apply (Logic.Symbol.Apply (in_sorts @ [ out_sort ]), ev.term :: arg_terms)
-                in
-                Vc.assume
-                  (Logic.forall ~trigger:[ applied ]
-                     (binders, Logic.equal applied (Logic.Apply (fn_sym, arg_terms))))
-            | _ -> []
-          in
-          (Vc.of_evaluated ev @ bridge, store, ev.term)
-      | _ -> (Vc.of_evaluated ev, store, ev.term))
-  | None -> (
-      match (value, ctx.spec) with
-      | (Operand operand | Copy operand), Some _ ->
-          let vc, term = read_operand ctx store operand in
-          (vc, store, term)
-      | Operand operand, None ->
-          let vc, term = read_operand ctx store operand in
-          let alias_vc, store = record_operand_accesses ctx store operand in
-          (vc @ alias_vc, store, term)
-      | Copy copied_operand, None ->
-          let vc, term = read_operand ctx store copied_operand in
-          let alias_vc, store = record_operand_accesses ctx store copied_operand in
-          let cost_vc, store =
+          let store =
             match ctx.charges with
             | Some tracker when not ctx.is_ghost ->
-                let declared =
-                  Encoding.substitute_declared_type env ctx.substitution
-                    (Mir.extract_operand_type copied_operand)
-                in
-                let literal =
-                  match copied_operand with
-                  | Borrow { place = { root = Literal { value; _ }; projections = [] }; _ } ->
-                      Some value
-                  | _ -> None
-                in
-                Charges.spend_copy ?literal tracker store ~declared term
-            | _ -> ([], store)
+                let store = Charges.spend_construction tracker store ty variant in
+                Charges.spend_declared_potential tracker store ty built
+            | _ -> store
           in
-          (vc @ alias_vc @ cost_vc, store, term)
-      | Specification Result, Some spec -> (
-          match spec.result with
-          | Some result -> ([], store, result)
+          (fields_vc @ valid_vc, store, built)
+  | Array elements, _ ->
+      let elem_vc, elem_terms = read_operands elements in
+      let term, assumes = Sequences.build_array ctx.theory result_type elem_terms in
+      (elem_vc @ Vc.assume_all assumes, store, term)
+  | Function_value { path; instantiation; _ }, _ ->
+      let type_arguments =
+        List.map
+          (function
+            | Types.Type ty -> Types.Type (Encoding.substitute_type env ctx.substitution ty)
+            | other -> other)
+          instantiation.type_arguments
+      in
+      let fn_val_sym = Logic.Symbol.Function_value { callee = path; type_arguments } in
+      Symbols.declare (Theory.symbols ctx.theory)
+        (Logic.Constant (fn_val_sym, Encoding.sort_of result_type));
+      let fn_val = Logic.Symbol fn_val_sym in
+      let bridge =
+        if not is_spec then []
+        else
+          match (Contracts.find_function_contract env path, result_type) with
+          | Some contract, Types.Function { inputs; output; _ } when contract.is_logic_function ->
+              let fn_sym = Logic.Symbol.Function { callee = path; type_arguments } in
+              let can_call_sym = Logic.Symbol.Can_call { callee = path; type_arguments } in
+              let in_sorts = List.map (fun (_, ty) -> Encoding.sort_of ty) inputs in
+              let out_sort = Encoding.sort_of output in
+              Symbols.declare (Theory.symbols ctx.theory)
+                (Logic.Function (fn_sym, in_sorts, out_sort));
+              Symbols.declare (Theory.symbols ctx.theory)
+                (Logic.Function (can_call_sym, in_sorts, Logic.Bool));
+              let binders =
+                List.mapi
+                  (fun index (_, ty) ->
+                    (Symbols.make_variable "fn_arg" ~numbers:[ index ], Encoding.sort_of ty))
+                  inputs
+              in
+              let arg_terms = List.map (fun (sym, _) -> Logic.Symbol sym) binders in
+              let applied =
+                Logic.Apply (Logic.Symbol.Apply (in_sorts @ [ out_sort ]), fn_val :: arg_terms)
+              in
+              Vc.assume
+                (Logic.forall ~trigger:[ applied ]
+                   (binders, Logic.equal applied (Logic.Apply (fn_sym, arg_terms))))
+          | _ -> []
+      in
+      (bridge, store, fn_val)
+  | (Operand operand | Copy operand), Some _ ->
+      let vc, term = read_operand ctx store operand in
+      (vc, store, term)
+  | Operand operand, None ->
+      let vc, term = read_operand ctx store operand in
+      let alias_vc, store = record_operand_accesses ctx store operand in
+      (vc @ alias_vc, store, term)
+  | Copy copied_operand, None ->
+      let vc, term = read_operand ctx store copied_operand in
+      let alias_vc, store = record_operand_accesses ctx store copied_operand in
+      let cost_vc, store =
+        match ctx.charges with
+        | Some tracker when not ctx.is_ghost ->
+            let declared =
+              Encoding.substitute_declared_type env ctx.substitution
+                (Mir.extract_operand_type copied_operand)
+            in
+            let literal =
+              match copied_operand with
+              | Borrow { place = { root = Literal { value; _ }; projections = [] }; _ } ->
+                  Some value
+              | _ -> None
+            in
+            Charges.spend_copy ?literal tracker store ~declared term
+        | _ -> ([], store)
+      in
+      (vc @ alias_vc @ cost_vc, store, term)
+  | Specification Result, Some spec -> (
+      match spec.result with
+      | Some result -> ([], store, result)
+      | None ->
+          Env.raise_bug "`%s` reads `result` outside an `ensures`"
+            (Resolve.Names.show_key ctx.source.key))
+  | Specification (Entry local), Some _ -> (
+      match Locals.make_key ctx.infos local with
+      | Core_local Self -> (
+          match store.old_self with
+          | Some self -> ([], store, self)
           | None ->
-              Env.raise_bug "`%s` reads `result` outside an `ensures`"
+              Env.raise_bug "`%s` reads `old(self)` outside a method"
                 (Resolve.Names.show_key ctx.source.key))
-      | Specification (Entry local), Some _ -> (
-          match Locals.make_key ctx.infos local with
-          | Core_local Self -> (
-              match store.old_self with
-              | Some self -> ([], store, self)
-              | None ->
-                  Env.raise_bug "`%s` reads `old(self)` outside a method"
-                    (Resolve.Names.show_key ctx.source.key))
-          | key -> (
-              match Locals.find_opt key store.old_locals with
-              | Some term -> ([], store, term)
-              | None ->
-                  Env.raise_bug "`%s` reads the entry value of an unbound local"
-                    (Resolve.Names.show_key ctx.source.key)))
-      | Specification (Identical (first, second)), Some _ ->
-          let vc_l, l = read_operand ctx store first and vc_r, r = read_operand ctx store second in
-          let first_ty =
-            Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type first)
-          in
-          let ext_vc =
-            match Encoding.find_sequence_type_element first_ty with
-            | Some element -> Vc.assume (Theory.make_sequence_extensionality ctx.theory element l r)
+      | key -> (
+          match Locals.find_opt key store.old_locals with
+          | Some term -> ([], store, term)
+          | None ->
+              Env.raise_bug "`%s` reads the entry value of an unbound local"
+                (Resolve.Names.show_key ctx.source.key)))
+  | Specification (Identical (first, second)), Some _ ->
+      let vc_l, l = read_operand ctx store first and vc_r, r = read_operand ctx store second in
+      let first_ty =
+        Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type first)
+      in
+      let ext_vc =
+        match Encoding.find_sequence_type_element first_ty with
+        | Some element -> Vc.assume (Theory.make_sequence_extensionality ctx.theory element l r)
+        | None -> []
+      in
+      (ext_vc @ vc_l @ vc_r, store, Logic.equal l r)
+  | Specification (Applied { function_; arguments; unconverted }), Some spec -> (
+      let arg_vcs, values = read_operands arguments in
+      match (function_, values, unconverted) with
+      | Log, [ arg ], [ unconverted_ty ] ->
+          let ty = Encoding.substitute_type env ctx.substitution unconverted_ty in
+          let log = Theory.make_log ctx.theory arg in
+          let extra =
+            match Encoding.find_bounds ty with
+            | Some (_, high) ->
+                Vc.assume
+                  Logic.(less_equal arg (Integer high) ==> less_equal log (int (Z.numbits high)))
             | None -> []
           in
-          (ext_vc @ vc_l @ vc_r, store, Logic.equal l r)
-      | Specification (Applied { function_; arguments; unconverted }), Some spec -> (
-          let arg_vcs, values =
-            List.fold_left
-              (fun (vc, acc) op ->
-                let v, t = read_operand ctx store op in
-                (vc @ v, acc @ [ t ]))
-              ([], []) arguments
+          (arg_vcs @ extra, store, log)
+      | Power, [ base; exponent ], _ -> (arg_vcs, store, Theory.make_power ctx.theory base exponent)
+      | Callback_cost metric, [ fn_term ], _ ->
+          let fn_ty =
+            Encoding.substitute_type env ctx.substitution
+              (Mir.extract_operand_type (List.hd arguments))
           in
-          match (function_, values, unconverted) with
-          | Log, [ arg ], [ unconverted_ty ] ->
-              let ty = Encoding.substitute_type env ctx.substitution unconverted_ty in
-              let log = Theory.make_log ctx.theory arg in
-              let extra =
-                match Encoding.find_bounds ty with
-                | Some (_, high) ->
-                    Vc.assume
-                      Logic.(
-                        less_equal arg (Integer high) ==> less_equal log (int (Z.numbits high)))
-                | None -> []
-              in
-              (arg_vcs @ extra, store, log)
-          | Power, [ base; exponent ], _ ->
-              (arg_vcs, store, Theory.make_power ctx.theory base exponent)
-          | Callback_cost metric, [ fn_term ], _ ->
-              let fn_ty =
-                Encoding.substitute_type env ctx.substitution
-                  (Mir.extract_operand_type (List.hd arguments))
-              in
-              let bound = List.map (fun (sym, _, _) -> sym) spec.binders in
-              ( arg_vcs,
-                store,
-                Method_costs.make_callback_cost ctx.theory ~bound metric fn_ty fn_term )
-          | Callback_ensures, _ :: _, _ ->
-              let sorts =
-                List.map
-                  (fun operand ->
-                    Encoding.sort_of
-                      (Encoding.substitute_type env ctx.substitution
-                         (Mir.extract_operand_type operand)))
-                  arguments
-              in
-              (arg_vcs, store, Logic.Apply (Logic.Symbol.Callback_ensures sorts, values))
-          | _ -> Env.raise_unsupported location Specification_function)
-      | Specification Visited, Some _ -> (
-          match store.visited with
-          | Some visited -> ([], store, visited)
-          | None ->
-              Env.raise_bug "`%s` reads `visited` outside a `for` loop"
-                (Resolve.Names.show_key ctx.source.key))
-      | Specification (Map entries), Some _ ->
-          let entries_vc, evaluated_entries =
-            List.fold_left
-              (fun (vc, acc) (key, value) ->
-                let vk, k = read_operand ctx store key and vv, v = read_operand ctx store value in
-                let key_origin = Option.value (Eval.find_operand_origin key) ~default:origin in
-                (vc @ vk @ vv, acc @ [ (k, v, key_origin) ]))
-              ([], []) entries
+          let bound = List.map (fun (sym, _, _) -> sym) spec.binders in
+          (arg_vcs, store, Method_costs.make_callback_cost ctx.theory ~bound metric fn_ty fn_term)
+      | Callback_ensures, _ :: _, _ ->
+          let sorts =
+            List.map
+              (fun operand ->
+                Encoding.sort_of
+                  (Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type operand)))
+              arguments
           in
-          let map_ev =
-            Sequences.eval_map ctx.theory ~source:ctx.source ~origin result_type evaluated_entries
-          in
-          (entries_vc @ Vc.of_evaluated map_ev, store, map_ev.term)
-      | Specification Final_result, Some spec -> (
-          match spec.final_result with
-          | Some final -> ([], store, final)
-          | None ->
-              Env.raise_bug "`%s` reads `final(result)` outside a lending `ensures`"
-                (Resolve.Names.show_key ctx.source.key))
-      | Specification (Method_cost { metric; method_ }), Some _ ->
-          let callee =
-            Callee.resolve env ctx.substitution method_ ~lends:None ~uses:Types.no_capabilities
-          in
-          ([], store, Method_costs.compute_method_cost ctx.theory metric callee)
-      | Lambda _, _ -> Env.raise_unsupported location Unreadable_function_value
-      | Specification _, _ -> Env.raise_unsupported location Specification_function
-      | _ -> Env.raise_bug "unhandled rvalue in lowering")
+          (arg_vcs, store, Logic.Apply (Logic.Symbol.Callback_ensures sorts, values))
+      | _ -> Env.raise_unsupported location Specification_function)
+  | Specification Visited, Some _ -> (
+      match store.visited with
+      | Some visited -> ([], store, visited)
+      | None ->
+          Env.raise_bug "`%s` reads `visited` outside a `for` loop"
+            (Resolve.Names.show_key ctx.source.key))
+  | Specification (Map entries), Some _ ->
+      let entries_vc, evaluated_entries =
+        List.fold_left
+          (fun (vc, acc) (key, value) ->
+            let vk, k = read_operand ctx store key and vv, v = read_operand ctx store value in
+            let key_origin = Option.value (find_operand_origin key) ~default:origin in
+            (vc @ vk @ vv, acc @ [ (k, v, key_origin) ]))
+          ([], []) entries
+      in
+      let map_ev =
+        Sequences.eval_map ctx.theory ~source:ctx.source ~origin result_type evaluated_entries
+      in
+      (entries_vc @ Vc.of_evaluated map_ev, store, map_ev.term)
+  | Specification Final_result, Some spec -> (
+      match spec.final_result with
+      | Some final -> ([], store, final)
+      | None ->
+          Env.raise_bug "`%s` reads `final(result)` outside a lending `ensures`"
+            (Resolve.Names.show_key ctx.source.key))
+  | Specification (Method_cost { metric; method_ }), Some _ ->
+      let callee =
+        Callee.resolve env ctx.substitution method_ ~lends:None ~uses:Types.no_capabilities
+      in
+      ([], store, Method_costs.compute_method_cost ctx.theory metric callee)
+  | Lambda _, _ -> Env.raise_unsupported location Unreadable_function_value
+  | Specification _, _ -> Env.raise_unsupported location Specification_function
 
 let extract_field_prefix (projections : Mir.projection list) : string list =
   let rec walk acc = function

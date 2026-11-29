@@ -76,6 +76,7 @@ val read_root : context -> Store.t -> Mir.root -> Vc.block * Logic.term
 val read_place : context -> Store.t -> Mir.place -> Vc.block * Logic.term
 val write_place : context -> Store.t -> Mir.place -> Logic.term -> Vc.block * Store.t
 val read_operand : context -> Store.t -> Mir.operand -> Vc.block * Logic.term
+val find_operand_origin : Mir.operand -> Core.origin option
 val make_passed_place : context -> Mir.place -> Calls.passed_place
 val record_place_accesses : context -> Store.t -> Mir.place -> Vc.block * Store.t
 val record_operand_accesses : context -> Store.t -> Mir.operand -> Vc.block * Store.t

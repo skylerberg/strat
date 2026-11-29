@@ -372,6 +372,71 @@ let check_ruled_out_use (env : Env.t) location (callee : Callee.t) =
            (Logic.Boolean false))
   | Some _ | None -> []
 
+let find_compiler_given_result theory (callee_trait : Callee.trait_method) operands =
+  let env = Theory.env theory in
+  let method_ =
+    Well_known.find_method
+      (Path.Method
+         {
+           owner = callee_trait.trait.trait;
+           name = callee_trait.name;
+           receiver = callee_trait.receiver;
+         })
+  in
+  match (method_, callee_trait.evidence, operands) with
+  | ( Some
+        ( Fixed_width_integer_minimum_value | Fixed_width_integer_maximum_value
+        | Fixed_width_integer_bit_width ),
+      _,
+      [] )
+    when Types.find_integer_bits callee_trait.self_type <> None -> (
+      match
+        ( method_,
+          Types.find_integer_range callee_trait.self_type,
+          Types.find_integer_bits callee_trait.self_type )
+      with
+      | Some Fixed_width_integer_minimum_value, Some (low, _), _ -> Some (Logic.Integer low)
+      | Some Fixed_width_integer_maximum_value, Some (_, high), _ -> Some (Logic.Integer high)
+      | Some Fixed_width_integer_bit_width, _, Some (bits, _) -> Some (Logic.int bits)
+      | _ -> None)
+  | Some Equal_equal, _, [ left; right ]
+    when Encoding.is_equality_identity env callee_trait.self_type ->
+      Some (Logic.equal left right)
+  | ( Some Equal_equal,
+      (Impl { impl = Derived _; _ } | Derived_for_view { viewed = Derived _; _ }),
+      [ left; right ] ) ->
+      Some (Theory.make_equality theory callee_trait.self_type left right)
+  | _ -> None
+
+let eval_intrinsic_call theory ~source ~is_spec ~origin ~result_type
+    (operation : Intrinsic.operation) ~type_arguments ~arg_types ~arg_origins ~arg_terms :
+    Vc.evaluated =
+  let env = Theory.env theory in
+  let location = Env.locate env source origin in
+  match operation with
+  | Scalar scalar ->
+      let types =
+        match List.filter_map (function Types.Type ty -> Some ty | _ -> None) type_arguments with
+        | [] -> ( match arg_types with [] -> [ result_type ] | operand_types -> operand_types)
+        | types -> types
+      in
+      Operations.eval_primitive ~is_spec theory ~source ~origin scalar types arg_terms
+        ~arguments:arg_origins ~fallback:(fun () ->
+          let prefix = if is_spec then "spec_op" else "result" in
+          Logic.Symbol (Symbols.fresh (Theory.symbols theory) prefix (Encoding.sort_of result_type)))
+  | Buffer buffer ->
+      Sequences.eval_buffer_intrinsic theory ~source ~origin buffer type_arguments result_type
+        arg_terms
+  | Runtime runtime ->
+      Sequences.eval_runtime_intrinsic theory ~source ~origin runtime result_type arg_terms
+  | Lend Storage_at -> (
+      match (arg_types, arg_terms) with
+      | [ storage_ty; _ ], [ storage; index ] ->
+          Sequences.read_element theory ~source ~origin ~is_ghost:is_spec storage_ty storage index
+      | _ ->
+          Env.raise_unsupported location
+            (Intrinsic_at_parameter { operation; parameter = result_type }))
+
 let apply theory ?charges ?(is_recursive = false) ?(is_spec = false) ?(spec_binders = [])
     ?(arg_origins = []) ~source ~substitution:_ ~is_ghost store ~origin ~result_type
     ~declared_result_type (callee : Callee.t) (values : passed list) =
@@ -427,7 +492,7 @@ let apply theory ?charges ?(is_recursive = false) ?(is_spec = false) ?(spec_bind
     match callee.target with
     | Definition ({ trait_method = Some trait_method; _ } as definition) -> (
         let operands = List.map (fun passed -> passed.term) values in
-        match Eval.find_compiler_given_result theory trait_method operands with
+        match find_compiler_given_result theory trait_method operands with
         | Some given_term ->
             let cost_vc, store =
               match charges with
@@ -442,8 +507,7 @@ let apply theory ?charges ?(is_recursive = false) ?(is_spec = false) ?(spec_bind
     | Function_value -> Env.raise_unsupported location Unreadable_function_value
     | Intrinsic { operation; type_arguments } ->
         let evaluated =
-          Eval.eval_intrinsic_call theory ~source ~is_spec ~origin ~result_type operation
-            ~type_arguments
+          eval_intrinsic_call theory ~source ~is_spec ~origin ~result_type operation ~type_arguments
             ~arg_types:(List.map (fun passed -> passed.type_) values)
             ~arg_origins
             ~arg_terms:(List.map (fun passed -> passed.term) values)
