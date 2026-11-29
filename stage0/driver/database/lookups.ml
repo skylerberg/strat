@@ -127,19 +127,6 @@ let may_abort (database : Tracker.t) recorder path =
   | Some (Failed | Blocked) -> true
   | None -> false
 
-let make_usage database recorder : Usage.Lookups.t =
-  {
-    interface = make_interface database recorder ~is_checked:true;
-    read_resolved =
-      (fun key ->
-        Resolve.merge
-          (List.map
-             (fun section -> read_of_key database recorder (Facts.resolved section).whole key)
-             Resolve.sections));
-    read_tables = read_of_key database recorder Facts.body_tables;
-    read_capability_uses = read_of_key database recorder Facts.capability_uses;
-  }
-
 let make_ownership database recorder : Ownership.Lookups.t =
   {
     find_code =

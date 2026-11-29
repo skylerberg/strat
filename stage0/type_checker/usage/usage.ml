@@ -1,5 +1,3 @@
-module Lookups = Lookups
-
 type context = {
   interface : Interface.Lookups.t;
   module_ : Path.module_;
@@ -289,18 +287,10 @@ let check_self_comparisons context (definition : Syntax.definition) =
   and visit_block (block : Syntax.block) = List.iter visit_statement block.statements in
   match definition.kind with Function { body; _ } | Test { body; _ } -> visit_block body | _ -> ()
 
-let check (lookups : Lookups.t) key =
-  let definition = lookups.interface.names.read_definition key in
-  let context =
-    {
-      interface = lookups.interface;
-      module_ = key.module_;
-      resolved = lookups.read_resolved key;
-      tables = lookups.read_tables key;
-      diagnostics = [];
-    }
-  in
+let check interface (key : Resolve.Names.key) ~definition ~resolved ~tables ~capability_uses =
+  let context = { interface; module_ = key.module_; resolved; tables; diagnostics = [] } in
   check_unused context definition;
   check_unreachable context definition;
   check_self_comparisons context definition;
-  Unused_capability.find lookups key definition context.resolved @ List.rev context.diagnostics
+  Unused_capability.find interface key ~definition ~resolved ~capability_uses
+  @ List.rev context.diagnostics

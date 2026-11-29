@@ -303,9 +303,8 @@ let find_checker (stage : Kind.stage) : checker option =
   | Resolve | Check_imports -> Some Resolve
   | Elaborate_header | Elaborate | Check_signature -> Some Interface
   | Check_contract | Check_body -> Some Infer
-  | Check_usage -> Some Usage
   | Check_ownership -> Some Ownership
-  | Check_sealed | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
+  | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
   | Check_unexported -> Some Unexported
   | Declare | Synthesize | Resolve_grant | Evaluate_constant | Derive_interface | Compute_type_facts
   | Generate_mir | List_calls | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate
@@ -378,23 +377,32 @@ let list_located (database : t) (file : Path.file) ~is_selected : Diagnostic.t l
       (fun (located : Store.located) -> located.definition)
   in
   let lookups = make_render_lookups database placed_by_key in
-  let render (located : Store.located) = function
-    | Some key ->
-        Renderer.render lookups key (Marshal.from_string located.detail 0 : Catalog.diagnostic)
-    | None ->
-        Renderer.render_file_diagnostic ~text:(lookups.read_file_text file)
-          (Marshal.from_string located.detail 0 : Renderer.file_diagnostic)
+  let render (located : Store.located) stage = function
+    | Some key -> (
+        let diagnostic : Catalog.diagnostic = Marshal.from_string located.detail 0 in
+        let checker =
+          match (stage, diagnostic) with
+          | Kind.Check_body, Catalog.Usage _ -> Some Usage
+          | _ -> find_checker stage
+        in
+        match checker with
+        | Some checker when is_shown stage && is_selected checker located ->
+            Some (Renderer.render lookups key diagnostic)
+        | Some _ | None -> None)
+    | None -> (
+        match find_checker stage with
+        | Some checker when is_shown stage && is_selected checker located ->
+            Some
+              (Renderer.render_file_diagnostic ~text:(lookups.read_file_text file)
+                 (Marshal.from_string located.detail 0 : Renderer.file_diagnostic))
+        | Some _ | None -> None)
   in
   List.sort_uniq
     (fun (left : Diagnostic.t) (right : Diagnostic.t) ->
       compare (left.span, left.code, left.message) (right.span, right.code, right.message))
     (List.filter_map
        (fun ((located : Store.located), key) ->
-         let stage = List.nth Kind.stages located.stage in
-         match find_checker stage with
-         | Some checker when is_shown stage && is_selected checker located ->
-             Some (render located key)
-         | Some _ | None -> None)
+         render located (List.nth Kind.stages located.stage) key)
        rows)
 
 let list_diagnostics checkers database file =

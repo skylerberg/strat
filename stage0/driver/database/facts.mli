@@ -22,8 +22,6 @@ type checked_body = { checked : Infer.checked; mir : Mir.body_part }
 val body : checked_body Tracker.fact
 val checked_body : Infer.checked Tracker.view
 val body_mir : Mir.body_part Tracker.view
-val body_tables : Infer.tables Tracker.view
-val capability_uses : Types.capability_set Tracker.view
 val ownership_modes : ((Syntax.id * Language.Mode.t) list * Core.mode_keyword list) Tracker.view
 val generated_mir : (Mir.body_part * Mir.contract_part) Tracker.fact
 
@@ -37,7 +35,6 @@ val proof_group : Path.t list Tracker.fact
 val termination : Mir.Size_change.verdict Tracker.fact
 val aborts_outside_group : bool Tracker.fact
 val may_abort : bool Tracker.fact
-val usage_check : unit Tracker.fact
 val ownership : (Core.id list * Core.id list) list Tracker.fact
 val proof : Prover.proof Tracker.fact
 val lowered : (Lowering.lowered, Lowering.unbuildable) result Tracker.fact

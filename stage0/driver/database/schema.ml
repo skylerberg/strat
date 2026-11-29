@@ -97,9 +97,7 @@ let tables =
     keyed_by_id "derived_interface" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
     fact_of_definition "contract" (state ^ ", mir BLOB, form BLOB");
     fact_of_definition ~has_index_without_value:true "body"
-      (state
-     ^ ", mir BLOB, form BLOB, tables BLOB, capability_uses BLOB, places_without_keyword BLOB, \
-        mode_keywords BLOB");
+      (state ^ ", mir BLOB, form BLOB, tables BLOB, places_without_keyword BLOB, mode_keywords BLOB");
     keyed_by_id "generated_mir"
       ("path INTEGER PRIMARY KEY, " ^ state ^ ", body BLOB, contract BLOB")
       [];
@@ -115,7 +113,6 @@ let tables =
     keyed_by_id "termination" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value BLOB") [];
     keyed_by_id "aborts_outside_group" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value INTEGER") [];
     keyed_by_id "may_abort" ("path INTEGER PRIMARY KEY, " ^ state ^ ", value INTEGER") [];
-    fact_of_definition "usage_check" state;
     fact_of_definition "ownership" (state ^ ", must_be_disjoint BLOB");
     fact_of_definition ~has_index_without_value:true "proof" (state ^ ", value BLOB");
     keyed_by_columns "hole"

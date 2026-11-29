@@ -17,9 +17,7 @@ type stage =
   | List_calls
   | Group_recursion
   | Find_aborts
-  | Check_usage
   | Check_ownership
-  | Check_sealed
   | Check_impl
   | Check_type
   | Check_instantiation
@@ -50,8 +48,6 @@ type fact =
   | Checked_interface
   | Contract
   | Body_form
-  | Body_tables
-  | Capability_uses
   | Ownership_modes
   | Body_mir
   | Contract_mir
@@ -63,7 +59,6 @@ type fact =
   | Termination
   | Aborts_outside_group
   | May_abort
-  | Usage_check
   | Ownership
   | Proof
   | Lowered

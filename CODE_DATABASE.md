@@ -121,7 +121,7 @@ signature_check (definition, state)
 type_facts      (definition, state, generics, copyable, plain, view, holds_function, contains)
 constant_value  (definition, state, value)
 contract        (definition, state, mir, form)
-body            (definition, state, mir, form, tables, capability_uses,
+body            (definition, state, mir, form, tables,
                  places_without_keyword, mode_keywords)
 generated_mir   (definition, state, body, contract)
 call_node       (definition, state, kind, callees, size_changes)
@@ -130,7 +130,6 @@ proof_group     (definition, state, representative, members)
 termination     (definition, state, value)
 aborts_outside_group (definition, state, value)
 may_abort            (definition, state, value)
-usage_check     (definition, state)
 ownership       (definition, state, must_be_disjoint)
 proof           (definition, state, value)
 hole            (definition, position, home, location)
@@ -148,9 +147,7 @@ of the groups whose columns changed.
 | `interface.value` | Every other definition that names this one. `named` and `scope` are read only to check the definition's own signature, contract, and body. |
 | The checked interface: `interface.value` with the state of `signature_check` | Every stage after Check signatures, which takes an interface only once its signature has checked |
 | `contract.mir` | List calls, Prove, Lower. `contract.form` is read by Check body. |
-| `body.mir` | List calls, Ownership, Prove, Lower. `body.form` is read by `explain`. |
-| `body.tables` | The usage check, `explain` |
-| `body.capability_uses` | The usage check |
+| `body.mir` | List calls, Ownership, Prove, Lower. `body.form` and `body.tables` are read by `explain`. |
 | `body.places_without_keyword`, `mode_keywords` | The ownership check |
 | `syntax.syntax_errors` | Every stage that asks whether a part of a definition is broken |
 | `hole` | `holes`, which reads no proof |
@@ -246,13 +243,13 @@ The orchestrator runs the stages in this order. Each row is one recipe.
 | Derive interfaces | Derived impl | `Interface.Impls.derive_interface` | Interfaces | `derived_interface` |
 | Compute type facts | Type, with the types of its recursion | `Interface.Properties.compute_component_facts` | Interfaces; the type facts of the types its fields name | `type_facts` |
 | Check signatures | Definition | `Interface.Check.list_diagnostics` | Interfaces, type facts | `signature_check`, diagnostics |
-| Infer | Definition | `Infer.check_contract`, `Infer.check_body`, `Mir.make_contract_part`, `Mir.make_body_part` | The tree, resolved names, and interface; lookups of interfaces and contracts | `contract`, `body`, `references` edges |
+| Infer | Definition | `Infer.check_contract`, `Infer.check_body`, `Mir.make_contract_part`, `Mir.make_body_part`, `Usage.check` | The tree, resolved names, and interface; lookups of interfaces and contracts | `contract`, `body`, `references` edges, diagnostics |
 | Generate MIR | Derived method | `Infer.derive_form` | Interfaces and contracts | `generated_mir` |
 | List calls | Definition, with the synthesized methods and derived impls | `Mir.Call_edges.list_path_edges`, `Mir.Call_edges.list_assumed_paths`, `Mir.Size_change.summarize` | MIR and interfaces | `call_node` (callees and size-change graphs), `calls` and `assumes` edges |
 | Group recursion | The definitions whose `calls` or `assumes` edges or size-change graphs changed, and their groups | Strongly connected components, once over the `calls` edges and once over both; for each recursion group, `Mir.Size_change.decide` over its members' graphs | The definitions that both reach and are reached by a changed one, the edges among them, and the size-change graphs of the members of each recursion group | `recursion_group`, `proof_group`, `termination` |
 | Find aborts | Path, a definition's callees before it | Whether the code of the definition that runs holds a call of `intrinsic.crash` or of an intrinsic that allocates, or calls a definition outside its recursion group that may abort, and the trait methods that it or such a callee calls through a bound. A storage of capacity zero is no allocation. A specification-only definition does neither. Once the members of a group are computed, whether any of them does, written for each member. | The definition's MIR and signature, its `recursion_group`, and its callees' `may_abort` | `aborts_outside_group`, `may_abort` |
-| Check bodies | Definition | `Usage.check`, `Ownership.check` | The body's tables and `capability_uses`, its MIR, and its ownership modes | `usage_check`, `ownership` |
-| Check an impl, a type | Definition | `Package_checks.run` with `Sealed`, `Impl`, or `Type` | Interfaces | Diagnostics |
+| Check ownership | Definition | `Ownership.check` | The body's MIR and ownership modes | `ownership`, diagnostics |
+| Check an impl, a type | Definition | `Package_checks.run` with `Sealed` and `Impl`, or `Type` | Interfaces | Diagnostics |
 | Check an instantiation | Generic function or method, with the other stale units of the drain | `Package_checks.find_growing_cycles`, then `Package_checks.run` with `Instantiation` | The `instantiates` edges of its body and of each body that those edges reach, each read once for the drain | Diagnostics |
 | Check a test | Test | `Package_checks.run` with `Test` | The tests of its package that have its name | Diagnostics |
 | Check unexported | Function, method, constant, or member constant, with the other stale units of the drain | `Package_checks.classify_uses`, then `Package_checks.run` with `Unexported` | The `references` edges into the definition, one user at a time, and the declaration of each user | Diagnostics |
@@ -453,8 +450,8 @@ every proof that reads the constant standing.
 | `syntax.spans` | The node order and the broken parts that Resolve and Infer read, the listing of diagnostics, Lower |
 | `resolved.names`, `brackets`, `holes` | Elaborate, Infer, `explain` |
 | `header.value`, `interface.value` | Every stage after Elaborate |
-| `contract.form`, `body.form`, `body.tables` | Check body, Check bodies, `explain` |
-| `body.mir`, `contract.mir` | List calls, Check bodies, Prove, Lower |
+| `contract.form`, `body.form`, `body.tables` | Check body, `explain` |
+| `body.mir`, `contract.mir` | List calls, Check ownership, Prove, Lower |
 | `proof.value` | Decide |
 | `verdict.failure` | The listing of a file's proof diagnostics |
 | `lowered.code` | Key tests, Render, and the trace of the code that a root reaches, for `holes` and for a release build's refusal of a `todo` |

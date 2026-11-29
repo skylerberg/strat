@@ -1,2 +1,7 @@
 val find :
-  Lookups.t -> Resolve.Names.key -> Syntax.definition -> Resolve.resolved -> Catalog.diagnostic list
+  Interface.Lookups.t ->
+  Resolve.Names.key ->
+  definition:Syntax.definition ->
+  resolved:Resolve.resolved ->
+  capability_uses:Types.capability_set ->
+  Catalog.diagnostic list

@@ -59,17 +59,18 @@ let list_test_entries (name : Syntax.string_literal)
       })
     capabilities
 
-let is_checked (lookups : Lookups.t) (key : Resolve.Names.key) =
+let is_checked (interface : Interface.Lookups.t) (key : Resolve.Names.key) =
   key.ordinal = 0
-  && Option.is_none (lookups.interface.names.find_container key)
+  && Option.is_none (interface.names.find_container key)
   &&
-  match (lookups.interface.names.read_declaration key).kind with
+  match (interface.names.read_declaration key).kind with
   | Function | Method | Test -> true
   | Type | Trait | Capability | Constant | Member_constant | Theorem | Impl | Law_proof -> false
 
 let list_bases capabilities = List.map Types.find_base (Types.list_capabilities capabilities)
 
-let find (lookups : Lookups.t) (key : Resolve.Names.key) (definition : Syntax.definition) resolved =
+let find (interface : Interface.Lookups.t) (key : Resolve.Names.key)
+    ~(definition : Syntax.definition) ~resolved ~capability_uses =
   let entries =
     match definition.kind with
     | Function { signature; _ } -> list_signature_entries signature
@@ -77,15 +78,14 @@ let find (lookups : Lookups.t) (key : Resolve.Names.key) (definition : Syntax.de
     | _ -> []
   in
   match entries with
-  | _ :: _ when is_checked lookups key ->
-      let used = list_bases (lookups.read_capability_uses key) in
+  | _ :: _ when is_checked interface key ->
+      let used = list_bases capability_uses in
       let context =
-        Interface.Elaborator.create lookups.interface resolved
-          (Interface.Impls.read_scope lookups.interface key)
+        Interface.Elaborator.create interface resolved (Interface.Impls.read_scope interface key)
       in
       let list_declared_bases (entry : written_entry) =
         list_bases
-          (Interface.Impls.normalize_capabilities lookups.interface
+          (Interface.Impls.normalize_capabilities interface
              ~list_bounds:(Interface.Elaborator.list_known_bounds context)
              (Types.make_capability_set
                 (Interface.Elaborator.elaborate_capability context entry.capability)))
