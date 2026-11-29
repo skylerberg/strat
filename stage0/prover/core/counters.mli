@@ -1,6 +1,6 @@
 exception Blocks_credited_potential of string list
 
-type lambda_bound = Logic.term * Obligation.t list
+type lambda_bound
 
 val count_recursive_costs_assumed : Query.t -> int
 val note_recursive_cost_assumed : Query.t -> unit
@@ -8,7 +8,7 @@ val note_unbounded_method_cost : Query.t -> Logic.symbol -> Path.t -> self_type:
 val list_unbounded_method_costs : Query.t -> Logic.term -> (Path.t * Types.ty) list
 val find_lambda_captures : Query.t -> Logic.term -> Core.local list option
 val assumes_recursive_costs : Query.t -> Logic.term -> bool
-val take_lambda_cost : Query.t -> Logic.term -> Language.Metric.t -> lambda_bound option
+val read_lambda_cost : Query.t -> Logic.term -> Language.Metric.t -> Logic.term option
 val lookup_spent : State.frame -> Costs.counter -> Logic.term
 val stop_counting : State.frame -> State.frame
 val read_condition : State.frame -> Costs.counter -> Types.condition

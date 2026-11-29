@@ -314,16 +314,14 @@ let make_callback_cost (frame : State.frame) (metric : Language.Metric.t) (ty : 
                 Costs.find_stated_operand signature.costs metric)
         | _ -> None
       in
-      let shown_of_its_body =
-        Option.map
-          (fun (bound, showing) ->
-            List.iter (Query.add_obligation frame.query) showing;
-            bound)
-          (Counters.take_lambda_cost frame.query term metric)
+      let known_cost =
+        match stated_by_its_signature with
+        | Some _ as stated -> stated
+        | None -> Counters.read_lambda_cost frame.query term metric
       in
-      (match Option.to_list stated_by_its_signature @ Option.to_list shown_of_its_body with
-      | [] -> Facts.add_theorem frame ~because:(Specifies cost) (Logic.less_equal least cost)
-      | values -> List.iter (fun value -> Facts.define frame cost (Logic.larger least value)) values);
+      (match known_cost with
+      | None -> Facts.add_theorem frame ~because:(Specifies cost) (Logic.less_equal least cost)
+      | Some value -> Facts.define frame cost (Logic.larger least value));
       cost
 
 let compute_function_value_amount (frame : State.frame) ~location
@@ -549,15 +547,15 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
 let make_method_cost (frame : State.frame) (metric : Language.Metric.t) (method_ : Path.t)
     ~trait_arguments self_type =
   let symbol = Logic.Symbol.Method_cost { metric; method_; trait_arguments; self_type } in
-  Query.run_once frame.query (Method_cost_bound symbol) (fun () ->
+  Facts.run_once_at_top_level frame (Method_cost_bound symbol) (fun top_level ->
       let least = Costs.least_amount (Metric metric) in
-      Query.add_theorem frame.query ~because:(Specifies (Logic.Symbol symbol))
+      Query.add_theorem top_level.query ~because:(Specifies (Logic.Symbol symbol))
         (Logic.less_equal least (Logic.Symbol symbol));
-      match find_method_cost_bound frame metric method_ ~trait_arguments self_type with
+      match find_method_cost_bound top_level metric method_ ~trait_arguments self_type with
       | Some bound ->
-          Query.add_theorem frame.query ~because:Generalizes_an_execution
+          Query.add_theorem top_level.query ~because:Generalizes_an_execution
             (Logic.less_equal (Logic.Symbol symbol) (Logic.larger bound least))
-      | None -> Counters.note_unbounded_method_cost frame.query symbol method_ ~self_type);
+      | None -> Counters.note_unbounded_method_cost top_level.query symbol method_ ~self_type);
   Logic.Symbol symbol
 
 let compute_method_cost (frame : State.frame) (metric : Language.Metric.t) (callee : Callee.t) =

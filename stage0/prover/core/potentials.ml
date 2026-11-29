@@ -158,16 +158,18 @@ and compute_potential (frame : State.frame) ?(seen = []) (declared : Types.ty) t
     let ty = Types.erase_views declared in
     let held = make_held_potential declared term in
     if not (Logic.mentions frame.bound term) then
-      Query.run_once frame.query (Potential_of held) begin fun () ->
-          Facts.add_theorem frame
+      Facts.run_once_at_top_level frame (Potential_of held) begin fun top_level ->
+          Facts.add_theorem top_level
             ~because:(match ty with Named { path; _ } -> Proven_by path | _ -> Lemma)
-            Logic.(Validity.make_validity frame ~assuming:true ty term ==> less_equal (int 0) held);
+            Logic.(
+              Validity.make_validity top_level ~assuming:true ty term ==> less_equal (int 0) held);
           match
-            ( find_potential_clause frame.environment ty,
-              Encoding.find_constructors frame.environment ty )
+            ( find_potential_clause top_level.environment ty,
+              Encoding.find_constructors top_level.environment ty )
           with
-          | None, None when Option.is_some (find_buffer frame.environment frame.query ty) -> (
-              match find_buffer frame.environment frame.query ty with
+          | None, None when Option.is_some (find_buffer top_level.environment top_level.query ty)
+            -> (
+              match find_buffer top_level.environment top_level.query ty with
               | Some { kind; element; model_of } ->
                   let sequence = model_of term in
                   let slack = Intrinsics.make_buffer_slack ty term in
@@ -176,33 +178,33 @@ and compute_potential (frame : State.frame) ?(seen = []) (declared : Types.ty) t
                   | Types.Named { path; _ }, _ when Well_known.find_builtin_type path = Some Storage
                     ->
                       let capacity = Intrinsics.make_buffer_capacity element term in
-                      Facts.add_theorem frame ~because:(Specifies capacity)
+                      Facts.add_theorem top_level ~because:(Specifies capacity)
                         (Logic.less_equal (Logic.int 0) capacity);
                       let saved = Logic.subtract (Logic.multiply (Logic.int 2) length) capacity in
-                      Facts.define frame slack
+                      Facts.define top_level slack
                         (Logic.ite (Logic.greater_equal saved (Logic.int 0)) saved (Logic.int 0))
-                  | _, Array -> Facts.define frame slack (Logic.int 0)
+                  | _, Array -> Facts.define top_level slack (Logic.int 0)
                   | _ ->
-                      Facts.add_theorem frame ~because:(Specifies slack)
+                      Facts.add_theorem top_level ~because:(Specifies slack)
                         Logic.(
                           less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length)));
                   let elements =
                     if
-                      has_potential frame.environment frame.query
+                      has_potential top_level.environment top_level.query
                         (find_declared_element declared ~erased:element)
-                    then sum_element_potentials frame.query element sequence
+                    then sum_element_potentials top_level.query element sequence
                     else Costs.zero
                   in
-                  Facts.define frame held (Logic.add slack elements)
+                  Facts.define top_level held (Logic.add slack elements)
               | None -> ())
           | _, Some shape -> (
               try
-                let declared_potential = compute_declared_potential frame ty term in
+                let declared_potential = compute_declared_potential top_level ty term in
                 let parts =
                   choose_by_variant ty term shape
-                    (compute_parts_potential frame ~seen declared term)
+                    (compute_parts_potential top_level ~seen declared term)
                 in
-                Facts.define frame held (Logic.add declared_potential parts)
+                Facts.define top_level held (Logic.add declared_potential parts)
               with Facts.Unsupported _ -> ())
           | _ -> ()
         end;

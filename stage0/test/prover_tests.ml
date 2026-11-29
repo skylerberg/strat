@@ -4879,4 +4879,13 @@ let () =
   Harness.test "mutating a recursive child checks its invariant" (fun () ->
       expect_codes Fixtures.Prover.recursive_child_mutated_violates_invariant [ "prover.invariant" ]);
   Harness.test "mutually recursive types keep selector axioms for each type's invariant" (fun () ->
-      expect_proven Fixtures.Prover.mutually_recursive_types_keep_their_invariants)
+      expect_proven Fixtures.Prover.mutually_recursive_types_keep_their_invariants);
+  Harness.test "a call inside a match arm under a quantifier keeps its branch guard" (fun () ->
+      expect_not_proven Fixtures.Prover.can_call_respects_branch_guard_under_quantifier
+        "prover.ensures");
+  Harness.test "parallel branches prove disjointness using each branch's own guards" (fun () ->
+      expect_proven Fixtures.Prover.parallel_branches_disjoint_under_branch_guards);
+  Harness.test "a lambda cost queried under a quantifier remains defined in a later loop" (fun () ->
+      expect_proven Fixtures.Prover.lambda_cost_read_under_quantifier_and_in_loop);
+  Harness.test "a potential formula evaluated in one branch keeps its facts in another branch"
+    (fun () -> expect_proven Fixtures.Prover.potential_helper_used_in_both_branches)

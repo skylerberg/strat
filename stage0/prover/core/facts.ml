@@ -137,7 +137,18 @@ let make_empty_frame (environment : State.environment) (query : Query.t) source 
   }
 
 let enter_top_level ?(bound = []) (frame : State.frame) =
-  { frame with condition = Logic.Boolean true; bound; binders = []; makes_obligations = false }
+  {
+    frame with
+    condition = Logic.Boolean true;
+    bound;
+    binders = [];
+    makes_obligations = false;
+    spent = [];
+    conditional_counters = [];
+  }
+
+let run_once_at_top_level (frame : State.frame) stated run =
+  Query.run_once frame.query stated (fun () -> run (enter_top_level frame))
 
 let run_in_axiom_scope (frame : State.frame) bound read =
   let inside = enter_top_level ~bound frame in

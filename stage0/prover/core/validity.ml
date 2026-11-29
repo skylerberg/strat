@@ -1,5 +1,5 @@
 type place_value = One of Logic.term | Run of Logic.term * Logic.term
-type noted_place = { origin : Core.origin; value : place_value }
+type noted_place = { origin : Core.origin; condition : Logic.term; value : place_value }
 
 type state = {
   valid_values : (Types.ty * Logic.term) list Tables.Term_table.t;
@@ -36,23 +36,49 @@ let note_valid (frame : State.frame) ty term =
     Tables.Term_table.replace (Query.read_state frame.query state).valid_values term
       ((ty, frame.condition) :: list_valid_at frame.query term)
 
-let find_selected_place (query : Query.t) selection =
-  let noted_places = (Query.read_state query state).noted_places in
+let combine_conditions left right =
+  if left == right || left = right then Some left
+  else if Fact_list.encloses left ~inner:right then Some right
+  else if Fact_list.encloses right ~inner:left then Some left
+  else
+    let left_parts = Logic.list_conjuncts left and right_parts = Logic.list_conjuncts right in
+    if
+      List.mem (Logic.Boolean false) right_parts
+      || List.exists
+           (fun part -> part = Logic.Boolean false || List.mem (Logic.not_ part) right_parts)
+           left_parts
+    then None
+    else Some (Logic.( &&& ) left right)
+
+let list_selected_places noted_places ?innermost_entry selection =
   let shift offset = function
     | One index -> One (Logic.add offset index)
     | Run (start, stop) -> Run (Logic.add offset start, Logic.add offset stop)
   in
-  let rec find_from offset = function
+  let list_entries node =
+    List.filter_map
+      (fun (recorded, entry) -> if recorded = node then Some entry else None)
+      noted_places
+  in
+  let rec list_from offset condition = function
     | [] -> Facts.raise_bug "a selection of no range or element"
     | [ innermost ] ->
-        Option.map (fun noted -> shift offset noted.value) (List.assoc_opt innermost noted_places)
-    | range :: inner -> (
-        match List.assoc_opt range noted_places with
-        | Some { value = Run (start, _); _ } -> find_from (Logic.add offset start) inner
-        | Some { value = One _; _ } -> Facts.raise_bug "a selection that selects inside an element"
-        | None -> None)
+        List.filter_map
+          (fun entry ->
+            Option.map
+              (fun condition -> { entry with condition; value = shift offset entry.value })
+              (combine_conditions condition entry.condition))
+          (match innermost_entry with Some entry -> [ entry ] | None -> list_entries innermost)
+    | range :: inner ->
+        List.concat_map
+          (fun entry ->
+            match (combine_conditions condition entry.condition, entry.value) with
+            | None, _ -> []
+            | Some condition, Run (start, _) -> list_from (Logic.add offset start) condition inner
+            | Some _, One _ -> Facts.raise_bug "a selection that selects inside an element")
+          (list_entries range)
   in
-  find_from (Logic.int 0) selection
+  list_from (Logic.int 0) (Logic.Boolean true) selection
 
 let read_innermost selection =
   match List.rev selection with
@@ -63,43 +89,62 @@ let mentions_bound_in_place bound = function
   | One index -> Logic.mentions bound index
   | Run (start, stop) -> Logic.mentions bound start || Logic.mentions bound stop
 
+let make_apart left right =
+  match (left, right) with
+  | One left, One right -> Logic.not_ (Logic.equal left right)
+  | One index, Run (start, stop) | Run (start, stop), One index ->
+      Logic.(less index start ||| less_equal stop index)
+  | Run (start, stop), Run (other_start, other_stop) ->
+      Logic.disjunction
+        [
+          Logic.less_equal stop other_start;
+          Logic.less_equal other_stop start;
+          Logic.less_equal stop start;
+          Logic.less_equal other_stop other_start;
+        ]
+
 let note_place (frame : State.frame) ~node ~origin value =
   let mentions (first, second) = List.mem node first || List.mem node second in
   if
     frame.makes_obligations && Facts.is_home frame
     && (not (mentions_bound_in_place frame.bound value))
+    && (not (Logic.mentions frame.bound frame.condition))
     && List.exists mentions frame.environment.disjoint
   then begin
     let state = Query.read_state frame.query state in
-    state.noted_places <- (node, { origin; value }) :: state.noted_places;
-    let quote selection =
-      Facts.quote frame.source (List.assoc (read_innermost selection) state.noted_places).origin
-    in
-    let outside index start stop = Logic.(less index start ||| less_equal stop index) in
-    List.iter
-      (fun (first, second) ->
-        if read_innermost first = node || read_innermost second = node then
-          match (find_selected_place frame.query first, find_selected_place frame.query second) with
-          | Some left, Some right ->
-              let apart =
-                match (left, right) with
-                | One left, One right -> Logic.not_ (Logic.equal left right)
-                | One index, Run (start, stop) | Run (start, stop), One index ->
-                    outside index start stop
-                | Run (start, stop), Run (other_start, other_stop) ->
-                    Logic.disjunction
-                      [
-                        Logic.less_equal stop other_start;
-                        Logic.less_equal other_stop start;
-                        Logic.less_equal stop start;
-                        Logic.less_equal other_stop other_start;
-                      ]
-              in
-              Obligations.oblige frame (Facts.locate frame origin)
-                (May_alias { first = quote first; second = quote second })
-                apart
-          | _ -> ())
-      frame.environment.disjoint
+    let entry = { origin; condition = frame.condition; value } in
+    if not (List.mem (node, entry) state.noted_places) then begin
+      let existing = state.noted_places in
+      state.noted_places <- (node, entry) :: existing;
+      List.iter
+        (fun (first, second) ->
+          let left_places, right_places =
+            if read_innermost first = node then
+              ( list_selected_places existing ~innermost_entry:entry first,
+                list_selected_places existing second )
+            else if read_innermost second = node then
+              ( list_selected_places existing first,
+                list_selected_places existing ~innermost_entry:entry second )
+            else ([], [])
+          in
+          List.iter
+            (fun left ->
+              List.iter
+                (fun right ->
+                  Option.iter
+                    (fun condition ->
+                      Obligations.oblige { frame with condition } (Facts.locate frame origin)
+                        (May_alias
+                           {
+                             first = Facts.quote frame.source left.origin;
+                             second = Facts.quote frame.source right.origin;
+                           })
+                        (make_apart left.value right.value))
+                    (combine_conditions left.condition right.condition))
+                right_places)
+            left_places)
+        frame.environment.disjoint
+    end
   end
 
 let run_as_specification (frame : State.frame) read =

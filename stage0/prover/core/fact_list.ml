@@ -5,10 +5,6 @@ type t = { newest_first : Logic.term list; count : int; held : held list Hash_ma
 
 let empty = { newest_first = []; count = 0; held = Hash_map.empty }
 
-let rec list_conjuncts = function
-  | Logic.Operation (And, parts) -> List.concat_map list_conjuncts parts
-  | term -> [ term ]
-
 let add fact facts =
   let condition, stated =
     match fact with
@@ -24,7 +20,7 @@ let add fact facts =
           Hash_map.update (Logic.hash_term conjunct)
             (fun alike -> Some ({ condition; conjunct } :: Option.value alike ~default:[]))
             held)
-        facts.held (list_conjuncts stated);
+        facts.held (Logic.list_conjuncts stated);
   }
 
 let count facts = facts.count
@@ -48,4 +44,4 @@ let is_held facts ~under conjunct =
         alike
   | None -> false
 
-let holds facts ~under goal = List.for_all (is_held facts ~under) (list_conjuncts goal)
+let holds facts ~under goal = List.for_all (is_held facts ~under) (Logic.list_conjuncts goal)
