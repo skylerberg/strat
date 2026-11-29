@@ -48,8 +48,8 @@ let replace_builtin_entries database =
 
 let run_parse (database : Tracker.t) id =
   let file, text = read_file database id in
-  let tree =
-    Tracker.record database Parse id (fun recorder ->
+  let tree, is_diagnosed_otherwise =
+    Tracker.record_reported database Parse id (fun recorder ->
         recorder.note Reads (Lookup Source) id "";
         let tree, diagnostics = parse file text in
         List.iter
@@ -57,10 +57,11 @@ let run_parse (database : Tracker.t) id =
           diagnostics;
         tree)
   in
-  Tracker.report Parse id
-    ~is_changed:
-      (replace_entries database ~source:id file.module_ ~file_name:file.name
-         (Resolve.Namespace.list_entries tree))
+  let is_named_otherwise =
+    replace_entries database ~source:id file.module_ ~file_name:file.name
+      (Resolve.Namespace.list_entries tree)
+  in
+  Tracker.report Parse id ~is_changed:(is_diagnosed_otherwise || is_named_otherwise)
 
 let write_file (database : Tracker.t) ~package (file : Path.file) text =
   let id = Ids.of_file file and module_id = Ids.of_module file.module_ in
@@ -242,41 +243,43 @@ let drain_check_imports (database : Tracker.t) ?on_bug ids =
                      (fun (import : Resolve.Namespace.import) -> (module_id, import.name))
                      imports)
                  files_with_imports)));
-    Tracker.run_batch database ?on_bug Check_imports ids ~compute:(fun id recorder ->
-        let file, hides_unused =
-          match Hashtbl.find_opt file_rows id with
-          | Some row -> row
-          | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
-        in
-        recorder.note Reads (Selection Unresolved) id "";
-        recorder.note Reads (Selection Import_references) id "";
-        let used = if hides_unused then None else Some (Hashtbl.find_all used_by_file id) in
-        match List.rev (Hashtbl.find_all imports_by_file id) with
-        | [] -> ()
-        | imports ->
-            let package = file.module_.package in
-            recorder.note Reads (Lookup Dependencies) (Ids.of_package package) "";
-            let dependencies = List.rev (Hashtbl.find_all dependencies_by_package package) in
-            let module_id = Ids.of_module file.module_ in
-            let checked_imports =
-              List.map
-                (fun (import : Resolve.Namespace.import) : Resolve.checked_import ->
-                  let target_module_id = Ids.of_module import.module_ in
-                  recorder.note Reads (Lookup Module) target_module_id "";
-                  recorder.note Reads (Lookup Entry) module_id import.name;
-                  {
-                    import;
-                    module_exists = Hashtbl.mem existing_modules target_module_id;
-                    local_entry =
-                      Option.map Declarations.decode_entry
-                        (Hashtbl.find_opt local_entries (module_id, import.name));
-                  })
-                imports
-            in
-            List.iter
-              (fun import -> recorder.report (On_file (file, Renderer.Import import)))
-              (Resolve.list_file_diagnostics ~module_:file.module_ ~dependencies ~used
-                 checked_imports))
+    List.iter
+      (fun (id, is_changed) -> Tracker.report Check_imports id ~is_changed)
+      (Tracker.run_batch database ?on_bug Check_imports ids ~compute:(fun id recorder ->
+           let file, hides_unused =
+             match Hashtbl.find_opt file_rows id with
+             | Some row -> row
+             | None -> Compiler_bug.raise_bug ~stage:"Database" "a stale file has no row"
+           in
+           recorder.note Reads (Selection Unresolved) id "";
+           recorder.note Reads (Selection Import_references) id "";
+           let used = if hides_unused then None else Some (Hashtbl.find_all used_by_file id) in
+           match List.rev (Hashtbl.find_all imports_by_file id) with
+           | [] -> ()
+           | imports ->
+               let package = file.module_.package in
+               recorder.note Reads (Lookup Dependencies) (Ids.of_package package) "";
+               let dependencies = List.rev (Hashtbl.find_all dependencies_by_package package) in
+               let module_id = Ids.of_module file.module_ in
+               let checked_imports =
+                 List.map
+                   (fun (import : Resolve.Namespace.import) : Resolve.checked_import ->
+                     let target_module_id = Ids.of_module import.module_ in
+                     recorder.note Reads (Lookup Module) target_module_id "";
+                     recorder.note Reads (Lookup Entry) module_id import.name;
+                     {
+                       import;
+                       module_exists = Hashtbl.mem existing_modules target_module_id;
+                       local_entry =
+                         Option.map Declarations.decode_entry
+                           (Hashtbl.find_opt local_entries (module_id, import.name));
+                     })
+                   imports
+               in
+               List.iter
+                 (fun import -> recorder.report (On_file (file, Renderer.Import import)))
+                 (Resolve.list_file_diagnostics ~module_:file.module_ ~dependencies ~used
+                    checked_imports)))
   end
 
 let block compute = try compute () with Tracker.Reads_failed_fact -> (Tracker.Blocked, [])
@@ -575,15 +578,18 @@ let group_recursion (database : Tracker.t) ~is_node (rows : Store.definition lis
     (Store.list_project database.store)
 
 let check_package_units database stage ~unit checks =
-  Tracker.record database stage unit (fun recorder ->
-      let lookups = Lookups.make_package_checks database recorder in
-      List.iter
-        (fun check ->
-          List.iter
-            (fun ({ key; diagnostic } : Package_checks.placed) ->
-              recorder.report (On_definition (key, diagnostic)))
-            (try Package_checks.run lookups check with Tracker.Reads_failed_fact -> []))
-        checks)
+  let (), is_diagnosed_otherwise =
+    Tracker.record_reported database stage unit (fun recorder ->
+        let lookups = Lookups.make_package_checks database recorder in
+        List.iter
+          (fun check ->
+            List.iter
+              (fun ({ key; diagnostic } : Package_checks.placed) ->
+                recorder.report (On_definition (key, diagnostic)))
+              (try Package_checks.run lookups check with Tracker.Reads_failed_fact -> []))
+          checks)
+  in
+  Tracker.report stage unit ~is_changed:is_diagnosed_otherwise
 
 let run_definition_checks stage make_checks database (row : Store.definition) =
   check_package_units database stage ~unit:row.id (make_checks (Declarations.decode_key row.key))

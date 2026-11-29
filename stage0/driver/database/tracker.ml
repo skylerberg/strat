@@ -191,13 +191,12 @@ let encode_reported : diagnostic -> Store.diagnostic = function
 
 let replace_reported tracker stage units =
   if may_report stage then
-    List.iter
-      (fun (id, is_changed) -> report stage id ~is_changed)
-      (Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
-         (List.map
-            (fun (unit, reported) : Store.unit_diagnostics ->
-              { unit; diagnostics = List.map encode_reported reported })
-            units))
+    Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
+      (List.map
+         (fun (unit, reported) : Store.unit_diagnostics ->
+           { unit; diagnostics = List.map encode_reported reported })
+         units)
+  else []
 
 let count_reads noted =
   Hashtbl.fold
@@ -252,7 +251,7 @@ let observe_computed stage ids (captured : _ captured) =
   !observer
     (Computed { stage; ids; reads = captured.reads; distinct_reads = captured.distinct_reads })
 
-let record_observed tracker stage id compute =
+let record_unit tracker stage id compute =
   let captured = capture tracker stage ~should_note:(fun _ -> true) compute in
   observe_computed stage [ id ] captured;
   let changes =
@@ -260,10 +259,20 @@ let record_observed tracker stage id compute =
     | [ (_, changes) ] -> changes
     | _ -> []
   in
-  replace_reported tracker stage [ (id, captured.reported) ];
-  (captured.result, changes)
+  let is_diagnosed_otherwise =
+    List.exists snd (replace_reported tracker stage [ (id, captured.reported) ])
+  in
+  (captured.result, changes, is_diagnosed_otherwise)
+
+let record_observed tracker stage id compute =
+  let result, changes, _ = record_unit tracker stage id compute in
+  (result, changes)
 
 let record tracker stage id compute = fst (record_observed tracker stage id compute)
+
+let record_reported tracker stage id compute =
+  let result, _, is_diagnosed_otherwise = record_unit tracker stage id compute in
+  (result, is_diagnosed_otherwise)
 
 let record_group tracker stage ids ~own compute =
   let own_kinds = List.map (fun fact -> Kind.rank_target (Fact fact)) own in
@@ -281,7 +290,8 @@ let record_group tracker stage ids ~own compute =
   captured.result
 
 let run_batch tracker ?on_bug stage ids ~compute =
-  if ids <> [] then begin
+  if ids = [] then []
+  else begin
     let succeeded = ref [] in
     List.iter
       (fun id ->
@@ -306,7 +316,8 @@ let run_batch tracker ?on_bug stage ids ~compute =
         end)
       ids;
     let succeeded = List.rev !succeeded in
-    if succeeded <> [] then begin
+    if succeeded = [] then []
+    else begin
       let succeeded_ids = List.map fst succeeded in
       let rank = Kind.rank_stage stage in
       Store.unmark_stale_many tracker.store ~stage:rank ~ids:succeeded_ids;

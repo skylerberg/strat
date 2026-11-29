@@ -32,6 +32,7 @@ type observation =
 
 val with_observer : (observation -> unit) -> (unit -> 'result) -> 'result
 val record : t -> Kind.stage -> int -> (recorder -> 'result) -> 'result
+val record_reported : t -> Kind.stage -> int -> (recorder -> 'result) -> 'result * bool
 
 val record_observed :
   t -> Kind.stage -> int -> (recorder -> 'result) -> 'result * Store.edge_change list
@@ -45,7 +46,7 @@ val run_batch :
   Kind.stage ->
   int list ->
   compute:(int -> recorder -> unit) ->
-  unit
+  (int * bool) list
 
 val mark_stale : t -> Kind.stage -> int -> unit
 val mark_readers : t -> Kind.target -> int -> string -> unit
