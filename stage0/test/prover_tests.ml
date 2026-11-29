@@ -2871,7 +2871,46 @@ let () =
   Harness.test "a generic function whose bound makes values is not compared by parts" (fun () ->
       expect_one_termination_failure
         ~says:"`standard.core.Default.default` makes new values of `Item`"
-        Fixtures.Prover.tree_equal_through_a_generic_function_that_makes_values);
+        Fixtures.Prover.tree_equal_through_a_generic_function_that_makes_values;
+      let packages =
+        Support.setup
+          ~dependencies:[ ("app", "lib") ]
+          [
+            ( "lib.tools",
+              "public fn starts_with_default[Item: Equal + Default](items: List[Item]) -> Bool {\n\
+              \  items.length() > 0 && items[0] == Item.default()\n\
+               }\n" );
+            ( "app.main",
+              "use lib.tools\n\
+               type Tree(value: Int64, children: List[Tree])\n\
+               impl Default for Tree {\n\
+              \  fn default() -> Tree {\n\
+              \    Tree(value: 0, children: [])\n\
+              \  }\n\
+               }\n\
+               impl Equal for Tree {\n\
+              \  fn equal(self, other: Tree) -> Bool {\n\
+              \    self.value == other.value && tools.starts_with_default(self.children)\n\
+              \  }\n\
+               }\n" );
+          ]
+      in
+      let messages =
+        List.filter_map
+          (fun (diagnostic : Diagnostic.t) ->
+            if Diagnostic.Code.name diagnostic.code = "prover.termination" then
+              Some diagnostic.message
+            else None)
+          (Support.run_check ~check packages "app.main")
+      in
+      match messages with
+      | [ message ]
+        when String.includes ~affix:"`standard.core.Default.default` makes new values of `Item`"
+               message ->
+          ()
+      | _ ->
+          Harness.fail "expected cross-package Makes_values termination failure, got [%s]"
+            (String.concat "; " messages));
   Harness.test "a function passed to a generic function is called on parts" (fun () ->
       expect_proven Fixtures.Prover.tree_searched_through_a_function_value);
   Harness.test "a lambda passed to a generic function is called on parts" (fun () ->
@@ -4985,3 +5024,38 @@ let () =
     "a generic impl method inherits a generic trait method's contract over a specification-only \
      trait method" (fun () ->
       expect_proven Fixtures.Prover.generic_trait_method_with_inherited_spec_ensures)
+
+let () =
+  let expr_type =
+    "type Expression =\n\
+    \  | Number(value: Int64)\n\
+    \  | indirect Add(left: Expression, right: Expression)\n\
+    \  | Call(arguments: List[Expression])\n\n"
+  in
+  Harness.test
+    "recursive functions prove termination through Iterable.map with a function reference or lambda"
+    (fun () ->
+      expect_proven
+        (expr_type
+       ^ "fn show_expression(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => show_expression(left).saturating_add(show_expression(right))\n\
+         \    Call(arguments) => {\n\
+         \      let parts = arguments.map(show_expression)\n\
+         \      parts.length()\n\
+         \    }\n\
+         \  }\n\
+          }\n\n\
+          fn show_expression_lambda(expression: Expression) -> UInt64 {\n\
+         \  match expression {\n\
+         \    Number(_) => 1\n\
+         \    Add(left, right) => \
+          show_expression_lambda(left).saturating_add(show_expression_lambda(right))\n\
+         \    Call(arguments) => show_viewed_lambda_list(arguments)\n\
+         \  }\n\
+          }\n\n\
+          fn show_viewed_lambda_list(arguments: view List[Expression]) -> UInt64 {\n\
+         \  let parts = arguments.map(fn(child) { show_expression_lambda(child) })\n\
+         \  parts.length()\n\
+          }\n"))

@@ -166,22 +166,28 @@ let make_graphs (choices : (int * bound list list) list) =
         graphs)
     [ [] ] choices
 
-let rec mentions parameter (ty : Types.ty) =
+let rec mentions ?(allow_projection_base = false) parameter (ty : Types.ty) =
   match ty with
   | Parameter other -> other = parameter
-  | Named { arguments; _ } -> List.exists (mentions_argument parameter) arguments
-  | Projection { base; trait; _ } -> mentions parameter base || mentions_trait parameter trait
+  | Named { arguments; _ } ->
+      List.exists (mentions_argument ~allow_projection_base parameter) arguments
+  | Projection { base; trait; _ } ->
+      (match (allow_projection_base, Types.strip_view base) with
+        | true, Parameter other when other = parameter -> false
+        | _ -> mentions ~allow_projection_base parameter base)
+      || mentions_trait ~allow_projection_base parameter trait
   | Function { inputs; output; _ } ->
-      mentions parameter output || List.exists (fun (_, input) -> mentions parameter input) inputs
+      mentions ~allow_projection_base parameter output
+      || List.exists (fun (_, input) -> mentions ~allow_projection_base parameter input) inputs
   | Never | Integer | Variable _ | Hole | Error _ -> false
 
-and mentions_argument parameter : Types.argument -> bool = function
-  | Type ty -> mentions parameter ty
+and mentions_argument ?(allow_projection_base = false) parameter : Types.argument -> bool = function
+  | Type ty -> mentions ~allow_projection_base parameter ty
   | Value _ -> false
 
-and mentions_trait parameter (trait : Types.trait_reference) =
-  List.exists (mentions_argument parameter) trait.trait_arguments
-  || List.exists (fun (_, ty) -> mentions parameter ty) trait.associated
+and mentions_trait ?(allow_projection_base = false) parameter (trait : Types.trait_reference) =
+  List.exists (mentions_argument ~allow_projection_base parameter) trait.trait_arguments
+  || List.exists (fun (_, ty) -> mentions ~allow_projection_base parameter ty) trait.associated
 
 type occurrence = Absent | Whole | Within | Consumed | Out_of_reach of Types.ty
 
@@ -397,7 +403,8 @@ let returns_one_of_its_arguments (lookups : Call_edges.lookups) declaration ~sel
         contract.ensures
   | None -> false
 
-let find_value_maker (lookups : Call_edges.lookups) (generics : Types.generic list) parameter =
+let find_value_maker_with ~allow_projections (lookups : Call_edges.lookups)
+    (generics : Types.generic list) parameter =
   let interface = lookups.interface in
   let makes_values trait (declared : Types.trait_method) =
     let declaration =
@@ -422,38 +429,64 @@ let find_value_maker (lookups : Call_edges.lookups) (generics : Types.generic li
         let self_positions = list_self_positions interface declaration in
         if writes_self then Some declaration
         else if
-          mentions self result
+          mentions ~allow_projection_base:allow_projections self result
           && not
                (Types.strip_view result = Parameter self
                && returns_one_of_its_arguments lookups declaration ~self_positions)
         then Some declaration
+        else if allow_projections && mentions self result && self_positions = [] then
+          Some declaration
         else None
   in
-  List.find_map
-    (fun (generic : Types.generic) ->
-      match generic.kind with
-      | Type_generic bounds when generic.generic = parameter ->
-          List.find_map
-            (fun bound ->
+  let check_bound bound =
+    List.find_map
+      (fun (reference : Types.trait_reference) ->
+        match Interface.Definition.find_trait_interface interface reference.trait with
+        | Some trait_interface ->
+            List.find_map (makes_values reference.trait) trait_interface.methods
+        | None -> Some reference.trait)
+      (Interface.Properties.list_bound_closure interface ~self:(Parameter parameter) bound)
+  in
+  let self_maker =
+    if Types.is_self_parameter parameter then
+      match Interface.Definition.find_trait_interface interface parameter.owner with
+      | Some trait_interface ->
+          check_bound
+            {
+              trait = parameter.owner;
+              trait_arguments =
+                List.map
+                  (fun (generic : Types.generic) : Types.argument ->
+                    match generic.kind with
+                    | Type_generic _ -> Type (Parameter generic.generic)
+                    | Value_generic -> Value (Value_parameter generic.generic))
+                  trait_interface.trait_generics;
+              associated = [];
+            }
+      | None -> Some parameter.owner
+    else None
+  in
+  match self_maker with
+  | Some _ as maker -> maker
+  | None ->
+      List.find_map
+        (fun (generic : Types.generic) ->
+          match generic.kind with
+          | Type_generic bounds when generic.generic = parameter -> List.find_map check_bound bounds
+          | Type_generic bounds ->
               List.find_map
-                (fun (reference : Types.trait_reference) ->
-                  match Interface.Definition.find_trait_interface interface reference.trait with
-                  | Some trait_interface ->
-                      List.find_map (makes_values reference.trait) trait_interface.methods
-                  | None -> Some reference.trait)
-                (Interface.Properties.list_bound_closure interface ~self:(Parameter parameter) bound))
-            bounds
-      | Type_generic bounds ->
-          List.find_map
-            (fun (bound : Types.trait_reference) ->
-              if mentions_trait parameter bound then Some bound.trait else None)
-            bounds
-      | Value_generic -> None)
-    generics
+                (fun (bound : Types.trait_reference) ->
+                  if mentions_trait parameter bound then Some bound.trait else None)
+                bounds
+          | Value_generic -> None)
+        generics
 
-let find_incomparable lookups (signature : Types.signature) (parameter : Types.parameter) :
-    Catalog.Prover.incomparable option =
-  match find_value_maker lookups signature.generics parameter with
+let find_value_maker lookups generics parameter =
+  find_value_maker_with ~allow_projections:false lookups generics parameter
+
+let find_incomparable ?(allow_projections = false) lookups (signature : Types.signature)
+    (parameter : Types.parameter) : Catalog.Prover.incomparable option =
+  match find_value_maker_with ~allow_projections lookups signature.generics parameter with
   | Some maker -> Some (Makes_values { parameter = parameter.name; maker })
   | None ->
       List.find_map
@@ -522,12 +555,116 @@ let record_dictionary walk ~origin signature arguments (dictionary : Call_edges.
         dictionary.assumed_methods
         (List.map strengthen alternatives)
 
+let find_signature_callee interface instance (callee : _ Core.target)
+    (resolution : Call_edges.resolution) =
+  match callee with
+  | Trait_method { trait; name; receiver; self_type; evidence; _ } -> (
+      match Interface.Impls.resolve_evidence interface instance ~self_type ~trait evidence with
+      | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } ->
+          Some (Path.Method { owner = impl; name; receiver })
+      | Bound -> resolution.callee)
+  | Function _ | Capability_method _ | Intrinsic _ | Indirect _ -> resolution.callee
+
+let rec bind_generics substitution (generics : Types.generic list) arguments =
+  match (generics, arguments) with
+  | generic :: generics, argument :: arguments ->
+      bind_generics (Types.bind_argument generic.generic argument substitution) generics arguments
+  | _ -> substitution
+
+let make_call_substitution interface instance (signature : Types.signature) (callee : _ Core.target)
+    =
+  let substitute_arguments arguments = List.map (Types.substitute_argument instance) arguments in
+  let bind_remaining bound_by_owner arguments =
+    bind_generics bound_by_owner
+      (List.filter
+         (fun (generic : Types.generic) ->
+           Option.is_none (Types.find_argument generic.generic bound_by_owner))
+         signature.generics)
+      (substitute_arguments arguments)
+  in
+  match callee with
+  | Function { instantiation; _ } ->
+      bind_remaining Types.no_substitution instantiation.type_arguments
+  | Trait_method { trait; self_type; evidence; instantiation; _ } -> (
+      match Interface.Impls.resolve_evidence interface instance ~self_type ~trait evidence with
+      | Impl { substitution; _ } | Derived_for_view { substitution; _ } ->
+          bind_remaining substitution instantiation.type_arguments
+      | Bound ->
+          let self_type = Types.substitute instance self_type in
+          let trait = Types.substitute_trait instance trait in
+          let owner =
+            match Interface.Definition.find_trait_interface interface trait.trait with
+            | Some trait_interface ->
+                Types.make_trait_substitution trait_interface.trait_generics ~self:self_type trait
+            | None -> Types.no_substitution
+          in
+          bind_remaining owner instantiation.type_arguments)
+  | Capability_method _ | Intrinsic _ | Indirect _ -> Types.no_substitution
+
 let find_function_inputs (ty : Types.ty) =
   match Types.strip_view ty with
   | Function { inputs; _ } -> List.map (fun (_, input) -> Types.strip_view input) inputs
   | _ -> []
 
-let list_function_argument_alternatives walk (signature : Types.signature) arguments ty =
+let find_projection_alternatives walk (signature : Types.signature) call_substitution arguments
+    ~base_parameter ~(projected_trait : Types.trait_reference) ~associated_name =
+  let interface = walk.lookups.interface in
+  let is_signature_parameter =
+    List.exists
+      (fun (generic : Types.generic) -> generic.generic = base_parameter)
+      signature.generics
+    || Types.is_self_parameter base_parameter
+  in
+  if not is_signature_parameter then None
+  else if
+    Option.is_some (find_incomparable ~allow_projections:true walk.lookups signature base_parameter)
+  then None
+  else
+    let base_argument = Types.substitute call_substitution (Parameter base_parameter) in
+    let trait_instance = Types.substitute_trait call_substitution projected_trait in
+    match
+      Interface.Impls.resolve_evidence interface Types.no_substitution ~self_type:base_argument
+        ~trait:trait_instance Bound
+    with
+    | Impl { impl = impl_path; _ } | Derived_for_view { viewed = impl_path; _ } -> (
+        match Interface.Definition.find_impl_interface interface impl_path with
+        | Some impl -> (
+            let projected =
+              match
+                if Path.equal projected_trait.trait impl.implements.trait then
+                  List.assoc_opt associated_name impl.implements.associated
+                else None
+              with
+              | Some _ as associated -> associated
+              | None ->
+                  Interface.Impls.project_associated_type interface
+                    ~list_bounds:Interface.Impls.list_no_bounds impl.for_type projected_trait
+                    associated_name
+            in
+            match Option.map Types.strip_view projected with
+            | Some (Parameter impl_parameter)
+              when List.exists
+                     (fun (generic : Types.generic) -> generic.generic = impl_parameter)
+                     impl.impl_generics
+                   && (not
+                         (List.exists
+                            (mentions_argument impl_parameter)
+                            impl.implements.trait_arguments))
+                   && Option.is_none
+                        (find_value_maker walk.lookups impl.impl_generics impl_parameter) -> (
+                match classify interface ~parameter:impl_parameter ~visiting:[] impl.for_type with
+                | Within ->
+                    Some
+                      (List.map strengthen
+                         (list_alternatives interface signature base_parameter arguments))
+                | Whole -> Some (list_alternatives interface signature base_parameter arguments)
+                | Absent | Consumed | Out_of_reach _ -> None)
+            | Some _ | None -> None)
+        | None -> None)
+    | Bound -> None
+
+let list_function_argument_alternatives walk (signature : Types.signature) call_substitution
+    arguments ty =
   List.map
     (fun (input : Types.ty) ->
       match input with
@@ -537,10 +674,16 @@ let list_function_argument_alternatives walk (signature : Types.signature) argum
                signature.generics
              && Option.is_none (find_incomparable walk.lookups signature parameter) ->
           Some (list_alternatives walk.lookups.interface signature parameter arguments)
+      | Projection { base; trait = projected_trait; name = associated_name } -> (
+          match Types.strip_view base with
+          | Parameter base_parameter ->
+              find_projection_alternatives walk signature call_substitution arguments
+                ~base_parameter ~projected_trait ~associated_name
+          | _ -> None)
       | _ -> None)
     (find_function_inputs ty)
 
-let record_function_arguments walk signature arguments (call : Tree.call) =
+let record_function_arguments walk signature call_substitution arguments (call : Tree.call) =
   let declared = list_declared_types signature in
   List.iteri
     (fun position (argument : Tree.argument) ->
@@ -555,7 +698,7 @@ let record_function_arguments walk signature arguments (call : Tree.call) =
                     (Option.value ~default:[] (Lambda_table.find_opt walk.lambda_alternatives key)
                     @ alternatives))
                 alternatives)
-            (list_function_argument_alternatives walk signature arguments ty)
+            (list_function_argument_alternatives walk signature call_substitution arguments ty)
       | Some (Function_reference { path; origin }), Some ty ->
           record walk ~origin ~target:path ~passage:(Function_value path)
             (make_graphs
@@ -564,22 +707,28 @@ let record_function_arguments walk signature arguments (call : Tree.call) =
                     Option.map (fun alternatives -> (input, alternatives)) alternatives)
                   (List.mapi
                      (fun input alternatives -> (input, alternatives))
-                     (list_function_argument_alternatives walk signature arguments ty))))
+                     (list_function_argument_alternatives walk signature call_substitution arguments
+                        ty))))
       | _ -> ())
     call.arguments
 
 let record_call walk ~origin (callee : Tree.callee) arguments (call : Tree.call option) =
-  let resolution = Call_edges.resolve_callee walk.lookups.interface walk.instance callee.target in
+  let interface = walk.lookups.interface in
+  let resolution = Call_edges.resolve_callee interface walk.instance callee.target in
   Option.iter
     (fun target ->
       record walk ~origin ~target ~passage:Direct_call
         [ List.concat (List.mapi (fun position bounds -> make_arcs bounds position) arguments) ])
     resolution.target;
   let dictionaries = Lazy.force resolution.dictionaries in
-  match Option.bind resolution.callee (Interface.Impls.read_signature walk.lookups.interface) with
+  let signature_callee = find_signature_callee interface walk.instance callee.target resolution in
+  match Option.bind signature_callee (Interface.Impls.read_signature interface) with
   | Some signature ->
+      let call_substitution =
+        make_call_substitution interface walk.instance signature callee.target
+      in
       List.iter (record_dictionary walk ~origin signature arguments) dictionaries;
-      Option.iter (record_function_arguments walk signature arguments) call
+      Option.iter (record_function_arguments walk signature call_substitution arguments) call
   | None ->
       List.iter
         (fun dictionary ->
