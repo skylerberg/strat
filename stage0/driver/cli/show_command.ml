@@ -9,7 +9,9 @@ type shown_definition = {
 let list_top_level (names : Resolve.Names.lookups) declarations =
   List.filter
     (fun (declaration : Resolve.Names.declaration) ->
-      declaration.key.ordinal = 0 && names.find_container declaration.key = None)
+      declaration.key.ordinal = 0
+      && (not (Path.is_derived_impl declaration.key.path))
+      && names.find_container declaration.key = None)
     declarations
 
 let list_type_parts declarations (type_ : Path.t) =
@@ -18,7 +20,9 @@ let list_type_parts declarations (type_ : Path.t) =
     | Method { owner; _ } | Member_constant { owner; _ } -> Path.equal owner type_
     | _ -> false
   and is_impl (declaration : Resolve.Names.declaration) =
-    match declaration.key.path with Impl { for_type; _ } -> Path.equal for_type type_ | _ -> false
+    match declaration.key.path with
+    | Impl { for_type; is_derived = false; _ } -> Path.equal for_type type_
+    | _ -> false
   in
   List.filter is_member declarations
   @ Path_argument.list_array_methods_of_list declarations type_
@@ -80,14 +84,14 @@ let find snapshot database names packages ~body text =
 let describe_impl (definition : shown_definition) =
   let member = Path.show_name definition.declaration.key.path in
   match definition.impl with
-  | Some (Impl { trait; for_type; _ }) ->
+  | Some (Impl { trait; for_type; is_derived = true; _ }) ->
+      Some
+        (Printf.sprintf "`%s` has `%s` because it derives `%s`." (Path.show_name for_type) member
+           (Path.show_name trait.path))
+  | Some (Impl { trait; for_type; is_derived = false; _ }) ->
       Some
         (Printf.sprintf "`%s` has `%s` from its impl of `%s`." (Path.show_name for_type) member
            (Path.show_name trait.path))
-  | Some (Derived { type_; trait }) ->
-      Some
-        (Printf.sprintf "`%s` has `%s` because it derives `%s`." (Path.show_name type_) member
-           (Path.show_name trait))
   | Some _ | None -> None
 
 let run ~paths ~body =

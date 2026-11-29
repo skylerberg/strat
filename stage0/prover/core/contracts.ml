@@ -7,11 +7,7 @@ let read_source_at_key (lookups : Lookups.t) key =
 let find_source (lookups : Lookups.t) (path : Path.t) =
   Option.map
     (fun ((origin : Interface.form_origin), substitution) ->
-      let source =
-        match origin with
-        | Written key | Inherited key -> make_source key
-        | Derived type_key -> { key = type_key; definition = path }
-      in
+      let source = match origin with Written key | Inherited key -> make_source key in
       (source, substitution, origin))
     (lookups.mir.find_form_origin path)
 
@@ -302,7 +298,7 @@ let find_method_contract (environment : State.environment) (trait : Types.trait_
   | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } -> (
       let path = Path.Method { owner = impl; name; receiver } in
       match Lazy.force (find_callee environment path).known_clauses with
-      | Some ((Written _ | Derived _), _) -> find_function_contract environment path
+      | Some (Written _, _) -> find_function_contract environment path
       | Some (Inherited _, _) | None -> find_declared_contract path)
   | Bound -> find_declared_contract declaration
 

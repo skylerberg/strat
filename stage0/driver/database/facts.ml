@@ -74,10 +74,6 @@ let checked_interface = require_checked_signature interface ~targets:[ Checked_i
 let checked_elaborated =
   require_checked_signature elaborated.whole ~targets:[ Checked_interface; Elaboration ]
 
-let derived_interface : Types.impl_interface Tracker.fact =
-  make_marshaled ~stage:Derive_interface ~table:"derived_interface" ~id_column:"path"
-    Derived_interface
-
 let type_facts : Interface.Environment.type_facts Tracker.fact =
   Tracker.make_fact ~stage:Compute_type_facts ~table:"type_facts" ~id_column:"path" ~fixed:[]
     ~groups:
@@ -182,12 +178,6 @@ let ownership : (Core.id list * Core.id list) list Tracker.fact =
     ~groups:[ (Ownership, [ "must_be_disjoint" ]) ]
     ~encode:(fun pairs -> [ Tracker.marshal pairs ])
     ~decode:(fun cells -> Tracker.unmarshal cells.(0))
-
-let generated_mir : (Mir.body_part * Mir.contract_part) Tracker.fact =
-  Tracker.make_fact ~stage:Generate_mir ~table:"generated_mir" ~id_column:"path" ~fixed:[]
-    ~groups:[ (Generated_mir, [ "body"; "contract" ]) ]
-    ~encode:(fun (body, contract) -> [ Tracker.marshal body; Tracker.marshal contract ])
-    ~decode:(fun cells -> (Tracker.unmarshal cells.(0), Tracker.unmarshal cells.(1)))
 
 type call_node = { callees : Path.t list; size_changes : Mir.Size_change.summary }
 

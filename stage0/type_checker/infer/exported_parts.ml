@@ -15,7 +15,7 @@ let rec is_visible_to_other_packages (lookups : Lookups.t) (path : Path.t) =
       is_visible_to_other_packages lookups owner && is_declared_public lookups path
   | Default { owner; _ } -> is_visible_to_other_packages lookups owner
   | Impl _ -> is_declared_public lookups path
-  | Derived _ | Test _ | Law_proof _ -> true
+  | Test _ | Law_proof _ -> true
   | Unresolved _ -> false
 
 let is_called_from_other_packages (state : State.state) =
@@ -52,8 +52,9 @@ let check_clauses (state : State.state) (name : Syntax.name) clauses =
   end
 
 let check (state : State.state) =
-  match state.definition.kind with
-  | Syntax.Function { signature; _ } | Method_declaration signature ->
-      check_clauses state (Resolve.Names.extract_signature_name signature) signature.clauses
-  | Theorem { name; clauses; _ } -> check_clauses state name clauses
-  | _ -> ()
+  if not (Path.is_derived_method state.key.path) then
+    match state.definition.kind with
+    | Syntax.Function { signature; _ } | Method_declaration signature ->
+        check_clauses state (Resolve.Names.extract_signature_name signature) signature.clauses
+    | Theorem { name; clauses; _ } -> check_clauses state name clauses
+    | _ -> ()

@@ -1,5 +1,5 @@
 type id = int
-type desugaring = Source.desugaring = Rewrite | For_loop | Quantifier | Try | Derived
+type desugaring = Source.desugaring = Rewrite | For_loop | Quantifier | Try
 
 type origin = Source.origin =
   | Written of Source.node_id

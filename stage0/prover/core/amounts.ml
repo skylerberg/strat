@@ -542,7 +542,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                 in
                 match (stated_bound, impl) with
                 | Some bound, _ -> Some bound
-                | None, Derived _
+                | None, Impl { is_derived = true; _ }
                   when signature.receiver = None && signature.parameters = []
                        && not has_own_generics ->
                     find_body_cost frame metric path ~substitution ~self_type

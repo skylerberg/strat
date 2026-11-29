@@ -20,11 +20,11 @@ let write_hidden path (visibility : Language.Visibility.t) =
 let rec show_callee (path : Path.t) =
   match path with
   | Top { name; _ } -> name
-  | Method { owner = Impl { for_type; _ } | Derived { type_ = for_type; _ }; name; _ }
+  | Method { owner = Impl { for_type; _ }; name; _ }
   | Method { owner = for_type; name; _ }
   | Member_constant { owner = for_type; name } ->
       show_callee for_type ^ "." ^ name
-  | Default _ | Impl _ | Derived _ | Test _ | Law_proof _ | Unresolved _ -> Path.show path
+  | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _ -> Path.show path
 
 let name_call callee =
   match callee with
@@ -40,7 +40,6 @@ let describe_call ?callee (origin : Source.origin) =
         match desugaring with
         | For_loop -> [ Description.Text "this `for` loop" ]
         | Quantifier -> [ Text "this quantifier" ]
-        | Derived -> [ Text "the derived `"; quote origin; Text "`" ]
         | Rewrite | Try -> [ Text "`"; quote origin; Text "`" ]
       in
       (Description.Text ("the " ^ call ^ " that ") :: maker) @ [ Text " makes" ]

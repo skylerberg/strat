@@ -77,7 +77,7 @@ type head = {
 
 let rec find_head resolved (value : Syntax.expression) =
   match value.kind with
-  | Name name | Member (_, name) ->
+  | Name name | Member (_, name) | Resolved { name; _ } ->
       Option.map (fun target -> { name; target; type_arguments = None }) resolved.names.(name.id)
   | Parenthesized inner -> find_head resolved inner
   | Bracket (base, items) when resolved.brackets.(value.id) = Some Type_arguments ->

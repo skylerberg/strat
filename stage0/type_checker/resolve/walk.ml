@@ -252,21 +252,26 @@ let resolve_written_path state (first : Syntax.name) (rest : Syntax.name list) (
     ~may_start_with_value:false
 
 let resolve_type_name state scope ?(variants = false) (path : Syntax.path) =
-  match path.modules with
-  | first :: rest -> resolve_written_path state first rest path.last
-  | [] -> (
-      let text = path.last.text in
-      match String_map.find_opt text scope.types with
-      | Some parameter -> set_target state path.last parameter
-      | None -> (
-          match Names.Scope.find_bare_type state.lookups ~from:state.key.module_ text with
-          | Some (item, found) -> set_target state path.last (Definition (item.kind, found))
+  match path.resolved with
+  | Some target ->
+      let kind = Option.value ~default:Names.Type (Names.find_kind state.lookups target) in
+      set_target state path.last (Definition (kind, target))
+  | None -> (
+      match path.modules with
+      | first :: rest -> resolve_written_path state first rest path.last
+      | [] -> (
+          let text = path.last.text in
+          match String_map.find_opt text scope.types with
+          | Some parameter -> set_target state path.last parameter
           | None -> (
-              match if variants then Prelude.find_variant text else None with
-              | Some (type_, variant) -> set_target state path.last (Variant (type_, variant))
-              | None when variants && list_types_with_variant state text <> [] ->
-                  report_bare_variant state path.last (list_types_with_variant state text)
-              | None -> report_unknown state path.last ~expected:Type_here)))
+              match Names.Scope.find_bare_type state.lookups ~from:state.key.module_ text with
+              | Some (item, found) -> set_target state path.last (Definition (item.kind, found))
+              | None -> (
+                  match if variants then Prelude.find_variant text else None with
+                  | Some (type_, variant) -> set_target state path.last (Variant (type_, variant))
+                  | None when variants && list_types_with_variant state text <> [] ->
+                      report_bare_variant state path.last (list_types_with_variant state text)
+                  | None -> report_unknown state path.last ~expected:Type_here))))
 
 let find_target state (name : Syntax.name) = (lookup_current_names state).names.(name.id)
 
@@ -327,7 +332,7 @@ and resolve_associated_base state scope (base : Syntax.name) (member : Syntax.na
 
 and resolve_capability_reference state scope (reference : Syntax.capability_reference) =
   match reference.kind with
-  | Capability_path { path = { modules = []; last }; arguments = []; _ }
+  | Capability_path { path = { modules = []; last; resolved = None }; arguments = []; _ }
     when String_map.mem last.text scope.capability_parameters
          && not (String_map.mem last.text scope.types) ->
       set_target state last
@@ -446,7 +451,8 @@ and resolve_local_value state scope (name : Syntax.name) =
 
 and resolve_name_expression state scope (name : Syntax.name) =
   match name.case with
-  | Upper -> resolve_type_name state scope ~variants:true { modules = []; last = name }
+  | Upper ->
+      resolve_type_name state scope ~variants:true { modules = []; last = name; resolved = None }
   | Lower -> resolve_local_value state scope name
 
 and classify_path_head state scope text =
@@ -505,7 +511,7 @@ and resolve_expression_path state (first : Syntax.name) (members : Syntax.name l
 
 and find_name_target state (value : Syntax.expression) =
   match value.kind with
-  | Name name | Member (_, name) -> find_target state name
+  | Name name | Member (_, name) | Resolved { name; _ } -> find_target state name
   | Parenthesized inner -> find_name_target state inner
   | _ -> None
 
@@ -579,6 +585,15 @@ and resolve_expression state scope (value : Syntax.expression) =
       ()
   | String literal -> resolve_string_literal state scope literal
   | Name name -> resolve_name_expression state scope name
+  | Resolved { name; path; variant = None } ->
+      let kind = Option.value ~default:Names.Type (Names.find_kind state.lookups path) in
+      set_target state name (Definition (kind, path))
+  | Resolved { name; path; variant = Some variant } ->
+      set_target state name (Variant (path, variant))
+  | Method_cost_of { self_type; _ } -> resolve_type_expression state scope self_type
+  | Holds_invariant { value; self_type; _ } ->
+      resolve_expression state scope value;
+      resolve_type_expression state scope self_type
   | Member _ -> resolve_member_chain state scope value
   | Bracket (base, items) -> resolve_bracket state scope value base items
   | Call (callee, arguments) ->
@@ -774,9 +789,10 @@ and resolve_literal_pattern state scope = function
   | Literal_integer _ | Literal_true | Literal_false -> ()
 
 and resolve_qualified_constant state scope = function
-  | Module_constant { modules = []; last } ->
+  | Module_constant { modules = []; last; _ } ->
       report_unknown state last ~expected:Constant_in_module_here
-  | Module_constant { modules = first :: rest; last } -> resolve_written_path state first rest last
+  | Module_constant { modules = first :: rest; last; _ } ->
+      resolve_written_path state first rest last
   | Type_constant (path, _) -> resolve_type_name state scope path
 
 and resolve_range_end state scope (end_ : Syntax.range_end) =
@@ -1175,7 +1191,7 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
               | Associated_capability _ | Trait_member_error -> ())
           members
       end
-  | Impl { trait_; type_; uses; members } ->
+  | Impl { trait_; type_; uses; members; _ } ->
       if not header_broken then begin
         resolve_type_name state scope type_.path;
         let scope = resolve_generics state scope ~owner:path type_.generics in

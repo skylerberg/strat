@@ -33,9 +33,7 @@ type written = {
 }
 
 val written_origin : int
-val derived_impl_origin : int
 val inherited_method_origin : int
-val derived_method_origin : int
 
 val encode_synthesized :
   origin:int ->

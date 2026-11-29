@@ -40,9 +40,6 @@ val check_body :
   Resolve.Names.key ->
   (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
 
-val derive_form : Lookups.t -> Path.t -> Core.t option
-val is_derived_method : Path.t -> bool
-
 module For_testing : sig
   val is_written_expression : Syntax.expression -> Core.kind -> bool
 end

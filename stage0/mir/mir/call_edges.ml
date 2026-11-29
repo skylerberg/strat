@@ -328,7 +328,7 @@ let resolve_node (lookups : lookups) (declaration : Path.t) instance =
     in
     match lookups.mir.find_form_origin method_ with
     | Some (Inherited key, _) when Path.equal key.path declaration -> Some method_
-    | Some ((Inherited _ | Written _ | Derived _), _) | None -> None
+    | Some ((Inherited _ | Written _), _) | None -> None
   in
   match declaration with
   | Method { owner; name; receiver } ->
@@ -411,8 +411,8 @@ let find_assumed_laws (interface : Interface.Lookups.t) ~is_assumed_by_the_calle
       { impl; trait = satisfied; type_ = of_type; origin = None; is_assumed_by_the_callee })
     (match evidence with
     | Bound -> None
-    | Impl { impl = Derived _ as derived; _ }
-    | Derived_for_view { viewed = Derived _ as derived; _ } ->
+    | Impl { impl = Path.Impl { is_derived = true; _ } as derived; _ }
+    | Derived_for_view { viewed = Path.Impl { is_derived = true; _ } as derived; _ } ->
         Some (derived, true)
     | Impl { impl; _ } | Derived_for_view { viewed = impl; _ } ->
         if states_laws interface satisfied.trait then
@@ -925,7 +925,7 @@ let find_proven_law_formulas (lookups : lookups) path =
 
 let list_law_dependencies (lookups : lookups) (path : Path.t) =
   match (path, find_proven_law_formulas lookups path) with
-  | Derived _, _ | _, None -> []
+  | Path.Impl { is_derived = true; _ }, _ | _, None -> []
   | _, Some (substitution, formulas) ->
       List.concat_map (list_formula_dependencies lookups substitution) formulas
 
@@ -969,7 +969,7 @@ let list_laws_assumed_by_proof (lookups : lookups) path =
 
 let list_assumed_laws (lookups : lookups) path =
   match path with
-  | Path.Derived _ -> list_laws_of_fields lookups.interface path
+  | Path.Impl { is_derived = true; _ } -> list_laws_of_fields lookups.interface path
   | _ -> list_laws_assumed_by_proof lookups path
 
 let list_own_law_proofs (lookups : lookups) path =

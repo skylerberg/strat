@@ -2,7 +2,7 @@ let is_in_recursion_group (environment : State.environment) node =
   let is_inherited_from declaration member =
     match environment.lookups.mir.find_form_origin member with
     | Some (Inherited key, _) -> Path.equal key.path declaration
-    | Some ((Written _ | Derived _), _) | None -> false
+    | Some (Written _, _) | None -> false
   in
   List.exists (Path.equal node) (environment.lookups.list_recursion_group environment.node)
   ||
@@ -94,8 +94,7 @@ let list_inductive_heads (lookups : Lookups.t) node =
           | Some impl when Mir.Size_change.holds_itself lookups.interface impl.for_type -> (
               match Types.strip_view impl.for_type with Named { path; _ } -> Some path | _ -> None)
           | Some _ | None -> None)
-      | Top _ | Method _ | Member_constant _ | Default _ | Derived _ | Test _ | Law_proof _
-      | Unresolved _ ->
+      | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ ->
           None)
     (lookups.list_proof_group node)
 

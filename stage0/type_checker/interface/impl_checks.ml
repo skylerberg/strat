@@ -197,7 +197,10 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
                       (Impls.find_evidence lookups ~list_bounds:list_impl_bounds impl.for_type
                          declared))
               with
-              | Some (_, Evidence (Types.Impl { impl = Path.Impl { module_; _ }; _ }))
+              | Some
+                  ( _,
+                    Evidence (Types.Impl { impl = Path.Impl { module_; is_derived = false; _ }; _ })
+                  )
                 when module_.package = state.key.module_.package ->
                   ()
               | Some (declared, (Evidence _ | Built_in | Accepted _)) ->

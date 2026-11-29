@@ -92,7 +92,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       | Some self -> self
       | None -> State.make_error_type state (Self_outside_method { at = Written value.id }))
   | Self_type_value -> State.make_error_type state (Self_type_as_value { at = Written value.id })
-  | Name name -> (
+  | Name name | Resolved { name; _ } -> (
       match State.find_head state value with
       | Some resolution -> Name_lookup.check_name state env value resolution
       | None -> State.raise_bug "the name `%s` is not resolved" name.text)
@@ -206,6 +206,23 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
         implementations;
       Statements.check_block_value state env ?expected body
   | Block body -> Values.check_block state env ?expected body
+  | Method_cost_of { metric; trait; method_; receiver; self_type } ->
+      let self_type = Interface.Elaborator.elaborate_type (State.read_context state) self_type in
+      State.elaborate state value.id
+        (Specification_call
+           (Method_cost
+              {
+                metric;
+                trait = { trait; trait_arguments = []; associated = [] };
+                name = method_;
+                receiver;
+                self_type;
+              }));
+      Types.Integer
+  | Holds_invariant { value = tested; self_type; _ } ->
+      let self_type = Interface.Elaborator.elaborate_type (State.read_context state) self_type in
+      check state env tested self_type;
+      Types.bool
   | Expression_error -> Types.Error Catalog.reported_elsewhere
 
 and check_member_value state env ?expected (value : Syntax.expression) (base : Syntax.expression)

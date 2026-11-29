@@ -661,7 +661,7 @@ let check (state : State.state) (elaborated : Interface.Environment.elaborated_i
            path;
            implementation =
              (match path with
-             | Method { owner = (Impl _ | Derived _) as owner; _ } ->
+             | Method { owner = Impl _ as owner; _ } ->
                  Interface.Impls.find_implementation state.lookups.interface owner
              | _ -> None);
          })

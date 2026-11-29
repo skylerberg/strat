@@ -7,13 +7,14 @@ let make_key path : Resolve.Names.key =
 let make_main_key name = make_key (make_main_path name)
 let make_method owner name receiver : Path.t = Method { owner; name; receiver }
 
-let make_impl_method ?(module_ = "app.main") ~trait ~for_type name receiver =
+let make_impl_method ?(module_ = "app.main") ?(is_derived = false) ~trait ~for_type name receiver =
   make_method
     (Impl
        {
          module_ = Support.parse_module module_;
          trait = { path = trait; arguments = []; associated = [] };
          for_type;
+         is_derived;
        })
     name receiver
 
@@ -33,7 +34,6 @@ type part =
   | Contract of Resolve.Names.key
   | Checked_body of Resolve.Names.key
   | Body_mir of Resolve.Names.key
-  | Generated_mir of Path.t
   | Call_edges of Path.t
   | Recursion_group of Path.t
   | Abort_sites of Path.t
@@ -75,7 +75,6 @@ let locate (part : part) : Database.For_testing.computed =
   | Contract key -> of_key Check_contract key
   | Checked_body key -> of_key Check_body key
   | Body_mir key -> of_key Check_body key
-  | Generated_mir path -> of_path Generate_mir path
   | Call_edges path -> of_path List_calls path
   | Recursion_group path -> of_path Group_recursion path
   | Abort_sites path -> of_path Find_aborts path
@@ -110,7 +109,6 @@ let list_targets : read -> (Database.Kind.target * int * string) list = function
       | Contract _ -> of_facts [ Contract ]
       | Checked_body _ -> of_facts [ Body_form; Ownership_modes ]
       | Body_mir _ -> of_facts [ Body_mir ]
-      | Generated_mir _ -> of_facts [ Generated_mir ]
       | Call_edges _ -> of_facts [ Callees ]
       | Recursion_group _ -> of_facts [ Recursion_group ]
       | Abort_sites _ -> of_facts [ May_abort ]
@@ -132,7 +130,6 @@ let rec locate_module : Path.t -> Path.module_ = function
   | Top { module_; _ } | Impl { module_; _ } | Test { module_; _ } | Law_proof { module_; _ } ->
       module_
   | Method { owner; _ } | Member_constant { owner; _ } | Default { owner; _ } -> locate_module owner
-  | Derived { type_; _ } -> locate_module type_
   | Unresolved { file; _ } -> file.module_
 
 let list_units_of definitions : Database.For_testing.computed list =
@@ -409,7 +406,8 @@ let version_with_a_written_default =
 let default_trait = Support.make_top_path "standard.core" "Default"
 
 let derived_version_default =
-  make_method (Derived { type_ = make_main_path "Version"; trait = default_trait }) "default" Static
+  make_impl_method ~is_derived:true ~trait:default_trait ~for_type:(make_main_path "Version")
+    "default" Static
 
 let expect_recursion_group text ~of_:name ~expected =
   let database = build [ ("app.main", text) ] in
@@ -991,11 +989,11 @@ let () =
       expect_proof_group "fn clamp(n: UInt64) -> UInt64\n  ensures clamp(n) <= 3\n{\n  n\n}\n"
         ~of_:"clamp"
         ~expected:[ make_main_path "clamp" ]);
-  Harness.test "a derived method's call edges read its generated MIR" (fun () ->
+  Harness.test "a derived method's call edges read its body MIR" (fun () ->
       expect_reads
         (build [ ("app.main", version_deriving_over_a_key) ])
         (Call_edges derived_version_default)
-        ~includes:[ Stored (Generated_mir derived_version_default) ]
+        ~includes:[ Stored (Body_mir (make_key derived_version_default)) ]
         ~excludes:[]);
   Harness.test "a function that passes a derived impl where a bound needs one has a proof"
     (fun () ->
@@ -1003,10 +1001,11 @@ let () =
       let file = Support.parse_file "app.main" in
       List.iter
         (fun (declaration : Resolve.Names.declaration) ->
-          match Database.For_testing.find_proof (Support.prove database file) declaration.key with
-          | Some (Value _) -> ()
-          | Some (Failed | Blocked) | None ->
-              Harness.fail "%s has no proof" (Path.show declaration.key.path))
+          if not (Path.is_derived_impl declaration.key.path) then
+            match Database.For_testing.find_proof (Support.prove database file) declaration.key with
+            | Some (Value _) -> ()
+            | Some (Failed | Blocked) | None ->
+                Harness.fail "%s has no proof" (Path.show declaration.key.path))
         ((Database.make_name_lookups database).list_declarations_in file));
   Harness.test "a definition may abort where it or a callee allocates" (fun () ->
       let source =
@@ -1728,8 +1727,7 @@ let () =
       expect_included recomputed ~parts:[ Checked_body (make_main_key "calls_second") ];
       expect_untouched recomputed
         ~is_excluded:(is_part_of [ make_main_path "uses_first"; make_main_path "uses_second" ]));
-  Harness.test
-    "reformatting an invariant recomputes the derived Deserialize and none of its readers"
+  Harness.test "reformatting an invariant does not recompute the derived Deserialize or its readers"
     (fun () ->
       let make_signup invariant =
         [
@@ -1742,14 +1740,6 @@ let () =
         (list_propagated ~before:(make_signup "age >= 13") ~after:(make_signup "age  >=\t13"))
         ~exactly:
           [
-            Generated_mir
-              (make_method
-                 (Derived
-                    {
-                      type_ = make_main_path "Signup";
-                      trait = Support.make_top_path "standard.serialization" "Deserialize";
-                    })
-                 "deserialize" Static);
             Import_check (Support.parse_file "app.main");
             Declared (Support.parse_module "app.main");
             Parsed (Support.parse_file "app.main");

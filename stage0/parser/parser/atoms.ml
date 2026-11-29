@@ -62,7 +62,7 @@ let parse_module_prefix cursor =
 
 let parse_upper_path cursor expected : Syntax.path =
   let modules = parse_module_prefix cursor in
-  { modules; last = parse_upper_name cursor expected }
+  { modules; last = parse_upper_name cursor expected; resolved = None }
 
 let make_text cursor (text : Token.text) : Syntax.text =
   {
@@ -84,6 +84,7 @@ let make_string_literal cursor ~start ~modules (literal : Token.string_literal) 
               case = Upper;
               id = Cursor.allocate_id cursor (Cursor.make_definition_span cursor span);
             };
+          resolved = None;
         })
       literal.tag
   in

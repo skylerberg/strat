@@ -99,7 +99,11 @@ let walk_expression_children visit (value : Syntax.expression) =
   | Integer _ | Float _ | True | False | Todo | Unreachable | Break | Continue | Self_value
   | Self_type_value | Expression_error ->
       ()
-  | Name name -> visit.name name
+  | Name name | Resolved { name; _ } -> visit.name name
+  | Method_cost_of { self_type; _ } -> walk_type_expression visit self_type
+  | Holds_invariant { value; self_type; _ } ->
+      visit.expression value;
+      walk_type_expression visit self_type
   | String literal -> walk_string_literal visit literal
   | Member (base, name) ->
       visit.expression base;
@@ -338,7 +342,7 @@ let walk_definition_children visit (definition : Syntax.definition) =
               walk_block visit law.body
           | Trait_member_error -> ())
         members
-  | Impl { trait_; type_; uses; members } ->
+  | Impl { trait_; type_; uses; members; _ } ->
       walk_path_type visit trait_;
       walk_type_head visit type_;
       List.iter (walk_capability_reference visit) uses;

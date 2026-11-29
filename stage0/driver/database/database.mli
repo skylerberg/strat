@@ -120,7 +120,6 @@ module For_testing : sig
   val fragment_checkers : checker list
   val make_unchecked_interface_lookups : t -> Interface.Lookups.t
   val make_mir_lookups : t -> Mir.lookups
-  val read_derived_form : t -> Path.t -> Core.t option
   val read_core : t -> Path.t -> (Core.t * Types.substitution) option
   val read_ownership : t -> Resolve.Names.key -> (Core.id list * Core.id list) list outcome
   val list_unread : t -> string list

@@ -12,7 +12,6 @@ type lookups = {
   find_form_origin : Path.t -> (Interface.form_origin * Types.substitution) option;
   read_body_part : Path.key -> body_part;
   read_contract_part : Path.key -> contract_part;
-  read_generated_parts : Path.t -> body_part * contract_part;
 }
 
 type 'form sourced = { source : Path.key; form : 'form }

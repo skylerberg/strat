@@ -76,10 +76,7 @@ let find_trait_interface lookups (path : Path.t) =
   match find_interface lookups path with Some (Trait_interface trait) -> Some trait | _ -> None
 
 let find_impl_interface (lookups : Lookups.t) (path : Path.t) =
-  match path with
-  | Derived { type_; trait } -> lookups.find_derived_interface ~type_ ~trait
-  | _ -> (
-      match find_interface lookups path with Some (Impl_interface impl) -> Some impl | _ -> None)
+  match find_interface lookups path with Some (Impl_interface impl) -> Some impl | _ -> None
 
 let read_type_interface lookups path =
   match find_type_interface lookups path with

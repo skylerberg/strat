@@ -62,23 +62,30 @@ let builtin_entries =
       Intrinsic.operations
 
 let find_head_type (lookups : Names.lookups) ~(from : Path.module_) ~imports (path : Syntax.path) =
-  match path.modules with
-  | [] -> Names.Scope.find_bare_type lookups ~from path.last.text
-  | first :: rest -> (
-      match
-        Names.Scope.lookup_module lookups
-          ~visible_packages:(Names.list_visible_packages lookups from.package)
-          ~from ~imports first.text
-          (List.map (fun (name : Syntax.name) -> name.text) rest)
-      with
-      | Found_module { module_; _ } -> (
+  match path.resolved with
+  | Some target ->
+      let kind = Option.value ~default:Names.Type (Names.find_kind lookups target) in
+      Some
+        ( ({ name = path.last.text; kind; visibility = Public; generic = false } : Names.entry),
+          target )
+  | None -> (
+      match path.modules with
+      | [] -> Names.Scope.find_bare_type lookups ~from path.last.text
+      | first :: rest -> (
           match
-            Names.Scope.lookup_in lookups ~from module_ path.last.text
-              ~is_kind:Names.Scope.is_type_kind
+            Names.Scope.lookup_module lookups
+              ~visible_packages:(Names.list_visible_packages lookups from.package)
+              ~from ~imports first.text
+              (List.map (fun (name : Syntax.name) -> name.text) rest)
           with
-          | Visible (item, path) -> Some (item, path)
-          | Hidden _ | Absent -> None)
-      | Restricted_module | Ambiguous_module _ | No_module | No_package -> None)
+          | Found_module { module_; _ } -> (
+              match
+                Names.Scope.lookup_in lookups ~from module_ path.last.text
+                  ~is_kind:Names.Scope.is_type_kind
+              with
+              | Visible (item, path) -> Some (item, path)
+              | Hidden _ | Absent -> None)
+          | Restricted_module | Ambiguous_module _ | No_module | No_package -> None))
 
 let make_unresolved_path (file : Path.file) names : Path.t = Unresolved { file; names }
 
@@ -131,7 +138,7 @@ let rec resolve_reference (lookups : Names.lookups) ~file ~imports ~spell ~param
 and resolve_argument (lookups : Names.lookups) ~file ~imports ~spell ~parameters ~self
     (type_ : Syntax.type_expression) : Path.argument =
   match type_.kind with
-  | Path_type { path = { modules = []; last }; arguments = []; _ }
+  | Path_type { path = { modules = []; last; resolved = None }; arguments = []; _ }
     when List.mem last.text parameters ->
       Parameter last.text
   | Path_type written ->
@@ -186,6 +193,17 @@ type written = {
   container : int option;
   item : Syntax.definition Syntax.item;
 }
+
+let is_head_kind (lookups : Names.lookups) (path : Path.t) ~(kinds : Names.named list) =
+  match Names.find_kind lookups path with
+  | Some kind when List.mem kind kinds -> (
+      match Well_known.find_builtin_type path with Some (Never | Integer) -> false | _ -> true)
+  | _ -> false
+
+let resolve_head (lookups : Names.lookups) ~from ~imports (path : Syntax.path) ~kinds =
+  match find_head_type lookups ~from ~imports path with
+  | Some (_, path) when is_head_kind lookups path ~kinds -> Some path
+  | _ -> None
 
 let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports ~text
     (top_levels : Syntax.top_level list) =
@@ -242,12 +260,12 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
         declare
           (Member_constant { owner = resolve_owner head; name = name.text })
           Member_constant false
-    | Impl { trait_; type_; _ } ->
+    | Impl { is_derived; trait_; type_; _ } ->
         let trait, for_type = resolve_local_header item trait_ type_ in
         make_written index
           ~visibility:(derive_header_visibility lookups trait for_type)
           item
-          (Impl { module_; trait; for_type })
+          (Impl { module_; trait; for_type; is_derived })
           Impl (type_.generics <> [])
     | Test { name; _ } ->
         let text =
@@ -274,6 +292,19 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
               (Names.Scope.make_top_path module_ entry.name)
               (Names.convert_named entry.kind) entry.generic)
   in
+  let expanded_top_levels =
+    List.concat_map
+      (fun (top_level : Syntax.top_level) ->
+        match top_level.definition.value.kind with
+        | Type_definition { name; _ } ->
+            let type_path = Names.Scope.make_top_path module_ name.text in
+            let resolve_trait path =
+              resolve_head lookups ~from:module_ ~imports path ~kinds:[ Trait ]
+            in
+            top_level :: Derive.expand ~resolve_trait ~type_path ~text top_level.definition
+        | _ -> [ top_level ])
+      top_levels
+  in
   let _, declared =
     List.fold_left
       (fun (index, declared) (top_level : Syntax.top_level) ->
@@ -296,7 +327,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
           | None -> []
         in
         (index + 1 + List.length top_level.methods, List.rev_append methods (container :: declared)))
-      (0, []) top_levels
+      (0, []) expanded_top_levels
   in
   List.filter_map Fun.id (List.rev declared)
 
@@ -321,17 +352,6 @@ let number_written (written : written list) =
       })
     written
 
-let is_head_kind (lookups : Names.lookups) (path : Path.t) ~(kinds : Names.named list) =
-  match Names.find_kind lookups path with
-  | Some kind when List.mem kind kinds -> (
-      match Well_known.find_builtin_type path with Some (Never | Integer) -> false | _ -> true)
-  | _ -> false
-
-let resolve_head (lookups : Names.lookups) ~from ~imports (path : Syntax.path) ~kinds =
-  match find_head_type lookups ~from ~imports path with
-  | Some (_, path) when is_head_kind lookups path ~kinds -> Some path
-  | _ -> None
-
 let find_impl_heads (lookups : Names.lookups) (impl : Path.t) =
   match impl with
   | Impl { trait = { path = trait; _ }; for_type; _ }
@@ -340,30 +360,12 @@ let find_impl_heads (lookups : Names.lookups) (impl : Path.t) =
       Some (trait, for_type)
   | _ -> None
 
-let list_impl_entries (lookups : Names.lookups) ~imports (declaration : Names.declaration)
-    (definition : Syntax.definition) =
-  match (declaration.key.path, definition.kind) with
-  | Impl _, _ ->
+let list_impl_entries (lookups : Names.lookups) (declaration : Names.declaration) =
+  match declaration.key.path with
+  | Impl _ ->
       List.map
         (fun heads -> (heads, declaration.key.path))
         (Option.to_list (find_impl_heads lookups declaration.key.path))
-  | _, Type_definition { clauses; _ } ->
-      let resolve_local_head = resolve_head lookups ~from:declaration.key.module_ ~imports in
-      List.concat_map
-        (fun (clause : Syntax.type_clause) ->
-          match clause.kind with
-          | Derives traits ->
-              List.filter_map
-                (fun (trait : Syntax.path_type) ->
-                  match resolve_local_head trait.path ~kinds:[ Trait ] with
-                  | Some trait when Names.is_derivable trait ->
-                      Some
-                        ( (trait, declaration.key.path),
-                          (Derived { type_ = declaration.key.path; trait } : Path.t) )
-                  | _ -> None)
-                traits
-          | Type_invariant _ | Potential _ -> [])
-        clauses
   | _ -> []
 
 let find_law_proof_entry (lookups : Names.lookups) (declaration : Names.declaration) =
@@ -449,9 +451,7 @@ let declare (lookups : Names.lookups) (files : (Path.file * Syntax.file * string
     imports;
     impls =
       List.concat_map
-        (fun (written : written) ->
-          list_impl_entries lookups ~imports:(list_file_imports written.file) written.declaration
-            written.item.value)
+        (fun (written : written) -> list_impl_entries lookups written.declaration)
         first_written;
     law_proofs =
       List.filter_map

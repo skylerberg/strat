@@ -27,8 +27,7 @@ type t =
   | Method of { owner : t; name : string; receiver : receiver }
   | Member_constant of { owner : t; name : string }
   | Default of { owner : t; variant : string option; name : string }
-  | Impl of { module_ : module_; trait : reference; for_type : t }
-  | Derived of { type_ : t; trait : t }
+  | Impl of { module_ : module_; trait : reference; for_type : t; is_derived : bool }
   | Test of { module_ : module_; name : string }
   | Law_proof of { module_ : module_; trait : reference; law : string; for_type : t }
   | Unresolved of { file : file; names : string list }
@@ -41,6 +40,8 @@ val make_standard_module : string list -> module_
 val make_standard_path : string list -> string -> t
 val make_capability_method : t -> string -> t
 val is_entry_point : t -> bool
+val is_derived_impl : t -> bool
+val is_derived_method : t -> bool
 val locate_package : t -> package
 val is_resolved : t -> bool
 val show : t -> string

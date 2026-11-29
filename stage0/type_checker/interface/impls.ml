@@ -35,33 +35,6 @@ let derived_generics (generics : Types.generic list) (trait_reference : Types.tr
       | Value_generic -> generic)
     generics
 
-let derive_interface lookups ~type_ ~trait =
-  match
-    (Definition.find_type_interface lookups type_, Definition.find_trait_interface lookups trait)
-  with
-  | Some type_interface, Some trait_interface ->
-      let trait_reference : Types.trait_reference =
-        { trait; trait_arguments = []; associated = [] }
-      in
-      let impl_generics = derived_generics type_interface.type_generics trait_reference in
-      let for_type =
-        Types.Named
-          { path = type_; arguments = Types.list_generic_arguments type_interface.type_generics }
-      in
-      Some
-        {
-          Types.impl_generics;
-          implements = trait_reference;
-          for_type;
-          impl_uses = Types.no_capabilities;
-          capability_sets = [];
-          impl_methods =
-            List.map
-              (fun (method_ : Types.trait_method) -> (method_.method_name, method_.method_receiver))
-              trait_interface.methods;
-        }
-  | _ -> None
-
 type implementation = {
   impl : Types.impl_interface;
   trait : Types.trait_interface;
@@ -106,10 +79,10 @@ let find_method_implemented_by (implementation : implementation) ~name ~receiver
 
 let find_implemented_method lookups (path : Path.t) =
   match path with
-  | Method { owner = (Impl _ | Derived _) as owner; name; receiver } ->
+  | Method { owner = Impl _ as owner; name; receiver } ->
       Option.bind (find_implementation lookups owner) (find_method_implemented_by ~name ~receiver)
-  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
+  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
+    ->
       None
 
 let is_open_value = function
@@ -237,8 +210,8 @@ let list_added_clauses lookups (path : Path.t) =
                       else None)
               | _ -> None)
             (list_impls_for_type lookups head module_.package))
-  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
+  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
+    ->
       []
 
 type solution = Evidence of Types.evidence | Built_in | Accepted of Types.ty
@@ -892,7 +865,7 @@ and combine_modifies ~(declared : Types.signature option) ~(stated : Types.signa
 and read_signature lookups (path : Path.t) =
   let ( let* ) = Option.bind in
   match path with
-  | Method { owner = (Impl _ | Derived _) as owner; name; receiver } ->
+  | Method { owner = Impl _ as owner; name; receiver } ->
       let* impl = Definition.find_impl_interface lookups owner in
       let written = Definition.find_declared_signature lookups path in
       let declared =
@@ -926,8 +899,8 @@ and read_signature lookups (path : Path.t) =
             | Some declared -> List.sort_uniq compare (signature.costs @ declared.costs)
             | None -> signature.costs);
         }
-  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
+  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
+    ->
       Definition.find_declared_signature lookups path
 
 module Conformance = struct
@@ -956,7 +929,7 @@ let read_scope (lookups : Lookups.t) (key : Resolve.Names.key) :
     Environment.known_bounds Environment.scope =
   let scope = lookups.read_scope key in
   match key.path with
-  | Method { owner = Impl _ | Derived _; _ } -> (
+  | Method { owner = Impl _; _ } -> (
       match read_signature lookups key.path with
       | None -> scope
       | Some signature ->
@@ -978,8 +951,8 @@ let read_scope (lookups : Lookups.t) (key : Resolve.Names.key) :
                     | Some { kind = Value_generic; _ } | None -> known ))
                 scope.bounds;
           })
-  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
+  | Top _ | Method _ | Member_constant _ | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _
+    ->
       scope
 
 type declaring_clause = Catalog.Capabilities.declaring_clause =
@@ -1015,7 +988,7 @@ let names_capability_set (impl : Types.impl_interface) name (own : Types.signatu
 let find_capability_declaration lookups (path : Path.t) (capability : Types.capability) =
   let ( let* ) = Option.bind in
   match path with
-  | Method { owner = Impl _ | Derived _; name; _ } ->
+  | Method { owner = Impl _; name; _ } ->
       let* implemented = find_implemented_method lookups path in
       let impl = implemented.implementation.impl in
       if implemented.implementation.trait.is_capability then Some (Declared_by Impl_uses)
@@ -1045,7 +1018,7 @@ let find_capability_declaration lookups (path : Path.t) (capability : Types.capa
                    })
           | None -> Fixed_by_trait { trait = impl.implements; method_name = name })
   | Top _ | Method _ | Test _ -> Some (Declared_by Own_uses)
-  | Member_constant _ | Default _ | Impl _ | Derived _ | Law_proof _ | Unresolved _ ->
+  | Member_constant _ | Default _ | Impl _ | Law_proof _ | Unresolved _ ->
       raise_bug "%s declares no capabilities" (Path.show path)
 
 let decide_property property lookups ~list_bounds type_ =

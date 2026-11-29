@@ -32,12 +32,12 @@ let rec mangle_path : Path.t -> string = function
       mangle_path owner
       ^ (match variant with Some variant -> render_marker "Variant" ^ variant | None -> "")
       ^ render_marker "Default" ^ name
-  | Impl { module_; trait; for_type } ->
+  | Impl { trait; for_type; is_derived = true; _ } ->
+      render_marker "Derived" ^ mangle_reference trait ^ render_marker "For" ^ mangle_path for_type
+      ^ render_marker "End"
+  | Impl { module_; trait; for_type; is_derived = false } ->
       mangle_module_path module_ ^ render_marker "Impl" ^ mangle_reference trait
       ^ render_marker "For" ^ mangle_path for_type ^ render_marker "End"
-  | Derived { type_; trait } ->
-      render_marker "Derived" ^ mangle_path trait ^ render_marker "For" ^ mangle_path type_
-      ^ render_marker "End"
   | Test { module_; name } ->
       mangle_module_path module_ ^ render_marker "Test" ^ mangle_text name ^ render_marker "End"
   | Law_proof { module_; trait; law; for_type } ->

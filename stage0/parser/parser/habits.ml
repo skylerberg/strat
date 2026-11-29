@@ -91,12 +91,12 @@ let report_as_conversion cursor ~(as_token : Token.t) ~(target : Syntax.type_exp
     Cursor.report cursor as_token.span (As_float_conversion { float_type })
   in
   match target.kind with
-  | Path_type { path = { modules = []; last }; arguments = []; _ }
+  | Path_type { path = { modules = []; last; _ }; arguments = []; _ }
     when List.mem last.text integer_type_names ->
       report Integer_conversion
-  | Path_type { path = { modules = []; last = { text = "Float32"; _ } }; arguments = []; _ } ->
+  | Path_type { path = { modules = []; last = { text = "Float32"; _ }; _ }; arguments = []; _ } ->
       report_float Float32
-  | Path_type { path = { modules = []; last = { text = "Float64"; _ } }; arguments = []; _ } ->
+  | Path_type { path = { modules = []; last = { text = "Float64"; _ }; _ }; arguments = []; _ } ->
       report_float Float64
   | Type_error -> Cursor.report cursor as_token.span As_unknown_conversion
   | Path_type _ | Self_type _ | Associated _ | Function_type _ | View_type _ ->

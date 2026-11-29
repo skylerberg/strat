@@ -293,7 +293,7 @@ let list_declared_types (signature : Types.signature) =
 
 let find_trait_declaration (interface : Interface.Lookups.t) (method_ : Path.t) =
   match method_ with
-  | Method { owner = Impl { trait = { path = trait; _ }; _ } | Derived { trait; _ }; name; _ }
+  | Method { owner = Impl { trait = { path = trait; _ }; _ }; name; _ }
   | Method { owner = Top _ as trait; name; _ } -> (
       match Interface.Definition.find_trait_interface interface trait with
       | Some trait_interface ->
