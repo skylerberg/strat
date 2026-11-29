@@ -12,7 +12,14 @@ val reset_broken : t -> unit
 val is_broken : t -> Kind.stage -> int -> bool
 val record_bug : t -> Kind.stage -> int list -> Compiler_bug.t -> unit
 
-type recorder = { note : Kind.marker -> Kind.target -> int -> string -> unit }
+type diagnostic =
+  | On_definition of Names.key * Catalog.diagnostic
+  | On_file of Path.file * Renderer.file_diagnostic
+
+type recorder = {
+  note : Kind.marker -> Kind.target -> int -> string -> unit;
+  report : diagnostic -> unit;
+}
 
 val untracked : recorder
 val locate : Kind.target -> int -> string -> Store.endpoint
@@ -25,6 +32,7 @@ type observation =
 
 val with_observer : (observation -> unit) -> (unit -> 'result) -> 'result
 val record : t -> Kind.stage -> int -> (recorder -> 'result) -> 'result
+val record_reported : t -> Kind.stage -> int -> (recorder -> 'result) -> 'result * bool
 
 val record_observed :
   t -> Kind.stage -> int -> (recorder -> 'result) -> 'result * Store.edge_change list
@@ -37,9 +45,8 @@ val run_batch :
   ?on_bug:(Compiler_bug.t -> unit) ->
   Kind.stage ->
   int list ->
-  compute:(int -> recorder -> 'result) ->
-  commit:((int * 'result) list -> unit) ->
-  unit
+  compute:(int -> recorder -> unit) ->
+  (int * bool) list
 
 val mark_stale : t -> Kind.stage -> int -> unit
 val mark_readers : t -> Kind.target -> int -> string -> unit
@@ -111,15 +118,3 @@ val report : Kind.stage -> int -> is_changed:bool -> unit
 val report_computed : Kind.stage -> int list -> unit
 val list_facts : Kind.stage -> any_fact list
 val forget : t -> Kind.stage -> int -> unit
-
-val replace_file_diagnostics :
-  t -> Kind.stage -> package:Path.package -> file:int -> Renderer.file_diagnostic list -> bool
-
-val replace_file_diagnostics_batch :
-  t -> Kind.stage -> (Path.package * int * Renderer.file_diagnostic list) list -> (int * bool) list
-
-val replace_placed_diagnostics :
-  t -> Kind.stage -> package:Path.package -> unit:int -> (int * Catalog.diagnostic) list -> bool
-
-val replace_definition_diagnostics :
-  t -> Kind.stage -> package:Path.package -> definition:int -> Catalog.diagnostic list -> unit

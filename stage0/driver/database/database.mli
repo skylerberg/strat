@@ -27,17 +27,6 @@ val close : t -> unit
 val close_uncommitted : t -> unit
 val copy : t -> t
 val merge_packages : string list -> into:string -> unit
-
-type checker =
-  | Parse
-  | Resolve
-  | Interface
-  | Infer
-  | Usage
-  | Ownership
-  | Package_checks
-  | Unexported
-
 val list_file_diagnostics : t -> Path.file -> Diagnostic.t list
 val list_dependency_diagnostics : t -> Path.package -> (Source.t * Diagnostic.t list) list
 val read_source : t -> Path.file -> Source.t
@@ -106,7 +95,7 @@ val list_readers_of_module : t -> Path.module_ -> Names.key list * Path.file lis
 module Kind = Kind
 
 module For_testing : sig
-  type nonrec checker = checker =
+  type checker = Kind.Checker.t =
     | Parse
     | Resolve
     | Interface

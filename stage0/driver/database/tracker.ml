@@ -32,9 +32,22 @@ let record_bug tracker stage ids bug =
       Hashtbl.replace tracker.broken (Kind.rank_stage stage, id) ())
     ids
 
-type recorder = { note : Kind.marker -> Kind.target -> int -> string -> unit }
+type diagnostic =
+  | On_definition of Names.key * Catalog.diagnostic
+  | On_file of Path.file * Renderer.file_diagnostic
 
-let untracked = { note = (fun _ _ _ _ -> ()) }
+type recorder = {
+  note : Kind.marker -> Kind.target -> int -> string -> unit;
+  report : diagnostic -> unit;
+}
+
+let untracked =
+  {
+    note = (fun _ _ _ _ -> ());
+    report =
+      (fun _ -> Compiler_bug.raise_bug ~stage:"Database" "a diagnostic is reported outside a unit");
+  }
+
 let reads = Kind.encode_markers [ Reads ]
 
 let locate (target : Kind.target) id name : Store.endpoint =
@@ -148,6 +161,43 @@ let with_observer observe run =
   observer := observe;
   Fun.protect ~finally:(fun () -> observer := previous) run
 
+let report stage id ~is_changed =
+  !observer
+    (if is_changed then Written { stage; id; is_removal = false } else Unchanged { stage; id })
+
+let may_report stage = Option.is_some (Kind.find_checker stage)
+
+let encode_diagnostic ~package ~definition ~file (description : _ Description.t) detail :
+    Store.diagnostic =
+  {
+    package = Path.show_package package;
+    definition;
+    file;
+    is_error = description.severity = Error;
+    code = Diagnostic.Code.name description.code;
+    detail = Marshal.to_string detail [];
+  }
+
+let encode_reported : diagnostic -> Store.diagnostic = function
+  | On_definition (key, diagnostic) ->
+      encode_diagnostic ~package:key.module_.package
+        ~definition:(Some (Ids.of_key key))
+        ~file:None (Catalog.describe diagnostic) diagnostic
+  | On_file (file, diagnostic) ->
+      encode_diagnostic ~package:file.module_.package ~definition:None
+        ~file:(Some (Ids.of_file file))
+        (Renderer.describe_file_diagnostic diagnostic)
+        diagnostic
+
+let replace_reported tracker stage units =
+  if may_report stage then
+    Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
+      (List.map
+         (fun (unit, reported) : Store.unit_diagnostics ->
+           { unit; diagnostics = List.map encode_reported reported })
+         units)
+  else []
+
 let count_reads noted =
   Hashtbl.fold
     (fun _ markers count -> if Kind.has_marker markers Reads then count + 1 else count)
@@ -161,9 +211,18 @@ let list_noted_edges tracker noted =
       | markers -> { Store.target; markers } :: edges)
     noted []
 
-let capture_edges tracker ~should_note compute =
+type 'result captured = {
+  result : 'result;
+  edges : Store.edge list;
+  reads : int;
+  distinct_reads : int;
+  reported : diagnostic list;
+}
+
+let capture tracker stage ~should_note compute =
   let noted = Hashtbl.create 16 in
   let read_count = ref 0 in
+  let reported = ref [] in
   let note (marker : Kind.marker) target target_id name =
     if marker = Reads then incr read_count;
     let endpoint = locate target target_id name in
@@ -172,43 +231,67 @@ let capture_edges tracker ~should_note compute =
         (Option.value (Hashtbl.find_opt noted endpoint) ~default:0
         lor Kind.encode_markers [ marker ])
   in
-  let result = compute { note } in
-  (result, list_noted_edges tracker noted, !read_count, count_reads noted)
+  let report diagnostic =
+    if not (may_report stage) then
+      Compiler_bug.raise_bug ~stage:"Database"
+        "a unit that computes the %s reports a diagnostic, and no checker lists its stage"
+        (Kind.show_stage stage);
+    reported := diagnostic :: !reported
+  in
+  let result = compute { note; report } in
+  {
+    result;
+    edges = list_noted_edges tracker noted;
+    reads = !read_count;
+    distinct_reads = count_reads noted;
+    reported = List.rev !reported;
+  }
+
+let observe_computed stage ids (captured : _ captured) =
+  !observer
+    (Computed { stage; ids; reads = captured.reads; distinct_reads = captured.distinct_reads })
+
+let record_unit tracker stage id compute =
+  let captured = capture tracker stage ~should_note:(fun _ -> true) compute in
+  observe_computed stage [ id ] captured;
+  let changes =
+    match replace_edges tracker stage [ (id, captured.edges) ] with
+    | [ (_, changes) ] -> changes
+    | _ -> []
+  in
+  let is_diagnosed_otherwise =
+    List.exists snd (replace_reported tracker stage [ (id, captured.reported) ])
+  in
+  (captured.result, changes, is_diagnosed_otherwise)
 
 let record_observed tracker stage id compute =
-  let result, edges, reads, distinct_reads =
-    capture_edges tracker ~should_note:(fun _ -> true) compute
-  in
-  !observer (Computed { stage; ids = [ id ]; reads; distinct_reads });
-  let changes =
-    match replace_edges tracker stage [ (id, edges) ] with [ (_, changes) ] -> changes | _ -> []
-  in
+  let result, changes, _ = record_unit tracker stage id compute in
   (result, changes)
 
 let record tracker stage id compute = fst (record_observed tracker stage id compute)
 
+let record_reported tracker stage id compute =
+  let result, _, is_diagnosed_otherwise = record_unit tracker stage id compute in
+  (result, is_diagnosed_otherwise)
+
 let record_group tracker stage ids ~own compute =
   let own_kinds = List.map (fun fact -> Kind.rank_target (Fact fact)) own in
-  let result, edges, reads, distinct_reads =
-    capture_edges tracker
+  let captured =
+    capture tracker stage
       ~should_note:(fun endpoint ->
         not (List.mem endpoint.kind own_kinds && List.mem endpoint.id ids))
       compute
   in
-  !observer (Computed { stage; ids; reads; distinct_reads });
-  ignore (replace_edges tracker stage (List.map (fun id -> (id, edges)) ids));
-  result
+  if captured.reported <> [] then
+    Compiler_bug.raise_bug ~stage:"Database"
+      "a group of units reports a diagnostic, and no one unit of the group holds it";
+  observe_computed stage ids captured;
+  ignore (replace_edges tracker stage (List.map (fun id -> (id, captured.edges)) ids));
+  captured.result
 
-type 'result computed_unit = {
-  id : int;
-  result : 'result;
-  edges : Store.edge list;
-  reads : int;
-  distinct_reads : int;
-}
-
-let run_batch tracker ?on_bug stage ids ~compute ~commit =
-  if ids <> [] then begin
+let run_batch tracker ?on_bug stage ids ~compute =
+  if ids = [] then []
+  else begin
     let succeeded = ref [] in
     List.iter
       (fun id ->
@@ -219,10 +302,9 @@ let run_batch tracker ?on_bug stage ids ~compute ~commit =
           in
           match
             fail_for_test stage [ id ];
-            capture_edges tracker ~should_note:(fun _ -> true) (compute id)
+            capture tracker stage ~should_note:(fun _ -> true) (compute id)
           with
-          | result, edges, reads, distinct_reads ->
-              succeeded := { id; result; edges; reads; distinct_reads } :: !succeeded
+          | captured -> succeeded := (id, captured) :: !succeeded
           | exception Compiler_bug.Bug bug -> fail bug
           | exception Interface.Properties.Recursion_limit _ ->
               fail
@@ -234,25 +316,18 @@ let run_batch tracker ?on_bug stage ids ~compute ~commit =
         end)
       ids;
     let succeeded = List.rev !succeeded in
-    if succeeded <> [] then begin
-      let succeeded_ids = List.map (fun unit -> unit.id) succeeded in
+    if succeeded = [] then []
+    else begin
+      let succeeded_ids = List.map fst succeeded in
       let rank = Kind.rank_stage stage in
       Store.unmark_stale_many tracker.store ~stage:rank ~ids:succeeded_ids;
       try
-        List.iter
-          (fun unit ->
-            !observer
-              (Computed
-                 {
-                   stage;
-                   ids = [ unit.id ];
-                   reads = unit.reads;
-                   distinct_reads = unit.distinct_reads;
-                 }))
-          succeeded;
+        List.iter (fun (id, captured) -> observe_computed stage [ id ] captured) succeeded;
         ignore
-          (replace_edges tracker stage (List.map (fun unit -> (unit.id, unit.edges)) succeeded));
-        commit (List.map (fun unit -> (unit.id, unit.result)) succeeded)
+          (replace_edges tracker stage
+             (List.map (fun (id, (captured : unit captured)) -> (id, captured.edges)) succeeded));
+        replace_reported tracker stage
+          (List.map (fun (id, captured) -> (id, captured.reported)) succeeded)
       with raised ->
         let backtrace = Printexc.get_raw_backtrace () in
         Store.mark_stale tracker.store ~stage:rank ~ids:succeeded_ids;
@@ -462,75 +537,16 @@ let write_observed tracker fact ~id outcome =
     changed <> [] )
 
 let write tracker fact ~id outcome = fst (write_observed tracker fact ~id outcome)
-
-let report stage id ~is_changed =
-  !observer
-    (if is_changed then Written { stage; id; is_removal = false } else Unchanged { stage; id })
-
 let report_computed stage ids = !observer (Computed { stage; ids; reads = 0; distinct_reads = 0 })
 
 let forget tracker stage id =
   List.iter (fun (Any fact) -> ignore (write tracker fact ~id None)) (list_facts stage);
   remove_edges tracker stage id;
-  ignore
-    (Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
-       [ { unit = id; package = ""; diagnostics = [] } ]);
+  if may_report stage then
+    ignore
+      (Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
+         [ { unit = id; diagnostics = [] } ]);
   ignore (Store.unmark_stale tracker.store ~stage:(Kind.rank_stage stage) ~id)
-
-let encode_diagnostic ~definition ~file (description : _ Description.t) detail : Store.diagnostic =
-  {
-    definition;
-    file;
-    is_error = description.severity = Error;
-    code = Diagnostic.Code.name description.code;
-    detail = Marshal.to_string detail [];
-  }
-
-let replace_file_diagnostics_batch tracker stage items =
-  Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
-    (List.map
-       (fun (package, file, diagnostics) : Store.unit_diagnostics ->
-         {
-           unit = file;
-           package = Path.show_package package;
-           diagnostics =
-             List.map
-               (fun diagnostic ->
-                 encode_diagnostic ~definition:None ~file:(Some file)
-                   (Renderer.describe_file_diagnostic diagnostic)
-                   diagnostic)
-               diagnostics;
-         })
-       items)
-
-let replace_file_diagnostics tracker stage ~package ~file diagnostics =
-  match replace_file_diagnostics_batch tracker stage [ (package, file, diagnostics) ] with
-  | [ (_, is_changed) ] -> is_changed
-  | _ -> false
-
-let replace_placed_diagnostics tracker stage ~package ~unit placed =
-  match
-    Store.replace_diagnostics tracker.store ~stage:(Kind.rank_stage stage)
-      [
-        {
-          unit;
-          package = Path.show_package package;
-          diagnostics =
-            List.map
-              (fun (definition, diagnostic) ->
-                encode_diagnostic ~definition:(Some definition) ~file:None
-                  (Catalog.describe diagnostic) diagnostic)
-              placed;
-        };
-      ]
-  with
-  | [ (_, is_changed) ] -> is_changed
-  | _ -> false
-
-let replace_definition_diagnostics tracker stage ~package ~definition diagnostics =
-  ignore
-    (replace_placed_diagnostics tracker stage ~package ~unit:definition
-       (List.map (fun diagnostic -> (definition, diagnostic)) diagnostics))
 
 type description = {
   table : string;

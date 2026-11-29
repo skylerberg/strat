@@ -176,11 +176,21 @@ it only where the cache holds no object for the unit.
 ### Diagnostics
 
 ```sql
-diagnostic (stage, definition, file, position, severity, code, detail)
+diagnostic (stage, unit, position, package, definition, file, severity, code, detail)
 ```
 
-A stage writes a diagnostic's row with the fact that reports it. The
-`detail` is the diagnostic's catalog value, which names nodes and holds
+A unit reports a diagnostic to its recorder, as it notes a read. When the
+tracker saves the unit's edges, it replaces the unit's rows with the
+diagnostics reported, in the order reported, so a unit that runs again and
+reports nothing holds no row. `stage` and `unit` name the unit that holds a
+row: a definition's Resolve and Infer units share the definition's id. A
+diagnostic is placed on a definition or on a file, and `package` is the
+package of that definition or file. Only a stage that `Kind.find_checker`
+maps to a checker reports. The listing selects a row by its stage's checker,
+so a row of any other stage would never be listed, and a report from such a
+stage is a compiler bug.
+
+The `detail` is the diagnostic's catalog value, which names nodes and holds
 no spans and no text, so a definition that moves in its file, or is
 reformatted, keeps its rows. A listing joins `definition` for the key,
 renders the value with the definition's spans and text, and places the
@@ -406,6 +416,7 @@ every proof that reads the constant standing.
 | A fact is unchanged where its row holds the same bytes. | A pass is a function of its input, so it builds an equal value with the same sharing, and the value marshals to the same bytes. If a pass ever built an equal value with other sharing, the fact would count as changed, which costs a recomputation and leaves no stale read. A write therefore unmarshals no value to compare it, and a column may hold bytes that are no marshaled value. |
 | An item whose layout needs a type defined as `todo` is lowered to that type's path, and a test key holds the paths of every such type that its item reaches. | `test`, `build`, and `holes` ask which types defined as `todo` a root reaches. The root's key answers, so no command walks the edges of the units that could not be lowered to find the types again. |
 | A fact names the stage that writes it, and forgetting a unit removes the facts of its stage. | A recipe that lists its stage's facts a second time can forget a unit and leave the unit's row. |
+| A unit reports its diagnostics to its recorder, and the tracker replaces the unit's rows when it saves the unit's edges. | Each recipe returned its diagnostics beside its value and wrote them through one of four functions. A recipe that skipped the write left the rows of the unit's previous run, and the stages that never report replaced their rows at every run. |
 | The call graphs and the references between items are `edge` rows, and no graph is held in memory between commands. | Opening a database rebuilds nothing, and `graph` reads the same rows as the orchestrator. |
 | An object is named by the hash of its translation unit's text. The hash and the text are facts of the unit, in two tables. | A build that renders each unit to learn its object's name does work for every linked item, changed or not. With the hash stored, a build reads one row for each linked item. It reads a unit's text only where the user's cache holds no object for it. It compiles the stored text, so Render is the only stage that renders a unit. Render hashes the text that it stores, so an object's name is always the hash of the text it was compiled from. The text costs the database as many bytes as the program's C. It has a table of its own, so the `unit` rows that every build reads stay small: in the `WITHOUT ROWID` table, rows of tens of kilobytes made each read of a hash about forty times slower. Only the hash was stored before, so a build from nothing rendered and hashed every unit twice: once in Render and once to compile it. The hash is still a hash of the text, so a read that Render did not record shows as a differing `unit` row when a propagated database is compared with one built from nothing. |
 | A development unit holds no position. It names each site by a symbol, and one unit of the program defines every site with its file, line, and column. | An edit that moves a definition changes that one unit and no other. The sites of a program are the `sites` of its linked items. |

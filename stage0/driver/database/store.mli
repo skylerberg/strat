@@ -36,6 +36,7 @@ val replace_fact : t -> fact -> id:int -> cell list -> unit
 val remove_fact : t -> fact -> id:int -> unit
 
 type diagnostic = {
+  package : string;
   definition : int option;
   file : int option;
   is_error : bool;
@@ -43,7 +44,7 @@ type diagnostic = {
   detail : string;
 }
 
-type unit_diagnostics = { unit : int; package : string; diagnostics : diagnostic list }
+type unit_diagnostics = { unit : int; diagnostics : diagnostic list }
 
 val has_diagnostic : t -> stage:int -> unit:int -> bool
 val mark_reported_units_stale : t -> stage:int -> unit
@@ -152,7 +153,7 @@ type located = {
 }
 
 val list_file_diagnostics : t -> schema -> file:int -> test_kind:int -> located list
-val has_error : t -> package:string -> last_stage:int -> hidden_stage:int option -> bool
+val has_error : t -> package:string -> hidden_stage:int option -> bool
 
 type scope = Everything | Packages of string list | Files of int list
 
