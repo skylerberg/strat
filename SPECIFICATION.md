@@ -545,30 +545,11 @@ public type Interval =
   call or returned, at the end of a `var`'s scope, and on return from a
   `mut` parameter or `mut self`. A `List` or `Array` element must satisfy
   its invariant when a write to it or to a part of it completes (including
-  after a mutating call or update step returns).
+  after a mutating call returns).
 - An invariant clause that calls a module-private definition is visible only
   in that module. Other modules assume the clause for existing values and
   can prove it only for values obtained from parameters or calls, so they
   cannot construct the type directly from its fields.
-- A private `mut self` method is an *update step*: it neither assumes `self`'s
-  invariant on entry nor proves it on return, while still assuming and
-  preserving the invariants of its fields' types (such as a `String` field
-  holding valid UTF-8). Methods in traits, capabilities, and `impl`s are
-  never update steps, and an update step cannot be named as a function value
-  (`apply(mut span, Span.narrow)` is an error, whereas
-  `apply(mut span, fn(narrowed) { mut narrowed.narrow() })` is valid if the
-  lambda restores the invariant). An update step states its own `requires`
-  and `ensures`:
-
-  ```truss
-  fn SortedList[Element: Ordered].sift_into_place(mut self, index: UInt64)
-    requires index < self.items.length()
-    requires is_sorted(self.items[..index])
-    ensures is_sorted(self.items)
-  {
-    todo
-  }
-  ```
 
 ## Values and ownership
 

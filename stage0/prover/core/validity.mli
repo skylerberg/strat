@@ -22,16 +22,15 @@ val make_validity :
   State.frame ->
   assuming:bool ->
   ?deep:bool ->
-  ?includes_invariants:bool ->
   ?includes_ranges:bool ->
   Types.ty ->
   Logic.term ->
   Logic.term
 
-val assume_valid : ?includes_invariants:bool -> State.frame -> Types.ty -> Logic.term -> unit
+val assume_valid : State.frame -> Types.ty -> Logic.term -> unit
+val assume_parts_valid : State.frame -> Types.ty -> Logic.term -> unit
 
 val check_valid :
-  ?includes_invariants:bool ->
   State.frame ->
   Obligation.location ->
   Types.ty ->

@@ -474,50 +474,47 @@ and state_predicate (frame : State.frame) ty =
           | _ -> Logic.forall ~trigger:[ holds constructed ] (parts, stated)))
     (list_parts environment ty)
 
-let rec make_checked_validity (frame : State.frame) ~deep ~includes_invariants ty term =
+let rec make_checked_validity (frame : State.frame) ~deep ty term =
   match (Encoding.find_constructors frame.environment ty, term) with
   | None, _ -> Logic.Boolean true
   | Some _, _ when is_among ty frame.guards.validating -> Logic.Boolean true
   | Some _, Logic.Operation (Ite, [ condition; chosen; other ]) ->
       Logic.ite condition
-        (make_checked_validity frame ~deep ~includes_invariants ty chosen)
-        (make_checked_validity frame ~deep ~includes_invariants ty other)
+        (make_checked_validity frame ~deep ty chosen)
+        (make_checked_validity frame ~deep ty other)
   | Some _, _ ->
-      let invariants =
-        if includes_invariants then read_invariants frame ty term else Logic.Boolean true
-      in
+      let invariants = read_invariants frame ty term in
       let check_part field_type part =
         if not (has_invariants frame.environment field_type) then Logic.Boolean true
         else if is_built_in_place field_type part then
-          make_checked_validity frame ~deep ~includes_invariants:true field_type part
+          make_checked_validity frame ~deep field_type part
         else make_typed_validity frame ~includes_ranges:false field_type part
       in
       Logic.( &&& ) invariants
         (if deep then Logic.conjunction (map_parts frame.environment ty term check_part)
          else Logic.Boolean true)
 
-let make_assumed_validity (frame : State.frame) ~includes_invariants ~includes_ranges ty term =
-  if includes_invariants then make_typed_validity frame ~includes_ranges ty term
-  else
-    Logic.conjunction
-      (map_parts frame.environment ty term (fun field_type part ->
-           make_typed_validity frame ~includes_ranges:false field_type part))
+let make_validity (frame : State.frame) ~assuming ?(deep = true) ?(includes_ranges = false) ty term
+    =
+  if assuming then make_typed_validity frame ~includes_ranges ty term
+  else make_checked_validity frame ~deep ty term
 
-let make_validity (frame : State.frame) ~assuming ?(deep = true) ?(includes_invariants = true)
-    ?(includes_ranges = false) ty term =
-  if assuming then make_assumed_validity frame ~includes_invariants ~includes_ranges ty term
-  else make_checked_validity frame ~deep ~includes_invariants ty term
+let assume_valid (frame : State.frame) ty term =
+  Facts.assume frame (make_validity frame ~assuming:true ty term);
+  note_valid frame ty term
 
-let assume_valid ?(includes_invariants = true) (frame : State.frame) ty term =
-  Facts.assume frame (make_validity frame ~assuming:true ~includes_invariants ty term);
-  if includes_invariants then note_valid frame ty term
+let assume_parts_valid (frame : State.frame) ty term =
+  Facts.assume frame
+    (Logic.conjunction
+       (map_parts frame.environment ty term (fun field_type part ->
+            make_typed_validity frame ~includes_ranges:false field_type part)))
 
-let check_valid ?(includes_invariants = true) (frame : State.frame) location ty term ~deep ~moment =
+let check_valid (frame : State.frame) location ty term ~deep ~moment =
   if frame.makes_obligations && not (is_known_valid frame ty term) then begin
-    (match make_validity frame ~assuming:false ~deep ~includes_invariants ty term with
+    (match make_validity frame ~assuming:false ~deep ty term with
     | Logic.Boolean true -> ()
     | valid -> Obligations.oblige frame location (Invariant_may_fail { type_ = ty; moment }) valid);
-    if deep && includes_invariants then begin
+    if deep then begin
       Facts.assume frame (make_typed_validity frame ~includes_ranges:false ty term);
       note_valid frame ty term
     end

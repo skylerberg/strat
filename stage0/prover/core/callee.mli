@@ -37,7 +37,6 @@ val resolve :
   t
 
 val may_abort : State.environment -> definition -> bool
-val is_update_step : State.environment -> t -> bool
 val find_parameter_type : State.environment -> t -> int -> Types.ty option
 
 val find_callback :

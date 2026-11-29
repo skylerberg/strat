@@ -386,7 +386,6 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
           mode = Language.Mode.Mut;
           origin = None;
           passed_place = Some cursor_access;
-          is_step_self = false;
           type_ = cursor_type;
           declared_type = cursor_type;
           term = cursor;
@@ -410,7 +409,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
   let through = Intrinsics.append_element inside element_type before element in
   let advance (target : State.frame) =
     let now = cursor_access.read after in
-    let advanced, end_write = cursor_access.write target ~is_valid:true now in
+    let advanced, end_write = cursor_access.write target now in
     end_write advanced;
     { advanced with costs = after.costs }
   in

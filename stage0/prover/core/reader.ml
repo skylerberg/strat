@@ -194,8 +194,7 @@ let read_place (frame : State.frame) run (place : Mir.place) =
             (read_resolved frame run first) later
       | [] -> Facts.raise_bug "a place that is no place")
 
-let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element ~is_valid new_value
-    =
+let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element new_value =
   let rec rebuild prefix whole = function
     | [] -> new_value
     | (projection : Mir.projection) :: rest -> (
@@ -216,7 +215,7 @@ let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element 
               Intrinsics.read_sequence_element frame base_type whole index ~node ~origin
             in
             let element = rebuilt replaced in
-            if rest <> [] || not is_valid then check_element ~origin part_type element;
+            if rest <> [] then check_element ~origin part_type element;
             let after = Intrinsics.write_sequence_element frame base_type whole index element in
             Potentials.assume_element_potential_change frame base_type ~before:whole ~after
               ~replaced ~written:element;
@@ -233,8 +232,7 @@ let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element 
   match place.Mir.root with
   | Constant _ | Literal _ -> Facts.raise_unsupported Whole_definition Constant_assignment
   | Local local -> (
-      if place.Mir.projections <> [] || not is_valid then
-        Hashtbl.replace run.changed_in_place local ();
+      if place.Mir.projections <> [] then Hashtbl.replace run.changed_in_place local ();
       let whole =
         if place.Mir.projections = [] then new_value
         else rebuild [] (read_root frame run place.Mir.root) place.Mir.projections
@@ -243,10 +241,8 @@ let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element 
       | Core_local Self -> { frame with self = Some whole }
       | key -> Facts.bind frame key (Encoding.substitute_type frame run.infos.(local).type_) whole)
 
-let write_alternatives (frame : State.frame) run alternatives ~check_element ~is_valid new_value =
-  let write_resolved frame place =
-    write_resolved frame run place ~check_element ~is_valid new_value
-  in
+let write_alternatives (frame : State.frame) run alternatives ~check_element new_value =
+  let write_resolved frame place = write_resolved frame run place ~check_element new_value in
   match alternatives with
   | [ (_, place) ] -> write_resolved frame place
   | alternatives ->
@@ -271,10 +267,10 @@ let write_alternatives (frame : State.frame) run alternatives ~check_element ~is
                   | _ -> written)))
         frame alternatives
 
-let write_through (frame : State.frame) run (place : Mir.place) ~check_element ~is_valid new_value =
+let write_through (frame : State.frame) run (place : Mir.place) ~check_element new_value =
   let alternatives = resolve_aliases frame run place in
   Potentials.spend_enclosing_change ~before:frame
-    ~after:(write_alternatives frame run alternatives ~check_element ~is_valid new_value)
+    ~after:(write_alternatives frame run alternatives ~check_element new_value)
     alternatives
     ~place_type:(fun at place -> compute_place_type at run place)
     ~read:(fun at place -> read_resolved at run place)
@@ -284,14 +280,12 @@ let check_changed_element (frame : State.frame) ~origin element_type element =
     ~moment:Element_changed
 
 let write_place (frame : State.frame) run place new_value =
-  write_through frame run place ~check_element:(check_changed_element frame) ~is_valid:true
-    new_value
+  write_through frame run place ~check_element:(check_changed_element frame) new_value
 
-let write_place_until_its_write_ends (frame : State.frame) run place ~is_valid new_value =
+let write_place_until_its_write_ends (frame : State.frame) run place new_value =
   let changed_elements = ref [] in
   let written =
-    write_through frame run place ~is_valid new_value
-      ~check_element:(fun ~origin element_type element ->
+    write_through frame run place new_value ~check_element:(fun ~origin element_type element ->
         changed_elements := (origin, element_type, element) :: !changed_elements)
   in
   ( written,
@@ -411,7 +405,6 @@ let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
                  mode;
                  origin = find_operand_origin value;
                  passed_place = find_argument_place run mode value;
-                 is_step_self = position = 0 && Callee.is_update_step frame.environment callee;
                  type_ = compute_operand_type frame value;
                  declared_type =
                    Encoding.substitute_declared_type frame (Mir.extract_operand_type value);
@@ -536,7 +529,7 @@ let bind_parts (frame : State.frame) run =
 
 let refresh_place (frame : State.frame) ty (place : State.passed_place) =
   let fresh_value = Encoding.arrive frame "changed" ty in
-  let frame, end_write = place.write frame ~is_valid:true fresh_value in
+  let frame, end_write = place.write frame fresh_value in
   end_write frame;
   Validity.assume_valid frame ty fresh_value;
   frame
