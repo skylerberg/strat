@@ -3636,6 +3636,8 @@ let () =
       expect_proven Fixtures.Prover.range_count_and_element_in_constant_time);
   Harness.test "a string's characters collect into a list in time linear in its length" (fun () ->
       expect_proven Fixtures.Prover.characters_collected_in_linear_time);
+  Harness.test "the time of the next of an adapter over a string's characters is constant"
+    (fun () -> expect_proven Fixtures.Prover.next_of_adapters_over_characters_in_constant_time);
   Harness.test "List.collect and String.collect of a string's characters are linear in its length"
     (fun () -> expect_proven Fixtures.Prover.characters_collected_into_a_list_and_a_string);
   Harness.test "a copy of a string or a list costs time in its length and one allocation" (fun () ->
@@ -3793,6 +3795,14 @@ let () =
       let actual = list_codes Fixtures.Prover.contains_without_the_time_of_equal in
       if not (List.mem "prover.cost" actual) then
         Harness.fail "found [%s]" (String.concat "; " actual));
+  Harness.test "max, min, clamp, and not_equal of an integer take constant time" (fun () ->
+      expect_proven Fixtures.Prover.max_min_clamp_and_not_equal_of_an_integer_in_constant_time);
+  Harness.test "an integer's max in a loop is linear, and a derived Ordered's max is constant"
+    (fun () -> expect_proven Fixtures.Prover.latest_stop_of_intervals_through_max_in_linear_time);
+  Harness.test "max through a bound spends the time of the bound's compare" (fun () ->
+      expect_proven Fixtures.Prover.max_of_a_bound_in_the_time_of_its_compare);
+  Harness.test "max through a bound is not free" (fun () ->
+      expect_not_proven Fixtures.Prover.max_of_a_bound_without_the_time_of_its_compare "prover.cost");
   Harness.test "log of a number is its bit length" (fun () ->
       expect_proven Fixtures.Prover.integer_square_root);
   Harness.test "log of a bounded integer is at most its width" (fun () ->
