@@ -182,4 +182,58 @@ let () =
         \  assert part.length() == 2 && part[0] == 10 && part[1] == 20\n\
         \  assert stripped == \"1234\"\n\
          }\n"
-        "test 0 passed\ntest 1 passed\ntest 2 passed\n")
+        "test 0 passed\ntest 1 passed\ntest 2 passed\n");
+  Codegen_support.test "disjoint field borrows across mut calls with modifies run cleanly"
+    (fun () ->
+      Codegen_support.expect_output
+        "type Scanner(source: String, diagnostics: List[String])\n\n\
+         type Inner(left: String, right: String)\n\
+         type Outer(inner: Inner)\n\n\
+         fn report(scanner: mut Scanner, message: String)\n\
+        \  modifies scanner.diagnostics\n\
+         {\n\
+        \  mut scanner.diagnostics.push(message.copy())\n\
+         }\n\n\
+         fn Scanner.record(mut self, message: String)\n\
+        \  modifies self.diagnostics\n\
+         {\n\
+        \  mut self.diagnostics.push(message.copy())\n\
+         }\n\n\
+         fn edit_left(outer: mut Outer)\n\
+        \  modifies outer.inner.left\n\
+         {\n\
+        \  mut outer.inner.left.push_byte(33)\n\
+         }\n\n\
+         test \"disjoint views across mut calls and sibling read-only arguments\" {\n\
+        \  var scanner = Scanner(source: \"abcdef\".copy(), diagnostics: [])\n\
+        \  let word = scanner.source.substring(0, to: 3)\n\
+        \  report(mut scanner, message: \"first\")\n\
+        \  report(mut scanner, message: word)\n\
+        \  report(mut scanner, message: scanner.source)\n\
+        \  report(mut scanner, message: scanner.source.substring(3, to: 6))\n\
+        \  mut scanner.record(word)\n\
+        \  assert word == \"abc\"\n\
+        \  assert scanner.diagnostics.length() == 5\n\
+        \  assert scanner.diagnostics[0] == \"first\"\n\
+        \  assert scanner.diagnostics[1] == \"abc\"\n\
+        \  assert scanner.diagnostics[2] == \"abcdef\"\n\
+        \  assert scanner.diagnostics[3] == \"def\"\n\
+        \  assert scanner.diagnostics[4] == \"abc\"\n\
+         }\n\n\
+         test \"nested disjoint fields and parallel reads alongside modifies\" {\n\
+        \  var outer = Outer(inner: Inner(left: \"hi\".copy(), right: \"there\".copy()))\n\
+        \  let right = outer.inner.right.substring(0, to: 5)\n\
+        \  edit_left(mut outer)\n\
+        \  assert outer.inner.left == \"hi!\"\n\
+        \  assert right == \"there\"\n\
+        \  var scanner = Scanner(source: \"hello world\".copy(), diagnostics: [])\n\
+        \  let head = scanner.source.substring(0, to: 5)\n\
+        \  parallel {\n\
+        \    report(mut scanner, message: \"warn\")\n\
+        \    let total = scanner.source.length() + head.length()\n\
+        \  }\n\
+        \  assert total == 16\n\
+        \  assert scanner.diagnostics.length() == 1\n\
+        \  assert scanner.diagnostics[0] == \"warn\"\n\
+         }\n"
+        "test 0 passed\ntest 1 passed\n")

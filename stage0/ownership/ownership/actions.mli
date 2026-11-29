@@ -6,6 +6,7 @@ type loan = { borrowed : Place.t; mode : Language.Mode.t; duration : Mir.loan_du
 
 type borrowed_argument = {
   place : Place.t;
+  modified : Place.t list;
   mode : Language.Mode.t;
   origin : Core.origin;
   position : int;
@@ -18,7 +19,7 @@ type action =
   | Read of Place.t
   | Move of { place : Place.t; type_ : Types.ty; is_returned : bool; is_captured : bool }
   | Move_out_of_lent of Types.ty
-  | Mutate of Place.t
+  | Mutate of { place : Place.t; modified : Place.t list }
   | Assign of Place.t
   | Bind of Core.local list
   | Yield_point of { views : view list; parts : Place.t list; forwarded : view list }
