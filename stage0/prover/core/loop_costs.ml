@@ -254,7 +254,7 @@ let find_constant_count bounds =
     bounds
 
 let is_written_in_home_package (environment : State.environment) callee =
-  match environment.lookups.mir.find_form_origin callee with
+  match Interface.find_form_origin environment.lookups.interface callee with
   | Some (Written key, _) ->
       Path.compare_package (Path.locate_package key.path)
         (Path.locate_package environment.home.path)

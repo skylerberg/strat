@@ -306,7 +306,7 @@ let resolve_node (lookups : lookups) (declaration : Path.t) instance =
       | Impl { impl; _ } -> Some (Path.Method { owner = impl; name })
       | Derived_for_view _ | Bound -> None
     in
-    match lookups.mir.find_form_origin method_ with
+    match Interface.find_form_origin lookups.interface method_ with
     | Some (Inherited key, _) when Path.equal key.path declaration -> Some method_
     | Some ((Inherited _ | Written _), _) | None -> None
   in
@@ -504,7 +504,7 @@ let list_paths dependencies =
   List.map (fun (dependency : dependency) -> dependency.path) dependencies
 
 let find_instance (lookups : lookups) path =
-  match lookups.mir.find_form_origin path with
+  match Interface.find_form_origin lookups.interface path with
   | Some (_, substitution) -> substitution
   | None -> Types.no_substitution
 

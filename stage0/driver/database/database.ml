@@ -1139,7 +1139,8 @@ module For_testing = struct
   let make_mir_lookups database = Lookups.make_mir database Tracker.untracked
 
   let read_core database path =
-    Option.bind ((make_mir_lookups database).find_form_origin path)
+    Option.bind
+      (Interface.find_form_origin (make_interface_lookups database) path)
       (fun ((origin : Interface.form_origin), substitution) ->
         Option.map
           (fun form -> (form, substitution))
