@@ -93,7 +93,6 @@ let rec check_name (state : State.state) (env : State.env) (value : Syntax.expre
       | Some element ->
           Types.Named { path = Well_known.make_path Sequence; arguments = [ Types.Type element ] }
       | None -> State.raise_bug "`visited` is named outside a loop's clauses")
-  | Unknown report -> Types.Error report
   | Binding | Module _ -> State.raise_bug "the name `%s` is not resolved" text
 
 and check_variant_value state (value : Syntax.expression) type_path variant ~arguments =

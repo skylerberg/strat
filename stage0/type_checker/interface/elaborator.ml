@@ -151,7 +151,6 @@ let resolve_parameter context (name : Syntax.name) =
       match Parameter_table.find_opt context.broken_parameters parameter with
       | Some report -> Error report
       | None -> Ok parameter)
-  | Some (Unknown report) -> Error report
   | _ -> raise_bug "`%s` is not resolved as a generic parameter" name.text
 
 let find_literal_bound (bound : Syntax.bound) : Types.cost_bound option =
@@ -364,7 +363,6 @@ and elaborate_count_name context (name : Syntax.name) : Types.argument =
             (Value_error
                (record_diagnostic context.diagnostics (Count_error { at = Written name.id; error })))
       | Unevaluated_count -> Types.Value (Value_error Catalog.reported_elsewhere))
-  | Some (Unknown report) -> Types.Type (Types.Error report)
   | _ -> raise_bug "`%s` is not resolved as a type argument" name.text
 
 and check_arity context (path : Syntax.path_type) expected : (unit, Catalog.reported) Stdlib.result
@@ -447,7 +445,6 @@ and elaborate_path_type context (path : Syntax.path_type) : Types.ty =
       report_error_type context (Trait_as_type { at = Written path.id; written })
   | Some (Definition (Capability, _)) ->
       report_error_type context (Capability_as_type { at = Written path.id; written })
-  | Some (Unknown report) -> Types.Error report
   | _ -> raise_bug "`%s` is not resolved as a type" (show_path path.path)
 
 and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_type) :
@@ -481,7 +478,6 @@ and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_
       Error
         (record_diagnostic context.diagnostics
            (Not_a_trait { at = Written path.id; written; is_parameter = true }))
-  | Some (Unknown report) -> Error report
   | _ -> raise_bug "`%s` is not resolved as a trait" (show_path path.path)
 
 and elaborate_condition context (written : Syntax.condition) : Types.condition =
@@ -533,7 +529,6 @@ and elaborate_capability_path context (path : Syntax.path_type) : Types.capabili
   | Some (Definition _) ->
       report_error_capability context
         (Not_a_capability { at = Written path.id; written; is_type_parameter = false })
-  | Some (Unknown report) -> [ Types.Capability_error report ]
   | _ -> raise_bug "`%s` is not resolved as a capability" (show_path path.path)
 
 and find_capability_projection context base traits (key : Syntax.name) =
@@ -553,7 +548,6 @@ and elaborate_capability context (written : Syntax.capability_reference) : Types
   | Generic_capability name -> (
       match find_target context name with
       | Some (Capability_parameter parameter) -> [ Types.Capability_parameter parameter ]
-      | Some (Unknown report) -> [ Types.Capability_error report ]
       | _ -> raise_bug "`generic %s` is not resolved as a capability parameter" name.text)
   | Self_capabilities key -> (
       match List.assoc_opt key.text context.self_capabilities with
@@ -704,7 +698,6 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
                    capability;
                    method_ = Option.map (fun (method_ : Syntax.name) -> method_.text) method_;
                  }))
-    | Some (Unknown report) -> Error report
     | _ -> report_error (Calls_not_a_capability { at = Written path.id; written })
   in
   let costs =
@@ -1066,7 +1059,6 @@ let elaborate_type_head context owner (head : Syntax.type_head) =
                written = Names.cover_path head.path;
                kind = Names.convert_named kind;
              }) )
-  | Some (Unknown report) -> (generics, Types.Error report)
   | _ -> raise_bug "the type head `%s` is not resolved" (show_path head.path)
 
 let elaborate_fields context (written : Syntax.field list) =

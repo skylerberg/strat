@@ -74,7 +74,6 @@ let describe (spans : Source.Definition_span.t array) base (target : Resolve.tar
   | Some Visited -> "visited"
   | Some Final -> "final"
   | Some (Specification_function _) -> "specification function"
-  | Some (Unknown _) -> "unknown"
 
 let expect_reference ?(others = []) text ~name:(written, occurrence) expected =
   let packages = setup (("app.main", text) :: others) in

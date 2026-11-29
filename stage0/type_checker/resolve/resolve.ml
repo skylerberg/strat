@@ -31,7 +31,6 @@ type target = Walk.target =
   | Visited
   | Final
   | Specification_function of specification_function
-  | Unknown of Catalog.reported
 
 type bracket = Walk.bracket = Index | Type_arguments | Method_bracket
 type section = Walk.section = Interface | Contract | Body
@@ -164,9 +163,9 @@ let resolve (lookups : Names.lookups) (key : Names.key) =
     let resolved =
       { names = walked.names; brackets = walked.brackets; holes = List.rev walked.holes }
     in
-    match walked.diagnostics with
-    | [] -> Ok { resolved; used_imports = List.sort compare walked.used_imports }
-    | diagnostics -> Error (List.rev diagnostics)
+    match (walked.diagnostics, walked.unresolved) with
+    | [], [] -> Ok { resolved; used_imports = List.sort compare walked.used_imports }
+    | diagnostics, _ -> Error (List.rev diagnostics)
   in
   List.map
     (fun section ->
