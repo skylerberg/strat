@@ -332,7 +332,7 @@ val replace_module_law_proofs :
   t -> package:string -> module_:int -> law_proof list -> law_proof list
 
 val has_module : t -> schema -> module_:int -> bool
-val list_existing_modules : t -> schema -> modules:int list -> int list
+val list_existing_modules : t -> modules:(Path.package * int) list -> int list
 val find_place : t -> schema -> definition:int -> (string * int) option
 val find_file_order : t -> schema -> definition:int -> (string * int) option
 val find_text : t -> schema -> definition:int -> string option

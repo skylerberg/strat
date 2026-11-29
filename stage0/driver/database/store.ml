@@ -1802,18 +1802,34 @@ let has_module store schema ~module_ =
        schema schema)
     [ Integer module_ ]
 
-let list_existing_modules store schema ~modules =
-  match List.sort_uniq Int.compare modules with
-  | [] -> []
-  | modules ->
-      let schema = name_schema schema in
-      Sql.list_rows store.sql
-        (Printf.sprintf
-           "SELECT ids.value FROM json_each(?1) ids WHERE EXISTS (SELECT 1 FROM %s.file f WHERE \
-            f.module = ids.value) OR EXISTS (SELECT 1 FROM %s.entry e WHERE e.module = ids.value)"
-           schema schema)
-        [ Text (encode_integers modules) ]
-        (fun row -> Sql.read_integer row 0)
+let list_grouped_by_schema store pairs =
+  let by_schema = Hashtbl.create 4 in
+  List.iter
+    (fun (package, value) ->
+      let schema = locate_schema store package in
+      Hashtbl.add by_schema schema value)
+    pairs;
+  let schemas =
+    List.sort_uniq compare (Hashtbl.fold (fun schema _ schemas -> schema :: schemas) by_schema [])
+  in
+  List.map (fun schema -> (schema, Hashtbl.find_all by_schema schema)) schemas
+
+let list_existing_modules store ~modules =
+  List.concat_map
+    (fun (schema, module_ids) ->
+      match List.sort_uniq Int.compare module_ids with
+      | [] -> []
+      | module_ids ->
+          let schema = name_schema schema in
+          Sql.list_rows store.sql
+            (Printf.sprintf
+               "SELECT ids.value FROM json_each(?1) ids WHERE EXISTS (SELECT 1 FROM %s.file f \
+                WHERE f.module = ids.value) OR EXISTS (SELECT 1 FROM %s.entry e WHERE e.module = \
+                ids.value)"
+               schema schema)
+            [ Text (encode_integers module_ids) ]
+            (fun row -> Sql.read_integer row 0))
+    (list_grouped_by_schema store modules)
 
 let find_place store schema ~definition =
   let schema = name_schema schema in

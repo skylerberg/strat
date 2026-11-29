@@ -136,9 +136,9 @@ let decode_checked_body offset cells : Infer.checked =
     form = Tracker.unmarshal cells.(offset);
     tables = Tracker.unmarshal cells.(offset + 1);
     used_packages = [];
-    capability_uses = Tracker.unmarshal cells.(offset + 2);
-    places_without_keyword = Tracker.unmarshal cells.(offset + 3);
-    mode_keywords = Tracker.unmarshal cells.(offset + 4);
+    capability_uses = Types.no_capabilities;
+    places_without_keyword = Tracker.unmarshal cells.(offset + 2);
+    mode_keywords = Tracker.unmarshal cells.(offset + 3);
   }
 
 let body : checked_body Tracker.fact =
@@ -146,9 +146,7 @@ let body : checked_body Tracker.fact =
     ~groups:
       [
         (Body_mir, [ "mir" ]);
-        (Body_form, [ "form" ]);
-        (Body_tables, [ "tables" ]);
-        (Capability_uses, [ "capability_uses" ]);
+        (Body_form, [ "form"; "tables" ]);
         (Ownership_modes, [ "places_without_keyword"; "mode_keywords" ]);
       ]
     ~encode:(fun { checked; mir } ->
@@ -156,7 +154,6 @@ let body : checked_body Tracker.fact =
         Tracker.marshal mir;
         Tracker.marshal checked.form;
         Tracker.marshal checked.tables;
-        Tracker.marshal checked.capability_uses;
         Tracker.marshal checked.places_without_keyword;
         Tracker.marshal checked.mode_keywords;
       ])
@@ -169,27 +166,15 @@ let make_body_view target columns decode =
 
 let checked_body : Infer.checked Tracker.view =
   make_body_view Body_form
-    [ "form"; "tables"; "capability_uses"; "places_without_keyword"; "mode_keywords" ]
+    [ "form"; "tables"; "places_without_keyword"; "mode_keywords" ]
     (decode_checked_body 0)
 
 let body_mir : Mir.body_part Tracker.view =
   make_body_view Body_mir [ "mir" ] (fun cells -> Tracker.unmarshal cells.(0))
 
-let body_tables : Infer.tables Tracker.view =
-  make_body_view Body_tables [ "tables" ] (fun cells -> Tracker.unmarshal cells.(0))
-
-let capability_uses : Types.capability_set Tracker.view =
-  make_body_view Capability_uses [ "capability_uses" ] (fun cells -> Tracker.unmarshal cells.(0))
-
 let ownership_modes : ((Syntax.id * Language.Mode.t) list * Core.mode_keyword list) Tracker.view =
   make_body_view Ownership_modes [ "places_without_keyword"; "mode_keywords" ] (fun cells ->
       (Tracker.unmarshal cells.(0), Tracker.unmarshal cells.(1)))
-
-let usage_check : unit Tracker.fact =
-  Tracker.make_fact ~stage:Check_usage ~table:"usage_check" ~id_column:"definition" ~fixed:[]
-    ~groups:[ (Usage_check, []) ]
-    ~encode:(fun () -> [])
-    ~decode:(fun _ -> ())
 
 let ownership : (Core.id list * Core.id list) list Tracker.fact =
   Tracker.make_fact ~stage:Check_ownership ~table:"ownership" ~id_column:"definition" ~fixed:[]
