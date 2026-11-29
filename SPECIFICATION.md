@@ -5,6 +5,31 @@ decide a program's semantics and whether it compiles. [DESIGN.md](DESIGN.md)
 gives the reasons for these rules, and [PACKAGES.md](PACKAGES.md) defines
 packages.
 
+## Contents
+
+- [Notation](#notation)
+- [Source files](#source-files)
+- [Lexical elements](#lexical-elements): [Names](#names), [Keywords](#keywords), [Number literals](#number-literals), [String literals](#string-literals), [Punctuation](#punctuation), [Rejected sequences](#rejected-sequences), [Line breaks](#line-breaks)
+- [Files and definitions](#files-and-definitions): [Scope](#scope)
+- [Types](#types): [Built-in types](#built-in-types), [Type definitions](#type-definitions), [Tuple types](#tuple-types), [Recursive types](#recursive-types), [Type expressions](#type-expressions), [Generic parameters](#generic-parameters), [Invariants](#invariants)
+- [Values and ownership](#values-and-ownership): [Parameter modes](#parameter-modes), [Copying](#copying), [Views](#views)
+- [Constants](#constants)
+- [Functions](#functions): [Calls and arguments](#calls-and-arguments), [Explicit type arguments](#explicit-type-arguments), [Clauses](#clauses), [Conditions](#conditions), [Changed parts](#changed-parts), [Termination](#termination), [Cost clauses](#cost-clauses), [Function types](#function-types), [Capability parameters](#capability-parameters), [Callback contracts](#callback-contracts)
+- [Methods](#methods): [Overloads by receiver mode](#overloads-by-receiver-mode), [Lending methods](#lending-methods), [Cursors](#cursors)
+- [Statements and blocks](#statements-and-blocks): [Patterns](#patterns), [`match`](#match), [`is`](#is), [`let ... else`](#let--else), [Updating records](#updating-records), [Lambdas](#lambdas), [Errors](#errors), [Loops](#loops), [Ranges](#ranges), [Collection literals](#collection-literals), [Indexing](#indexing)
+- [Expressions](#expressions): [Operators](#operators), [Integers](#integers), [Floats](#floats)
+- [Failure](#failure)
+- [Capabilities](#capabilities): [Unused capabilities](#unused-capabilities), [Standard capabilities](#standard-capabilities), [Handles](#handles), [main](#main)
+- [Parallelism](#parallelism)
+- [Concurrency](#concurrency): [Shared state](#shared-state)
+- [Strings](#strings): [Tagged templates](#tagged-templates)
+- [Traits and laws](#traits-and-laws): [Implementations](#implementations), [Associated types](#associated-types), [Associated capability sets](#associated-capability-sets), [Equality](#equality), [Deriving](#deriving), [Method lookup](#method-lookup)
+- [Tests](#tests)
+- [Proofs](#proofs): [Bodies and contracts in proofs](#bodies-and-contracts-in-proofs), [Circular proofs](#circular-proofs), [Writing specifications](#writing-specifications)
+- [Unfinished code](#unfinished-code)
+- [Debug output](#debug-output)
+- [Modules and visibility](#modules-and-visibility): [Module paths](#module-paths), [The prelude](#the-prelude), [Visibility](#visibility)
+
 ## Notation
 
 The grammar is written in EBNF:
@@ -111,24 +136,23 @@ says, and is an ordinary name elsewhere:
 | `log(...)`, `power(...)` | Functions on exact integers, inside a specification |
 | `result` | The return value, inside `ensures` and `cost` |
 | `old(e)` | The value of `e` when the function was called, inside a specification |
-| `identical(a, b)` | Whether two values of one type are the same value, inside a specification |
-| `visited` | In a `for` loop's clauses, the `Sequence` of the values of the iterations before |
+| `identical(a, b)` | Whether two values of the same type are identical, inside a specification |
+| `visited` | In a `for` loop's clauses, the `Sequence` of values from prior iterations |
 | `final(result)` | In a lending method's `ensures`, the lent part as the caller left it |
-| `by`, `bit_vector`, `evaluation` | After an `assert`'s condition: `assert condition by bit_vector`, `assert condition by evaluation` |
-| `generic` | In a `uses` list, before the name of a capability parameter |
+| `by`, `bit_vector`, `evaluation` | After an `assert` condition: `assert condition by bit_vector`, `assert condition by evaluation` |
+| `generic` | In a `uses` list, before a capability parameter name |
 | `tuple` | Before `type`: a tuple type (see [Tuple types](#tuple-types)) |
 
-A parameter cannot be named `result`, a parameter of a lending method cannot
-be named `final`, and no function can be named `old` or `identical`. The
-reserved word `ensures` also follows a `.`, where `visit.ensures(...)` names
-the postcondition of a function passed (see
-[Callback contracts](#callback-contracts)). In
+A parameter cannot be named `result`, a lending method's parameter cannot be
+named `final`, and no function can be named `old` or `identical`. The
+keyword `ensures` may also follow `.`, where `visit.ensures(...)` names a
+callback's postcondition (see [Callback contracts](#callback-contracts)). In
 `fn wait(time: Duration) cost time O(time.seconds())`, the second `time` is
-the resource and the third the parameter.
+the resource and the third is the parameter.
 
-Inside a `cost` bound, a call of `log`, `power`, or a cost function always
-names the function of the table. In any other specification, a local or a
-definition of the module named `log` or `power` takes precedence.
+Inside a `cost` bound, `log`, `power`, and the cost functions always refer
+to the table entries above. In any other specification, a local or module
+definition named `log` or `power` takes precedence.
 
 ### Number literals
 
@@ -150,58 +174,58 @@ binary_digit  = "0" | "1" ;
 octal_digit   = "0" ... "7" ;
 ```
 
-A number literal is never directly followed by a name character, so `3u8`
+A number literal cannot be directly followed by a name character, so `3u8`
 is an error.
 
-Literal's types are inferred, as in `let small: UInt8 = 3`. A local declared
-from literals alone takes its type from its first use that decides it: after
-`let limit = 10`, `count < limit` with a `UInt8` count makes `limit` a `UInt8`,
-and so does `let digit: UInt8 = index` in the body of `for index in 0..10`. The
-use may follow a method call on the local, which then computes for the decided
-type: after `let mask = 255`, `mask.count_zeros()` is 0 when a later `let small:
-UInt8 = mask` makes `mask` a `UInt8`, and 56 without it. When nothing decides
-it, a literal has the first of `Int64`, `UInt64`, and `Float64` that its value
-fits and its uses allow, so `9223372036854775808` is a `UInt64`.
+Literal types are inferred from context, as in `let small: UInt8 = 3`. A
+local initialized purely from literals takes its type from the first use
+that constrains it: after `let limit = 10`, comparing `count < limit` with a
+`UInt8` count types `limit` as `UInt8`, and `let digit: UInt8 = index` in
+`for index in 0..10` types `index` as `UInt8`. Earlier method calls on the
+local compute for that resolved type: after `let mask = 255`,
+`mask.count_zeros()` is 0 if a later `let small: UInt8 = mask` resolves
+`mask` to `UInt8`, and 56 otherwise. If nothing constrains a literal, it
+defaults to the first of `Int64`, `UInt64`, or `Float64` that fits its value
+and satisfies its uses, so `9223372036854775808` defaults to `UInt64`.
 
-- A literal operand of an arithmetic operator, a comparison, or a range takes
-  the other operand's type when its value fits that type: in `count + 1` with
-  a `UInt8` count, the `1` is a `UInt8`. Otherwise it has its default type, as
-  the `2` in `duration * 2` does. Two literal operands have one type, so an
-  integer literal and a float literal are an error. An expression made only
-  of literals waits for the same decision. In a specification, a literal that
-  fits neither operand's type is an `Integer`, and `Integer` is its default,
-  so `span * 2` there needs a literal with a type.
-- A shift amount is an unsigned integer, and a literal one is a `UInt64` by
-  default.
-- A literal that does not fit its type is an error. A negated literal is
-  checked after the negation, so `-128` fits an `Int8`.
-- A literal whose type is a type parameter bounded by an integer trait fits
-  every type that implements the trait: -128 to 127 under `SignedInteger`, 0
-  to 255 under `UnsignedInteger`, and 0 to 127 under `FixedWidthInteger`.
-- A literal meets a bound of a sealed number trait that every type it may
-  have implements. A sealed bound that only some of those types implement
-  narrows the literal to them: `kept(3)` with `Value: UnsignedInteger` makes
-  the `3` a `UInt64`. A literal meets any other bound once its type is
-  decided. Until then, a lookup proceeds as if the bound is met: after
-  `let range = 0..3`, `for index in range` finds `Range`'s `Iterable`, and
-  the loop's body may still decide the type, which must then meet
-  `Countable`.
-- A method call on an undecided literal looks up the method in the sealed
-  number traits that some of the literal's types implement, and in the traits
-  those require. A method found there narrows the literal to the implementors
-  of the sealed trait that provides it: `count.integer_square_root()` makes
-  `count` an unsigned integer, `level.negate()` makes `level` a signed
-  integer, and `count.saturating_add(1)` leaves `count` undecided. Any other
-  method gives the literal its default type at the call, and so does a method
-  that two unrelated traits declare: `first.absolute_difference(4)` makes
-  `first` an `Int64`, since both `SignedInteger` and `UnsignedInteger` declare
-  `absolute_difference`.
-- A statement whose type depends on an undecided literal through an
-  operator's or a trait's result gives the literal its default type at the
-  statement's end, and so does reading a member, an index, or a method of
-  such a result: after `let count = 2`, `let scaled = span * count` and
-  `(span * count).ticks` make `count` an `Int64` when `Span` implements
-  `Multiply[Int64]`.
+- **Binary operands:** A literal operand of an arithmetic operator,
+  comparison, or range takes the other operand's type if its value fits;
+  otherwise it takes its default type (as `2` does in `duration * 2`). Two
+  literal operands share the same type, so mixing an integer literal and a
+  float literal is an error. An expression built solely from literals waits
+  for the same resolution. In a specification, an unconstrained literal
+  defaults to `Integer`, so mixed-type operators such as `span * 2` require
+  a typed operand.
+- **Shift amounts:** A shift amount is an unsigned integer, defaulting to
+  `UInt64` for literals.
+- **Range checks:** A literal that does not fit its resolved type is an
+  error. Negated literals are checked after negation, so `-128` fits `Int8`.
+- **Generic integer bounds:** A literal typed as a generic parameter bounded
+  by a sealed integer trait must fit every conforming type: -128 to 127 for
+  `SignedInteger`, 0 to 255 for `UnsignedInteger`, and 0 to 127 for
+  `FixedWidthInteger`.
+- **Trait bounds on undecided literals:** A sealed numeric bound satisfied
+  by only a subset of a literal's candidate types narrows those candidates:
+  `kept(3)` with `Value: UnsignedInteger` resolves `3` to `UInt64`. Other
+  bounds are deferred until the literal's type resolves, allowing lookup to
+  proceed in the meantime (for example, `for index in range` after
+  `let range = 0..3` resolves `Range`'s `Iterable` while letting the loop
+  body choose the integer type, which must then satisfy `Countable`).
+- **Method calls on undecided literals:** Lookup searches the sealed numeric
+  traits implemented by the literal's candidate types (and their
+  supertraits). A method unique to one sealed trait narrows the candidates
+  accordingly: `count.integer_square_root()` narrows `count` to unsigned
+  integers, `level.negate()` narrows `level` to signed integers, and
+  `count.saturating_add(1)` leaves `count` undecided. Any other method, or a
+  method declared by two unrelated traits (such as `absolute_difference` on
+  both `SignedInteger` and `UnsignedInteger`), forces the literal to its
+  default type at the call.
+- **Statement boundaries:** If a statement's type depends on an undecided
+  literal through an operator or trait result (or through field access,
+  indexing, or a method call on that result), the literal takes its default
+  type at the end of the statement. For example, after `let count = 2`,
+  `let scaled = span * count` and `(span * count).ticks` resolve `count` to
+  `Int64` when `Span` implements `Multiply[Int64]`.
 
 ### String literals
 
@@ -330,29 +354,26 @@ its file or its position in the file.
 
 ### Scope
 
-- A name in a body is looked up in its scope, then among the definitions of
-  its module, then in the prelude.
-- A local, a parameter, or a generic parameter cannot shadow another of an
-  enclosing scope, or a prelude name. `let name = name.trim()` is an error.
-- A local or a parameter may shadow a function, a constant, or a theorem of
-  its module, and a module.
-- A generic parameter cannot shadow a type, a trait, or a capability of its
-  module, so `impl Shown for Box[Marker]` is an error where `Marker` is a
-  type of the module.
-- In an expression, a name before `.` is a local, a module that the file's
-  `use` lines import, a definition of the file's module, or a package that
-  module can use. A local shadows the other three: in
-  `for network in subnets { network.contains(address) }`, `network` is the
-  local even in a file that imports the `network` module.
-- A module's names never repeat: a definition cannot have the name of a
-  submodule of its module, and a file cannot import a module whose last name
-  is a definition of its module.
-- A package is named in the manifest, not in the module, so a definition may
-  have the first name of a package's path. A path that starts with that name
-  is an error, since it could name either.
-- After a module, a path names the longest module it can, then a definition
-  of that module: in `standard.json.parse`, `standard.json` is the module and
-  `parse` is its function.
+- A name in a body is resolved in local scopes (innermost first), then the
+  module's definitions, then the prelude.
+- A local, parameter, or generic parameter cannot shadow another in an
+  enclosing scope or a prelude name (`let name = name.trim()` is an error).
+- A local or parameter may shadow a function, constant, theorem, or module.
+- A generic parameter cannot shadow a type, trait, or capability of its
+  module, so `impl Shown for Box[Marker]` is an error if `Marker` is a type
+  in the module.
+- In an expression, a name before `.` resolves as a local, an imported
+  module, a module definition, or a package name, with locals shadowing the
+  other three: in `for network in subnets { network.contains(address) }`,
+  `network` is the local even if the file imports a `network` module.
+- Within a module, definitions, submodules, and imported module short names
+  must be distinct.
+- Because package names come from the manifest, a module may define a name
+  matching a package's first path segment; any path starting with that
+  ambiguous name is an error.
+- After a module prefix, a path matches the longest module path before
+  selecting a definition: in `standard.json.parse`, `standard.json` is the
+  module and `parse` is its function.
 
 ## Types
 
@@ -505,18 +526,17 @@ generic_parameter = UPPER_NAME [ ":" bound ]
 bound             = path_type { "+" path_type } ;
 ```
 
-- A `LOWER_NAME` parameter has type `UInt64`, and its value is known when the
-  code is compiled.
-- A generic function cannot call itself, or a function in a cycle with it,
-  with a type argument built from its own type parameters, and a generic
-  type cannot contain itself with other arguments.
-- **A type's or a trait's arguments meet the bounds of its parameters**
-  wherever it is written, the head of an `impl` or of a method included.
-  Where `type Sorted[Element: Ordered]`, the head
-  `impl Display for Sorted[Element]` is an error, and is written
-  `impl Display for Sorted[Element: Ordered]`. Where
-  `trait Getter[Value: Display]`, `impl Getter[Point] for Box` needs
-  `Point: Display`.
+- A `LOWER_NAME` parameter has type `UInt64`, and its value is known at
+  compile time.
+- A generic function cannot call itself (directly or mutually) with a type
+  argument constructed from its own type parameters, and a generic type
+  cannot contain itself with different type arguments.
+- **Type and trait arguments must satisfy their declared bounds** wherever
+  written, including in `impl` and method headers. Given
+  `type Sorted[Element: Ordered]`, `impl Display for Sorted[Element]` is an
+  error and must be written `impl Display for Sorted[Element: Ordered]`.
+  Given `trait Getter[Value: Display]`, `impl Getter[Point] for Box`
+  requires `Point: Display`.
 
 ### Invariants
 
@@ -534,43 +554,34 @@ public type Interval =
 ```
 
 - `self` names the value, and a record's fields can be named directly.
-- Repeated invariants all hold, and each may rely on the ones before it.
-- An invariant cannot call a function whose proof depends on the
-  invariant's type (see [Circular proofs](#circular-proofs)). A function that
-  uses a value of the type assumes the invariant, so the invariant would be
-  proven from itself. `invariant self.value() <= 10` is such an error, and
-  so is `invariant through(count) >= 0` where `through` builds a value of
-  the type. An invariant states its condition over the fields of `self`, and
-  may call a function of a field's type, as `invariant used <= span.width()`
-  does. The same rule holds for a `potential`.
-- Invariants are proven, never checked when the program runs. An invariant
-  holds wherever other code can observe the value: when it is built,
-  directly or with `with`, passed to a call, or returned, and when its
-  holder ends: a `var` at the end of its scope, and a `mut` parameter or
-  `mut self` when the function returns. A `with` is checked after all of
-  its updates. An element of a `List` or an `Array` meets it
-  when a write to the element or to a part of it ends, as in
-  `spans[0].low = 1` or `bump(mut spans[0].low)`, since the next read of
-  the element assumes it. A write that a call makes ends when the call
-  returns, so the call's `ensures` are known: the element meets its
-  invariant after `bump` where `bump` ensures enough, and after a step on
-  the element, `mut spans[0].widen()`, where the step restores it.
-- An invariant clause that calls a definition private to its type's
-  module is known only in that module. Another module assumes the clause of
-  every value of the type and proves it only of a value it was given or a
-  call returned, so it cannot build a value of the type from its fields when
-  the clause must hold.
-- A private method that takes `mut self` is a step of an update: the
-  invariant of its `self` is neither assumed when it is called nor required
-  when it returns. The invariants of its fields' types are both: a step
-  assumes that a `String` field holds UTF-8, and leaves it holding UTF-8.
-  A method written in a trait, a capability, or an `impl` is never one: a caller that reaches it through the trait assumes that
-  `self` meets its invariant when the call returns, and would otherwise
-  observe a broken value. For the same reason a step is not a function
-  value: `apply(mut span, Span.narrow)` is an error, and
-  `apply(mut span, fn(narrowed) { mut narrowed.narrow() })` is accepted
-  where the lambda leaves `narrowed` meeting its invariant. A step states
-  its precondition and postcondition with `requires` and `ensures`:
+- Multiple `invariant` clauses all hold, and each may rely on the clauses
+  before it.
+- An invariant (or `cost potential`) cannot call a function whose proof
+  depends on its type (see [Circular proofs](#circular-proofs)), whether it
+  takes `self` (`invariant self.value() <= 10`) or constructs the type
+  indirectly (`invariant through(count) >= 0`). It states its condition over
+  the fields of `self` and may call functions on field types, as in
+  `invariant used <= span.width()`.
+- Invariants are proven at compile time, never checked at run time. An
+  invariant must hold whenever external code can observe the value: upon
+  construction (directly or after all updates of `with`), when passed to a
+  call or returned, at the end of a `var`'s scope, and on return from a
+  `mut` parameter or `mut self`. A `List` or `Array` element must satisfy
+  its invariant when a write to it or to a part of it completes (including
+  after a mutating call or update step returns).
+- An invariant clause that calls a module-private definition is visible only
+  in that module. Other modules assume the clause for existing values and
+  can prove it only for values obtained from parameters or calls, so they
+  cannot construct the type directly from its fields.
+- A private `mut self` method is an *update step*: it neither assumes `self`'s
+  invariant on entry nor proves it on return, while still assuming and
+  preserving the invariants of its fields' types (such as a `String` field
+  holding valid UTF-8). Methods in traits, capabilities, and `impl`s are
+  never update steps, and an update step cannot be named as a function value
+  (`apply(mut span, Span.narrow)` is an error, whereas
+  `apply(mut span, fn(narrowed) { mut narrowed.narrow() })` is valid if the
+  lambda restores the invariant). An update step states its own `requires`
+  and `ensures`:
 
   ```truss
   fn SortedList[Element: Ordered].sift_into_place(mut self, index: UInt64)
@@ -667,15 +678,15 @@ fn Option[Value].take(mut self) -> Option[Value] {
   from a type's fields, except for an opaque type, which has them only when
   it declares them with `derives`. The compiler checks the declaration, and
   other packages rely only on it.
-- A generic type has them under the conditions its fields give. Generic
-  code copies only where a bound allows it.
+- A generic type implements `Copyable` or `Plain` under the bounds required
+  by its fields. Generic code may copy only when a `Copyable` bound allows
+  it.
 
 ### Views
 
-A view refers to the elements of a `List` or the bytes of a `String` that
-another value owns. A read-only parameter, a `let` bound to a place or to a
-string literal, the variable of a `for x in items` loop, and a range are
-views:
+A view refers to the elements of a `List` or the bytes of a `String` owned
+by another value. Read-only parameters, `let` bindings of places or string
+literals, `for x in items` loop variables, and ranges are views:
 
 ```truss
 let middle = items[1..4]
@@ -684,9 +695,9 @@ mut items.push(9)
 ```
 
 `items[1..4]` is a place of type `List[Int64]`. Binding it allocates nothing
-and copies no element. While a view is live, that is, until its last use, the
-place that it views cannot be mutated or moved. Here `push` is allowed
-because `middle` is not used after it.
+and copies no elements. While a view is live (until its last use), the
+underlying place cannot be mutated or moved. Here `push` is allowed because
+`middle` is not used afterward.
 
 A view that is stored or returned is declared with `view`:
 
@@ -698,104 +709,87 @@ fn first_word(text: String) -> view String
 var longest: view String = words[0]
 ```
 
-- **`view T` is the type of a view of a `T`,** where `T` is a `List` or
-  `String`. It has the layout and the methods of `T`, is read-only, and is
-  `Plain`: a copy of it views the same elements, and dropping it frees
-  nothing.
-- **A place of type `T` converts to a `view T`** where one is expected: in
-  an argument, a field of a constructed value, an element of a literal, an
-  annotated binding, an assignment, and a returned value. An `Array` converts
-  to the `List` of its elements where a read-only or `mut` `List` or a
-  view of one is expected.
-- **A place given where a type parameter is undecided is viewed.** In
-  `let found = Some(names[0])`, nothing but the argument decides the type
-  parameter of `Option`. The argument is a place of a `String`, written
-  without `own`, so the type argument is `view String` and `found` is an
-  `Option[view String]`.
-  - The rule covers an `own` parameter of a generic function, a field of a
-    constructed value, an element of a list literal, and a key or a value of
-    a map literal.
-  - The place is of a `List` or a `String`. It may be a constant or a part
-    that a method lends read-only.
-  - `Some(own name)` moves `name`, and `Some(names[0].copy())` copies the
-    element. Each is an `Option[String]`.
-  - A place is viewed only where a view meets every bound of the type
-    parameter. Given to a `Value: Storable`, the place is an owned value
-    that cannot be moved.
-  - Arguments decide a type parameter in the order written. After
-    `pick("fig".copy(), second: names[0])` has decided `String`, the element
-    is an owned value that cannot be moved. A declared type, as in
-    `let found: Option[String] = Some(names[0])`, decides before any
-    argument.
-- **A view converts to no owned value.** `copy()` makes a `List` or a
-  `String` that owns copies of the viewed elements, and a view where an
-  owned value is needed is an error with that fix.
-- **A read-only parameter takes a view whatever its declared type says.**
-  A parameter declared `List[String]` takes a `List[view String]`, and one
-  declared `Map[String, Int64]` is looked up with a `view String`: in a
-  read-only argument, types are compared without `view`.
-- **A parameter declared `view T` may be stored.** A parameter declared `T`
-  is lent for the call. One declared `view T` views the caller's place for
-  as long as the callee's `mut` parameter, `mut self`, or result may hold
-  it, so the function can store it there. Storing a view of a parameter
-  declared `T` is an error with a fix that declares it `view`: the caller's
-  place would be mutated while the stored view is live.
-- **Nothing is written through a view.** It is passed `mut` to nothing, its
-  elements are not assigned, and a `mut` loop does not go over it. A `var`
-  declared `view T` can be assigned: it then views other elements.
-- **A `let` binds a place read-only, and a `var` binds an owned value.**
-  `let rest = items[1..]` views the range. `var rest = items[1..]` is an
-  error, since the elements cannot be moved out of `items`: it is written
-  `var rest = items[1..].copy()` or `var rest: view List[Int64] = items[1..]`.
-  A `let` whose value is an `if`, a `match`, or a block is a view when every
-  branch gives a place of a `List` or a `String`.
-- **Being a view is a property of a type.** `view T` and a lambda that reads
-  local variables are views, and so is any type that holds one anywhere,
-  such as a record with a `view String` field or a `List[view String]`.
-- **`Storable`** is the prelude trait of every type that is not a view,
-  which the compiler derives and no type declares.
-- **A view never outlives the place that it views.** It can be bound, held
-  in local records and collections, and passed as an argument, but it cannot
-  go where a `Storable` value is needed.
-- **A function returns a view only of the places its parameters view, or of
-  the parameters themselves.** The caller treats the result as viewing
-  everything that its read-only and view arguments view. An argument that
-  is `Plain` lends nothing, unless it holds an `Array`: an array is stored
-  in place, so a view of its elements views the argument. A value cannot
-  hold a view of a part of itself.
-- **A view implements a trait through the `impl` of its viewed type.**
-  `view T` implements `Trait` when this `impl` would be accepted: each
-  method that the `impl` of `Trait` for `T` writes is forwarded, as
-  `T.method(self, other)`, and each method that it inherits from the trait
-  is inherited again, with the view as `Self`. Every rule for an `impl`
-  applies to it. The view implements each trait that `Trait` requires, and
-  a forwarded call passes its arguments as any call does: a view passes to a
-  read-only parameter of its viewed type, and to no `own` or `mut` one. So a
-  `view String` is `Equal`, `Hash`, `Display`, and `Ordered`: a
-  `List[view String]` is sorted in place, and a `Map[view String, Int64]` is
-  keyed by views. A view implements no trait whose `impl` writes a method
-  that takes `self` by `mut` or `own`, or that returns `Self`.
-- **`mut` access is never stored.** It has a name only as a `mut` parameter,
-  a `mut` loop's variable, or a lambda's `mut` parameter, and lasts for that
-  call, iteration, or `provide mut` block. Disjoint ranges of one `List` or
-  `Array` can be passed `mut` side by side, as in
-  `sort(mut items[..middle])` and `sort(mut items[middle..])`, when the
-  prover shows that they do not overlap.
-- **A range is passed `mut` only to a parameter whose elements alone
-  change.** The callee declares `modifies items[..]`
-  ([Changed parts](#changed-parts)), so it assigns and mutates elements but
-  cannot change the length: a `push` through a range would write past the
-  range into the elements that follow it.
-- **A temporary is dropped at the end of its statement,** except where a
-  `let` keeps it until the end of the block that holds the `let`. A `let`
-  keeps the base of a range or an element that it binds, directly or through
-  fields, and a temporary that its value converts to a view. It also keeps
-  such a temporary in a field of a record or variant that its value
-  constructs, in a field that a `with` replaces, and in an element of an
-  array literal. So `let middle = make_list()[1..4]` keeps the list for as
-  long as `middle` can be used. A `let` keeps no other temporary, such as
-  the argument in `let first = first_word(make_text())`. A view cannot be
-  used after the temporary or the local that it views is dropped.
+- **`view T` is a view of `T`,** where `T` is `List` or `String`. It has the
+  layout and read-only methods of `T`, is read-only, and is `Plain`: copying
+  it views the same elements, and dropping it frees nothing.
+- **A place of type `T` converts to `view T`** wherever a view is expected:
+  arguments, record fields, collection literal elements, annotated bindings,
+  assignments, and return values. An `Array` converts to a `List` of its
+  elements wherever a read-only `List`, `mut List`, or `view List` is
+  expected.
+- **A `List` or `String` place given to an undecided type parameter infers a
+  view.** In `let found = Some(names[0])`, the `String` place without `own`
+  resolves the type parameter to `view String`, giving `Option[view String]`.
+  - Applies to `own` parameters of generic functions, constructed fields,
+    list literal elements, and map literal keys and values.
+  - Applies to places of `List` or `String`, including constants and parts
+    lent read-only by lending methods.
+  - `Some(own name)` moves `name` and `Some(names[0].copy())` copies it,
+    both yielding `Option[String]`.
+  - Applies only when `view T` satisfies every bound on the type parameter;
+    under `Value: Storable`, the place is treated as an owned value (which
+    cannot be moved).
+  - Type parameters resolve left to right from arguments (or first from an
+    explicit type annotation such as `let found: Option[String] = ...`).
+    Once decided as `String` (as in `pick("fig".copy(), second: names[0])`),
+    subsequent places do not infer a view.
+- **A view never converts implicitly to an owned value.** Use `copy()` to
+  allocate an owned `List` or `String`.
+- **Read-only parameters ignore `view` when matching types.** A `List[String]`
+  parameter accepts `List[view String]`, and `Map[String, Int64]` accepts a
+  `view String` lookup key.
+- **A parameter declared `view T` may be stored in the result or a `mut`
+  parameter.** A plain `T` parameter is borrowed only for the duration of
+  the call; storing a view of it is an error.
+- **Nothing is written through a view.** A view cannot be passed `mut`, have
+  its elements assigned, or be iterated with `mut`. A `var` of type `view T`
+  may be reassigned to view different elements.
+- **`let` binds a place read-only; `var` binds an owned value.**
+  `let rest = items[1..]` views the range, whereas `var rest = items[1..]`
+  is an error and must be written `var rest = items[1..].copy()` or
+  `var rest: view List[Int64] = items[1..]`. A `let` initialized by an `if`,
+  `match`, or block is a view when every branch yields a `List` or `String`
+  place.
+- **Being a view is a property of a type.** `view T`, any capturing lambda,
+  and any composite type containing a view (such as a record with a
+  `view String` field or `List[view String]`) are views.
+- **`Storable`** is the compiler-derived prelude trait satisfied by every
+  non-view type; no type declares it explicitly.
+- **A view never outlives the place it views.** It may be bound, passed, and
+  held in local records or collections, but cannot be used where `Storable`
+  is required.
+- **A returned view may view only parameters or places they view.** Callers
+  treat a returned view as borrowing every read-only and view argument
+  except `Plain` arguments that contain no `Array` (an `Array` is stored in
+  place, so viewing its elements borrows the argument). A value cannot hold
+  a view of a part of itself.
+- **A view implements a trait via a derived `impl` from its viewed type.**
+  `view T` implements `Trait` whenever a derived `impl` that forwards each
+  method written in `T`'s `impl` (as `T.method(self, ...)`) and inherits all
+  other trait methods with `Self = view T` satisfies every `impl` rule,
+  including required traits. Forwarded calls pass arguments normally, so a
+  view cannot satisfy `mut` or `own` parameters or return `Self`. Thus
+  `view String` implements `Equal`, `Hash`, `Display`, and `Ordered`,
+  allowing `List[view String]` to be sorted and `Map[view String, Int64]` to
+  be keyed by views.
+- **`mut` access is never stored.** It exists only as a `mut` parameter, a
+  `mut` loop variable, or a lambda's `mut` parameter, lasting for that call,
+  iteration, or `provide mut` block. Disjoint ranges of the same `List` or
+  `Array` can be passed `mut` side by side (such as
+  `sort(mut items[..middle])` and `sort(mut items[middle..])`) when the
+  prover verifies non-overlap.
+- **A range passes `mut` only to a parameter declared `modifies items[..]`**
+  ([Changed parts](#changed-parts)), guaranteeing the callee does not change
+  the length.
+- **A temporary is dropped at the end of its statement,** except when a
+  `let` extends its lifetime to the end of the enclosing block. A `let`
+  extends the lifetime of any temporary converted directly to a view, any
+  temporary base of a bound element or range (directly or through fields),
+  and any such temporary inside a constructed record/variant field, `with`
+  update, or array literal element. For example,
+  `let middle = make_list()[1..4]` keeps the list alive for `middle`,
+  whereas `let first = first_word(make_text())` does not extend `make_text()`.
+  Using a view after its owner is dropped is an error.
 
 ## Constants
 
@@ -812,45 +806,41 @@ public let greeting_length: UInt64 = "hello".length()
 public let word: Regex = Regex"[a-z]+"
 ```
 
-- A *constant expression* is made of literals, other constants, calls of
-  functions and methods, operators and indexes of any type, tagged
-  templates, interpolated strings, quantifiers over a range or a
-  collection, and the records, variants, and collection literals built from
-  those. It names no variable and no parameter. Other code, such as an
-  `if`, a `match`, or a lambda, goes in a function that the expression
-  calls.
-- The value of a constant, a default (see [Calls and
-  arguments](#calls-and-arguments)), and the condition of an assertion by
-  evaluation (see [Statements and blocks](#statements-and-blocks)) are
+- A *constant expression* consists of literals, constants, function and
+  method calls, operators, indexing, tagged templates, interpolated strings,
+  quantifiers over ranges or collections, and records, variants, or
+  collection literals built from them. It names no local variables or
+  parameters and contains no `if`, `match`, or lambdas (which belong in a
+  called pure function).
+- Constant definitions, parameter defaults ([Calls and
+  arguments](#calls-and-arguments)), and `assert ... by evaluation`
+  conditions ([Statements and blocks](#statements-and-blocks)) are all
   constant expressions.
-- A constant expression uses no capability, so each call in it terminates
-  and cannot panic. Each call meets its callee's `requires`.
-- A constant expression is evaluated once, when the code is checked, and
-  the program holds the result as data. An evaluation that uses more than
-  10 seconds of CPU time is an error.
-- A proof that reads a constant knows its value. Where the value calls a
-  function, the proof knows the result of the evaluation as far as it sees
-  the type: a number, a `Bool`, a `Character`, and each field of a record or
-  a variant whose fields are visible to it. It knows a collection, and a type
-  whose fields it does not see, by the contracts of the calls.
-- A constant's value is data. Each value that it stores, the whole value
-  and each field and element of it, is a literal, another constant, or a
-  record or a variant built from such values, or it has a type that holds no
-  function, no handle, and no state that tasks share. A value that a call or
-  an operator builds also has a type that names no type parameter. A
-  collection literal holds its elements, which are values that it stores,
-  and the fields of its own type, which are judged with their type
-  parameters. So `shutdown: Option[Shutdown] = None` and
-  `items: List[Item] = []` are data, and `tasks.Cell.new(0)` is not: every
-  use of the constant would share one mutable cell.
-- A constant's value does not depend on itself: through another constant,
-  through the default of a field that a record or variant in it leaves out,
-  or through the code that it calls.
-- A constant that a type names, as in `Array[UInt8, digest_size]`, calls no
-  function: a type is decided before any code is checked, and the compiler
-  computes such a value from its text. `let digest_size: UInt64 = 1 << 5` is
-  one, and `let digest_size: UInt64 = "digest".length()` is not.
-- Reading a constant or taking a view of it allocates nothing.
+- A constant expression uses no capabilities (so every call terminates and
+  cannot panic) and must prove every callee's `requires`.
+- A constant expression is evaluated once during checking, and the program
+  embeds the result as static data. Evaluation exceeding 10 seconds of CPU
+  time is an error.
+- Proofs know the value of a constant. For a constant that calls functions,
+  proofs know the evaluated value up to visibility boundaries: scalars and
+  fields of visible records and variants are known concretely, while
+  collections and foreign opaque types are known through the contracts of
+  the calls that built them.
+- **A constant's value must be pure data.** Every stored value (the value
+  itself and its fields and elements) must either be constructed solely from
+  literals, constants, records, and variants, or have a type containing no
+  functions, handles, or shared task state. The result of a function call or
+  operator must also have a concrete type mentioning no type parameters.
+  Collection literals are checked on their elements and their own type's
+  fields (with their type parameters). Thus `shutdown: Option[Shutdown] = None`
+  and `items: List[Item] = []` are valid, whereas `tasks.Cell.new(0)` is
+  rejected because it would create shared mutable state.
+- A constant cannot depend on itself through other constants, omitted field
+  defaults, or called functions.
+- A constant used in a type (such as `Array[UInt8, digest_size]`) cannot
+  call functions because it is evaluated syntactically before type checking:
+  `1 << 5` is allowed, whereas `"digest".length()` is not.
+- Reading or viewing a constant allocates nothing.
 
 ## Functions
 
@@ -881,12 +871,13 @@ fn area(shape: Shape) -> Float64 {
 ```
 
 - A function without a result type returns `Unit`.
-- Inside a body, types are inferred one statement at a time: a variable's
-  type comes from its own `let` or `var` and never changes. Where the
-  statement alone cannot decide it, as in `var names = []`, the `let` has a
-  type. The exception is a variable declared from literals alone (see
-  [Number literals](#number-literals)).
-- `self` is only the first parameter of a method (see [Methods](#methods)).
+- Inside a body, type inference stops at the statement: each `let` or `var`
+  fixes its variable's type. When the initializer alone does not decide the
+  type (as in `var names = []`), an explicit type annotation is required.
+  Locals initialized solely from numeric literals are the sole exception
+  (see [Number literals](#number-literals)).
+- `self` may appear only as the first parameter of a method (see
+  [Methods](#methods)).
 
 ### Calls and arguments
 
@@ -905,30 +896,26 @@ copy(destination: backup, source: original)
 let connection = connect(host, secure: false)?
 ```
 
-1. A positional argument, one without a label, passes its value to the
-   parameter at its position.
-2. `label: value` passes `value` to the parameter named `label`.
-3. Labeled arguments follow the positional ones, in any order. A positional
-   argument after a labeled one is an error, and so is a parameter given
-   twice.
+1. Positional arguments match parameters in declaration order.
+2. `label: value` matches the parameter named `label`.
+3. Labeled arguments follow positional ones in any order. A positional
+   argument after a labeled one, or a duplicate parameter, is an error.
 4. Arguments are evaluated in the order written.
 
-- A default is a constant expression (see [Constants](#constants)). An
-  argument for a parameter with a default can be left out, and the call
-  then passes the default's value: a read-only parameter views it, and a
-  `mut` or `own` parameter, like a field, receives a copy. The copy exists
-  even where the type is not `Copyable`, because the value is data: it
-  holds no handle. A default that names a type parameter of its function
-  or type is evaluated once for each instantiation. A function, a method
-  of a type, a capability's method, and a trait's method that has a body
-  can declare a default (see [Traits and laws](#traits-and-laws)).
-- Building a record or a variant takes labeled arguments in any order,
-  evaluated in the order written. A bare name that matches a field's name
-  passes that variable to that field, optionally after a mode keyword. Only
-  a record or variant with exactly one field takes a positional argument, as
-  in `Some(3)`, except a tuple type (see [Tuple types](#tuple-types)).
-- A call through a function value passes its arguments by position, without
-  labels.
+- A parameter default is a constant expression ([Constants](#constants)).
+  Omitting the argument passes the default value: read-only parameters view
+  it, while `mut` and `own` parameters (and record fields) receive a copy
+  (allowed even for non-`Copyable` types because constant data holds no
+  handles). A default referencing a type parameter is evaluated once per
+  instantiation. Functions, type methods, capability methods, and trait
+  methods with bodies may declare defaults ([Traits and
+  laws](#traits-and-laws)).
+- Record and variant construction takes labeled arguments in any order,
+  evaluated as written. A bare variable matching a field name passes to that
+  field (optionally with a mode keyword). Only single-field records/variants
+  (such as `Some(3)`) and [tuple types](#tuple-types) accept positional
+  arguments.
+- Calls through function values pass arguments positionally without labels.
 
 ### Explicit type arguments
 
@@ -939,16 +926,17 @@ let words = List[view String].with_capacity(64)
 ```
 
 Type arguments that cannot be inferred are written in brackets after the
-function's name.
+callee's name.
 
-- `name[...]` holds type arguments when `name` is a generic function, a
-  type, or a trait, and is an index otherwise. After a `.`, it holds type
-  arguments when the name is a method of the receiver.
-- The written arguments give the generic parameters in brackets, in order.
-- A type argument that is a view is written `view T`, as in a declared type.
-- A capability parameter takes no type argument, since it is written at its
-  uses and not in brackets: `for_each[String](names, visit: greet)` gives
-  `Item` alone.
+- `name[...]` passes type arguments when `name` is a generic function, type,
+  or trait, and indexes otherwise. After `.`, it passes type arguments when
+  the name is a method on the receiver.
+- Explicit arguments correspond positionally to the declared generic
+  parameters.
+- A view type argument is written `view T`.
+- Capability parameters take no explicit type arguments because they are
+  inferred from callbacks: `for_each[String](names, visit: greet)` passes
+  only `Item`.
 
 ### Clauses
 
@@ -957,9 +945,11 @@ clause               = "uses" capability_use { "," capability_use }
                      | "requires" expression [ "when" condition ]
                      | "ensures" expression [ "when" condition ]
                      | "decreases" expression { "," expression } [ "when" condition ]
-                     | "modifies" field_path { "," field_path }
+                     | "modifies" modifies_target { "," modifies_target }
                      | "cost" cost [ "when" condition ] ;
-field_path           = ( LOWER_NAME | "self" ) "." LOWER_NAME { "." LOWER_NAME } ;
+modifies_target      = ( LOWER_NAME | "self" )
+                       ( "." LOWER_NAME { "." LOWER_NAME } [ "[" ".." "]" ]
+                       | "[" ".." "]" ) ;
 capability_use       = capability_reference [ "unless" unless_condition ] ;
 capability_list      = capability_reference { "," capability_reference } ;
 capability_reference = path_type
@@ -984,24 +974,24 @@ public fn binary_search[Element: Ordered](sorted: List[Element], target: Element
 
 | Clause | Meaning | Count |
 |---|---|---|
-| `uses` | The capabilities the function may use. Without it, the function uses none. | At most one |
-| `requires` | A precondition, proven at every call | Any |
-| `ensures` | A postcondition, proven for the body | Any |
-| `decreases` | A measure that proves recursion ends | At most one |
-| `modifies` | The parts of `mut` parameters that the function changes. Without it, every part of a `mut` parameter may change. | At most one |
-| `cost` | A proven bound on a resource | Any |
+| `uses` | Capabilities the function may use (omitted means pure) | At most one |
+| `requires` | Precondition proven at every call | Any |
+| `ensures` | Postcondition proven for the body | Any |
+| `decreases` | Termination measure for recursion | At most one |
+| `modifies` | Parts of `mut` parameters the function may change (omitted means any part may change) | At most one |
+| `cost` | Proven resource bound | Any |
 
-- Repeated clauses all hold. Each `requires` may rely on the `requires`
-  before it, and each `ensures` on every `requires` and the `ensures`
-  before it. A clause with a condition relies only on the clauses whose
-  conditions its own implies.
-- A function's *contract* is its `requires`, `ensures`, `decreases`, and
-  `cost` clauses.
-- No clause is evaluated when the program runs.
-- `Self.Uses` and `Source.Uses` name an associated capability set (see
+- Repeated clauses all hold. Each `requires` may rely on preceding
+  `requires`, and each `ensures` may rely on all `requires` and preceding
+  `ensures`. A conditional clause relies only on clauses whose conditions
+  its own condition implies.
+- A function's *contract* consists of its `requires`, `ensures`,
+  `decreases`, and `cost` clauses.
+- No contract clause is evaluated at run time.
+- `Self.Uses` and `Source.Uses` name associated capability sets (see
   [Associated capability sets](#associated-capability-sets)).
-- Every clause but `uses` and `modifies` can end with `when` and a
-  condition, and each capability in `uses` with `unless` and a condition
+- Every clause except `uses` and `modifies` may end with `when` and a bound
+  condition; each capability in `uses` may end with `unless` and a condition
   (see [Conditions](#conditions)).
 
 ### Conditions
@@ -1019,53 +1009,46 @@ public fn List[Element].collect[Source: Cursor[Element = Element]](source: own S
   ensures result.length() <= old(source.remaining()) when Source: FiniteCursor
 ```
 
-A *condition* states that type arguments implement traits. A clause with a
-condition holds for the instantiations that meet it.
+A *bound condition* states trait bounds on type parameters; a clause with a
+condition applies only to instantiations satisfying it.
 
-- `T: Trait` holds where the type argument for `T` implements `Trait`, and
-  `T: First + Second` where it implements both. `&&` joins conditions that
-  all hold.
-- A condition names a type parameter of its definition or of the
-  definition's type or `impl`, or `Self` in a trait or an `impl`, as a bound
-  does. An associated type is named through a type parameter bound to it:
-  `[Element, Items: Cursor[Element = Element]]`, and then
-  `when Element: Display`.
-- A clause holds where its `when` condition holds, and a capability in
-  `uses` is used only where its `unless` condition does not hold. Every
-  clause of a function and of a loop takes a condition: `requires`,
-  `ensures`, `decreases`, `cost`, and `invariant`.
-- **A clause is checked with its condition's bounds,** so it can call the
-  methods of the condition's traits: the `ensures` above calls
-  `source.remaining()`, a method of `FiniteCursor`. The body is checked
-  without them, because it runs for every instantiation.
-- **A clause with a condition is proven where the condition holds.** An
-  `ensures`, a `cost`, an `invariant`, and a measure are proven for the body
-  with the condition's bounds: a call through them has their traits'
-  contracts, and a callee's clause holds where the bounds imply its
-  condition.
-- **A call has each clause of its callee whose condition holds for the
-  call's type arguments.** A condition holds where an `impl` gives it, as a
-  bound does, or where the caller's bounds or the condition of the caller's
-  own clause imply it. `List.collect(word.characters())` uses no
-  `RunForever`, since `Characters` implements `FiniteCursor`.
-  `List.collect(channel.messages())` uses `RunForever`. In a function generic
-  over `Items: Cursor`, `List.collect(own items)` uses
-  `RunForever unless Items: FiniteCursor`.
-- A call whose type arguments leave the condition of a `requires` undecided
-  proves the `requires` with the condition's bounds.
-- A condition on a type built from type parameters holds where an `impl`
-  gives it: `Skip[Source]: FiniteCursor` holds where `Source: FiniteCursor`
-  does, by `impl FiniteCursor for Skip[Source: FiniteCursor]`.
-- A capability that code uses `unless` a condition is available where the
-  function's `uses` names it with no condition, or `unless` a condition that
-  implies the code's. A trait implies the traits it requires, so
-  `RunForever unless Items: Short`, where `Short: FiniteCursor`, covers
-  `RunForever unless Items: FiniteCursor`.
-- A written function type takes no condition. The type of a function named
-  as a value keeps each condition that its type arguments do not decide.
-- A condition that names neither a type parameter nor `Self` is an error,
-  since it is decided where it is written, and so is a clause whose
-  condition no instantiation meets.
+- `T: Trait` holds when the type argument for `T` implements `Trait`, and
+  `T: First + Second` holds when it implements both. `&&` conjoins
+  conditions.
+- A condition names a type parameter in scope (from the definition, type, or
+  `impl`) or `Self` in a trait or `impl`. Associated types are constrained
+  through a type parameter bound to them, such as
+  `[Element, Items: Cursor[Element = Element]]` with `when Element: Display`.
+- A `when` clause applies when its condition holds; an `unless` capability
+  is required only when its condition does not hold. All function and loop
+  clauses (`requires`, `ensures`, `decreases`, `cost`, `invariant`) accept
+  `when`.
+- **Conditional clauses are checked and proven under their condition's
+  bounds.** The `ensures` above may call `source.remaining()` from
+  `FiniteCursor`, and the proof assumes the condition's bounds (including
+  trait contracts and callee clauses implied by those bounds). The body
+  itself is type-checked without the condition's bounds because it runs for
+  all instantiations.
+- **Calls inherit every callee clause whose condition holds.** A condition
+  holds when satisfied by an `impl`, the caller's bounds, or the caller's
+  clause condition. For example, `List.collect(word.characters())` does not
+  use `RunForever` (since `Characters: FiniteCursor`),
+  `List.collect(channel.messages())` does, and a generic caller over
+  `Items: Cursor` uses `RunForever unless Items: FiniteCursor`.
+- If a call's type arguments leave a `requires` condition undecided, the
+  caller proves the `requires` assuming that condition's bounds.
+- Conditional `impl`s propagate conditions: `Skip[Source]: FiniteCursor`
+  holds when `Source: FiniteCursor` holds via
+  `impl FiniteCursor for Skip[Source: FiniteCursor]`.
+- A conditional capability requirement `X unless C` is satisfied if the
+  enclosing `uses` declares `X` unconditionally or `X unless D` where `D`
+  implies `C` (including supertrait implications: `Short: FiniteCursor`
+  means `RunForever unless Items: Short` covers
+  `RunForever unless Items: FiniteCursor`).
+- Written function types cannot carry conditions. Naming a function as a
+  value retains any conditions undecided by its type arguments.
+- A condition mentioning no type parameter or `Self`, or one that no
+  instantiation can satisfy, is an error.
 
 #### Conditions on values
 
@@ -1085,31 +1068,29 @@ fn report(count: UInt64, quiet: Bool)
 }
 ```
 
-- **Any capability can be `unless` a condition on the arguments.** The
-  condition is a `&&` of `Bool` expressions over the parameters, read at
-  entry, as a `requires` is. It is not joined with a bound.
-- **A caller without the capability proves the condition, as it proves a
-  `requires`.** A caller that has the capability proves nothing. A caller
-  that uses `X unless C` proves the condition where `C` holds.
-- **The body is proven with every capability it declares, and once more for
-  each capability with a condition on values:** assuming the condition,
-  without that capability. That run proves every call that uses the
-  capability unreachable. Without `Panic`, every operation that could fail is
-  proven not to; without `RunForever`, every loop and recursion is proven to
-  end.
-- **A specification that calls such a function proves its conditions,** as
-  it proves a callee's `requires`, since a specification uses no capability.
-  A function whose only capabilities have conditions on values can be called
-  in a specification: `forall i in 0..text.length() => text.byte(i) < 128`.
-- **A trait's method can take one.** An `impl`'s method of it states its
-  own `uses X unless` a condition, which the trait's must imply, or uses no
-  `X`. A call known to reach an `impl` proves that `impl`'s condition, and a
-  call through a bound proves the trait's.
-- A function named as a value uses each such capability with no condition,
-  since the code that a call of the value reaches is chosen when the program
-  runs. A capability's method, a written function type, and a `when`
-  condition take no condition on values, and a function whose `RunForever`
-  has one states no `time` clause.
+- **Any capability in `uses` may take `unless P`,** where `P` is a `&&` of
+  `Bool` expressions over parameters evaluated at entry (like `requires`).
+  Value conditions cannot be mixed with bound conditions in the same
+  `unless`.
+- **A caller without the capability proves `P` like a `requires`.** A caller
+  holding the capability proves nothing; a caller declaring `X unless C`
+  proves `P` assuming `C`.
+- **The body is verified with all declared capabilities, plus once per
+  value-conditioned capability assuming `P` without that capability.** That
+  extra check proves calls using the capability unreachable (and without
+  `Panic` proves all potentially failing operations; without `RunForever`
+  proves all loops and recursion terminate).
+- **Specifications may call functions whose only capabilities are
+  value-conditioned** by proving their conditions at the call site, as in
+  `forall i in 0..text.length() => text.byte(i) < 128`.
+- **Trait methods may declare value conditions.** An `impl` method may omit
+  the capability or state its own `unless` condition implied by the trait's.
+  Direct calls to an `impl` prove the `impl`'s condition; calls through a
+  trait bound prove the trait's.
+- Naming a function as a value treats value-conditioned capabilities as
+  unconditional. Capability methods, written function types, and `when`
+  clauses cannot take value conditions, and a function with a
+  value-conditioned `RunForever` cannot state a `cost time` clause.
 
 ### Changed parts
 
@@ -1137,44 +1118,34 @@ fn Reader.start_word(mut self) -> UInt64
 }
 ```
 
-- **`modifies` names the parts of `mut` parameters that a function
-  changes.** A part is a `mut` parameter or `self` followed by one or more
-  field names, such as `self.position` or `cursor.region.stop`. The fields
-  are those of record types: one element of a collection and a field of a
-  variant are not fixed parts, so the clause names the field that holds
-  them.
-- **A part followed by `[..]` is the elements of a `List` or a `String`,**
-  as in `modifies items[..]` or `modifies self.rows[..]`. The function
-  assigns and mutates elements and keeps the length, so a caller's proof
-  keeps `items.length()`, and the caller can pass a range, as in
-  `sort(mut items[..middle])` ([Views](#views)). A function that changes the
-  length names the part without `[..]`.
-- **Every other part of a parameter that the clause names keeps its
-  value.** `start_word` ensures that `lines` is unchanged although
-  `skip_spaces` states nothing of it: a caller's proof keeps what it knew of
-  every part that the callee does not name.
-- **A `mut` parameter that the clause does not name may change in every
-  part,** as every `mut` parameter of a function without `modifies` may.
-- **The body changes only the parts named.** An assignment changes its
-  target. A `mut` argument, a `mut` binding, a `mut` loop variable, and a
-  part lent `mut` change their place, and a call of a function with
-  `modifies` changes the parts that it names of its arguments. A change
-  outside the clause is an error, since the proofs of the callers take
-  every other part to keep its value.
-- **A part that the clause names and the body never changes is a
-  warning,** since the proofs of the callers do not learn that the part
-  keeps its value. Where no part of a parameter that the clause names
-  changes, the parameter need not be `mut`. A trait's method is not
-  checked, since its clause bounds what every implementation changes, and
-  neither is a body with a `todo`.
-- A caller that cannot see the fields of a parameter's type, because the
-  type is opaque in another package, takes every part of the argument as
-  changed.
-- **An `impl`'s method changes only the parts that its trait's method names
-  for each parameter.** Its own `modifies` can name fewer, and without one
-  it has the trait's.
-- A function type has no `modifies`, so a call through a function value
-  changes every part of its `mut` arguments.
+- **`modifies` lists the parts of `mut` parameters a function may change.**
+  Each entry is a `mut` parameter or `self` followed by record field names
+  (such as `self.position` or `cursor.region.stop`). Collection elements and
+  variant fields are not fixed paths, so the clause names the enclosing
+  field.
+- **Appending `[..]` targets only the elements of a `List` or `String`**
+  (such as `modifies items[..]` or `modifies self.rows[..]`). The function
+  may mutate elements while preserving length, letting callers keep
+  `items.length()` and pass ranges such as `sort(mut items[..middle])`
+  ([Views](#views)). Omitting `[..]` permits length changes.
+- **Unlisted parts of a named parameter stay unchanged.** In `start_word`,
+  callers keep what they know about `self.lines` because `skip_spaces` names
+  only `self.position`.
+- **Any `mut` parameter omitted from `modifies` (or when `modifies` is
+  absent) may change completely.**
+- **The body may mutate only the listed parts.** Assignments, `mut`
+  arguments, `mut` bindings, `mut` loop variables, and `mut` lends mutate
+  their target places (or the parts listed in a callee's `modifies`).
+  Mutating any unlisted part of a named parameter is an error.
+- **Listing a part the body never changes is a warning.** If no part of a
+  listed parameter changes, the parameter need not be `mut`. Trait methods
+  and bodies containing `todo` are exempt.
+- Callers that cannot see a foreign opaque type's fields treat the entire
+  parameter as modified.
+- **An `impl` method may modify only a subset of its trait method's
+  `modifies` parts** (inheriting the trait's clause if omitted).
+- Function types carry no `modifies`, so calling a function value may modify
+  any part of its `mut` arguments.
 
 ### Termination
 
@@ -1188,39 +1159,36 @@ fn serve(listener: mut Listener)
 }
 ```
 
-- **A function terminates unless its `uses` names `RunForever`.** One whose
-  `uses` names `RunForever unless C` terminates where `C` holds (see
-  [Conditions](#conditions)). A loop without a measure uses `RunForever`
-  (see [Loops](#loops)), and so does a call of a function that uses it.
-  `RunForever` is otherwise a capability like any other: a function type
-  without it takes only functions that terminate, and a capability
-  parameter holds it where a function passed for the parameter may run
-  forever (see [Capability parameters](#capability-parameters)).
-- `RunForever` has no methods, and nothing implements it. A `parallel`
-  branch or a quantifier may run forever where its function may.
-- A function that uses `RunForever` has no `time` clause. One that uses
-  `RunForever unless C` states its `time` clause `when` a condition that
-  implies `C`.
-- A function uses `RunForever` where a call or a loop in it uses
-  `RunForever`, where one of its `while` loops takes its measure from its
-  condition, or where a recursion reaches the function. A `RunForever` that
-  it declares and does not use is a warning (see
-  [Unused capabilities](#unused-capabilities)).
-- A call of a capability's method terminates unless the method's `uses`
-  names `RunForever`. A method that waits for the world, such as
-  `Console.read_line`, returns once the world answers, so waiting is not
-  running forever. An implementation whose method may run forever declares
-  `uses RunForever` on its `impl`, and providing it requires `RunForever`.
-- A trait's method runs forever only where its `uses` names `RunForever` and
-  no `unless` condition of it holds, or names an associated capability set
-  that an `impl` puts `RunForever` in
-  (see [Associated capability sets](#associated-capability-sets)).
-- A recursion among functions that state no `decreases` needs nothing
-  written when every cycle of calls passes some parameter a part of itself
-  each time around. A part is a field or an element taken out of a
-  parameter, or out of another part, by a pattern, a field access, an
-  index, or a `for` loop. A parameter passed on unchanged keeps its size,
-  and so does a range of it:
+- **A function terminates unless its `uses` names `RunForever`.** A function
+  with `uses RunForever unless C` terminates when `C` holds
+  ([Conditions](#conditions)). Unbounded loops ([Loops](#loops)) and calls
+  to diverging functions require `RunForever`. Otherwise `RunForever` behaves
+  like any other capability: function types without it accept only
+  terminating functions, and capability parameters propagate it
+  ([Capability parameters](#capability-parameters)).
+- `RunForever` has no methods and cannot be implemented by `provide`. A
+  `parallel` branch or quantifier may diverge only if its enclosing function
+  may.
+- A function with unconditional `RunForever` cannot state a `cost time`
+  clause. With `RunForever unless C`, any `cost time` clause must have a
+  `when` condition implying `C`.
+- A function counts as using `RunForever` if it calls a diverging function,
+  has an unbounded loop, has a `while` loop relying on its default measure,
+  or participates in recursion. Unused `RunForever` is a warning
+  ([Unused capabilities](#unused-capabilities)).
+- A capability method terminates unless declared with `uses RunForever`.
+  Waiting for external I/O (such as `Console.read_line`) returns once the OS
+  answers and does not require `RunForever`. A capability `impl` whose body
+  may diverge declares `uses RunForever` on the `impl`, requiring
+  `RunForever` at `provide`.
+- A trait method may diverge only if its `uses` names `RunForever` (with no
+  holding `unless` condition) or an associated capability set containing
+  `RunForever` ([Associated capability sets](#associated-capability-sets)).
+- **Structural recursion requires no `decreases`.** A recursive group without
+  `decreases` terminates if every call cycle passes some parameter a
+  strictly smaller sub-value (a field or element extracted via pattern,
+  field access, indexing, or `for` loop). Passing a parameter or a range of
+  it unchanged preserves its size:
 
   ```truss
   fn depth(tree: Tree) -> UInt64
@@ -1233,10 +1201,9 @@ fn serve(listener: mut Listener)
   }
   ```
 
-- Each cycle may shrink a different parameter, and on that cycle the other
-  parameters may take any value. This is size-change termination (Lee,
-  Jones, and Ben-Amram), as Agda and Isabelle check it. Below, `chain`
-  shrinks on every call while `reversed` grows:
+- Different cycles may shrink different parameters while other parameters
+  grow arbitrarily (size-change termination, as in Agda and Isabelle). Below,
+  `chain` shrinks on every call while `reversed` grows:
 
   ```truss
   fn reverse_onto(chain: Chain, reversed: own Chain) -> Chain {
@@ -1247,88 +1214,72 @@ fn serve(listener: mut Listener)
   }
   ```
 
-- Other recursion in a function without `RunForever` states `decreases`: an
-  integer measure over the parameters that stays at or above zero and that
-  every recursive call makes smaller. A list of measures is compared in
-  order. Functions in a cycle of calls each state one.
-- A function that uses `RunForever` may state `decreases` as well. Each of
-  its recursive calls to a function that states one then makes the measure
-  smaller.
-- A function whose `decreases` has a condition `C` uses
-  `RunForever unless C`, and its recursion is proven to end where `C` holds,
-  as with `decreases source.remaining() when Source: FiniteCursor`.
-- **A recursion is followed through each call to the code that the call
-  runs.** The callee decides which code that is:
+- **Non-structural recursion** in a function without `RunForever` requires a
+  `decreases` clause: an integer expression (or lexicographic list of
+  expressions) over parameters that stays non-negative and decreases on
+  every recursive call. Every function in a mutual cycle states one.
+- A function with `RunForever` may still declare `decreases`; any call from
+  it to a recursive callee that also declares `decreases` must decrease the
+  measure.
+- A conditional `decreases ... when C` pairs with `uses RunForever unless C`
+  and proves termination when `C` holds (such as
+  `decreases source.remaining() when Source: FiniteCursor`).
+- **Call-graph edges resolve to the target code each call runs:**
 
-  | The callee | The code that the call runs |
+  | Callee | Target code |
   |---|---|
-  | A function, or a method of a type | That function or method |
-  | A trait's method, on a type whose `impl` is known | That `impl`'s method: the method written in the `impl`, the method that the `impl` derives, or the provided method that the `impl` inherits |
-  | A trait's method, through a bound on a type parameter | Code that a caller of the enclosing function passes, as the next rule says |
-  | A function value | Code that a caller of the enclosing function passes, as the next rule says |
+  | Function or type method | That function or method |
+  | Trait method on a concrete `impl` | The `impl`'s written, derived, or inherited method |
+  | Trait method through a type-parameter bound | Code passed by the caller (below) |
+  | Function value | Code passed by the caller (below) |
 
-  A provided method that an `impl` inherits runs the trait's body for that
-  `impl`, so a call on `Self` in the body runs the same `impl`'s method. The
-  body is also checked once, for every `impl`. In that check a call on `Self`
-  is followed to the trait's method, so provided methods that call each
-  other are a recursion.
-- **A call that passes code to a callee is followed to all of the code
-  passed:**
+  An inherited default method runs its trait body for that `impl` (so calls
+  on `Self` target the same `impl`'s methods). The trait's default body is
+  also checked once generically, where calls on `Self` target the trait's
+  methods.
+- **Higher-order arguments contribute indirect call edges:**
 
-  | The higher-order argument | The code passed |
+  | Higher-order argument | Code passed |
   |---|---|
-  | A type argument given to a type parameter with a bound. The parameter is one of a generic function, of a generic `impl`, of a generic type with a derived `impl`, or of a trait's generic method | Every method of the type argument's `impl` of the bound, and of the `impl`s that it assumes |
-  | A function named as a value | The function, and the code that its type arguments pass |
-  | A `provide` | Every method of the provided `impl` |
+  | Type argument for a bounded generic parameter (on a function, `impl`, derived type, or trait method) | All methods of the argument's `impl` for that bound and its supertraits |
+  | Function named as a value | That function, plus code passed via its type arguments |
+  | `provide` | All methods of the provided `impl` |
 
-- **A generic function calls the code that it is passed on parts of its
-  arguments.** It has no value of a type parameter but those that its
-  arguments hold, so the code passed for a type parameter is called on an
-  argument whose type is the type parameter, or on a part of an argument
-  that holds the type parameter in a field or as an element. A recursion
-  through the code is compared as if each of its parameters of the type
-  parameter's type were passed one of those values. This holds of a type
-  parameter unless the generic function can make a value of it that is not
-  one of its arguments:
-  - A method of its bound returns a value of the type parameter, or changes
-    a `mut` one, and states no `ensures` that the result is identical to
-    one of its arguments, as `Ordered.max` states.
-  - A parameter's type holds the type parameter where it is not part of
-    the value: in a function type's result, in an associated type, or in a
-    type that is opaque and is not a collection of the standard library.
-  - A bound of another type parameter names it.
+- **Parametricity for higher-order structural recursion:** A generic
+  function can obtain values of an unconstrained type parameter `T` only
+  from its own arguments, so callbacks and bound methods receive only
+  arguments of type `T` or sub-values extracted from arguments containing
+  `T`. This assumption does not apply when the generic function can
+  fabricate fresh values of `T`, namely if:
+  - a bound method returns `T` or mutates `mut T` without ensuring the
+    result is identical to an input (unlike `Ordered.max`),
+  - a parameter holds `T` outside a value sub-part (in a function return
+    type, an associated type, or a non-collection opaque type), or
+  - another type parameter's bound mentions `T`.
 
-  The rule rests on a generic function having no other way to make a
-  value of its type parameter: Truss has no specialization, no downcasting,
-  and no test of a value's type.
+- **Every cycle reaching a function without `RunForever` must be proven to
+  terminate or is rejected:**
 
-- **A recursion that leads back to a function without `RunForever` is proven
-  to terminate, or is rejected.** The way back decides:
-
-  | The way back to the function | The requirement |
+  | Edge closing the cycle | Requirement |
   |---|---|
-  | A call of a function, of a method written in an `impl`, or of a trait's method on `Self` | Every cycle of calls passes some parameter a part of itself, or each function in the cycle states `decreases` |
-  | Code passed to a generic function for a type parameter or as a function | Every cycle of calls passes some parameter a part of itself. A `decreases` is not compared through such code |
-  | A call of a method that its `impl` derives or inherits | Rejected |
-  | A `provide` | Rejected |
+  | Direct call, written `impl` method, or trait call on `Self` | Size-change termination, or `decreases` on every function in the cycle |
+  | Higher-order code passed to a generic function | Size-change termination (`decreases` is not tracked through generic code) |
+  | Derived or inherited trait method | Rejected |
+  | `provide` | Rejected |
 
-  A function that uses `RunForever` is not rejected for any of these. Its
-  recursive call is compared only where it and its callee both state
-  `decreases`.
+  Functions declaring `RunForever` are not rejected; recursive calls are
+  checked only when both caller and callee state `decreases`.
 
-  With `type Tree(children: List[Tree])`, an `equal` of `Tree` written as
-  `self.children == other.children` passes the `impl` of `Equal` for `Tree`
-  to the list's `equal`, which calls it on elements of the two lists, so the
-  recursion ends.
-- **A recursion that ends without `decreases` is an induction over a
-  ranking.** The ranking is built from the cycles of calls: a list of
-  components compared in order, each the largest size among some
-  parameters of each function, or a fixed level of each function, such that
-  every call of the cycles makes the list smaller. The proof of a function
-  in the cycles assumes the contract of a function that it reaches for
-  arguments whose ranking is below its own, as with a written `decreases`.
-  Where no such ranking is found, the proof assumes a contract only at its
-  calls.
+  For example, on `type Tree(children: List[Tree])`, `Tree.equal` calling
+  `self.children == other.children` passes `Tree`'s `Equal` `impl` to
+  `List.equal`, which invokes it only on child elements, so size-change
+  termination succeeds.
+- **Induction hypothesis for structural recursion:** For size-change
+  terminating cycles without `decreases`, the prover derives a
+  lexicographic ranking over maximum parameter sizes and function levels
+  that decreases on every call. Proofs may assume callees' contracts for
+  arguments below the current ranking (as with explicit `decreases`); if no
+  ranking is found, proofs assume contracts only at actual call sites.
 
 ### Cost clauses
 
@@ -1347,89 +1298,73 @@ public fn load_configs(paths: List[Path]) -> Result[List[Config], ConfigError]
   cost time O(paths.length())
 ```
 
-- The target of `calls` is a function parameter, a capability method, or a
-  whole capability, never an associated capability set.
-- **`calls` of a capability counts the calls that reach the caller's
-  provider.** A call inside a `provide` goes to the provided
-  implementation, which calls the next provider out only if its `impl`
-  uses that capability. No clause bounds those calls, so a call to an
-  implementation that uses the counted capability has no known count, and
-  a call to one that does not counts as none. A capability method whose
-  declaration uses another capability may call that one any number of
-  times.
-- `O(f)` means that the cost is at most `c * f + d` for every input, for
-  some constants `c` and `d`.
-- `time` counts abstract steps: each primitive operation and each call is one.
-- A default that a call or a construction fills in is read as a constant:
-  a read-only parameter costs nothing, and a copy for a `mut` or `own`
-  parameter or a field counts toward the enclosing function's cost.
+- The target of `calls(...)` is a function parameter, a capability method,
+  or an entire capability (never an associated capability set).
+- **`calls` on a capability counts calls reaching the caller's provider.**
+  Calls inside a `provide` block go to the provided `impl`: they count as 0
+  if the `impl` does not use the counted capability, and have an unknown
+  count if it does. A capability method whose declaration uses another
+  capability may call that other capability any number of times.
+- `O(f)` means the cost is at most `c * f + d` for every input, for some
+  constants `c` and `d`.
+- `time` counts abstract steps: each primitive operation and each call
+  counts as 1.
+- Omitted defaults count as constant reads: read-only defaults cost nothing,
+  while copies for `mut`/`own` parameters or record fields count toward the
+  caller's cost.
 
-A bound is an expression on exact integers. It can use the parameters,
-`self`, their fields, pure methods, `result`, `+`, `*`, and `/` and `-`
-where the result stays at or above zero, and:
+A bound is an exact integer expression built from parameters, `self`,
+fields, pure methods, `result`, `+`, `*`, non-negative `/` and `-`, and:
 
 | Term | Value |
 |---|---|
-| `log(n)` | The smallest integer at least log₂(n + 1) |
-| `power(base, exponent)` | `base` to the `exponent` |
-| `time(visit)`, `allocations(visit)`, `allocated_bytes(visit)` | A bound on that resource of any one call of the function parameter `visit` |
-| `time(Element.equal)`, `allocations(Element.equal)`, `allocated_bytes(Element.equal)` | A bound on that resource of any one call of a method of a trait that bounds a type parameter, `Self` in a trait, or an associated type of either, as in `time(Source.Element.equal)` |
+| `log(n)` | Smallest integer `>= log₂(n + 1)` |
+| `power(base, exponent)` | `base` raised to `exponent` |
+| `time(visit)`, `allocations(visit)`, `allocated_bytes(visit)` | Upper bound on that resource for any single call of function parameter `visit` |
+| `time(Element.equal)`, `allocations(Element.equal)`, `allocated_bytes(Element.equal)` | Upper bound on that resource for a trait method on a type parameter, `Self`, or an associated type (e.g., `time(Source.Element.equal)`) |
 
-The terms of the last two rows are the costs of a callee. A cost of a callee
-is one number for the function: it cannot depend on the arguments of a call.
+The last two rows are *callee cost terms*: each represents a single
+argument-independent upper bound.
 
-| A cost of a callee is written | Rule |
+| Context for a callee cost term | Rule |
 |---|---|
-| In an `O(...)` or a `<=` bound of a clause on its own resource | Allowed |
-| In an `==` bound | Rejected. The term is an upper bound and a call may spend less, so an exact amount that names it would be false for that call. |
-| In a clause on another resource | Rejected. `time(visit)` bounds only `time`, `allocations(visit)` only `allocations`, and `allocated_bytes(visit)` only `allocated_bytes`. |
-| With an operand that is neither a function parameter nor a method of a bound | Rejected |
+| `O(...)` or `<=` bound on the matching resource | Allowed |
+| `==` bound | Rejected (the term is only an upper bound) |
+| Clause for a different resource | Rejected (`time(...)` bounds only `time`, etc.) |
+| Operand other than a function parameter or bound method | Rejected |
 
-- `time(visit)` is a constant for a parameter of type
-  `(fn(Item) cost time O(1))`, and a fixed bound that is not known for any
-  other function that terminates. It has no value for a function that may
-  run forever, and a bound that names it is then unbounded. So a bound
-  names `time(visit)` only where the type of `visit` does not name
-  `RunForever`.
-- `allocations(visit)` is `n` for a parameter whose type states
-  `cost allocations <= n` or `== n`, and a fixed bound that is not known for
-  any other function whose allocations are bounded. It has no value for a
-  function whose allocations have no bound, and a bound that names it is
-  then unbounded. `allocated_bytes(visit)` is the same for
-  `cost allocated_bytes`. A bound names either term for any function
-  parameter.
-- An operator counts as the method it calls: `==` spends
-  `time(Element.equal)` and `allocations(Element.equal)`, and `<` spends
-  `time(Element.compare)`. If a name has several overloads, the term means
-  the read-only one.
-- At a call, the cost of a callback has the value that the function passed
-  gives it (see [Callback contracts](#callback-contracts)).
-- At a call, the cost of a bound's method has the value of the bound that
-  the type argument's `impl` states for the method, where that bound reads
-  no parameter, `result`, or `old`. `time(Element.equal)` is a constant for
-  `Int64`, whose `impl Equal` promises `cost time O(1)`, and
-  `allocations(Element.equal)` is 0, since that `impl` promises
-  `cost allocations == 0`. `time(Element.compare)` is
-  `4 * time(Int64.compare)` for `Array[Int64, 4]`, whose `impl Ordered`
-  promises `cost time O(count * time(Element.compare))`.
-- A bound that reads a parameter gives the term no value: `List`'s
-  `O(self.length() * time(Element.compare))` depends on the list.
-- A method with generic or capability parameters of its own takes a value
-  only from a bound that is an integer. Its other bounds can name those
-  parameters, and a term such as `time(Item.serialize)` supplies no
-  argument for them.
-- `time(...)` has no value for a method that returns a value with
-  potential or takes one as `mut`, since a plain bound does not count the
-  potential that the call makes. A derived `Default` is the exception: the
-  cost of its body includes the potential of its value.
-- `time(...)` has no value for a type argument whose `impl` of the method
-  may run forever (see [Termination](#termination)), and `allocations(...)`
-  and `allocated_bytes(...)` have none where the `impl` states no bound on
-  that resource. A bound that names the term is then unbounded.
-- A function with an `==` bound on a resource calls a callback only where
-  the cost of the call is exact: the callback's type states an `==` bound on
-  that resource, or the callback's bound is zero. The cost of any other call
-  is only bounded above.
+- `time(visit)` is a constant for `(fn(Item) cost time O(1))`, an unknown
+  finite constant for any other terminating callback, and undefined for a
+  callback that may diverge (so `time(visit)` requires `visit`'s type to
+  omit `RunForever`).
+- `allocations(visit)` is `n` when `visit`'s type states
+  `cost allocations <= n` or `== n`, an unknown constant for any other
+  allocation-bounded callback, and undefined if unbounded.
+  `allocated_bytes(visit)` behaves identically. Either term may name any
+  function parameter.
+- Operators count as their underlying trait methods (`==` spends
+  `time(Element.equal)` and `allocations(Element.equal)`; `<` spends
+  `time(Element.compare)`). Overloaded method names refer to the read-only
+  overload.
+- At a call site, callback cost terms resolve from the passed function
+  ([Callback contracts](#callback-contracts)), and bound-method cost terms
+  resolve from the concrete `impl`'s bound whenever that bound mentions no
+  parameters, `result`, or `old`. For example, `Int64` gives constant
+  `time(Element.equal)` and `allocations(Element.equal) == 0`;
+  `Array[Int64, 4]` gives `time(Element.compare)` as
+  `4 * time(Int64.compare)`.
+- A bound depending on parameters (such as `List`'s
+  `O(self.length() * time(Element.compare))`) gives the callee cost term no
+  value, making any enclosing bound that mentions it unbounded.
+- A trait method with its own generic or capability parameters supplies a
+  callee cost term only when its bound is an integer literal.
+- `time(...)` is undefined for a method that mutates or returns a type with
+  potential (except derived `Default`, whose body cost includes its value's
+  potential), or for an `impl` method that may diverge. `allocations(...)`
+  and `allocated_bytes(...)` are undefined when the `impl` states no bound
+  on that resource.
+- A function with an `==` cost bound may call a callback only if the
+  callback's cost on that resource is exact (`==` or `0`).
 
 ```truss
 fn List[Element: Equal].contains(self, item: Element) -> Bool
@@ -1448,53 +1383,41 @@ fn List[Element].push(mut self, item: own Element)
   cost amortized time O(1)
 ```
 
-- A `cost potential` is an integer expression over a type's fields that never
-  goes below zero. A value's potential is its type's potential plus its
-  parts' potentials, and belongs to that value alone; `copy()` pays for the
-  new one. A view holds no potential: the potential of the elements that it
-  views belongs to their owner, so a `List[view String]` holds only its own.
-- **Potential is owned like the value that holds it.** `own` transfers it.
-  `mut` lends it, and the borrower's bound covers the change. Read-only
-  access, a view's included, changes none.
-- A type that declares a `cost potential`, or holds a value that does, is not
-  `Plain`, since an implicit copy would duplicate its potential. A type
-  parameter bounded by `Plain` holds no potential.
-- `cost amortized time O(f)` promises that the actual cost, plus the change
-  in the potential of the values the function mutates or returns, is within
-  `O(f)`. `amortized` takes only an `O(...)` bound, on `time`, `allocations`,
-  or `allocated_bytes`. Potential pays for no calls, and an exact count with
-  `<=` or `==` cannot borrow from it.
-- A function may state a plain and an amortized bound on one resource. A
-  caller counts each call by the bound of its own kind.
-- A caller with an amortized bound counts a callee's amortized bound as
-  stated, and never reads the potential that the callee changes. It counts
-  a callee that states only a plain bound at that bound plus the change in
-  the potential of the values the call mutates, consumes, or returns.
-- A caller with an amortized bound also counts the potential that its own
-  code makes. A value it builds counts its type's potential. A write counts
-  the change in the potential of the values that contain the written place.
-- A decrease in the potential of the values of a type lowers an amortized
-  bound's count only in a function that calls no callee whose amortized
-  bound covers a change in the potential of that type. In a function that
-  calls one, an increase of that type's potential by the function's own
-  code or by a callee with a plain bound still counts, and a decrease does
-  not: the callee's bound paid for the potential it saved in the callee's
-  units, each of which stands for fewer steps than one of the caller's.
-- A caller with a plain bound counts a callee's plain bound. Where the
-  callee states only an amortized bound, the caller counts that bound, and
-  the potential that its calls spend where they spend more than they save.
-  Potential that a call saves offsets potential that a later call spends,
-  and pays for no step of the caller: one unit of a callee's bound stands
-  for many of the callee's steps, and one unit of potential for one. A
-  function that pushes only onto a list it creates empty therefore has a
-  plain bound, since the list starts with no potential to spend.
-- **A capability method's `O(...)` bound counts the change in the potential
-  of its provider,** whether or not it is `amortized`. An `impl` of the
-  capability is checked so, and a caller counts the bound as stated. A plain
-  bound of a function that uses a capability is therefore relative to the
-  potential its provider holds, and the function with the `provide` block
-  counts, in its plain bounds, the potential that the provider held when the
-  block began.
+- A `cost potential` is a non-negative integer expression over a type's
+  fields. A value's total potential is its own potential plus the potential
+  of its parts; `copy()` pays for the copy's potential. Views hold no
+  potential (potential stays with the owner, so `List[view String]` holds
+  only the list's own potential).
+- **Potential follows ownership:** `own` transfers it, `mut` lends it (with
+  the callee's bound accounting for changes), and read-only access leaves it
+  unchanged.
+- Types with `cost potential` (directly or in fields) cannot be `Plain`; a
+  type parameter bounded by `Plain` has zero potential.
+- `cost amortized` applies only to `O(...)` bounds on `time`, `allocations`,
+  or `allocated_bytes` (never `calls`, `<=`, or `==`). It guarantees that
+  actual cost plus the net potential increase of mutated or returned values
+  is `O(f)`.
+- A function may state both a plain bound and an amortized bound on the same
+  resource; callers use whichever kind matches their own clause.
+- **Amortized callers** count an amortized callee at its declared amortized
+  bound without inspecting its potential changes. For a callee with only a
+  plain bound, they add the callee's bound plus the net potential change of
+  values the call mutates, consumes, or returns. They also count potential
+  introduced directly by value construction and field writes.
+- **No cross-scale potential cancellation:** If an amortized function calls
+  an amortized callee that changes potential on type `T`, decreases in `T`'s
+  potential from the caller's own code or plain callees do not credit the
+  caller (increases still count), because the callee's asymptotic units
+  cannot be subtracted from the caller's units.
+- **Plain callers** count a callee's plain bound when present. When calling
+  an amortized-only callee, they count its bound plus any net potential
+  spent (potential saved by one call may offset potential spent by a later
+  call, but never pays for caller steps). Pushing onto a freshly created
+  empty list therefore satisfies a plain bound because it starts with zero
+  potential to spend.
+- **Capability method `O(...)` bounds** (plain or amortized) include changes
+  in the provider's potential, checked in the `impl`. A `provide` block's
+  enclosing plain bound pays for the provider's initial potential on entry.
 
 ### Function types
 
@@ -1509,25 +1432,22 @@ fn sort_by(items: mut List[Item], compare: fn(Item, Item) -> Ordering)
 fn serve(handle: (fn(Request) -> Response uses Database, Log))
 ```
 
-- A function type without `uses` uses no capability. Its `uses` clause
-  cannot mention its inputs.
-- An `O(...)`, `<=`, or `==` bound in a function type is an integer
-  literal, as in `(fn(Item) cost time O(1) cost allocations <= 2)`. A bound
-  that depends on a value, such as a parameter of the enclosing function,
-  goes in that function's own `cost` clause, which names the callback's cost
-  as `time(visit)`.
-- **A function type takes only functions whose capabilities its `uses`
-  names,** so one without `RunForever` takes only functions that terminate
-  (see [Termination](#termination)).
-- A function type's bound is met only by a bound of the same kind: a plain
-  bound does not stand for an amortized one, nor an amortized bound for a
-  plain one.
-- Clauses after a definition's result type belong to the definition.
-- A function type's `requires` and `ensures` are a callback's contract (see
-  [Callback contracts](#callback-contracts)).
-- A function-typed parameter can be called but not stored. One declared
-  `own` can be stored, and accepts only functions that capture no local
-  variables.
+- A function type without `uses` is pure; its `uses` cannot reference
+  parameters.
+- Cost bounds in a function type must be integer literals, as in
+  `(fn(Item) cost time O(1) cost allocations <= 2)`. Value-dependent bounds
+  belong in the enclosing function's `cost` clause via `time(visit)`.
+- **A function type accepts only functions whose capabilities are a subset
+  of its `uses`** (so omitting `RunForever` accepts only terminating
+  functions).
+- Function-type cost bounds match only bounds of the same kind (plain with
+  plain, amortized with amortized).
+- Clauses written after a definition's return type belong to the definition,
+  not the return type.
+- `requires` and `ensures` in a function type define a callback contract
+  ([Callback contracts](#callback-contracts)).
+- A function-typed parameter is non-escaping by default. Declaring it `own`
+  allows storing it and restricts callers to non-capturing functions.
 
 ### Capability parameters
 
@@ -1541,29 +1461,23 @@ public fn for_each[Item](
   cost time O(items.length() * time(visit))
 ```
 
-A capability parameter passes on the capabilities a callback uses,
-`RunForever` among them.
+A capability parameter propagates the capabilities (including `RunForever`)
+used by callbacks.
 
-- `generic Granted` names a capability parameter of the enclosing function,
-  method, or theorem, and is written at each use. Every `generic Granted` in
-  one signature names the same parameter, including one inside the type of
-  a parameter's parameter. Nothing else declares it.
-- A capability parameter is named only in `uses`, in the signature of a
-  function, a method, or a theorem, and in its body. A body names only the
-  capability parameters of its signature, and a type, a constant, an `impl`,
-  and a test name none.
-- A capability parameter named in the function's own `uses` is also named in
-  the type of a parameter or the result. Otherwise no argument gives it
-  capabilities, and the name is a misspelling.
-- A call infers `Granted` from the functions it passes, and writes no type
-  argument for it (see [Explicit type arguments](#explicit-type-arguments)).
-  Where the function passed may run forever, `Granted` holds `RunForever`,
-  and so does the call. Where it is a lambda that takes `Panic` (see
-  [Failure](#failure)), `Granted` holds `Panic`.
-- A function declares `uses generic Granted` only where it calls a function
-  that uses it (see [Unused capabilities](#unused-capabilities)). One that
-  returns or stores such a function does not, and its caller needs the
-  capabilities only where it calls the result:
+- `generic Granted` refers to a capability parameter of the enclosing
+  function, method, or theorem; every occurrence in the same signature
+  denotes the same parameter without a separate declaration.
+- Capability parameters appear only in `uses` clauses of functions, methods,
+  theorems, and their bodies (never in types, constants, `impl`s, or tests).
+- Any capability parameter in a definition's own `uses` must also appear in
+  a parameter or return type.
+- Calls infer capability parameters from the passed functions without
+  explicit arguments ([Explicit type arguments](#explicit-type-arguments)),
+  including `RunForever` from diverging callbacks and `Panic` from lambdas
+  with inferred `Panic` ([Failure](#failure)).
+- A definition lists `uses generic Granted` only if it invokes a callback
+  using it ([Unused capabilities](#unused-capabilities)); a function that
+  only returns or stores the callback omits it:
 
   ```truss
   fn later(run: (fn() uses generic Granted)) -> (fn() uses generic Granted) {
@@ -1571,16 +1485,16 @@ A capability parameter passes on the capabilities a callback uses,
   }
   ```
 
-- `for_each` terminates where the functions passed for `generic Granted` do.
-  In its body, a lambda that calls `visit` and also runs forever has the type
-  `(fn() uses generic Granted, RunForever)`, and only a function that uses
-  `RunForever` itself calls it.
-- An `impl`'s method names its capability parameters as its trait's method
-  does. Capability parameters have no order to rename them by.
-- `O(items.length() * time(visit))` is unbounded where `visit` may run
-  forever, so the bound holds for every `Granted`. A bound that does not name
-  `time(visit)` is proven only where the type of `visit` bounds its time.
-- A type that holds a function writes the capabilities in the field's type.
+- `for_each` terminates when the callbacks passed for `generic Granted`
+  terminate. Inside its body, a diverging lambda calling `visit` has type
+  `(fn() uses generic Granted, RunForever)`.
+- An `impl` method must use the exact capability parameter names of its
+  trait method.
+- `O(items.length() * time(visit))` becomes unbounded when `visit` may
+  diverge, so it holds for every `Granted`; a time bound that omits
+  `time(visit)` requires `visit`'s type to bound its time.
+- A type with a function field writes concrete capabilities in the field's
+  type.
 
 ### Callback contracts
 
@@ -1627,58 +1541,49 @@ fn halved(value: Option[Int64]) -> Option[Int64]
 }
 ```
 
-A *callback contract* is what a function knows of the function passed for
-one of its parameters: the `requires` and `ensures` of the parameter's
-type, and the terms `time(visit)`, `allocations(visit)`,
+A *callback contract* specifies the assumptions and guarantees for a
+function parameter: the `requires` and `ensures` on the parameter's
+function type, plus the terms `time(visit)`, `allocations(visit)`,
 `allocated_bytes(visit)`, and `visit.ensures(...)`.
 
-- **A `requires` or an `ensures` in a function type appears only on the type
-  of a definition's parameter,** at the top level of that type, and the type
-  then names its inputs. Each can mention the inputs and the parameters
-  before that parameter. In the `ensures`, `result` is the callback's result,
-  and `old(input)` is a `mut` input's value when the callback was called.
-- **The definition proves the `requires` at every call through the
-  parameter, and each such call meets the `ensures`.**
-- **At a call of the definition, the function passed is proven against both
-  clauses.** A lambda's body may rely on the `requires`, and proves the
-  `ensures`, as `deal`'s lambda relies on `count > 0` and proves
-  `result < count`. A named function accepts every argument that the
-  `requires` allows, and its own `ensures` implies the type's there. A
-  parameter of the caller is accepted where its type's clauses imply the
-  callee's. Any other function value promises nothing of its results.
-- **An `impl`'s method states the callback contracts of its trait's method,**
-  clause for clause, since a call through the trait proves and assumes those.
-- **`visit.ensures(...)` holds where the function passed for `visit` may
-  return the given result for the given arguments.** Its operand is a
-  function parameter of the enclosing definition. Its arguments are the
-  callback's inputs in order, a `mut` input giving its value at entry and
-  then at exit, followed by the callback's result if it has one, as in
-  `transform.ensures(value, output)`. It appears only in specifications.
-- **`visit.ensures` is a relation, not a call.** A callback may return
-  different results for one argument, as one that reads `Random` does. Each
-  call through the parameter makes `visit.ensures` hold of that call's
-  arguments and result, and the definition knows nothing else of it. A
-  function that uses no capability and has no `mut` input returns one
-  result, so for it `visit.ensures(value, output)` holds exactly where
-  `output` is that result.
-- **At a call, each term of a callback contract takes its value from the
-  function passed:**
+- **`requires` and `ensures` in a function type appear only at the top level
+  of a definition's parameter type,** which must name its inputs. Both may
+  reference those inputs and earlier parameters of the definition; `ensures`
+  also binds `result` and `old(input)` for `mut` inputs.
+- **The callee proves the callback's `requires` at each invocation and
+  assumes its `ensures` afterward.**
+- **Callers prove the passed function meets both clauses:** a lambda body
+  may assume `requires` and must prove `ensures`; a named function must
+  accept all inputs allowed by `requires` and satisfy `ensures` on them; a
+  caller's own function parameter is accepted if its clauses imply the
+  callee's. Other function values guarantee nothing.
+- **An `impl` method must repeat its trait method's callback contracts
+  clause for clause.**
+- **`visit.ensures(...)` is a specification-only relation** stating that the
+  function passed for parameter `visit` may produce the given result for the
+  given inputs (a `mut` input passes its entry value followed by its exit
+  value, followed by the return value if non-`Unit`, as in
+  `transform.ensures(value, output)`).
+- **`visit.ensures` is a relation, not a mathematical function,** because an
+  effectful callback (such as one using `Random`) can return different
+  results for the same input. Each invocation establishes `visit.ensures`
+  for that call alone; for a pure callback with no `mut` inputs,
+  `visit.ensures(value, output)` holds if and only if `output` is its unique
+  result.
+- **At a call site, callback contract terms resolve from the passed
+  function:**
 
-  | The function passed | `time(visit)`, `allocations(visit)`, `allocated_bytes(visit)` | `visit.ensures(...)` |
+  | Passed function | `time(visit)`, `allocations(visit)`, `allocated_bytes(visit)` | `visit.ensures(...)` |
   |---|---|---|
-  | A lambda | A bound on its body for every argument | Where its body may return that result for those arguments |
-  | A named function | For `time`, a constant where its clause is `O(n)` for a literal `n`. For `allocations` and `allocated_bytes`, `n` where its clause is `<= n` or `== n` for a literal `n`. | Where its `ensures` holds |
-  | A parameter of the caller | The caller's own term | The caller's own `visit.ensures` |
+  | Lambda | Bound on its body for all inputs | Holds when its body can return that result for those inputs |
+  | Named function | Constant for `time O(n)`; `n` for `allocations`/`allocated_bytes` `<= n` or `== n` (literal `n`) | Holds when its `ensures` holds |
+  | Caller's parameter | Caller's own cost term | Caller's own `visit.ensures` |
 
-  A function that states no bound on a resource has no value for that term,
-  and neither has one whose bound is `amortized`, which bounds a call
-  together with the potential it changes. A bound that names the term is
-  then unbounded, so the caller proves no bound on that resource through the
-  call.
-- **A law over a callback's answers is stated over `visit.ensures`.** A
-  contract that needs the law makes it the premise of an implication, so the
-  conclusion holds for every callback that keeps the law, and a callback
-  that breaks it loses only the conclusion:
+  Unbounded or `amortized` callbacks provide no value for the corresponding
+  cost term, leaving any caller bound referencing that term unbounded.
+- **Laws over callback behavior are written as implications over
+  `visit.ensures`,** so callbacks satisfying the law inherit the conclusion
+  while callbacks violating it lose only that conclusion:
 
   ```truss
   fn List[Element].max_by(
@@ -1707,24 +1612,23 @@ fn List[Element: Ordered].sort(mut self)
 fn List[Element].zip[Other](self, other: List[Other]) -> Zipped[Element, Other]
 ```
 
-- A method is a function declared as `fn Type.name`. One whose first
-  parameter is `self` can be called with a dot, and every method can be
-  called through its type's name: `List.length(names)` is `names.length()`.
-- **A method named as a value is the function that calls it,** with `self`
-  as its first input: `Point.size` is `fn(Point) -> Int64`. A trait's
-  method is named through a type that implements the trait, as
-  `Point.size`, through a type parameter that a bound gives the trait, as
-  `Value.size`, or through the trait, as `Measure.size`, whose `Self` the
-  expected type decides. Of overloads by receiver mode, the value is the one
-  whose `self` has the mode of the expected type's first input, and
-  otherwise the first of no `self`, `self`, `mut self`, and `own self`.
-- `self` has the type named before the dot, and is written `self`,
-  `mut self`, or `own self`.
-- The type's generic parameters go before the dot, with any bounds the
-  method needs, and the method exists only where those bounds hold. The
-  method's own go after its name.
-- A method is defined in its type's package, in a file where the type is
-  visible. From another module, the type is named with its module:
+- A method is declared as `fn Type.name`. A method whose first parameter is
+  `self` can be called with dot syntax, and every method can be called via
+  its type name (`List.length(names)` is equivalent to `names.length()`).
+- **Naming a method as a value produces a function taking `self` first**
+  (`Point.size` has type `fn(Point) -> Int64`). A trait method may be named
+  via an implementing type (`Point.size`), a bounded type parameter
+  (`Value.size`), or the trait itself (`Measure.size`, resolving `Self` from
+  the expected type). Among receiver-mode overloads, selection matches the
+  expected type's first parameter mode, or defaults to the first available
+  of no `self`, `self`, `mut self`, and `own self`.
+- `self` has the type named before `.`, written `self`, `mut self`, or
+  `own self`.
+- The type's generic parameters (with any additional bounds needed by the
+  method) appear before `.`, and the method exists only when those bounds
+  hold. The method's own generic parameters follow its name.
+- A method must be defined in its type's package, where the type is visible.
+  From another module in the package, qualify the type with its module:
   `fn hourly.Forecast.summary(self) -> String`.
 
 ### Overloads by receiver mode
@@ -1734,18 +1638,17 @@ fn List[Element: Copyable].filter(self, keep: fn(Element) -> Bool) -> List[Eleme
 fn List[Element].filter(own self, keep: fn(Element) -> Bool) -> List[Element]
 ```
 
-A method can have up to three overloads that differ only in the mode of
-`self`. The mode keyword at the call site selects the overload, no keyword
-selects the read-only one, and a temporary receiver takes the `own` overload
-if there is one. An overload may come from a trait that the type implements
-in its own package, or from the type's view (see
-[Method lookup](#method-lookup)): a `List` has both overloads of `filter`
-above. Truss has no other overloading.
+A method may have up to three overloads differing only in the mode of
+`self`. The call-site mode keyword selects the overload; no keyword selects
+read-only, and a temporary receiver selects `own` if present. Overloads may
+come from inherent methods, traits implemented in the type's package, or
+`List` methods on `Array` ([Method lookup](#method-lookup)). Truss has no
+other overloading.
 
 ### Lending methods
 
-A *lending* method, with `lends` in place of a result type, lends its caller
-one part of `self` for the rest of the caller's statement.
+A *lending* method declares `lends` instead of `->` to lend its caller
+access to a part of `self` for the rest of the caller's statement.
 
 ```truss
 fn Grid.cell(mut self, position: Position) lends mut Cell {
@@ -1755,26 +1658,22 @@ fn Grid.cell(mut self, position: Position) lends mut Cell {
 mut grid.cell(position).visit()
 ```
 
-- `lends Cell` lends read-only access, and `lends mut Cell` lends `mut`
-  access, written on the place: `mut part`.
-- **The method lends the value of its body, or of a `return`.** No code of
-  the method runs after it lends. The values it still owns are dropped where
-  it lends, before the caller uses the part.
-- **The part is lent for the rest of the caller's statement,** even if the
+- `lends Cell` lends read-only access; `lends mut Cell` lends `mut` access,
+  written `mut part`.
+- **No code in the method runs after it lends.** Owned locals of the method
+  are dropped when it lends, before the caller uses the lent part.
+- **The lend lasts for the rest of the caller's statement,** even if the
   statement exits early.
-- **In the condition of an `if` or a `while`, the part is lent for the
-  condition alone** when each name the condition binds is a copy: a `Plain`
-  name that is not a view and is not bound `mut`. The guarded block can then
-  mutate the receiver, as in
-  `if counts.get(word) is Some(count) { counts[word] = count + 1 }`. A name
-  that is not a copy aliases the part, which stays lent until the then-block
-  or the body ends. It is never lent into the `else` block.
-- **A `match` arm lends as an `if` does,** with the scrutinees, the arm's
-  patterns, and its guard as the condition, and the arm's body as the
-  then-block. Each arm decides for itself, so an arm whose names are copies
-  can mutate the receiver. A part that a scrutinee lends stays lent while the
-  arms are tested. A guard that fails ends its lends before the next arm is
-  tested.
+- **In an `if` or `while` condition, the lend ends after the condition** if
+  every variable bound by the condition is a copy (a non-view `Plain`
+  binding without `mut`), allowing the guarded block to mutate the receiver
+  (as in `if counts.get(word) is Some(count) { counts[word] = count + 1 }`).
+  Otherwise the lend lasts through the then-block or loop body. A lend
+  never extends into an `else` block.
+- **In `match`, each arm decides independently** using the scrutinees,
+  patterns, and guard as the condition and the arm body as the guarded
+  block. A scrutinee's lend stays active while testing arms; a failing guard
+  ends its lends before testing the next arm.
 
   ```truss
   fn tally(counts: mut Map[String, UInt64], word: String) {
@@ -1785,28 +1684,23 @@ mut grid.cell(position).visit()
   }
   ```
 
-- **For that long, the receiver is lent whole:** the statement makes no other
-  use of a receiver lent `mut`, and does not mutate one lent read-only. A
-  receiver that is a view lends its original too, so `names[..].first()`
-  lends `names`. Two elements or ranges of one `List` or `Array` can be lent
-  together when the prover shows that they do not overlap.
-- The `mut` on the receiver selects the overload that lends `mut`, and the
-  part is then mutated with no keyword of its own.
-- **A lent part is not the caller's to keep.** It is not moved, returned,
-  stored, or bound with `let`, except by copying it.
-- **A lending method is not a value.** A function type has a result and
-  never lends, so its caller could keep the part past the statement, a
-  dangling view.
-- The part need not be stored in `self`: the method may lend a value it
-  made, which is dropped when the lend ends.
-- **A method lends a part of its first parameter, or a whole value that it
-  made.** A caller keeps only the first argument lent, so it could mutate or
-  drop another argument while a part of it is lent, a use after free. The
-  method does not lend a part inside a value it owns either, such as an
-  element of a list it built: the method drops the value where it returns,
-  and the part would dangle. A part whose type is `Plain` is lent as a copy,
-  so it can come from anywhere. A part that is a view may view any
-  parameter, as a returned view may.
+- **While lent, the entire receiver is borrowed:** the statement cannot
+  access a `mut`-lent receiver elsewhere and cannot mutate a read-only-lent
+  receiver. If the receiver is a view, its owner is also borrowed (so
+  `names[..].first()` borrows `names`). Disjoint elements or ranges of the
+  same `List` or `Array` may be lent simultaneously when the prover verifies
+  non-overlap.
+- Writing `mut` on the receiver selects the `lends mut` overload; the lent
+  part is then mutated without repeating `mut`.
+- **A lent part cannot be kept:** it cannot be moved, returned, stored, or
+  bound with `let` except by copying it.
+- **A lending method cannot be named as a function value.**
+- A lending method may lend a freshly constructed value, which is dropped
+  when the lend ends.
+- **A method may lend only a part of its first parameter or a whole value it
+  constructed,** never a part of an owned local or another parameter (which
+  would dangle or alias). A `Plain` part is lent as a copy from anywhere; a
+  view part may view any parameter, like a returned view.
 
 The lent value may be a constructor applied to places:
 
@@ -1820,18 +1714,14 @@ fn List[Element].get(self, index: UInt64) lends Option[Element] {
 }
 ```
 
-- An argument of the lent constructor that is a place is lent, with no copy.
-  Constructors nest.
-- Any other argument is a value that the method made. The lent value owns
-  it, and it is dropped when the lend ends.
-- A `mut` lend writes `mut` on each place that it lends `mut`, and the
-  caller's mutations of such a field reach the place when the lend ends.
-  Two places lent `mut` by one method are different places.
-- **A place lent `mut` is never inside a variant,** at any depth: the caller
-  could replace the variant, and the place would have no value, a use after
-  free.
-- The built value owns the values that the method made, and nothing that it
-  was lent.
+- Place arguments to the constructor are lent without copying (constructors
+  may nest); non-place arguments are owned by the lent value and dropped
+  when the lend ends.
+- In a `mut` lend, each `mut`-lent place is marked `mut`, mutations write
+  through to that place when the lend ends, and multiple `mut`-lent places
+  must be disjoint.
+- **A `mut`-lent place cannot appear inside a variant** at any depth
+  (replacing the variant could invalidate the lent place).
 
 #### Contracts of lending methods
 
@@ -1847,25 +1737,23 @@ impl IterableMut for List[Element] {
 }
 ```
 
-- **A clause that mentions `result` and not `final(result)` holds where the
-  method lends,** where `result` is the lent part, and the caller may rely
-  on it. A parameter in it has its value where the method lends, so a
-  caller knows a `mut` parameter there only by `old`.
-- **Every other clause holds when the lend ends,** of the value that lent
-  the part, as the end of the lend leaves it. Another `mut` parameter in
-  such a clause has its value where the method lent. The method returned
-  before the lend began, so no clause of it covers a write that the caller
-  made to that parameter during the lend.
-- **`final(result)` is the part as the caller left it,** as `old(value)` is
-  a value when the method was called. In a clause that mentions it,
-  `result` is still the part as the method lent it.
-- **The caller leaves a part lent `mut` meeting its invariant,** and the
-  method relies on that when the lend ends.
+- **An `ensures` mentioning `result` without `final(result)` holds at the
+  point of the lend:** `result` is the lent part, and parameter names refer
+  to their values at that point (callers know other `mut` parameters only
+  via `old`).
+- **Every other `ensures` holds when the lend ends,** describing the
+  receiver after the caller finishes mutating the lent part. Other `mut`
+  parameters in such clauses still refer to their values at the point of
+  the lend (not later writes by the caller).
+- **`final(result)` denotes the lent part when the lend ends** (while
+  `result` still denotes the part as initially lent).
+- **Callers must restore the invariant of any `mut`-lent part before the
+  lend ends.**
 
 ### Cursors
 
-A *cursor* gives values one at a time. It is a value of a type that
-implements the prelude trait `Cursor`:
+A *cursor* yields owned values one at a time by implementing the prelude
+trait `Cursor`:
 
 ```truss
 trait Cursor {
@@ -1894,12 +1782,11 @@ impl Cursor for Countdown {
 }
 ```
 
-- `next()` returns `Some` of the next value, which the caller owns, or
-  `None` when the cursor has no more.
-- `Uses` is the set of capabilities that `next` uses. Each `next` uses the
-  implementations provided where it is called.
+- `next()` returns `Some` of the next owned value, or `None` when exhausted.
+- `Uses` declares the capabilities used by `next()`, resolved from the
+  providers in scope at each call site.
 
-A cursor whose values run out implements the prelude trait `FiniteCursor`:
+A terminating cursor implements the prelude trait `FiniteCursor`:
 
 ```truss
 trait FiniteCursor: Cursor {
@@ -1919,13 +1806,11 @@ impl FiniteCursor for Countdown {
 }
 ```
 
-- `FiniteCursor` restates `next` to promise that each `next` that returns
-  `Some` makes `remaining()` smaller (see
-  [Traits and laws](#traits-and-laws)). `impl FiniteCursor for Countdown`
-  proves it from the `ensures` of `Countdown`'s `next` and `remaining`.
-- A loop over a `FiniteCursor` therefore terminates with no measure written
-  (see [Loops](#loops)). A cursor that may give values forever, such as a
-  channel's `Messages`, implements only `Cursor`.
+- `FiniteCursor` restates `next` to ensure that returning `Some` strictly
+  decreases `remaining()` ([Traits and laws](#traits-and-laws)).
+- Loops over a `FiniteCursor` terminate without an explicit `decreases`
+  clause ([Loops](#loops)). Potentially infinite cursors (such as a
+  channel's `Messages`) implement only `Cursor`.
 
 ## Statements and blocks
 
@@ -1982,20 +1867,16 @@ fn summarize(scores: List[Int64]) -> Result[Summary, SummaryError] {
   and `continue` appear only in loops.
 - `assert` appears only in tests, theorems, and proofs. In a proof it is
   proven, and in a test it is checked when the test runs.
-- `assert condition by bit_vector` is proven alone, for every value of the
-  integers and booleans it names, with its bitwise operations exact, and then
-  holds where it is written. It names only integers and booleans. A fact it
-  needs from the proof around it is a hypothesis it states:
-  `assert used < 64 ==> (word >> used) == 0 by bit_vector`.
-- `assert condition by evaluation` is proven by evaluating its condition
-  when the code is checked, and then holds where it is written. The
-  condition is a constant expression (see [Constants](#constants)). It
-  mentions no type parameter of the code around it: it is evaluated once,
-  so its result would hold for one instantiation and be assumed for all.
-  It is code, in a theorem too: it uses no capability, and each call in it
-  meets its callee's `requires`. It is not evaluated when the program or a
-  test runs. An evaluation that gives `false`, that reaches a `todo`, or
-  that uses more than 10 seconds of CPU time is an error.
+- `assert condition by bit_vector` is proven standalone with exact bitwise
+  semantics for all values of the integer and boolean variables it names.
+  Any context fact needed from the surrounding proof must be stated as an
+  implication: `assert used < 64 ==> (word >> used) == 0 by bit_vector`.
+- `assert condition by evaluation` is proven by evaluating `condition` as a
+  constant expression ([Constants](#constants)) during checking, with no
+  type parameters from the enclosing scope (it is never evaluated at run
+  time). Even inside a theorem, `condition` is checked as runnable pure code
+  and must satisfy every callee's `requires`. Evaluating to `false`, hitting
+  a `todo`, or exceeding 10 seconds of CPU time is an error.
 
 ### Patterns
 
@@ -2206,104 +2087,76 @@ fn load_config(file: Path) -> Result[Config, ConfigError]
 | `for item in own items { ... }` | Move each element out. |
 | `while low < high { ... }` | Loop while a condition holds. |
 
-- **A `for` loop calls the methods of a prelude trait,** as an operator
-  does, and never a method found by its name:
+- **`for` loops dispatch through prelude traits:**
 
-  | Loop | The iterable implements | Each iteration |
+  | Loop | Required trait | Each iteration |
   |---|---|---|
-  | `for item in items` | `Iterable` | Is lent `items.element(position)` |
-  | `for item in mut items` | `IterableMut` | Is lent `mut items.element(position)` |
-  | `for item in own items` | `IntoCursor` | Owns a value of the cursor that `items.cursor()` returns |
-  | `for item in cursor` | `Cursor` | Owns the value that `cursor.next()` returns |
+  | `for item in items` | `Iterable` | Lent `items.element(position)` |
+  | `for item in mut items` | `IterableMut` | Lent `mut items.element(position)` |
+  | `for item in own items` | `IntoCursor` | Owns the next value from `items.cursor()` |
+  | `for item in cursor` | `Cursor` | Owns the next value from `cursor.next()` |
 
-  An iterable that does not implement its loop's trait is pulled as a
-  `Cursor`, and one that implements neither is an error.
-- **A `for` loop over a collection visits its elements by position.**
-  `for item in items` evaluates `items.count()` once, and each iteration is
-  lent `items.element(position)`, for each position from zero up to the
-  count. An iteration over a `List` or an `Array` is lent the element place
-  `items[position]` instead, and calls no `element`.
-- `List` and `Array` implement `Iterable` and `IterableMut` for generic
-  code. A `mut` loop over a range, as in `for item in mut items[1..]`, is
-  lent the range's element places. A view is read-only, so no `mut` loop
-  goes over one ([Views](#views)).
-- A `mut` loop mutates elements but does not add or remove them: each
-  iteration leaves the collection's `count` as it was, as
-  `IterableMut.element` promises.
-- The methods of `Iterable` and `IterableMut` use no capability, as those of
-  `Index` do not, so a loop by position uses none and terminates. A
-  collection whose elements need a capability to reach, such as lines read
-  from a file, is a `Cursor`, whose `Uses` names the capabilities.
-- `for item in own items` moves each element out: it pulls the cursor that
-  `items.cursor()` returns.
-- **A `for` loop over a cursor pulls it until it has no more values.** Each
-  iteration owns the value that `next` returned. A cursor in a variable is
-  advanced in place, so it can be pulled again after a `break`.
-- A `for` loop's type annotation is its element type, as a `let`'s is the
-  type of its value: `for index: UInt8 in 0..10` iterates over `UInt8`s, and
-  `for (index, element): Indexed[UInt8] in data.enumerate()` destructures
-  each `Indexed[UInt8]`. The annotation must be the element type: it never
-  converts the elements.
-- A `while` whose condition is the literal `true`, and that no `break`
-  exits, has type `Never`.
-- `invariant` holds at the start of every iteration and when the loop ends.
-- **A loop's proof keeps every part that its body does not change.** The
-  body changes the places that it assigns, passes `mut`, and lends `mut`,
-  and the parts that its callees' `modifies` clauses name. At the start of
-  an iteration, the proof knows of a changed part only what the invariants
-  state: a loop that assigns `reader.position` keeps what the proof knew of
-  `reader.lines`.
-- `decreases` names an integer measure that every iteration makes smaller
-  and that never goes below zero. It holds in every function, including
-  one that uses `RunForever`. A `while` compares its measure before each
-  evaluation of its condition, so a change that the condition makes counts
-  toward the iteration.
-- A loop whose measure has a condition `C` uses `RunForever unless C`.
-- Where a `for` loop over a `cursor` of type `T` states no measure, it has
-  `decreases cursor.remaining() when T: FiniteCursor`, which holds as a
-  written measure does. A loop over a `ListCursor` therefore terminates, and
-  a loop over a cursor of type `Items: Cursor` uses
-  `RunForever unless Items: FiniteCursor`.
-- In a function without `RunForever`, a `while` loop that states no measure,
-  and whose condition compares two integers or two characters that mutate
-  nothing with `<`, `<=`, `>`, or `>=`, has the distance between them as its
-  measure. So does one whose condition is a chain of `&&` that begins with
-  such a comparison, as in
-  `while at < text.length() && text.byte(at) == 32`. A comparison of floats
-  gives no measure: the distance between two floats is no integer, and adding
-  to a large float can leave it unchanged.
-- **A loop without a measure uses `RunForever`** (see
-  [Termination](#termination)). A `for` loop over a range or over a
-  collection's elements always terminates.
-- In the clauses of a loop over a range, the loop variable is the index of
-  the next iteration: in `for i in start..end`, `i` is `start` on entry and
-  `end` where the loop ends, and `end + 1` after `start..=end`.
-- In the clauses of every `for` loop, `visited` is the `Sequence` of the
-  values of the iterations before, which over a range are their indexes.
-  The clauses of a loop over anything but a range cannot name the element.
-  A local named `visited` shadows the word.
-- In a loop that reads a collection, `visited[i]` is the collection's
-  element at position `i`: `items[i]` of a `List` or an `Array`, and
-  otherwise the value of the collection's `element` at
-  position `i`, which meets that method's `ensures`.
-- Where a cursor's `model()` is a `Sequence` of the cursor's `Element`, as a
-  `ListCursor`'s is, the model is the values that the cursor has yet to
-  give, in order. In a loop that pulls such a cursor, `visited` followed by
-  the cursor's model is the cursor's model on entry to the loop, so
-  `visited` is that model once the cursor has no more values. A loop that
-  moves the elements out of a `List` or an `Array` therefore visits the
-  elements of the collection's model in order. A loop whose clauses name
-  `visited` proves, of such a cursor, that `next` returns the first value of
-  the model and leaves the rest as the model, and that it returns `None`
-  only when the model is empty.
-- A loop's `cost` bounds the loop's cost so far at the start of every
-  iteration and where the loop ends, each time before a `while` loop
-  evaluates its condition or a `for` loop over a cursor calls `next`. It
-  also holds where a `break` leaves the loop, with the iteration that the
-  `break` leaves counted as visited: a range's index is the index after it,
-  and `visited` holds its value. The clause is never `amortized`. Its bound
-  can use the variables in scope at the loop, and
-  `visited` or a range's index:
+  If an iterable does not implement the loop's trait, it falls back to
+  `Cursor`; implementing neither is an error.
+- **Positional `for` loops** evaluate `items.count()` once and lend
+  `items.element(position)` for each `position` in `0..count` (`List` and
+  `Array` lend element places `items[position]` directly without calling
+  `element`, and also implement `Iterable`/`IterableMut` for generic code).
+  `for item in mut items[1..]` lends mutable range elements; views cannot be
+  iterated `mut` ([Views](#views)).
+- A `mut` loop mutates elements in place without changing `count` (as
+  ensured by `IterableMut.element`).
+- `Iterable` and `IterableMut` methods are pure, so positional loops use no
+  capabilities and always terminate. Effectful streams use `Cursor` with its
+  `Uses` capability set.
+- **Cursor `for` loops** pull `next()` until `None`, giving each iteration
+  ownership of the yielded value. A cursor in a variable advances in place
+  and can be resumed after `break`.
+- A `for` loop's type annotation specifies the element type without
+  converting: `for index: UInt8 in 0..10` and
+  `for (index, element): Indexed[UInt8] in data.enumerate()`.
+- `while true` with no `break` has type `Never`.
+- `invariant` holds on loop entry (before each iteration) and on loop exit.
+- **Loop proofs preserve unmodified parts:** the loop modifies only places
+  assigned, passed `mut`, lent `mut`, or named by callees' `modifies`. At
+  iteration start, modified parts are known only through loop invariants,
+  while unmodified fields (such as `reader.lines` when only
+  `reader.position` changes) keep their prior facts.
+- `decreases` states a non-negative integer measure that strictly decreases
+  each iteration (checked even in functions with `RunForever`). A `while`
+  loop compares its measure before each condition evaluation, so mutations
+  inside the condition count toward the iteration.
+- A loop with `decreases ... when C` uses `RunForever unless C`.
+- A `for` loop over a `cursor` of type `T` with no written measure defaults
+  to `decreases cursor.remaining() when T: FiniteCursor` (so `ListCursor`
+  terminates automatically, and generic `Items: Cursor` uses
+  `RunForever unless Items: FiniteCursor`).
+- In a function without `RunForever`, a `while` loop with no written measure
+  whose condition is (or starts an `&&` chain with) a pure `<`, `<=`, `>`,
+  or `>=` comparison of two integers or characters (such as
+  `while at < text.length() && text.byte(at) == 32`) defaults to the
+  distance between them. Float comparisons have no default measure.
+- **Any loop without a measure uses `RunForever`**
+  ([Termination](#termination)). Range and positional collection loops
+  always terminate.
+- In clauses on a range loop, the loop variable holds the next index
+  (`start` on entry, `end` after `start..end`, and `end + 1` after
+  `start..=end`).
+- In clauses on any `for` loop, `visited` is the `Sequence` of values from
+  prior iterations (indices for a range; shadowed by any local named
+  `visited`). Clauses on non-range loops cannot name the loop variable.
+- In a positional collection loop, `visited[i]` equals `items[i]` (for
+  `List`/`Array`) or `items.element(i)`.
+- When a cursor's `model()` is a `Sequence[Element]` (such as
+  `ListCursor`), `visited` followed by `cursor.model()` equals the cursor's
+  initial model, so `visited` equals the full model at loop exit. If a
+  loop's clauses mention `visited`, the loop verifies that `next()` pops the
+  head of `model()` and returns `None` only when `model()` is empty.
+- A loop's `cost` clause bounds the loop's cumulative cost before each
+  iteration (before evaluating a `while` condition or calling `next()` on a
+  cursor), at loop exit, and at any `break` (where the breaking iteration
+  counts as visited). Loop costs cannot be `amortized` and may reference
+  in-scope variables, `visited`, and range indices:
 
   ```truss
   fn sum_all(rows: List[List[Int64]]) -> Int64
@@ -2321,15 +2174,14 @@ fn load_config(file: Path) -> Result[Config, ConfigError]
   }
   ```
 
-- **A loop's `cost` does not count the evaluation that ends the loop.** That
-  evaluation comes after the last point where the clause holds, and its cost
-  is added to the clause's bound to give the cost after the loop:
+- **A loop's `cost` excludes the final terminating test,** whose cost is
+  added after the loop:
 
-  | Loop | Evaluated once more than the body runs |
+  | Loop | Final evaluation excluded from loop `cost` |
   |---|---|
-  | `while` | The condition, as far as `&&` and `\|\|` evaluate it |
-  | `for` over a cursor | `next`, which returns `None` |
-  | `for` over a range or over a collection's elements | Nothing: `count` is called once, before the loop |
+  | `while` | The condition, up to short-circuiting `&&` / `\|\|` |
+  | `for` over a cursor | The final `next()` returning `None` |
+  | `for` over a range or collection | None (`count()` runs once before the loop) |
 
   ```truss
   fn count_heads(limit: UInt32) -> UInt32
@@ -2376,10 +2228,10 @@ map_entry = expression ":" expression ;
 
 | Literal | Value |
 |---|---|
-| `[2, 3, 5, 7]` | A `List`, or where one is expected an `Array`, a `Sequence`, a `FiniteSet`, or a type that implements `FromElements` |
-| `[]` | An empty one of the same |
-| `["http": 80, "https": 443]` | A `Map`, or where one is expected a `FiniteMap` or a type that implements `FromEntries` |
-| `[:]` | An empty one of the same |
+| `[2, 3, 5, 7]` | A `List`, or when expected an `Array`, `Sequence`, `FiniteSet`, or type implementing `FromElements` |
+| `[]` | Empty collection of the same |
+| `["http": 80, "https": 443]` | A `Map`, or when expected a `FiniteMap` or type implementing `FromEntries` |
+| `[:]` | Empty map of the same |
 
 ```truss
 impl FromElements for Stack[Element] {
@@ -2419,33 +2271,25 @@ let pending: Stack[Int64] = [1, 2, 3]
 | `items[i] = value` | Replaces element `i` |
 | `ports[own name] = 8080` | Inserts or replaces the value for `name` |
 
-- **An element of a `List` or an `Array` is a place,** as a field of a
-  record is. `items[i]` names the element at position `i`, and
-  `items[1..4]` names the range of positions 1 to 3, a place whose type is a
-  `List` of the element type. A range of a `String` is not written: `part`
-  and `substring` give one. Neither an element nor a range calls a method.
-  So `let first = names[0]` binds a view of the element,
-  `names[0].count += 1` mutates it in place, and `mut names[1..]` passes the
-  range `mut` ([Views](#views)).
-- A range of a `Sequence` is a value, not a place. Its bounds are `Integer`s,
-  and its elements are the `Sequence`'s from the first bound up to the second.
-- An index and the bounds of a range are evaluated before the element or
-  the range is reached, so `items[grow(mut items)]` is checked against the
-  length that `grow` leaves. Evaluating an element or a range checks its
-  bounds even where nothing reads it, as in `let _ = items[2]`.
-- Any other type supports `[]` by implementing the prelude trait `Index`
-  (see [Associated types](#associated-types)), which lends an element
-  read-only. `List` and `Array` implement it for generic code.
-- Such a type whose elements are mutated in place also implements
-  `IndexMut`, whose `at(mut self, key)` lends an element `mut`.
-  `entries[key].name = text`, `entries[key] += 1`, and `mut entries[key]`
-  need it. `List` and `Array` implement it for generic code.
-- `collection[key] = value` calls `assign` when the type implements
-  `IndexAssign`. The collection must accept the key, by its `accepts_key`:
-  a `Map` accepts every key and inserts a missing one. For a type that
-  implements `IndexMut` and not `IndexAssign`, the assignment replaces the
-  element that `IndexMut` lends, so the key is there.
-- Each method of the three traits terminates: none uses `RunForever`.
+- **An element or range of a `List` or `Array` is a place,** like a record
+  field, and calls no method. `items[i]` names element `i` and `items[1..4]`
+  names the slice of indices 1 to 3 (type `List[Element]`). `let first = names[0]`
+  views the element, `names[0].count += 1` mutates it in place, and
+  `mut names[1..]` passes the range `mut` ([Views](#views)). Strings are
+  sliced with `part` and `substring`, not `[]`.
+- A `Sequence` slice in a specification is a value, not a place, with
+  `Integer` bounds.
+- Indices and slice bounds evaluate before accessing the target (so
+  `items[grow(mut items)]` checks against the post-`grow` length) and are
+  checked even if the result is discarded (`let _ = items[2]`).
+- Other types support `[]` via the prelude traits `Index` (read-only lend),
+  `IndexMut` (`mut` lend for in-place mutation such as `entries[key] += 1`),
+  and `IndexAssign` (`collection[key] = value` calling `assign`, subject to
+  `accepts_key`). `List` and `Array` implement `Index` and `IndexMut` for
+  generic code. If a type implements `IndexMut` without `IndexAssign`,
+  assignment replaces the `mut`-lent element directly.
+- All methods of `Index`, `IndexMut`, and `IndexAssign` terminate (none may
+  use `RunForever`).
 - Strings cannot be indexed.
 
 ## Expressions
@@ -2553,12 +2397,12 @@ public trait Add[Right] {
 }
 ```
 
-- Each operation terminates, and uses `Panic unless` its `_is_defined`
-  method holds: code without `Panic` proves it, and code with `Panic` panics
-  where it fails, as with a built-in integer. For a fixed-width integer, an
-  operation is defined where its result fits the type and, for `/` and `%`,
-  where the divisor is not 0 and the operation is not `minimum / -1`. A
-  float operation is defined everywhere.
+- Each arithmetic trait method terminates and uses `Panic unless` its
+  `_is_defined` predicate holds: functions without `Panic` prove it, and
+  functions with `Panic` panic when it fails. For fixed-width integers, an
+  operation is defined when its result fits the type (and for `/` and `%`,
+  the divisor is nonzero and the operation is not `minimum / -1`). Float
+  operations are defined everywhere.
 - The built-in number types implement these traits only with themselves on
   both sides. The bitwise operators and shifts work only on the built-in
   integer types.
@@ -2609,47 +2453,41 @@ public trait Add[Right] {
 
 ## Failure
 
-Only code that has `Panic` panics. It panics where it calls `Panic.crash`,
-directly or through a callee such as `expect`, and where an integer
-operation fails. Running out of memory and overflowing the stack are the
-exceptions.
+Only code holding `Panic` may panic (via `Panic.crash`, a panicking callee
+such as `expect`, or a failing integer operation). Out-of-memory and stack
+overflow are the only untracked exceptions.
 
-No allocation holds more than `core.maximum_length` elements, which is
-`Int64.maximum`, so the `length` of a `String` ensures
-`result <= core.maximum_length`. A length plus one, or the sum of two
-lengths, therefore cannot overflow `UInt64`.
+No allocation holds more than `core.maximum_length` (`Int64.maximum`)
+elements, so `String.length()` and `List.length()` ensure
+`result <= core.maximum_length` and adding two lengths cannot overflow
+`UInt64`.
 
-Every operation that can fail is a proof obligation, in every function and
-every test: integer overflow, division by zero, indexing or slicing out of
-bounds, a shift that is too large, and `unreachable`. Where the compiler
-cannot prove one safe, the code is an error, and one of these makes it
-compile:
+Potentially failing operations (integer overflow, division or remainder by
+zero, out-of-bounds indexing or slicing, oversize shifts, and `unreachable`)
+are compile-time proof obligations in every function and test. Unproven
+operations fail to compile unless handled by:
 
-1. Establish the fact locally, as with an `if`.
-2. Require it with `requires`.
-3. Call a method that returns an `Option` or a `Result`, such as
-   `checked_add` or `get`.
-4. For an integer operation, declare `uses Panic`.
+1. Proving the condition locally (such as with an `if`).
+2. Requiring it with `requires`.
+3. Calling a checked method returning `Option` or `Result` (such as
+   `checked_add` or `get`).
+4. For integer operations only, declaring `uses Panic`.
 
-**In code that has `Panic`, an integer operation that fails panics.** An
-overflow, a division by zero, and a shift that is too large are then not
-proof obligations. Indexing, slicing, and `unreachable` are proven there
-too.
+**In functions holding `Panic`, failing integer operations panic
+automatically** instead of requiring proofs. Indexing, slicing, and
+`unreachable` remain proof obligations even with `Panic`.
 
-- Code that uses `Panic unless C` proves its integer operations where `C`
+- Functions with `Panic unless C` still prove integer operations when `C`
   holds.
-- A lambda has `Panic` where its type uses it. A lambda whose capabilities
-  are inferred, such as one passed to `map`, takes `Panic` for an integer
-  operation where the code it is written in has `Panic`.
-- `unreachable` admits only the first way.
-- `left.checked_add(right).expect("the total fits Int64")` panics with the
-  message given to `expect`. A failing operation panics with a message that
-  names the failure, such as `arithmetic overflow`.
-
-`Panic` is a built-in capability. `Panic.crash(message)` prints its message
-and location to standard error and ends the process with a nonzero exit
-code, and no Truss code runs afterward. No code can `provide` `Panic`, so a
-panic cannot be caught.
+- A lambda has `Panic` if its expected function type includes `Panic`, or if
+  its capabilities are inferred inside a scope holding `Panic` (for integer
+  operations).
+- `unreachable` can be satisfied only by proving it unreachable.
+- `Panic` is a built-in capability that cannot be provided, so panics cannot
+  be caught. `Panic.crash(message)` prints its message and source location
+  to standard error and exits the process with a nonzero status without
+  running further Truss code. Failing integer operations panic with a
+  message naming the failure (such as `arithmetic overflow`).
 
 ## Capabilities
 
@@ -2704,27 +2542,22 @@ let rolled = provide LoadedDie(face: 5) {
 
 ### Unused capabilities
 
-- **A capability that a function or a test declares and does not use is a
-  warning,** since every caller of the function must then have it, and the
-  runtime gives a test each capability that the test declares.
-- Code uses a capability where it calls a function whose `uses` names the
-  capability, with or without a condition. It also uses one where an
-  operation needs it: a `concurrent` block uses `Tasks`, an integer
-  operation that can fail uses `Panic` (see [Failure](#failure)), a loop
-  uses `RunForever` as [Termination](#termination) states, and providing an
-  `impl` uses the capabilities its `uses` names.
-- Inside a `provide`, a use of a capability that the `provide` gives does
-  not use the function's own.
-- A lambda's body uses the capabilities of its own type, and the function
-  uses them where it calls the lambda or passes it to a call. A lambda whose
-  capabilities are inferred takes the function's `Panic` for an integer
-  operation, which uses that `Panic`.
-- A specification uses no capability, and a quantifier uses only
-  `RunForever`.
-- A `todo` uses every capability where it is written, since the code it
-  stands for may.
-- A method written in a trait or an `impl` is not checked, since its `uses`
-  bounds what every implementation may use.
+- **Declaring a capability in `uses` without using it in a function or test
+  is a warning.**
+- Code uses a capability by calling a function whose `uses` names it (with
+  or without a condition), by running a `concurrent` block (`Tasks`), via a
+  potentially failing integer operation (`Panic`, [Failure](#failure)), via
+  a loop or recursion counting as `RunForever`
+  ([Termination](#termination)), or by providing an `impl` whose `uses`
+  names it.
+- Uses satisfied by an enclosing `provide` do not count toward the outer
+  function's `uses`.
+- Calling or passing a lambda uses its capabilities; a lambda with inferred
+  capabilities uses the enclosing function's `Panic` if it contains a
+  potentially failing integer operation.
+- Specifications use no capabilities; quantifiers may use only `RunForever`.
+- `todo` counts as using every declared capability in scope.
+- Trait and `impl` methods are exempt from unused-capability warnings.
 
 ### Standard capabilities
 
@@ -2805,9 +2638,9 @@ fn total_score(players: List[Player]) -> Int64
   scope after the block.
 - **Branches cannot race.** Any branch may read any place, and a place that
   one branch mutates is used by no other branch.
-- A branch uses no capability except `Panic` and `RunForever`, and uses
-  each only where the enclosing function has it, so a function that
-  contains `parallel` is still pure.
+- A branch uses no capability except `Panic` and `RunForever`, and only when
+  the enclosing function has it, so a function containing `parallel` stays
+  pure.
 - A branch cannot exit the block with `return`, `break`, `continue`, or `?`.
 - A `parallel` block has the result of running its branches in order, and
   its `time` is the sum of theirs.
@@ -2842,68 +2675,59 @@ fn profile(id: UserId) -> Result[Profile, DatabaseError]
   happened is not known.
 - The code after the block does not run when a branch exits early, so a
   branch that moves a value out of a place reinitializes it before it ends.
-- **In a cancelled task, a standard capability call that would wait returns
-  at once:** an `Err` of `SystemError.Cancelled` where it returns a
-  `Result`, `None` where it returns an `Option`, and early where it returns
-  nothing. `Tasks.cancelled()` tells whether the task is cancelled. A task
-  blocked on the mutex of a `mut` implementation waits until it acquires it.
-- A function that waits for another task has no `time` clause, and the end
-  of a `concurrent` block or a `concurrent for` waits for its tasks.
+- **In a cancelled task, blocking standard-capability calls return
+  immediately:** `Err(SystemError.Cancelled)` for `Result`-returning calls,
+  `None` for `Option`-returning calls, or early for `Unit`-returning calls.
+  `Tasks.cancelled()` checks cancellation status. A task waiting on a `mut`
+  provider's monitor still blocks until it acquires the lock.
+- A function waiting on another task (including any `concurrent` block or
+  `concurrent for`) cannot state a `cost time` clause.
 
-The iterations of a `parallel for` and of a `concurrent for` run at the same
-time, and a `concurrent for` iteration keeps running after the loop
-advances.
+Iterations of `parallel for` and `concurrent for` execute concurrently, and
+a `concurrent for` iteration may continue running after the loop advances.
 
-- An iteration that reads its element is lent it for the whole loop, from
-  any collection.
-- **Only a `List` or an `Array` lends its elements `mut` to such a
-  loop.** Its elements at different positions are different places.
-  Another collection's `element` could lend one place to two iterations: a
-  data race.
-- **A `concurrent for` over a cursor pulls values that are not views.** The
-  next pull could mutate or drop the value that a view from the cursor
-  views, which would leave the task with a dangling view.
+- Read-only element iteration lends elements for the entire loop on any
+  collection.
+- **Only `List` and `Array` support `mut` element iteration in `parallel for`
+  and `concurrent for`,** because elements at distinct indices are provably
+  disjoint places.
+- **`concurrent for` over a cursor requires non-view (`Storable`) elements,**
+  because advancing the cursor could invalidate a yielded view.
 
 ### Shared state
 
-When the code inside a `provide mut` can use `Tasks`, as known from the
-signatures it calls, including through a capability parameter, the
-implementation's calls are mutually exclusive: each holds the
-implementation's mutex from start to end. Such an implementation has no
-method with a parameter that can hold a function that uses a capability
-other than `Panic` and `RunForever`. An implementation provided without
-`mut` has no mutex.
+When code inside a `provide mut` block can use `Tasks` (directly or via a
+capability parameter), calls to that provider are serialized by a per-provider
+monitor mutex. Such a provider cannot declare a method taking a function
+parameter that uses any capability other than `Panic` or `RunForever`.
+Providers without `mut` use no mutex.
 
 ## Strings
 
-- A string literal is a `String` constant without a name. Reading it, taking
-  a view of it, and binding it with `let` cost nothing. Where an owned
-  `String` is needed, as in a `var`, an `own` argument, or a returned value,
-  the literal is copied, and a copy of a non-empty literal counts as one
-  allocation. The literal text of a [tagged template](#tagged-templates) is
-  a constant without a name by the same rules.
-- A string literal without `${...}` where a `view String` is expected is a
-  view of the constant's bytes, which outlives every function.
-- A `String` holds well-formed UTF-8, and so does a view of one: each
-  character is the shortest encoding of a Unicode scalar value, so no
-  overlong form, no surrogate, and no value above U+10FFFF appears.
-  `standard.text.utf8` defines the property as `utf8.is_valid`. The
-  invariant of `String` states it over the bytes that the string stores. It
-  is proven in the standard package, and other packages read its
-  consequences from contracts: `is_boundary` holds at offset 0, at the end,
-  and after a byte below 128, and the searches return boundaries.
-- An offset into text counts bytes. A boundary is the end of the text or an
-  offset whose byte starts a character, and a view of part of a string
-  starts and ends at boundaries. `substring`, `split_at`, `insert`,
-  `remove_range`, and `truncate` panic at an offset that is not a boundary.
-- Bytes become text through `String.from_utf8`, which fails with the offset
-  of the first ill-formed sequence; through `String.from_utf8_lossy`, which
-  replaces each maximal subpart of an ill-formed sequence with U+FFFD; or
-  through `String.from_valid_utf8`, which requires `utf8.is_valid` of the
-  bytes and checks nothing at run time.
-- There is no concatenation operator: `+` on strings is an error, and
+- A string literal is an unnamed `String` constant. Reading, viewing, or
+  binding it with `let` allocates nothing; using it where an owned `String`
+  is required (`var`, `own` argument, or return value) copies it (1
+  allocation if non-empty). The literal text of a
+  [tagged template](#tagged-templates) follows the same rule.
+- A string literal without `${...}` converts to a `view String` whose
+  lifetime outlives every function.
+- Every `String` and `view String` holds well-formed UTF-8 (`utf8.is_valid`
+  in `standard.text.utf8`: shortest encodings of Unicode scalar values, no
+  surrogates, no values above U+10FFFF). Public contracts expose consequences
+  such as `is_boundary` holding at offset 0, at the end, and after any byte
+  below 128, and searches returning boundaries.
+- Offsets count bytes. A boundary is the end of the text or the first byte
+  of a character; string views must start and end on boundaries.
+  `substring`, `split_at`, `insert`, `remove_range`, and `truncate` panic
+  at non-boundary offsets.
+- Bytes convert to `String` via `String.from_utf8` (failing with the offset
+  of the first ill-formed sequence), `String.from_utf8_lossy` (replacing
+  each maximal subpart of an ill-formed sequence with U+FFFD), or
+  `String.from_valid_utf8` (requiring `utf8.is_valid` at compile time with
+  no runtime check).
+- There is no concatenation operator (`+` on strings is an error), and
   adjacent literals do not join.
-- A value in `${...}` has a type that implements `Display`.
+- Every value in `${...}` must implement `Display`.
 
 ### Tagged templates
 
@@ -2912,32 +2736,25 @@ let query = SqlQuery"select name from users where id = ${user_id}"
 let pattern = Regex"[a-z]+@${domain}"
 ```
 
-- The tag, a type name without type arguments, is the type of the result. A
-  tag of another module is written after its module, as in
-  `sql.SqlQuery"select 1"`.
-- A type is a tag by implementing the prelude trait `FromTemplate`. Its
-  associated type `Interpolation` is the type each interpolated value is
-  converted to. Its method `from_template` takes a
-  `Template[Interpolation]`. The template's `literals` hold the literal text
-  as `text.Literal` values, which only the compiler makes, and its
-  `interpolations` hold the converted values.
-- An interpolated value of a type other than `Interpolation` is converted
-  by `Interpolation`'s impl of `From` for that type. A place of a `List` or
-  a `String` that is not passed `own` is converted from a view of it where
-  `Interpolation` implements `From` for the view, as `Regex"^${name}"`
-  converts from `view String`: the place is read, not moved.
-- A tag's `is_valid_template` states the rules for valid literal text, and
-  `from_template` requires it.
-- The literal text of a template is a `List[text.Literal]` constant without
-  a name, as a string literal is a `String` constant without a name.
-- A tagged template is the call of its tag's `from_template`, after
-  `assert Tag.is_valid_template(literals) by evaluation` on that constant
-  (see [Statements and blocks](#statements-and-blocks)). `Regex"[a-z"` is
-  therefore an error when the code is checked, and so is a check that
-  reaches `todo`.
-- Where the tag mentions a type parameter of the code around it, nothing is
-  evaluated, and the `requires` of `from_template` is proven as any other
-  is.
+- The tag is a type name without type arguments (optionally module-qualified,
+  as in `sql.SqlQuery"select 1"`) and determines the result type.
+- A tag implements the prelude trait `FromTemplate`, whose associated type
+  `Interpolation` is the type each interpolated expression converts to, and
+  whose `from_template` receives `Template[Interpolation]` (holding
+  compiler-constructed `text.Literal` chunks and converted interpolations).
+- Interpolated expressions not already of type `Interpolation` convert via
+  `Interpolation`'s `From` `impl`. A `List` or `String` place without `own`
+  converts from its view when `Interpolation` implements `From` for that
+  view (as `Regex"^${name}"` converts from `view String`), reading rather
+  than moving the place.
+- `is_valid_template` validates the literal chunks and is required by
+  `from_template`.
+- A tagged template desugars to `assert Tag.is_valid_template(literals) by
+  evaluation` on an unnamed `List[text.Literal]` constant followed by
+  `Tag.from_template(...)` ([Statements and blocks](#statements-and-blocks)).
+  Malformed literals such as `Regex"[a-z"`, or a check reaching `todo`, are
+  compile errors. If the tag references an enclosing type parameter,
+  evaluation is skipped and `from_template`'s `requires` is proven normally.
 
 ```truss
 impl FromTemplate for Regex {
@@ -2953,9 +2770,8 @@ impl FromTemplate for Regex {
 }
 ```
 
-`Character"é"` holds exactly one Unicode scalar value and `UInt8"\n"`
-exactly one ASCII character, checked when the code is compiled, with no
-interpolation.
+`Character"é"` holds one Unicode scalar value and `UInt8"\n"` holds one
+ASCII byte, checked at compile time with no interpolation.
 
 ## Traits and laws
 
@@ -2993,91 +2809,65 @@ trait Ordered: Equal {
 }
 ```
 
-- A `law` holds for every implementation and every set of values that meets
-  its `requires`.
-- A trait declares each associated type, capability set, and law once, and
-  an `impl` defines each associated type and capability set once.
+- A `law` holds for every `impl` and every combination of arguments
+  satisfying its `requires`.
+- Each associated type, associated capability set, and law is declared once
+  per trait and defined once per `impl`.
 - A trait's contracts bind every `impl` and are proven for each.
-- **An `impl`'s method has its trait's signature.** It restates that
-  signature: the generic parameters with their bounds; the parameters with
-  their names, modes, and types, and no default; and the result. `Self`, the
-  trait's arguments, and the associated types are as the `impl` gives them,
-  and a function type has the trait's `uses` and `cost` clauses. The
-  method's generic parameters may have other names, its capability
-  parameters have the trait's names (see
-  [Capability parameters](#capability-parameters)), and a type parameter's
-  bounds and a function type's `cost` clauses may come in another order.
-  The body of the method and every call of it are checked against this one
-  signature. The method states of its own only its `uses`, which stays
-  within the trait's, and the contract clauses that the next two rules allow.
-- **An `impl`'s method may promise more than its trait.** Its contract is
-  the trait method's, with the method's own `ensures` and `cost` clauses
-  added. The condition after each `unless` of the trait's must imply the
-  method's for the same capability. A call known to reach that `impl` is proven against the
-  `impl`'s contract, and a call through a bound against the trait's.
-- **An `impl`'s method has its trait's precondition.** It can restate the
-  trait's `requires` in its own terms, as `List`'s `at` writes
-  `key < self.length()` where `Index` writes `self.contains_key(key)`.
-  The restated `requires` and the trait's must each imply the other, so
-  the method allows exactly the arguments that the trait allows, and every
-  clause of its contract holds of every call that it allows. A type that
-  takes more arguments than its trait writes a function of its own for
-  them.
-- An `impl`'s method without a `time` clause has its trait's.
-- **Required traits:** a type implements the traits a trait requires before
-  it implements the trait, and a bound includes them. A trait can add an
-  overload of a required trait's method in another mode. Traits cannot
-  require each other in a cycle.
-- **A trait can restate a method of a trait it requires, to promise more.**
-  The restated method has the required trait's signature, adds `ensures`
-  and `cost` clauses, and has no body. It is the same method: an `impl` of
-  the trait does not write it. The added clauses are clauses of the method
-  that the type's `impl` of the required trait writes, as the required
-  trait's own clauses are, and the body of that method is proven to keep
-  them. Where the `impl` of the restating trait has bounds of its own, the
-  added clauses hold, and are proven, for the instantiations that meet
-  those bounds. A call through a bound of the trait, and a call on a type
-  that implements it, has the added clauses. `FiniteCursor` restates
-  `Cursor.next` (see [Cursors](#cursors)).
-- **A trait that restates a method is implemented for a type in the
-  package that writes the type's `impl` of the required trait.** The body
-  of the method proves the added clauses, so another package cannot add
-  them to a method that is already proven, and a derived `impl`, or one
-  that the compiler gives, has no body to prove them.
-- **A method with a body** is provided to every implementation. An `impl` can
-  override it with a method that keeps the trait's contract for it, as it
-  keeps the contract of every other method.
-- **A method with a default has one declaration.** In a trait, only a method
-  with a body declares a default. No `impl` overrides that method and no
-  trait restates it, so a call on a known type or through a bound reads the
-  default from the trait. A method without a body has no
-  default: each `impl` writes it, and a call on a known type names the
-  `impl`'s method, which would not show the default.
+- **An `impl` method repeats its trait method's signature** (generic
+  parameters and bounds; parameter names, modes, and types without defaults;
+  and return type), substituting `Self`, trait type arguments, and
+  associated types. Generic parameter names, bound order, and function-type
+  `cost` clause order may differ; capability parameter names must match
+  ([Capability parameters](#capability-parameters)). Its `uses` must stay
+  within the trait's.
+- **An `impl` method may strengthen its trait's contract** by adding
+  `ensures` and `cost` clauses, and any `unless` condition on a capability
+  must be implied by the trait's. Direct calls use the `impl`'s contract;
+  generic calls through a bound use the trait's.
+- **An `impl` method keeps its trait's exact precondition.** It may restate
+  `requires` in its own terms (as `List.at` writes `key < self.length()` for
+  `Index`'s `self.contains_key(key)`), provided each implies the other.
+- An `impl` method without a `cost time` clause inherits its trait's.
+- **Supertraits:** A type must implement all required supertraits before
+  implementing a subtrait, and bounds include supertraits. A subtrait may
+  add a receiver-mode overload of a supertrait method. Supertrait
+  dependencies cannot form a cycle.
+- **Restating a supertrait method:** A subtrait may restate a supertrait's
+  method (same signature, no body) to add `ensures` and `cost` clauses
+  (such as `FiniteCursor` restating `Cursor.next`, [Cursors](#cursors)). The
+  added clauses attach to the type's supertrait `impl` method and are proven
+  by that method's body (conditionally under the subtrait `impl`'s bounds,
+  if any). Callers through either the subtrait bound or the concrete type
+  receive the added clauses.
+- **A restating subtrait can be implemented only in the package that owns
+  the type's supertrait `impl`,** and cannot restate a derived or
+  compiler-provided `impl`.
+- **Provided methods:** A trait method with a body is inherited by every
+  `impl` unless overridden by a method keeping the trait's contract.
+- **Defaults on trait methods:** Only a provided trait method may declare
+  parameter defaults, and no `impl` may override or subtrait restate a
+  method that has defaults.
 
 ### Implementations
 
-- A type has at most one `impl` of each trait for each set of the trait's
-  type arguments, whatever the type's own arguments, and every `impl` is
-  written out for its type.
-- An `impl` for a generic type states its conditions on the type's
-  parameters, as in `impl Display for List[Element: Display]`.
-- An `impl` lives in the package of the trait, of the implementing type, or
-  of the outermost type of one of the trait's arguments.
-- The trait's arguments in an `impl` or a law proof hold no function type
-  and no associated type, such as `Items.Element` or `Self.Output`. An
-  associated type may stand for any type, so an `impl` with one would overlap
-  every other `impl` of the trait for its type.
-- The trait of an `impl` or a law proof takes no constraint, such as
-  `Element = Int64`. An `impl` chooses its associated types in its body, so a
-  constraint on its trait could only repeat or contradict that choice.
-- An `impl` applies wherever its trait and the types it names are visible.
-- With a trait that takes type parameters, the `impl` is chosen by the types
-  of the arguments, inferred first without looking at which `impl`s exist,
-  and never by the expected result type.
-- A call's arguments give the trait's arguments, and so does a type
-  parameter's one bound of the trait, which its signature states. The
-  `impl`s of a type never do: where `Pair` implements only `Bag[Int64]`,
-  `pair.count()` is an error, and is written `Bag[Int64].count(pair)`.
+- A type has at most one `impl` per trait and trait type arguments
+  (regardless of the type's own generic parameters), and every `impl` is
+  written for a concrete type (no blanket `impl`s).
+- A generic `impl` places bounds on the implementing type's parameters, as
+  in `impl Display for List[Element: Display]`.
+- An `impl` must live in the package of the trait, the implementing type, or
+  the outermost type of one of the trait's type arguments.
+- Trait arguments in an `impl` or law proof cannot contain function types,
+  associated types (such as `Items.Element` or `Self.Output`), or
+  associated-type constraints (`Element = Int64`).
+- An `impl` is in scope wherever its trait and referenced types are visible.
+- For parameterized traits, `impl` selection uses inferred argument types
+  alone, never the expected return type.
+- Trait type arguments are inferred from call arguments or from a single
+  matching bound on a type parameter, never by searching a concrete type's
+  `impl`s: if `Pair` implements only `Bag[Int64]`, `pair.count()` is an
+  error and must be written `Bag[Int64].count(pair)`.
 
 ### Associated types
 
@@ -3098,26 +2888,22 @@ trait IntoCursor {
 }
 ```
 
-- A trait's associated type is chosen by each `impl`, with
-  `type Key = ...`, which appears only in an `impl`.
-- **An `impl`'s associated type may name one that the `impl` defines
-  before it,** as in `type Items = List[Self.Item]`, and an associated type
-  of a trait that the trait requires. It cannot name itself or one that the
-  `impl` defines after it. An associated capability set follows the same
-  rule.
-- **A bound on an associated type holds for every `impl`.** The type that an
-  `impl` chooses for `type Cursor: Cursor` implements `Cursor`, so code
-  bounded by `Source: IntoCursor` calls `Cursor`'s methods on
+- Each `impl` binds associated types with `type Name = ...`.
+- **Order of associated definitions:** An associated type (or capability
+  set) in an `impl` may reference ones defined earlier in the same `impl`
+  (such as `type Items = List[Self.Item]`) or in supertraits, but never
+  itself or ones defined later.
+- **Associated-type bounds hold for every `impl`:** given
+  `type Cursor: Cursor`, every `impl`'s chosen `Cursor` implements `Cursor`,
+  so code bounded by `Source: IntoCursor` can call `Cursor` methods on
   `Source.Cursor`.
-- **An associated type's name picks one trait.** `Value.Part` and
-  `Self.Part` name the `Part` of the one trait among the bounds, and the
-  traits they require, that declares `Part`. Two traits that declare it,
-  or two instances of one trait such as `Add[Int64]` and `Add[UInt64]`,
-  make the name ambiguous, unless every one of them fixes it to one type,
-  as `FixedWidthInteger` fixes the `Output` of each operator trait it
-  requires to `Self`. A type parameter fixed by one bound names one of
-  them: `[Part, Value: First[Part = Part] + Second]`. The same holds for
-  an associated capability set.
+- **Disambiguation:** `Value.Part` or `Self.Part` must identify a unique
+  trait (and trait arguments) among the bounds and supertraits, unless every
+  matching trait fixes `Part` to the same type (as `FixedWidthInteger` fixes
+  every operator's `Output` to `Self`). Ambiguities are resolved via a
+  constrained type parameter such as
+  `[Part, Value: First[Part = Part] + Second]`. The same rule applies to
+  associated capability sets.
 
 ### Associated capability sets
 
@@ -3134,19 +2920,15 @@ fn count[Source: Cursor](source: own Source) -> UInt64
   uses Source.Uses
 ```
 
-- `capability Uses` in a trait declares a set of capabilities that each
-  `impl` defines, as a list of capabilities and the sets of its type's
-  parameters. An `impl` that leaves it out has the empty set, and its
-  methods use only the set's capabilities.
-- `Self.Uses` and `Source.Uses` name the set in a `uses` clause. A call needs
-  the set's capabilities for its type arguments. A function generic over a
-  `Cursor` that advances it declares `uses Source.Uses`.
-- A capability in a set takes `unless`, as in `uses`. A cursor whose `next`
-  pulls its source until a value matches defines
-  `capability Uses = Source.Uses, RunForever unless Source: FiniteCursor`,
-  and a call of its `next` uses `RunForever` only where the source is not a
-  `FiniteCursor`.
-- A bound cannot constrain a set, and `calls(...)` cannot count one.
+- `capability Uses` in a trait declares a capability set that each `impl`
+  defines from capabilities and its parameters' capability sets (defaulting
+  to empty if omitted).
+- `Self.Uses` and `Source.Uses` refer to the set in `uses` clauses, and
+  callers require the set resolved for their concrete type arguments.
+- Entries in a capability set accept `unless` conditions just like `uses`,
+  as in `capability Uses = Source.Uses, RunForever unless Source: FiniteCursor`.
+- Bounds cannot constrain capability sets, and `calls(...)` cannot count
+  them.
 
 ### Equality
 
@@ -3208,31 +2990,28 @@ type Priority =
 
 ### Method lookup
 
-- A call with a dot finds the type's own methods, and the methods of the
-  traits it implements from the standard library, the calling package, and
-  the packages the calling package's manifest lists. No trait is imported.
-- A call finds only the methods and traits that its module can see
-  ([Visibility](#visibility)). A method it cannot see is not a candidate, so
-  a trait's method of that name and mode is found instead.
-- A view has the methods of the type that it views that take `self`
-  read-only. An `Array` has the methods of the `List` of its elements too,
-  in each mode of `self` that its own methods and its traits' methods do
-  not take: the receiver is the range of all its elements, so
-  `values.contains(1)` is `List.contains(values[..], item: 1)`. In the rules
-  below, the methods an `Array` has from `List` count as its own.
-- A method written in full, as in `String.trim(name)`, takes `self` as its
-  first parameter, so the receiver is its first argument and has no label.
-- Two of those traits giving one name is an error at a call with a dot,
-  which is then written in full: `Ordered.compare(first, second)`. A trait
-  and a trait it requires are the exception.
-- No module can see both a type's own method and a trait method it
-  implements with the same name and mode. An `impl` in the type's own
-  package may add another overload of a name the type has, by writing the
-  method. A provided method that an `impl` does not override, and every
-  method of an `impl` in another package, takes no name that the type's
-  methods have. These rules count the methods that the `impl`'s package can
-  see: every method of the type for an `impl` in its own package, and the
-  public ones for an `impl` in another package.
+- Dot-call lookup searches the receiver's inherent methods plus trait
+  methods implemented for the type from the standard library, the calling
+  package, and its direct manifest dependencies. Traits need not be
+  imported.
+- Lookup considers only methods and traits visible in the calling module
+  ([Visibility](#visibility)), skipping inaccessible candidates.
+- A view inherits its viewed type's read-only methods. An `Array` inherits
+  `List`'s methods in any receiver mode not defined by `Array` itself or its
+  traits, passing the full range `values[..]` as receiver (so
+  `values.contains(1)` is `List.contains(values[..], item: 1)`). In the
+  conflict rules below, these `List` methods count as `Array`'s inherent
+  methods.
+- Qualified calls (`String.trim(name)`) pass `self` as the first unlabeled
+  argument.
+- Ambiguous dot-calls across unrelated traits are an error, resolved via
+  qualified syntax (`Ordered.compare(first, second)`). A subtrait and its
+  supertrait do not conflict.
+- No module may see both an inherent method and a trait method on the same
+  type with the same name and receiver mode. An `impl` in the type's own
+  package may add a different receiver-mode overload by writing the method
+  explicitly; inherited default methods and `impl`s in other packages cannot
+  share a name with any inherent method visible to the `impl`'s package.
 
 ## Tests
 
@@ -3338,196 +3117,138 @@ theorem sorted_up_to(items: List[Int64], last: UInt64)
 
 ### Bodies and contracts in proofs
 
-- Every callee is known to its callers' proofs by its contract, in every
-  package: a function, a method of a type, a trait's method, and an
-  `impl`'s method alike.
-- An `impl`'s laws, and the clauses that its trait adds to a required
-  trait's method, are proven from the contracts of its type's methods.
-- A derived `Ordered` states its comparison in its `ensures`.
-- A clause applies only where every name that it mentions is visible.
-- A function with a `requires` is defined only where it holds.
+- Callers always reason about callees through their contracts alone, never
+  their bodies (for functions, type methods, trait methods, and `impl`
+  methods).
+- An `impl`'s laws and restated subtrait clauses are proven from the
+  contracts of its type's methods.
+- A derived `Ordered` exposes its comparison definition in its `ensures`.
+- A clause applies only where every name it mentions is visible.
+- A function with `requires` is defined only when its preconditions hold.
 
 ### Circular proofs
 
-A proof assumes the contract of each function that its definition calls, the
-invariant of each value that the definition uses, and the laws of each
-`impl` whose method it calls. A proof that assumes a fact whose own proof
-assumes it back proves nothing: a false postcondition can be proven that
-way.
+A proof assumes the contracts of functions it calls, the invariants of types
+it uses, and the laws of `impl`s whose methods it calls. Any cyclic
+dependency that would let a fact prove itself is rejected.
 
-- The proof of a definition depends on these definitions, and on the
-  definitions that their proofs depend on:
+- **Proof dependency edges:** A definition's proof transitively depends on:
 
-  | The definition has | Its proof depends on |
+  | Construct in definition | Proof depends on |
   |---|---|
-  | A call or a read of a constant, in its body or in its contract | The callee or the constant, and the code that the call passes |
-  | A contract that its trait declares, for a method of an `impl` | Each function that the trait's contract calls, as the `impl` resolves the call |
-  | A value of a type of its own package: a parameter, a result, a local, or, for a type, a field | The type |
-  | A value of a generic type | Each function that the invariant or the `potential` of the type calls at those type arguments, and the same for the types of its fields. Where a field's type is a generic type that holds the field, with other type arguments, every method of the `impl`s that those type arguments pass to its bounds |
-  | An invariant or a `potential`, for a type | Each function that the clause calls and each constant it reads |
-  | A call of a trait's method that an `impl` resolves, in its body, in its contract, or in the laws that it proves | The `impl`, and the `impl` of each trait that the trait requires, for the laws that they prove |
-  | Laws to prove, for an `impl` | Its law proofs, and each function that its laws call at its type, as `Equal`'s laws call the `impl`'s `equal` |
+  | Call or constant read (body or contract) | The callee or constant, plus code passed via higher-order arguments |
+  | Trait contract on an `impl` method | Functions called by the trait's contract (resolved for the `impl`) |
+  | Local-package type value (parameter, result, local, or field) | That type |
+  | Generic type instantiation | Functions called by its invariant/`potential` at those type arguments (recursing through fields; repeated non-regular types fall back to all methods of bounded `impl`s) |
+  | Type `invariant` or `cost potential` | Functions called and constants read by the clause |
+  | Trait method call resolved to an `impl` | That `impl` and its supertrait `impl`s (for their laws) |
+  | `impl` laws | Its law proofs and the functions its laws call at its type |
 
-- A proof assumes the laws of an `impl` only where the proof of those laws
-  does not depend on it. A theorem that a law proof calls is therefore
-  proven without the laws of that `impl`, and so is a method that the laws
-  call.
-- A callee's contract is used whole, with the laws that its own proof
-  assumes. So where the proof of an `impl`'s laws depends on a definition,
-  and that definition calls a generic function at a type whose bound the
-  `impl` satisfies, the call is an error: the laws would be proven from
-  themselves.
-- The proof of an `impl`'s laws, and each of its law proofs, assumes the
-  laws of the traits that its trait requires, and never the laws that the
-  `impl` proves.
-- **The laws of an `impl` for a type that holds itself are proven by
-  induction on size.** A type holds itself when a field of it holds a value
-  of the type, directly, as an element of a collection, or through other
-  types. Where the proof of such an `impl`'s laws depends on itself, as with
-  `type Tree(value: Int64, children: List[Tree])` whose `equal` ensures
-  `result == (self.value == other.value && self.children == other.children)`,
-  every proof on the cycle is an induction over the sizes of the values
-  that hold the cycle's types. A part is smaller than the value that holds
-  it, and an element is smaller than its collection:
+- A proof assumes an `impl`'s laws only if those laws do not depend on it
+  (so helper theorems and methods used to prove an `impl`'s laws cannot
+  assume those laws). Similarly, a definition that an `impl`'s laws depend
+  on cannot call generic code whose bound is satisfied by that `impl`.
+- An `impl`'s law proofs may assume supertrait laws, never the laws of the
+  `impl` itself.
+- **Size-based induction for recursive-type laws:** When a recursive type's
+  `impl` laws depend on themselves (such as
+  `type Tree(value: Int64, children: List[Tree])` whose `equal` calls
+  `List.equal`), proofs on the cycle proceed by induction on value size
+  (parts and collection elements are strictly smaller than their containers):
 
-  | A proof on the cycle | Assumes |
+  | Proof on the cycle | Permitted inductive assumptions |
   |---|---|
-  | A law of the `impl` | The laws of the `impl`s on the cycle, and of the `impl`s that assume theirs, such as `Equal` for `List[Tree]`, for values smaller than the largest of the law's values |
-  | Any proof on the cycle | The contract of a definition on the cycle where the values that it passes are no larger than the largest of its own |
-  | Any proof on the cycle | The contract of generic code that assumes the laws of an `impl` on the cycle where each value of the `impl`'s type that it passes is smaller than the largest of its own, and each value that holds one is no larger |
+  | Law of the `impl` | Laws of `impl`s on the cycle (and dependent `impl`s such as `Equal` for `List[Tree]`) for values strictly smaller than the largest argument |
+  | Any proof on the cycle | Contracts of definitions on the cycle for arguments no larger than its own largest value |
+  | Any proof on the cycle | Contracts of generic code assuming cycle laws when cycle-typed arguments are strictly smaller (and containers holding them are no larger) |
 
-  A proof assumes nothing of generic code whose bound can make values of a
-  type on the cycle, or whose parameter holds the type where it is not part
-  of the value (see [Termination](#termination)): the generic code could
-  then assume the laws for values of any size. Where no type on the cycle
-  holds itself, no value is smaller, so a proof on the cycle assumes none
-  of its laws, as above.
+  No assumption is granted for generic code that can fabricate values of a
+  cycle type ([Termination](#termination)). On non-recursive types, no
+  smaller value exists, so no inductive law assumption applies. Thus
+  `Tree`'s laws follow from `List`'s laws on smaller children, whereas
+  `[value] == [value]` cannot assume `Equal` laws for `value` because the
+  list is larger.
 
-  With these assumptions, `Tree`'s laws are proven from the laws of `List`,
-  which hold for the children because each child is smaller than the tree.
-  A law proof that calls `[value] == [value]` learns nothing of `value`,
-  since the list is larger than `value`.
+- **Any dependency cycle not formed solely by calls is an error** (call-only
+  cycles are recursions checked under [Termination](#termination)),
+  reported where the cycle exits a specification:
 
-- A cycle of these dependencies is an error unless calls alone form it. A
-  cycle of calls is a recursion, which a measure shows to end (see
-  [Termination](#termination)). The error is reported where the cycle leaves
-  a specification:
-
-  | Where the cycle closes | Reported at |
+  | Cycle exit | Error location |
   |---|---|
-  | An invariant or a `potential` calls into the cycle | The call in the clause |
-  | A contract calls into the cycle, and no invariant does | The call in the contract |
-  | A contract that a method takes from its trait calls into the cycle, and the method does not restate that call | The method |
-  | The invariant of a generic type, or of the type of one of its fields, calls into the cycle at one instantiation only | The value of that type |
-  | A law proof, or a law that an `impl` proves, calls a method whose laws are proven from that `impl`'s own | The call in the law proof, or the `impl` where the law makes the call |
+  | `invariant` or `cost potential` | The call in the clause |
+  | Contract (with no invariant on the cycle) | The call in the contract |
+  | Inherited trait contract not restated on the method | The method |
+  | Generic type invariant at a specific instantiation | The value of that type |
+  | Law or law proof calling a mutually dependent trait | The call in the law proof, or the `impl` |
 
-  `fn clamp(n: UInt64) -> UInt64 requires clamp(n) >= 0` is an error at the
-  call in its `requires`. A recursive function's `ensures` may call the
-  function, since its body's calls already form that cycle. That call is a
-  recursive call, so its measure is below the function's own on entry:
-  `ensures result == f(n) + 1` in a function `f(n)` that `decreases n` is an
-  error at the call.
-  `proof Equal.reflexive for Bad { let _ = value.compare(value) }` is an
-  error at the call: the call assumes the laws of `Ordered` for `Bad`, and
-  their proof assumes the laws of `Equal` for `Bad`.
-
-- A fact that relates two functions is not a clause of one where the
-  contract of the other calls back. `Set.count` cannot ensure that every
-  member is `self.element(position)` for some position, because
-  `Set.element` requires `position < self.count()`. A theorem states the
-  fact, as `set.every_member_is_an_element` does, and a proof that needs it
-  calls the theorem.
+  For example, `fn clamp(n: UInt64) -> UInt64 requires clamp(n) >= 0` fails
+  at `clamp(n)`. A recursive function's `ensures` may call itself only on
+  strictly smaller measures (so `ensures result == f(n) + 1` with
+  `decreases n` fails). Mutually dependent contracts (such as `Set.count`
+  and `Set.element`) cannot reference each other directly; state their
+  relationship in a separate theorem instead (such as
+  `set.every_member_is_an_element`).
 
 ### Writing specifications
 
-A *specification* is a `requires`, `ensures`, `decreases`, or `cost` clause,
-an invariant, a law, or a proof.
+A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
+`invariant`, `law`, or proof body.
 
-- A call in a specification uses no capability, so it terminates. A
-  capability parameter in the callee's `uses` stands for nothing at that
-  call: `values.map(fn(value) { value + 1 })` is
-  such a call, although `map` passes a capability parameter on.
-- A specification names the value that a call returns, so it learns a
-  callee's contract only where the callee returns. A function that may run
-  out of memory, because it or a function it calls allocates, gives a
-  specification neither its `ensures` nor the invariant of its result. A
-  scalar result is still within the range of its type. The same call in
-  code keeps its contract once it has returned.
-- A generic function that calls a method through one of its bounds runs
-  the code of an `impl` that its caller chooses, and a function that calls
-  a function value runs code that its caller passes. Either may allocate,
-  so the function is one that may run out of memory, unless the trait
-  states `cost allocations == 0` for the method and the function value's
-  type states the same.
-  `Equal`, `Ordered`, `Hash` and `Countable` state the clause for their
-  methods, so an `impl` of one of them allocates nothing in those methods.
-- A proof block, a loop's clauses, a theorem, and a function whose
-  signature has a specification-only type never run. Each is a
-  specification throughout: a call in one allocates nothing, so it does
-  not make the function around it one that may run out of memory, and a
-  theorem always gives its `ensures`.
-- A method called through a bound, and a function passed as a value, give
-  a specification their contract only where the trait or the function's
-  type states `cost allocations == 0`, since an `impl` or the function
-  passed may allocate.
-- A specification that needs the result of a function that may run out of
-  memory names the call that the code made, as
-  `ensures (result is Some(_)) == (self.find(separator) is Some(_))` does in
-  a function that calls `self.find(separator)`, or states the result
-  through a model.
-- Every specification is well defined: each call meets its callee's
-  `requires` and the conditions of a callee's `uses`, and each index
-  is in bounds. `&&`, `||`, `==>`, and `if` read
-  left to right, so the right side can rely on the left.
-- `==` is the type's `Equal`, and `identical(a, b)` is identity, for any type.
-- A specification is read as a formula, not run: it holds no `return`,
-  `break`, `continue`, `?`, `var`, loop, or `unreachable`.
+- Calls inside specifications must be pure (terminating, with any
+  capability parameters instantiated as empty).
+- **Allocating functions in specifications:** Because a function that may
+  allocate can run out of memory at run time, calling it inside a
+  specification yields neither its `ensures` nor its return type's
+  invariant (scalar return values still stay within their type bounds; the
+  same call executed in normal code keeps its contract once it returns). A
+  call through a trait bound or function value is treated as potentially
+  allocating unless the trait method or function type declares
+  `cost allocations == 0` (`Equal`, `Ordered`, `Hash`, and `Countable`
+  declare this). Specifications that need properties of allocating calls
+  either reference the call already made in code or reason through `Model`.
+- Proof blocks, loop clauses, theorems, and functions mentioning
+  specification-only types never run, so they never allocate and theorems
+  always expose their `ensures`.
+- Specifications must be well defined (all preconditions, value-conditioned
+  capability predicates, and index bounds must hold). `&&`, `||`, `==>`,
+  and `if` evaluate left to right.
+- `==` invokes `Equal`; `identical(a, b)` checks value identity for any
+  type.
+- Specifications are logical formulas and cannot contain `return`, `break`,
+  `continue`, `?`, `var`, loops, or `unreachable`.
 
 | Form | Meaning |
 |---|---|
-| `forall index in 0..count => items[index] >= 0` | True for every value in a range or a collection |
+| `forall index in 0..count => items[index] >= 0` | True for every value in a range or collection |
 | `forall value: Int64 => value + 0 == value` | True for every value of a type |
 | `exists item in items => item == target` | True for at least one value |
-| `a ==> b` | When `a` holds, so does `b` |
-| `old(self.items)` | A value as it was when the function was called |
-| `transform.ensures(value, output)` | The function passed for `transform` may return `output` for `value` |
+| `a ==> b` | If `a` holds, then `b` holds |
+| `old(self.items)` | Value of the expression on function entry |
+| `transform.ensures(value, output)` | Callback `transform` may return `output` for `value` |
 
-- A quantifier over a range or a collection is also an expression in code,
-  which runs as a loop that stops when the answer is known. Its body may rely
-  on the bound name being in its range, and uses no capabilities.
-- A quantifier over a collection ranges over its elements at the positions
-  below its `count()`, in code and in specifications alike: the element
-  places of a `List` or an `Array`, and the values that any
-  other collection's `element` lends. A pattern that does not match a value
-  leaves that value out.
-- A quantifier over a type appears only in specifications and in functions
-  for specifications only.
-- A quantifier's body runs to the end of the expression.
-- Integer arithmetic in a specification is exact. It is done on `Integer`, a
-  prelude type that exists only in specifications, of which every built-in
-  integer type is a subset, so comparisons can mix integer types. A range
-  whose bounds have two integer types, as in `middle + 1..items.length()`,
-  is a range of `Integer`. An `Integer` can stand where a built-in integer
-  is expected, and the prover shows that it fits.
-- A specification never decides a type that code computes with. An integer
-  literal or local of the code whose type is undecided is an `Integer` in a
-  specification, so `invariant small <= limit` with a `UInt8` `small` leaves
-  the type of `limit` to the code. A use that would decide the type of a
-  float literal of the code, or join or bind a type that the code left open,
-  is an error. Declaring the local with a type, as in
-  `let ratio: Float32 = 0.75`, removes the error.
-- A function whose signature mentions a type that exists only in
-  specifications is for specifications only: it is called only from
-  specifications, never compiled, and its body and defaults are
-  specifications.
-- A constant whose type mentions a type that exists only in specifications
-  is for specifications only.
-- **Code that is compiled holds no value of a type that exists only in
-  specifications,** nor of a type that holds one, such as `List[Integer]`:
-  the type has no representation when the code runs.
-- A field never has a type that exists only in specifications, because a
-  value that code holds stores its fields.
-- Float arithmetic in a specification follows IEEE 754.
+- Quantifiers over ranges or collections are also runnable expressions that
+  short-circuit like loops, with pure bodies that may assume the bound
+  variable is in range (iterating `List`/`Array` elements or `element(i)`
+  for `0..count()`; non-matching patterns are skipped).
+- Type-domain quantifiers (`forall x: T => ...`) appear only in
+  specifications and specification-only functions. A quantifier's body
+  extends to the end of the enclosing expression.
+- **Exact integer arithmetic:** Specifications compute over `Integer` (an
+  arbitrary-precision, specification-only prelude type containing all
+  built-in integer types), allowing mixed-width comparisons and ranges
+  (`middle + 1..items.length()`). `Integer` converts implicitly to any
+  built-in integer type when proven in range.
+- **Specifications never constrain runtime types.** An undecided integer
+  literal or local from runtime code is read as `Integer` in a
+  specification (`invariant small <= limit` leaves `limit`'s runtime type
+  unconstrained). Using an undecided float literal or open runtime type in
+  a specification is an error until annotated (e.g.,
+  `let ratio: Float32 = 0.75`).
+- Any function or constant whose signature mentions a specification-only
+  type is specification-only (never compiled, callable only from
+  specifications). Runtime code and type fields cannot hold
+  specification-only types (including nested ones such as `List[Integer]`).
+- Float arithmetic in specifications follows IEEE 754.
 
 The prelude types `Sequence`, `FiniteSet`, and `FiniteMap` exist
 only in specifications, and their equality is identity. A type gives its
@@ -3661,30 +3382,23 @@ and the prelude changes only with a language version.
   no visibility, and is as visible as the definition it is written in.
 - A method or member constant defined on its own, such as `fn Shape.area`,
   has its own visibility.
-- A use that reaches a member through its type finds it only where it is
-  visible: `Shape.unit`, `shape.area()`, `Shape.area(shape)`, a constant in
-  a pattern, and the `count`, `element`, and `cursor` of a `for` loop or a
-  quantifier. A member that the use cannot see is skipped, as if it did not
-  exist. A use that finds no member except one it cannot see is an error
-  that names that member, whether the member is defined on its own or
-  written in a trait that the type implements.
-- `opaque` appears only before `public type`. Outside its package, an opaque
-  type's fields cannot be read, built, updated, or matched on. Visibility is
-  set for a type as a whole.
+- Member lookup (`Shape.unit`, `shape.area()`, `Shape.area(shape)`, pattern
+  constants, and `for`/quantifier trait methods) considers only members
+  visible to the caller, skipping inaccessible ones. If only an
+  inaccessible member matches, the compiler reports an error naming it.
+- `opaque` appears only between `public` and `type` (`public opaque type`).
+  Outside its package, an opaque type's fields cannot be read, constructed,
+  updated, or matched on.
 - Outside its package, an opaque type's invariant is neither assumed nor
-  proven. No code there can build a value of the type, so every value it
-  holds meets the invariant, and what it may rely on is stated by the
-  contracts of the type's public functions.
-- A public signature cannot mention a private or `internal` type, and
-  neither can a public type's fields unless the type is opaque.
-- The `requires` and `cost` of a public function, of a method of a public
-  trait or capability, and of a method of an `impl` that other packages can
-  use call no private or `internal` function and name no such constant. An
-  `ensures` may name any function the definition can.
-- A private or `internal` function, method, or constant that no definition
-  of its package uses is a warning. A method or constant written in a
-  trait, a capability, or an `impl` is not checked. A use counts when the
-  user is public, is a test, an `impl`, or another definition the rule does
-  not check, or is itself used, so definitions that use only each other are
-  reported together. The `main` of a package's root module is exempt, and
-  so is a definition the compiler calls by name.
+  proven; external callers rely on the contracts of its public functions.
+- Public signatures cannot mention private or `internal` types; non-opaque
+  public types cannot have fields of private or `internal` types.
+- `requires` and `cost` clauses on public functions, public trait or
+  capability methods, and publicly visible `impl` methods cannot reference
+  private or `internal` definitions. `ensures` may reference any definition
+  visible to the declaration.
+- Unused private or `internal` functions, methods, and constants are
+  reported as warnings (excluding trait, capability, and `impl` members,
+  root `main`, and compiler entry points). Definitions used only by each
+  other without being reachable from a public item, test, or `impl` are
+  reported as unused.
