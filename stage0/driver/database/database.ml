@@ -287,7 +287,7 @@ let copy (database : t) : t =
 
 let merge_packages paths ~into = Store.merge paths ~into
 
-type checker =
+type checker = Kind.Checker.t =
   | Parse
   | Resolve
   | Derive
@@ -297,21 +297,6 @@ type checker =
   | Ownership
   | Package_checks
   | Unexported
-
-let find_checker (stage : Kind.stage) : checker option =
-  match stage with
-  | Parse -> Some Parse
-  | Resolve | Check_imports -> Some Resolve
-  | Declare -> Some Derive
-  | Elaborate_header | Elaborate | Check_signature -> Some Interface
-  | Check_contract | Check_body -> Some Infer
-  | Check_ownership -> Some Ownership
-  | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
-  | Check_unexported -> Some Unexported
-  | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
-  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _
-  | Decide ->
-      None
 
 let has_unchecked_body (database : t) (package : Path.package) =
   Store.locate_schema database.store package = Main
@@ -385,14 +370,14 @@ let list_located (database : t) (file : Path.file) ~is_selected : Diagnostic.t l
         let checker =
           match (stage, diagnostic) with
           | Kind.Check_body, Catalog.Usage _ -> Some Usage
-          | _ -> find_checker stage
+          | _ -> Kind.find_checker stage
         in
         match checker with
         | Some checker when is_shown stage && is_selected checker located ->
             Some (Renderer.render lookups key diagnostic)
         | Some _ | None -> None)
     | None -> (
-        match find_checker stage with
+        match Kind.find_checker stage with
         | Some checker when is_shown stage && is_selected checker located ->
             Some
               (Renderer.render_file_diagnostic ~text:(lookups.read_file_text file)
@@ -530,7 +515,6 @@ let find_code_packages (database : t) package =
 let has_errors (database : t) package =
   if List.mem package (Store.list_project database.store) then
     Store.has_error database.store ~package:(Path.show_package package)
-      ~last_stage:(Kind.rank_stage last_checking_stage)
       ~hidden_stage:
         (if has_unchecked_body database package then Some (Kind.rank_stage Check_unexported)
          else None)

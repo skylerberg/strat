@@ -570,6 +570,14 @@ let rec is_fixed_place : Core.place -> bool = function
 let build_cursor_next form (cursor : Types.ty) : Core.callee =
   make_callee form (make_method_target form Cursor_next ~self_type:cursor)
 
+let find_measure_condition (clauses : Core.loop_clause Core.conditional list) =
+  List.find_map
+    (fun (written : Core.loop_clause Core.conditional) ->
+      match written.clause with
+      | Core.Decreases _ -> Some written.holds_when
+      | Core.Invariant _ | Core.Cost _ -> None)
+    clauses
+
 let convert_resource form (written : Syntax.resource) : Core.resource =
   let resolve_capability (path : Syntax.path_type) =
     match Places.find_target form.resolved path.path.last with
@@ -1618,8 +1626,7 @@ and build_for_loop form env (written : Syntax.statement) (iterable : Syntax.expr
           }
       in
       match
-        ( pulled.kind,
-          if Option.is_some (Core_walk.find_measure_condition clauses) then None else remaining )
+        (pulled.kind, if Option.is_some (find_measure_condition clauses) then None else remaining)
       with
       | Use place, remaining when is_fixed_place place -> make_cursor_loop ?remaining place
       | _, None -> make_cursor_loop (make_place pulled)

@@ -153,13 +153,6 @@ and list_extended_by_base (base : Core.place) =
   | Field { base; _ } | Element { base; _ } | Range { base; _ } -> list_extended_by_base base
   | Local _ | Constant _ | Lent _ -> []
 
-let rec binds_var (pattern : Core.pattern) =
-  match pattern.kind with
-  | Bind { is_var; _ } -> is_var
-  | Variant { fields; _ } | Record fields -> List.exists (fun (_, inner) -> binds_var inner) fields
-  | Alternatives alternatives -> List.exists binds_var alternatives
-  | Wildcard | Literal _ | Range _ | Equal_to _ -> false
-
 let list_names (written : Core.expression) =
   let names = ref [] in
   Core_walk.walk_expression
@@ -1144,7 +1137,7 @@ and lower_statement builder (node : Core.statement) =
       match node.kind with
       | Let { pattern; value; else_ } -> (
           let scrutinee =
-            if binds_var pattern then lower_scrutinee builder value
+            if Core_walk.binds_variable pattern then lower_scrutinee builder value
             else
               Emitter.run_extending_to_binding_scope builder (list_extended_temporaries value)
                 (fun () -> lower_scrutinee builder value)
@@ -1652,7 +1645,7 @@ and lower_lambda builder ~origin ~modifies (parameters : Core.pattern list)
   in
   let body =
     Emitter.finish inner ~parameters:parameter_locals ~captures:capture_locals
-      ~is_functional:(Core_walk.is_functional (fun visit -> Core_walk.walk_block visit body))
+      ~is_functional:(Core_walk.is_functional body)
       ?value_type:(Option.map compute_unconverted_type body.value)
       ~modifies
   in

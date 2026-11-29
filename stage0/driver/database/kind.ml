@@ -63,6 +63,33 @@ let stages =
     Decide;
   ]
 
+module Checker = struct
+  type t =
+    | Parse
+    | Resolve
+    | Derive
+    | Interface
+    | Infer
+    | Usage
+    | Ownership
+    | Package_checks
+    | Unexported
+end
+
+let find_checker : stage -> Checker.t option = function
+  | Parse -> Some Parse
+  | Resolve | Check_imports -> Some Resolve
+  | Declare -> Some Derive
+  | Elaborate_header | Elaborate | Check_signature -> Some Interface
+  | Check_contract | Check_body -> Some Infer
+  | Check_ownership -> Some Ownership
+  | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
+  | Check_unexported -> Some Unexported
+  | Synthesize | Resolve_grant | Evaluate_constant | Compute_type_facts | List_calls
+  | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate | Run_test | Render _
+  | Decide ->
+      None
+
 let make_ranker values =
   let ranks = Hashtbl.create 64 in
   List.iteri (fun rank value -> Hashtbl.replace ranks value rank) values;

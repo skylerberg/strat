@@ -319,13 +319,13 @@ and check_statement checking scope (statement : Core.statement) =
       List.iter (check_statement checking scope) branches
   | For { mode; pattern; iteration; clauses; body } ->
       let visit = make_visitor checking scope (`Statement statement) in
-      Core_walk.walk_iteration
+      Core_walk.walk_iteration_children
         (match iteration with
         | Cursor { next_origin; _ } ->
             { visit with callee = require_callee_uses checking scope next_origin }
         | Integer_range _ | Elements _ -> visit)
         iteration;
-      (match (iteration, Core_walk.find_measure_condition clauses) with
+      (match (iteration, Form.find_measure_condition clauses) with
       | Cursor { cursor; _ }, None ->
           let cursor_type =
             State.finalize_type checking.state (Core_walk.compute_place_type cursor)
@@ -351,7 +351,7 @@ and check_statement checking scope (statement : Core.statement) =
             scope)
         body
   | While { condition; clauses; body; _ } ->
-      (match Core_walk.find_measure_condition clauses with
+      (match Form.find_measure_condition clauses with
       | Some [] -> ()
       | _ when Core_walk.has_implicit_measure condition ->
           record_use checking scope (Types.make_capability_set [ Built_in Run_forever ])
@@ -373,7 +373,7 @@ and check_statement checking scope (statement : Core.statement) =
 
 and check_loop_clauses checking (clauses : Core.loop_clause Core.conditional list) =
   List.iter
-    (Core_walk.walk_loop_clause
+    (Core_walk.walk_loop_clause_children
        {
          Core_walk.ignore_all with
          expression = check_expression checking (make_no_capabilities_scope Specification);
@@ -385,7 +385,7 @@ and check_provide checking scope implementations body =
   let provided = ref Types.no_capabilities in
   List.iter
     (fun (implementation : Core.implementation) ->
-      Core_walk.walk_operand
+      Core_walk.walk_operand_children
         { Core_walk.ignore_all with expression = check_expression checking scope }
         implementation.value;
       let impls =

@@ -258,7 +258,7 @@ let construct_fields context (node : Core.expression) variant fields =
       context.report "a construct has the type `%s`, which is not a named type"
         (Types.show node.type_)
 
-let list_free_locals (parameters : Core.pattern list) (body : Core.block) =
+let list_free_locals (lambda : Core.expression) =
   let bound = Local_table.create 8 and read = ref [] in
   let bind_pattern (pattern : Core.pattern) =
     match pattern.kind with Bind { local; _ } -> Local_table.replace bound local () | _ -> ()
@@ -279,20 +279,18 @@ let list_free_locals (parameters : Core.pattern list) (body : Core.block) =
           | _ -> ());
     }
   in
-  List.iter (fun pattern -> (Core_walk.make_deep_visitor visit).pattern pattern) parameters;
-  Core_walk.walk_block (Core_walk.make_deep_visitor visit) body;
-  Core_walk.walk_block
-    (Core_walk.make_deep_visitor
-       {
-         Core_walk.ignore_all with
-         place =
-           (fun (place : Core.place) ->
-             match place with
-             | Local { local; _ } when not (Local_table.mem bound local || List.mem local !read) ->
-                 read := local :: !read
-             | _ -> ());
-       })
-    body;
+  Core_walk.walk_expression visit lambda;
+  Core_walk.walk_expression
+    {
+      Core_walk.ignore_all with
+      place =
+        (fun (place : Core.place) ->
+          match place with
+          | Local { local; _ } when not (Local_table.mem bound local || List.mem local !read) ->
+              read := local :: !read
+          | _ -> ());
+    }
+    lambda;
   List.rev !read
 
 let check_semantics context (form : Core.t) =
@@ -322,8 +320,8 @@ let check_semantics context (form : Core.t) =
                  check_operator_types context node operation arguments
              | Compare { left; right; _ } -> compare_types context left right
              | Construct { variant; fields } -> construct_fields context node variant fields
-             | Lambda { parameters; captures; body; _ } ->
-                 let free = list_free_locals parameters body in
+             | Lambda { captures; _ } ->
+                 let free = list_free_locals node in
                  if List.map (fun (capture : Core.capture) -> capture.local) captures <> free then
                    context.report
                      "a lambda captures %d locals, and its body reads %d of the enclosing \
