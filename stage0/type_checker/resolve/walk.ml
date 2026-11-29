@@ -313,11 +313,35 @@ let rec resolve_type_expression state scope (type_ : Syntax.type_expression) =
         (fun (input : Syntax.function_input) -> resolve_type_expression state scope input.type_)
         inputs;
       Option.iter (resolve_type_expression state scope) output;
-      let named =
+      let has_callback_contract =
+        List.exists
+          (fun (clause : Syntax.clause) ->
+            match clause.kind with Requires _ | Ensures _ -> true | _ -> false)
+          clauses
+      in
+      let named, _ =
         List.fold_left
-          (fun scope (input : Syntax.function_input) ->
-            Option.fold ~none:scope ~some:(declare_parameter state scope) input.name)
-          scope inputs
+          (fun (scope, own_inputs) (input : Syntax.function_input) ->
+            match input.name with
+            | None -> (scope, own_inputs)
+            | Some name when has_callback_contract ->
+                (declare_parameter state scope name, own_inputs)
+            | Some name ->
+                (match String_map.find_opt name.text own_inputs with
+                | Some existing ->
+                    report state
+                      (Shadowed { name = Written name.id; written = name.text; existing })
+                | None -> ());
+                set_target state name Binding;
+                ( {
+                    scope with
+                    values =
+                      String_map.add name.text
+                        (Value_local name.id, Catalog.Resolve.Parameter)
+                        scope.values;
+                  },
+                  String_map.add name.text Catalog.Resolve.Parameter own_inputs ))
+          (scope, String_map.empty) inputs
       in
       List.iter (resolve_clause state named) clauses
   | View_type viewed -> resolve_type_expression state scope viewed

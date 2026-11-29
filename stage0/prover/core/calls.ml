@@ -34,20 +34,15 @@ let havoc_mut (frame : State.frame) (values : State.passed list) ~list_modified 
       let frame = havoc.after in
       match (passed.mode, passed.passed_place) with
       | Language.Mode.Mut, Some place ->
-          let arrive ty = Encoding.arrive frame "changed" ty in
           let changed =
-            Option.bind (list_modified passed.position) (fun parts ->
-                List.fold_left
-                  (fun whole (part : Types.modified) ->
-                    Option.bind whole (fun whole ->
-                        Encoding.replace_part frame.environment passed.type_ whole part.field_path
-                          (fun part_type before ->
-                            if part.is_elements then
-                              Intrinsics.replace_elements frame part_type before
-                            else arrive part_type)))
-                  (Some passed.term) parts)
+            Option.bind (list_modified passed.position)
+              (Intrinsics.havoc_modified_parts frame passed.type_ passed.term)
           in
-          let term = match changed with Some term -> term | None -> arrive passed.type_ in
+          let term =
+            match changed with
+            | Some term -> term
+            | None -> Encoding.arrive frame "changed" passed.type_
+          in
           let after, end_write = place.write frame term in
           {
             after;
@@ -539,7 +534,9 @@ let call_function_value (frame : State.frame) (site : Invocation.site) ~through
   let entries = List.map (fun (passed : State.passed) -> passed.term) values in
   let is_defined = Callbacks.oblige_requires frame site called entries in
   let before = frame in
-  let havoc = havoc_whole_arguments frame values in
+  let havoc =
+    havoc_mut frame values ~list_modified:(Types.list_function_modified_parts function_type)
+  in
   let frame = havoc.after in
   let result =
     if Callbacks.is_in_the_logic function_type then begin

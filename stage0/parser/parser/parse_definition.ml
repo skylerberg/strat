@@ -100,40 +100,7 @@ let parse_result cursor =
   end
   else None
 
-let parse_clauses cursor =
-  let rec gather clauses =
-    let start = Cursor.index cursor in
-    if not (Parse_expression.is_clause_keyword (Cursor.peek_kind cursor)) then List.rev clauses
-    else
-      let clause =
-        match Parse_expression.parse_clause cursor with
-        | clause -> clause
-        | exception Cursor.Failed ->
-            let rec skip () =
-              match Cursor.peek_kind cursor with
-              | kind when Parse_expression.is_clause_keyword kind -> ()
-              | Punctuation (Open Curly) | End_of_file -> ()
-              | Newline when Cursor.peek_ahead cursor 1 = Punctuation (Open Curly) -> ()
-              | _ ->
-                  Cursor.skip_one cursor;
-                  skip ()
-            in
-            skip ();
-            { kind = Clause_error; condition = None; id = Cursor.allocate_id_from cursor start }
-      in
-      let reject_repeated is_same problem =
-        if List.exists (fun (earlier : Syntax.clause) -> is_same earlier.kind) clauses then
-          Cursor.report cursor (Cursor.lookup_token cursor start).span problem
-      in
-      (match clause.kind with
-      | Uses _ -> reject_repeated (function Uses _ -> true | _ -> false) Repeated_uses
-      | Decreases _ ->
-          reject_repeated (function Decreases _ -> true | _ -> false) Repeated_decreases
-      | Modifies _ -> reject_repeated (function Modifies _ -> true | _ -> false) Repeated_modifies
-      | _ -> ());
-      gather (clause :: clauses)
-  in
-  gather []
+let parse_clauses cursor = Parse_expression.parse_signature_clauses cursor
 
 let parse_optional_body cursor =
   if Parse_expression.opens_body cursor then Some (Parse_expression.parse_body cursor) else None

@@ -518,10 +518,20 @@ let describe : Ownership.t -> Nodes.description = function
           | None, None -> [])
         [
           Text
-            (Printf.sprintf
-               "%s changes here, and the `modifies` clause of `%s` does not name it. The proofs of \
-                its callers take every part of `%s` that the clause does not name to keep its \
-                value."
-               (if is_whole then Printf.sprintf "All of `%s`" shown else Printf.sprintf "`%s`" shown)
-               (Build.show_callee function_) parameter);
+            (let subject =
+               if is_whole then Printf.sprintf "All of `%s`" shown else Printf.sprintf "`%s`" shown
+             in
+             match function_ with
+             | Some function_ ->
+                 Printf.sprintf
+                   "%s changes here, and the `modifies` clause of `%s` does not name it. The \
+                    proofs of its callers take every part of `%s` that the clause does not name to \
+                    keep its value."
+                   subject (Build.show_callee function_) parameter
+             | None ->
+                 Printf.sprintf
+                   "%s changes here, and the function type's `modifies` clause does not name it. \
+                    Callers through that function type take every part of `%s` that the clause \
+                    does not name to keep its value."
+                   subject parameter);
         ]

@@ -30,6 +30,7 @@ and function_type = {
   output : ty;
   uses : capability_set;
   costs : cost list;
+  modifies : modified list;
 }
 
 and result = Returns of ty | Lends of Language.Mode.t * ty
@@ -48,6 +49,7 @@ and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = capability list
 and cost = { amortized : bool; resource : resource; bound : cost_bound }
+and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
   | Metric of Language.Metric.t
@@ -65,6 +67,12 @@ type application =
       bounds : trait_reference list;
       name : string;
       kind : associated_kind;
+    }
+  | Modified_part_application of {
+      parameter : string;
+      root_type : ty;
+      fields : (int * string) list;
+      is_elements : bool;
     }
 
 let make_condition (condition : condition) : condition = List.sort_uniq compare condition
@@ -424,6 +432,7 @@ and substitute_function substitution (function_type : function_type) =
     output = substitute substitution function_type.output;
     uses = substitute_capabilities substitution function_type.uses;
     costs = function_type.costs;
+    modifies = function_type.modifies;
   }
 
 let map_substitution ~argument ~capabilities substitution =
@@ -574,8 +583,32 @@ let rec is_unsolved_capability = function
 
 let has_unsolved_capabilities capabilities = List.exists is_unsolved_capability capabilities
 
+let rec is_field_path_prefix prefix fields =
+  match (prefix, fields) with
+  | [], _ -> true
+  | field :: prefix, other :: fields -> field = other && is_field_path_prefix prefix fields
+  | _ :: _, [] -> false
+
+let list_modified_parts_in (parts : modified list) position =
+  match List.filter (fun modified -> modified.position = position) parts with
+  | [] -> None
+  | entries -> Some entries
+
+let list_function_modified_parts (function_type : function_type) position =
+  list_modified_parts_in function_type.modifies position
+
+let is_part_within ~(container : modified) (part : modified) =
+  container.position = part.position
+  && is_field_path_prefix container.field_path part.field_path
+  && ((not container.is_elements) || (part.is_elements && container.field_path = part.field_path))
+
+let show_modified_part ~root (part : modified) =
+  String.concat "." (root :: part.field_path) ^ if part.is_elements then "[..]" else ""
+
 let has_same_clauses (left : function_type) (right : function_type) =
-  left.uses = right.uses && List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
+  left.uses = right.uses
+  && List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
+  && List.sort_uniq compare left.modifies = List.sort_uniq compare right.modifies
 
 let bound_implies (provided : cost_bound) (required : cost_bound) =
   match (provided, required) with
@@ -595,6 +628,23 @@ let costs_imply ~(provided : cost list) ~(required : cost list) =
           && bound_implies provided.bound required.bound)
         provided)
     required
+
+let modifies_imply ~(provided : modified list) ~(required : modified list) =
+  let positions =
+    List.sort_uniq Int.compare (List.map (fun (part : modified) -> part.position) required)
+  in
+  List.for_all
+    (fun position ->
+      match
+        (list_modified_parts_in provided position, list_modified_parts_in required position)
+      with
+      | Some actual_parts, Some allowed ->
+          List.for_all
+            (fun part -> List.exists (fun container -> is_part_within ~container part) allowed)
+            actual_parts
+      | None, Some _ -> false
+      | _, None -> true)
+    positions
 
 let show_resource = function
   | Metric metric -> Language.Metric.show metric
@@ -662,14 +712,23 @@ and show_output = function
   | Lends (written, type_) -> " lends " ^ Language.Mode.show_prefix written ^ show type_
 
 and show_function (function_type : function_type) =
+  let has_modifies = function_type.modifies <> [] in
   let inputs =
     String.concat ", "
-      (List.map
-         (fun (written, type_) -> Language.Mode.show_prefix written ^ show type_)
+      (List.mapi
+         (fun index (written, type_) ->
+           let prefix = if has_modifies then Printf.sprintf "input%d: " index else "" in
+           prefix ^ Language.Mode.show_prefix written ^ show type_)
          function_type.inputs)
   in
   let base = Printf.sprintf "fn(%s)%s" inputs (show_output (Returns function_type.output)) in
   let uses = List.map show_capability function_type.uses in
+  let modifies =
+    List.map
+      (fun (part : modified) ->
+        show_modified_part ~root:(Printf.sprintf "input%d" part.position) part)
+      function_type.modifies
+  in
   let costs =
     List.map
       (fun (cost : cost) ->
@@ -684,11 +743,12 @@ and show_function (function_type : function_type) =
           (show_resource cost.resource) bound)
       function_type.costs
   in
-  match (uses, costs) with
-  | [], [] -> base
+  match (uses, modifies, costs) with
+  | [], [], [] -> base
   | _ ->
-      Printf.sprintf "(%s%s%s)" base
+      Printf.sprintf "(%s%s%s%s)" base
         (if uses = [] then "" else " uses " ^ String.concat ", " uses)
+        (if modifies = [] then "" else " modifies " ^ String.concat ", " modifies)
         (String.concat "" (List.map (fun cost -> " " ^ cost) costs))
 
 type generic_kind = Type_generic of trait_reference list | Value_generic
@@ -752,8 +812,6 @@ let mentions_specification_only_type parameters output =
     (fun type_ -> Option.is_some (find_specification_only_type type_))
     (extract_result_type output :: List.map (fun parameter -> parameter.type_) parameters)
 
-type modified = { position : int; field_path : string list; is_elements : bool }
-
 type signature = {
   generics : generic list;
   capability_parameters : parameter list;
@@ -766,12 +824,6 @@ type signature = {
   specification_only : bool;
   capture_free_parameters : string list;
 }
-
-let rec is_field_path_prefix prefix fields =
-  match (prefix, fields) with
-  | [], _ -> true
-  | field :: prefix, other :: fields -> field = other && is_field_path_prefix prefix fields
-  | _ :: _, [] -> false
 
 let find_parameter_position (signature : signature) name =
   match signature.receiver with
@@ -808,17 +860,7 @@ let add_receiver (signature : signature) receiver =
   | _ -> { signature with receiver }
 
 let list_modified_parts (signature : signature) position =
-  match List.filter (fun modified -> modified.position = position) signature.modifies with
-  | [] -> None
-  | entries -> Some entries
-
-let is_part_within ~(container : modified) (part : modified) =
-  container.position = part.position
-  && is_field_path_prefix container.field_path part.field_path
-  && ((not container.is_elements) || (part.is_elements && container.field_path = part.field_path))
-
-let show_modified_part ~root (part : modified) =
-  String.concat "." (root :: part.field_path) ^ if part.is_elements then "[..]" else ""
+  list_modified_parts_in signature.modifies position
 
 type instantiation = {
   type_arguments : argument list;
@@ -911,6 +953,7 @@ let make_function_type (signature : signature) =
               (function Capability_unless_values capability -> Some [ capability ] | _ -> None)
               signature.uses;
           costs = signature.costs;
+          modifies = List.sort_uniq compare signature.modifies;
         }
 
 type field = { field_name : string; field_type : ty; field_has_default : bool }

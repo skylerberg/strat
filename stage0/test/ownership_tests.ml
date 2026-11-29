@@ -2216,3 +2216,74 @@ let () =
         \  title.length()\n\
          }\n"
         [])
+
+let () =
+  Harness.test "function type modifies checks ranges, indirect calls, and lambdas" (fun () ->
+      expect_fine
+        "type State(a: Int64, b: Int64)\n\n\
+         fn run_on_slice(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies \
+         items[..])) {\n\
+        \  if items.length() > 1 {\n\
+        \    f(mut items[1..])\n\
+        \  }\n\
+         }\n\n\
+         fn outer(s: mut State, cb: (fn(s: mut State) modifies s.a))\n\
+        \  modifies s.a\n\
+         {\n\
+        \  cb(mut s)\n\
+         }\n\n\
+         fn use_lambdas(items: mut List[Int64], s: mut State) {\n\
+        \  run_on_slice(mut items, fn(slice) {\n\
+        \    if slice.length() > 0 {\n\
+        \      slice[0] = 1\n\
+        \    }\n\
+        \  })\n\
+        \  outer(mut s, fn(state) { state.a += 1 })\n\
+        \  outer(mut s, fn(_) {})\n\
+        \  let step: (fn(state: mut State) modifies state.a) = fn(state) { state.a += 1 }\n\
+        \  step(mut s)\n\
+         }\n";
+      expect_one_diagnostic
+        "fn run_on_slice(items: mut List[Int64], f: fn(mut List[Int64])) {\n\
+        \  if items.length() > 1 {\n\
+        \    f(mut items[1..])\n\
+        \  }\n\
+         }\n"
+        "ownership.resized_range";
+      expect_one_diagnostic
+        "type State(a: Int64, b: Int64)\n\n\
+         fn outer(s: mut State, cb: (fn(s: mut State) modifies s.b))\n\
+        \  modifies s.a\n\
+         {\n\
+        \  s.a += 1\n\
+        \  cb(mut s)\n\
+         }\n"
+        "ownership.undeclared_change"
+        ~fixed:("modifies s.a", "modifies s.a, s.b");
+      expect_one_diagnostic
+        "type State(a: Int64, b: Int64)\n\n\
+         fn take_a(s: mut State, f: (fn(s: mut State) modifies s.a)) {\n\
+        \  f(mut s)\n\
+         }\n\n\
+         fn caller(s: mut State) {\n\
+        \  take_a(mut s, fn(state) { state.b += 1 })\n\
+         }\n"
+        "ownership.undeclared_change";
+      expect_one_diagnostic
+        "fn run_on_slice(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies \
+         items[..])) {\n\
+        \  if items.length() > 1 {\n\
+        \    f(mut items[1..])\n\
+        \  }\n\
+         }\n\n\
+         fn caller(items: mut List[Int64]) {\n\
+        \  run_on_slice(mut items, fn(slice) { mut slice.push(1) })\n\
+         }\n"
+        "ownership.undeclared_change";
+      expect_one_diagnostic
+        "type State(a: Int64, b: Int64)\n\n\
+         fn caller(s: mut State) {\n\
+        \  let bad: (fn(state: mut State) modifies state.a) = fn(state) { state.b += 1 }\n\
+        \  bad(mut s)\n\
+         }\n"
+        "ownership.undeclared_change")

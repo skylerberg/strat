@@ -80,6 +80,7 @@ val finish :
   ?captures:Tree.local list ->
   ?is_functional:bool ->
   ?value_type:Types.ty ->
+  ?modifies:Types.modified list ->
   t ->
   parameters:Tree.local list ->
   Tree.body

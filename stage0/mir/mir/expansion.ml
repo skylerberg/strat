@@ -368,6 +368,7 @@ let expand_formula (formula : Tree.formula) : Graph.t =
           locals = formula.locals;
           is_functional = false;
           value_type = None;
+          modifies = [];
           code =
             {
               statements =

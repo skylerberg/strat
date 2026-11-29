@@ -255,6 +255,7 @@ function_type_parameter:
 function_type_clause:
   | USES capability_list { () }
   | COST cost { () }
+  | MODIFIES separated_nonempty_list(COMMA, expression) { () }
   | REQUIRES expression { () }
   | ENSURES expression { () }
 

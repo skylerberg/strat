@@ -30,6 +30,7 @@ and function_type = {
   output : ty;
   uses : capability_set;
   costs : cost list;
+  modifies : modified list;
 }
 
 and result = Returns of ty | Lends of Language.Mode.t * ty
@@ -48,6 +49,7 @@ and condition = bound_condition list
 and bound_condition = { subject : ty; bound : trait_reference }
 and capability_set = private capability list
 and cost = { amortized : bool; resource : resource; bound : cost_bound }
+and modified = { position : int; field_path : string list; is_elements : bool }
 
 and resource =
   | Metric of Language.Metric.t
@@ -65,6 +67,12 @@ type application =
       bounds : trait_reference list;
       name : string;
       kind : associated_kind;
+    }
+  | Modified_part_application of {
+      parameter : string;
+      root_type : ty;
+      fields : (int * string) list;
+      is_elements : bool;
     }
 
 val unit : ty
@@ -184,6 +192,8 @@ val contains_unsolved : ty -> bool
 val is_unsolved_argument : argument -> bool
 val has_same_clauses : function_type -> function_type -> bool
 val costs_imply : provided:cost list -> required:cost list -> bool
+val modifies_imply : provided:modified list -> required:modified list -> bool
+val list_function_modified_parts : function_type -> int -> modified list option
 val show : ty -> string
 val show_capability : capability -> string
 val show_condition : condition -> string
@@ -205,8 +215,6 @@ type parameter_info = { name : string; mode : Language.Mode.t; type_ : ty; has_d
 
 val list_capture_free_parameters : parameter_info list -> string list
 val mentions_specification_only_type : parameter_info list -> result -> bool
-
-type modified = { position : int; field_path : string list; is_elements : bool }
 
 type signature = {
   generics : generic list;
