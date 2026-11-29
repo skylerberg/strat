@@ -91,7 +91,7 @@ let combine_package_databases (loaded : loaded list) =
                (List.map (fun (loaded : loaded) -> loaded.package_database) several));
       ]
 
-let load_package_database ?check (package : Project.package) ~hash ~visible =
+let load_package_database (package : Project.package) ~hash ~visible =
   let key = make_package_database_key ~hash ~visible in
   match Hashtbl.find_opt loaded_package_databases key with
   | Some loaded -> loaded
@@ -103,8 +103,7 @@ let load_package_database ?check (package : Project.package) ~hash ~visible =
           key;
           package_database =
             obtain_package_database key
-              ~build:
-                (Database.build_package ~loaded:(combine_package_databases visible) ?check package);
+              ~build:(Database.build_package ~loaded:(combine_package_databases visible) package);
         }
       in
       Hashtbl.replace loaded_package_databases key loaded;
@@ -120,6 +119,38 @@ let standard_hash =
           (fun (file, text) -> (Project.make_file_path ~directory:"" file, text))
           Standard_library.files))
 
+let locate_standard_working_database () =
+  let cache = open_cache () in
+  let suffix = Digest.BLAKE128.to_hex (Digest.BLAKE128.string Compiler_version.digest) in
+  ( Filename.concat
+      (Cache.make_package_databases_directory cache)
+      ("standard-working-" ^ suffix ^ ".sqlite"),
+    Filename.concat (Cache.directory cache) ("standard-working-" ^ suffix ^ ".lock") )
+
+let open_standard_working_database ~wait =
+  let path, lock_path = locate_standard_working_database () in
+  let open_with_lock lock =
+    try
+      let database =
+        Database.open_file path ~compiler:Compiler_version.digest ~loaded:[] [ standard_package ]
+      in
+      ( database,
+        fun () ->
+          Fun.protect
+            ~finally:(fun () -> Lock_file.release lock)
+            (fun () -> Database.close database) )
+    with failure ->
+      Lock_file.release lock;
+      raise failure
+  in
+  if wait then open_with_lock (Lock_file.acquire lock_path)
+  else
+    match Lock_file.acquire_if_free lock_path with
+    | Some lock -> open_with_lock lock
+    | None ->
+        let database = Database.create [ standard_package ] in
+        (database, fun () -> Database.close database)
+
 let reject_standard_diagnostics database =
   match Database.list_dependency_diagnostics database Path.standard_package with
   | [] -> ()
@@ -131,9 +162,29 @@ let reject_standard_diagnostics database =
                 List.map (Diagnostic.render ~is_colored:false source) diagnostics)
               failed))
 
+let build_standard_package ~into =
+  let database, finish = open_standard_working_database ~wait:true in
+  Fun.protect ~finally:finish (fun () ->
+      Database.commit database;
+      reject_standard_diagnostics database;
+      Database.export_package database ~into)
+
 let load_standard_package () =
-  load_package_database standard_package ~check:reject_standard_diagnostics ~visible:[]
-    ~hash:(Lazy.force standard_hash)
+  let hash = Lazy.force standard_hash in
+  let key = make_package_database_key ~hash ~visible:[] in
+  match Hashtbl.find_opt loaded_package_databases key with
+  | Some loaded -> loaded
+  | None ->
+      let loaded =
+        {
+          package = standard_package.name;
+          hash;
+          key;
+          package_database = obtain_package_database key ~build:build_standard_package;
+        }
+      in
+      Hashtbl.replace loaded_package_databases key loaded;
+      loaded
 
 let list_package_databases () =
   List.sort compare
@@ -736,6 +787,7 @@ let stop_servers ?key () = Server.stop_servers ?key ~wait:true ()
 
 module For_testing = struct
   let load_standard_package_database () = (load_standard_package ()).package_database
+  let open_standard_library_database () = open_standard_working_database ~wait:false
 
   let copy_standard_package_database ~into =
     let standard = (load_standard_package ()).package_database in
