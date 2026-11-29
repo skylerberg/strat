@@ -20,7 +20,7 @@ let rec lower_statements (ctx : Lower_state.context) (store : Store.t)
                   rest_out.fallthrough;
               breaks = out.breaks @ Lower_state.prepend_exits prefix rest_out.breaks;
               continues = out.continues @ Lower_state.prepend_exits prefix rest_out.continues;
-              cancels = out.cancels @ Lower_state.prepend_exits prefix rest_out.cancels;
+              cancels = out.cancels @ Lower_state.prepend_cancels prefix rest_out.cancels;
             } ))
 
 and lower_block (ctx : Lower_state.context) (store : Store.t) (block : Mir.block) :
@@ -53,8 +53,8 @@ and merge_two_arms ~condition (then_vc, (then_out : Lower_state.block_outcome))
     @ Lower_state.guard_exits (Logic.not_ condition) else_out.continues
   in
   let cancels =
-    Lower_state.guard_exits condition then_out.cancels
-    @ Lower_state.guard_exits (Logic.not_ condition) else_out.cancels
+    Lower_state.guard_cancels condition then_out.cancels
+    @ Lower_state.guard_cancels (Logic.not_ condition) else_out.cancels
   in
   match (then_out.value, else_out.value) with
   | None, None ->
@@ -127,7 +127,7 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
               breaks = cond_out.breaks @ Lower_state.prepend_exits cond_prefix merged.breaks;
               continues =
                 cond_out.continues @ Lower_state.prepend_exits cond_prefix merged.continues;
-              cancels = cond_out.cancels @ Lower_state.prepend_exits cond_prefix merged.cancels;
+              cancels = cond_out.cancels @ Lower_state.prepend_cancels cond_prefix merged.cancels;
             } ))
   | Connective { connective; left; right } -> (
       let left_vc, left_out = lower_block ctx store left in
@@ -174,7 +174,7 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
               breaks = left_out.breaks @ Lower_state.prepend_exits left_prefix merged.breaks;
               continues =
                 left_out.continues @ Lower_state.prepend_exits left_prefix merged.continues;
-              cancels = left_out.cancels @ Lower_state.prepend_exits left_prefix merged.cancels;
+              cancels = left_out.cancels @ Lower_state.prepend_cancels left_prefix merged.cancels;
             } ))
   | Cases cases ->
       let rec lower_cases current = function
@@ -201,7 +201,7 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                               @ Lower_state.prepend_exits guard_prefix guard_out.continues;
                             cancels =
                               test_out.cancels
-                              @ Lower_state.prepend_exits guard_prefix guard_out.cancels;
+                              @ Lower_state.prepend_cancels guard_prefix guard_out.cancels;
                           } )
                     | Some (g_prefix, after_guard, holds) ->
                         let val_vc, val_out = lower_block ctx after_guard case.value in
@@ -222,8 +222,8 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                               @ Lower_state.prepend_exits val_prefix val_out.continues;
                             cancels =
                               test_out.cancels
-                              @ Lower_state.prepend_exits guard_prefix guard_out.cancels
-                              @ Lower_state.prepend_exits val_prefix val_out.cancels;
+                              @ Lower_state.prepend_cancels guard_prefix guard_out.cancels
+                              @ Lower_state.prepend_cancels val_prefix val_out.cancels;
                           } ))
                 | None ->
                     let val_vc, val_out = lower_block ctx after_test case.value in
@@ -240,7 +240,7 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                           test_out.continues
                           @ Lower_state.prepend_exits val_prefix val_out.continues;
                         cancels =
-                          test_out.cancels @ Lower_state.prepend_exits val_prefix val_out.cancels;
+                          test_out.cancels @ Lower_state.prepend_cancels val_prefix val_out.cancels;
                       } )))
         | (case : Mir.case) :: later -> (
             let test_vc, test_out = lower_block ctx current case.tests in
@@ -264,7 +264,7 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                           test_out.continues
                           @ Lower_state.prepend_exits test_prefix merged.continues;
                         cancels =
-                          test_out.cancels @ Lower_state.prepend_exits test_prefix merged.cancels;
+                          test_out.cancels @ Lower_state.prepend_cancels test_prefix merged.cancels;
                       } )
                 | Some guard -> (
                     let guard_vc, guard_out = lower_block ctx after_test guard in
@@ -293,9 +293,9 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                               @ Lower_state.prepend_exits rest_prefix rest_out.continues;
                             cancels =
                               test_out.cancels
-                              @ Lower_state.prepend_exits (test_prefix @ [ matched ])
+                              @ Lower_state.prepend_cancels (test_prefix @ [ matched ])
                                   guard_out.cancels
-                              @ Lower_state.prepend_exits rest_prefix rest_out.cancels;
+                              @ Lower_state.prepend_cancels rest_prefix rest_out.cancels;
                           } )
                     | Some (_, after_guard, holds) ->
                         let is_taken = Logic.( &&& ) matched holds in
@@ -332,9 +332,9 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                               @ Lower_state.prepend_exits test_prefix merged.continues;
                             cancels =
                               test_out.cancels
-                              @ Lower_state.prepend_exits (test_prefix @ [ matched ])
+                              @ Lower_state.prepend_cancels (test_prefix @ [ matched ])
                                   guard_out.cancels
-                              @ Lower_state.prepend_exits test_prefix merged.cancels;
+                              @ Lower_state.prepend_cancels test_prefix merged.cancels;
                           } ))))
       in
       lower_cases store cases
@@ -447,8 +447,7 @@ and lower_lend (ctx : Lower_state.context) (store : Store.t) ~(part : Mir.local)
         let acc_vc, store = Lower_state.record_operand_accesses ctx store argument.value in
         let passed_place =
           match (argument.mode, argument.value) with
-          | Mut, Borrow { place; _ } ->
-              Some (Lower_state.make_passed_place ctx ~marks_changed:false place)
+          | Mut, Borrow { place; _ } -> Some (Lower_state.make_passed_place ctx place)
           | _ -> None
         in
         let declared_type =
@@ -526,8 +525,7 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
         let acc_vc, store = Lower_state.record_operand_accesses ctx store argument.value in
         let passed_place =
           match (argument.mode, argument.value) with
-          | Mut, Borrow { place; _ } ->
-              Some (Lower_state.make_passed_place ctx ~marks_changed:false place)
+          | Mut, Borrow { place; _ } -> Some (Lower_state.make_passed_place ctx place)
           | _ -> None
         in
         let declared_type =
@@ -621,29 +619,43 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
         let has_mut =
           List.exists (fun (passed : Calls.passed) -> passed.mode = Language.Mode.Mut) values
         in
-        let havoc_vc, store, exit_values =
+        let havoc_vc, finalize_muts, store, exit_values =
           if not has_mut then
-            ([], store, List.map (fun (p : Calls.passed) -> (p.position, p.term)) values)
+            ( [],
+              (fun s -> ([], s)),
+              store,
+              List.map (fun (p : Calls.passed) -> (p.position, p.term)) values )
           else
-            List.fold_left
-              (fun (vc, store, exits) (passed : Calls.passed) ->
-                if passed.mode <> Language.Mode.Mut then
-                  (vc, store, exits @ [ (passed.position, passed.term) ])
-                else
-                  match passed.passed_place with
-                  | Some place ->
-                      let fresh =
-                        Logic.Symbol
-                          (Symbols.fresh (Theory.symbols ctx.theory) "cb_mut"
-                             (Encoding.sort_of passed.type_))
-                      in
-                      let valid = Theory.make_validity ctx.theory passed.type_ fresh in
-                      let write_vc, store = place.write store fresh in
-                      ( vc @ Vc.assume valid @ write_vc,
-                        Store.note_valid store passed.type_ fresh,
-                        exits @ [ (passed.position, fresh) ] )
-                  | None -> (vc, store, exits @ [ (passed.position, passed.term) ]))
-              ([], store, []) values
+            let vc, fins, store, exits =
+              List.fold_left
+                (fun (vc, fins, store, exits) (passed : Calls.passed) ->
+                  if passed.mode <> Language.Mode.Mut then
+                    (vc, fins, store, exits @ [ (passed.position, passed.term) ])
+                  else
+                    match passed.passed_place with
+                    | Some place ->
+                        let fresh =
+                          Logic.Symbol
+                            (Symbols.fresh (Theory.symbols ctx.theory) "cb_mut"
+                               (Encoding.sort_of passed.type_))
+                        in
+                        let valid = Theory.make_validity ctx.theory passed.type_ fresh in
+                        let stage = place.write store fresh in
+                        ( vc @ Vc.assume valid @ stage.setup,
+                          stage.finalize :: fins,
+                          Store.note_valid stage.store passed.type_ fresh,
+                          exits @ [ (passed.position, fresh) ] )
+                    | None -> (vc, fins, store, exits @ [ (passed.position, passed.term) ]))
+                ([], [], store, []) values
+            in
+            let finalize_all end_store =
+              List.fold_left
+                (fun (acc_vc, acc_s) fin ->
+                  let f_vc, next_s = fin acc_s in
+                  (acc_vc @ f_vc, next_s))
+                ([], end_store) (List.rev fins)
+            in
+            (vc, finalize_all, store, exits)
         in
         let exit_terms = List.map snd exit_values in
         let result =
@@ -678,7 +690,7 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
                result_type result)
         in
         let res_valid = Theory.make_validity ctx.theory result_type result in
-        let after_cb_store = Store.note_valid store result_type result in
+        let fin_vc, after_cb_store = finalize_muts (Store.note_valid store result_type result) in
         let cost_vc, after_cb_store =
           match (ctx.charges, callee_ty) with
           | Some tracker, Types.Function fn_ty when not ctx.is_ghost ->
@@ -699,7 +711,8 @@ and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call 
                 ~result_type:declared_result_type ~result
           | _ -> ([], after_cb_store)
         in
-        ( callee_vc @ cb_req_vc @ havoc_vc @ Vc.assume res_valid @ cb_ens_vc @ cb_rel_vc @ cost_vc,
+        ( callee_vc @ cb_req_vc @ havoc_vc @ Vc.assume res_valid @ cb_ens_vc @ cb_rel_vc @ fin_vc
+          @ cost_vc,
           after_cb_store,
           result )
     | _ ->
@@ -883,13 +896,23 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
         ~bindings ~body
   | Basic (Assert condition) ->
       let vc, term = Lower_state.read_operand ctx store condition in
-      let obligation : Catalog.Prover.obligation =
-        match statement.origin with
-        | Written _ -> Assertion_may_fail { clause = Env.quote ctx.source statement.origin }
-        | Desugared _ -> Desugared_assertion_may_fail { call = { at = location; callee = None } }
+      let is_test =
+        match
+          Interface.Definition.find_interface (Theory.env ctx.theory).lookups.interface
+            ctx.source.key.path
+        with
+        | Some (Test_interface _) -> true
+        | _ -> false
       in
-      let check = Vc.make_check location obligation term in
-      (vc @ Vc.assert_check check, Lower_state.continue_with store)
+      if is_test then (vc @ Vc.assume term, Lower_state.continue_with store)
+      else
+        let obligation : Catalog.Prover.obligation =
+          match statement.origin with
+          | Written _ -> Assertion_may_fail { clause = Env.quote ctx.source statement.origin }
+          | Desugared _ -> Desugared_assertion_may_fail { call = { at = location; callee = None } }
+        in
+        let check = Vc.make_check location obligation term in
+        (vc @ Vc.assert_check check, Lower_state.continue_with store)
   | Basic (Ghost_assert { condition; by_bit_vector }) ->
       let spec_ctx =
         Store.to_spec_context ctx.theory ~source:ctx.source ~substitution:ctx.substitution
@@ -1100,6 +1123,13 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
             { Lower_state.path; store = pop_provided havocked })
           exits
       in
+      let havoc_cancels cancels =
+        List.map
+          (fun (cancel : Lower_state.cancel_exit) ->
+            let _, havocked = havoc_provided_mut body_ctx cancel.store in
+            { cancel with store = pop_provided havocked })
+          cancels
+      in
       match body_out.value with
       | None ->
           ( provided_vc @ body_vc,
@@ -1110,7 +1140,7 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
                 List.map
                   (fun (e : Lower_state.exit) -> { e with store = pop_provided e.store })
                   body_out.continues;
-              cancels = havoc_exits body_out.cancels;
+              cancels = havoc_cancels body_out.cancels;
             } )
       | Some (prefix, next_store, term) ->
           let prov_vc, next_store = havoc_provided_mut body_ctx next_store in
@@ -1125,34 +1155,35 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
                 List.map
                   (fun (e : Lower_state.exit) -> { e with store = pop_provided e.store })
                   body_out.continues;
-              cancels = havoc_exits body_out.cancels;
+              cancels = havoc_cancels body_out.cancels;
             } ))
-  | Fork { concurrent; branches; _ } ->
+  | Fork { concurrent; branches; _ } -> (
       let branch_results =
-        List.map
-          (fun (branch : Mir.block) ->
+        List.mapi
+          (fun index (branch : Mir.block) ->
             let b_vc, b_out =
               lower_statements ctx { store with element_accesses = [] } branch.statements
             in
-            let modified = Lower_state.collect_modified_keys ctx store [ branch ] in
-            (b_vc, b_out, modified))
+            let modified_parts = Lower_state.collect_modified_parts ctx store [ branch ] in
+            let modified = List.sort_uniq compare (List.map fst modified_parts) in
+            (index, b_vc, b_out, modified_parts, modified))
           branches
       in
       let fork_vc =
         Vc.branch
           (List.map
-             (fun (b_vc, _, _) -> ({ guard = Logic.Boolean true; body = b_vc } : Vc.arm))
+             (fun (_, b_vc, _, _, _) -> ({ guard = Logic.Boolean true; body = b_vc } : Vc.arm))
              branch_results)
       in
       let all_accesses =
         List.concat_map
-          (fun (_, (b_out : Lower_state.outcome), _) ->
+          (fun (_, _, (b_out : Lower_state.outcome), _, _) ->
             let ft =
               match b_out.fallthrough with Some (_, s) -> s.Store.element_accesses | None -> []
             in
             let cn =
               List.concat_map
-                (fun ({ store = s; _ } : Lower_state.exit) -> s.Store.element_accesses)
+                (fun ({ store = s; _ } : Lower_state.cancel_exit) -> s.Store.element_accesses)
                 b_out.cancels
             in
             ft @ cn)
@@ -1176,56 +1207,134 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
                 | _ -> s))
           acc modified
       in
-      let joined_store =
-        List.fold_left
-          (fun acc (_, (b_out : Lower_state.outcome), modified) ->
-            let acc =
-              match b_out.fallthrough with
-              | None -> acc
-              | Some (_, b_store) ->
-                  let acc = apply_modified acc b_store modified in
-                  Store.spend acc (fun counter ->
-                      Costs.since
-                        ~start:(Store.lookup_spent store counter)
-                        (Store.lookup_spent b_store counter))
-            in
+      let indexed_cancels =
+        List.concat_map
+          (fun (index, _, (b_out : Lower_state.outcome), _, _) ->
+            List.map (fun cancel -> (index, cancel)) b_out.cancels)
+          branch_results
+      in
+      let all_can_fallthrough =
+        List.for_all
+          (fun (_, _, (b_out : Lower_state.outcome), _, _) -> Option.is_some b_out.fallthrough)
+          branch_results
+      in
+      let normal_store_opt =
+        if not all_can_fallthrough then None
+        else
+          let guards, normal_store =
             List.fold_left
-              (fun acc ({ store = c_store; _ } : Lower_state.exit) ->
-                apply_modified acc c_store modified)
-              acc b_out.cancels)
-          store branch_results
+              (fun (gs, acc) (_, _, (b_out : Lower_state.outcome), _, modified) ->
+                match b_out.fallthrough with
+                | Some (prefix, b_store) ->
+                    let acc = apply_modified acc b_store modified in
+                    let acc =
+                      Store.spend acc (fun counter ->
+                          Costs.since
+                            ~start:(Store.lookup_spent store counter)
+                            (Store.lookup_spent b_store counter))
+                    in
+                    (gs @ prefix, acc)
+                | None -> (gs, acc))
+              ([], store) branch_results
+          in
+          Some (Logic.conjunction guards, normal_store)
       in
-      let alias_vc, joined_store =
-        List.fold_left
-          (fun (vc, s) (access : Store.element_access) ->
-            let a_vc, s =
-              Lower_state.note_element_access ctx s ~node:access.node ~origin:access.origin
-                ~guard:access.guard access.region
+      let cancel_vc, outcome_store_opt =
+        match indexed_cancels with
+        | [] -> ([], Option.map snd normal_store_opt)
+        | (_, ({ winner = winner_local; _ } : Lower_state.cancel_exit)) :: _ ->
+            let winner_key = Locals.make_key ctx.infos winner_local in
+            let winner_ty =
+              Encoding.substitute_type env ctx.substitution ctx.infos.(winner_local).type_
             in
-            (vc @ a_vc, s))
-          ([], joined_store) (List.rev all_accesses)
+            let winner_sym =
+              Logic.Symbol
+                (Symbols.fresh (Theory.symbols ctx.theory) "fork.winner"
+                   (Encoding.sort_of winner_ty))
+            in
+            let havoc_vc_acc = ref [] in
+            let cancel_outcomes =
+              List.map
+                (fun (branch_idx, ({ path; number; store = c_store; _ } : Lower_state.cancel_exit))
+                   ->
+                  let sibling_parts =
+                    List.concat_map
+                      (fun (other_idx, _, _, other_parts, _) ->
+                        if other_idx = branch_idx then []
+                        else List.filter (fun (key, _) -> key <> winner_key) other_parts)
+                      branch_results
+                  in
+                  let h_vc, h_store = Store.havoc_parts ctx.theory c_store sibling_parts in
+                  let h_store =
+                    match ctx.charges with
+                    | Some tracker when not ctx.is_ghost ->
+                        let sibling_typed =
+                          List.filter_map
+                            (fun key ->
+                              match key with
+                              | Locals.Core_local Self ->
+                                  Option.map (fun ty -> (key, ty)) store.self_type
+                              | _ ->
+                                  Option.map (fun ty -> (key, ty)) (Locals.find_opt key store.types))
+                            (List.sort_uniq compare (List.map fst sibling_parts))
+                        in
+                        Charges.spend_forgotten tracker sibling_typed ~before:store ~after:h_store
+                    | _ -> h_store
+                  in
+                  havoc_vc_acc := !havoc_vc_acc @ h_vc;
+                  let eq_num = Logic.equal winner_sym (Logic.int number) in
+                  ( Logic.conjunction (eq_num :: path),
+                    eq_num,
+                    Store.bind h_store winner_key winner_ty winner_sym ))
+                indexed_cancels
+            in
+            let normal_outcomes =
+              match normal_store_opt with
+              | Some (normal_guard, normal_store) ->
+                  let eq_zero = Logic.equal winner_sym (Logic.int 0) in
+                  [
+                    ( Logic.(normal_guard &&& eq_zero),
+                      eq_zero,
+                      Store.bind normal_store winner_key winner_ty winner_sym );
+                  ]
+              | None -> []
+            in
+            let all_outcomes = normal_outcomes @ cancel_outcomes in
+            let winner_constraint =
+              Vc.assume (Logic.disjunction (List.map (fun (cond, _, _) -> cond) all_outcomes))
+            in
+            let merged =
+              Lower_state.merge_exit_stores
+                (List.map (fun (_, eq_cond, s) -> (eq_cond, s)) all_outcomes)
+            in
+            (!havoc_vc_acc @ winner_constraint, merged)
       in
-      let wait_vc, joined_store =
-        match (concurrent, ctx.charges) with
-        | true, Some tracker when not ctx.is_ghost ->
-            Charges.spend_wait_for_tasks tracker joined_store
-        | _ -> ([], joined_store)
-      in
-      let all_cancels =
-        List.concat_map (fun (_, (b_out : Lower_state.outcome), _) -> b_out.cancels) branch_results
-      in
-      let prov_vc, joined_store =
-        if all_cancels <> [] && ctx.provided_mut <> [] then havoc_provided_mut ctx joined_store
-        else ([], joined_store)
-      in
-      let all_terminated =
-        all_cancels = []
-        && List.for_all
-             (fun (_, (b_out : Lower_state.outcome), _) -> Option.is_none b_out.fallthrough)
-             branch_results
-      in
-      if all_terminated then (fork_vc @ wait_vc @ prov_vc @ alias_vc, Lower_state.terminated)
-      else (fork_vc @ wait_vc @ prov_vc @ alias_vc, Lower_state.continue_with joined_store)
+      match outcome_store_opt with
+      | None -> (fork_vc @ cancel_vc, Lower_state.terminated)
+      | Some joined_store ->
+          let alias_vc, joined_store =
+            List.fold_left
+              (fun (vc, s) (access : Store.element_access) ->
+                let a_vc, s =
+                  Lower_state.note_element_access ctx s ~node:access.node ~origin:access.origin
+                    ~guard:access.guard access.region
+                in
+                (vc @ a_vc, s))
+              ([], joined_store) (List.rev all_accesses)
+          in
+          let wait_vc, joined_store =
+            match (concurrent, ctx.charges) with
+            | true, Some tracker when not ctx.is_ghost ->
+                Charges.spend_wait_for_tasks tracker joined_store
+            | _ -> ([], joined_store)
+          in
+          let prov_vc, joined_store =
+            if indexed_cancels <> [] && ctx.provided_mut <> [] then
+              havoc_provided_mut ctx joined_store
+            else ([], joined_store)
+          in
+          ( fork_vc @ cancel_vc @ wait_vc @ prov_vc @ alias_vc,
+            Lower_state.continue_with joined_store ))
   | Resume { winner; exits } -> (
       let winner_vc, winner_term = Lower_state.read_root ctx store (Local winner) in
       let arm_results =
@@ -1275,7 +1384,8 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
       in
       let cancels =
         List.concat_map
-          (fun (guard, _, (out : Lower_state.outcome)) -> Lower_state.guard_exits guard out.cancels)
+          (fun (guard, _, (out : Lower_state.outcome)) ->
+            Lower_state.guard_cancels guard out.cancels)
           arm_results
       in
       match Lower_state.merge_exit_stores live_exits with
@@ -1303,7 +1413,7 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
           fallthrough = None;
           breaks = [];
           continues = [];
-          cancels = [ { path = []; store = cancel_store } ];
+          cancels = [ { path = []; winner; number; store = cancel_store } ];
         } )
 
 let lower_body theory ~source ~substitution ~is_ghost ?derived_default_for ?(lambdas = [||])

@@ -1,7 +1,5 @@
-type passed_place = {
-  read : Store.t -> Logic.term;
-  write : Store.t -> Logic.term -> Vc.block * Store.t;
-}
+type write_stage = { setup : Vc.block; finalize : Store.t -> Vc.block * Store.t; store : Store.t }
+type passed_place = { read : Store.t -> Logic.term; write : Store.t -> Logic.term -> write_stage }
 
 type passed = {
   position : int;

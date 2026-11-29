@@ -145,7 +145,75 @@ let rec state_value (declarations : Logic.declaration list) (term : Logic.term) 
   | Int, Integer number -> [ Logic.equal term (Integer number) ]
   | Float (exponent, significand), Float number ->
       [ Logic.equal term (Operations.make_float_literal (exponent, significand) number) ]
-  | Type_sort _, Elements _ -> []
+  | Type_sort ty, Elements items -> (
+      let ty = Types.erase_views ty in
+      let sequence_parts =
+        match Encoding.find_array_shape ty with
+        | Some (elem, _) -> Some (elem, Logic.Apply (Logic.Symbol.Model ty, [ term ]))
+        | None -> (
+            match Encoding.find_storage_element ty with
+            | Some elem -> Some (elem, Logic.Apply (Logic.Symbol.Model ty, [ term ]))
+            | None -> (
+                match ty with
+                | Types.Named { path; arguments = [ Types.Type elem ] } when Well_known.is List path
+                  ->
+                    let storage_ty =
+                      Types.Named
+                        {
+                          path = Well_known.make_builtin_type_path Storage;
+                          arguments = [ Types.Type elem ];
+                        }
+                    in
+                    let storage =
+                      Logic.Apply
+                        ( Logic.Symbol.Field { type_ = ty; variant = None; field = "storage" },
+                          [ term ] )
+                    in
+                    Some (elem, Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ]))
+                | Types.Named { path; arguments = [] } when Well_known.is String path ->
+                    let elem = Types.make_builtin UInt8 in
+                    let storage_ty =
+                      Types.Named
+                        {
+                          path = Well_known.make_builtin_type_path Storage;
+                          arguments = [ Types.Type elem ];
+                        }
+                    in
+                    let storage =
+                      Logic.Apply
+                        ( Logic.Symbol.Field { type_ = ty; variant = None; field = "storage" },
+                          [ term ] )
+                    in
+                    Some (elem, Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ]))
+                | _ -> None))
+      in
+      match sequence_parts with
+      | None -> []
+      | Some (elem, model) ->
+          let elem = Types.erase_views elem in
+          let elem_sort = Encoding.sort_of elem in
+          let len_sym =
+            Logic.Symbol.Function
+              {
+                callee = Well_known.make_method_path Sequence_length;
+                type_arguments = [ Types.Type elem ];
+              }
+          in
+          let at_sym =
+            Logic.Symbol.Function
+              {
+                callee = Well_known.make_method_path Index_at;
+                type_arguments = [ Types.Type elem ];
+              }
+          in
+          Logic.equal (Logic.Apply (len_sym, [ model ])) (Logic.int (List.length items))
+          :: List.concat
+               (List.mapi
+                  (fun index item ->
+                    state_value declarations
+                      (Logic.Apply (at_sym, [ model; Logic.int index ]))
+                      elem_sort item)
+                  items))
   | Type_sort ty, Constructed { variant; fields } -> (
       match
         List.find_map

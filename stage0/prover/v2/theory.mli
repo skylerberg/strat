@@ -19,8 +19,20 @@ type body_cost_evaluator =
   self_type:Types.ty ->
   Logic.term option
 
+type initializer_evaluator =
+  t ->
+  source:Env.source ->
+  substitution:Types.substitution ->
+  Mir.t ->
+  (Logic.term * Logic.term list) option
+
 val create :
-  Env.t -> eval_formula:formula_evaluator -> ?eval_body_cost:body_cost_evaluator -> unit -> t
+  Env.t ->
+  eval_formula:formula_evaluator ->
+  ?eval_body_cost:body_cost_evaluator ->
+  ?eval_initializer:initializer_evaluator ->
+  unit ->
+  t
 
 val with_available : t -> Types.capability_set -> t
 val env : t -> Env.t

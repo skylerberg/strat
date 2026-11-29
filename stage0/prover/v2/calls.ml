@@ -1,7 +1,5 @@
-type passed_place = {
-  read : Store.t -> Logic.term;
-  write : Store.t -> Logic.term -> Vc.block * Store.t;
-}
+type write_stage = { setup : Vc.block; finalize : Store.t -> Vc.block * Store.t; store : Store.t }
+type passed_place = { read : Store.t -> Logic.term; write : Store.t -> Logic.term -> write_stage }
 
 type passed = {
   position : int;
@@ -27,49 +25,62 @@ let to_charge_passed (values : passed list) : Charges.passed list =
 let havoc_mut (theory : Theory.t) (store : Store.t) (values : passed list) ~list_modified =
   let env = Theory.env theory in
   let symbols = Theory.symbols theory in
-  List.fold_left
-    (fun (vc, store, written) (passed : passed) ->
-      match (passed.mode, passed.passed_place) with
-      | Language.Mode.Mut, Some place ->
-          let before = place.read store in
-          let extra_assumes = ref [] in
-          let fresh_part ~is_elements ty old_part =
-            let sym = Symbols.fresh symbols "mut" (Encoding.sort_of ty) in
-            let next = Logic.Symbol sym in
-            (if is_elements then
-               match (Sequences.model_of theory ty old_part, Sequences.model_of theory ty next) with
-               | Some (element, old_model), Some (_, new_model) ->
-                   extra_assumes :=
-                     Logic.equal
-                       (Sequences.make_length theory element new_model)
-                       (Sequences.make_length theory element old_model)
-                     :: !extra_assumes
-               | _ -> ());
-            next
-          in
-          let next_term =
-            match list_modified passed.position with
-            | Some parts ->
-                List.fold_left
-                  (fun current (part : Types.modified) ->
-                    match
-                      Encoding.replace_part env passed.type_ current part.field_path
-                        (fun part_ty old_part ->
-                          fresh_part ~is_elements:part.is_elements part_ty old_part)
-                    with
-                    | Some updated -> updated
-                    | None -> fresh_part ~is_elements:part.is_elements passed.type_ current)
-                  before parts
-            | None -> fresh_part ~is_elements:false passed.type_ before
-          in
-          let write_vc, store = place.write store next_term in
-          let valid = Theory.make_validity theory passed.type_ next_term in
-          let store = Store.note_valid store passed.type_ next_term in
-          ( vc @ write_vc @ Vc.assume valid @ Vc.assume_all !extra_assumes,
-            store,
-            (passed.position, next_term) :: written )
-      | _ -> (vc, store, written))
-    ([], store, []) values
+  let vc, finalizers, store, written =
+    List.fold_left
+      (fun (vc, finalizers, store, written) (passed : passed) ->
+        match (passed.mode, passed.passed_place) with
+        | Language.Mode.Mut, Some place ->
+            let before = place.read store in
+            let extra_assumes = ref [] in
+            let fresh_part ~is_elements ty old_part =
+              let sym = Symbols.fresh symbols "mut" (Encoding.sort_of ty) in
+              let next = Logic.Symbol sym in
+              (if is_elements then
+                 match
+                   (Sequences.model_of theory ty old_part, Sequences.model_of theory ty next)
+                 with
+                 | Some (element, old_model), Some (_, new_model) ->
+                     extra_assumes :=
+                       Logic.equal
+                         (Sequences.make_length theory element new_model)
+                         (Sequences.make_length theory element old_model)
+                       :: !extra_assumes
+                 | _ -> ());
+              next
+            in
+            let next_term =
+              match list_modified passed.position with
+              | Some parts ->
+                  List.fold_left
+                    (fun current (part : Types.modified) ->
+                      match
+                        Encoding.replace_part env passed.type_ current part.field_path
+                          (fun part_ty old_part ->
+                            fresh_part ~is_elements:part.is_elements part_ty old_part)
+                      with
+                      | Some updated -> updated
+                      | None -> fresh_part ~is_elements:part.is_elements passed.type_ current)
+                    before parts
+              | None -> fresh_part ~is_elements:false passed.type_ before
+            in
+            let stage = place.write store next_term in
+            let valid = Theory.make_validity theory passed.type_ next_term in
+            let store = Store.note_valid stage.store passed.type_ next_term in
+            ( vc @ stage.setup @ Vc.assume valid @ Vc.assume_all !extra_assumes,
+              stage.finalize :: finalizers,
+              store,
+              (passed.position, next_term) :: written )
+        | _ -> (vc, finalizers, store, written))
+      ([], [], store, []) values
+  in
+  let finalize_all end_store =
+    List.fold_left
+      (fun (acc_vc, acc_store) finalize ->
+        let f_vc, next_store = finalize acc_store in
+        (acc_vc @ f_vc, next_store))
+      ([], end_store) (List.rev finalizers)
+  in
+  (vc, finalize_all, store, written)
 
 let bind_clauses_context theory (clauses : Contracts.clauses) ~substitution ~entries ~exits ~result
     ?final_result () =
@@ -259,7 +270,7 @@ let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ~source 
   let is_logic =
     contract.is_logic_function && Env.remove_panic callee.uses = Types.no_capabilities
   in
-  let havoc_vc, after_store, written =
+  let havoc_vc, finalize_havoc, after_store, written =
     havoc_mut theory store values ~list_modified:(Contracts.list_modified_parts env definition.path)
   in
   let exits =
@@ -363,6 +374,7 @@ let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ~source 
                 clauses.ensures)
         (Contracts.list_clause_sets contract)
   in
+  let finalize_vc, after_store = finalize_havoc after_store in
   let cost_vc, after_store =
     match charges with
     | Some tracker when not is_ghost ->
@@ -378,7 +390,7 @@ let apply_contract (theory : Theory.t) ?charges ?(is_recursive = false) ~source 
             (Spec.eval ctx formula).term)
     | _ -> ([], after_store)
   in
-  ( req_vc @ cond_use_vc @ havoc_vc @ call_vc @ result_valid_vc @ ensures_vc @ cost_vc,
+  ( req_vc @ cond_use_vc @ havoc_vc @ call_vc @ result_valid_vc @ ensures_vc @ finalize_vc @ cost_vc,
     after_store,
     result_term )
 
@@ -472,34 +484,36 @@ let apply theory ?charges ?(is_recursive = false) ~source ~substitution:_ ~is_gh
                 apply_contract theory ?charges ~is_recursive ~source ~is_ghost store ~origin
                   ~result_type ~declared_result_type callee definition contract values
             | None ->
-                let havoc_vc, store, _ =
+                let havoc_vc, finalize_mut, store, _ =
                   havoc_mut theory store values
                     ~list_modified:(Contracts.list_modified_parts env definition.path)
                 in
+                let finalize_vc, store = finalize_mut store in
                 let sym =
                   Symbols.fresh (Theory.symbols theory) "result" (Encoding.sort_of result_type)
                 in
                 let result = Logic.Symbol sym in
                 let valid = Theory.make_validity theory result_type result in
                 let cost_vc, store = spend_no_contract store in
-                (havoc_vc @ Vc.assume valid @ cost_vc, store, result)))
+                (havoc_vc @ finalize_vc @ Vc.assume valid @ cost_vc, store, result)))
     | Definition definition -> (
         match definition.contract with
         | Some contract ->
             apply_contract theory ?charges ~is_recursive ~source ~is_ghost store ~origin
               ~result_type ~declared_result_type callee definition contract values
         | None ->
-            let havoc_vc, store, _ =
+            let havoc_vc, finalize_mut, store, _ =
               havoc_mut theory store values
                 ~list_modified:(Contracts.list_modified_parts env definition.path)
             in
+            let finalize_vc, store = finalize_mut store in
             let sym =
               Symbols.fresh (Theory.symbols theory) "result" (Encoding.sort_of result_type)
             in
             let result = Logic.Symbol sym in
             let valid = Theory.make_validity theory result_type result in
             let cost_vc, store = spend_no_contract store in
-            (havoc_vc @ Vc.assume valid @ cost_vc, store, result))
+            (havoc_vc @ finalize_vc @ Vc.assume valid @ cost_vc, store, result))
     | Function_value -> Env.raise_unsupported location Unreadable_function_value
     | Intrinsic { operation = Scalar scalar as operation; type_arguments } ->
         let types =
@@ -591,8 +605,13 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                   Potentials.assume_element_potential_change theory storage.declared_type
                     ~before:storage.term ~after:write_ev.term ~replaced:lent_term ~written:final_val
                 in
-                let write_vc, end_store = storage_place.write end_store write_ev.term in
-                (valid_vc @ Vc.assume_all write_ev.assumptions @ pot_vc @ write_vc, end_store)
+                let stage = storage_place.write end_store write_ev.term in
+                let fin_vc, end_store = stage.finalize stage.store in
+                ( valid_vc
+                  @ Vc.assume_all write_ev.update_assumptions
+                  @ Vc.assume write_ev.valid_assumption
+                  @ pot_vc @ stage.setup @ fin_vc,
+                  end_store )
               in
               Store.add_lend store { part_key; part_type; loan_id = None; finish }
           | None -> store
@@ -656,6 +675,16 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
               ([], []) entry_clauses.requires
           in
           let required = Logic.conjunction req_terms in
+          let at_lend_havoc_vc, finalize_at_lend, store, at_lend_written =
+            havoc_mut theory store values
+              ~list_modified:(Contracts.list_modified_parts env definition.path)
+          in
+          let at_lend_exits =
+            List.map
+              (fun (position, entry) ->
+                (position, Option.value (List.assoc_opt position at_lend_written) ~default:entry))
+              entries
+          in
           let lent_term =
             Logic.Symbol (Symbols.fresh symbols "lent" (Encoding.sort_of part_type))
           in
@@ -665,12 +694,12 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
               (fun (clauses : Contracts.clauses) ->
                 let sub = definition.substitution_of clauses in
                 let ctx =
-                  bind_clauses_context theory clauses ~substitution:sub ~entries ~exits:entries
-                    ~result:(Some lent_term) ()
+                  bind_clauses_context theory clauses ~substitution:sub ~entries
+                    ~exits:at_lend_exits ~result:(Some lent_term) ()
                 in
                 List.concat_map
                   (fun (ensured : Mir.formula) ->
-                    if Spec.mentions_final_or_post_self ensured then []
+                    if not (Spec.holds_where_lent ensured) then []
                     else
                       try
                         let ev = Spec.eval ctx ensured in
@@ -680,6 +709,7 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                   clauses.ensures)
               (Contracts.list_clause_sets contract)
           in
+          let lender_values = List.filter (fun passed -> passed.position = 0) values in
           let finish end_store final_val =
             let valid_vc =
               if
@@ -699,9 +729,16 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                            goal)
               else []
             in
-            let havoc_vc, end_store, exits =
-              havoc_mut theory end_store values
+            let havoc_vc, finalize_end, end_store, lender_written =
+              havoc_mut theory end_store lender_values
                 ~list_modified:(Contracts.list_modified_parts env definition.path)
+            in
+            let exits =
+              List.map
+                (fun (position, at_lend_val) ->
+                  ( position,
+                    Option.value (List.assoc_opt position lender_written) ~default:at_lend_val ))
+                at_lend_exits
             in
             let end_ensures_vc =
               List.concat_map
@@ -713,7 +750,7 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                   in
                   List.concat_map
                     (fun (ensured : Mir.formula) ->
-                      if not (Spec.mentions_final_or_post_self ensured) then []
+                      if not (Spec.holds_at_lend_end ensured) then []
                       else
                         try
                           let ev = Spec.eval ctx ensured in
@@ -723,6 +760,7 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                     clauses.ensures)
                 (Contracts.list_clause_sets contract)
             in
+            let fin_end_vc, end_store = finalize_end end_store in
             let cost_vc, end_store =
               match charges with
               | Some tracker when not is_ghost ->
@@ -738,11 +776,15 @@ let apply_lend theory ?charges ?(is_recursive = false) ~source ~substitution ~is
                       (Spec.eval ctx formula).term)
               | _ -> ([], end_store)
             in
-            (valid_vc @ havoc_vc @ end_ensures_vc @ cost_vc, end_store)
+            (valid_vc @ havoc_vc @ end_ensures_vc @ fin_end_vc @ cost_vc, end_store)
           in
+          let fin_lend_vc, store = finalize_at_lend store in
           let store = Store.add_lend store { part_key; part_type; loan_id = None; finish } in
           let store = Store.note_valid store part_type lent_term in
-          (arg_valid_vc @ req_vc @ Vc.assume lent_valid @ where_lent_vc, store, lent_term)
+          ( arg_valid_vc @ req_vc @ at_lend_havoc_vc @ Vc.assume lent_valid @ where_lent_vc
+            @ fin_lend_vc,
+            store,
+            lent_term )
       | _ ->
           apply theory ?charges ~is_recursive ~source ~substitution ~is_ghost store ~origin
             ~result_type:part_type ~declared_result_type:declared_part_type callee values)

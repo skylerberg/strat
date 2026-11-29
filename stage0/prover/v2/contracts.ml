@@ -109,7 +109,45 @@ let find_inherited_clauses (env : Env.t) (path : Path.t) =
     (fun (implemented : Interface.Impls.implemented_method) ->
       Option.map
         (fun (clauses : clauses) ->
-          ({ clauses with inherited = true }, implemented.implementation.substitution))
+          let method_substitution =
+            match (Env.read_signature env path, Env.read_signature env implemented.declaration) with
+            | Some impl_sig, Some trait_sig ->
+                let impl_generic_count =
+                  List.length implemented.implementation.impl.impl_generics
+                in
+                let impl_method_generics =
+                  List.filteri (fun i _ -> i >= impl_generic_count) impl_sig.generics
+                in
+                let trait_generic_count =
+                  List.length implemented.implementation.trait.trait_generics
+                in
+                let trait_method_generics =
+                  List.filteri (fun i _ -> i >= trait_generic_count) trait_sig.generics
+                in
+                let type_sub =
+                  if List.length trait_method_generics = List.length impl_method_generics then
+                    Types.make_substitution trait_method_generics
+                      (Types.list_generic_arguments impl_method_generics)
+                  else Types.no_substitution
+                in
+                let impl_cap_params = impl_sig.capability_parameters in
+                let trait_cap_params = trait_sig.capability_parameters in
+                let cap_sub =
+                  if List.length trait_cap_params = List.length impl_cap_params then
+                    Types.make_capability_substitution trait_cap_params
+                      (List.map
+                         (fun (p : Types.parameter) ->
+                           (p.name, Types.make_capability_set [ Types.Capability_parameter p ]))
+                         impl_cap_params)
+                  else Types.no_substitution
+                in
+                Types.combine_substitutions type_sub cap_sub
+            | _ -> Types.no_substitution
+          in
+          let substitution =
+            Types.combine_substitutions implemented.implementation.substitution method_substitution
+          in
+          ({ clauses with inherited = true }, substitution))
         (find_callee_clauses env implemented.declaration))
 
 let find_function_contract (env : Env.t) (path : Path.t) =

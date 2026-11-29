@@ -26,19 +26,20 @@ type context = {
 }
 
 type exit = { path : Logic.term list; store : Store.t }
+type cancel_exit = { path : Logic.term list; winner : Mir.local; number : int; store : Store.t }
 
 type outcome = {
   fallthrough : (Logic.term list * Store.t) option;
   breaks : exit list;
   continues : exit list;
-  cancels : exit list;
+  cancels : cancel_exit list;
 }
 
 type block_outcome = {
   value : (Logic.term list * Store.t * Logic.term) option;
   breaks : exit list;
   continues : exit list;
-  cancels : exit list;
+  cancels : cancel_exit list;
 }
 
 let continue_with store =
@@ -47,15 +48,29 @@ let continue_with store =
 let terminated = { fallthrough = None; breaks = []; continues = []; cancels = [] }
 let prepend_path prefix path = match prefix with [] -> path | _ -> prefix @ path
 
-let prepend_exits prefix exits =
+let prepend_exits prefix (exits : exit list) =
   match prefix with
   | [] -> exits
-  | _ -> List.map (fun exit -> { exit with path = prefix @ exit.path }) exits
+  | _ -> List.map (fun (exit : exit) -> { exit with path = prefix @ exit.path }) exits
 
-let guard_exits condition exits =
+let guard_exits condition (exits : exit list) =
   match condition with
   | Logic.Boolean true -> exits
-  | _ -> List.map (fun exit -> { exit with path = condition :: exit.path }) exits
+  | _ -> List.map (fun (exit : exit) -> { exit with path = condition :: exit.path }) exits
+
+let prepend_cancels prefix (cancels : cancel_exit list) =
+  match prefix with
+  | [] -> cancels
+  | _ ->
+      List.map (fun (cancel : cancel_exit) -> { cancel with path = prefix @ cancel.path }) cancels
+
+let guard_cancels condition (cancels : cancel_exit list) =
+  match condition with
+  | Logic.Boolean true -> cancels
+  | _ ->
+      List.map
+        (fun (cancel : cancel_exit) -> { cancel with path = condition :: cancel.path })
+        cancels
 
 let rec resolve_aliases (ctx : context) (store : Store.t) (place : Mir.place) :
     (Logic.term * Mir.place) list =
@@ -269,8 +284,8 @@ and read_place (ctx : context) (store : Store.t) (place : Mir.place) : Vc.block 
           (vc @ vc_arm, Logic.ite condition term_arm otherwise))
         (vc_last, term_last) earlier
 
-and write_resolved (ctx : context) (store : Store.t) (place : Mir.place) (value : Logic.term) :
-    Vc.block * Store.t =
+and write_resolved_staged (ctx : context) (store : Store.t) (place : Mir.place) (value : Logic.term)
+    : Calls.write_stage =
   let env = Theory.env ctx.theory in
   let local =
     match place.root with
@@ -280,13 +295,16 @@ and write_resolved (ctx : context) (store : Store.t) (place : Mir.place) (value 
   let key = Locals.make_key ctx.infos local in
   let root_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(local).type_ in
   match place.projections with
-  | [] -> (
-      match key with
-      | Core_local Self -> ([], Store.bind_self store root_ty value)
-      | _ -> ([], Store.bind store key root_ty value))
+  | [] ->
+      let store =
+        match key with
+        | Core_local Self -> Store.bind_self store root_ty value
+        | _ -> Store.bind store key root_ty value
+      in
+      { Calls.setup = []; finalize = (fun s -> ([], s)); store }
   | projections ->
       let rec rebuild prefix current = function
-        | [] -> ([], value, [])
+        | [] -> ([], [], [], value, [])
         | (projection : Mir.projection) :: rest -> (
             let base = { place with projections = prefix } in
             let base_type = Encoding.compute_place_type env ctx.substitution ctx.infos base in
@@ -294,16 +312,24 @@ and write_resolved (ctx : context) (store : Store.t) (place : Mir.place) (value 
             match projection with
             | Field field ->
                 let inner_before = Encoding.select_field env base_type None field current in
-                let inner_vc, inner_after, accesses = rebuild next_prefix inner_before rest in
-                ( inner_vc,
+                let inner_setup, inner_inv, inner_commit, inner_after, accesses =
+                  rebuild next_prefix inner_before rest
+                in
+                ( inner_setup,
+                  inner_inv,
+                  inner_commit,
                   Encoding.replace_field env base_type None field current inner_after,
                   accesses )
             | Variant_field { variant; field } ->
                 let inner_before =
                   Encoding.select_field env base_type (Some variant) field current
                 in
-                let inner_vc, inner_after, accesses = rebuild next_prefix inner_before rest in
-                ( inner_vc,
+                let inner_setup, inner_inv, inner_commit, inner_after, accesses =
+                  rebuild next_prefix inner_before rest
+                in
+                ( inner_setup,
+                  inner_inv,
+                  inner_commit,
                   Encoding.replace_field env base_type (Some variant) field current inner_after,
                   accesses )
             | Element { node; index; origin; _ } ->
@@ -312,7 +338,9 @@ and write_resolved (ctx : context) (store : Store.t) (place : Mir.place) (value 
                   Sequences.read_element ctx.theory ~source:ctx.source ~origin ~is_ghost:true
                     base_type current idx_term
                 in
-                let inner_vc, inner_after, inner_accesses = rebuild next_prefix read_ev.term rest in
+                let inner_setup, inner_inv, inner_commit, inner_after, inner_accesses =
+                  rebuild next_prefix read_ev.term rest
+                in
                 let write_ev =
                   Sequences.write_element ctx.theory ~source:ctx.source ~origin base_type current
                     idx_term inner_after
@@ -322,10 +350,14 @@ and write_resolved (ctx : context) (store : Store.t) (place : Mir.place) (value 
                     ~after:write_ev.term ~replaced:read_ev.term ~written:inner_after
                 in
                 let access = (node, origin, Store.Single idx_term) in
-                ( idx_vc @ Vc.assume_all read_ev.assumptions @ inner_vc
-                  @ Vc.assert_all write_ev.checks
-                  @ Vc.assume_all write_ev.assumptions
+                ( idx_vc @ Vc.assume_all read_ev.assumptions @ inner_setup
+                  @ Vc.assert_all write_ev.bounds_checks
+                  @ Vc.assume_all write_ev.update_assumptions
                   @ elem_pot_vc,
+                  inner_inv
+                  @ Vc.assume_all write_ev.invariant_assumptions
+                  @ Vc.assert_all write_ev.invariant_checks,
+                  inner_commit @ Vc.assume write_ev.valid_assumption,
                   write_ev.term,
                   access :: inner_accesses )
             | Range { node; start; stop; origin; _ } ->
@@ -341,7 +373,9 @@ and write_resolved (ctx : context) (store : Store.t) (place : Mir.place) (value 
                   Sequences.read_range ctx.theory ~source:ctx.source ~origin ~is_ghost:true
                     base_type current start_term stop_term_opt
                 in
-                let inner_vc, inner_after, inner_accesses = rebuild next_prefix read_ev.term rest in
+                let inner_setup, inner_inv, inner_commit, inner_after, inner_accesses =
+                  rebuild next_prefix read_ev.term rest
+                in
                 let write_ev =
                   Sequences.write_range ctx.theory ~source:ctx.source ~origin base_type current
                     start_term stop_term_opt inner_after
@@ -355,14 +389,16 @@ and write_resolved (ctx : context) (store : Store.t) (place : Mir.place) (value 
                 let access =
                   (node, origin, Store.Slice { start = start_term; stop = resolved_stop })
                 in
-                ( start_vc @ stop_vc @ Vc.assume_all read_ev.assumptions @ inner_vc
+                ( start_vc @ stop_vc @ Vc.assume_all read_ev.assumptions @ inner_setup
                   @ Vc.assert_all write_ev.checks
                   @ Vc.assume_all write_ev.assumptions,
+                  inner_inv,
+                  inner_commit,
                   write_ev.term,
                   access :: inner_accesses ))
       in
       let root_vc, current = read_root ctx store place.root in
-      let rebuild_vc, updated, accesses = rebuild [] current projections in
+      let setup_vc, inv_vc, commit_vc, updated, accesses = rebuild [] current projections in
       let alias_vc, store =
         List.fold_left
           (fun (vc, s) (node, origin, region) ->
@@ -376,26 +412,41 @@ and write_resolved (ctx : context) (store : Store.t) (place : Mir.place) (value 
         | Core_local Self -> Store.bind_self store root_ty updated
         | _ -> Store.bind store key root_ty updated
       in
-      let store =
-        match projections with
-        | [ Element _ ] -> Store.note_valid store root_ty updated
-        | _ -> store
+      let finalize end_store =
+        let end_store =
+          match projections with
+          | Element _ :: _ -> Store.note_valid end_store root_ty updated
+          | _ -> end_store
+        in
+        (inv_vc @ commit_vc, end_store)
       in
-      (root_vc @ rebuild_vc @ alias_vc, store)
+      { Calls.setup = root_vc @ setup_vc @ alias_vc; finalize; store }
 
-and write_place (ctx : context) (store : Store.t) (place : Mir.place) (value : Logic.term) :
-    Vc.block * Store.t =
+and write_place_staged (ctx : context) (store : Store.t) (place : Mir.place) (value : Logic.term) :
+    Calls.write_stage =
   let env = Theory.env ctx.theory in
   let alternatives = resolve_aliases ctx store place in
-  let write_vc, after_store =
+  let setup_vc, finalize_all, after_store =
     match alternatives with
-    | [ (_, resolved) ] -> write_resolved ctx store resolved value
+    | [ (_, resolved) ] ->
+        let stage = write_resolved_staged ctx store resolved value in
+        (stage.setup, stage.finalize, stage.store)
     | alternatives ->
-        List.fold_left
-          (fun (vc, store) (condition, resolved) ->
-            let write_vc, updated = write_resolved ctx store resolved value in
-            (vc @ write_vc, Store.merge ~condition updated store))
-          ([], store) alternatives
+        let setup_vc, finalizers, after_store =
+          List.fold_left
+            (fun (vc, fins, store) (condition, resolved) ->
+              let stage = write_resolved_staged ctx store resolved value in
+              (vc @ stage.setup, stage.finalize :: fins, Store.merge ~condition stage.store store))
+            ([], [], store) alternatives
+        in
+        let finalize end_store =
+          List.fold_left
+            (fun (vc, s) fin ->
+              let f_vc, next_s = fin s in
+              (vc @ f_vc, next_s))
+            ([], end_store) (List.rev finalizers)
+        in
+        (setup_vc, finalize, after_store)
   in
   let after_store =
     match ctx.charges with
@@ -405,7 +456,13 @@ and write_place (ctx : context) (store : Store.t) (place : Mir.place) (value : L
           ~read:(fun s p -> snd (read_place ctx s p))
     | _ -> after_store
   in
-  (write_vc, after_store)
+  { Calls.setup = setup_vc; finalize = finalize_all; store = after_store }
+
+and write_place (ctx : context) (store : Store.t) (place : Mir.place) (value : Logic.term) :
+    Vc.block * Store.t =
+  let stage = write_place_staged ctx store place value in
+  let fin_vc, store = stage.finalize stage.store in
+  (stage.setup @ fin_vc, store)
 
 and read_operand (ctx : context) (store : Store.t) (operand : Mir.operand) : Vc.block * Logic.term =
   let env = Theory.env ctx.theory in
@@ -429,18 +486,10 @@ let find_operand_origin : Mir.operand -> Core.origin option = function
   | Use { origin; _ } | Borrow { origin; _ } | Take { origin; _ } -> Some origin
   | Immediate _ -> None
 
-let make_passed_place (ctx : context) ~marks_changed (place : Mir.place) : Calls.passed_place =
+let make_passed_place (ctx : context) (place : Mir.place) : Calls.passed_place =
   {
     read = (fun store -> snd (read_place ctx store place));
-    write =
-      (fun store term ->
-        let vc, store = write_place ctx store place term in
-        let store =
-          if marks_changed then
-            match place.root with Local local -> Store.mark_changed store local | _ -> store
-          else store
-        in
-        (vc, store));
+    write = (fun store term -> write_place_staged ctx store place term);
   }
 
 let record_place_accesses (ctx : context) (store : Store.t) (place : Mir.place) : Vc.block * Store.t

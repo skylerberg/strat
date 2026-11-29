@@ -33,6 +33,7 @@ type t = {
   symbols : Symbols.t;
   eval_formula : formula_evaluator;
   eval_body_cost : body_cost_evaluator;
+  eval_initializer : initializer_evaluator;
   axioms : Logic.term list ref;
   emitted : unit Axiom_table.t;
   defined_terms : Logic.term Tables.Term_table.t;
@@ -86,14 +87,24 @@ and body_cost_evaluator =
   self_type:Types.ty ->
   Logic.term option
 
-let no_body_cost _ _ _ ~substitution:_ ~self_type:_ = None
+and initializer_evaluator =
+  t ->
+  source:Env.source ->
+  substitution:Types.substitution ->
+  Mir.t ->
+  (Logic.term * Logic.term list) option
 
-let create env ~eval_formula ?(eval_body_cost = no_body_cost) () =
+let no_body_cost _ _ _ ~substitution:_ ~self_type:_ = None
+let no_initializer _ ~source:_ ~substitution:_ _ = None
+
+let create env ~eval_formula ?(eval_body_cost = no_body_cost) ?(eval_initializer = no_initializer)
+    () =
   {
     env;
     symbols = Symbols.create ();
     eval_formula;
     eval_body_cost;
+    eval_initializer;
     axioms = ref [];
     emitted = Axiom_table.create 64;
     defined_terms = Tables.Term_table.create 16;
@@ -1135,19 +1146,160 @@ let make_log theory log_argument =
   | _ -> ());
   Logic.Apply (Logic.Symbol.Integer_log, [ log_argument ])
 
-let evaluate_constant theory path substitution =
-  let symbol : Logic.symbol =
-    if Types.is_empty_substitution substitution then Evaluated (Constant_value path)
-    else Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
+let rec term_of_constant_value theory (ty : Types.ty) (value : Interface.Constants.value) :
+    Logic.term option =
+  let env = theory.env in
+  let ty = Types.erase_views ty in
+  match value with
+  | Integer number -> Some (Logic.Integer number)
+  | Boolean truth -> Some (Logic.Boolean truth)
+  | Text text -> (
+      match ty with
+      | Types.Named { path; arguments = [] } when Well_known.is String path ->
+          let elem = Types.make_builtin UInt8 in
+          let storage_ty =
+            Types.Named
+              { path = Well_known.make_builtin_type_path Storage; arguments = [ Types.Type elem ] }
+          in
+          ensure_model_axioms theory storage_ty;
+          let sym = Symbols.fresh theory.symbols "const.string" (Encoding.sort_of ty) in
+          let term = Logic.Symbol sym in
+          let storage = Encoding.select_field ~from:path env ty None "storage" term in
+          let model = Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ]) in
+          let len_sym = make_sequence_length_symbol elem in
+          let at_sym = make_sequence_at_symbol elem in
+          add_axiom theory (make_validity theory ty term);
+          add_axiom theory
+            (Logic.equal (Logic.Apply (len_sym, [ model ])) (Logic.int (String.length text)));
+          String.iteri
+            (fun index ch ->
+              add_axiom theory
+                (Logic.equal
+                   (Logic.Apply (at_sym, [ model; Logic.int index ]))
+                   (Logic.int (Char.code ch))))
+            text;
+          Some term
+      | _ -> None)
+  | Constructed { variant; fields; _ } -> (
+      match Encoding.find_constructors env ty with
+      | Some shape -> (
+          match List.assoc_opt variant shape with
+          | Some expected_fields ->
+              let arg_opts =
+                List.map
+                  (fun (name, field_ty) ->
+                    Option.bind (List.assoc_opt name fields)
+                      (term_of_constant_value theory field_ty))
+                  expected_fields
+              in
+              if List.exists Option.is_none arg_opts then None
+              else
+                Some
+                  (Logic.Apply
+                     (Encoding.make_constructor_symbol ty variant, List.filter_map Fun.id arg_opts))
+          | None -> None)
+      | None -> None)
+
+let find_default_constant_value (env : Env.t) (path : Path.t) : Interface.Constants.outcome =
+  match env.lookups.interface.find_constant_value path with
+  | Known _ as known -> known
+  | other -> (
+      match path with
+      | Path.Default { owner; variant; name } -> (
+          match Interface.Impls.find_implemented_method env.lookups.interface owner with
+          | Some implemented ->
+              let trait_default = Path.Default { owner = implemented.declaration; variant; name } in
+              env.lookups.interface.find_constant_value trait_default
+          | None -> other)
+      | _ -> other)
+
+let find_constant_owner (path : Path.t) =
+  match path with Default { owner; _ } -> owner | _ -> path
+
+let initializer_calls_function (env : Env.t) (code : Mir.t) =
+  let lookups : Mir.Call_edges.lookups =
+    { interface = env.lookups.interface; mir = env.lookups.mir }
   in
-  emit_once theory (Constant_value symbol) (fun () ->
-      let ty =
-        Encoding.substitute_type theory.env substitution
-          (Interface.Definition.read_constant_type theory.env.lookups.interface path)
+  List.exists
+    (fun (dep : Mir.Call_edges.dependency) ->
+      match dep.kind with
+      | Direct_call | Passed _ -> true
+      | Read -> (
+          match env.lookups.interface.find_constant_value dep.path with
+          | Known _ -> false
+          | Calls_function | Depends_on_itself | Unevaluated -> true))
+    (Mir.Call_edges.list_dependencies lookups Types.no_substitution code)
+
+let evaluate_constant theory path substitution =
+  let env = theory.env in
+  let ty =
+    Encoding.substitute_type env substitution
+      (Interface.Definition.read_constant_type env.lookups.interface path)
+  in
+  let outcome : Interface.Constants.outcome = find_default_constant_value env path in
+  let declare_and_define ~is_evaluated ~try_inline =
+    let symbol : Logic.symbol =
+      if is_evaluated && Types.is_empty_substitution substitution then
+        Evaluated (Constant_value path)
+      else Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
+    in
+    emit_once theory (Constant_value symbol) (fun () ->
+        Symbols.declare theory.symbols (Logic.Constant (symbol, Encoding.sort_of ty));
+        add_axiom theory (make_validity theory ty (Logic.Symbol symbol));
+        if try_inline then
+          let owner = find_constant_owner path in
+          let source_opt =
+            match Env.find_source env.lookups owner with
+            | Some (src, _, _) -> Some src
+            | None -> None
+          in
+          let init_opt =
+            match Mir.read_initializer env.lookups.mir path with
+            | Some { form = code; _ } -> Some (source_opt, code)
+            | None -> (
+                match path with
+                | Path.Default { owner; variant; name } -> (
+                    match Interface.Impls.find_implemented_method env.lookups.interface owner with
+                    | Some implemented -> (
+                        let trait_default =
+                          Path.Default { owner = implemented.declaration; variant; name }
+                        in
+                        match Mir.read_initializer env.lookups.mir trait_default with
+                        | Some { form = code; _ } ->
+                            let trait_src =
+                              Option.map
+                                (fun (src, _, _) -> src)
+                                (Env.find_source env.lookups implemented.declaration)
+                            in
+                            Some (trait_src, code)
+                        | None -> None)
+                    | None -> None)
+                | _ -> None)
+          in
+          match init_opt with
+          | Some (Some src, code) when not (initializer_calls_function env code) -> (
+              match theory.eval_initializer theory ~source:src ~substitution code with
+              | Some (value_term, assumes) ->
+                  List.iter (add_axiom theory) assumes;
+                  define_term theory (Logic.Symbol symbol) value_term
+              | None -> ())
+          | _ -> ());
+    Logic.Symbol symbol
+  in
+  match outcome with
+  | Known value -> (
+      match term_of_constant_value theory ty value with
+      | Some term -> term
+      | None -> declare_and_define ~is_evaluated:true ~try_inline:true)
+  | Calls_function -> declare_and_define ~is_evaluated:true ~try_inline:false
+  | Unevaluated ->
+      let needs_eval =
+        match Mir.read_initializer env.lookups.mir path with
+        | Some { form = code; _ } -> initializer_calls_function env code
+        | None -> false
       in
-      Symbols.declare theory.symbols (Logic.Constant (symbol, Encoding.sort_of ty));
-      add_axiom theory (make_validity theory ty (Logic.Symbol symbol)));
-  Logic.Symbol symbol
+      declare_and_define ~is_evaluated:needs_eval ~try_inline:true
+  | Depends_on_itself -> declare_and_define ~is_evaluated:false ~try_inline:false
 
 let read_trait_laws (env : Env.t) (trait : Path.t) : (Env.source * Mir.law list) option =
   match Env.find_source env.lookups trait with

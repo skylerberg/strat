@@ -103,11 +103,13 @@ let compute_declared_potential theory (ty : Types.ty) term =
         | Some (_, substitution) -> substitution
         | None -> Types.no_substitution
       in
-      let potential_term, _ =
+      let potential_term, assumes =
         Theory.eval_formula theory ~source ~substitution
           ~self:(Some (ty, term))
           ~locals:[] ~result:None ~binders:[] written
       in
+      let valid = Theory.make_validity theory ty term in
+      List.iter (fun assume -> Theory.add_axiom theory Logic.(valid ==> assume)) assumes;
       potential_term
   | None -> Costs.zero
 

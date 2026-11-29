@@ -113,7 +113,22 @@ let eval_body_cost theory metric path ~substitution ~self_type =
       Lower.lower_body_for_cost theory ~source ~substitution ~counter self_type code.body
   | _ -> None
 
-let make_theory env = Theory.create env ~eval_formula:Spec.eval_for_axiom ~eval_body_cost ()
+let eval_initializer theory ~source ~substitution (code : Mir.t) =
+  let returned_ref = ref None in
+  let on_return _ returned _ =
+    (match returned with Some term -> returned_ref := Some term | None -> ());
+    []
+  in
+  try
+    let vc =
+      Lower.lower_body theory ~source ~substitution ~is_ghost:true ~lambdas:code.lambdas
+        ~termination:None ~on_return Store.empty code.body
+    in
+    Option.map (fun term -> (term, Vc.collect_assumptions vc)) !returned_ref
+  with Env.Unsupported _ -> None
+
+let make_theory env =
+  Theory.create env ~eval_formula:Spec.eval_for_axiom ~eval_body_cost ~eval_initializer ()
 
 let is_capability_impl_method (lookups : Lookups.t) (path : Path.t) =
   match path with
@@ -527,7 +542,7 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
       let where_lent_vc =
         check_ensures_for ~moment:Where_lent ~final_result:None
           ~predicate:(fun ensured ->
-            mode <> Language.Mode.Mut || not (Spec.mentions_final_or_post_self ensured))
+            mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end ensured))
           exit_store
       in
       let lend_end_vc =
@@ -595,7 +610,7 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
           in
           let at_lend_end_vc =
             check_ensures_for ~moment:At_lend_end ~final_result:(Some final_term)
-              ~predicate:Spec.mentions_final_or_post_self final_store
+              ~predicate:Spec.holds_at_lend_end final_store
           in
           Vc.assume final_valid @ write_vc @ finish_vc @ mut_valid_vc @ at_lend_end_vc
       in
@@ -707,6 +722,49 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
             | None -> [])
       | None -> []
     in
+    let defaults_vc =
+      if only_conditional || Option.is_some ruled_out then []
+      else
+        match Mir.read_defaults lookups.mir path with
+        | Some { form = defaults; _ } ->
+            List.concat_map
+              (fun ({ variant; name; value = { tree; _ } } : Mir.code Mir.default) ->
+                let default_path = Path.Default { owner = path; variant; name } in
+                let default_cycle_vc = Cycles.check_constant env source default_path tree in
+                if default_cycle_vc <> [] then Vc.scope default_cycle_vc
+                else
+                  let param_ty =
+                    List.find_map
+                      (fun (param : Mir.parameter) ->
+                        if Env.read_parameter_name param = name then
+                          Some (Encoding.substitute_type env substitution param.type_)
+                        else None)
+                      contract.parameters
+                  in
+                  let on_default_return exit_store returned return_origin =
+                    match (returned, param_ty) with
+                    | Some term, Some ty
+                      when Theory.has_invariants theory ty
+                           && not (Store.is_known_valid exit_store ty term) -> (
+                        let goal, assumes = Theory.make_validity_with_assumptions theory ty term in
+                        match goal with
+                        | Logic.Boolean true -> []
+                        | goal ->
+                            Vc.assume_all assumes
+                            @ Vc.assert_check
+                                (Vc.make_check
+                                   (Env.locate env source return_origin)
+                                   (Invariant_may_fail { type_ = ty; moment = Built_here })
+                                   goal))
+                    | _ -> []
+                  in
+                  Vc.scope
+                    (Lower.lower_body theory ~source ~substitution ~is_ghost:false
+                       ~lambdas:tree.lambdas ~termination:None ~on_return:on_default_return
+                       Store.empty tree.body))
+              defaults
+        | None -> []
+    in
     let body_vc =
       Lower.lower_body theory ~source ~substitution ~is_ghost:is_specification_only
         ~lambdas:mir.lambdas ~callbacks ~charges:cost_tracker ~termination:(Some termination)
@@ -714,8 +772,8 @@ let translate_function_under ~condition ~only_conditional ?ruled_out ~substituti
     in
     let body_rec_vc = Termination.check_body termination mir.body in
     let full_vc =
-      param_vc @ pre_vc @ impl_cap_vc @ ruled_out_assumes_vc @ no_alloc_vc @ promise_amounts_vc
-      @ term_entry_vc @ body_vc @ body_rec_vc
+      defaults_vc @ param_vc @ pre_vc @ impl_cap_vc @ ruled_out_assumes_vc @ no_alloc_vc
+      @ promise_amounts_vc @ term_entry_vc @ body_vc @ body_rec_vc
     in
     ( {
         Obligation.obligations = Vc_gen.generate ~substitution ~only_conditional theory full_vc;

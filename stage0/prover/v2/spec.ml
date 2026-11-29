@@ -1043,7 +1043,7 @@ and eval_choice (ctx : context) infos (choice : Mir.choice) : context * evaluate
       in
       eval_cases ctx (Logic.Boolean true) cases
 
-and eval_block (ctx : context) infos (block : Mir.block) : context * evaluated =
+and eval_block ?expected_sort (ctx : context) infos (block : Mir.block) : context * evaluated =
   let env = Theory.env ctx.theory in
   let close_under prior_assumes new_checks =
     match (prior_assumes, new_checks) with
@@ -1051,6 +1051,7 @@ and eval_block (ctx : context) infos (block : Mir.block) : context * evaluated =
     | _, _ -> List.map (close_check_under_condition (Logic.conjunction prior_assumes)) new_checks
   in
   let unreachable = ref false in
+  let hit_todo = ref false in
   let returned = ref None in
   let ctx, assumptions, checks =
     List.fold_left
@@ -1120,9 +1121,14 @@ and eval_block (ctx : context) infos (block : Mir.block) : context * evaluated =
               ( Live _ | Dead _ | Loan_start _ | Loan_end _ | Echo _ | Assert _ | Ghost_assert _
               | Proof _ | Evaluated_assert _ ) ->
               (ctx, assumes, checks)
-          | Jump (Unreachable | Written_unreachable | Todo) ->
+          | Jump (Unreachable | Written_unreachable) ->
               unreachable := true;
               (ctx, Logic.Boolean false :: assumes, checks)
+          | Jump Todo ->
+              Theory.add_hole ctx.theory (ctx.source.key, Obligation.Node statement.origin);
+              unreachable := true;
+              hit_todo := true;
+              (ctx, assumes, checks)
           | For
               {
                 loop = { quantified = Some { quantifier; decides }; _ };
@@ -1219,10 +1225,18 @@ and eval_block (ctx : context) infos (block : Mir.block) : context * evaluated =
         { term = ev.term; assumptions = assumptions @ ev.assumptions; checks = checks @ ev.checks }
       )
   | None, Some ev -> (ctx, { term = ev.term; assumptions; checks })
-  | None, None when !unreachable ->
-      let fresh =
-        Logic.Symbol (Symbols.fresh (Theory.symbols ctx.theory) "spec_unreach" Logic.Int)
+  | None, None when !hit_todo ->
+      let term =
+        match expected_sort with
+        | Some Logic.Bool -> Logic.Boolean true
+        | _ ->
+            let sort = Option.value expected_sort ~default:Logic.Int in
+            Logic.Symbol (Symbols.fresh (Theory.symbols ctx.theory) "spec_todo" sort)
       in
+      (ctx, { term; assumptions; checks })
+  | None, None when !unreachable ->
+      let sort = Option.value expected_sort ~default:Logic.Int in
+      let fresh = Logic.Symbol (Symbols.fresh (Theory.symbols ctx.theory) "spec_unreach" sort) in
       (ctx, { term = fresh; assumptions = Logic.Boolean false :: assumptions; checks })
   | None, None -> Env.raise_unsupported Whole_definition Nonreturning_specification_call
 
@@ -1300,8 +1314,12 @@ and eval_statements_only (ctx : context) infos (statements : Mir.statement list)
     (ctx, [], []) statements
 
 and eval (ctx : context) (formula : Mir.formula) : evaluated =
+  let env = Theory.env ctx.theory in
+  let expected_sort =
+    Encoding.sort_of (Encoding.substitute_type env ctx.substitution formula.type_)
+  in
   let inner_ctx = { ctx with locals = remove_temporaries ctx.locals; lambdas = formula.lambdas } in
-  snd (eval_block inner_ctx formula.locals formula.value)
+  snd (eval_block ~expected_sort inner_ctx formula.locals formula.value)
 
 and build_canonical_lambda (ctx : context) ~(lambda_body : Mir.body)
     ~(captures : (Core.local * Types.ty * Logic.term) list) ~(result_type : Types.ty) :
@@ -1494,13 +1512,15 @@ let eval_for_axiom theory ~source ~substitution ~self ~locals ~result ~binders
   in
   (ev.term, ev.assumptions)
 
-let mentions_final_or_post_self (formula : Mir.formula) =
-  let has_final_or_self = ref false in
+let inspect_lend_mentions (formula : Mir.formula) =
+  let has_final = ref false in
+  let has_result = ref false in
+  let has_post_self = ref false in
   let check_place (place : Mir.place) =
     match place.root with
     | Local local -> (
         match formula.locals.(local).kind with
-        | Source { local = Self; _ } -> has_final_or_self := true
+        | Source { local = Self; _ } -> has_post_self := true
         | _ -> ())
     | Constant _ | Literal _ -> ()
   in
@@ -1511,7 +1531,8 @@ let mentions_final_or_post_self (formula : Mir.formula) =
   Mir.iter_formula
     (fun (statement : Mir.statement) ->
       match statement.kind with
-      | Basic (Assign { value = Specification Final_result; _ }) -> has_final_or_self := true
+      | Basic (Assign { value = Specification Final_result; _ }) -> has_final := true
+      | Basic (Assign { value = Specification Result; _ }) -> has_result := true
       | Basic (Assign { value = Operand op | Copy op | Not op | Convert { value = op; _ }; _ }) ->
           check_operand op
       | Basic (Assign { value = Compare { left; right; _ }; _ }) ->
@@ -1531,4 +1552,12 @@ let mentions_final_or_post_self (formula : Mir.formula) =
       | _ -> ())
     formula;
   Option.iter check_operand formula.value.value;
-  !has_final_or_self
+  (!has_final, !has_result, !has_post_self)
+
+let holds_where_lent (formula : Mir.formula) =
+  let has_final, _, _ = inspect_lend_mentions formula in
+  not has_final
+
+let holds_at_lend_end (formula : Mir.formula) =
+  let has_final, has_result, has_post_self = inspect_lend_mentions formula in
+  has_final || ((not has_result) && has_post_self)

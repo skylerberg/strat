@@ -1,5 +1,14 @@
 type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc.check list }
 
+type element_write = {
+  term : Logic.term;
+  bounds_checks : Vc.check list;
+  update_assumptions : Logic.term list;
+  invariant_checks : Vc.check list;
+  invariant_assumptions : Logic.term list;
+  valid_assumption : Logic.term;
+}
+
 let pure term = { term; assumptions = []; checks = [] }
 
 let make_length theory (element : Types.ty) seq =
@@ -148,11 +157,14 @@ let write_element theory ~source ~origin seq_ty seq_term index_term new_value =
                 assumes )
         else ([], [])
       in
-      let valid_updated = Theory.make_validity theory seq_ty updated_term in
+      let valid_assumption = Theory.make_validity theory seq_ty updated_term in
       {
         term = updated_term;
-        assumptions = valid_updated :: (elem_assumes @ update_assumes @ cap_assumes);
-        checks = bounds_check :: elem_checks;
+        bounds_checks = [ bounds_check ];
+        update_assumptions = update_assumes @ cap_assumes;
+        invariant_checks = elem_checks;
+        invariant_assumptions = elem_assumes;
+        valid_assumption;
       }
 
 let read_range theory ~source ~origin ~is_ghost seq_ty seq_term start_term stop_term_opt =
@@ -338,25 +350,55 @@ let build_array theory array_ty element_terms =
       (term, Logic.equal len count :: elem_facts)
   | None -> (term, [])
 
-let eval_literal theory (literal : Language.Literal.t) (ty : Types.ty) =
+let rec eval_literal theory (literal : Language.Literal.t) (ty : Types.ty) =
   let ty = Types.erase_views ty in
   let term = Logic.Symbol (Logic.Symbol.Literal { type_ = ty; value = literal }) in
   let valid = Theory.make_validity theory ty term in
   let assumes =
-    match (literal, model_of theory ty term) with
-    | Language.Literal.Text text, Some (element, model) ->
-        let byte_count = String.length text in
-        let len_fact = Logic.equal (make_length theory element model) (Logic.int byte_count) in
-        let byte_facts =
-          if byte_count <= 64 then
-            List.init byte_count (fun index ->
-                Logic.equal
-                  (make_at theory element model (Logic.int index))
-                  (Logic.int (Char.code text.[index])))
-          else []
+    match literal with
+    | Language.Literal.Text text -> (
+        let byte_ty = Types.make_builtin UInt8 in
+        let model_opt =
+          match model_of theory ty term with
+          | Some pair -> Some pair
+          | None -> (
+              match
+                Theory.find_model_function theory ty ~model:(Encoding.make_sequence_type byte_ty)
+              with
+              | Some model_fn -> Some (byte_ty, model_fn term)
+              | None -> None)
         in
-        len_fact :: byte_facts
-    | _ -> []
+        match model_opt with
+        | Some (element, model) ->
+            let byte_count = String.length text in
+            let len_fact = Logic.equal (make_length theory element model) (Logic.int byte_count) in
+            let byte_facts =
+              if byte_count <= 64 then
+                List.init byte_count (fun index ->
+                    Logic.equal
+                      (make_at theory element model (Logic.int index))
+                      (Logic.int (Char.code text.[index])))
+              else []
+            in
+            len_fact :: byte_facts
+        | None -> [])
+    | Language.Literal.Elements items -> (
+        match model_of theory ty term with
+        | Some (element, model) ->
+            let len_fact =
+              Logic.equal (make_length theory element model) (Logic.int (List.length items))
+            in
+            let item_facts =
+              List.concat
+                (List.mapi
+                   (fun index item ->
+                     let elem_term, elem_assumes = eval_literal theory item element in
+                     Logic.equal (make_at theory element model (Logic.int index)) elem_term
+                     :: elem_assumes)
+                   items)
+            in
+            len_fact :: item_facts
+        | None -> [])
   in
   (term, valid :: assumes)
 

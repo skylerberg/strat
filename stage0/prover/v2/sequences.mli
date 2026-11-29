@@ -1,5 +1,14 @@
 type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc.check list }
 
+type element_write = {
+  term : Logic.term;
+  bounds_checks : Vc.check list;
+  update_assumptions : Logic.term list;
+  invariant_checks : Vc.check list;
+  invariant_assumptions : Logic.term list;
+  valid_assumption : Logic.term;
+}
+
 val make_length : Theory.t -> Types.ty -> Logic.term -> Logic.term
 val make_at : Theory.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term
 val make_range : Theory.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term
@@ -23,7 +32,7 @@ val write_element :
   Logic.term ->
   Logic.term ->
   Logic.term ->
-  evaluated
+  element_write
 
 val read_range :
   Theory.t ->

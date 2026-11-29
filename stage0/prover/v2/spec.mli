@@ -21,7 +21,8 @@ type evaluated = { term : Logic.term; assumptions : Logic.term list; checks : Vc
 val eval : context -> Mir.formula -> evaluated
 val with_evaluating_requires : Path.t -> (unit -> 'a) -> 'a
 val eval_for_axiom : Theory.formula_evaluator
-val mentions_final_or_post_self : Mir.formula -> bool
+val holds_where_lent : Mir.formula -> bool
+val holds_at_lend_end : Mir.formula -> bool
 
 val eval_functional_lambda :
   context ->

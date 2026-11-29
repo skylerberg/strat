@@ -112,6 +112,27 @@ let has_circular_clause lookups group member =
 
 let check_function (env : Env.t) (source : Env.source) (path : Path.t) : Vc.block =
   let laws = check_assumed_laws env source in
+  let default_cycles =
+    if env.lookups.list_recursion_group env.node = [] then []
+    else
+      match Mir.find_code (env.lookups.mir.read_body_part source.key) with
+      | None -> []
+      | Some code ->
+          let dependencies =
+            Mir.Call_edges.list_dependencies (make_call_edges_lookups env) Types.no_substitution
+              code
+          in
+          List.concat_map
+            (fun (dep : Mir.Call_edges.dependency) ->
+              if Option.is_some dep.default && Env.is_in_recursion_group env dep.path then
+                let location = Env.locate env source dep.origin in
+                Vc.assert_check
+                  (Vc.make_check location
+                     (Constant_cycle { cyclic = path; dependency = make_dependency env dep })
+                     (Logic.Boolean false))
+              else [])
+            dependencies
+  in
   let contracts =
     if (not (has_proof_cycle env)) || proves_laws env then []
     else
@@ -155,7 +176,7 @@ let check_function (env : Env.t) (source : Env.source) (path : Path.t) : Vc.bloc
           let group = env.lookups.list_proof_group env.node in
           if List.exists (has_circular_clause lookups group) group then [] else circular
   in
-  laws @ contracts
+  laws @ default_cycles @ contracts
 
 let check_type (env : Env.t) (source : Env.source) (path : Path.t) (ty : Types.ty) : Vc.block =
   if not (has_proof_cycle env) then []

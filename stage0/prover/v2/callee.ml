@@ -206,11 +206,12 @@ let resolve (env : Env.t) substitution written ~lends ~uses =
   }
 
 let may_abort (env : Env.t) (definition : definition) =
-  env.lookups.may_abort definition.path
-  || Option.is_some definition.trait_method
-     && Path.equal definition.path definition.declaration
-     && not
-          (Types.states_no_allocation
-             (match Env.read_signature env definition.declaration with
-             | Some signature -> signature.costs
-             | None -> []))
+  match Env.read_signature env definition.declaration with
+  | Some signature when signature.specification_only -> false
+  | signature ->
+      env.lookups.may_abort definition.path
+      || Option.is_some definition.trait_method
+         && Path.equal definition.path definition.declaration
+         && not
+              (Types.states_no_allocation
+                 (match signature with Some signature -> signature.costs | None -> []))

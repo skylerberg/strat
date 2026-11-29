@@ -105,13 +105,21 @@ let build_obligation (theory : Theory.t) ~substitution ~only_conditional ~path ~
 
 let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~obligations
     (block : Vc.block) : Logic.term list * Obligation.t list =
-  let rec step path facts exported obligations = function
+  let qualify_local local_path fact =
+    match local_path with
+    | [] -> fact
+    | conditions -> Logic.( ==> ) (Logic.conjunction (List.rev conditions)) fact
+  in
+  let rec step path local_path facts exported obligations = function
     | [] -> (List.rev exported, obligations)
-    | Vc.Assume (Logic.Boolean true) :: rest -> step path facts exported obligations rest
-    | Vc.Assume fact :: rest -> step path (fact :: facts) (fact :: exported) obligations rest
-    | Vc.Guard (Logic.Boolean true) :: rest -> step path facts exported obligations rest
+    | Vc.Assume (Logic.Boolean true) :: rest -> step path local_path facts exported obligations rest
+    | Vc.Assume fact :: rest ->
+        step path local_path (fact :: facts)
+          (qualify_local local_path fact :: exported)
+          obligations rest
+    | Vc.Guard (Logic.Boolean true) :: rest -> step path local_path facts exported obligations rest
     | Vc.Guard condition :: rest ->
-        step (condition :: path) facts (condition :: exported) obligations rest
+        step (condition :: path) (condition :: local_path) facts exported obligations rest
     | Vc.Assert check :: rest ->
         let emitted = build_obligation theory ~substitution ~only_conditional ~path ~facts check in
         let obligations =
@@ -120,16 +128,17 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
         let facts, exported =
           match (emitted, check.goal) with
           | _, Logic.Boolean true -> (facts, exported)
-          | Some _, goal -> (goal :: facts, goal :: exported)
-          | None, goal when not (Logic.is_refuted goal) -> (goal :: facts, goal :: exported)
+          | Some _, goal -> (goal :: facts, qualify_local local_path goal :: exported)
+          | None, goal when not (Logic.is_refuted goal) ->
+              (goal :: facts, qualify_local local_path goal :: exported)
           | None, _ -> (facts, exported)
         in
-        step path facts exported obligations rest
+        step path local_path facts exported obligations rest
     | Vc.Scope inner :: rest ->
         let _, obligations =
           walk theory ~substitution ~only_conditional ~path ~facts ~obligations inner
         in
-        step path facts exported obligations rest
+        step path local_path facts exported obligations rest
     | Vc.Branch arms :: rest ->
         let incoming_facts = facts in
         let facts, exported, obligations =
@@ -140,12 +149,13 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
                   ~facts:incoming_facts ~obligations body
               in
               let guarded = List.map (fun fact -> Logic.( ==> ) guard fact) arm_assumes in
-              (List.rev_append guarded facts, List.rev_append guarded exported, obligations))
+              let exported_guarded = List.map (qualify_local local_path) guarded in
+              (List.rev_append guarded facts, List.rev_append exported_guarded exported, obligations))
             (facts, exported, obligations) arms
         in
-        step path facts exported obligations rest
+        step path local_path facts exported obligations rest
   in
-  step path facts [] obligations block
+  step path [] facts [] obligations block
 
 let generate ?(substitution = Types.no_substitution) ?(only_conditional = false) (theory : Theory.t)
     (block : Vc.block) =
