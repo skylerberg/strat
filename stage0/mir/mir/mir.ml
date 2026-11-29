@@ -229,9 +229,3 @@ let make_contract_part ?type_interface path (form : Core.t) : contract_part =
     laws = list_laws form.definition;
     type_clauses = find_type_clauses ~type_interface path form.definition;
   }
-
-module For_testing = struct
-  let expand = Expansion.expand
-  let expand_formula = Expansion.expand_formula
-  let list_evaluated_asserts = list_evaluated_asserts
-end

@@ -26,9 +26,3 @@ val list_callee_modified_parts :
 
 val make_body_part : ?interface:Interface.Environment.interface -> Core.t -> body_part
 val make_contract_part : ?type_interface:Types.type_interface -> Path.t -> Core.t -> contract_part
-
-module For_testing : sig
-  val expand : t -> Graph.t
-  val expand_formula : formula -> Graph.t
-  val list_evaluated_asserts : t -> (int * t) list
-end
