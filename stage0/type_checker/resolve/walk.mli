@@ -44,7 +44,17 @@ type section_names = {
 
 type state
 
-val create : Names.lookups -> Names.key -> state
+val create :
+  exports:Exports.reader ->
+  visible_packages:Path.package list ->
+  imports:(string * Path.module_) list ->
+  find_law_parameters:(Path.t -> string -> string list option) ->
+  types_with_variant:(string -> string list) ->
+  key:Names.key ->
+  node_count:int ->
+  broken_parts:Parts.part list ->
+  state
+
 val lookup_section_names : state -> section -> section_names
 val report : state -> Catalog.Resolve.t -> unit
 

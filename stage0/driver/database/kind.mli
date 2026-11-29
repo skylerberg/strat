@@ -1,10 +1,8 @@
 type stage =
   | Parse
-  | Declare
-  | Synthesize
   | Resolve
+  | Synthesize
   | Resolve_grant
-  | Check_imports
   | Evaluate_constant
   | Elaborate_header
   | Elaborate
@@ -72,10 +70,8 @@ type lookup =
   | Packages
   | Files
   | Dependencies
-  | Module
-  | Entry
+  | Modules
   | Entries
-  | Imports
   | Declaration
   | Tree
   | Text
@@ -91,9 +87,8 @@ type lookup =
   | Law_proofs
   | Tests
 
-type entity = Definition | Import | Package | Item
-type selection = Unresolved | Import_references
-type target = Fact of fact | Lookup of lookup | Entity of entity | Selection of selection
+type entity = Definition | Module | Package | Item
+type target = Fact of fact | Lookup of lookup | Entity of entity
 
 val rank_target : target -> int
 val find_target : int -> target option

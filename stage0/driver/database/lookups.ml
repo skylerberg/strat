@@ -1,7 +1,3 @@
-let is_package (database : Tracker.t) package =
-  List.mem package (Store.list_project database.store)
-  || Store.locate_schema database.store package <> Main
-
 let is_worked_on (database : Tracker.t) package =
   List.mem package (Store.list_project database.store)
 
@@ -30,7 +26,10 @@ let make_names (database : Tracker.t) (recorder : Tracker.recorder) =
   let names =
     Declarations.make_lookups database.store
       ~note:(fun lookup scope name -> recorder.note Reads (Lookup lookup) scope name)
-      ~is_package:(is_package database) ~list_dependency_names:(list_dependency_names database)
+      ~list_dependency_names:(list_dependency_names database)
+      ~read_definition:(Front_end.read_definition database)
+      ~read_spans:(fun key -> Front_end.read_spans database key)
+      ~list_broken_parts:(Front_end.list_broken_parts database)
   in
   if recorder == Tracker.untracked then names
   else
@@ -64,11 +63,19 @@ let make_interface (database : Tracker.t) (recorder : Tracker.recorder) ~is_chec
   {
     names;
     read_resolved =
-      (fun section key -> of_key (Facts.resolved section).whole key Tracker.read_value);
+      (fun section key ->
+        recorder.note Reads (Fact (Resolved section)) (Ids.of_key key) "";
+        match Front_end.read_resolved database section key with
+        | Tracker.Value resolved -> resolved
+        | Failed | Blocked -> raise Tracker.Reads_failed_fact);
     find_trait_header =
       (fun path ->
         Option.bind (names.find_key path) (fun key ->
-            of_key Facts.trait_header.whole key Tracker.find_value));
+            recorder.note Reads (Fact Trait_header) (Ids.of_key key) "";
+            match Front_end.find_trait_header database key with
+            | Some (Tracker.Value header) -> Some header
+            | Some (Failed | Blocked) -> raise Tracker.Reads_failed_fact
+            | None -> None));
     find_constant_value =
       (fun path ->
         Option.value
@@ -97,8 +104,9 @@ let read_of_key (database : Tracker.t) recorder view (key : Resolve.Names.key) =
   Tracker.read_value database recorder view key.module_.package ~id:(Ids.of_key key)
 
 let make_source (database : Tracker.t) (recorder : Tracker.recorder) =
-  Declarations.make_source database.store ~note:(fun lookup scope name ->
-      recorder.note Reads (Lookup lookup) scope name)
+  Declarations.make_source database.store
+    ~note:(fun lookup scope name -> recorder.note Reads (Lookup lookup) scope name)
+    ~read_spans:(fun key -> Front_end.read_spans database key)
 
 let make_infer database recorder : Infer.Lookups.t =
   let source = make_source database recorder in

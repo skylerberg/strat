@@ -1,8 +1,26 @@
+type 'value outcome = Value of 'value | Failed | Blocked
+
+type definition_front_end = {
+  key : Resolve.Names.key;
+  tree : Syntax.definition;
+  spans : Source.Definition_span.t array;
+  broken_parts : Resolve.Parts.part list;
+  resolved : (Resolve.section * Resolve.resolved outcome) list;
+  trait_header : Resolve.trait_header outcome option;
+}
+
+type module_front_end = {
+  files : (Path.file * Resolve.Namespace.import list) list;
+  definitions : (int, definition_front_end) Hashtbl.t;
+}
+
 type t = {
   store : Store.t;
   records_reads : bool;
   bugs : (int * int, Compiler_bug.t) Hashtbl.t;
   broken : (int * int, unit) Hashtbl.t;
+  front_end : (int, module_front_end) Hashtbl.t;
+  exports : (Path.package list * Resolve.Exports.t) option ref;
 }
 
 val create : Store.t -> records_reads:bool -> t
@@ -32,6 +50,15 @@ val record_observed :
 val record_group :
   t -> Kind.stage -> int list -> own:Kind.fact list -> (recorder -> 'result) -> 'result
 
+val run_batch_observed :
+  t ->
+  ?on_bug:(Compiler_bug.t -> unit) ->
+  Kind.stage ->
+  int list ->
+  compute:(int -> recorder -> 'result) ->
+  commit:((int * 'result * Store.edge_change list) list -> unit) ->
+  unit
+
 val run_batch :
   t ->
   ?on_bug:(Compiler_bug.t -> unit) ->
@@ -47,7 +74,6 @@ val mark_readers_of_all : t -> (Kind.target * int * string) list -> unit
 val proof_graph : Store.proof_graph
 val mark_position_holders : t -> Kind.target -> int -> string -> unit
 
-type 'value outcome = Value of 'value | Failed | Blocked
 type state = Has_value | Has_failed | Is_blocked
 
 exception Reads_failed_fact
@@ -107,16 +133,24 @@ val read_value : t -> recorder -> 'value view -> Path.package -> id:int -> 'valu
 val find_value : t -> recorder -> 'value view -> Path.package -> id:int -> 'value option
 val write : t -> 'value fact -> id:int -> 'value outcome option -> state option
 val write_observed : t -> 'value fact -> id:int -> 'value outcome option -> state option * bool
+
+val write_batch :
+  t -> 'value fact -> (int * 'value outcome option) list -> (int * state option) list
+
 val report : Kind.stage -> int -> is_changed:bool -> unit
 val report_computed : Kind.stage -> int list -> unit
 val list_facts : Kind.stage -> any_fact list
 val forget : t -> Kind.stage -> int -> unit
 
-val replace_file_diagnostics :
-  t -> Kind.stage -> package:Path.package -> file:int -> Renderer.file_diagnostic list -> bool
-
 val replace_file_diagnostics_batch :
   t -> Kind.stage -> (Path.package * int * Renderer.file_diagnostic list) list -> (int * bool) list
+
+val replace_module_diagnostics_batch :
+  t ->
+  Kind.stage ->
+  (Path.package * int * (int * Catalog.diagnostic) list * (int * Renderer.file_diagnostic) list)
+  list ->
+  (int * bool) list
 
 val replace_placed_diagnostics :
   t -> Kind.stage -> package:Path.package -> unit:int -> (int * Catalog.diagnostic) list -> bool

@@ -42,7 +42,6 @@ type visibility = Language.Visibility.t = Private | Internal | Public | Public_o
 type key = Path.key = { module_ : Path.module_; path : Path.t; ordinal : int }
 type declaration = { key : key; kind : kind; visibility : visibility; generic : bool }
 type place = { file : Path.file; base : int }
-type file_order = { file : Path.file; index : int }
 
 let show_key key =
   if key.ordinal = 0 then Path.show key.path
@@ -68,11 +67,6 @@ let is_visible_to_package ~(package : Path.package) (module_ : Path.module_) vis
 type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
 
 type lookups = {
-  find : Path.module_ -> string -> entry option;
-  list_entries : Path.module_ -> entry list;
-  list_imports : key -> (string * Path.module_) list;
-  module_exists : Path.module_ -> bool;
-  split_module : string list -> Path.module_ option;
   list_dependency_names : Path.package -> Path.package list;
   find_key : Path.t -> key option;
   read_declaration : key -> declaration;
@@ -82,7 +76,6 @@ type lookups = {
   read_definition : key -> Syntax.definition;
   read_order : key -> Source.Node_order.t;
   list_broken_parts : key -> Parts.part list;
-  read_file_order : key -> file_order;
   find_container : key -> key option;
   list_contained : key -> key list;
   list_members : Path.t -> string -> key list;
@@ -117,22 +110,18 @@ let split_full_module ~visible_packages first rest : Path.module_ =
   | Some module_ -> module_
   | None -> { package = { owner = None; name = first }; modules = rest }
 
-let resolve_used_module lookups ~(from : Path.module_) (path : Syntax.path) =
-  let visible_packages = list_visible_packages lookups from.package in
+let resolve_used_module_in ~visible_packages (path : Syntax.path) =
   let list_texts = List.map (fun (name : Syntax.name) -> name.text) in
   match path.modules with
   | [] -> split_full_module ~visible_packages path.last.text []
   | first :: rest ->
       split_full_module ~visible_packages first.text (list_texts rest @ [ path.last.text ])
 
+let resolve_used_module lookups ~(from : Path.module_) (path : Syntax.path) =
+  resolve_used_module_in ~visible_packages:(list_visible_packages lookups from.package) path
+
 let is_package_visible ~(from : Path.module_) ~dependencies package =
   package = from.package || package = Path.standard_package || List.mem package dependencies
-
-let is_visible_module lookups ~(from : Path.module_) (module_ : Path.module_) =
-  is_package_visible ~from
-    ~dependencies:(lookups.list_dependency_names from.package)
-    module_.package
-  && lookups.module_exists module_
 
 type source = {
   read_text : key -> string;
@@ -182,15 +171,34 @@ let find_generics lookups (path : Path.t) =
             | _ -> None)
       | None -> None)
 
-let find_kind lookups (path : Path.t) =
+let find_named : kind -> named option = function
+  | Function -> Some Function
+  | Type -> Some Type
+  | Trait -> Some Trait
+  | Capability -> Some Capability
+  | Constant -> Some Constant
+  | Theorem -> Some Theorem
+  | Method | Member_constant | Impl | Test | Law_proof -> None
+
+let find_top_declaration lookups (path : Path.t) : (named * visibility) option =
   match path with
-  | Top { module_; name } ->
-      Option.map (fun (entry : entry) -> entry.kind) (lookups.find module_ name)
+  | Top { module_; _ } when module_ = Well_known.intrinsic_module ->
+      if Option.is_some (Well_known.find_builtin_type path) then Some (Type, Public)
+      else if Option.is_some (Intrinsic.find_operation path) then Some (Function, Public)
+      else None
+  | Top _ ->
+      Option.bind (lookups.find_key path) (fun key ->
+          let declaration = lookups.read_declaration key in
+          Option.map (fun named -> (named, declaration.visibility)) (find_named declaration.kind))
   | _ -> None
+
+let find_kind lookups (path : Path.t) = Option.map fst (find_top_declaration lookups path)
 
 type 'visible lookup = Visible of 'visible | Hidden of (Path.t * visibility) | Absent
 
 module Scope = struct
+  let resolve_used_module = resolve_used_module_in
+
   let extract_last_name (module_ : Path.module_) =
     match List.rev (Path.list_module_parts module_) with last :: _ -> last | [] -> ""
 
@@ -214,7 +222,7 @@ module Scope = struct
     | No_module
     | No_package
 
-  let lookup_module lookups ~visible_packages ~(from : Path.module_) ~imports first rest =
+  let lookup_module ~module_exists ~visible_packages ~(from : Path.module_) ~imports first rest =
     let imported = List.assoc_opt first imports in
     let through_import =
       Option.map
@@ -224,7 +232,7 @@ module Scope = struct
     in
     let package = split_full_module ~visible_packages first rest in
     let exists (module_ : Path.module_) =
-      List.mem module_.package visible_packages && lookups.module_exists module_
+      List.mem module_.package visible_packages && module_exists module_
     in
     match through_import with
     | Some module_ when exists module_ && exists package && module_ <> package ->
@@ -238,21 +246,22 @@ module Scope = struct
 
   let make_top_path module_ name : Path.t = Top { module_; name }
 
-  let lookup_in lookups ~(from : Path.module_) module_ name ~is_kind =
-    match lookups.find module_ name with
+  let lookup_in ~(find : Path.module_ -> string -> entry option) ~(from : Path.module_) module_ name
+      ~is_kind =
+    match find module_ name with
     | Some item when is_kind item.kind ->
         let path = make_top_path module_ name in
         if is_visible ~from module_ item.visibility then Visible (item, path)
         else Hidden (path, item.visibility)
     | _ -> Absent
 
-  let find_bare_type lookups ~(from : Path.module_) name =
-    match lookups.find from name with
+  let find_bare_type ~(find : Path.module_ -> string -> entry option) ~(from : Path.module_) name =
+    match find from name with
     | Some item when is_type_kind item.kind -> Some (item, make_top_path from name)
     | _ -> (
         match Prelude.find_type name with
         | Some module_ -> (
-            match lookups.find module_ name with
+            match find module_ name with
             | Some item when is_type_kind item.kind -> Some (item, make_top_path module_ name)
             | _ -> None)
         | None -> None)
@@ -317,10 +326,12 @@ let list_declaring_trait_lookups lookups ~visible_packages ~(from : Path.module_
       List.map
         (fun (trait : Path.t) ->
           match trait with
-          | Top { module_; name = trait_name } ->
-              map_visible snd
-                (Scope.lookup_in lookups ~from module_ trait_name ~is_kind:(fun (kind : named) ->
-                     kind = Trait))
+          | Top { module_; _ } -> (
+              match find_top_declaration lookups trait with
+              | Some (Trait, visibility) ->
+                  if Scope.is_visible ~from module_ visibility then Visible trait
+                  else Hidden (trait, visibility)
+              | Some _ | None -> Absent)
           | _ ->
               Compiler_bug.raise_bug ~stage:"Names" "the trait %s is not a top-level definition"
                 (Path.show trait))

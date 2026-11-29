@@ -1,26 +1,3 @@
-let rank_section : Resolve.section -> int = function Interface -> 0 | Contract -> 1 | Body -> 2
-
-let resolved =
-  let make section : Resolve.resolved Tracker.fact =
-    Tracker.make_fact ~stage:Resolve ~table:"resolved" ~id_column:"definition"
-      ~fixed:[ ("section", Integer (rank_section section)) ]
-      ~groups:[ (Resolved section, [ "names"; "brackets"; "holes" ]) ]
-      ~encode:(fun (resolved : Resolve.resolved) ->
-        [
-          Tracker.marshal resolved.names;
-          Tracker.marshal resolved.brackets;
-          Tracker.marshal resolved.holes;
-        ])
-      ~decode:(fun cells ->
-        {
-          names = Tracker.unmarshal cells.(0);
-          brackets = Tracker.unmarshal cells.(1);
-          holes = Tracker.unmarshal cells.(2);
-        })
-  in
-  let interface = make Interface and contract = make Contract and body = make Body in
-  function Resolve.Interface -> interface | Contract -> contract | Body -> body
-
 let make_marshaled ~stage ~table ~id_column target =
   Tracker.make_fact ~stage ~table ~id_column ~fixed:[]
     ~groups:[ (target, [ "value" ]) ]
@@ -34,9 +11,6 @@ let grant : Interface.Environment.grant Tracker.fact =
       [ Tracker.marshal grant.capabilities; Tracker.marshal grant.unknown ])
     ~decode:(fun cells ->
       { capabilities = Tracker.unmarshal cells.(0); unknown = Tracker.unmarshal cells.(1) })
-
-let trait_header : Resolve.trait_header Tracker.fact =
-  make_marshaled ~stage:Resolve ~table:"trait_header" ~id_column:"definition" Trait_header
 
 let constant_value : Interface.Constants.outcome Tracker.fact =
   make_marshaled ~stage:Evaluate_constant ~table:"constant_value" ~id_column:"path" Constant_value

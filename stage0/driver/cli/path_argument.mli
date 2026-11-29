@@ -8,8 +8,8 @@ type target =
   | Definition of Path.t
   | Trait_member of { member : Path.t; impl : Path.t }
 
-val resolve : Resolve.Names.lookups -> Path.package list -> t -> target list
-val explain_missing : Resolve.Names.lookups -> Path.package list -> string -> string
+val resolve : Database.t -> Path.package list -> t -> target list
+val explain_missing : Database.t -> Path.package list -> string -> string
 val is_shown : Path.package list -> Resolve.Names.declaration -> bool
 
 val list_array_methods_of_list :

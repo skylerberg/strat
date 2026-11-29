@@ -656,15 +656,15 @@ let () =
       (match list_diagnostics packages "app.main" with
       | [] -> ()
       | reported -> Harness.fail "found [%s]" (String.concat "; " (list_codes reported)));
-      match
-        (Support.make_names packages).list_imports
-          {
-            module_ = (parse_file "app.main").module_;
-            path = Top { module_ = (parse_file "app.main").module_; name = "f" };
-            ordinal = 0;
-          }
-      with
-      | [ ("vector", imported) ] when imported = geometry -> ()
+      let key : Resolve.Names.key =
+        {
+          module_ = (parse_file "app.main").module_;
+          path = Top { module_ = (parse_file "app.main").module_; name = "f" };
+          ordinal = 0;
+        }
+      in
+      match Database.read_resolved (Support.make_database packages) key with
+      | Some resolved when List.mem geometry (Resolve.list_referenced_modules resolved) -> ()
       | _ -> Harness.fail "imported differently");
   Harness.test "a package with an owner that the manifest does not list cannot be named" (fun () ->
       let packages = with_geometry ~dependencies:[] uses_both in

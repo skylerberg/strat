@@ -54,7 +54,9 @@ let tables =
        path INTEGER NOT NULL, ordinal INTEGER NOT NULL, name TEXT NOT NULL, owner INTEGER, member \
        TEXT, kind INTEGER NOT NULL, visibility INTEGER NOT NULL, is_generic INTEGER NOT NULL, \
        origin INTEGER NOT NULL, synthesized_from INTEGER, container INTEGER, file INTEGER, \
-       position INTEGER, base INTEGER, stop INTEGER, text_hash INTEGER"
+       position INTEGER, base INTEGER, stop INTEGER, text_hash INTEGER, tree_hash INTEGER, \
+       resolved_interface INTEGER, resolved_contract INTEGER, resolved_body INTEGER, \
+       trait_header_hash INTEGER"
       [
         ("definition_module", "module");
         ("definition_file", "file, position");
@@ -63,14 +65,6 @@ let tables =
         ("definition_container", "container, position");
         ("definition_package", "package, member");
       ];
-    keyed_by_id "syntax"
-      "definition INTEGER PRIMARY KEY, tree BLOB NOT NULL, spans BLOB NOT NULL, syntax_errors BLOB \
-       NOT NULL"
-      [];
-    keyed_by_columns "import"
-      "file INTEGER NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, module BLOB NOT NULL, \
-       base INTEGER NOT NULL, stop INTEGER NOT NULL, PRIMARY KEY (file, position)"
-      [];
     keyed_by_id "impl"
       "definition INTEGER PRIMARY KEY, package TEXT NOT NULL, module INTEGER NOT NULL, position \
        INTEGER NOT NULL, trait INTEGER NOT NULL, type INTEGER NOT NULL, entry BLOB NOT NULL"
@@ -81,12 +75,7 @@ let tables =
       "definition INTEGER PRIMARY KEY, package TEXT NOT NULL, module INTEGER NOT NULL, trait \
        INTEGER NOT NULL, law TEXT NOT NULL, type INTEGER NOT NULL"
       [ ("law_proof_name", "package, trait, law, type"); ("law_proof_module", "module") ];
-    keyed_by_columns "resolved"
-      ("definition INTEGER NOT NULL, section INTEGER NOT NULL, " ^ state
-     ^ ", names BLOB, brackets BLOB, holes BLOB, PRIMARY KEY (definition, section)")
-      [];
     fact_of_definition "header" (state ^ ", value BLOB");
-    fact_of_definition "trait_header" (state ^ ", value BLOB");
     fact_of_definition "interface" (state ^ ", value BLOB, applications BLOB, scope BLOB");
     fact_of_definition "signature_check" state;
     keyed_by_id "type_facts"

@@ -12,7 +12,12 @@ val drain_decide :
   Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> scope:Store.scope -> Solver.t Lazy.t -> unit
 
 val drain_stage :
-  Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> Kind.stage -> scope:Store.scope -> bool
+  Tracker.t ->
+  ?on_bug:(Compiler_bug.t -> unit) ->
+  ?parsed_files:(int, Syntax.file * bool) Hashtbl.t ->
+  Kind.stage ->
+  scope:Store.scope ->
+  bool
 
 val drain_live_items : Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> string list option -> unit
 

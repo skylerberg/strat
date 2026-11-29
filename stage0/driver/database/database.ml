@@ -3,6 +3,7 @@ type 'value outcome = 'value Tracker.outcome = Value of 'value | Failed | Blocke
 
 exception Unusable = Sql.Failed
 
+let load_exports = Front_end.load_all_exports
 let make_name_lookups database = Lookups.make_names database Tracker.untracked
 let make_source_lookups database = Lookups.make_source database Tracker.untracked
 
@@ -55,10 +56,11 @@ let run_past_bugs (database : t) ?on_bug drain =
   | None, [] -> ()
 
 let drain_stages (database : t) ?on_bug stages ~scope =
+  let parsed_files = Hashtbl.create 16 in
   run_past_bugs database ?on_bug (fun ~on_bug ->
       List.iter
         (fun stage ->
-          while Recipes.drain_stage database ~on_bug stage ~scope do
+          while Recipes.drain_stage database ~on_bug ~parsed_files stage ~scope do
             ()
           done)
         stages)
@@ -87,7 +89,8 @@ let attach_loaded (database : t) loaded =
            (fun name -> Option.map (fun package -> (package, schema)) (Path.parse_package name))
            (Store.list_packages database.store schema))
        loaded);
-  Store.write_meta database.store loaded_meta (Marshal.to_string loaded [])
+  Store.write_meta database.store loaded_meta (Marshal.to_string loaded []);
+  Front_end.invalidate_exports database
 
 let create_in_memory ?on_bug ~loaded ~records_reads (packages : Project.package list) : t =
   let database = Tracker.create (Store.create_memory ()) ~records_reads in
@@ -134,7 +137,8 @@ let retire (database : t) (package : Path.package) =
   List.iter
     (fun (dependency : Store.dependency) -> Recipes.forget_dependency database dependency.id)
     (Store.list_dependencies database.store Main ~package:name);
-  Store.remove_package database.store ~name
+  Store.remove_package database.store ~name;
+  Front_end.invalidate_packages database [ package ]
 
 let list_differing_ids (database : t) ~table ~id_column ~before ~after =
   List.map
@@ -150,14 +154,21 @@ let mark_readers_of_replaced_packages (database : t) ~routes_before ~routes_afte
       (fun (path, packages) -> if List.mem package packages then Some path else None)
       routes
   in
+  let replaced_packages =
+    List.filter_map
+      (fun package ->
+        let before = locate routes_before package and after = locate routes_after package in
+        if before = after then None else Some (package, before, after))
+      (List.concat_map snd (routes_before @ routes_after))
+  in
+  Front_end.invalidate_packages database
+    (List.filter_map (fun (name, _, _) -> Path.parse_package name) replaced_packages);
   List.iter
     (fun (before, after) ->
       let before = Option.bind before (Store.locate_attached database.store)
       and after = Option.bind after (Store.locate_attached database.store) in
       Tracker.mark_readers_of_all database
-        (List.map
-           (fun (lookup, scope, name) -> (Kind.Lookup lookup, scope, name))
-           (Declarations.list_replaced_lookups database.store ~before ~after)
+        (Declarations.list_replaced_targets database.store ~before ~after
         @ List.concat_map
             (fun ({ table; id_column; read_targets; _ } : Tracker.description) ->
               List.concat_map
@@ -165,11 +176,7 @@ let mark_readers_of_replaced_packages (database : t) ~routes_before ~routes_afte
                 (list_differing_ids database ~table ~id_column ~before ~after))
             (Tracker.describe (Any Facts.grant) :: Recipes.list_definition_facts ())))
     (List.sort_uniq compare
-       (List.filter_map
-          (fun package ->
-            let before = locate routes_before package and after = locate routes_after package in
-            if before = after then None else Some (before, after))
-          (List.concat_map snd (routes_before @ routes_after))))
+       (List.map (fun (_, before, after) -> (before, after)) replaced_packages))
 
 let record_layout (database : t) ~loaded (packages : Project.package list) =
   let project = List.map (fun (package : Project.package) -> package.name) packages in
@@ -187,8 +194,10 @@ let record_layout (database : t) ~loaded (packages : Project.package list) =
     (Store.list_attached database.store);
   attach_loaded database loaded;
   Store.replace_project database.store project;
-  if project <> project_before then
-    Store.mark_items_stale database.store ~stage:(Kind.rank_stage (Render Development));
+  if project <> project_before then begin
+    Front_end.invalidate_exports database;
+    Store.mark_items_stale database.store ~stage:(Kind.rank_stage (Render Development))
+  end;
   List.iter
     (fun (package : Project.package) ->
       if List.mem package.name project_before then begin
@@ -283,6 +292,8 @@ let copy (database : t) : t =
     store = Store.copy database.store;
     bugs = Hashtbl.copy database.bugs;
     broken = Hashtbl.copy database.broken;
+    front_end = Hashtbl.copy database.front_end;
+    exports = ref !(database.exports);
   }
 
 let merge_packages paths ~into = Store.merge paths ~into
@@ -300,13 +311,13 @@ type checker =
 let find_checker (stage : Kind.stage) : checker option =
   match stage with
   | Parse -> Some Parse
-  | Resolve | Check_imports -> Some Resolve
+  | Resolve -> Some Resolve
   | Elaborate_header | Elaborate | Check_signature -> Some Interface
   | Check_contract | Check_body -> Some Infer
   | Check_ownership -> Some Ownership
   | Check_impl | Check_type | Check_instantiation | Check_test -> Some Package_checks
   | Check_unexported -> Some Unexported
-  | Declare | Synthesize | Resolve_grant | Evaluate_constant | Derive_interface | Compute_type_facts
+  | Synthesize | Resolve_grant | Evaluate_constant | Derive_interface | Compute_type_facts
   | Generate_mir | List_calls | Group_recursion | Find_aborts | Prove | Lower | Key_tests | Evaluate
   | Run_test | Render _ | Decide ->
       None
@@ -315,12 +326,12 @@ let has_unchecked_body (database : t) (package : Path.package) =
   Store.locate_schema database.store package = Main
   && Store.has_unchecked_body database.store ~package:(Path.show_package package) ~skipped_kind:None
 
-let decode_placed (placed : Store.placed) : Renderer.placed =
+let decode_placed database key (placed : Store.placed) : Renderer.placed =
   {
     file = Declarations.decode_file placed.file;
     base = placed.base;
     stop = placed.stop;
-    spans = Marshal.from_string placed.spans 0;
+    spans = Front_end.read_spans database ~allow_stale:true key;
   }
 
 let make_render_lookups (database : t) placed_by_key : Renderer.lookups =
@@ -336,7 +347,7 @@ let make_render_lookups (database : t) placed_by_key : Renderer.lookups =
                 (Store.locate_schema database.store key.module_.package)
                 ~definition:(Ids.of_key key)
             with
-            | Some placed -> decode_placed placed
+            | Some placed -> decode_placed database key placed
             | None ->
                 Compiler_bug.raise_bug ~stage:"Database" "%s has no place in a file"
                   (Resolve.Names.show_key key)));
@@ -350,7 +361,7 @@ let make_render_lookups (database : t) placed_by_key : Renderer.lookups =
             text);
   }
 
-let decode_rows rows find_placed =
+let decode_rows database rows find_placed =
   let placed_by_key = Hashtbl.create 16 in
   let decoded =
     List.map
@@ -359,7 +370,7 @@ let decode_rows rows find_placed =
           Option.map
             (fun (key, placed) ->
               let key = Declarations.decode_key key in
-              Hashtbl.replace placed_by_key key (decode_placed placed);
+              Hashtbl.replace placed_by_key key (decode_placed database key placed);
               key)
             (find_placed row) ))
       rows
@@ -370,7 +381,7 @@ let list_located (database : t) (file : Path.file) ~is_selected : Diagnostic.t l
   let hides_unused = lazy (has_unchecked_body database file.module_.package) in
   let is_shown (stage : Kind.stage) = stage <> Check_unexported || not (Lazy.force hides_unused) in
   let rows, placed_by_key =
-    decode_rows
+    decode_rows database
       (Store.list_file_diagnostics database.store
          (Store.locate_schema database.store file.module_.package)
          ~file:(Ids.of_file file) ~test_kind:(Declarations.rank_kind Test))
@@ -462,15 +473,7 @@ let find_value database view (key : Resolve.Names.key) =
   | Some (Tracker.Value value) -> Some value
   | Some (Failed | Blocked) | None -> None
 
-let read_resolved database key =
-  match
-    List.filter_map
-      (fun section -> find_value database (Facts.resolved section).whole key)
-      Resolve.sections
-  with
-  | [] -> None
-  | sections -> Some (Resolve.merge sections)
-
+let read_resolved database key = Front_end.find_resolved_merged database key
 let read_checked_body database key = find_value database Facts.checked_body key
 let read_parsed database (file : Path.file) = fst (Parser.parse_source (read_source database file))
 
@@ -623,7 +626,7 @@ type proof_state = { site : proof_site; is_proven : bool; trusts_compiled_code :
 
 let list_verdicts (database : t) (file : Path.file) =
   let rows, placed_by_key =
-    decode_rows
+    decode_rows database
       (Store.list_file_verdicts database.store ~file:(Ids.of_file file))
       (fun (key, placed, _) -> Some (key, placed))
   in
@@ -862,7 +865,7 @@ let describe_target rank =
   | Some (Fact fact) -> Some (Kind.show_fact fact, Kind.is_signature fact)
   | Some (Lookup lookup) when List.mem lookup Kind.lookups_of_definition ->
       Some (Kind.show_lookup lookup, false)
-  | Some (Lookup _ | Entity _ | Selection _) | None -> None
+  | Some (Lookup _ | Entity _) | None -> None
 
 let list_reads (database : t) paths ~is_source =
   let reads = Kind.encode_markers [ Reads ] in
@@ -1079,43 +1082,80 @@ let list_definitions_naming (database : t) (path : Path.t) =
                ((make_name_lookups database).list_members owner name))
     | Top _ | Default _ | Impl _ | Derived _ | Test _ | Law_proof _ | Unresolved _ -> [ path ]
   in
+  let references = Kind.encode_markers [ References ] in
+  let resolve_rank = Kind.rank_stage Resolve in
   List.sort_uniq compare
     (List.concat_map
        (fun path ->
          let id = Ids.of_path path in
+         let target = Tracker.locate (Entity Definition) id "" in
+         let resolve_modules =
+           List.filter_map
+             (fun (source : Store.endpoint) ->
+               if source.kind = resolve_rank then Some source.id else None)
+             (Store.list_sources database.store ~target ~markers:references)
+         in
+         let resolve_referrers =
+           List.filter_map
+             (fun (row : Store.definition) ->
+               if row.origin = Declarations.written_origin then
+                 let key = Declarations.decode_key row.key in
+                 match read_resolved database key with
+                 | Some resolved
+                   when List.exists (Path.equal path) (Resolve.list_referenced_definitions resolved)
+                   ->
+                     Some key
+                 | Some _ | None -> None
+               else None)
+             (Store.list_definitions_by_modules database.store ~modules:resolve_modules)
+         in
          List.map Declarations.decode_key
            (List.map
               (fun (row : Store.definition) -> row.key)
               (Store.list_definitions database.store Main (Of_path id))
-           @ Store.list_definitions_naming database.store
-               ~target:(Tracker.locate (Entity Definition) id "")
-               ~markers:(Kind.encode_markers [ References ])))
+           @ Store.list_definitions_naming database.store ~target ~markers:references)
+         @ resolve_referrers)
        paths)
 
 let list_readers_of_module (database : t) (module_ : Path.module_) =
-  let edges =
-    Store.list_edges_into database.store
-      ~target_kinds:[ Kind.rank_target (Lookup Module) ]
-      ~targets:[ Ids.of_module module_ ]
-      ~markers:(Kind.encode_markers [ Reads ])
-  in
-  let list_units stage =
+  let resolve_rank = Kind.rank_stage Resolve in
+  let module_ids =
     List.filter_map
-      (fun (edge : Store.read_edge) ->
-        if edge.source_kind = Kind.rank_stage stage then Some edge.source else None)
-      edges
+      (fun (source : Store.endpoint) -> if source.kind = resolve_rank then Some source.id else None)
+      (Store.list_sources database.store
+         ~target:(Tracker.locate (Entity Module) (Ids.of_module module_) "")
+         ~markers:(Kind.encode_markers [ References ]))
   in
-  ( List.sort_uniq compare
-      (List.map
-         (fun (_, _, key) -> Declarations.decode_key key)
-         (Store.list_definitions_identified database.store ~ids:(list_units Resolve))),
+  let importing_files =
+    List.sort_uniq compare
+      (List.concat_map
+         (fun (_, key) ->
+           let reader_module : Path.module_ = Marshal.from_string key 0 in
+           List.filter_map
+             (fun (file, imports) ->
+               if
+                 List.exists
+                   (fun (import : Resolve.Namespace.import) -> import.module_ = module_)
+                   imports
+               then Some file
+               else None)
+             (Front_end.list_module_imports database reader_module))
+         (Store.list_module_keys_by_id database.store ~ids:module_ids))
+  in
+  let definitions =
     List.sort_uniq compare
       (List.filter_map
-         (fun id ->
-           Option.map
-             (fun (row : Store.file) -> Declarations.decode_file row.key)
-             (Store.find_file database.store Main ~id))
-         (list_units Check_imports)) )
+         (fun (row : Store.definition) ->
+           if row.origin = Declarations.written_origin then
+             let key = Declarations.decode_key row.key in
+             match read_resolved database key with
+             | Some resolved when List.mem module_ (Resolve.list_referenced_modules resolved) ->
+                 Some key
+             | Some _ | None -> None
+           else None)
+         (Store.list_definitions_by_modules database.store ~modules:module_ids))
+  in
+  (definitions, importing_files)
 
 module Kind = Kind
 
@@ -1170,18 +1210,8 @@ module For_testing = struct
         (Store.list_unread database.store ~table ~id_column ~section
            ~target_kinds:(List.map (fun fact -> Kind.rank_target (Fact fact)) read_targets))
     in
-    List.concat
-      (List.mapi
-         (fun rank section -> list_of ~section:rank (Any (Facts.resolved section)))
-         Resolve.sections)
-    @ List.concat_map list_of
-        [
-          Any Facts.trait_header;
-          Any Facts.elaborated;
-          Any Facts.signature_check;
-          Any Facts.contract;
-          Any Facts.body;
-        ]
+    List.concat_map list_of
+      [ Any Facts.elaborated; Any Facts.signature_check; Any Facts.contract; Any Facts.body ]
 
   let make_proof_lookups = make_proof_lookups
 
@@ -1251,6 +1281,7 @@ module For_testing = struct
   let identify_file = Ids.of_file
   let identify_module = Ids.of_module
   let identify_package = Ids.of_package
+  let identify_dependency = Ids.of_dependency
   let identify_item = Ids.of_item
 
   let list_reads (database : t) stage id =
@@ -1275,7 +1306,7 @@ module For_testing = struct
 
   let add_root (database : t) item =
     let root = Tracker.locate (Entity Item) (Ids.of_item item) "" in
-    let source = Tracker.locate_unit Declare 0 in
+    let source = Tracker.locate_unit Resolve 0 in
     let edges = Store.list_edges database.store Main ~source in
     if not (List.exists (fun (edge : Store.edge) -> edge.target = root) edges) then begin
       ignore

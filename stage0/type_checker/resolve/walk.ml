@@ -81,11 +81,13 @@ type section_names = {
 }
 
 type state = {
-  lookups : Names.lookups;
+  exports : Exports.reader;
+  visible_packages : Path.package list;
+  imports : (string * Path.module_) list;
+  find_law_parameters : Path.t -> string -> string list option;
+  types_with_variant : string -> string list;
   key : Names.key;
   broken_parts : Parts.part list;
-  imports : (string * Path.module_) list Lazy.t;
-  visible_packages : Path.package list Lazy.t;
   interface : section_names;
   contract : section_names;
   body : section_names;
@@ -101,17 +103,19 @@ let make_section_names size =
     used_imports = [];
   }
 
-let create (lookups : Names.lookups) key =
-  let size = Source.Node_order.count (lookups.read_order key) in
+let create ~exports ~visible_packages ~imports ~find_law_parameters ~types_with_variant ~key
+    ~node_count ~broken_parts =
   {
-    lookups;
+    exports;
+    visible_packages;
+    imports;
+    find_law_parameters;
+    types_with_variant;
     key;
-    broken_parts = lookups.list_broken_parts key;
-    imports = lazy (lookups.list_imports key);
-    visible_packages = lazy (Names.list_visible_packages lookups key.module_.package);
-    interface = make_section_names size;
-    contract = make_section_names size;
-    body = make_section_names size;
+    broken_parts;
+    interface = make_section_names node_count;
+    contract = make_section_names node_count;
+    body = make_section_names node_count;
     section = Interface;
   }
 
@@ -145,16 +149,20 @@ let report_unknown state (name : Syntax.name) ~expected candidates =
        (add_diagnostic state
           (Unknown { name = Written name.id; written = name.text; expected; candidates })))
 
-let find_module_item state text = state.lookups.find state.key.module_ text
+let find_module_item state text = Exports.reader_find state.exports state.key.module_ text
 
 let note_import_use state text =
   let names = lookup_current_names state in
-  if List.mem_assoc text (Lazy.force state.imports) && not (List.mem text names.used_imports) then
+  if List.mem_assoc text state.imports && not (List.mem text names.used_imports) then
     names.used_imports <- text :: names.used_imports
 
 let find_in_module state module_ (name : Syntax.name) ~types =
   let is_kind = if types then Names.Scope.is_type_kind else Names.Scope.is_value_kind in
-  match Names.Scope.lookup_in state.lookups ~from:state.key.module_ module_ name.text ~is_kind with
+  match
+    Names.Scope.lookup_in
+      ~find:(Exports.reader_find state.exports)
+      ~from:state.key.module_ module_ name.text ~is_kind
+  with
   | Visible (item, path) ->
       set_target state name (Definition (item.kind, path));
       Some (path, item)
@@ -172,7 +180,7 @@ let find_in_module state module_ (name : Syntax.name) ~types =
               && Names.Scope.is_visible ~from:state.key.module_ module_ item.visibility
             then Some item.name
             else None)
-          (state.lookups.list_entries module_)
+          (Exports.reader_list_entries state.exports module_)
       in
       report_unknown state name ~expected:(In_module module_) candidates;
       None
@@ -189,17 +197,19 @@ let report_unresolved_path_start state scope (first : Syntax.name) ~written ~may
       add_diagnostic state (Import_or_package { name; written = first.text; imported; package })
   | No_module -> add_diagnostic state (No_module { name; written; path_start = None })
   | No_package ->
-      if state.lookups.module_exists { package = module_.package; modules = [ first.text ] } then
-        add_diagnostic state (No_module { name; written; path_start = Some module_ })
+      if
+        Exports.reader_has_module state.exports
+          { package = module_.package; modules = [ first.text ] }
+      then add_diagnostic state (No_module { name; written; path_start = Some module_ })
       else if may_start_with_value then
         let candidates =
           List.map fst (String_map.bindings scope.values)
           @ List.filter_map
               (fun (item : Names.entry) ->
                 if Names.Scope.is_value_kind item.kind then Some item.name else None)
-              (state.lookups.list_entries module_)
-          @ List.map fst (Lazy.force state.imports)
-          @ Names.list_package_roots (Lazy.force state.visible_packages)
+              (Exports.reader_list_entries state.exports module_)
+          @ List.map fst state.imports
+          @ Names.list_package_roots state.visible_packages
         in
         add_diagnostic state (Unknown_value_or_module { name; written = first.text; candidates })
       else add_diagnostic state (No_module { name; written; path_start = None })
@@ -208,9 +218,10 @@ let resolve_path state scope (first : Syntax.name) (rest : Syntax.name list) ~mo
     ~may_start_with_value =
   note_import_use state first.text;
   let lookup length =
-    Names.Scope.lookup_module state.lookups
-      ~visible_packages:(Lazy.force state.visible_packages)
-      ~from:state.key.module_ ~imports:(Lazy.force state.imports) first.text
+    Names.Scope.lookup_module
+      ~module_exists:(Exports.reader_has_module state.exports)
+      ~visible_packages:state.visible_packages ~from:state.key.module_ ~imports:state.imports
+      first.text
       (List.map (fun (name : Syntax.name) -> name.text) (List.take length rest))
   in
   let rec search ~longest_failure = function
@@ -245,25 +256,8 @@ let list_type_candidates state scope =
   @ List.filter_map
       (fun (item : Names.entry) ->
         if Names.Scope.is_type_kind item.kind then Some item.name else None)
-      (state.lookups.list_entries state.key.module_)
+      (Exports.reader_list_entries state.exports state.key.module_)
   @ List.map fst Prelude.types
-
-let list_types_with_variant state text =
-  let declared_types =
-    List.filter_map
-      (fun (declaration : Names.declaration) ->
-        match declaration.kind with
-        | Type -> (
-            match (state.lookups.read_definition declaration.key).kind with
-            | Type_definition { name; body = Variants variants; _ }
-              when List.exists (fun (variant : Syntax.variant) -> variant.name.text = text) variants
-              ->
-                Some (state.lookups.read_file_order declaration.key, name.text)
-            | _ -> None)
-        | _ -> None)
-      (state.lookups.list_declarations state.key.module_)
-  in
-  List.map snd (List.sort (fun (first, _) (second, _) -> compare first second) declared_types)
 
 let report_bare_variant state (name : Syntax.name) owners =
   match owners with
@@ -288,17 +282,24 @@ let resolve_type_name state scope ?(variants = false) (path : Syntax.path) =
       match String_map.find_opt text scope.types with
       | Some parameter -> set_target state path.last parameter
       | None -> (
-          match Names.Scope.find_bare_type state.lookups ~from:state.key.module_ text with
-          | Some (item, found) -> set_target state path.last (Definition (item.kind, found))
+          match
+            Names.Scope.find_bare_type
+              ~find:(Exports.reader_find state.exports)
+              ~from:state.key.module_ text
+          with
+          | Some (item, target_path) ->
+              set_target state path.last (Definition (item.kind, target_path))
           | None -> (
               match if variants then Prelude.find_variant text else None with
               | Some (type_, variant) -> set_target state path.last (Variant (type_, variant))
-              | None when variants && list_types_with_variant state text <> [] ->
-                  report_bare_variant state path.last (list_types_with_variant state text)
               | None ->
-                  report_unknown state path.last ~expected:Type_here
-                    (list_type_candidates state scope
-                    @ if variants then List.map Well_known.show_variant Prelude.variants else []))))
+                  let variant_owners = if variants then state.types_with_variant text else [] in
+                  if variant_owners <> [] then report_bare_variant state path.last variant_owners
+                  else
+                    report_unknown state path.last ~expected:Type_here
+                      (list_type_candidates state scope
+                      @ if variants then List.map Well_known.show_variant Prelude.variants else []))
+          ))
 
 let find_target state (name : Syntax.name) = (lookup_current_names state).names.(name.id)
 
@@ -456,7 +457,7 @@ and resolve_local_value state scope (name : Syntax.name) =
                   @ List.filter_map
                       (fun (item : Names.entry) ->
                         if Names.Scope.is_value_kind item.kind then Some item.name else None)
-                      (state.lookups.list_entries state.key.module_))))
+                      (Exports.reader_list_entries state.exports state.key.module_))))
 
 and resolve_name_expression state scope (name : Syntax.name) =
   match name.case with
@@ -472,12 +473,11 @@ and classify_path_head state scope text =
     | Some (Meaning_unless_defined _) | None -> false
   in
   if is_local then `Value
-  else if List.mem_assoc text (Lazy.force state.imports) then `Module
+  else if List.mem_assoc text state.imports then `Module
   else
     match find_module_item state text with
     | Some item when Names.Scope.is_value_kind item.kind ->
-        if List.mem text (Names.list_package_roots (Lazy.force state.visible_packages)) then
-          `Ambiguous
+        if List.mem text (Names.list_package_roots state.visible_packages) then `Ambiguous
         else `Value
     | Some _ | None -> `Module
 
@@ -534,7 +534,9 @@ and resolve_bracket state scope (value : Syntax.expression) base items =
             Type_arguments
         | Some (Definition ((Function | Theorem), Top { module_; name })) ->
             let generic =
-              match state.lookups.find module_ name with Some item -> item.generic | None -> false
+              match Exports.reader_find state.exports module_ name with
+              | Some item -> item.generic
+              | None -> false
             in
             if not generic then
               report state (Not_generic { value = Written value.id; function_ = name });
@@ -1075,24 +1077,6 @@ let list_field_names (fields_ : Syntax.field list) =
       match field.kind with Field_declaration { name; _ } -> Some name.text | Field_error -> None)
     fields_
 
-let find_law_parameters lookups (trait : Path.t) law =
-  match Names.find_definition lookups trait with
-  | Some (_, { kind = Trait { members; _ }; _ }) ->
-      List.find_map
-        (fun (member : Syntax.trait_member Syntax.node) ->
-          match member.kind with
-          | Law written_law when written_law.name.text = law ->
-              Some
-                (List.filter_map
-                   (fun (parameter : Syntax.parameter) ->
-                     match parameter.kind with
-                     | Named_parameter { name; _ } -> Some name.text
-                     | Self_parameter _ | Parameter_error -> None)
-                   written_law.parameters)
-          | _ -> None)
-        members
-  | _ -> None
-
 let resolve_inherited scope ~(owner : Path.t) (generics : Syntax.generic_parameter list) =
   List.fold_left
     (fun scope (generic : Syntax.generic_parameter) ->
@@ -1237,7 +1221,7 @@ let resolve_definition state ~(path : Path.t) ?(container : (Path.t * Syntax.def
         let law_parameters =
           match (lookup_current_names state).names.(trait_.path.last.id) with
           | Some (Definition (Trait, trait)) ->
-              Option.value ~default:[] (find_law_parameters state.lookups trait law.text)
+              Option.value ~default:[] (state.find_law_parameters trait law.text)
           | _ -> []
         in
         let values =
