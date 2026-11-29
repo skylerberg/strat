@@ -104,15 +104,20 @@ let find_method_cost_bound (env : Env.t) (symbols : Symbols.t) ~eval_formula ~ev
                   List.for_all
                     (fun (parameter : Types.parameter_info) ->
                       parameter.mode <> Language.Mode.Mut
-                      || not (holds (Encoding.substitute_declared_type env substitution parameter.type_)))
+                      || not
+                           (holds
+                              (Encoding.substitute_declared_type env substitution parameter.type_)))
                     signature.parameters
                   && (match signature.receiver with
-                    | Some (Mut, ty) -> not (holds (Encoding.substitute_declared_type env substitution ty))
+                    | Some (Mut, ty) ->
+                        not (holds (Encoding.substitute_declared_type env substitution ty))
                     | _ -> true)
                   &&
                   match signature.output with
-                  | Returns ty -> not (holds (Encoding.substitute_declared_type env substitution ty))
-                  | Lends (_, part) -> not (holds (Encoding.substitute_declared_type env substitution part))
+                  | Returns ty ->
+                      not (holds (Encoding.substitute_declared_type env substitution ty))
+                  | Lends (_, part) ->
+                      not (holds (Encoding.substitute_declared_type env substitution part))
                 in
                 let stated_bound =
                   if includes_created_potential && not creates_no_potential then None
@@ -151,11 +156,14 @@ let axioms_for_method_cost (env : Env.t) (symbols : Symbols.t) ~eval_formula ~ev
   let symbol = Logic.Symbol.Method_cost { metric; method_; trait_arguments; self_type } in
   let least = Costs.least_amount (Metric metric) in
   let lower_bound = Logic.less_equal least (Logic.Symbol symbol) in
-  match find_method_cost_bound env symbols ~eval_formula ~eval_body_cost metric method_
-          ~trait_arguments self_type
+  match
+    find_method_cost_bound env symbols ~eval_formula ~eval_body_cost metric method_ ~trait_arguments
+      self_type
   with
   | Some (ev : Vc.evaluated) ->
-      ( lower_bound :: Logic.less_equal (Logic.Symbol symbol) (Logic.larger ev.term least) :: ev.assumptions,
+      ( lower_bound
+        :: Logic.less_equal (Logic.Symbol symbol) (Logic.larger ev.term least)
+        :: ev.assumptions,
         ev.notes,
         false )
   | None -> ([ lower_bound ], [], true)

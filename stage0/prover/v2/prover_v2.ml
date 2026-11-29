@@ -99,16 +99,16 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
           | Some { form = { invariants = _ :: _; _ }; _ }
           | Some { form = { potential = Some _; _ }; _ } ->
               true
-              | Some _ | None -> false
-            in
-            let has_defaults =
-              match Mir.read_defaults lookups.mir key.path with
-              | Some { form = _ :: _; _ } -> true
-              | Some _ | None -> false
-            in
-            if has_clauses || has_defaults then
-              Obligations (Verify.verify_type lookups source ~path:key.path)
-            else Not_proven_here
+          | Some _ | None -> false
+        in
+        let has_defaults =
+          match Mir.read_defaults lookups.mir key.path with
+          | Some { form = _ :: _; _ } -> true
+          | Some _ | None -> false
+        in
+        if has_clauses || has_defaults then
+          Obligations (Verify.verify_type lookups source ~path:key.path)
+        else Not_proven_here
   with Env.Unsupported { location; construct; foreign_definition } ->
     Unsupported { location; construct; foreign = foreign_definition }
 

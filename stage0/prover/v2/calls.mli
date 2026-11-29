@@ -9,6 +9,14 @@ val assert_type_invariant :
   Logic.term ->
   Store.t
 
+val check_argument_invariants :
+  Vc.builder ->
+  Spec.runner ->
+  Store.t ->
+  location:Obligation.location ->
+  Store.passed_arg list ->
+  Store.t
+
 val havoc_mut :
   Vc.builder ->
   Places.context ->

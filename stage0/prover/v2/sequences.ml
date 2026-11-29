@@ -57,7 +57,8 @@ let model_of (env : Env.t) (ty : Types.ty) term =
                 else
                   Option.map
                     (fun (sym, _, _) -> (element, Logic.Apply (sym, [ term ])))
-                    (Sequence_theory.find_model_symbol env ty ~model:(Encoding.make_sequence_type element))
+                    (Sequence_theory.find_model_symbol env ty
+                       ~model:(Encoding.make_sequence_type element))
               in
               match ty with
               | Types.Named { path; arguments = [ Types.Type element ] }
@@ -331,7 +332,9 @@ let sequence_element_facts element model element_terms =
   let len = make_length element model in
   let count = Logic.int (List.length element_terms) in
   let elem_facts =
-    List.mapi (fun index elem -> Logic.equal (make_at element model (Logic.int index)) elem) element_terms
+    List.mapi
+      (fun index elem -> Logic.equal (make_at element model (Logic.int index)) elem)
+      element_terms
   in
   Logic.equal len count :: elem_facts
 
@@ -358,18 +361,26 @@ let build_array (env : Env.t) (symbols : Symbols.t) array_ty element_terms =
             direct @ trait_link
         | None -> (
             match array_ty with
-            | Types.Named { path; arguments = [ Types.Type element ] } when Well_known.is Finite_set path ->
+            | Types.Named { path; arguments = [ Types.Type element ] }
+              when Well_known.is Finite_set path ->
                 let elem_sort = Encoding.sort_of element in
                 let set_sort = Encoding.sort_of array_ty in
                 let contains_sym =
                   Logic.Symbol.Function
-                    { callee = Well_known.make_method_path Finite_set_contains; type_arguments = [ Types.Type element ] }
+                    {
+                      callee = Well_known.make_method_path Finite_set_contains;
+                      type_arguments = [ Types.Type element ];
+                    }
                 in
                 let size_sym =
                   Logic.Symbol.Function
-                    { callee = Well_known.make_method_path Finite_set_size; type_arguments = [ Types.Type element ] }
+                    {
+                      callee = Well_known.make_method_path Finite_set_size;
+                      type_arguments = [ Types.Type element ];
+                    }
                 in
-                Symbols.declare symbols (Logic.Function (contains_sym, [ set_sort; elem_sort ], Logic.Bool));
+                Symbols.declare symbols
+                  (Logic.Function (contains_sym, [ set_sort; elem_sort ], Logic.Bool));
                 Symbols.declare symbols (Logic.Function (size_sym, [ set_sort ], Logic.Int));
                 let member_var = Symbols.make_variable "set.member" in
                 let member = Logic.Symbol member_var in
@@ -381,7 +392,9 @@ let build_array (env : Env.t) (symbols : Symbols.t) array_ty element_terms =
                         (Logic.disjunction (List.map (Logic.equal member) element_terms)) )
                 in
                 let size_bound =
-                  Logic.less_equal (Logic.Apply (size_sym, [ term ])) (Logic.int (List.length element_terms))
+                  Logic.less_equal
+                    (Logic.Apply (size_sym, [ term ]))
+                    (Logic.int (List.length element_terms))
                 in
                 size_bound :: only_members :: List.map contains element_terms
             | _ -> []))
@@ -417,14 +430,17 @@ let rec eval_literal (env : Env.t) (symbols : Symbols.t) (literal : Language.Lit
         let facts_for model =
           let len_fact = Logic.equal (make_length elem model) (Logic.int count) in
           let item_facts =
-            List.mapi (fun index elem_term -> Logic.equal (make_at elem model (Logic.int index)) elem_term) elem_terms
+            List.mapi
+              (fun index elem_term -> Logic.equal (make_at elem model (Logic.int index)) elem_term)
+              elem_terms
           in
           len_fact :: item_facts
         in
         let trait_model =
           Option.map
             (fun model_fn -> model_fn term)
-            (Sequence_theory.find_model_function env symbols ty ~model:(Encoding.make_sequence_type elem))
+            (Sequence_theory.find_model_function env symbols ty
+               ~model:(Encoding.make_sequence_type elem))
         in
         let direct_model = Option.map snd (model_of env ty term) in
         let model_facts =
@@ -526,8 +542,9 @@ let eval_map (env : Env.t) (symbols : Symbols.t) ~source ~origin map_ty entries 
           ( [ (key_var, key_sort) ],
             Logic.equal (Logic.Apply (contains_sym, [ map_term; k ])) matches )
       in
-      Vc.make_evaluated ~assumptions:(size_fact :: contains_iff :: entry_facts) ~checks:dup_checks
-        map_term
+      Vc.make_evaluated
+        ~assumptions:(size_fact :: contains_iff :: entry_facts)
+        ~checks:dup_checks map_term
   | _ ->
       let location = Env.locate env source origin in
       Env.raise_unsupported location (Literal_of map_ty)
@@ -597,10 +614,16 @@ let eval_buffer_intrinsic (env : Env.t) (symbols : Symbols.t) ~source ~origin
           match Validity_theory.make_valid_term env result_type built with
           | Logic.Boolean true -> []
           | goal ->
-              [ Vc.make_check location (Invariant_may_fail { type_ = result_type; moment = Built_here }) goal ]
+              [
+                Vc.make_check location
+                  (Invariant_may_fail { type_ = result_type; moment = Built_here })
+                  goal;
+              ]
         else []
       in
-      Vc.make_evaluated ~assumptions:[ Validity_theory.make_valid_term env result_type built ] ~checks built
+      Vc.make_evaluated
+        ~assumptions:[ Validity_theory.make_valid_term env result_type built ]
+        ~checks built
   | Storage_address, [ storage ] ->
       let sym = Symbols.fresh symbols "storage_address" (Encoding.sort_of result_type) in
       let term = Logic.Symbol sym in
@@ -613,10 +636,15 @@ let eval_buffer_intrinsic (env : Env.t) (symbols : Symbols.t) ~source ~origin
         | _ -> None
       in
       let address_facts =
-        match Option.bind (element_from_args ()) (fun elem -> Option.map (fun b -> (elem, b)) (scalar_bytes elem)) with
+        match
+          Option.bind (element_from_args ()) (fun elem ->
+              Option.map (fun b -> (elem, b)) (scalar_bytes elem))
+        with
         | Some (element, bytes) ->
             let storage_ty = make_storage_type element in
-            let len = make_length element (Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ])) in
+            let len =
+              make_length element (Logic.Apply (Logic.Symbol.Model storage_ty, [ storage ]))
+            in
             [
               Logic.(
                 less_equal (add term (multiply (int bytes) len)) (Integer (Z.shift_left Z.one 64))
@@ -624,7 +652,9 @@ let eval_buffer_intrinsic (env : Env.t) (symbols : Symbols.t) ~source ~origin
             ]
         | None -> []
       in
-      Vc.make_evaluated ~assumptions:(Validity_theory.make_valid_term env result_type term :: address_facts) term
+      Vc.make_evaluated
+        ~assumptions:(Validity_theory.make_valid_term env result_type term :: address_facts)
+        term
   | _ ->
       Env.raise_unsupported location
         (Intrinsic_at_parameter { operation = Buffer operation; parameter = result_type })

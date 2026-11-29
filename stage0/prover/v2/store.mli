@@ -52,11 +52,7 @@ type lend_target =
       is_recursive : bool;
     }
 
-and active_lend = {
-  part_key : Locals.local;
-  part_type : Types.ty;
-  target : lend_target;
-}
+and active_lend = { part_key : Locals.local; part_type : Types.ty; target : lend_target }
 
 and element_access = {
   node : Core.id;

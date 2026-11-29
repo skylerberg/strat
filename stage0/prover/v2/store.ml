@@ -52,11 +52,7 @@ type lend_target =
       is_recursive : bool;
     }
 
-and active_lend = {
-  part_key : Locals.local;
-  part_type : Types.ty;
-  target : lend_target;
-}
+and active_lend = { part_key : Locals.local; part_type : Types.ty; target : lend_target }
 
 and element_access = {
   node : Core.id;
@@ -108,9 +104,7 @@ let init_costs store sources =
         let spent =
           if List.mem_assoc counter spent then spent else (counter, Logic.int 0) :: spent
         in
-        let conds =
-          if holds_when = [] || List.mem counter conds then conds else counter :: conds
-        in
+        let conds = if holds_when = [] || List.mem counter conds then conds else counter :: conds in
         (spent, conds))
       (store.costs.spent, store.costs.conditional_counters)
       sources
@@ -138,7 +132,9 @@ let lookup_spent store counter =
 
 let set_spent store spent = { store with costs = { store.costs with spent } }
 let is_conditional_counter store counter = List.mem counter store.costs.conditional_counters
-let push_provided store provided = { store with provided_blocks = provided :: store.provided_blocks }
+
+let push_provided store provided =
+  { store with provided_blocks = provided :: store.provided_blocks }
 
 let bind store key ty term =
   { store with locals = Locals.add key term store.locals; types = Locals.add key ty store.types }
@@ -151,8 +147,7 @@ let pop_lends predicate store =
   (matching, { store with active_lends = remaining })
 
 let pop_lends_for_locals store keys =
-  if keys = [] then ([], store)
-  else pop_lends (fun lend -> List.mem lend.part_key keys) store
+  if keys = [] then ([], store) else pop_lends (fun lend -> List.mem lend.part_key keys) store
 
 let pop_all_lends store = (store.active_lends, { store with active_lends = [] })
 
@@ -181,16 +176,13 @@ let is_known_valid store ty term = List.mem (Types.erase_views ty, term) store.v
 let remove_locals store keys =
   List.fold_left
     (fun acc key ->
-      {
-        acc with
-        locals = Locals.remove key acc.locals;
-        aliases = Locals.remove key acc.aliases;
-      })
+      { acc with locals = Locals.remove key acc.locals; aliases = Locals.remove key acc.aliases })
     store keys
 
 let merge ?vc ?symbols ~condition left right =
   let types =
-    Locals.merge (fun _ a b -> match (a, b) with Some t, _ -> Some t | None, b -> b)
+    Locals.merge
+      (fun _ a b -> match (a, b) with Some t, _ -> Some t | None, b -> b)
       left.types right.types
   in
   let locals =
@@ -240,7 +232,8 @@ let merge ?vc ?symbols ~condition left right =
   let valid_terms = List.filter (fun entry -> List.mem entry right.valid_terms) left.valid_terms in
   let callables =
     List.fold_left
-      (fun acc (term, knowledge) -> if List.mem_assoc term acc then acc else (term, knowledge) :: acc)
+      (fun acc (term, knowledge) ->
+        if List.mem_assoc term acc then acc else (term, knowledge) :: acc)
       left.callables right.callables
   in
   let list_renamings incoming_locals =

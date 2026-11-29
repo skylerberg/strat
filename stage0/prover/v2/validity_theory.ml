@@ -69,8 +69,10 @@ let rec compute_validity_body (env : Env.t) ~eval_formula ~validating ~includes_
     else
       let check_field field_type selected =
         if not includes_ranges then
-          if (not (Contracts.has_deep_validity env field_type)) || Encoding.find_bounds field_type <> None then
-            (Logic.Boolean true, [])
+          if
+            (not (Contracts.has_deep_validity env field_type))
+            || Encoding.find_bounds field_type <> None
+          then (Logic.Boolean true, [])
           else
             match selected with
             | Logic.Apply (Logic.Symbol.Constructor _, _) ->
@@ -142,7 +144,8 @@ and expand_validity (env : Env.t) ~eval_formula ~validating ~includes_invariants
       else if (not includes_ranges) && Option.is_none (Encoding.find_constructors env ty) then
         (Logic.Boolean true, [])
       else if List.exists (Types.equal ty) validating then
-        (if includes_ranges then (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), []) else (Logic.Boolean true, []))
+        if includes_ranges then (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), [])
+        else (Logic.Boolean true, [])
       else if is_constructor then
         compute_validity_body env ~eval_formula ~validating ~includes_invariants ~includes_ranges
           ~deep ~binders ty term

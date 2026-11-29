@@ -127,7 +127,8 @@ let make_formula_evaluator cache ?(limiting = []) : Validity_theory.formula_eval
   List.iter (register_note cache) notes;
   (term, assumes)
 
-let make_rank_term (ty : Types.ty) term = Logic.Apply (Logic.Symbol.Rank (Types.erase_views ty), [ term ])
+let make_rank_term (ty : Types.ty) term =
+  Logic.Apply (Logic.Symbol.Rank (Types.erase_views ty), [ term ])
 
 let normalize_match_symbol (symbol : Logic.symbol) : Logic.symbol option =
   match symbol with
@@ -207,13 +208,19 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
                 let idx_var = Symbols.make_variable "seq.index" in
                 let seq_sort = Encoding.sort_of (Encoding.make_sequence_type elem) in
                 let at_term =
-                  Logic.Apply (Encoding.make_sequence_at_symbol elem, [ Logic.Symbol seq_var; Logic.Symbol idx_var ])
+                  Logic.Apply
+                    ( Encoding.make_sequence_at_symbol elem,
+                      [ Logic.Symbol seq_var; Logic.Symbol idx_var ] )
                 in
                 let proj = Encoding.select_field env elem None field at_term in
                 match Encoding.make_in_range field_ty proj with
                 | Logic.Boolean true -> ([], [])
                 | range ->
-                    ([ Logic.forall ~trigger:[ proj ] ([ (seq_var, seq_sort); (idx_var, Logic.Int) ], range) ], []))
+                    ( [
+                        Logic.forall ~trigger:[ proj ]
+                          ([ (seq_var, seq_sort); (idx_var, Logic.Int) ], range);
+                      ],
+                      [] ))
             | None -> ([], []))
         | Rank ty ->
             let _deps, rank_axioms =
@@ -223,14 +230,16 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
         | Sequence_range elem ->
             ( Sequence_theory.axioms_for_sequence env
                 ~make_validity:(Validity_theory.make_valid_term env)
-                ~include_ranges:(Tables.Type_table.mem cache.sequence_elements (Types.erase_views elem))
+                ~include_ranges:
+                  (Tables.Type_table.mem cache.sequence_elements (Types.erase_views elem))
                 elem,
               [] )
         | Function { callee; type_arguments = [ Types.Type elem ] } when is_sequence_symbol callee
           ->
             ( Sequence_theory.axioms_for_sequence env
                 ~make_validity:(Validity_theory.make_valid_term env)
-                ~include_ranges:(Tables.Type_table.mem cache.sequence_elements (Types.erase_views elem))
+                ~include_ranges:
+                  (Tables.Type_table.mem cache.sequence_elements (Types.erase_views elem))
                 elem,
               [] )
         | Model ty | Capacity ty ->
@@ -270,8 +279,10 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
             let array_model_axioms =
               match symbol with
               | Logic.Symbol.Function
-                  { callee = Method { owner = Impl _; name = "model"; _ }; type_arguments = Types.Type ty :: _ }
-                -> (
+                  {
+                    callee = Method { owner = Impl _; name = "model"; _ };
+                    type_arguments = Types.Type ty :: _;
+                  } -> (
                   match Sequence_theory.axioms_for_array_model_symbol symbol ty with
                   | Some (elem, axiom) ->
                       axiom
@@ -292,14 +303,14 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
                       let find_induction_premise =
                         match cache.runner.find_induction_premise with
                         | Some finder -> finder
-                        | None -> fun ~callee:_ _ ~substitution:_ ~inputs:_ -> Some (Logic.Boolean true)
+                        | None ->
+                            fun ~callee:_ _ ~substitution:_ ~inputs:_ -> Some (Logic.Boolean true)
                       in
                       let result =
                         Contract_theory.axioms_for_contract env ~declare:(Symbols.declare symbols)
                           ~eval_formula:(make_formula_evaluator cache ~limiting:[ function_symbol ])
                           ~make_validity:(Validity_theory.make_valid_term env)
-                          ~make_rank:make_rank_term
-                          ~induction_bound:cache.runner.induction_bound
+                          ~make_rank:make_rank_term ~induction_bound:cache.runner.induction_bound
                           ~find_induction_premise
                           ~note_undecided:(fun condition ->
                             cache.undecided <- add_unique cache.undecided condition)
@@ -383,7 +394,7 @@ let close cache ~facts ~goal =
     match Power_table.find_opt seen_powers (base, exponent) with
     | Some true -> ()
     | Some false when not with_step -> ()
-    | existing ->
+    | existing -> (
         if existing = None then
           Power_table.iter
             (fun (other_base, other_exp) _ ->
@@ -397,7 +408,7 @@ let close cache ~facts ~goal =
           emit ~scan:false step_axiom;
           add_power base previous ~with_step:false
         end;
-        (match (base, exponent) with
+        match (base, exponent) with
         | Logic.Integer base_value, Logic.Integer exp_value
           when Z.sign exp_value >= 0 && Z.leq exp_value (Z.of_int 256) ->
             emit ~scan:false
@@ -410,7 +421,7 @@ let close cache ~facts ~goal =
     match Tables.Term_table.find_opt seen_logs arg with
     | Some true -> ()
     | Some false when not halving -> ()
-    | existing ->
+    | existing -> (
         if existing = None then
           Tables.Term_table.iter
             (fun other _ -> emit ~scan:false (Arithmetic_theory.make_log_order arg other))
@@ -419,7 +430,7 @@ let close cache ~facts ~goal =
         let log_axioms, half = Arithmetic_theory.make_log_facts arg ~halving in
         List.iter (emit ~scan:false) log_axioms;
         Option.iter (fun half -> add_log half ~halving:false) half;
-        (match arg with
+        match arg with
         | Logic.Integer limit ->
             emit ~scan:false
               (Logic.equal

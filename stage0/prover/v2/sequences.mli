@@ -71,8 +71,7 @@ val make_empty_sum_axiom : Symbols.t -> Types.ty -> Logic.term -> Logic.term
 val make_append_axioms :
   Symbols.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term list
 
-val build_array :
-  Env.t -> Symbols.t -> Types.ty -> Logic.term list -> Logic.term * Logic.term list
+val build_array : Env.t -> Symbols.t -> Types.ty -> Logic.term list -> Logic.term * Logic.term list
 
 val eval_literal :
   Env.t -> Symbols.t -> Language.Literal.t -> Types.ty -> Logic.term * Logic.term list

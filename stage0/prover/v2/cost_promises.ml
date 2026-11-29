@@ -19,8 +19,8 @@ let list_promises (env : Env.t) (source : Env.source) locals (costs : Mir.cost l
             (fun resource ->
               let amortized =
                 clause.amortized
-                || (counts_provider_potential
-                   && match clause.bound with Order_of _ -> true | _ -> false)
+                || counts_provider_potential
+                   && match clause.bound with Order_of _ -> true | _ -> false
               in
               let counter : Costs.counter =
                 { resource; counting = Costs.classify_counting clause; amortized }
@@ -83,7 +83,9 @@ let collect_blocked_holders (runner : Spec.runner) substitution (promises : prom
         if reached <> [] then blocked := Costs.whole_values :: (reached @ !blocked)
       in
       let check_call ~lends (call : Mir.call) result_ty_opt =
-        let callee = Callee.resolve env substitution call.callee.target ~lends ~uses:call.callee.uses in
+        let callee =
+          Callee.resolve env substitution call.callee.target ~lends ~uses:call.callee.uses
+        in
         let arg_types =
           List.filter_map
             (fun (arg : Mir.argument) ->
@@ -100,7 +102,9 @@ let collect_blocked_holders (runner : Spec.runner) substitution (promises : prom
           | Definition def ->
               List.exists
                 (fun metric ->
-                  let has_mc = metric = Language.Metric.Time && Method_costs.has_method_cost env def in
+                  let has_mc =
+                    metric = Language.Metric.Time && Method_costs.has_method_cost env def
+                  in
                   let metric_costs =
                     List.concat_map
                       (fun (c : Contracts.clauses) ->
@@ -110,7 +114,8 @@ let collect_blocked_holders (runner : Spec.runner) substitution (promises : prom
                   has_mc
                   || Option.is_some def.capability_method
                      && List.exists
-                          (fun (c : Mir.cost) -> match c.bound with Order_of _ -> true | _ -> false)
+                          (fun (c : Mir.cost) ->
+                            match c.bound with Order_of _ -> true | _ -> false)
                           metric_costs
                   || List.exists (fun (c : Mir.cost) -> c.amortized) metric_costs
                   || (metric_costs = [] && not has_mc))
@@ -118,7 +123,9 @@ let collect_blocked_holders (runner : Spec.runner) substitution (promises : prom
           | Function_value -> (
               match call.callee.target with
               | Indirect operand -> (
-                  match Encoding.substitute_type env substitution (Mir.extract_operand_type operand) with
+                  match
+                    Encoding.substitute_type env substitution (Mir.extract_operand_type operand)
+                  with
                   | Types.Function fn_ty ->
                       List.exists
                         (fun m -> Costs.list_stated_bounds fn_ty.costs m ~amortized:true <> [])
@@ -153,14 +160,18 @@ let collect_blocked_holders (runner : Spec.runner) substitution (promises : prom
                   | Temporary -> Some Read
                 in
                 check_call ~lends call
-                  (Some (Encoding.substitute_declared_type env substitution body.locals.(part).type_))
-            | Basic (Assign { value = Copy operand; _ }) when List.mem Language.Metric.Time metrics ->
+                  (Some
+                     (Encoding.substitute_declared_type env substitution body.locals.(part).type_))
+            | Basic (Assign { value = Copy operand; _ }) when List.mem Language.Metric.Time metrics
+              ->
                 let declared =
                   Encoding.substitute_declared_type env substitution
                     (Mir.extract_operand_type operand)
                 in
                 let erased = Types.erase_views declared in
-                if (not (is_plain env erased)) && Option.is_none (Potentials.find_buffer env symbols erased)
+                if
+                  (not (is_plain env erased))
+                  && Option.is_none (Potentials.find_buffer env symbols erased)
                 then add_held [ declared ]
             | Basic
                 (Assign
@@ -215,8 +226,8 @@ let check_promise_amounts vc (runner : Spec.runner) ~substitution (start : Store
         Vc.emit_evaluated vc ev)
     promises
 
-let check_promise ?cited vc (runner : Spec.runner) ~substitution (store : Store.t) (promise : promise)
-    ~(at : Store.t) ~result ~final_result ~location =
+let check_promise ?cited vc (runner : Spec.runner) ~substitution (store : Store.t)
+    (promise : promise) ~(at : Store.t) ~result ~final_result ~location =
   let holds_when = promise.clause.holds_when in
   match Conditions.decide runner.env ~substitution holds_when with
   | Elsewhere _ -> ()

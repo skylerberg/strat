@@ -55,7 +55,9 @@ let find_changed_part (env : Env.t) (store : Store.t) (part : changed_part) =
 let read_declared_part_type (env : Env.t) (part : changed_part) =
   List.fold_left
     (fun declared field ->
-      match Option.bind (Encoding.find_declared_fields env declared) (List.assoc_opt (None, field)) with
+      match
+        Option.bind (Encoding.find_declared_fields env declared) (List.assoc_opt (None, field))
+      with
       | Some field_type -> field_type
       | None ->
           Env.raise_bug "a loop changes the field `%s`, which `%s` does not declare" field
@@ -90,7 +92,8 @@ let measure_held_gains env symbols (entry : Store.t) (changed : changed_part lis
        | Whole_potential -> Logic.subtract (measure_whole at) whole_on_entry
        | Whole_potential_deducted -> Logic.subtract whole_on_entry (measure_whole at)
        | Potential_without_elements ->
-           Logic.subtract (measure_gained Whole_potential at)
+           Logic.subtract
+             (measure_gained Whole_potential at)
              (Logic.subtract (measure_elements at) elements_on_entry)
      in
      let gains =
@@ -256,7 +259,8 @@ let explain_unbounded_iteration tracker (head : Store.t) (counter : Costs.counte
     Catalog.Prover.unbounded =
   let env = (Charges.runner tracker).env in
   let list_call_parts (call : Charges.call_amount) =
-    if call.counter = counter then List.filter (fun p -> Costs.mentions_part ~part:p call.amount) parts
+    if call.counter = counter then
+      List.filter (fun p -> Costs.mentions_part ~part:p call.amount) parts
     else []
   in
   let calls = List.filter (fun c -> list_call_parts c <> []) (Charges.list_call_amounts tracker) in
@@ -295,7 +299,8 @@ let explain_unbounded_iteration tracker (head : Store.t) (counter : Costs.counte
             List.filter_map
               (fun part ->
                 match find_changed_part env head part with
-                | Some (_, term) when List.exists (fun p -> Costs.mentions_part ~part:term p) call_parts ->
+                | Some (_, term)
+                  when List.exists (fun p -> Costs.mentions_part ~part:term p) call_parts ->
                     Some { Catalog.Prover.root = part.root_description; fields = part.fields }
                 | _ -> None)
               changed;
@@ -309,7 +314,9 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
   let exit_pairs = ends @ breaks in
   let frames = List.map snd exit_pairs in
   let varies = Symbols.mentions_fresh_since loop.mark in
-  let assumes_recursive = Charges.count_recursive_costs_assumed tracker > loop.recursive_costs_mark in
+  let assumes_recursive =
+    Charges.count_recursive_costs_assumed tracker > loop.recursive_costs_mark
+  in
   let constant_count =
     if assumes_recursive then None
     else
@@ -325,7 +332,9 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
     List.map
       (fun cost ->
         let measure_spent store =
-          Costs.since ~start:(Store.lookup_spent head cost.counter) (Store.lookup_spent store cost.counter)
+          Costs.since
+            ~start:(Store.lookup_spent head cost.counter)
+            (Store.lookup_spent store cost.counter)
         in
         let spends_potential =
           List.exists (fun s -> Costs.mentions_potential (measure_spent s)) frames
@@ -335,7 +344,8 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
           | Clause_bound { written; gained_at_head } ->
               let moves_in_potential () =
                 let held_at_head =
-                  Costs.list_potentials (Logic.normalize_linear (cost.measure_gained Whole_potential head))
+                  Costs.list_potentials
+                    (Logic.normalize_linear (cost.measure_gained Whole_potential head))
                 in
                 let is_moved_in term =
                   Costs.mentions_potential term && not (List.mem term held_at_head)
@@ -348,7 +358,8 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
                 else Whole_potential
               in
               Option.iter
-                (fun gained -> Vc.emit_assume head_vc (Logic.equal gained (cost.measure_gained gain head)))
+                (fun gained ->
+                  Vc.emit_assume head_vc (Logic.equal gained (cost.measure_gained gain head)))
                 gained_at_head;
               let emit_exits moment exits =
                 List.iter
@@ -359,7 +370,9 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
                           ~moment
                           ~since:
                             (Logic.add
-                               (Logic.subtract (Store.lookup_spent exit_store cost.counter) cost.entry)
+                               (Logic.subtract
+                                  (Store.lookup_spent exit_store cost.counter)
+                                  cost.entry)
                                (cost.measure_gained gain exit_store))))
                   exits
               in
@@ -380,7 +393,9 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
                 in
                 let candidates =
                   if gain = Potential_without_elements then
-                    List.map (fun amt -> Logic.normalize_linear (Costs.take_potential_as_zero amt)) spent
+                    List.map
+                      (fun amt -> Logic.normalize_linear (Costs.take_potential_as_zero amt))
+                      spent
                   else spent
                 in
                 let most =
@@ -409,11 +424,13 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
                   let one_iteration_bound =
                     match constant_count with
                     | Some (iterations, count)
-                      when cost.counter.counting = Units && gain = No_gain && not spends_potential ->
+                      when cost.counter.counting = Units && gain = No_gain && not spends_potential
+                      ->
                         let spent_at_head = Store.lookup_spent head cost.counter in
                         let b = Logic.add cost.entry (Logic.at_least_zero per) in
                         Vc.emit_assume head_vc
-                          Logic.(less_equal iterations (Integer count) ==> less_equal spent_at_head b);
+                          Logic.(
+                            less_equal iterations (Integer count) ==> less_equal spent_at_head b);
                         Some { spent_at_head; bound = b }
                     | _ -> None
                   in
@@ -429,7 +446,9 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
                   Resolved_per_iteration { rules; one_iteration_bound }
               | Error unbounded ->
                   let parts =
-                    match List.map (Costs.list_unbounded_parts ~varies ~facts:all_facts) unbounded with
+                    match
+                      List.map (Costs.list_unbounded_parts ~varies ~facts:all_facts) unbounded
+                    with
                     | [] -> []
                     | first :: rest ->
                         List.filter (fun part -> List.for_all (List.mem part) rest) first
@@ -437,8 +456,8 @@ let check_iterations ~head_vc ~checks_vc tracker ~source ~substitution loop_at (
                   Vc.emit_assert checks_vc
                     (Vc.make_check ~holds_when:cost.holds_when location
                        (Unbounded_iteration_cost
-                          (explain_unbounded_iteration tracker head cost.counter ~changed:loop.changed
-                             ~parts))
+                          (explain_unbounded_iteration tracker head cost.counter
+                             ~changed:loop.changed ~parts))
                        (Logic.Boolean false));
                   Resolved_per_iteration { rules; one_iteration_bound = None })
         in
@@ -451,7 +470,9 @@ let leave vc tracker ~source ~substitution ~(clause_at : Store.t) (exit_ : Store
     (loop : resolved) ~iterations ~most =
   let runner = Charges.runner tracker in
   let iterations = Option.value iterations ~default:Costs.zero in
-  let assumes_recursive = Charges.count_recursive_costs_assumed tracker > loop.recursive_costs_mark in
+  let assumes_recursive =
+    Charges.count_recursive_costs_assumed tracker > loop.recursive_costs_mark
+  in
   let spent =
     List.map
       (fun cost ->
@@ -472,7 +493,7 @@ let leave vc tracker ~source ~substitution ~(clause_at : Store.t) (exit_ : Store
               Logic.add
                 (Logic.subtract (Logic.add cost.entry counted) (cost.measure_gained gain clause_at))
                 (Costs.since ~start:(Store.lookup_spent clause_at cost.counter) at) )
-        | Resolved_per_iteration { rules; one_iteration_bound } ->
+        | Resolved_per_iteration { rules; one_iteration_bound } -> (
             List.iter
               (fun (gain, per) ->
                 let banked = Logic.add at (cost.measure_gained gain exit_) in
@@ -495,7 +516,7 @@ let leave vc tracker ~source ~substitution ~(clause_at : Store.t) (exit_ : Store
               match one_iteration_bound with
               | Some { spent_at_head; bound } ->
                   Logic.add bound (Costs.since ~start:spent_at_head at)
-              | None -> at ))
+              | None -> at )))
       loop.resolved_costs
   in
   Store.set_spent exit_ spent

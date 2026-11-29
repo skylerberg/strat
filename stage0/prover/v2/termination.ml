@@ -114,7 +114,8 @@ let find_induction_premise_for termination ~callee (clauses : Contracts.clauses)
   | Some (before_terms, _), (_ :: _ as after_formulas) -> (
       let entries = List.mapi (fun position term -> (position, term)) inputs in
       let ctx =
-        Spec.bind_clauses termination.runner clauses ~substitution ~entries ~exits:[] ~result:None ()
+        Spec.bind_clauses termination.runner clauses ~substitution ~entries ~exits:[] ~result:None
+          ()
       in
       try
         let after_terms =
@@ -181,70 +182,70 @@ let check_call termination ~origin (callee : Callee.t) (entries : (int * Logic.t
   in
   let call_info : Catalog.Prover.call = { at = location; callee = callee_path } in
   match callee.target with
-    | Callee.Definition definition when Env.is_in_recursion_group env definition.path -> (
-        let impl_rejection =
-          if not env.terminates then None
-          else
-            match env.lookups.mir.find_form_origin definition.path with
-            | Some (Inherited _, _) -> Some Catalog.Prover.Inherits
-            | Some (Written _, _) | None -> None
-        in
-        match impl_rejection with
-        | Some impl ->
-            Vc.assert_check
-              (Vc.make_check location
-                 (Recursion_through_impl
-                    { call = { at = location; callee = Some definition.path }; impl })
-                 (Logic.Boolean false))
-        | None -> (
-            let callee_decreases =
-              Option.bind definition.contract (find_decreases_clauses env definition)
-            in
-            let is_self_call = Path.equal env.node definition.path in
-            match (termination.entry_measures, callee_decreases) with
-            | Some (before_terms, before_quotes), Some (callee_clauses, callee_sub) ->
-                let ctx =
-                  Spec.bind_clauses termination.runner callee_clauses ~substitution:callee_sub
-                    ~entries ~exits:[] ~result:None ()
-                in
-                let evals =
-                  List.map
-                    (fun (formula : Mir.formula) ->
-                      let ev = Spec.eval ctx formula in
-                      let ty = Encoding.substitute_type env callee_sub formula.type_ in
-                      (ev, Encoding.make_rank_term ty ev.term))
-                    callee_clauses.decreases
-                in
-                let prep_vc =
-                  Vc.build_block (fun b -> List.iter (fun (ev, _) -> Vc.emit_evaluated b ev) evals)
-                in
-                let after_terms = List.map snd evals in
-                let before, after = pair_measures before_terms after_terms in
-                let goal = Logic.decreases_lexicographically before after in
-                prep_vc
-                @ Vc.assert_check
-                    (Vc.make_check location
-                       (Measure_may_not_decrease
-                          { call = { at = location; callee = None }; measures = before_quotes })
-                       goal)
-            | Some _, None ->
-                if env.terminates || not (Types.may_use (Built_in Run_forever) callee.uses) then
-                  Vc.assert_check
-                    (Vc.make_check location
-                       (Recursion_may_not_end { call = call_info; is_self_call })
-                       (Logic.Boolean false))
-                else []
-            | None, Some _ ->
-                if env.terminates then
-                  Vc.assert_check
-                    (Vc.make_check location
-                       (Recursion_may_not_end { call = call_info; is_self_call })
-                       (Logic.Boolean false))
-                else []
-            | None, None ->
-                if termination.allows_run_forever then []
-                else check_size_change termination location ~origin ~callee:definition.path))
-    | _ -> []
+  | Callee.Definition definition when Env.is_in_recursion_group env definition.path -> (
+      let impl_rejection =
+        if not env.terminates then None
+        else
+          match env.lookups.mir.find_form_origin definition.path with
+          | Some (Inherited _, _) -> Some Catalog.Prover.Inherits
+          | Some (Written _, _) | None -> None
+      in
+      match impl_rejection with
+      | Some impl ->
+          Vc.assert_check
+            (Vc.make_check location
+               (Recursion_through_impl
+                  { call = { at = location; callee = Some definition.path }; impl })
+               (Logic.Boolean false))
+      | None -> (
+          let callee_decreases =
+            Option.bind definition.contract (find_decreases_clauses env definition)
+          in
+          let is_self_call = Path.equal env.node definition.path in
+          match (termination.entry_measures, callee_decreases) with
+          | Some (before_terms, before_quotes), Some (callee_clauses, callee_sub) ->
+              let ctx =
+                Spec.bind_clauses termination.runner callee_clauses ~substitution:callee_sub
+                  ~entries ~exits:[] ~result:None ()
+              in
+              let evals =
+                List.map
+                  (fun (formula : Mir.formula) ->
+                    let ev = Spec.eval ctx formula in
+                    let ty = Encoding.substitute_type env callee_sub formula.type_ in
+                    (ev, Encoding.make_rank_term ty ev.term))
+                  callee_clauses.decreases
+              in
+              let prep_vc =
+                Vc.build_block (fun b -> List.iter (fun (ev, _) -> Vc.emit_evaluated b ev) evals)
+              in
+              let after_terms = List.map snd evals in
+              let before, after = pair_measures before_terms after_terms in
+              let goal = Logic.decreases_lexicographically before after in
+              prep_vc
+              @ Vc.assert_check
+                  (Vc.make_check location
+                     (Measure_may_not_decrease
+                        { call = { at = location; callee = None }; measures = before_quotes })
+                     goal)
+          | Some _, None ->
+              if env.terminates || not (Types.may_use (Built_in Run_forever) callee.uses) then
+                Vc.assert_check
+                  (Vc.make_check location
+                     (Recursion_may_not_end { call = call_info; is_self_call })
+                     (Logic.Boolean false))
+              else []
+          | None, Some _ ->
+              if env.terminates then
+                Vc.assert_check
+                  (Vc.make_check location
+                     (Recursion_may_not_end { call = call_info; is_self_call })
+                     (Logic.Boolean false))
+              else []
+          | None, None ->
+              if termination.allows_run_forever then []
+              else check_size_change termination location ~origin ~callee:definition.path))
+  | _ -> []
 
 let collect_vc_checks block =
   let rec walk acc = function
@@ -288,7 +289,9 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
               (ev, ranked, Env.quote source formula.origin))
             formulas
         in
-        let vc = Vc.build_block (fun b -> List.iter (fun (ev, _, _) -> Vc.emit_evaluated b ev) evals) in
+        let vc =
+          Vc.build_block (fun b -> List.iter (fun (ev, _, _) -> Vc.emit_evaluated b ev) evals)
+        in
         let terms = List.map (fun (_, ranked, _) -> ranked) evals in
         let quotes = List.map (fun (_, _, quote) -> quote) evals in
         (vc, Some (terms, quotes))

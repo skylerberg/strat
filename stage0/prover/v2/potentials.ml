@@ -144,8 +144,8 @@ let rec compute_potential (env : Env.t) (symbols : Symbols.t) ?(seen = []) (decl
         with Env.Unsupported _ -> held)
     | _ -> held
 
-and compute_parts_potential (env : Env.t) (symbols : Symbols.t) ~seen declared term
-    (variant, fields) =
+and compute_parts_potential (env : Env.t) (symbols : Symbols.t) ~seen declared term (variant, fields)
+    =
   let ty = Types.erase_views declared in
   let declared_fields = Option.value ~default:[] (Encoding.find_declared_fields env declared) in
   List.fold_left
@@ -180,7 +180,9 @@ let axioms_for_potential (env : Env.t) (symbols : Symbols.t) ~eval_formula (decl
     term : Logic.term list =
   let ty = Types.erase_views declared in
   let held = make_held_potential declared term in
-  let non_negative = Logic.(Validity_theory.make_valid_term env ty term ==> less_equal (int 0) held) in
+  let non_negative =
+    Logic.(Validity_theory.make_valid_term env ty term ==> less_equal (int 0) held)
+  in
   let body_axioms =
     match (find_potential_clause env ty, Encoding.find_constructors env ty) with
     | None, None -> (
@@ -188,9 +190,7 @@ let axioms_for_potential (env : Env.t) (symbols : Symbols.t) ~eval_formula (decl
         | Some { kind; element; model_of } ->
             let sequence = model_of term in
             let slack = make_buffer_slack ty term in
-            let length =
-              Logic.Apply (Encoding.make_sequence_length_symbol element, [ sequence ])
-            in
+            let length = Logic.Apply (Encoding.make_sequence_length_symbol element, [ sequence ]) in
             let slack_axioms =
               match (ty, kind) with
               | Types.Named { path; _ }, _ when Well_known.find_builtin_type path = Some Storage ->
@@ -204,8 +204,7 @@ let axioms_for_potential (env : Env.t) (symbols : Symbols.t) ~eval_formula (decl
               | _, Array -> [ Logic.equal slack (Logic.int 0) ]
               | _ ->
                   [
-                    Logic.(
-                      less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length));
+                    Logic.(less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length));
                   ]
             in
             let elements =
@@ -306,8 +305,8 @@ let keeps_potential : Intrinsic.operation -> bool = function
       | Storage_as | Storage_model | Array_model | Storage_address )
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Run_test | Report_tests_to | Live_blocks
-      | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key
-      | System_is_os _ | System_is_architecture _ | Libc_number _ ) ->
+      | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key | System_is_os _
+      | System_is_architecture _ | Libc_number _ ) ->
       true
   | Buffer
       ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen

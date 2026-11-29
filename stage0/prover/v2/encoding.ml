@@ -28,8 +28,7 @@ let make_in_values ty term ~low ~high ~inclusive =
 
 let count_values ty ~low ~high ~inclusive =
   let span =
-    if inclusive then Logic.add (Logic.subtract high low) (Logic.int 1)
-    else Logic.subtract high low
+    if inclusive then Logic.add (Logic.subtract high low) (Logic.int 1) else Logic.subtract high low
   in
   let gaps =
     sum_gaps ty ~is_counted:(fun gap_low gap_high ->

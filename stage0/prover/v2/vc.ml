@@ -49,7 +49,9 @@ type evaluated = {
 }
 
 let pure term = { term; assumptions = []; checks = []; notes = [] }
-let make_evaluated ?(assumptions = []) ?(checks = []) ?(notes = []) term = { term; assumptions; checks; notes }
+
+let make_evaluated ?(assumptions = []) ?(checks = []) ?(notes = []) term =
+  { term; assumptions; checks; notes }
 
 let make_check ?cited ?(holds_when = []) ?(is_proven_by_evaluation = false) ?(is_bit_vector = false)
     ?isolated ?cost_comparison location obligation goal =
@@ -98,7 +100,10 @@ let rec keep_only_bit_vector_checks ~cited_key (block : block) : block =
       | Scope inner -> scope (keep_only_bit_vector_checks ~cited_key inner)
       | Branch arms -> (
           match
-            List.map (fun (arm : arm) -> { arm with body = keep_only_bit_vector_checks ~cited_key arm.body }) arms
+            List.map
+              (fun (arm : arm) ->
+                { arm with body = keep_only_bit_vector_checks ~cited_key arm.body })
+              arms
           with
           | [] -> []
           | mapped -> [ Branch mapped ])
@@ -109,7 +114,8 @@ let rec collect_assumptions (block : block) =
   List.concat_map
     (function
       | Assume fact | Guard fact -> [ fact ]
-      | Assert check when Option.is_none check.isolated && check.goal <> Logic.Boolean false -> [ check.goal ]
+      | Assert check when Option.is_none check.isolated && check.goal <> Logic.Boolean false ->
+          [ check.goal ]
       | Assert _ | Scope _ | Note _ -> []
       | Branch arms ->
           List.concat_map
@@ -132,8 +138,9 @@ let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
       | Assume (Logic.Boolean true) :: rest | Guard (Logic.Boolean true) :: rest ->
           step path local_path facts exported checks collected_notes rest
       | Assume fact :: rest ->
-          step path local_path (fact :: facts) (qualify local_path fact :: exported) checks
-            collected_notes rest
+          step path local_path (fact :: facts)
+            (qualify local_path fact :: exported)
+            checks collected_notes rest
       | Guard cond :: rest ->
           step (cond :: path) (cond :: local_path) facts exported checks collected_notes rest
       | Assert check :: rest ->
@@ -164,7 +171,8 @@ let flatten_to_evaluated (block : block) (term : Logic.term) : evaluated =
                   List.rev_append exported_guarded exported,
                   List.rev_append arm_checks checks,
                   List.rev_append arm_notes collected_notes ))
-              (facts, exported, checks, collected_notes) arms
+              (facts, exported, checks, collected_notes)
+              arms
           in
           step path local_path facts exported checks collected_notes rest
     in
@@ -183,9 +191,17 @@ let build fn =
 let build_block fn = fst (build fn)
 let emit_stmt builder stmt = builder := stmt :: !builder
 let emit_block builder block = List.iter (emit_stmt builder) block
-let emit_assume builder = function Logic.Boolean true -> () | fact -> emit_stmt builder (Assume fact)
+
+let emit_assume builder = function
+  | Logic.Boolean true -> ()
+  | fact -> emit_stmt builder (Assume fact)
+
 let emit_assumes builder facts = List.iter (emit_assume builder) facts
-let emit_guard builder = function Logic.Boolean true -> () | cond -> emit_stmt builder (Guard cond)
+
+let emit_guard builder = function
+  | Logic.Boolean true -> ()
+  | cond -> emit_stmt builder (Guard cond)
+
 let emit_assert builder check = emit_stmt builder (Assert check)
 let emit_asserts builder checks = List.iter (emit_assert builder) checks
 let emit_note builder item = emit_stmt builder (Note item)

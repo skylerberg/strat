@@ -14,10 +14,7 @@ val axioms_for_constant :
   Env.t ->
   Symbols.t ->
   eval_initializer:
-    (source:Env.source ->
-    substitution:Types.substitution ->
-    Mir.t ->
-    Vc.evaluated option) ->
+    (source:Env.source -> substitution:Types.substitution -> Mir.t -> Vc.evaluated option) ->
   path:Path.t ->
   substitution:Types.substitution ->
   try_inline:bool ->

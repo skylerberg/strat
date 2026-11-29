@@ -128,7 +128,9 @@ let eval_requirements ~location ~callee_path ~(entry_clauses : Contracts.clauses
     ~filter_capability =
   let env = req_ctx.runner.env in
   let req_ctx = { req_ctx with evaluating_requires = callee_path :: req_ctx.evaluating_requires } in
-  let callee_ctx = { callee_ctx with evaluating_requires = callee_path :: callee_ctx.evaluating_requires } in
+  let callee_ctx =
+    { callee_ctx with evaluating_requires = callee_path :: callee_ctx.evaluating_requires }
+  in
   let undecided_notes = ref [] in
   let eval_one (clauses : Contracts.clauses) sub ctx make_obligation (req : Mir.requirement) =
     match Conditions.decide env ~substitution:sub req.clause.holds_when with

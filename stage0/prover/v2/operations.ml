@@ -388,8 +388,8 @@ let eval_float_or_bit ~is_spec env symbols ~source ~origin (operation : Intrinsi
       declare_opaque symbols ty operation operands
   | _ -> eval_conversion ~is_spec env ~source ~origin operation types operands ~fallback
 
-let eval_primitive ?(is_spec = false) env symbols ~source ~origin (operation : Intrinsic.scalar) types
-    operands ~arguments ~fallback : Vc.evaluated =
+let eval_primitive ?(is_spec = false) env symbols ~source ~origin (operation : Intrinsic.scalar)
+    types operands ~arguments ~fallback : Vc.evaluated =
   let location = Env.locate env source origin in
   (match List.find_opt (function Types.Parameter _ | Projection _ -> true | _ -> false) types with
   | Some parameter ->

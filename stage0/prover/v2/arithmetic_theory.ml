@@ -218,7 +218,8 @@ let constant_term (env : Env.t) (symbols : Symbols.t) path substitution :
   in
   let is_evaluated =
     match find_constant_initializer env path with
-    | Some (_, code) -> Types.is_empty_substitution substitution && is_evaluated_constant env path code
+    | Some (_, code) ->
+        Types.is_empty_substitution substitution && is_evaluated_constant env path code
     | None -> false
   in
   let symbol : Logic.symbol =

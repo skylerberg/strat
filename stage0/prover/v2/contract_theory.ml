@@ -94,7 +94,8 @@ let needs_can_call (env : Env.t) (definition : Callee.definition) (contract : Co
   List.exists
     (fun (parameter : Mir.parameter) ->
       let ty = Encoding.substitute_type env entry_substitution parameter.type_ in
-      Encoding.find_bounds ty <> None || Validity_theory.make_valid_term env ty dummy <> Logic.Boolean true)
+      Encoding.find_bounds ty <> None
+      || Validity_theory.make_valid_term env ty dummy <> Logic.Boolean true)
     entry_clauses.parameters
 
 let axioms_for_contract (env : Env.t) ~declare ~eval_formula ~make_validity ~make_rank
@@ -246,7 +247,9 @@ let axioms_for_contract (env : Env.t) ~declare ~eval_formula ~make_validity ~mak
   in
   let definition_body =
     match (is_triggered, result_type, evaluated_ensures) with
-    | true, Some res_ty, [ (Logic.Boolean true, Logic.Operation (Equal, [ left; right ]), assumptions) ]
+    | ( true,
+        Some res_ty,
+        [ (Logic.Boolean true, Logic.Operation (Equal, [ left; right ]), assumptions) ] )
       when Encoding.find_bounds res_ty = None -> (
         let defined_by body =
           if Logic.mentions [ function_symbol ] body || not (Logic.has_quantifier body) then None
@@ -269,8 +272,7 @@ let axioms_for_contract (env : Env.t) ~declare ~eval_formula ~make_validity ~mak
              symbol = function_symbol;
              parameters = binder_sorts;
              result = result_sort;
-             body =
-               Logic.ite base_premise body (Logic.Apply (unspecified, argument_terms));
+             body = Logic.ite base_premise body (Logic.Apply (unspecified, argument_terms));
            });
       let assume_axioms =
         if not uses_can_call then []
@@ -288,9 +290,7 @@ let axioms_for_contract (env : Env.t) ~declare ~eval_formula ~make_validity ~mak
             match make_validity ty applied with
             | Logic.Boolean true -> []
             | valid_result ->
-                [
-                  Logic.forall ~trigger (binder_sorts, Logic.( ==> ) base_premise valid_result);
-                ])
+                [ Logic.forall ~trigger (binder_sorts, Logic.( ==> ) base_premise valid_result) ])
         | None -> []
       in
       let ensures_axioms =
@@ -315,8 +315,7 @@ let axioms_for_contract (env : Env.t) ~declare ~eval_formula ~make_validity ~mak
                     | _ -> false
                   in
                   if is_recursive_trigger then None
-                  else
-                    Some (Logic.forall ~trigger (binder_sorts, Logic.( ==> ) premise assume)))
+                  else Some (Logic.forall ~trigger (binder_sorts, Logic.( ==> ) premise assume)))
                 (if uses_can_call then assumptions else can_call_facts)
             in
             assume_axioms @ [ Logic.forall ~trigger (binder_sorts, Logic.( ==> ) premise term) ])

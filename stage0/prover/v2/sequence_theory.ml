@@ -33,7 +33,11 @@ let axioms_for_sequence (env : Env.t) ~make_validity ~include_ranges (element : 
       match Encoding.make_in_range element (at seq idx) with
       | Logic.Boolean true -> []
       | range ->
-          [ Logic.forall ~trigger:[ at seq idx ] ([ (seq_var, seq_sort); (idx_var, Logic.Int) ], range) ]
+          [
+            Logic.forall
+              ~trigger:[ at seq idx ]
+              ([ (seq_var, seq_sort); (idx_var, Logic.Int) ], range);
+          ]
   in
   let sliced = range seq start stop in
   let valid_slice =
@@ -46,8 +50,7 @@ let axioms_for_sequence (env : Env.t) ~make_validity ~include_ranges (element : 
   ]
   @ elem_valid_axioms
   @ [
-      Logic.forall
-        ~trigger:[ sliced ]
+      Logic.forall ~trigger:[ sliced ]
         ( [ (seq_var, seq_sort); (start_var, Logic.Int); (stop_var, Logic.Int) ],
           Logic.(valid_slice ==> equal (len sliced) (subtract stop start)) );
       Logic.forall
@@ -66,9 +69,7 @@ let axioms_for_sequence (env : Env.t) ~make_validity ~include_ranges (element : 
             (seq_var, seq_sort); (start_var, Logic.Int); (stop_var, Logic.Int); (idx_var, Logic.Int);
           ],
           Logic.(
-            valid_slice
-            &&& less_equal start idx
-            &&& less idx stop
+            valid_slice &&& less_equal start idx &&& less idx stop
             ==> equal (at seq idx) (at sliced (subtract idx start))) );
     ]
 

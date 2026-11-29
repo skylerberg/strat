@@ -2,7 +2,9 @@ let entries_of (values : Store.passed_arg list) =
   List.map (fun (a : Store.passed_arg) -> (a.position, a.term)) values
 
 let exits_of entries written =
-  List.map (fun (pos, entry) -> (pos, Option.value (List.assoc_opt pos written) ~default:entry)) entries
+  List.map
+    (fun (pos, entry) -> (pos, Option.value (List.assoc_opt pos written) ~default:entry))
+    entries
 
 let assert_type_invariant ?(deep = false) vc (runner : Spec.runner) (store : Store.t) ~location
     ~moment ty term =
@@ -10,8 +12,8 @@ let assert_type_invariant ?(deep = false) vc (runner : Spec.runner) (store : Sto
   else
     let eval_formula ~source ~substitution ~self ~locals ~result ~binders formula =
       let t, assumes, notes =
-        Spec.eval_formula runner ~in_axiom:false ~source ~substitution ~self ~locals ~result ~binders
-          formula
+        Spec.eval_formula runner ~in_axiom:false ~source ~substitution ~self ~locals ~result
+          ~binders formula
       in
       Vc.emit_notes vc notes;
       (t, assumes)
@@ -44,12 +46,14 @@ let havoc_mut vc (ctx : Places.context) (store : Store.t) (values : Store.passed
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let fresh_part ~is_elements ty old_part =
     let next = Logic.Symbol (Symbols.fresh symbols "mut" (Encoding.sort_of ty)) in
-    if is_elements then
-      (match (Sequences.model_of env ty old_part, Sequences.model_of env ty next) with
-      | Some (elem, old_model), Some (_, new_model) ->
-          Vc.emit_assume vc
-            (Logic.equal (Sequences.make_length elem new_model) (Sequences.make_length elem old_model))
-      | _ -> ());
+    (if is_elements then
+       match (Sequences.model_of env ty old_part, Sequences.model_of env ty next) with
+       | Some (elem, old_model), Some (_, new_model) ->
+           Vc.emit_assume vc
+             (Logic.equal
+                (Sequences.make_length elem new_model)
+                (Sequences.make_length elem old_model))
+       | _ -> ());
     next
   in
   let store, pendings, written =
@@ -74,7 +78,9 @@ let havoc_mut vc (ctx : Places.context) (store : Store.t) (values : Store.passed
             in
             let store, pending = Places.write_place_staged vc ctx store place next_term in
             Vc.emit_assume vc (Validity_theory.make_valid_term env arg.type_ next_term);
-            (Store.note_valid store arg.type_ next_term, pending :: pendings, (arg.position, next_term) :: written)
+            ( Store.note_valid store arg.type_ next_term,
+              pending :: pendings,
+              (arg.position, next_term) :: written )
         | _ -> (store, pendings, written))
       (store, [], []) values
   in
@@ -173,7 +179,8 @@ let eval_contract_requirements vc (runner : Spec.runner) ~location ~callee_path 
   in
   List.iter emit reqs;
   List.iter emit cond_uses;
-  Logic.conjunction (List.map (fun ({ evaluated; _ } : Spec.requirement_result) -> evaluated.term) reqs)
+  Logic.conjunction
+    (List.map (fun ({ evaluated; _ } : Spec.requirement_result) -> evaluated.term) reqs)
 
 let may_use_unconditionally (env : Env.t) capability (uses : Types.capability_set) =
   List.exists
@@ -198,7 +205,8 @@ let check_ruled_out_use vc (env : Env.t) location (callee : Callee.t) =
 
 let find_compiler_given_result (callee_trait : Callee.trait_method) operands =
   let method_ =
-    Well_known.find_method (Path.Method { owner = callee_trait.trait.trait; name = callee_trait.name })
+    Well_known.find_method
+      (Path.Method { owner = callee_trait.trait.trait; name = callee_trait.name })
   in
   match (method_, operands) with
   | ( Some
@@ -227,13 +235,14 @@ let eval_intrinsic_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~or
   | Scalar scalar ->
       let types =
         match List.filter_map (function Types.Type ty -> Some ty | _ -> None) type_arguments with
-        | [] -> (match arg_types with [] -> [ result_type ] | operand_types -> operand_types)
+        | [] -> ( match arg_types with [] -> [ result_type ] | operand_types -> operand_types)
         | types -> types
       in
       Operations.eval_primitive ~is_spec env symbols ~source ~origin scalar types arg_terms
         ~arguments:arg_origins ~fallback:(fun () ->
           Logic.Symbol
-            (Symbols.fresh symbols (if is_spec then "spec_op" else "result")
+            (Symbols.fresh symbols
+               (if is_spec then "spec_op" else "result")
                (Encoding.sort_of result_type)))
   | Buffer buffer ->
       Sequences.eval_buffer_intrinsic env symbols ~source ~origin buffer type_arguments result_type
@@ -243,8 +252,11 @@ let eval_intrinsic_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~or
   | Lend Storage_at -> (
       match (arg_types, arg_terms) with
       | [ storage_ty; _ ], [ storage; index ] ->
-          Sequences.read_storage_element env ~source ~origin ~is_ghost:is_spec storage_ty storage index
-      | _ -> Env.raise_unsupported location (Intrinsic_at_parameter { operation; parameter = result_type }))
+          Sequences.read_storage_element env ~source ~origin ~is_ghost:is_spec storage_ty storage
+            index
+      | _ ->
+          Env.raise_unsupported location
+            (Intrinsic_at_parameter { operation; parameter = result_type }))
 
 let spend_contract_call vc (ctx : Places.context) store callee values ~origin ~definition ~contract
     ~entries ~exits ~changed ~result ~result_type ~final ~is_recursive =
@@ -263,7 +275,18 @@ let spend_contract_call vc (ctx : Places.context) store callee values ~origin ~d
       in
       Charges.spend_call vc tracker store callee values
         (Contract_call
-           { source = ctx.source; origin; definition; contract; changed; result; result_type; final; is_recursive; eval_clause })
+           {
+             source = ctx.source;
+             origin;
+             definition;
+             contract;
+             changed;
+             result;
+             result_type;
+             final;
+             is_recursive;
+             eval_clause;
+           })
   | _ -> store
 
 let register_trait_laws vc (definition : Callee.definition) =
@@ -279,12 +302,16 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
   let env = runner.env and symbols = runner.symbols in
   let is_spec = Option.is_some ctx.spec in
   let spec_binders, evaluating_requires, limiting =
-    match ctx.spec with Some s -> (s.binders, s.evaluating_requires, s.limiting) | None -> ([], [], [])
+    match ctx.spec with
+    | Some s -> (s.binders, s.evaluating_requires, s.limiting)
+    | None -> ([], [], [])
   in
   let location = Env.locate env ctx.source origin in
   let may_abort = Callee.may_abort env definition in
   let is_unspecified_ghost = may_abort && ctx.is_ghost in
-  let is_logic = contract.is_logic_function && Env.remove_panic callee.uses = Types.no_capabilities in
+  let is_logic =
+    contract.is_logic_function && Env.remove_panic callee.uses = Types.no_capabilities
+  in
   let sequence_at_element =
     match definition.trait_method with
     | Some { trait; name = "at"; self_type; _ } when Well_known.is Index trait.trait ->
@@ -305,7 +332,10 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
     if is_spec && is_logic then
       List.map
         (fun (p : Mir.parameter) ->
-          Encoding.sort_of (Encoding.substitute_type env (definition.substitution_of contract.callee_clauses) p.type_))
+          Encoding.sort_of
+            (Encoding.substitute_type env
+               (definition.substitution_of contract.callee_clauses)
+               p.type_))
         contract.callee_clauses.parameters
     else List.map (fun (a : Store.passed_arg) -> Encoding.sort_of a.type_) values
   in
@@ -323,36 +353,43 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
           match sequence_at_element with
           | Some elem ->
               let sym = Encoding.make_sequence_at_symbol elem in
-              Symbols.declare symbols (Logic.Function (sym, arg_sorts, Encoding.sort_of result_type));
+              Symbols.declare symbols
+                (Logic.Function (sym, arg_sorts, Encoding.sort_of result_type));
               (sym, false)
           | None ->
               let full_sym =
-                Logic.Symbol.Function { callee = definition.path; type_arguments = definition.type_arguments }
+                Logic.Symbol.Function
+                  { callee = definition.path; type_arguments = definition.type_arguments }
               in
               let is_limited = is_spec && List.mem full_sym limiting in
               let sym =
                 if is_limited then
-                  Logic.Symbol.Limited { callee = definition.path; type_arguments = definition.type_arguments }
+                  Logic.Symbol.Limited
+                    { callee = definition.path; type_arguments = definition.type_arguments }
                 else full_sym
               in
-              Symbols.declare symbols (Logic.Function (sym, arg_sorts, Encoding.sort_of result_type));
+              Symbols.declare symbols
+                (Logic.Function (sym, arg_sorts, Encoding.sort_of result_type));
               (sym, is_limited)
         in
         let can_call_symbol =
-          Logic.Symbol.Can_call { callee = definition.path; type_arguments = definition.type_arguments }
+          Logic.Symbol.Can_call
+            { callee = definition.path; type_arguments = definition.type_arguments }
         in
         if uses_can_call && Option.is_none sequence_at_element then
           Symbols.declare symbols (Logic.Function (can_call_symbol, arg_sorts, Logic.Bool));
         Some (fn_symbol, can_call_symbol, is_limited, Logic.Apply (fn_symbol, arg_terms))
     in
     match logic_symbol with
-    | Some (fn_symbol, _, _, applied) when is_spec && may_abort && Option.is_none sequence_at_element ->
+    | Some (fn_symbol, _, _, applied)
+      when is_spec && may_abort && Option.is_none sequence_at_element ->
         Vc.emit_note vc (Withheld (fn_symbol, definition.path));
         (store, applied)
     | Some (_, _, true, applied) when is_spec ->
         Vc.emit_assume vc (Encoding.make_in_range result_type applied);
         (store, applied)
-    | Some (_, _, _, applied) when is_spec && List.exists (Path.equal definition.path) evaluating_requires ->
+    | Some (_, _, _, applied)
+      when is_spec && List.exists (Path.equal definition.path) evaluating_requires ->
         Vc.emit_assume vc (Encoding.make_in_range result_type applied);
         (store, applied)
     | _ ->
@@ -369,7 +406,9 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         in
         let after_store, pending_havoc, written =
           if is_spec then (store, Places.empty_pending_write, [])
-          else havoc_mut vc ctx store values ~list_modified:(Contracts.list_modified_parts env definition.path)
+          else
+            havoc_mut vc ctx store values
+              ~list_modified:(Contracts.list_modified_parts env definition.path)
         in
         let exits = exits_of entries written in
         let may_axiomatize =
@@ -381,7 +420,9 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
               if is_unspecified_ghost && Option.is_none sequence_at_element then
                 Vc.emit_note vc (Withheld (fn_symbol, definition.path))
               else if may_axiomatize && Option.is_none sequence_at_element then (
-                Vc.emit_note vc (Register_contract { definition; contract; function_symbol = fn_symbol; can_call_symbol });
+                Vc.emit_note vc
+                  (Register_contract
+                     { definition; contract; function_symbol = fn_symbol; can_call_symbol });
                 if uses_can_call then Vc.emit_assume vc (Logic.Apply (can_call_symbol, arg_terms)));
               applied
           | None -> Logic.Symbol (Symbols.fresh symbols "result" (Encoding.sort_of result_type))
@@ -405,8 +446,8 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         in
         let defining_term =
           if (not is_unspecified_ghost) && ((not is_spec) || not is_axiomatized) then
-            assume_contract_ensures vc runner definition contract ~is_spec ~spec_binders ~entries ~exits
-              ~result:(Some result_term) ?logic_applied ~required ()
+            assume_contract_ensures vc runner definition contract ~is_spec ~spec_binders ~entries
+              ~exits ~result:(Some result_term) ?logic_applied ~required ()
           else None
         in
         let returned =
@@ -421,7 +462,8 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         (after_store, returned)
 
 let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) (store : Store.t)
-    ~origin ~result_type ~declared_result_type (callee : Callee.t) (values : Store.passed_arg list) =
+    ~origin ~result_type ~declared_result_type (callee : Callee.t) (values : Store.passed_arg list)
+    =
   let runner = ctx.runner in
   let env = runner.env and symbols = runner.symbols in
   let is_spec = Option.is_some ctx.spec in
@@ -431,7 +473,8 @@ let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) 
     match callee.target with
     | Intrinsic _ -> store
     | Definition _ | Function_value ->
-        if is_spec || ctx.is_ghost then store else check_argument_invariants vc runner store ~location values
+        if is_spec || ctx.is_ghost then store
+        else check_argument_invariants vc runner store ~location values
   in
   let apply_definition (definition : Callee.definition) =
     register_trait_laws vc definition;
@@ -442,18 +485,23 @@ let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) 
     | None ->
         let store, pending, _ =
           if is_spec then (store, Places.empty_pending_write, [])
-          else havoc_mut vc ctx store values ~list_modified:(Contracts.list_modified_parts env definition.path)
+          else
+            havoc_mut vc ctx store values
+              ~list_modified:(Contracts.list_modified_parts env definition.path)
         in
         let store = Places.finalize_write vc store pending in
         let result =
           Logic.Symbol
-            (Symbols.fresh symbols (if is_spec then "spec_call" else "result") (Encoding.sort_of result_type))
+            (Symbols.fresh symbols
+               (if is_spec then "spec_call" else "result")
+               (Encoding.sort_of result_type))
         in
         if not (is_spec && Callee.may_abort env definition) then
           Vc.emit_assume vc (Validity_theory.make_valid_term env result_type result);
         let store =
           match ctx.charges with
-          | Some tracker when not ctx.is_ghost -> Charges.spend_call vc tracker store callee values Without_contract
+          | Some tracker when not ctx.is_ghost ->
+              Charges.spend_call vc tracker store callee values Without_contract
           | _ -> store
         in
         (store, result)
@@ -461,7 +509,10 @@ let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) 
   match callee.target with
   | Definition ({ trait_method = Some trait_method; _ } as definition) -> (
       register_trait_laws vc definition;
-      match find_compiler_given_result trait_method (List.map (fun (a : Store.passed_arg) -> a.term) values) with
+      match
+        find_compiler_given_result trait_method
+          (List.map (fun (a : Store.passed_arg) -> a.term) values)
+      with
       | Some term -> (store, term)
       | None -> apply_definition definition)
   | Definition definition -> apply_definition definition
@@ -469,8 +520,10 @@ let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) 
   | Intrinsic { operation; type_arguments } ->
       let ev =
         eval_intrinsic_call env symbols ~source:ctx.source ~is_spec ~origin ~result_type operation
-          ~type_arguments ~arg_types:(List.map (fun (a : Store.passed_arg) -> a.type_) values)
-          ~arg_origins ~arg_terms:(List.map (fun (a : Store.passed_arg) -> a.term) values)
+          ~type_arguments
+          ~arg_types:(List.map (fun (a : Store.passed_arg) -> a.type_) values)
+          ~arg_origins
+          ~arg_terms:(List.map (fun (a : Store.passed_arg) -> a.term) values)
       in
       Vc.emit_evaluated vc ev;
       let store =
@@ -503,7 +556,14 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
                 part_type;
                 target =
                   Storage_element
-                    { storage_place; storage_type = storage.type_; element_type = part_type; index = index.term; origin; location };
+                    {
+                      storage_place;
+                      storage_type = storage.type_;
+                      element_type = part_type;
+                      index = index.term;
+                      origin;
+                      location;
+                    };
               }
         | _ -> store
       in
@@ -516,13 +576,17 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
           let entries = entries_of values in
           let required =
             eval_contract_requirements vc runner ~location ~callee_path:definition.path
-              ~evaluating_requires:[] ~spec_binders:[] ~filter_capability:(fun _ -> false)
+              ~evaluating_requires:[] ~spec_binders:[]
+              ~filter_capability:(fun _ -> false)
               definition contract entries
           in
           let store, pending_lend, written =
-            havoc_mut vc ctx store values ~list_modified:(Contracts.list_modified_parts env definition.path)
+            havoc_mut vc ctx store values
+              ~list_modified:(Contracts.list_modified_parts env definition.path)
           in
-          let lent_term = Logic.Symbol (Symbols.fresh symbols "lent" (Encoding.sort_of part_type)) in
+          let lent_term =
+            Logic.Symbol (Symbols.fresh symbols "lent" (Encoding.sort_of part_type))
+          in
           Vc.emit_assume vc (Validity_theory.make_valid_term env part_type lent_term);
           ignore
             (assume_contract_ensures vc runner definition contract ~is_spec:false ~spec_binders:[]
@@ -536,7 +600,18 @@ let apply_lend vc (ctx : Places.context) ?(is_recursive = false) (store : Store.
                 part_type;
                 target =
                   Contract_call
-                    { origin; location; callee; definition; contract; passed_args = values; lent_term; part_type; declared_part_type; is_recursive };
+                    {
+                      origin;
+                      location;
+                      callee;
+                      definition;
+                      contract;
+                      passed_args = values;
+                      lent_term;
+                      part_type;
+                      declared_part_type;
+                      is_recursive;
+                    };
               }
           in
           (Store.note_valid store part_type lent_term, lent_term)
@@ -564,8 +639,8 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
               current index
           in
           let write_ev =
-            Sequences.write_element env symbols ~source:ctx.source ~origin storage_type current index
-              final_val
+            Sequences.write_element env symbols ~source:ctx.source ~origin storage_type current
+              index final_val
           in
           Vc.emit_assumes vc write_ev.frame_assumptions;
           Vc.emit_assumes vc write_ev.commit_assumptions;
@@ -574,15 +649,26 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
                ~after:write_ev.term ~replaced:read_before.term ~written:final_val);
           Places.write_place vc ctx store storage_place write_ev.term
       | Contract_call
-          { origin; location; callee; definition; contract; passed_args; lent_term; part_type; declared_part_type; is_recursive }
-        ->
+          {
+            origin;
+            location;
+            callee;
+            definition;
+            contract;
+            passed_args;
+            lent_term;
+            part_type;
+            declared_part_type;
+            is_recursive;
+          } ->
           ignore
             (assert_type_invariant ~deep:true vc runner store ~location ~moment:When_lend_ends
                part_type final_val);
           let entries = entries_of passed_args in
           let lender = List.filter (fun (a : Store.passed_arg) -> a.position = 0) passed_args in
           let store, pending_end, lender_written =
-            havoc_mut vc ctx store lender ~list_modified:(Contracts.list_modified_parts env definition.path)
+            havoc_mut vc ctx store lender
+              ~list_modified:(Contracts.list_modified_parts env definition.path)
           in
           let exits = exits_of entries lender_written in
           ignore
@@ -590,8 +676,8 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
                ~entries ~exits ~result:(Some lent_term) ~final_result:final_val
                ~required:(Logic.Boolean true) ~predicate:Spec.holds_at_lend_end ());
           let store = Places.finalize_write vc store pending_end in
-          spend_contract_call vc ctx store callee passed_args ~origin ~definition ~contract
-            ~entries ~exits ~changed:exits ~result:lent_term ~result_type:declared_part_type
+          spend_contract_call vc ctx store callee passed_args ~origin ~definition ~contract ~entries
+            ~exits ~changed:exits ~result:lent_term ~result_type:declared_part_type
             ~final:(Some final_val) ~is_recursive)
 
 let finish_lends vc (ctx : Places.context) (store : Store.t) (lends : Store.active_lend list) =

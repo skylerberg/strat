@@ -3,21 +3,14 @@ val find_float_format : Types.ty -> (int * int) option
 val make_constructor_symbol : Types.ty -> string option -> Logic.symbol
 val make_sequence_type : Types.ty -> Types.ty
 val find_type_interface : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
-
-val find_visible_type :
-  Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
-
-val find_constructors :
-  Env.t -> Types.ty -> (string option * (string * Types.ty) list) list option
-
+val find_visible_type : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
+val find_constructors : Env.t -> Types.ty -> (string option * (string * Types.ty) list) list option
 val find_declared_fields : Env.t -> Types.ty -> ((string option * string) * Types.ty) list option
 
 val find_storage_wrapper :
   ?visible_only:bool -> Env.t -> Types.ty -> (string * Types.ty * Types.ty) option
 
-val find_field_type :
-  Env.t -> Types.ty -> string option -> string -> Types.ty option
-
+val find_field_type : Env.t -> Types.ty -> string option -> string -> Types.ty option
 val sort_of : Types.ty -> Logic.sort
 
 val list_constructors :
@@ -31,22 +24,13 @@ val make_in_values :
 
 val count_values : Types.ty -> low:Logic.term -> high:Logic.term -> inclusive:bool -> Logic.term
 val offset_value : Types.ty -> low:Logic.term -> Logic.term -> Logic.term
-
 val substitute_declared_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
 val substitute_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
 val find_impl : Env.t -> Types.trait_reference -> Types.ty -> (Path.t * Types.substitution) option
-
-val select_field :
-  Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term
+val select_field : Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term
 
 val replace_field :
-  Env.t ->
-  Types.ty ->
-  string option ->
-  string ->
-  Logic.term ->
-  Logic.term ->
-  Logic.term
+  Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term -> Logic.term
 
 val replace_part :
   Env.t ->

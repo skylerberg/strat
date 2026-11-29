@@ -50,10 +50,14 @@ type pending_write = {
 }
 
 let no_exits =
-  { on_return = (fun _ _ _ _ _ -> ()); on_yield = (fun _ _ _ _ _ _ -> ()); on_continue = (fun _ _ _ -> ()) }
+  {
+    on_return = (fun _ _ _ _ _ -> ());
+    on_yield = (fun _ _ _ _ _ _ -> ());
+    on_continue = (fun _ _ _ -> ());
+  }
 
-let make_context ?lambda_costs ?(is_ghost = false) ?spec ?(lambdas = [||])
-    ?charges ?termination ?(exits = no_exits) runner ~source ~substitution ~infos =
+let make_context ?lambda_costs ?(is_ghost = false) ?spec ?(lambdas = [||]) ?charges ?termination
+    ?(exits = no_exits) runner ~source ~substitution ~infos =
   {
     runner;
     lambda_costs = Option.value lambda_costs ~default:(Charges.create_lambda_costs ());
@@ -133,8 +137,7 @@ let note_element_access vc (ctx : context) (store : Store.t) ~node ~origin
   store
 
 let should_track_accesses (ctx : context) =
-  (not ctx.is_ghost)
-  && Option.is_none ctx.spec
+  (not ctx.is_ghost) && Option.is_none ctx.spec
   && Env.is_home ctx.runner.env ctx.source
   && ctx.runner.env.lookups.list_must_be_disjoint ctx.source.key <> []
 
@@ -157,7 +160,8 @@ let rec read_root vc (ctx : context) (store : Store.t) = function
             | Temporary -> Printf.sprintf "temporary#%d" local
             | Lent _ -> Printf.sprintf "lent#%d" local
           in
-          Env.raise_bug "`%s` reads an unbound local `%s`" (Resolve.Names.show_key ctx.source.key)
+          Env.raise_bug "`%s` reads an unbound local `%s`"
+            (Resolve.Names.show_key ctx.source.key)
             kind)
   | Constant { path; substitution = const_sub } ->
       let combined = Types.substitute_substitution ctx.substitution const_sub in
@@ -182,7 +186,8 @@ and walk_resolved vc (ctx : context) (store : Store.t) ~record_accesses ~guard ~
     List.fold_left
       (fun (prefix, store, current) (projection : Mir.projection) ->
         let base_type =
-          Encoding.compute_place_type env ctx.substitution ctx.infos { place with projections = prefix }
+          Encoding.compute_place_type env ctx.substitution ctx.infos
+            { place with projections = prefix }
         in
         let next_prefix = prefix @ [ projection ] in
         match projection with
@@ -193,12 +198,12 @@ and walk_resolved vc (ctx : context) (store : Store.t) ~record_accesses ~guard ~
               match projection with Variant_field { variant; _ } -> Some variant | _ -> None
             in
             let selected = Encoding.select_field env base_type variant field current in
-            if emit_checks then (
-              let field_type =
-                Encoding.compute_place_type env ctx.substitution ctx.infos
-                  { place with projections = next_prefix }
-              in
-              Vc.emit_assume vc (Encoding.make_in_range field_type selected));
+            (if emit_checks then
+               let field_type =
+                 Encoding.compute_place_type env ctx.substitution ctx.infos
+                   { place with projections = next_prefix }
+               in
+               Vc.emit_assume vc (Encoding.make_in_range field_type selected));
             (next_prefix, store, selected)
         | Element { node; index; origin; _ } ->
             let idx_term = read_operand vc ctx store index in
@@ -236,7 +241,8 @@ and walk_resolved vc (ctx : context) (store : Store.t) ~record_accesses ~guard ~
 and read_place_inner vc (ctx : context) (store : Store.t) ~record_accesses (place : Mir.place) =
   let track = record_accesses && should_track_accesses ctx in
   if Option.is_some ctx.spec then
-    walk_resolved vc ctx store ~record_accesses:false ~guard:(Logic.Boolean true) ~emit_checks:true place
+    walk_resolved vc ctx store ~record_accesses:false ~guard:(Logic.Boolean true) ~emit_checks:true
+      place
   else
     match List.rev (resolve_aliases ctx store place) with
     | [] -> Env.raise_bug "a place with no alias resolution"
@@ -318,7 +324,8 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
         | [] -> ([], [], value, [])
         | (projection : Mir.projection) :: rest -> (
             let base_type =
-              Encoding.compute_place_type env ctx.substitution ctx.infos { place with projections = prefix }
+              Encoding.compute_place_type env ctx.substitution ctx.infos
+                { place with projections = prefix }
             in
             let next_prefix = prefix @ [ projection ] in
             match projection with
@@ -327,9 +334,14 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
                   match projection with Variant_field { variant; _ } -> Some variant | _ -> None
                 in
                 let inv, commit, after, accesses =
-                  rebuild next_prefix (Encoding.select_field env base_type variant field current) rest
+                  rebuild next_prefix
+                    (Encoding.select_field env base_type variant field current)
+                    rest
                 in
-                (inv, commit, Encoding.replace_field env base_type variant field current after, accesses)
+                ( inv,
+                  commit,
+                  Encoding.replace_field env base_type variant field current after,
+                  accesses )
             | Element { node; index; origin; _ } ->
                 let idx_term = read_operand vc ctx store index in
                 let read_ev =
@@ -347,14 +359,18 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
                     in
                     if Store.is_known_valid store elem_ty after then []
                     else
-                      let goal, assumes = expand_validity vc ctx.runner ~includes_ranges:false ~deep:true elem_ty after in
+                      let goal, assumes =
+                        expand_validity vc ctx.runner ~includes_ranges:false ~deep:true elem_ty
+                          after
+                      in
                       match goal with
                       | Logic.Boolean true -> []
                       | _ ->
                           Vc.assume_all assumes
                           @ [
                               Vc.Assert
-                                (Vc.make_check (Env.locate env ctx.source origin)
+                                (Vc.make_check
+                                   (Env.locate env ctx.source origin)
                                    (Invariant_may_fail { type_ = elem_ty; moment = Element_changed })
                                    goal);
                             ]
@@ -392,7 +408,8 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
                 ( inv,
                   commit,
                   write_ev.term,
-                  (node, origin, Store.Slice { start = start_term; stop = resolved_stop }) :: accesses ))
+                  (node, origin, Store.Slice { start = start_term; stop = resolved_stop })
+                  :: accesses ))
       in
       let _, current = read_root vc ctx store place.root in
       let inv_vc, commit_vc, updated, accesses = rebuild [] current projections in
@@ -402,7 +419,9 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
           store accesses
       in
       let store = Store.bind (Store.mark_changed store local) key root_ty updated in
-      let valid_roots = match projections with Element _ :: _ -> [ (root_ty, updated) ] | _ -> [] in
+      let valid_roots =
+        match projections with Element _ :: _ -> [ (root_ty, updated) ] | _ -> []
+      in
       (store, { inv_vc; commit_vc; valid_roots })
 
 let write_place_staged vc (ctx : context) (store : Store.t) (place : Mir.place) (value : Logic.term)
@@ -446,7 +465,8 @@ let write_yielded vc (runner : Spec.runner) ~source ~substitution ~infos (store 
     | Mir.Built { variant; fields; type_ } ->
         let ty = Encoding.substitute_type runner.env substitution type_ in
         List.fold_left
-          (fun s (name, sub) -> write s (Encoding.select_field runner.env ty variant name value) sub)
+          (fun s (name, sub) ->
+            write s (Encoding.select_field runner.env ty variant name value) sub)
           acc fields
   in
   write store final_val yielded
@@ -497,7 +517,8 @@ let collect_modified_parts (ctx : context) (store : Store.t) (blocks : Mir.block
     List.iter
       (fun (_, (resolved : Mir.place)) ->
         match resolved.root with
-        | Local root -> add_part (Locals.make_key ctx.infos root) (combine_fields resolved.projections fields)
+        | Local root ->
+            add_part (Locals.make_key ctx.infos root) (combine_fields resolved.projections fields)
         | Constant _ | Literal _ -> ())
       (resolve_aliases ctx store { root = Local local; projections = [] })
   in
@@ -518,7 +539,10 @@ let collect_modified_parts (ctx : context) (store : Store.t) (blocks : Mir.block
           match arg.value with
           | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> (
               match list_modified pos with
-              | Some ms -> List.iter (fun (p : Types.modified) -> add_place_with_suffix place p.field_path) ms
+              | Some ms ->
+                  List.iter
+                    (fun (p : Types.modified) -> add_place_with_suffix place p.field_path)
+                    ms
               | None -> add_place place)
           | Immediate _ -> ())
       call.arguments
@@ -557,7 +581,8 @@ let collect_modified_parts (ctx : context) (store : Store.t) (blocks : Mir.block
 
 let describe_key : Locals.local -> Catalog.Prover.value = function
   | Core_local Self -> Self_value
-  | Core_local local -> (match Mir.find_local_name local with Some name -> Named name | None -> Temporary)
+  | Core_local local -> (
+      match Mir.find_local_name local with Some name -> Named name | None -> Temporary)
   | Mir_local _ -> Temporary
 
 let build_changed_parts (ctx : context) (store : Store.t) parts =
@@ -567,7 +592,9 @@ let build_changed_parts (ctx : context) (store : Store.t) parts =
       let info_opt =
         Array.find_map
           (fun (info : Mir.local_info) ->
-            match (key, info.kind) with Locals.Core_local l, Source { local; _ } when l = local -> Some info | _ -> None)
+            match (key, info.kind) with
+            | Locals.Core_local l, Source { local; _ } when l = local -> Some info
+            | _ -> None)
           ctx.infos
       in
       let declared_opt =
@@ -578,7 +605,12 @@ let build_changed_parts (ctx : context) (store : Store.t) parts =
       in
       Option.map
         (fun declared_root_type ->
-          { Loop_costs.root_key = key; declared_root_type; root_description = describe_key key; fields })
+          {
+            Loop_costs.root_key = key;
+            declared_root_type;
+            root_description = describe_key key;
+            fields;
+          })
         declared_opt)
     parts
 
@@ -603,7 +635,9 @@ let assume_preserved_invariants vc (ctx : context) (head_store : Store.t) preser
     (fun (key, ty, _, valid_on_entry) ->
       Option.iter
         (fun term ->
-          let goal, assumes = expand_validity vc ctx.runner ~includes_ranges:false ~deep:true ty term in
+          let goal, assumes =
+            expand_validity vc ctx.runner ~includes_ranges:false ~deep:true ty term
+          in
           if goal <> Logic.Boolean true then (
             Vc.emit_assumes vc assumes;
             Vc.emit_assume vc (Logic.( ==> ) valid_on_entry goal)))
@@ -615,7 +649,9 @@ let assert_preserved_invariants vc (ctx : context) location (next_store : Store.
     (fun (key, ty, description, valid_on_entry) ->
       match Locals.find_opt key next_store.locals with
       | Some term when not (Store.is_known_valid next_store ty term) ->
-          let goal, assumes = expand_validity vc ctx.runner ~includes_ranges:false ~deep:true ty term in
+          let goal, assumes =
+            expand_validity vc ctx.runner ~includes_ranges:false ~deep:true ty term
+          in
           if goal <> Logic.Boolean true then (
             Vc.emit_assumes vc assumes;
             Vc.emit_assert vc

@@ -19,7 +19,9 @@ let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
 
 let rec sanitize_definition_triggers symbols (term : Logic.term) : Logic.term =
   let has_defined =
-    Logic.exists_subterm (function Logic.Apply (sym, _) -> Symbols.is_defined symbols sym | _ -> false)
+    Logic.exists_subterm (function
+      | Logic.Apply (sym, _) -> Symbols.is_defined symbols sym
+      | _ -> false)
   in
   let rewrite_trigger body trigger =
     if not (has_defined trigger) then Some trigger
@@ -39,8 +41,10 @@ let rec sanitize_definition_triggers symbols (term : Logic.term) : Logic.term =
       in
       Logic.Forall (vars, triggers, body)
   | Logic.Exists (vars, body) -> Logic.Exists (vars, sanitize_definition_triggers symbols body)
-  | Logic.Operation (op, args) -> Logic.Operation (op, List.map (sanitize_definition_triggers symbols) args)
-  | Logic.Apply (sym, args) -> Logic.Apply (sym, List.map (sanitize_definition_triggers symbols) args)
+  | Logic.Operation (op, args) ->
+      Logic.Operation (op, List.map (sanitize_definition_triggers symbols) args)
+  | Logic.Apply (sym, args) ->
+      Logic.Apply (sym, List.map (sanitize_definition_triggers symbols) args)
   | Logic.Is (sym, arg) -> Logic.Is (sym, sanitize_definition_triggers symbols arg)
   | (Logic.Integer _ | Boolean _ | Bits _ | Symbol _) as atom -> atom
 
@@ -120,14 +124,14 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
         let goal = Logic.( ==> ) condition effective_check_goal in
         if
           (not check.is_proven_by_evaluation)
-          && (not has_evaluated_assertion)
-          && is_trivially_valid goal
+          && (not has_evaluated_assertion) && is_trivially_valid goal
         then None
         else
           let raw_query : Logic.query =
             {
               declarations = Symbols.list_declarations runner.symbols;
-              facts = List.map (sanitize_definition_triggers runner.symbols) (closed_axioms @ local_facts);
+              facts =
+                List.map (sanitize_definition_triggers runner.symbols) (closed_axioms @ local_facts);
               goal = sanitize_definition_triggers runner.symbols goal;
             }
           in

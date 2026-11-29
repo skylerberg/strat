@@ -116,7 +116,9 @@ val expand_validity :
   Logic.term * Logic.term list
 
 val extract_field_prefix : Mir.projection list -> string list
-val collect_modified_parts : context -> Store.t -> Mir.block list -> (Locals.local * string list) list
+
+val collect_modified_parts :
+  context -> Store.t -> Mir.block list -> (Locals.local * string list) list
 
 val build_changed_parts :
   context -> Store.t -> (Locals.local * string list) list -> Loop_costs.changed_part list
