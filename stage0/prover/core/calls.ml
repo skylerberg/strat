@@ -48,7 +48,7 @@ let havoc_mut (frame : State.frame) (values : State.passed list) ~list_modified 
                   (Some passed.term) parts)
           in
           let term = match changed with Some term -> term | None -> arrive passed.type_ in
-          let after, end_write = place.write frame ~is_valid:(not passed.is_step_self) term in
+          let after, end_write = place.write frame term in
           {
             after;
             written = (passed.position, term) :: havoc.written;
@@ -210,10 +210,7 @@ let assume_changed_validity (after : State.frame) (values : State.passed list) ~
       if passed.mode = Language.Mode.Mut then
         match List.assoc_opt passed.position changed with
         | Some term ->
-            let valid =
-              Validity.make_validity after ~assuming:true
-                ~includes_invariants:(not passed.is_step_self) passed.type_ term
-            in
+            let valid = Validity.make_validity after ~assuming:true passed.type_ term in
             Facts.assume after
               (match left_valid with Some left -> Logic.( ==> ) left valid | None -> valid)
         | None -> ())
@@ -614,7 +611,6 @@ let apply_lend (frame : State.frame) (site : Invocation.site) (callee : Callee.t
       List.iter
         (fun (passed : State.passed) ->
           Validity.check_valid frame location passed.type_ passed.term ~deep:true
-            ~includes_invariants:(not passed.is_step_self)
             ~moment:(When_passed { at = location; callee = None }))
         values);
   let recursive_callee = Termination.find_recursive_callee frame location callee.group_member in
