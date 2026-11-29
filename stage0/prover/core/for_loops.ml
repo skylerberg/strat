@@ -370,8 +370,7 @@ let lower_for ~lower_statements ~lower_block vc (ctx : Places.context) (store : 
                 match resolved.root with
                 | Local local ->
                     Some
-                      ( Locals.make_key ctx.infos local,
-                        Frame_analysis.extract_field_prefix resolved.projections )
+                      (Locals.make_key ctx.infos local, Mir.list_leading_fields resolved.projections)
                 | Constant _ | Literal _ -> None)
               (Places.resolve_aliases ctx store cursor)
         | Range _ -> []

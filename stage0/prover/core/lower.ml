@@ -270,8 +270,8 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
           types = Locals.add key ty store.types;
         }
   | Basic (Assign { target; value = Lambda { body = body_index; captures; is_argument } }) ->
-      Lambda_values.lower_assign ~lower_statements vc ctx store ~target ~body_index ~captures
-        ~is_argument ~origin:statement.origin
+      Lambdas.lower_assign ~lower_statements vc ctx store ~target ~body_index ~captures ~is_argument
+        ~origin:statement.origin
   | Basic (Assign { target; value = Function_value { path; instantiation; is_argument } as rvalue })
     ->
       Callbacks.lower_function_value_assign vc ctx store ~target ~path ~instantiation ~is_argument

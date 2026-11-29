@@ -181,9 +181,115 @@ let havoc_mut_inputs vc env symbols ~list_modified fresh_inputs =
       | Read | Own -> (mode, ty, entry, None))
     fresh_inputs
 
-let check_subtyping_frame vc env symbols ~prefix ~inputs ~output ~list_modified ~has_ensures
-    ~assume_expected_requires ~check_actual_requires ~assume_actual_ensures ~check_expected_ensures
-    =
+type contract_spec = {
+  has_ensures : bool;
+  assume_requires : Vc.builder -> (Types.ty * Logic.term * Logic.term option) list -> unit;
+  assert_requires : Vc.builder -> (Types.ty * Logic.term * Logic.term option) list -> unit;
+  assume_ensures :
+    Vc.builder -> (Types.ty * Logic.term * Logic.term option) list -> Logic.term -> unit;
+  assert_ensures :
+    Vc.builder -> (Types.ty * Logic.term * Logic.term option) list -> Logic.term -> unit;
+}
+
+let empty_spec =
+  {
+    has_ensures = false;
+    assume_requires = (fun _ _ -> ());
+    assert_requires = (fun _ _ -> ());
+    assume_ensures = (fun _ _ _ -> ());
+    assert_ensures = (fun _ _ _ -> ());
+  }
+
+let spec_of_callback runner ~source ~substitution ~store ~inherited (cb : Mir.callback)
+    ~make_req_check ~make_ens_check =
+  let cb_source, entry_base = make_callback_base runner ~source ~substitution store inherited in
+  let bind_exit params res_term =
+    let _, base =
+      make_callback_base runner ~source ~substitution ~result:res_term store inherited
+    in
+    bind_callback_inputs base cb.inputs params ~use_exit:true
+  in
+  {
+    has_ensures = cb.ensures <> [];
+    assume_requires =
+      (fun vc params ->
+        assume_formulas vc
+          (bind_callback_inputs entry_base cb.inputs params ~use_exit:false)
+          cb.requires);
+    assert_requires =
+      (fun vc params ->
+        assert_formulas vc
+          (bind_callback_inputs entry_base cb.inputs params ~use_exit:false)
+          ~make_check:(make_req_check cb_source) cb.requires);
+    assume_ensures = (fun vc params res -> assume_formulas vc (bind_exit params res) cb.ensures);
+    assert_ensures =
+      (fun vc params res ->
+        assert_formulas vc (bind_exit params res) ~make_check:(make_ens_check cb_source) cb.ensures);
+  }
+
+let spec_of_expected runner ~location ~unpromised ((clauses, _, _, (cb : Mir.callback)) as exp) =
+  {
+    has_ensures = cb.ensures <> [];
+    assume_requires =
+      (fun vc params ->
+        assume_formulas vc (bind_expected runner exp params ~use_exit:false) cb.requires);
+    assert_requires = (fun _ _ -> ());
+    assume_ensures = (fun _ _ _ -> ());
+    assert_ensures =
+      (fun vc params res ->
+        assert_formulas vc (bind_expected runner ~result:res exp params ~use_exit:true) cb.ensures
+          ~make_check:(fun ens term ->
+            Vc.make_check ~cited:(clauses.callee.key, ens.origin) location
+              (Callback_promise { promise = Env.quote clauses.callee ens.origin; unpromised })
+              term));
+  }
+
+let spec_of_definition runner ~(definition : Callee.definition) ~(contract : Contracts.contract)
+    ~location ~path ~use =
+  {
+    has_ensures = false;
+    assume_requires = (fun _ _ -> ());
+    assert_requires =
+      (fun vc params ->
+        let clauses = Contracts.select_precondition_clauses contract in
+        let entries = List.mapi (fun index (_, entry, _) -> (index, entry)) params in
+        let req_ctx =
+          Spec.bind_clauses runner clauses
+            ~substitution:(definition.substitution_of clauses)
+            ~entries ~exits:entries ~result:None ()
+        in
+        assert_formulas vc req_ctx
+          (List.map (fun (req : Mir.requirement) -> req.clause) clauses.requires)
+          ~make_check:(fun formula term ->
+            Vc.make_check
+              ~cited:(clauses.callee.key, formula.origin)
+              location
+              (Function_requirement
+                 {
+                   function_ = Named_function path;
+                   clause = Env.quote clauses.callee formula.origin;
+                   use;
+                 })
+              term));
+    assume_ensures =
+      (fun vc params res_term ->
+        let entries = List.mapi (fun index (_, entry, _) -> (index, entry)) params
+        and exits =
+          List.mapi (fun index (_, entry, ex) -> (index, Option.value ex ~default:entry)) params
+        in
+        List.iter
+          (fun (clauses : Contracts.clauses) ->
+            let ens_ctx =
+              Spec.bind_clauses runner clauses
+                ~substitution:(definition.substitution_of clauses)
+                ~entries ~exits ~result:(Some res_term) ()
+            in
+            assume_formulas vc ens_ctx clauses.ensures)
+          (Contracts.list_clause_sets contract));
+    assert_ensures = (fun _ _ _ -> ());
+  }
+
+let check_subtyping vc env symbols ~prefix ~inputs ~output ~list_modified ~expected ~actual =
   Vc.emit_scope vc (fun inner ->
       let fresh_inputs =
         List.mapi
@@ -192,40 +298,18 @@ let check_subtyping_frame vc env symbols ~prefix ~inputs ~output ~list_modified 
             (mode, ty, term))
           inputs
       in
-      assume_expected_requires inner fresh_inputs;
-      check_actual_requires inner fresh_inputs;
-      if has_ensures then (
-        let exit_params = havoc_mut_inputs inner env symbols ~list_modified fresh_inputs in
-        let res_ty, res_term = fresh_valid_term inner env symbols (prefix ^ "res") output in
-        assume_actual_ensures inner exit_params res_ty res_term;
-        check_expected_ensures inner exit_params res_term))
-
-let check_contract_subtyping vc (ctx : Places.context) ~location ~inputs ~output ~expected_cb
-    ~list_modified ~check_actual_requires ~assume_actual_ensures ~unpromised =
-  let has_ensures =
-    match expected_cb with Some (_, _, _, (cb : Mir.callback)) -> cb.ensures <> [] | None -> false
-  in
-  check_subtyping_frame vc ctx.runner.env ctx.runner.symbols ~prefix:"cb_in_" ~inputs ~output
-    ~list_modified ~has_ensures
-    ~assume_expected_requires:(fun inner fresh_inputs ->
       let entry_params = List.map (fun (_, ty, term) -> (ty, term, None)) fresh_inputs in
-      Option.iter
-        (fun ((_, _, _, (cb : Mir.callback)) as exp) ->
-          assume_formulas inner
-            (bind_expected ctx.runner exp entry_params ~use_exit:false)
-            cb.requires)
-        expected_cb)
-    ~check_actual_requires ~assume_actual_ensures
-    ~check_expected_ensures:(fun inner exit_params res_term ->
-      Option.iter
-        (fun ((clauses, _, _, (cb : Mir.callback)) as exp) ->
-          let params = List.map (fun (_, ty, entry, ex) -> (ty, entry, ex)) exit_params in
-          let ens_ctx = bind_expected ctx.runner ~result:res_term exp params ~use_exit:true in
-          assert_formulas inner ens_ctx cb.ensures ~make_check:(fun ens term ->
-              Vc.make_check ~cited:(clauses.callee.key, ens.origin) location
-                (Callback_promise { promise = Env.quote clauses.callee ens.origin; unpromised })
-                term))
-        expected_cb)
+      expected.assume_requires inner entry_params;
+      actual.assert_requires inner entry_params;
+      if expected.has_ensures then (
+        let exit_params =
+          List.map
+            (fun (_, ty, entry, ex) -> (ty, entry, ex))
+            (havoc_mut_inputs inner env symbols ~list_modified fresh_inputs)
+        in
+        let _, res_term = fresh_valid_term inner env symbols (prefix ^ "res") output in
+        actual.assume_ensures inner exit_params res_term;
+        expected.assert_ensures inner exit_params res_term))
 
 let check_impl_contract vc runner ~source ~substitution ~store ~parameter
     ~(function_type : Types.function_type) ~(own : Mir.callback)
@@ -238,99 +322,70 @@ let check_impl_contract vc runner ~source ~substitution ~store ~parameter
   in
   let impl_location = Env.locate env source first_origin in
   let list_modified = Types.list_function_modified_parts function_type in
-  let subst_inputs =
+  let inputs =
     List.map (fun (m, ty) -> (m, Encoding.substitute_type env substitution ty)) function_type.inputs
-  and subst_output = Encoding.substitute_type env substitution function_type.output in
-  let own_spec = Some (make_callback_base runner ~source ~substitution store None, own) in
+  and output = Encoding.substitute_type env substitution function_type.output in
+  let own_spec =
+    spec_of_callback runner ~source ~substitution ~store ~inherited:None own
+      ~make_req_check:(fun cb_source formula term ->
+        Vc.make_check
+          (Env.locate env source formula.origin)
+          (Impl_callback_requires { parameter; clause = Env.quote cb_source formula.origin })
+          term)
+      ~make_ens_check:(fun cb_source formula term ->
+        Vc.make_check
+          (Env.locate env source formula.origin)
+          (Impl_callback_ensures { parameter; clause = Env.quote cb_source formula.origin })
+          term)
+  in
   let trait_spec =
-    Option.map
-      (fun (ic, cb) -> (make_callback_base runner ~source ~substitution store (Some ic), cb))
-      trait
+    match trait with
+    | None -> empty_spec
+    | Some (ic, cb) ->
+        spec_of_callback runner ~source ~substitution ~store ~inherited:(Some ic) cb
+          ~make_req_check:(fun cb_source formula term ->
+            Vc.make_check impl_location
+              (Trait_callback_requires { parameter; clause = Env.quote cb_source formula.origin })
+              term)
+          ~make_ens_check:(fun cb_source formula term ->
+            Vc.make_check impl_location
+              (Trait_callback_ensures { parameter; clause = Env.quote cb_source formula.origin })
+              term)
   in
-  let with_spec spec ~use_exit ~result params select fn =
-    Option.iter
-      (fun ((cb_source, base), (cb : Mir.callback)) ->
-        fn cb_source
-          (bind_callback_inputs { base with Spec.result } cb.inputs params ~use_exit)
-          (select cb))
-      spec
-  in
-  let check_direction ~refined ~by ~locate_requires ~describe_requires ~locate_ensures
-      ~describe_ensures =
-    check_subtyping_frame vc env symbols ~prefix:"impl_cb_in_" ~inputs:subst_inputs
-      ~output:subst_output ~list_modified
-      ~has_ensures:
-        (match refined with Some (_, (cb : Mir.callback)) -> cb.ensures <> [] | None -> false)
-      ~assume_expected_requires:(fun inner fresh_inputs ->
-        let params = List.map (fun (_, ty, term) -> (ty, term, None)) fresh_inputs in
-        with_spec refined ~use_exit:false ~result:None params
-          (fun cb -> cb.requires)
-          (fun _ -> assume_formulas inner))
-      ~check_actual_requires:(fun inner fresh_inputs ->
-        let params = List.map (fun (_, ty, term) -> (ty, term, None)) fresh_inputs in
-        with_spec by ~use_exit:false ~result:None params
-          (fun cb -> cb.requires)
-          (fun cb_source spec_ctx ->
-            assert_formulas inner spec_ctx ~make_check:(fun formula term ->
-                Vc.make_check (locate_requires formula.origin)
-                  (describe_requires (Env.quote cb_source formula.origin))
-                  term)))
-      ~assume_actual_ensures:(fun inner exit_params _ res_term ->
-        let params = List.map (fun (_, ty, entry, ex) -> (ty, entry, ex)) exit_params in
-        with_spec by ~use_exit:true ~result:(Some res_term) params
-          (fun cb -> cb.ensures)
-          (fun _ -> assume_formulas inner))
-      ~check_expected_ensures:(fun inner exit_params res_term ->
-        let params = List.map (fun (_, ty, entry, ex) -> (ty, entry, ex)) exit_params in
-        with_spec refined ~use_exit:true ~result:(Some res_term) params
-          (fun cb -> cb.ensures)
-          (fun cb_source spec_ctx ->
-            assert_formulas inner spec_ctx ~make_check:(fun formula term ->
-                Vc.make_check (locate_ensures formula.origin)
-                  (describe_ensures (Env.quote cb_source formula.origin))
-                  term)))
-  in
-  check_direction ~refined:own_spec ~by:trait_spec
-    ~locate_requires:(fun _ -> impl_location)
-    ~describe_requires:(fun clause -> Trait_callback_requires { parameter; clause })
-    ~locate_ensures:(fun origin -> Env.locate env source origin)
-    ~describe_ensures:(fun clause -> Impl_callback_ensures { parameter; clause });
-  check_direction ~refined:trait_spec ~by:own_spec
-    ~locate_requires:(fun origin -> Env.locate env source origin)
-    ~describe_requires:(fun clause -> Impl_callback_requires { parameter; clause })
-    ~locate_ensures:(fun _ -> impl_location)
-    ~describe_ensures:(fun clause -> Trait_callback_ensures { parameter; clause })
+  check_subtyping vc env symbols ~prefix:"impl_cb_in_" ~inputs ~output ~list_modified
+    ~expected:own_spec ~actual:trait_spec;
+  check_subtyping vc env symbols ~prefix:"impl_cb_in_" ~inputs ~output ~list_modified
+    ~expected:trait_spec ~actual:own_spec
 
-let check_callback_param_subtyping vc (ctx : Places.context) store ~location ~fn_type ~arg_name
-    ~arg_cb ~inherited ~expected_cb ~use =
-  let cb_source, base =
-    make_callback_base ctx.runner ~source:ctx.source ~substitution:ctx.substitution store inherited
+let check_expected_subtyping vc (ctx : Places.context) ~location ~inputs ~output ~list_modified
+    ~expected_cb ~unpromised ~actual =
+  let expected =
+    Option.fold ~none:empty_spec
+      ~some:(spec_of_expected ctx.runner ~location ~unpromised)
+      expected_cb
   in
-  check_contract_subtyping vc ctx ~location ~inputs:fn_type.Types.inputs ~output:fn_type.output
-    ~expected_cb
+  check_subtyping vc ctx.runner.env ctx.runner.symbols ~prefix:"cb_in_" ~inputs ~output
+    ~list_modified ~expected ~actual
+
+let check_callback_param_subtyping vc (ctx : Places.context) store ~location
+    ~(fn_type : Types.function_type) ~arg_name ~arg_cb ~inherited ~expected_cb ~use =
+  let actual =
+    spec_of_callback ctx.runner ~source:ctx.source ~substitution:ctx.substitution ~store ~inherited
+      arg_cb
+      ~make_req_check:(fun cb_source req term ->
+        Vc.make_check location
+          (Function_requirement
+             {
+               function_ = Callback_parameter arg_name;
+               clause = Env.quote cb_source req.origin;
+               use;
+             })
+          term)
+      ~make_ens_check:(fun _ _ _ -> Env.raise_bug "unexpected callback ensures assertion")
+  in
+  check_expected_subtyping vc ctx ~location ~inputs:fn_type.inputs ~output:fn_type.output
     ~list_modified:(Types.list_function_modified_parts fn_type)
-    ~check_actual_requires:(fun inner fresh_inputs ->
-      let params = List.map (fun (_, ty, term) -> (ty, term, None)) fresh_inputs in
-      assert_formulas inner (bind_callback_inputs base arg_cb.Mir.inputs params ~use_exit:false)
-        arg_cb.requires ~make_check:(fun req term ->
-          Vc.make_check location
-            (Function_requirement
-               {
-                 function_ = Callback_parameter arg_name;
-                 clause = Env.quote cb_source req.origin;
-                 use;
-               })
-            term))
-    ~assume_actual_ensures:(fun inner exit_params _ res_term ->
-      let _, ens_base =
-        make_callback_base ctx.runner ~source:ctx.source ~substitution:ctx.substitution
-          ~result:res_term store inherited
-      in
-      let params = List.map (fun (_, ty, entry, ex) -> (ty, entry, ex)) exit_params in
-      assume_formulas inner
-        (bind_callback_inputs ens_base arg_cb.inputs params ~use_exit:true)
-        arg_cb.ensures)
-    ~unpromised:(Type_may_not_promise arg_name)
+    ~expected_cb ~unpromised:(Type_may_not_promise arg_name) ~actual
 
 let check_escaping_callback vc (ctx : Places.context) (store : Store.t) ~term ~fn_ty =
   match (Store.find_callable store term, fn_ty) with
@@ -499,49 +554,35 @@ let verify_function_ref vc (ctx : Places.context) ~path ~instantiation ~fn_ty ~f
             let use : Catalog.Prover.function_use =
               if Option.is_some cb_opt then Passed_for_parameter else Used_as_value fn_ty
             in
-            check_contract_subtyping vc ctx ~location ~inputs:fn_type.inputs ~output:fn_type.output
-              ~expected_cb:cb_opt
+            let actual = spec_of_definition ctx.runner ~definition ~contract ~location ~path ~use in
+            check_expected_subtyping vc ctx ~location ~inputs:fn_type.inputs ~output:fn_type.output
               ~list_modified:(Contracts.list_modified_parts env path)
-              ~check_actual_requires:(fun inner fresh_inputs ->
-                let clauses = Contracts.select_precondition_clauses contract in
-                let entries = List.mapi (fun index (_, _, term) -> (index, term)) fresh_inputs in
-                let req_ctx =
-                  Spec.bind_clauses ctx.runner clauses
-                    ~substitution:(definition.substitution_of clauses)
-                    ~entries ~exits:entries ~result:None ()
-                in
-                assert_formulas inner req_ctx
-                  (List.map (fun (req : Mir.requirement) -> req.clause) clauses.requires)
-                  ~make_check:(fun formula term ->
-                    Vc.make_check
-                      ~cited:(clauses.callee.key, formula.origin)
-                      location
-                      (Function_requirement
-                         {
-                           function_ = Named_function path;
-                           clause = Env.quote clauses.callee formula.origin;
-                           use;
-                         })
-                      term))
-              ~assume_actual_ensures:(fun inner exit_params _ res_term ->
-                let entries = List.mapi (fun index (_, _, entry, _) -> (index, entry)) exit_params
-                and exits =
-                  List.mapi
-                    (fun index (_, _, entry, ex) -> (index, Option.value ex ~default:entry))
-                    exit_params
-                in
-                List.iter
-                  (fun (clauses : Contracts.clauses) ->
-                    let ens_ctx =
-                      Spec.bind_clauses ctx.runner clauses
-                        ~substitution:(definition.substitution_of clauses)
-                        ~entries ~exits ~result:(Some res_term) ()
-                    in
-                    assume_formulas inner ens_ctx clauses.ensures)
-                  (Contracts.list_clause_sets contract))
-              ~unpromised:(Ensures_may_not_promise path))
+              ~expected_cb:cb_opt ~unpromised:(Ensures_may_not_promise path) ~actual)
         definition.contract
   | _ -> ()
+
+let verify_callable_argument vc (ctx : Places.context) (store : Store.t) ~(arg : Store.passed_arg)
+    ~cb_opt ~origin =
+  let location = Env.locate ctx.runner.env ctx.source origin in
+  match Store.find_callable store arg.term with
+  | Some (Named_function { path; instantiation; type_ }) ->
+      verify_function_ref vc ctx ~path ~instantiation ~fn_ty:type_ ~fn_val:arg.term ~cb_opt
+        ~check_escaping:true ~origin
+  | Some (Callback_parameter { name = arg_name; contract = arg_cb; inherited })
+    when Option.is_some cb_opt || arg_cb.requires <> [] -> (
+      match arg.type_ with
+      | Types.Function fn_type ->
+          check_callback_param_subtyping vc ctx store ~location ~fn_type ~arg_name ~arg_cb
+            ~inherited ~expected_cb:cb_opt ~use:Passed_for_parameter
+      | _ -> ())
+  | Some (Callback_parameter _ | Unknown_callable) | None -> (
+      match (cb_opt, arg.type_) with
+      | Some (_, _, _, cb), Types.Function fn_type when cb.ensures <> [] ->
+          check_expected_subtyping vc ctx ~location ~inputs:fn_type.inputs ~output:fn_type.output
+            ~list_modified:(Types.list_function_modified_parts fn_type)
+            ~expected_cb:cb_opt ~unpromised:Nothing_promises ~actual:empty_spec
+      | _ -> ())
+  | Some (Lambda_body _) -> ()
 
 let lower_function_value_assign vc (ctx : Places.context) (store : Store.t) ~target ~path
     ~instantiation ~is_argument ~rvalue ~origin =

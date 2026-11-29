@@ -1,7 +1,3 @@
-let rec extract_field_prefix = function
-  | Mir.Field field :: rest -> field :: extract_field_prefix rest
-  | _ -> []
-
 let rec is_prefix_of prefix full =
   match (prefix, full) with
   | [], _ -> true
@@ -46,122 +42,59 @@ let collect_modified_parts (ctx : Places.context) (store : Store.t) (blocks : Mi
               if arg.mode = Language.Mode.Mut then Option.iter (add_alias lend.part_key) arg.place)
             passed_args)
     store.active_lends;
-  let rec collect_local_aliases (block : Mir.block) =
-    List.iter
-      (fun (stmt : Mir.statement) ->
-        (match stmt.kind with
-        | Basic
-            (Assign
-               {
-                 target = { root = Local local; projections = [] };
-                 value = Operand (Borrow { place; mode = Mut; _ });
-               }) ->
-            add_alias (Locals.make_key ctx.infos local) place
-        | Basic (Lend { part; call }) ->
-            let part_key = Locals.make_key ctx.infos part in
-            List.iter
-              (fun (arg : Mir.argument) ->
-                if arg.mode = Language.Mode.Mut then
-                  match arg.value with
-                  | Borrow { place; _ } | Use { place; _ } | Take { place; _ } ->
-                      add_alias part_key place
-                  | Immediate _ -> ())
-              call.arguments
-        | _ -> ());
-        List.iter collect_local_aliases (Mir.list_nested_blocks stmt))
-      block.statements
-  in
-  List.iter collect_local_aliases blocks;
+  let uses_provided_mut = ref false in
+  List.iter
+    (Mir.iter_run_block (fun (stmt : Mir.statement) ->
+         match stmt.kind with
+         | Basic
+             (Assign
+                {
+                  target = { root = Local local; projections = [] };
+                  value = Operand (Borrow { place; mode = Mut; _ });
+                }) ->
+             add_alias (Locals.make_key ctx.infos local) place
+         | Basic (Lend { part; call }) ->
+             if call.callee.uses <> Types.no_capabilities then uses_provided_mut := true;
+             let part_key = Locals.make_key ctx.infos part in
+             List.iter
+               (fun (arg : Mir.argument) ->
+                 if arg.mode = Language.Mode.Mut then
+                   match arg.value with
+                   | Borrow { place; _ } | Use { place; _ } | Take { place; _ } ->
+                       add_alias part_key place
+                   | Immediate _ -> ())
+               call.arguments
+         | Basic (Call { call; _ }) when call.callee.uses <> Types.no_capabilities ->
+             uses_provided_mut := true
+         | Fork _ -> uses_provided_mut := true
+         | _ -> ()))
+    blocks;
   let alias_store = { store with aliases = !local_aliases } in
   let parts = ref [] in
   let add_part key fields =
     if not (List.mem (key, fields) !parts) then parts := (key, fields) :: !parts
   in
-  let combine_fields projections suffix =
-    let prefix = extract_field_prefix projections in
-    if List.for_all (function Mir.Field _ -> true | _ -> false) projections then prefix @ suffix
-    else prefix
-  in
-  let add_local_with_fields local fields =
-    add_part (Locals.make_key ctx.infos local) fields;
+  let add_place (place : Mir.place) =
     List.iter
       (fun (_, (resolved : Mir.place)) ->
         match resolved.root with
         | Local root ->
-            add_part (Locals.make_key ctx.infos root) (combine_fields resolved.projections fields)
+            add_part (Locals.make_key ctx.infos root) (Mir.list_leading_fields resolved.projections)
         | Constant _ | Literal _ -> ())
-      (Places.resolve_aliases ctx alias_store { root = Local local; projections = [] })
-  in
-  let add_place_with_suffix (place : Mir.place) suffix =
+      (Places.resolve_aliases ctx alias_store place);
     match place.root with
-    | Local local -> add_local_with_fields local (combine_fields place.projections suffix)
+    | Local local ->
+        add_part (Locals.make_key ctx.infos local) (Mir.list_leading_fields place.projections)
     | Constant _ | Literal _ -> ()
   in
-  let add_place place = add_place_with_suffix place [] in
-  let add_provided_mut () = List.iter add_place ctx.provided_mut in
-  let add_call_mut_args (call : Mir.call) =
-    if call.callee.uses <> Types.no_capabilities then add_provided_mut ();
-    let list_modified =
-      Mir.list_callee_modified_parts ~read_signature:(Env.read_signature env) env.lookups.interface
-        ctx.substitution call.callee
-    in
-    List.iteri
-      (fun pos (arg : Mir.argument) ->
-        if arg.mode = Language.Mode.Mut then
-          match arg.value with
-          | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> (
-              match list_modified pos with
-              | Some modified ->
-                  List.iter
-                    (fun (part : Types.modified) -> add_place_with_suffix place part.field_path)
-                    modified
-              | None -> add_place place)
-          | Immediate _ -> ())
-      call.arguments
+  let list_modified =
+    Mir.list_callee_modified_parts ~read_signature:(Env.read_signature env) env.lookups.interface
+      ctx.substitution
   in
-  let add_group_exits = function
-    | None -> ()
-    | Some (winner, exits) ->
-        add_local_with_fields winner [];
-        List.iter
-          (fun (exit_ : Mir.early_exit) ->
-            Option.iter (fun local -> add_local_with_fields local []) exit_.returned)
-          exits
-  in
-  let rec scan_block (block : Mir.block) = List.iter scan_statement block.statements
-  and scan_statement (stmt : Mir.statement) =
-    (match stmt.kind with
-    | Basic (Assign { target; _ }) | Choose { target; _ } -> add_place target
-    | Basic (Call { destination; call }) ->
-        Option.iter add_place destination;
-        add_call_mut_args call
-    | Basic (Lend { part; call }) ->
-        add_local_with_fields part [];
-        add_call_mut_args call
-    | While { failed; _ } -> List.iter scan_statement failed
-    | For { iteration; part; exits; _ } -> (
-        add_local_with_fields part [];
-        add_group_exits exits;
-        match iteration with Pull { cursor; _ } -> add_place cursor | Range _ -> ())
-    | Fork { exits; _ } ->
-        add_provided_mut ();
-        add_group_exits exits
-    | Provide { target; provided; _ } ->
-        add_place target;
-        List.iter
-          (fun (item : Mir.provided) ->
-            if item.mode = Language.Mode.Mut then
-              match item.value with
-              | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> add_place place
-              | Immediate _ -> ())
-          provided
-    | Jump (Cancel { winner; returned; _ }) ->
-        add_local_with_fields winner [];
-        Option.iter (fun (_, local) -> add_local_with_fields local []) returned
-    | Basic _ | Assert_by_bit_vector _ | Yield _ | Jump _ -> ());
-    List.iter scan_block (Mir.list_nested_blocks stmt)
-  in
-  List.iter scan_block blocks;
+  List.iter
+    (fun (changed : Mir.changed) -> add_place changed.place)
+    (Mir.list_changed_places ~include_borrows:false ~list_modified blocks);
+  if !uses_provided_mut then List.iter add_place ctx.provided_mut;
   collapse_modified_parts (List.rev !parts)
 
 let describe_key : Locals.local -> Catalog.Prover.value = function

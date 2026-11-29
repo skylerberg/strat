@@ -225,8 +225,9 @@ let list_mut_provided_places (provided : Tree.provided list) =
   List.filter_map
     (fun (implementation : Tree.provided) ->
       match (implementation.mode, implementation.value) with
-      | Language.Mode.Mut, Borrow { place; _ } -> Some place
-      | Mut, (Use _ | Take _ | Immediate _) | (Read | Own), _ -> None)
+      | Language.Mode.Mut, (Borrow { place; _ } | Use { place; _ } | Take { place; _ }) ->
+          Some place
+      | Mut, Immediate _ | (Read | Own), _ -> None)
     provided
 
 type changed = { origin : Core.origin; place : Tree.place; is_elements : bool }
@@ -239,7 +240,7 @@ let classify_changed_part (changed : changed) =
     | (Element _ | Range _) :: _ -> true
     | (Field _ | Variant_field _) :: _ -> false )
 
-let list_changed_places ~list_modified (blocks : Tree.block list) =
+let list_changed_places ?(include_borrows = true) ~list_modified (blocks : Tree.block list) =
   let changed = ref [] in
   let note origin place = changed := { origin; place; is_elements = false } :: !changed in
   let note_passed origin callee position place =
@@ -261,9 +262,13 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
     List.iteri
       (fun position (argument : Tree.argument) ->
         match argument with
-        | { mode = Language.Mode.Mut; value = Borrow { place; _ } | Use { place; _ }; _ } ->
+        | {
+         mode = Language.Mode.Mut;
+         value = Borrow { place; _ } | Use { place; _ } | Take { place; _ };
+         _;
+        } ->
             note_passed origin call.callee position place
-        | { mode = Mut; value = Take _ | Immediate _; _ } | { mode = Read | Own; _ } -> ())
+        | { mode = Mut; value = Immediate _; _ } | { mode = Read | Own; _ } -> ())
       call.arguments
   in
   let rec note_lent origin : Tree.yielded -> unit = function
@@ -272,6 +277,14 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
     | Built { fields; _ } -> List.iter (fun (_, field) -> note_lent origin field) fields
   in
   let note_local origin local = note origin { Tree.root = Local local; projections = [] } in
+  let note_exits origin = function
+    | None -> ()
+    | Some (winner, exits) ->
+        note_local origin winner;
+        List.iter
+          (fun (exit_ : Tree.early_exit) -> Option.iter (note_local origin) exit_.returned)
+          exits
+  in
   let rec visit (block : Tree.block) =
     List.iter
       (fun (statement : Tree.statement) ->
@@ -280,16 +293,24 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
         | Basic (Assign { target; value = Operand (Borrow { place; mode = Language.Mode.Mut; _ }) })
           ->
             note origin target;
-            note origin place
+            if include_borrows then note origin place
         | Basic (Assign { target; _ }) | Choose { target; _ } -> note origin target
         | Basic (Call { destination; call }) ->
             Option.iter (note origin) destination;
             note_arguments origin call
-        | Basic (Lend { call; _ }) -> note_arguments origin call
+        | Basic (Lend { part; call }) ->
+            note_local origin part;
+            note_arguments origin call
         | Provide { target; provided; _ } ->
             note origin target;
             List.iter (note origin) (list_mut_provided_places provided)
-        | For { iteration = Pull { cursor; next; _ }; _ } -> note_passed origin next 0 cursor
+        | For { iteration; part; exits; _ } -> (
+            note_local origin part;
+            note_exits origin exits;
+            match iteration with
+            | Pull { cursor; next; _ } -> note_passed origin next 0 cursor
+            | Range _ -> ())
+        | Fork { exits; _ } -> note_exits origin exits
         | Yield { mode = Language.Mode.Mut; part } -> note_lent origin part
         | Jump (Cancel { winner; returned; _ }) ->
             note_local origin winner;
@@ -297,8 +318,7 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
         | Basic
             ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
             | Proof _ | Evaluated_assert _ )
-        | Assert_by_bit_vector _ | While _ | Fork _
-        | For { iteration = Range _; _ }
+        | Assert_by_bit_vector _ | While _
         | Yield { mode = Read | Own; _ }
         | Jump (Return _ | Break | Continue | Unreachable | Written_unreachable | Todo) ->
             ());

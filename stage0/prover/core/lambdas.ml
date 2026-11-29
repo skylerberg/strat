@@ -438,6 +438,202 @@ let find_callee_callback (callee : Callee.t) (values : Store.passed_arg list) po
           | None -> Option.bind contract.trait_clauses try_clauses)
   | Function_value | Intrinsic _ -> None
 
+let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_body : Mir.body)
+    ~captures ~result_type =
+  let env = ctx.runner.env and symbols = ctx.runner.symbols in
+  let start_mark = Symbols.mark symbols in
+  let param_binders =
+    List.mapi
+      (fun index param_local ->
+        let ty =
+          Encoding.substitute_type env ctx.substitution lambda_body.locals.(param_local).type_
+        in
+        ( param_local,
+          ty,
+          Symbols.fresh_name symbols "lam.arg",
+          Symbols.make_variable "lam.arg" ~numbers:[ index ],
+          Encoding.sort_of ty ))
+      lambda_body.parameters
+  in
+  let lam_store =
+    List.fold_left
+      (fun store (cap_local, cap_ty, cap_term) ->
+        Store.bind store (Locals.Core_local cap_local) cap_ty cap_term)
+      Store.empty captures
+    |> fun base ->
+    List.fold_left
+      (fun store (param_local, ty, sym, _, _) ->
+        Store.bind store (Locals.make_key lambda_body.locals param_local) ty (Logic.Symbol sym))
+      base param_binders
+  in
+  let out_sort =
+    match result_type with
+    | Types.Function { output; _ } -> Encoding.sort_of output
+    | _ -> Encoding.sort_of result_type
+  in
+  let own_syms = List.map (fun (_, _, sym, _, _) -> sym) param_binders in
+  let spec_state : Places.spec_state =
+    {
+      in_axiom = false;
+      result = None;
+      final_result = None;
+      binders =
+        List.map
+          (fun (_, ty, sym, _, sort) ->
+            (sym, sort, Validity_theory.make_valid_term env ty (Logic.Symbol sym)))
+          param_binders;
+      holds_when = [];
+      evaluating_requires = [];
+      limiting = [];
+      expected_sort = out_sort;
+    }
+  in
+  let lam_ctx : Places.context =
+    {
+      ctx with
+      is_ghost = true;
+      bound_vars = own_syms @ ctx.bound_vars;
+      spec = Some spec_state;
+      charges = None;
+      termination = None;
+      infos = lambda_body.locals;
+      provided_mut = [];
+    }
+  in
+  let binder_sorts = List.map (fun (_, _, sym, _, sort) -> (sym, sort)) param_binders in
+  let body_vc, (out : Places.outcome) =
+    Symbols.with_binders symbols binder_sorts (fun () ->
+        Vc.build (fun builder ->
+            lower_statements builder lam_ctx lam_store lambda_body.code.statements))
+  in
+  match Places.merge_return_values out.exits.returns with
+  | None -> Env.raise_unsupported Whole_definition Unreadable_function_value
+  | Some body_term ->
+      let ev = Vc.flatten_to_evaluated body_vc body_term in
+      let has_fresh_body_symbol term =
+        let has_fresh = ref false in
+        Logic.iter_subterms
+          (fun ~bound -> function
+            | Logic.Symbol (Logic.Symbol.Variable { numbers = [ id ]; _ } as sym)
+            | Logic.Apply ((Logic.Symbol.Variable { numbers = [ id ]; _ } as sym), _)
+              when id > start_mark
+                   && (not (List.mem sym own_syms))
+                   && not (List.mem_assoc sym bound) ->
+                has_fresh := true
+            | Logic.Symbol (Logic.Symbol.Lambda { definition; _ })
+              when Symbols.mentions_fresh_since start_mark definition ->
+                has_fresh := true
+            | _ -> ())
+          term;
+        !has_fresh
+      in
+      if has_fresh_body_symbol body_term || Logic.mentions ctx.bound_vars body_term then
+        Env.raise_unsupported Whole_definition Unreadable_function_value;
+      let rename_pairs =
+        List.map (fun (_, _, sym, canon, _) -> (sym, Logic.Symbol canon)) param_binders
+      in
+      let canonical_def = Logic.substitute rename_pairs body_term in
+      let sorts = List.map (fun (_, _, _, _, sort) -> sort) param_binders @ [ out_sort ] in
+      let lam_sym = Logic.Symbol.Lambda { sorts; definition = canonical_def } in
+      let mentioned_binders =
+        match ctx.spec with
+        | Some spec ->
+            List.rev
+              (List.filter
+                 (fun (binder_sym, _, _) -> Logic.mentions [ binder_sym ] canonical_def)
+                 spec.binders)
+        | None -> []
+      in
+      let lam_val =
+        match mentioned_binders with
+        | [] ->
+            Symbols.declare symbols (Logic.Constant (lam_sym, Encoding.sort_of result_type));
+            Logic.Symbol lam_sym
+        | binders ->
+            Symbols.declare symbols
+              (Logic.Function
+                 (lam_sym, List.map (fun (_, s, _) -> s) binders, Encoding.sort_of result_type));
+            Logic.Apply (lam_sym, List.map (fun (sym, _, _) -> Logic.Symbol sym) binders)
+      in
+      let def_vc =
+        Vc.build_block (fun builder ->
+            Vc.emit_notes builder ev.notes;
+            List.iter
+              (fun fact ->
+                if (not (has_fresh_body_symbol fact)) && not (Logic.mentions own_syms fact) then
+                  Vc.emit_assume builder fact)
+              ev.assumptions;
+            let applied =
+              Logic.Apply
+                ( Logic.Symbol.Apply sorts,
+                  lam_val :: List.map (fun (sym, _) -> Logic.Symbol sym) binder_sorts )
+            in
+            Vc.emit_assume builder
+              (Logic.forall ~trigger:[ applied ] (binder_sorts, Logic.equal applied body_term));
+            match result_type with
+            | Types.Function fn_type ->
+                Callbacks.emit_logic_link builder symbols fn_type result_type lam_val
+            | _ -> ())
+      in
+      (lam_val, def_vc)
+
+let lower_assign ~lower_statements vc (ctx : Places.context) (store : Store.t) ~target ~body_index
+    ~captures ~is_argument ~origin =
+  let env = ctx.runner.env and symbols = ctx.runner.symbols in
+  let is_spec = Option.is_some ctx.spec in
+  let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
+  let eval_captures =
+    List.map
+      (fun (cap : Mir.capture) ->
+        let term = Places.read_place vc ctx store cap.place in
+        let ty = Encoding.substitute_type env ctx.substitution cap.type_ in
+        (cap.local, ty, term, Store.is_known_valid store ty term))
+      captures
+  in
+  let canonical =
+    if body_index < Array.length ctx.lambdas then
+      let lambda_body = ctx.lambdas.(body_index) in
+      match result_type with
+      | Types.Function { uses; inputs; _ }
+        when lambda_body.is_functional && uses = Types.no_capabilities
+             && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) inputs -> (
+          try
+            let cap_vals = List.map (fun (local, ty, term, _) -> (local, ty, term)) eval_captures in
+            let candidate, def_vc =
+              build_canonical_lambda ~lower_statements ctx ~lambda_body ~captures:cap_vals
+                ~result_type
+            in
+            if
+              (not is_spec) && store.costs.spent <> []
+              && (Option.is_some (Store.find_callable store candidate)
+                 || List.exists
+                      (fun metric ->
+                        Option.is_some (Charges.find_lambda_cost ctx.lambda_costs candidate metric))
+                      [ Language.Metric.Time; Allocations; Allocated_bytes ])
+            then None
+            else (
+              Vc.emit_block vc def_vc;
+              Some candidate)
+          with Env.Unsupported _ -> None)
+      | _ -> None
+    else None
+  in
+  let lam_term =
+    Option.value canonical ~default:(Symbols.fresh symbols "lambda" (Encoding.sort_of result_type))
+  in
+  let store = Places.write_place vc ctx store target lam_term in
+  let store =
+    Store.record_callable store lam_term
+      (Lambda_body { body = body_index; captures = eval_captures; type_ = result_type })
+  in
+  if is_spec && Option.is_none canonical then
+    generalize_spec_lambda ~lower_statements vc ctx store ~body_index ~captures:eval_captures
+      ~lam_ty:result_type ~lam_term
+  else if (not is_spec) && not is_argument then
+    verify_lambda ~lower_statements vc ctx store ~body_index ~captures:eval_captures
+      ~lam_ty:result_type ~lam_term ~cb_opt:None ~lam_origin:origin;
+  Places.continue_with store
+
 let verify_callback_arguments ~lower_statements vc (ctx : Places.context) (store : Store.t)
     (callee : Callee.t) (values : Store.passed_arg list) ~arg_origins ~call_origin =
   List.iter
@@ -450,26 +646,5 @@ let verify_callback_arguments ~lower_statements vc (ctx : Places.context) (store
       | Some (Lambda_body { body; captures; type_ }) ->
           verify_lambda ~lower_statements vc ctx store ~body_index:body ~captures ~lam_ty:type_
             ~lam_term:arg.term ~cb_opt ~lam_origin:origin
-      | Some (Named_function { path; instantiation; type_ }) ->
-          Callbacks.verify_function_ref vc ctx ~path ~instantiation ~fn_ty:type_ ~fn_val:arg.term
-            ~cb_opt ~check_escaping:true ~origin
-      | Some (Callback_parameter { name = arg_name; contract = arg_cb; inherited })
-        when Option.is_some cb_opt || arg_cb.requires <> [] -> (
-          match arg.type_ with
-          | Types.Function fn_type ->
-              let location = Env.locate ctx.runner.env ctx.source origin in
-              Callbacks.check_callback_param_subtyping vc ctx store ~location ~fn_type ~arg_name
-                ~arg_cb ~inherited ~expected_cb:cb_opt ~use:Passed_for_parameter
-          | _ -> ())
-      | Some (Callback_parameter _ | Unknown_callable) | None -> (
-          match (cb_opt, arg.type_) with
-          | Some (_, _, _, cb), Types.Function fn_type when cb.ensures <> [] ->
-              let location = Env.locate ctx.runner.env ctx.source origin in
-              Callbacks.check_contract_subtyping vc ctx ~location ~inputs:fn_type.inputs
-                ~output:fn_type.output ~expected_cb:cb_opt
-                ~list_modified:(Types.list_function_modified_parts fn_type)
-                ~check_actual_requires:(fun _ _ -> ())
-                ~assume_actual_ensures:(fun _ _ _ _ -> ())
-                ~unpromised:Nothing_promises
-          | _ -> ()))
+      | _ -> Callbacks.verify_callable_argument vc ctx store ~arg ~cb_opt ~origin)
     values

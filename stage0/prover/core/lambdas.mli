@@ -1,26 +1,14 @@
-val generalize_spec_lambda :
+val lower_assign :
   lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
   Vc.builder ->
   Places.context ->
   Store.t ->
+  target:Mir.place ->
   body_index:int ->
-  captures:(Core.local * Types.ty * Logic.term * bool) list ->
-  lam_ty:Types.ty ->
-  lam_term:Logic.term ->
-  unit
-
-val verify_lambda :
-  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
-  Vc.builder ->
-  Places.context ->
-  Store.t ->
-  body_index:int ->
-  captures:(Core.local * Types.ty * Logic.term * bool) list ->
-  lam_ty:Types.ty ->
-  lam_term:Logic.term ->
-  cb_opt:Callbacks.expected option ->
-  lam_origin:Core.origin ->
-  unit
+  captures:Mir.capture list ->
+  is_argument:bool ->
+  origin:Core.origin ->
+  Places.outcome
 
 val verify_callback_arguments :
   lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->

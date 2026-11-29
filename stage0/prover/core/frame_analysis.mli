@@ -1,5 +1,3 @@
-val extract_field_prefix : Mir.projection list -> string list
-
 val collect_modified_parts :
   Places.context -> Store.t -> Mir.block list -> (Locals.local * string list) list
 
