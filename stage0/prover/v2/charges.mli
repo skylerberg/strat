@@ -1,11 +1,3 @@
-type passed = {
-  position : int;
-  mode : Language.Mode.t;
-  type_ : Types.ty;
-  declared_type : Types.ty;
-  term : Logic.term;
-}
-
 type call_amount = {
   call : Catalog.Prover.quoted;
   callee : Path.t;
@@ -15,44 +7,42 @@ type call_amount = {
   amount : Logic.term;
 }
 
-type promise = {
-  counter : Costs.counter;
-  clause : Mir.cost;
-  written_in : Env.source;
-  inherited : bool;
-}
+type lambda_costs
+
+val create_lambda_costs : unit -> lambda_costs
+
+val note_lambda_cost :
+  lambda_costs ->
+  Logic.term ->
+  captures:Core.local list ->
+  assumes_recursive_costs:bool ->
+  bounds:(Language.Metric.t * Logic.term) list ->
+  unit
+
+val find_lambda_cost : lambda_costs -> Logic.term -> Language.Metric.t -> Logic.term option
 
 type tracker
 
-val list_promises :
-  Env.t ->
-  Env.source ->
-  Logic.term Locals.t ->
-  Mir.cost list ->
-  inherited:bool ->
-  counts_provider_potential:bool ->
-  promise list
-
-val list_loop_counters :
-  Env.t -> Logic.term Locals.t -> Mir.body -> (Costs.counter * Types.condition) list
-
 val create_tracker :
-  Theory.t ->
+  Spec.runner ->
+  lambda_costs:lambda_costs ->
   substitution:Types.substitution ->
   locals:Logic.term Locals.t ->
-  promises:promise list ->
+  promises:Cost_promises.promise list ->
   body:Mir.body option ->
   tracker
 
 val list_call_amounts : tracker -> call_amount list
-val theory : tracker -> Theory.t
-val declare_bounded_amount : Theory.t -> Logic.term -> Vc.block * Logic.term
-val declare_unknown_amount : Theory.t -> Costs.counter -> Vc.block * Logic.term
+val runner : tracker -> Spec.runner
+val count_recursive_costs_assumed : tracker -> int
+val declare_bounded_amount : Vc.builder -> Symbols.t -> Logic.term -> Logic.term
+val declare_unknown_amount : Vc.builder -> Symbols.t -> Costs.counter -> Logic.term
 val spend_step : Store.t -> Store.t
 val spend_construction : tracker -> Store.t -> Types.ty -> string option -> Store.t
-val spend_declared_potential : tracker -> Store.t -> Types.ty -> Logic.term -> Store.t
+val spend_declared_potential : Vc.builder -> tracker -> Store.t -> Types.ty -> Logic.term -> Store.t
 
 val spend_enclosing_change :
+  Vc.builder ->
   tracker ->
   before:Store.t ->
   after:Store.t ->
@@ -68,83 +58,54 @@ val spend_provided : Store.t -> Logic.term Lazy.t -> Store.t
 
 val spend_copy :
   ?literal:Language.Literal.t ->
+  Vc.builder ->
   tracker ->
   Store.t ->
   declared:Types.ty ->
   Logic.term ->
-  Vc.block * Store.t
+  Store.t
 
-val spend_wait_for_tasks : tracker -> Store.t -> Vc.block * Store.t
+val spend_wait_for_tasks : Vc.builder -> tracker -> Store.t -> Store.t
 
-val spend_contract_call :
-  tracker ->
-  before:Store.t ->
-  after:Store.t ->
-  source:Env.source ->
-  origin:Core.origin ->
-  Callee.t ->
-  Callee.definition ->
-  Contracts.contract ->
-  passed list ->
-  changed:(int * Logic.term) list ->
-  result:Logic.term ->
-  result_type:Types.ty ->
-  final:Logic.term option ->
-  is_recursive:bool ->
-  eval_clause:(Contracts.clauses -> Mir.formula -> Logic.term) ->
-  Vc.block * Store.t
+type call_kind =
+  | Contract_call of {
+      source : Env.source;
+      origin : Core.origin;
+      definition : Callee.definition;
+      contract : Contracts.contract;
+      changed : (int * Logic.term) list;
+      result : Logic.term;
+      result_type : Types.ty;
+      final : Logic.term option;
+      is_recursive : bool;
+      eval_clause : Contracts.clauses -> Mir.formula -> Logic.term;
+    }
+  | Derived_equality of { result_type : Types.ty; result : Logic.term }
+  | Without_contract
 
-val spend_call_without_contract :
-  tracker -> Store.t -> Callee.t -> passed list -> Vc.block * Store.t
-
-val spend_derived_equality :
-  tracker ->
-  Store.t ->
-  Callee.t ->
-  passed list ->
-  result_type:Types.ty ->
-  result:Logic.term ->
-  Vc.block * Store.t
+val spend_call :
+  Vc.builder -> tracker -> Store.t -> Callee.t -> Store.passed_arg list -> call_kind -> Store.t
 
 val spend_indirect_call :
+  Vc.builder ->
   tracker ->
-  before:Store.t ->
-  after:Store.t ->
+  Store.t ->
   location:Obligation.location ->
   Types.function_type ->
   Logic.term ->
-  passed list ->
+  Store.passed_arg list ->
   changed:(int * Logic.term) list ->
   result_type:Types.ty ->
   result:Logic.term ->
-  Vc.block * Store.t
+  Store.t
 
 val spend_intrinsic :
+  Vc.builder ->
   tracker ->
   Store.t ->
   Intrinsic.operation ->
-  passed list ->
+  Store.passed_arg list ->
   changed:(int * Logic.term) list ->
   result_type:Types.ty ->
   result:Logic.term ->
-  Vc.block * Store.t
-
-val check_promise_amounts :
-  Theory.t ->
-  substitution:Types.substitution ->
-  Store.t ->
-  promise list ->
-  output:Types.ty option ->
-  Vc.block
-
-val check_promise :
-  ?cited:Resolve.Names.key * Core.origin ->
-  Theory.t ->
-  substitution:Types.substitution ->
-  Store.t ->
-  promise ->
-  at:Store.t ->
-  result:Logic.term option ->
-  final_result:Logic.term option ->
-  location:Obligation.location ->
-  Vc.block
+  Store.t

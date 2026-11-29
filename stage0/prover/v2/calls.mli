@@ -1,61 +1,42 @@
-type write_stage = { setup : Vc.block; finalize : Store.t -> Vc.block * Store.t; store : Store.t }
-type passed_place = { read : Store.t -> Logic.term; write : Store.t -> Logic.term -> write_stage }
-
-type passed = {
-  position : int;
-  mode : Language.Mode.t;
-  passed_place : passed_place option;
-  type_ : Types.ty;
-  declared_type : Types.ty;
-  term : Logic.term;
-}
-
-val to_charge_passed : passed list -> Charges.passed list
-
 val assert_type_invariant :
   ?includes_ranges:bool ->
   ?assume_valid:bool ->
-  Theory.t ->
+  Vc.builder ->
+  Spec.runner ->
   Store.t ->
   location:Obligation.location ->
   moment:Catalog.Prover.invariant_moment ->
   Types.ty ->
   Logic.term ->
-  Vc.block * Store.t
+  Store.t
 
 val havoc_mut :
-  Theory.t ->
+  Vc.builder ->
+  Places.context ->
   Store.t ->
-  passed list ->
+  Store.passed_arg list ->
   list_modified:(int -> Types.modified list option) ->
-  Vc.block * (Store.t -> Vc.block * Store.t) * Store.t * (int * Logic.term) list
+  Store.t * Places.pending_write * (int * Logic.term) list
+
+val finish_lends : Vc.builder -> Places.context -> Store.t -> Store.active_lend list -> Store.t
 
 val apply :
-  Theory.t ->
-  ?charges:Charges.tracker ->
+  Vc.builder ->
+  Places.context ->
   ?is_recursive:bool ->
-  ?is_spec:bool ->
-  ?spec_binders:(Logic.symbol * Logic.sort * Logic.term) list ->
-  ?evaluating_requires:Path.t list ->
   ?arg_origins:Core.origin option list ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  is_ghost:bool ->
   Store.t ->
   origin:Core.origin ->
   result_type:Types.ty ->
   declared_result_type:Types.ty ->
   Callee.t ->
-  passed list ->
-  Vc.block * Store.t * Logic.term
+  Store.passed_arg list ->
+  Store.t * Logic.term
 
 val apply_lend :
-  Theory.t ->
-  ?charges:Charges.tracker ->
+  Vc.builder ->
+  Places.context ->
   ?is_recursive:bool ->
-  source:Env.source ->
-  substitution:Types.substitution ->
-  is_ghost:bool ->
   Store.t ->
   origin:Core.origin ->
   part_key:Locals.local ->
@@ -63,5 +44,5 @@ val apply_lend :
   declared_part_type:Types.ty ->
   mode:Language.Mode.t ->
   Callee.t ->
-  passed list ->
-  Vc.block * Store.t * Logic.term
+  Store.passed_arg list ->
+  Store.t * Logic.term

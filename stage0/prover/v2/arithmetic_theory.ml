@@ -1,9 +1,7 @@
 let is_model_built_from_contents : Path.t -> bool = function
   | Path.Impl { trait; for_type; _ } ->
       Well_known.is Model trait.path && Well_known.is_built_from_elements for_type
-  | Top _ | Method _ | Member_constant _ | Default _ | Derived _ | Test _ | Law_proof _
-  | Unresolved _ ->
-      false
+  | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ -> false
 
 let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Logic.term list =
   let ty = Types.erase_views ty in
@@ -159,19 +157,6 @@ let axioms_for_potential_credit (symbols : Symbols.t) credit_symbol =
           (Logic.ite (Logic.Symbol is_credited) (Logic.Symbol saved) (Logic.int 0)) );
   ]
 
-let find_default_constant_value (env : Env.t) (path : Path.t) : Interface.Constants.outcome =
-  match env.lookups.interface.find_constant_value path with
-  | Known _ as known -> known
-  | other -> (
-      match path with
-      | Path.Default { owner; variant; name } -> (
-          match Interface.Impls.find_implemented_method env.lookups.interface owner with
-          | Some implemented ->
-              let trait_default = Path.Default { owner = implemented.declaration; variant; name } in
-              env.lookups.interface.find_constant_value trait_default
-          | None -> other)
-      | _ -> other)
-
 let find_constant_owner (path : Path.t) =
   match path with Default { owner; _ } -> owner | _ -> path
 
@@ -200,16 +185,67 @@ let find_constant_initializer (env : Env.t) (path : Path.t) =
           | None -> None)
       | _ -> None)
 
-let initializer_calls_function (env : Env.t) (code : Mir.t) =
-  let lookups : Mir.Call_edges.lookups =
-    { interface = env.lookups.interface; mir = env.lookups.mir }
+let is_constant_expression (code : Mir.t) =
+  let is_literal_callee : Mir.operand Core.target -> bool = function
+    | Function { path; _ } -> Path.equal path (Well_known.make_method_path List_from_storage)
+    | Trait_method { trait; _ } ->
+        Path.equal trait.trait (Well_known.make_path From_elements)
+        || Path.equal trait.trait (Well_known.make_path From_entries)
+    | Intrinsic _ -> true
+    | Capability_method _ | Indirect _ -> false
   in
-  List.exists
-    (fun (dep : Mir.Call_edges.dependency) ->
-      match dep.kind with
-      | Direct_call | Passed _ -> true
-      | Read -> (
-          match env.lookups.interface.find_constant_value dep.path with
-          | Known _ -> false
-          | Calls_function | Depends_on_itself | Unevaluated -> true))
-    (Mir.Call_edges.list_dependencies lookups Types.no_substitution code)
+  let calls_function = ref false in
+  Mir.iter_code
+    (fun statement ->
+      match Mir.find_callee statement with
+      | Some callee when not (is_literal_callee callee.target) -> calls_function := true
+      | Some _ | None -> ())
+    code;
+  not !calls_function
+
+let is_evaluated_constant (env : Env.t) path code =
+  (not (is_constant_expression code))
+  && env.lookups.list_recursion_group path = []
+  && Option.is_none
+       (Types.find_specification_only_type
+          (Interface.Definition.read_constant_type env.lookups.interface path))
+
+let constant_term (env : Env.t) (symbols : Symbols.t) path substitution :
+    Logic.term * Logic.term list * Vc.note list =
+  let ty =
+    Encoding.substitute_type env substitution
+      (Interface.Definition.read_constant_type env.lookups.interface path)
+  in
+  let is_evaluated =
+    match find_constant_initializer env path with
+    | Some (_, code) -> Types.is_empty_substitution substitution && is_evaluated_constant env path code
+    | None -> false
+  in
+  let symbol : Logic.symbol =
+    if is_evaluated then Evaluated (Constant_value path)
+    else Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
+  in
+  Symbols.declare symbols (Logic.Constant (symbol, Encoding.sort_of ty));
+  ( Logic.Symbol symbol,
+    [],
+    [ Vc.Register_constant { symbol; path; substitution; try_inline = true } ] )
+
+let axioms_for_constant (env : Env.t) (symbols : Symbols.t) ~eval_initializer ~path ~substitution
+    ~try_inline symbol : Logic.term list =
+  let ty =
+    Encoding.substitute_type env substitution
+      (Interface.Definition.read_constant_type env.lookups.interface path)
+  in
+  Symbols.declare symbols (Logic.Constant (symbol, Encoding.sort_of ty));
+  let valid = Validity_theory.make_valid_term env ty (Logic.Symbol symbol) in
+  let inline_axioms =
+    if not try_inline then []
+    else
+      match find_constant_initializer env path with
+      | Some (Some src, code) -> (
+          match eval_initializer ~source:src ~substitution code with
+          | Some (value_term, assumes) -> assumes @ [ Logic.equal (Logic.Symbol symbol) value_term ]
+          | None -> [])
+      | _ -> []
+  in
+  valid :: inline_axioms

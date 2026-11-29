@@ -6,8 +6,10 @@ type changed_part = {
 }
 
 type t
+type resolved
 
 val enter :
+  Vc.builder ->
   Charges.tracker ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -16,20 +18,23 @@ val enter :
   Mir.loop_clause list ->
   holds:changed_part list ->
   changed:changed_part list ->
-  Vc.block * t
+  t
 
-val declare_iterations : Theory.t -> t -> Vc.block * Logic.term option
+val declare_iterations : Vc.builder -> Spec.runner -> t -> Logic.term option
 
 val enter_head :
-  Theory.t ->
+  Vc.builder ->
+  Spec.runner ->
   source:Env.source ->
   substitution:Types.substitution ->
   Store.t ->
   t ->
   iterations:Logic.term option ->
-  Vc.block * Store.t
+  Store.t
 
 val check_iterations :
+  head_vc:Vc.builder ->
+  checks_vc:Vc.builder ->
   Charges.tracker ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -41,28 +46,30 @@ val check_iterations :
   facts:Logic.term list ->
   ends:(Logic.term * Store.t) list ->
   breaks:(Logic.term * Store.t) list ->
-  Vc.block * Vc.block
+  resolved
 
 val leave :
-  Theory.t ->
+  Vc.builder ->
+  Charges.tracker ->
   source:Env.source ->
   substitution:Types.substitution ->
   clause_at:Store.t ->
   Store.t ->
-  t ->
+  resolved ->
   iterations:Logic.term option ->
   most:Logic.term list ->
-  Vc.block * Store.t
+  Store.t
 
 val leave_counted :
-  Theory.t ->
+  Vc.builder ->
+  Charges.tracker ->
   source:Env.source ->
   substitution:Types.substitution ->
   clause_at:Store.t ->
   Store.t ->
-  t ->
+  resolved ->
   iterations:Logic.term option ->
   most:Logic.term list ->
   count:Logic.term ->
   facts:Logic.term list ->
-  Vc.block * Store.t
+  Store.t

@@ -306,3 +306,6 @@ let make_rank_term (ty : Types.ty) term =
 let make_float_equal left right =
   let is_nan value = Logic.Operation (Fp_is_nan, [ value ]) in
   Logic.(Operation (Fp_eq, [ left; right ]) ||| (is_nan left &&& is_nan right))
+
+let make_power_term base exponent = Logic.Apply (Logic.Symbol.Integer_power, [ base; exponent ])
+let make_log_term value = Logic.Apply (Logic.Symbol.Integer_log, [ value ])

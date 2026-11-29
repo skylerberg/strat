@@ -273,8 +273,7 @@ let rec list_potentials term =
 let rec take_potential_as_zero term =
   if is_potential term then Logic.Integer Z.zero else Logic.map_children take_potential_as_zero term
 
-let make_potential_credit theory change =
-  Theory.ensure_potential_credit theory credit_symbol;
+let make_potential_credit change =
   let sums, constant = Logic.linearize change in
   let credit part = Logic.Apply (credit_symbol, [ part ]) in
   Logic.add

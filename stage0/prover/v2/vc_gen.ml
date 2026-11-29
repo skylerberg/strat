@@ -1,3 +1,14 @@
+type generated = {
+  obligations : Obligation.t list;
+  holes : (Resolve.Names.key * Obligation.location) list;
+  evaluated_constants : Path.t list;
+  undecided : Types.condition list;
+}
+
+let is_written_quantifier = function
+  | Logic.Forall ((Logic.Symbol.Variable { label = "written.quant"; _ }, _) :: _, _, _) -> true
+  | _ -> false
+
 let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
   match (obligation, code) with
   | (Precondition_may_use { capability; _ } | Uses_where_ruled_out { capability; _ }), _ ->
@@ -6,9 +17,16 @@ let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
   | _, Termination -> Some (Types.Built_in Run_forever)
   | _ -> None
 
-let build_obligation (theory : Theory.t) ~substitution ~only_conditional ~path ~facts
-    (check : Vc.check) : Obligation.t option =
-  let env = Theory.env theory in
+let is_trivially_valid = function
+  | Logic.Boolean true -> true
+  | Logic.Operation (Implies, [ Logic.Boolean false; _ ])
+  | Logic.Operation (Implies, [ _; Logic.Boolean true ]) ->
+      true
+  | _ -> false
+
+let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_conditional
+    ~path ~facts (check : Vc.check) : Obligation.t option =
+  let env = runner.env in
   let code = Catalog.Prover_description.find_code check.obligation in
   let guarded = find_guarded_capability check.obligation code in
   let is_skipped_by_ruled_out =
@@ -35,51 +53,79 @@ let build_obligation (theory : Theory.t) ~substitution ~only_conditional ~path ~
   | None -> None
   | Some instance_condition ->
       let condition = Logic.conjunction (List.rev path) in
-      let goal = Logic.( ==> ) condition check.goal in
-      if (not check.is_proven_by_evaluation) && Logic.is_valid goal then None
+      let initial_goal = Logic.( ==> ) condition check.goal in
+      if
+        (not check.is_proven_by_evaluation)
+        && Option.is_none check.cost_comparison
+        && is_trivially_valid initial_goal
+      then None
       else
-        let raw_query : Logic.query =
-          {
-            declarations = Symbols.list_declarations (Theory.symbols theory);
-            facts = Theory.list_axioms theory @ List.rev facts;
-            goal;
-          }
+        let local_facts = List.rev facts in
+        let closed_axioms = Axioms.close axioms ~facts:local_facts ~goal:initial_goal in
+        let obligation, effective_check_goal =
+          match check.cost_comparison with
+          | Some (spent, amount) ->
+              let unstated =
+                List.filter
+                  (fun unbounded ->
+                    not (List.mem unbounded (Axioms.list_unbounded_method_costs axioms amount)))
+                  (Axioms.list_unbounded_method_costs axioms spent)
+              in
+              if unstated = [] then (check.obligation, check.goal)
+              else
+                let updated_obligation : Catalog.Prover.obligation =
+                  match check.obligation with
+                  | Cost_promise { promise; _ } -> Cost_promise { unstated; promise }
+                  | other -> other
+                in
+                (updated_obligation, Logic.Boolean false)
+          | None -> (check.obligation, check.goal)
         in
-        let prepared =
-          if check.is_bit_vector then Bit_vector.expand_query raw_query else raw_query
-        in
-        let pruned =
-          Logic.declare_derived ~find_signature:Signatures.find_signature
-            ~list_constructors:(Encoding.list_constructors env)
-            (Logic.prune ~find_signature:Signatures.find_signature
-               ~list_axioms:Signatures.list_axioms prepared)
-        in
-        Some
-          {
-            obligation = check.obligation;
-            instance = { builtins = []; condition = instance_condition };
-            location = check.location;
-            cited = check.cited;
-            query = pruned;
-            has_untriggered_written_fact =
-              Logic.has_untriggered_fact pruned ~is_counted:(Theory.is_written_quantifier theory);
-            withheld =
-              List.sort_uniq Path.compare
-                (List.filter_map
-                   (function
-                     | Logic.Function (symbol, _, _) -> Theory.find_withheld theory symbol
-                     | Constant _ | Definition _ | Datatype _ -> None)
-                   pruned.declarations);
-            refutation =
-              (match check.goal with
-              | Logic.Boolean false -> None
-              | _ ->
-                  let refuted = Logic.( ==> ) condition (Logic.not_ check.goal) in
-                  Some (if check.is_bit_vector then Bit_vector.expand_term refuted else refuted));
-          }
+        let goal = Logic.( ==> ) condition effective_check_goal in
+        if (not check.is_proven_by_evaluation) && is_trivially_valid goal then None
+        else
+          let raw_query : Logic.query =
+            {
+              declarations = Symbols.list_declarations runner.symbols;
+              facts = closed_axioms @ local_facts;
+              goal;
+            }
+          in
+          let prepared =
+            if check.is_bit_vector then Bit_vector.expand_query raw_query else raw_query
+          in
+          let pruned =
+            Logic.declare_derived ~find_signature:Signatures.find_signature
+              ~list_constructors:(Encoding.list_constructors env)
+              (Logic.prune ~find_signature:Signatures.find_signature
+                 ~list_axioms:Signatures.list_axioms prepared)
+          in
+          Some
+            {
+              obligation;
+              instance = { builtins = []; condition = instance_condition };
+              location = check.location;
+              cited = check.cited;
+              query = pruned;
+              has_untriggered_written_fact =
+                Logic.has_untriggered_fact pruned ~is_counted:is_written_quantifier;
+              withheld =
+                List.sort_uniq Path.compare
+                  (List.filter_map
+                     (function
+                       | Logic.Function (symbol, _, _) -> Axioms.find_withheld axioms symbol
+                       | Constant _ | Definition _ | Datatype _ -> None)
+                     pruned.declarations);
+              refutation =
+                (match effective_check_goal with
+                | Logic.Boolean false -> None
+                | _ ->
+                    let refuted = Logic.( ==> ) condition (Logic.not_ effective_check_goal) in
+                    Some (if check.is_bit_vector then Bit_vector.expand_term refuted else refuted));
+            }
 
-let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~obligations
-    (block : Vc.block) : Logic.term list * Obligation.t list =
+let rec walk (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~only_conditional ~path ~facts
+    ~obligations (block : Vc.block) : Logic.term list * Obligation.t list =
   let qualify_local local_path fact =
     match local_path with
     | [] -> fact
@@ -87,7 +133,9 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
   in
   let rec step path local_path facts exported obligations = function
     | [] -> (List.rev exported, obligations)
-    | Vc.Hole _ :: rest -> step path local_path facts exported obligations rest
+    | Vc.Note note :: rest ->
+        Axioms.register_note axioms note;
+        step path local_path facts exported obligations rest
     | Vc.Assume (Logic.Boolean true) :: rest -> step path local_path facts exported obligations rest
     | Vc.Assume fact :: rest ->
         step path local_path (fact :: facts)
@@ -97,7 +145,9 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
     | Vc.Guard condition :: rest ->
         step (condition :: path) (condition :: local_path) facts exported obligations rest
     | Vc.Assert check :: rest ->
-        let emitted = build_obligation theory ~substitution ~only_conditional ~path ~facts check in
+        let emitted =
+          build_obligation runner axioms ~substitution ~only_conditional ~path ~facts check
+        in
         let obligations =
           match emitted with Some obligation -> obligation :: obligations | None -> obligations
         in
@@ -105,14 +155,14 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
           match (emitted, check.goal) with
           | _, Logic.Boolean true -> (facts, exported)
           | Some _, goal -> (goal :: facts, qualify_local local_path goal :: exported)
-          | None, goal when not (Logic.is_refuted goal) ->
+          | None, goal when goal <> Logic.Boolean false ->
               (goal :: facts, qualify_local local_path goal :: exported)
           | None, _ -> (facts, exported)
         in
         step path local_path facts exported obligations rest
     | Vc.Scope inner :: rest ->
         let _, obligations =
-          walk theory ~substitution ~only_conditional ~path ~facts ~obligations inner
+          walk runner axioms ~substitution ~only_conditional ~path ~facts ~obligations inner
         in
         step path local_path facts exported obligations rest
     | Vc.Branch arms :: rest ->
@@ -121,7 +171,7 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
           List.fold_left
             (fun (facts, exported, obligations) ({ guard; body } : Vc.arm) ->
               let arm_assumes, obligations =
-                walk theory ~substitution ~only_conditional ~path:(guard :: path)
+                walk runner axioms ~substitution ~only_conditional ~path:(guard :: path)
                   ~facts:incoming_facts ~obligations body
               in
               let guarded = List.map (fun fact -> Logic.( ==> ) guard fact) arm_assumes in
@@ -133,9 +183,15 @@ let rec walk (theory : Theory.t) ~substitution ~only_conditional ~path ~facts ~o
   in
   step path [] facts [] obligations block
 
-let generate ?(substitution = Types.no_substitution) ?(only_conditional = false) (theory : Theory.t)
-    (block : Vc.block) =
+let generate ?(substitution = Types.no_substitution) ?(only_conditional = false)
+    (runner : Spec.runner) ~lambda_costs (block : Vc.block) =
+  let axioms = Axioms.create runner ~lambda_costs in
   let _, obligations =
-    walk theory ~substitution ~only_conditional ~path:[] ~facts:[] ~obligations:[] block
+    walk runner axioms ~substitution ~only_conditional ~path:[] ~facts:[] ~obligations:[] block
   in
-  List.rev obligations
+  {
+    obligations = List.rev obligations;
+    holes = Axioms.list_holes axioms;
+    evaluated_constants = Axioms.list_evaluated_constants axioms;
+    undecided = Axioms.list_undecided axioms;
+  }

@@ -36,9 +36,8 @@ let is_static ~has_own_generics (amount : Mir.formula) =
            | Result | Entry _ | Visited | Final_result -> true
            | Identical _ | Applied _ | Method_cost _ | Map _ | Quantified _ -> false))
 
-let find_static_bound theory (metric : Language.Metric.t) (clauses : Contracts.clauses)
-    ~has_own_generics ~substitution ~self_type =
-  let env = Theory.env theory in
+let find_static_bound (env : Env.t) ~eval_formula (metric : Language.Metric.t)
+    (clauses : Contracts.clauses) ~has_own_generics ~substitution ~self_type =
   let counter = Costs.make_operand_counter metric in
   let substitution = Types.combine_substitutions substitution clauses.bindings in
   List.find_map
@@ -56,7 +55,7 @@ let find_static_bound theory (metric : Language.Metric.t) (clauses : Contracts.c
           when is_static ~has_own_generics amount -> (
             try
               let bound, _ =
-                Theory.eval_formula theory ~source:clauses.callee ~substitution
+                eval_formula ~source:clauses.callee ~substitution
                   ~self:(Some (self_type, Logic.Symbol (Symbols.make_variable "static.self")))
                   ~locals:[] ~result:None ~binders:[] amount
               in
@@ -68,13 +67,12 @@ let find_static_bound theory (metric : Language.Metric.t) (clauses : Contracts.c
         | (Units | At_most | Exactly), (Order_of _ | At_most _ | Exactly _) -> None)
     clauses.costs
 
-let find_method_cost_bound theory (metric : Language.Metric.t) (method_ : Path.t) ~trait_arguments
-    self_type =
-  let env = Theory.env theory in
-  let holds ty = Potentials.may_hold_potential theory ty in
+let find_method_cost_bound (env : Env.t) (symbols : Symbols.t) ~eval_formula ~eval_body_cost
+    (metric : Language.Metric.t) (method_ : Path.t) ~trait_arguments self_type =
+  let holds ty = Potentials.may_hold_potential env symbols ty in
   let includes_created_potential = metric = Time in
   match method_ with
-  | Method { owner = trait; name; receiver } -> (
+  | Method { owner = trait; name } -> (
       if Well_known.is Copyable trait then
         if is_plain env self_type && not (holds self_type) then
           Some (Costs.least_amount (Metric metric))
@@ -83,7 +81,7 @@ let find_method_cost_bound theory (metric : Language.Metric.t) (method_ : Path.t
         let reference : Types.trait_reference = { trait; trait_arguments; associated = [] } in
         match Encoding.find_impl env reference self_type with
         | Some (impl, substitution) -> (
-            let path = Path.Method { owner = impl; name; receiver } in
+            let path = Path.Method { owner = impl; name } in
             match Interface.Impls.read_signature env.lookups.interface path with
             | Some (signature : Types.signature) -> (
                 let impl_generics =
@@ -117,12 +115,12 @@ let find_method_cost_bound theory (metric : Language.Metric.t) (method_ : Path.t
                   if includes_created_potential && not creates_no_potential then None
                   else
                     Option.bind
-                      (Contracts.find_method_contract env reference name receiver
+                      (Contracts.find_method_contract env reference name
                          (Impl { impl; substitution }))
                       (fun contract ->
                         List.find_map
                           (fun (clauses : Contracts.clauses) ->
-                            find_static_bound theory metric clauses ~has_own_generics
+                            find_static_bound env ~eval_formula metric clauses ~has_own_generics
                               ~substitution:
                                 (if clauses.inherited then
                                    Contracts.make_trait_substitution env.lookups reference self_type
@@ -132,33 +130,35 @@ let find_method_cost_bound theory (metric : Language.Metric.t) (method_ : Path.t
                 in
                 match (stated_bound, impl) with
                 | Some bound, _ -> Some bound
-                | None, Derived _
+                | None, Impl { is_derived = true; _ }
                   when signature.receiver = None && signature.parameters = []
                        && not has_own_generics ->
-                    Theory.eval_body_cost theory metric path ~substitution ~self_type
+                    eval_body_cost metric path ~substitution ~self_type
                 | None, _ -> None)
             | None -> None)
         | None -> None)
   | _ -> None
 
-let make_method_cost theory (metric : Language.Metric.t) (method_ : Path.t) ~trait_arguments
-    self_type =
-  let symbol = Logic.Symbol.Method_cost { metric; method_; trait_arguments; self_type } in
-  Theory.emit_once_method_cost theory symbol (fun () ->
-      let least = Costs.least_amount (Metric metric) in
-      Theory.add_axiom theory (Logic.less_equal least (Logic.Symbol symbol));
-      match find_method_cost_bound theory metric method_ ~trait_arguments self_type with
-      | Some bound ->
-          Theory.add_axiom theory
-            (Logic.less_equal (Logic.Symbol symbol) (Logic.larger bound least))
-      | None -> Theory.note_unbounded_method_cost theory symbol method_ ~self_type);
-  Logic.Symbol symbol
+let make_method_cost (metric : Language.Metric.t) (method_ : Path.t) ~trait_arguments self_type =
+  Logic.Symbol (Logic.Symbol.Method_cost { metric; method_; trait_arguments; self_type })
 
-let compute_method_cost theory (metric : Language.Metric.t) (callee : Callee.t) =
+let axioms_for_method_cost (env : Env.t) (symbols : Symbols.t) ~eval_formula ~eval_body_cost
+    (metric : Language.Metric.t) (method_ : Path.t) ~trait_arguments self_type =
+  let symbol = Logic.Symbol.Method_cost { metric; method_; trait_arguments; self_type } in
+  let least = Costs.least_amount (Metric metric) in
+  let lower_bound = Logic.less_equal least (Logic.Symbol symbol) in
+  match find_method_cost_bound env symbols ~eval_formula ~eval_body_cost metric method_
+          ~trait_arguments self_type
+  with
+  | Some bound ->
+      ([ lower_bound; Logic.less_equal (Logic.Symbol symbol) (Logic.larger bound least) ], false)
+  | None -> ([ lower_bound ], true)
+
+let compute_method_cost (metric : Language.Metric.t) (callee : Callee.t) =
   match callee.target with
-  | Definition { trait_method = Some { trait; name; receiver; self_type; _ }; _ } ->
-      make_method_cost theory metric
-        (Path.Method { owner = trait.trait; name; receiver })
+  | Definition { trait_method = Some { trait; name; self_type; _ }; _ } ->
+      make_method_cost metric
+        (Path.Method { owner = trait.trait; name })
         ~trait_arguments:trait.trait_arguments self_type
   | Definition _ | Function_value | Intrinsic _ ->
       Env.raise_unsupported Whole_definition (Metric_of_non_trait_method metric)
@@ -172,8 +172,7 @@ let has_method_cost (env : Env.t) (definition : Callee.definition) =
       | None -> true)
   | None -> false
 
-let make_callback_cost theory ?(bound = []) (metric : Language.Metric.t) (ty : Types.ty) term =
-  let env = Theory.env theory in
+let make_callback_cost (metric : Language.Metric.t) (ty : Types.ty) term =
   let stated_by_type =
     match ty with
     | Types.Function { costs; _ } -> Costs.find_stated_operand costs metric
@@ -183,25 +182,25 @@ let make_callback_cost theory ?(bound = []) (metric : Language.Metric.t) (ty : T
   | Some stated -> stated
   | None ->
       let sort = Encoding.sort_of ty in
-      let symbol = Logic.Symbol.Callback_cost { metric; sort } in
-      let cost = Logic.Apply (symbol, [ term ]) in
-      let least = Costs.least_amount (Metric metric) in
-      if not (Logic.mentions bound term) then
-        Theory.emit_once_callback_cost theory cost (fun () ->
-            let stated_by_signature =
-              match term with
-              | Logic.Symbol (Function_value { callee; _ }) ->
-                  Option.bind (Interface.Impls.read_signature env.lookups.interface callee)
-                    (fun (signature : Types.signature) ->
-                      Costs.find_stated_operand signature.costs metric)
-              | _ -> None
-            in
-            let known_cost =
-              match stated_by_signature with
-              | Some _ as stated -> stated
-              | None -> Theory.find_lambda_cost theory term metric
-            in
-            match known_cost with
-            | None -> Theory.add_axiom theory (Logic.less_equal least cost)
-            | Some value -> Theory.define_term theory cost (Logic.larger least value));
-      cost
+      Logic.Apply (Logic.Symbol.Callback_cost { metric; sort }, [ term ])
+
+let axioms_for_callback_cost (env : Env.t) ~find_lambda_cost (metric : Language.Metric.t)
+    (sort : Logic.sort) term : Logic.term list =
+  let symbol = Logic.Symbol.Callback_cost { metric; sort } in
+  let cost = Logic.Apply (symbol, [ term ]) in
+  let least = Costs.least_amount (Metric metric) in
+  let stated_by_signature =
+    match term with
+    | Logic.Symbol (Function_value { callee; _ }) ->
+        Option.bind (Interface.Impls.read_signature env.lookups.interface callee)
+          (fun (signature : Types.signature) -> Costs.find_stated_operand signature.costs metric)
+    | _ -> None
+  in
+  let known_cost =
+    match stated_by_signature with
+    | Some _ as stated -> stated
+    | None -> find_lambda_cost term metric
+  in
+  match known_cost with
+  | None -> [ Logic.less_equal least cost ]
+  | Some value -> [ Logic.equal cost (Logic.larger least value) ]

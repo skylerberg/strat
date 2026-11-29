@@ -1,7 +1,6 @@
 type trait_method = {
   trait : Types.trait_reference;
   name : string;
-  receiver : Path.receiver;
   self_type : Types.ty;
   evidence : Types.evidence;
 }

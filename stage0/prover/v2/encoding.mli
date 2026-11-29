@@ -69,3 +69,5 @@ val make_sequence_length_symbol : Types.ty -> Logic.symbol
 val make_sequence_at_symbol : Types.ty -> Logic.symbol
 val make_rank_term : Types.ty -> Logic.term -> Logic.term
 val make_float_equal : Logic.term -> Logic.term -> Logic.term
+val make_power_term : Logic.term -> Logic.term -> Logic.term
+val make_log_term : Logic.term -> Logic.term

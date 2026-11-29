@@ -1,24 +1,40 @@
+val make_runner :
+  ?induction_bound:Logic.term ->
+  ?find_induction_premise:Spec.induction_premise_finder ->
+  ?check_spec_call:Spec.spec_call_checker ->
+  Env.t ->
+  Symbols.t ->
+  Spec.runner
+
 val lower_body :
-  Theory.t ->
+  Vc.builder ->
+  Spec.runner ->
+  lambda_costs:Charges.lambda_costs ->
   source:Env.source ->
   substitution:Types.substitution ->
   is_ghost:bool ->
-  ?derived_default_for:Types.ty ->
   ?lambdas:Mir.body array ->
   ?callbacks:(Locals.local * string * Mir.callback) list ->
   ?charges:Charges.tracker ->
+  ?exits:Places.exit_handlers ->
   termination:Termination.t option ->
   Store.t ->
   Mir.body ->
-  Vc.block * Lower_state.outcome
+  unit
 
-val lower_body_for_cost :
-  Theory.t ->
-  source:Env.source ->
+val eval_body_cost :
+  Spec.runner ->
+  Language.Metric.t ->
+  Path.t ->
   substitution:Types.substitution ->
-  counter:Costs.counter ->
-  Types.ty ->
-  Mir.body ->
+  self_type:Types.ty ->
   Logic.term option
 
-val eval_spec : Theory.spec_evaluator
+val eval_initializer :
+  Spec.runner ->
+  source:Env.source ->
+  substitution:Types.substitution ->
+  Mir.t ->
+  (Logic.term * Logic.term list) option
+
+val eval_spec : in_axiom:bool -> Spec.context -> Mir.formula -> Vc.evaluated

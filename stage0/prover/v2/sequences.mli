@@ -7,13 +7,13 @@ type element_write = {
   valid_assumption : Logic.term;
 }
 
-val make_length : Theory.t -> Types.ty -> Logic.term -> Logic.term
-val make_at : Theory.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term
-val make_range : Theory.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term
-val model_of : Theory.t -> Types.ty -> Logic.term -> (Types.ty * Logic.term) option
+val make_length : Types.ty -> Logic.term -> Logic.term
+val make_at : Types.ty -> Logic.term -> Logic.term -> Logic.term
+val make_range : Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term
+val model_of : Env.t -> Types.ty -> Logic.term -> (Types.ty * Logic.term) option
 
 val read_element :
-  Theory.t ->
+  Env.t ->
   source:Env.source ->
   origin:Core.origin ->
   is_ghost:bool ->
@@ -23,7 +23,8 @@ val read_element :
   Vc.evaluated
 
 val write_element :
-  Theory.t ->
+  Env.t ->
+  Symbols.t ->
   source:Env.source ->
   origin:Core.origin ->
   Types.ty ->
@@ -33,7 +34,8 @@ val write_element :
   element_write
 
 val read_range :
-  Theory.t ->
+  Env.t ->
+  Symbols.t ->
   source:Env.source ->
   origin:Core.origin ->
   is_ghost:bool ->
@@ -44,7 +46,8 @@ val read_range :
   Vc.evaluated
 
 val write_range :
-  Theory.t ->
+  Env.t ->
+  Symbols.t ->
   source:Env.source ->
   origin:Core.origin ->
   Types.ty ->
@@ -54,16 +57,19 @@ val write_range :
   Logic.term ->
   Vc.evaluated
 
-val make_empty_sum_axiom : Theory.t -> Types.ty -> Logic.term -> Logic.term
+val make_empty_sum_axiom : Symbols.t -> Types.ty -> Logic.term -> Logic.term
 
 val make_append_axioms :
-  Theory.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term list
+  Symbols.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term list
 
-val build_array : Theory.t -> Types.ty -> Logic.term list -> Logic.term * Logic.term list
-val eval_literal : Theory.t -> Language.Literal.t -> Types.ty -> Logic.term * Logic.term list
+val build_array : Symbols.t -> Types.ty -> Logic.term list -> Logic.term * Logic.term list
+
+val eval_literal :
+  Env.t -> Symbols.t -> Language.Literal.t -> Types.ty -> Logic.term * Logic.term list
 
 val eval_map :
-  Theory.t ->
+  Env.t ->
+  Symbols.t ->
   source:Env.source ->
   origin:Core.origin ->
   Types.ty ->
@@ -71,7 +77,8 @@ val eval_map :
   Vc.evaluated
 
 val eval_buffer_intrinsic :
-  Theory.t ->
+  Env.t ->
+  Symbols.t ->
   source:Env.source ->
   origin:Core.origin ->
   Intrinsic.buffer ->
@@ -81,7 +88,8 @@ val eval_buffer_intrinsic :
   Vc.evaluated
 
 val eval_runtime_intrinsic :
-  Theory.t ->
+  Env.t ->
+  Symbols.t ->
   source:Env.source ->
   origin:Core.origin ->
   Intrinsic.runtime ->

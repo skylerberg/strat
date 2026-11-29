@@ -10,11 +10,42 @@ type callable_knowledge =
   | Callback_parameter of { name : string; contract : Mir.callback }
   | Unknown_callable
 
-type active_lend = {
+type passed_arg = {
+  position : int;
+  mode : Language.Mode.t;
+  place : Mir.place option;
+  type_ : Types.ty;
+  declared_type : Types.ty;
+  term : Logic.term;
+}
+
+type lend_target =
+  | Storage_element of {
+      storage_place : Mir.place;
+      storage_type : Types.ty;
+      element_type : Types.ty;
+      index : Logic.term;
+      origin : Core.origin;
+      location : Obligation.location;
+    }
+  | Contract_call of {
+      origin : Core.origin;
+      location : Obligation.location;
+      callee : Callee.t;
+      definition : Callee.definition;
+      contract : Contracts.contract;
+      passed_args : passed_arg list;
+      lent_term : Logic.term;
+      part_type : Types.ty;
+      declared_part_type : Types.ty;
+      is_recursive : bool;
+    }
+
+and active_lend = {
   part_key : Locals.local;
   part_type : Types.ty;
   loan_id : int option;
-  finish : t -> Logic.term -> Vc.block * t;
+  target : lend_target;
 }
 
 and element_access = {
@@ -33,9 +64,6 @@ and t = {
   locals : Logic.term Locals.t;
   types : Types.ty Locals.t;
   old_locals : Logic.term Locals.t;
-  self : Logic.term option;
-  old_self : Logic.term option;
-  self_type : Types.ty option;
   aliases : (Logic.term * Mir.place) list Locals.t;
   changed_in_place : Mir.local list;
   valid_terms : (Types.ty * Logic.term) list;
@@ -55,13 +83,12 @@ val set_spent : t -> (Costs.counter * Logic.term) list -> t
 val is_conditional_counter : t -> Costs.counter -> bool
 val push_provided : t -> Mir.provided list -> t
 val bind : t -> Locals.local -> Types.ty -> Logic.term -> t
-val bind_self : t -> Types.ty -> Logic.term -> t
 val with_visited : t -> Logic.term option -> t
 val add_lend : t -> active_lend -> t
 val attach_loan : t -> int -> Locals.local -> t
-val finish_lends_for_loans : t -> int list -> Vc.block * t
-val finish_lends_for_locals : t -> Locals.local list -> Vc.block * t
-val finish_all_lends : t -> Vc.block * t
+val pop_lends_for_loans : t -> int list -> active_lend list * t
+val pop_lends_for_locals : t -> Locals.local list -> active_lend list * t
+val pop_all_lends : t -> active_lend list * t
 val record_element_access : t -> element_access -> t
 val record_callable : t -> Locals.local -> callable_knowledge -> t
 val find_callable : t -> Locals.local -> callable_knowledge option
@@ -72,10 +99,10 @@ val note_valid : t -> Types.ty -> Logic.term -> t
 val is_known_valid : t -> Types.ty -> Logic.term -> bool
 val remove_locals : t -> Locals.local list -> t
 val merge : condition:Logic.term -> t -> t -> t
-val havoc_parts : Theory.t -> t -> (Locals.local * string list) list -> Vc.block * t
+val havoc_parts : Vc.builder -> Env.t -> Symbols.t -> t -> (Locals.local * string list) list -> t
 
 val to_spec_context :
-  Theory.t ->
+  Spec.runner ->
   source:Env.source ->
   substitution:Types.substitution ->
   ?result:Logic.term ->

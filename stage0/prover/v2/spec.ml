@@ -1,13 +1,29 @@
-type context = {
-  theory : Theory.t;
+type induction_premise_finder =
+  callee:Path.t ->
+  Contracts.clauses ->
+  substitution:Types.substitution ->
+  inputs:Logic.term list ->
+  Logic.term option
+
+type spec_call_checker =
+  origin:Core.origin -> Callee.t -> (int * Types.ty * Logic.term) list -> Vc.check list
+
+type runner = {
+  env : Env.t;
+  symbols : Symbols.t;
+  eval_spec : in_axiom:bool -> context -> Mir.formula -> Vc.evaluated;
+  induction_bound : Logic.term option;
+  find_induction_premise : induction_premise_finder option;
+  check_spec_call : spec_call_checker option;
+}
+
+and context = {
+  runner : runner;
   source : Env.source;
   substitution : Types.substitution;
   locals : Logic.term Locals.t;
   types : Types.ty Locals.t;
   old_locals : Logic.term Locals.t;
-  self : Logic.term option;
-  old_self : Logic.term option;
-  self_type : Types.ty option;
   result : Logic.term option;
   final_result : Logic.term option;
   visited : Logic.term option;
@@ -15,60 +31,50 @@ type context = {
   binders : (Logic.symbol * Logic.sort * Logic.term) list;
   holds_when : Types.condition;
   evaluating_requires : Path.t list;
+  limiting : Logic.symbol list;
 }
 
 type evaluated = Vc.evaluated = {
   term : Logic.term;
   assumptions : Logic.term list;
   checks : Vc.check list;
+  notes : Vc.note list;
 }
 
 type requirement_result = { evaluated : Vc.evaluated; check : Vc.check }
 
-let bind_clauses theory (clauses : Contracts.clauses) ~substitution ~entries ~exits ~result
-    ?final_result ?(binders = []) () : context =
-  let env = Theory.env theory in
-  let self = ref None in
-  let old_self = ref None in
-  let self_type = ref None in
+let with_available (runner : runner) available =
+  { runner with env = { runner.env with available; declared_uses = None } }
+
+let bind_clauses (runner : runner) (clauses : Contracts.clauses) ~substitution ~entries ~exits
+    ~result ?final_result ?(binders = []) () : context =
   let locals, old_locals, types =
     List.fold_left
       (fun (locals, old_locals, types) (index, (parameter : Mir.parameter)) ->
-        let ty = Encoding.substitute_type env substitution parameter.type_ in
+        let ty = Encoding.substitute_type runner.env substitution parameter.type_ in
+        let key = Locals.Core_local parameter.local in
         let entry = List.assoc_opt index entries in
         let exit_val = List.assoc_opt index exits in
-        match parameter.local with
-        | Self ->
-            self_type := Some ty;
-            old_self := entry;
-            self := Option.fold ~none:entry ~some:Option.some exit_val;
-            (locals, old_locals, types)
-        | local ->
-            let key = Locals.Core_local local in
-            let types = Locals.add key ty types in
-            let old_locals =
-              match entry with Some term -> Locals.add key term old_locals | None -> old_locals
-            in
-            let locals =
-              match exit_val with
-              | Some term -> Locals.add key term locals
-              | None -> (
-                  match entry with Some term -> Locals.add key term locals | None -> locals)
-            in
-            (locals, old_locals, types))
+        let types = Locals.add key ty types in
+        let old_locals =
+          match entry with Some term -> Locals.add key term old_locals | None -> old_locals
+        in
+        let locals =
+          match (exit_val, entry) with
+          | Some term, _ | None, Some term -> Locals.add key term locals
+          | None, None -> locals
+        in
+        (locals, old_locals, types))
       (Locals.empty, Locals.empty, Locals.empty)
       (List.mapi (fun index parameter -> (index, parameter)) clauses.parameters)
   in
   {
-    theory;
+    runner;
     source = clauses.callee;
     substitution;
     locals;
     types;
     old_locals;
-    self = !self;
-    old_self = !old_self;
-    self_type = !self_type;
     result;
     final_result;
     visited = None;
@@ -76,37 +82,56 @@ let bind_clauses theory (clauses : Contracts.clauses) ~substitution ~entries ~ex
     binders;
     holds_when = [];
     evaluating_requires = [];
+    limiting = [];
   }
 
 let eval (ctx : context) (formula : Mir.formula) : evaluated =
-  Theory.eval_spec ctx.theory ~in_axiom:false
-    {
-      source = ctx.source;
-      substitution = ctx.substitution;
-      locals = ctx.locals;
-      types = ctx.types;
-      old_locals = ctx.old_locals;
-      self = ctx.self;
-      old_self = ctx.old_self;
-      self_type = ctx.self_type;
-      result = ctx.result;
-      final_result = ctx.final_result;
-      visited = ctx.visited;
-      lambdas = ctx.lambdas;
-      binders = ctx.binders;
-      holds_when = ctx.holds_when;
-      evaluating_requires = ctx.evaluating_requires;
-    }
-    formula
+  ctx.runner.eval_spec ~in_axiom:false ctx formula
 
-let eval_requirements theory ~location ~callee_path ~(entry_clauses : Contracts.clauses) ~entry_sub
-    ~req_ctx ~filter_capability =
-  let env = Theory.env theory in
+let eval_formula (runner : runner) ?(in_axiom = true) ?(limiting = []) ~source ~substitution ~self
+    ~locals ~result ~binders (formula : Mir.formula) =
+  let all_locals =
+    match self with
+    | Some (ty, term) -> (Locals.Core_local Self, ty, term) :: locals
+    | None -> locals
+  in
+  let local_map =
+    List.fold_left (fun map (key, _, term) -> Locals.add key term map) Locals.empty all_locals
+  in
+  let type_map =
+    List.fold_left (fun map (key, ty, _) -> Locals.add key ty map) Locals.empty all_locals
+  in
+  let ev =
+    runner.eval_spec ~in_axiom
+      {
+        runner;
+        source;
+        substitution;
+        locals = local_map;
+        types = type_map;
+        old_locals = local_map;
+        result;
+        final_result = None;
+        visited = None;
+        lambdas = formula.lambdas;
+        binders;
+        holds_when = formula.holds_when;
+        evaluating_requires = [];
+        limiting;
+      }
+      formula
+  in
+  (ev.term, ev.assumptions, ev.notes)
+
+let eval_requirements ~location ~callee_path ~(entry_clauses : Contracts.clauses) ~entry_sub
+    ~(req_ctx : context) ~filter_capability =
+  let env = req_ctx.runner.env in
   let req_ctx = { req_ctx with evaluating_requires = callee_path :: req_ctx.evaluating_requires } in
+  let undecided_notes = ref [] in
   let eval_one make_obligation (req : Mir.requirement) =
     match Conditions.decide env ~substitution:entry_sub req.clause.holds_when with
     | Elsewhere (Some undecided) ->
-        Theory.note_undecided_condition theory undecided;
+        if undecided <> [] then undecided_notes := Vc.Undecided undecided :: !undecided_notes;
         None
     | Elsewhere None -> None
     | Always | In_run _ ->
@@ -152,7 +177,7 @@ let eval_requirements theory ~location ~callee_path ~(entry_clauses : Contracts.
               conditional.unless)
       entry_clauses.conditional_uses
   in
-  (reqs, cond_uses)
+  (reqs, cond_uses, List.rev !undecided_notes)
 
 let inspect_lend_mentions (formula : Mir.formula) =
   let has_final = ref false in

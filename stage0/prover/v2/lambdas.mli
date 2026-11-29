@@ -1,7 +1,7 @@
 val verify_lambda :
-  lower_statements:
-    (Lower_state.context -> Store.t -> Mir.statement list -> Vc.block * Lower_state.outcome) ->
-  Lower_state.context ->
+  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  Vc.builder ->
+  Places.context ->
   Store.t ->
   body_index:int ->
   captures:(Core.local * Types.ty * Logic.term * bool) list ->
@@ -9,35 +9,40 @@ val verify_lambda :
   lam_term:Logic.term ->
   cb_opt:(Contracts.clauses * Types.substitution * (int * Logic.term) list * Mir.callback) option ->
   lam_origin:Core.origin ->
-  Vc.block
+  unit
 
 val verify_function_ref :
-  Lower_state.context ->
+  Vc.builder ->
+  Places.context ->
   path:Path.t ->
   instantiation:Types.instantiation ->
   fn_ty:Types.ty ->
   fn_val:Logic.term ->
   cb_opt:(Contracts.clauses * Types.substitution * (int * Logic.term) list * Mir.callback) option ->
   origin:Core.origin ->
-  Vc.block
+  unit
 
 val verify_callback_arguments :
-  lower_statements:
-    (Lower_state.context -> Store.t -> Mir.statement list -> Vc.block * Lower_state.outcome) ->
-  Lower_state.context ->
+  lower_statements:(Vc.builder -> Places.context -> Store.t -> Mir.statement list -> Places.outcome) ->
+  Vc.builder ->
+  Places.context ->
   Store.t ->
   Callee.t ->
-  Mir.call ->
-  Calls.passed list ->
-  Vc.block
+  Store.passed_arg list ->
+  arg_origins:Core.origin option list ->
+  call_origin:Core.origin ->
+  unit
 
 val lower_indirect_call :
-  Lower_state.context ->
+  Vc.builder ->
+  Places.context ->
   Store.t ->
   callee:Callee.t ->
-  callee_op:Mir.operand ->
+  callee_place:Mir.place option ->
+  callee_term:Logic.term ->
+  fn_ty:Types.ty ->
+  values:Store.passed_arg list ->
   origin:Core.origin ->
   result_type:Types.ty ->
   declared_result_type:Types.ty ->
-  Calls.passed list ->
-  Vc.block * Store.t * Logic.term
+  Store.t * Logic.term

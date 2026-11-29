@@ -1,7 +1,7 @@
 let pure = Vc.pure
 let is_nan value = Logic.Operation (Fp_is_nan, [ value ])
 
-let allows_panic (theory : Theory.t) =
+let allows_panic (env : Env.t) =
   List.exists
     (function
       | Types.Built_in Language.Builtin_capability.Panic
@@ -9,10 +9,10 @@ let allows_panic (theory : Theory.t) =
       | Types.Capability_unless_values (Built_in Panic) ->
           true
       | _ -> false)
-    (Types.list_capabilities (Theory.env theory).available)
+    (Types.list_capabilities env.available)
 
-let panic_check ?(is_spec = false) theory location obligation goal =
-  if (not is_spec) && allows_panic theory then [] else [ Vc.make_check location obligation goal ]
+let panic_check ?(is_spec = false) env location obligation goal =
+  if (not is_spec) && allows_panic env then [] else [ Vc.make_check location obligation goal ]
 
 let make_float_of_integer (exponent, significand) rounding_mode integer =
   Logic.Operation
@@ -33,8 +33,7 @@ let make_float_literal (exponent, significand) value =
         Logic.Bits (fraction, Z.extract bits 0 fraction);
       ] )
 
-let make_float_equal left right =
-  Logic.(Operation (Fp_eq, [ left; right ]) ||| (is_nan left &&& is_nan right))
+let make_float_equal left right = Encoding.make_float_equal left right
 
 let make_float_less left right =
   Logic.(not_ (is_nan left) &&& is_nan right ||| Operation (Fp_lt, [ left; right ]))
@@ -57,18 +56,18 @@ let compare_terms ty (compared : Language.Comparison.t) left right =
     | Greater -> Logic.greater left right
     | Greater_equal -> Logic.greater_equal left right
 
-let convert_from_integer ?(is_spec = false) theory ~source ~origin ty term : Vc.evaluated =
-  let location = Env.locate (Theory.env theory) source origin in
+let convert_from_integer ?(is_spec = false) env ~source ~origin ty term : Vc.evaluated =
+  let location = Env.locate env source origin in
   let checks =
-    panic_check ~is_spec theory location
+    panic_check ~is_spec env location
       (Out_of_range { at = Env.quote source origin; type_ = ty })
       (Encoding.make_in_range ty term)
   in
-  { term; assumptions = [ Encoding.make_in_range ty term ]; checks }
+  Vc.make_evaluated ~assumptions:[ Encoding.make_in_range ty term ] ~checks term
 
 let find_width (ty : Types.ty) = Option.map fst (Types.find_integer_bits ty)
 
-let declare_opaque theory ty operation arguments : Vc.evaluated =
+let declare_opaque symbols ty operation arguments : Vc.evaluated =
   let sorts = List.map (fun _ -> Logic.Int) arguments in
   let integer =
     Option.map
@@ -77,13 +76,13 @@ let declare_opaque theory ty operation arguments : Vc.evaluated =
       (find_width ty)
   in
   let symbol = Logic.Symbol.Opaque_operation { operation; type_ = ty; integer } in
-  Symbols.declare (Theory.symbols theory) (Logic.Function (symbol, sorts, Encoding.sort_of ty));
+  Symbols.declare symbols (Logic.Function (symbol, sorts, Encoding.sort_of ty));
   let term = Logic.Apply (symbol, arguments) in
-  { term; assumptions = [ Encoding.make_in_range ty term ]; checks = [] }
+  Vc.make_evaluated ~assumptions:[ Encoding.make_in_range ty term ] term
 
-let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.scalar) left right :
+let eval_arithmetic ~is_spec env ~source ~origin ty (operation : Intrinsic.scalar) left right :
     Vc.evaluated =
-  let location = Env.locate (Theory.env theory) source origin in
+  let location = Env.locate env source origin in
   let exact, is_division =
     match operation with
     | Add -> (Logic.add left right, false)
@@ -95,7 +94,7 @@ let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.sc
   in
   let zero_checks =
     if is_division then
-      panic_check ~is_spec theory location
+      panic_check ~is_spec env location
         (Divisor_may_be_zero { at = Env.quote source origin })
         (Logic.not_ (Logic.equal right (Logic.int 0)))
     else []
@@ -104,7 +103,7 @@ let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.sc
     match Encoding.find_bounds ty with
     | Some (low, _) when is_division ->
         if Z.sign low < 0 then
-          panic_check ~is_spec theory location
+          panic_check ~is_spec env location
             (Division_overflow { at = Env.quote source origin; type_ = ty })
             (Logic.not_ Logic.(equal left (Integer low) &&& equal right (int (-1))))
         else []
@@ -116,7 +115,7 @@ let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.sc
           | Subtract when unsigned -> Logic.less_equal (Integer low) exact
           | _ -> Encoding.make_in_range ty exact
         in
-        panic_check ~is_spec theory location
+        panic_check ~is_spec env location
           (Overflow { at = Env.quote source origin; type_ = ty })
           goal
     | None -> []
@@ -124,7 +123,7 @@ let eval_arithmetic ~is_spec theory ~source ~origin ty (operation : Intrinsic.sc
   let assumptions =
     if Encoding.find_bounds ty <> None then [ Encoding.make_in_range ty exact ] else []
   in
-  { term = exact; assumptions; checks = zero_checks @ bound_checks }
+  Vc.make_evaluated ~assumptions ~checks:(zero_checks @ bound_checks) exact
 
 let make_float_fits source target value =
   match (Encoding.find_float_format source, Encoding.find_bounds target) with
@@ -145,9 +144,8 @@ let compute_exactly (operation : Intrinsic.scalar) left right =
   | _ ->
       Env.raise_bug "`%s` has no exact integer result" (Intrinsic.show_operation (Scalar operation))
 
-let eval_shift ~is_spec theory ~source ~origin ~amount_origin (operation : Intrinsic.scalar) ty left
-    right : Vc.evaluated =
-  let env = Theory.env theory in
+let eval_shift ~is_spec env symbols ~source ~origin ~amount_origin (operation : Intrinsic.scalar) ty
+    left right : Vc.evaluated =
   let location = Env.locate env source origin in
   let checks =
     match find_width ty with
@@ -157,16 +155,16 @@ let eval_shift ~is_spec theory ~source ~origin ~amount_origin (operation : Intri
           | Some amount -> (Env.locate env source amount, Env.quote source amount, true)
           | None -> (location, Env.quote source origin, false)
         in
-        panic_check ~is_spec theory at_amount
+        panic_check ~is_spec env at_amount
           (Shift_amount { amount; is_operand; bits })
           Logic.(less right (int bits))
     | None -> Env.raise_unsupported location (Shift_of ty)
   in
-  let opaque = declare_opaque theory ty operation [ left; right ] in
+  let opaque = declare_opaque symbols ty operation [ left; right ] in
   let extra =
     match (Encoding.find_bounds ty, find_width ty) with
     | Some (low, high), Some bits when Z.equal low Z.zero ->
-        let scale = Theory.make_power theory (Logic.int 2) right in
+        let scale = Encoding.make_power_term (Logic.int 2) right in
         [
           Logic.(
             less_equal (int 0) right
@@ -182,10 +180,10 @@ let eval_shift ~is_spec theory ~source ~origin ~amount_origin (operation : Intri
         ]
     | _ -> []
   in
-  { term = opaque.term; assumptions = opaque.assumptions @ extra; checks }
+  Vc.make_evaluated ~assumptions:(opaque.assumptions @ extra) ~checks opaque.term
 
-let eval_bitwise theory (operation : Intrinsic.scalar) ty left right : Vc.evaluated =
-  let opaque = declare_opaque theory ty operation [ left; right ] in
+let eval_bitwise symbols (operation : Intrinsic.scalar) ty left right : Vc.evaluated =
+  let opaque = declare_opaque symbols ty operation [ left; right ] in
   let term = opaque.term in
   let extra =
     match Encoding.find_bounds ty with
@@ -207,9 +205,7 @@ let eval_bitwise theory (operation : Intrinsic.scalar) ty left right : Vc.evalua
             in
             let exponent_var = Symbols.make_variable "exponent" in
             let exponent = Logic.Symbol exponent_var in
-            let below value =
-              Logic.less value (Logic.Apply (Logic.Symbol.Integer_power, [ Logic.int 2; exponent ]))
-            in
+            let below value = Logic.less value (Encoding.make_power_term (Logic.int 2) exponent) in
             lower
             @ [
                 at_most sum;
@@ -220,9 +216,9 @@ let eval_bitwise theory (operation : Intrinsic.scalar) ty left right : Vc.evalua
               ])
     | _ -> []
   in
-  { term; assumptions = opaque.assumptions @ extra; checks = [] }
+  Vc.make_evaluated ~assumptions:(opaque.assumptions @ extra) term
 
-let eval_bit_count theory (operation : Intrinsic.scalar) ty value ~fallback : Vc.evaluated =
+let eval_bit_count (operation : Intrinsic.scalar) ty value ~fallback : Vc.evaluated =
   let low, _ = Option.get (Encoding.find_bounds ty) in
   match find_width ty with
   | Some bits ->
@@ -236,7 +232,7 @@ let eval_bit_count theory (operation : Intrinsic.scalar) ty value ~fallback : Vc
           let leading = count Leading_zeros value
           and trailing = count Trailing_zeros value
           and ones = count Count_ones value in
-          let power exponent = Theory.make_power theory (Logic.int 2) exponent in
+          let power exponent = Encoding.make_power_term (Logic.int 2) exponent in
           let width = Logic.int bits in
           let nonzero = Logic.not_ (Logic.equal value (Logic.int 0)) in
           let below_highest = Logic.subtract width leading in
@@ -261,12 +257,12 @@ let eval_bit_count theory (operation : Intrinsic.scalar) ty value ~fallback : Vc
             ]
         else []
       in
-      { term; assumptions = range :: extra; checks = [] }
+      Vc.make_evaluated ~assumptions:(range :: extra) term
   | None -> pure (fallback ())
 
-let eval_conversion ~is_spec theory ~source ~origin (operation : Intrinsic.scalar) types operands
+let eval_conversion ~is_spec env ~source ~origin (operation : Intrinsic.scalar) types operands
     ~fallback : Vc.evaluated =
-  let location = Env.locate (Theory.env theory) source origin in
+  let location = Env.locate env source origin in
   match (operation, types) with
   | Convert, [ source_ty; target ]
     when Encoding.find_float_format source_ty <> None && Types.is_builtin Character target ->
@@ -277,7 +273,7 @@ let eval_conversion ~is_spec theory ~source ~origin (operation : Intrinsic.scala
       match operands with
       | [ value ] -> (
           let checks =
-            panic_check ~is_spec theory location
+            panic_check ~is_spec env location
               (Float_conversion { at = Env.quote source origin; target })
               (make_float_fits source_ty target value)
           in
@@ -291,8 +287,8 @@ let eval_conversion ~is_spec theory ~source ~origin (operation : Intrinsic.scala
                         else Fp_to_ubv { width; rounding_mode = Toward_zero }),
                        [ value ] ))
               in
-              { term; assumptions = [ Encoding.make_in_range target term ]; checks }
-          | _ -> { term = fallback (); assumptions = []; checks })
+              Vc.make_evaluated ~assumptions:[ Encoding.make_in_range target term ] ~checks term
+          | _ -> Vc.make_evaluated ~checks (fallback ()))
       | _ -> pure (fallback ()))
   | Convert, [ source_ty; target ]
     when Encoding.find_bounds source_ty <> None && Encoding.find_float_format target <> None -> (
@@ -313,16 +309,16 @@ let eval_conversion ~is_spec theory ~source ~origin (operation : Intrinsic.scala
       match operands with
       | [ value ] ->
           let checks =
-            panic_check ~is_spec theory location
+            panic_check ~is_spec env location
               (Not_a_scalar_value { at = Env.quote source origin })
               (Encoding.make_in_range target value)
           in
-          { term = value; assumptions = [ Encoding.make_in_range target value ]; checks }
+          Vc.make_evaluated ~assumptions:[ Encoding.make_in_range target value ] ~checks value
       | _ -> pure (fallback ()))
   | _ -> pure (fallback ())
 
-let eval_float_or_bit ~is_spec theory ~source ~origin (operation : Intrinsic.scalar) types operands
-    ~fallback : Vc.evaluated =
+let eval_float_or_bit ~is_spec env symbols ~source ~origin (operation : Intrinsic.scalar) types
+    operands ~fallback : Vc.evaluated =
   match (operation, types) with
   | (Ieee_equal | Ieee_less), ty :: _ when Encoding.find_float_format ty <> None -> (
       match operands with
@@ -364,12 +360,11 @@ let eval_float_or_bit ~is_spec theory ~source ~origin (operation : Intrinsic.sca
             Logic.Symbol.Opaque_operation
               { operation = To_bits; type_ = bits; integer = Some (width, false) }
           in
-          Symbols.declare (Theory.symbols theory)
+          Symbols.declare symbols
             (Logic.Function (symbol, [ Encoding.sort_of source_ty ], Encoding.sort_of bits));
           let term = Logic.Apply (symbol, [ value ]) in
-          {
-            term;
-            assumptions =
+          Vc.make_evaluated
+            ~assumptions:
               [
                 Encoding.make_in_range bits term;
                 Logic.(
@@ -379,9 +374,8 @@ let eval_float_or_bit ~is_spec theory ~source ~origin (operation : Intrinsic.sca
                            ( To_fp { exponent; significand; rounding_mode = None },
                              [ Operation (Int2bv { width }, [ term ]) ] ))
                         value);
-              ];
-            checks = [];
-          }
+              ]
+            term
       | _ -> pure (fallback ()))
   | Multiply_high, ty :: _ when Encoding.find_bounds ty <> None -> (
       match (operands, find_width ty) with
@@ -391,12 +385,12 @@ let eval_float_or_bit ~is_spec theory ~source ~origin (operation : Intrinsic.sca
                (Div, [ Logic.multiply left right; Logic.Integer (Z.shift_left Z.one bits) ]))
       | _ -> pure (fallback ()))
   | (Rotate_left | Rotate_right | Swap_bytes), ty :: _ when Encoding.find_bounds ty <> None ->
-      declare_opaque theory ty operation operands
-  | _ -> eval_conversion ~is_spec theory ~source ~origin operation types operands ~fallback
+      declare_opaque symbols ty operation operands
+  | _ -> eval_conversion ~is_spec env ~source ~origin operation types operands ~fallback
 
-let eval_primitive ?(is_spec = false) theory ~source ~origin (operation : Intrinsic.scalar) types
+let eval_primitive ?(is_spec = false) env symbols ~source ~origin (operation : Intrinsic.scalar) types
     operands ~arguments ~fallback : Vc.evaluated =
-  let location = Env.locate (Theory.env theory) source origin in
+  let location = Env.locate env source origin in
   (match List.find_opt (function Types.Parameter _ | Projection _ -> true | _ -> false) types with
   | Some parameter ->
       Env.raise_unsupported location
@@ -417,24 +411,24 @@ let eval_primitive ?(is_spec = false) theory ~source ~origin (operation : Intrin
       pure (Logic.Operation (Fp_div Nearest_ties_to_even, [ left; right ]))
   | Negate, _ :: _, [ value ] when is_float -> pure (Logic.Operation (Fp_neg, [ value ]))
   | (Add | Subtract | Multiply | Divide | Remainder), ty :: _, [ left; right ] when not is_float ->
-      eval_arithmetic ~is_spec theory ~source ~origin ty operation left right
+      eval_arithmetic ~is_spec env ~source ~origin ty operation left right
   | Negate, ty :: _, [ inner ] when not is_float ->
       let negated = Logic.negate inner in
       if Encoding.find_bounds ty <> None then
         let checks =
-          panic_check ~is_spec theory location
+          panic_check ~is_spec env location
             (Overflow { at = Env.quote source origin; type_ = ty })
             (Encoding.make_in_range ty negated)
         in
-        { term = negated; assumptions = [ Encoding.make_in_range ty negated ]; checks }
+        Vc.make_evaluated ~assumptions:[ Encoding.make_in_range ty negated ] ~checks negated
       else if ty <> Types.Integer then Env.raise_unsupported location (Negation_of ty)
       else pure negated
-  | Complement, ty :: _, [ inner ] -> declare_opaque theory ty Complement [ inner ]
+  | Complement, ty :: _, [ inner ] -> declare_opaque symbols ty Complement [ inner ]
   | (Shift_left | Shift_right), ty :: _, [ left; right ] ->
-      eval_shift ~is_spec theory ~source ~origin ~amount_origin:(find_argument 1) operation ty left
-        right
+      eval_shift ~is_spec env symbols ~source ~origin ~amount_origin:(find_argument 1) operation ty
+        left right
   | (Bit_and | Bit_or | Bit_xor), ty :: _, [ left; right ] ->
-      eval_bitwise theory operation ty left right
+      eval_bitwise symbols operation ty left right
   | (Wrapping_add | Wrapping_subtract | Wrapping_multiply), ty :: _, [ left; right ]
     when Encoding.find_bounds ty <> None ->
       let low, high = Option.get (Encoding.find_bounds ty) in
@@ -466,13 +460,10 @@ let eval_primitive ?(is_spec = false) theory ~source ~origin (operation : Intrin
     when Encoding.find_bounds source_ty <> None
          && Encoding.find_bounds target <> None
          && not (Types.is_builtin Character target) ->
-      let opaque = declare_opaque theory target Convert [ value ] in
-      {
-        term = Logic.ite (Encoding.make_in_range target value) value opaque.term;
-        assumptions = opaque.assumptions;
-        checks = [];
-      }
+      let opaque = declare_opaque symbols target Convert [ value ] in
+      Vc.make_evaluated ~assumptions:opaque.assumptions
+        (Logic.ite (Encoding.make_in_range target value) value opaque.term)
   | (Leading_zeros | Trailing_zeros | Count_ones), ty :: _, [ value ]
     when Encoding.find_bounds ty <> None ->
-      eval_bit_count theory operation ty value ~fallback
-  | _ -> eval_float_or_bit ~is_spec theory ~source ~origin operation types operands ~fallback
+      eval_bit_count operation ty value ~fallback
+  | _ -> eval_float_or_bit ~is_spec env symbols ~source ~origin operation types operands ~fallback

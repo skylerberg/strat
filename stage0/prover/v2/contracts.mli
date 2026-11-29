@@ -35,13 +35,12 @@ val list_restated_clauses :
   self_type:Types.ty ->
   Types.trait_reference ->
   string ->
-  Path.receiver ->
   (Types.trait_reference * clauses) list
 
 val find_capability_contract : Env.t -> Path.t -> string -> contract option
 
 val find_method_contract :
-  Env.t -> Types.trait_reference -> string -> Path.receiver -> Types.evidence -> contract option
+  Env.t -> Types.trait_reference -> string -> Types.evidence -> contract option
 
 val find_promiser : Env.source -> Path.t
 val list_impl_packages : Env.t -> Types.ty -> Path.package list

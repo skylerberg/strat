@@ -126,18 +126,25 @@ let find_model_symbol (env : Env.t) (ty : Types.ty) ~(model : Types.ty) =
               type_arguments = Encoding.list_method_type_arguments model_trait ~self_type:ty [];
             }
         in
-        let array_length =
-          match Encoding.find_array_shape ty with
-          | Some (element, Some count_term) ->
-              let array_var = Symbols.make_variable "array.value" in
-              let elements = Logic.Apply (symbol, [ Logic.Symbol array_var ]) in
-              let len_sym = Encoding.make_sequence_length_symbol element in
-              let axiom =
-                Logic.forall ~trigger:[ elements ]
-                  ( [ (array_var, Encoding.sort_of ty) ],
-                    Logic.equal (Logic.Apply (len_sym, [ elements ])) count_term )
-              in
-              Some (element, axiom)
-          | _ -> None
-        in
-        Some (symbol, Encoding.sort_of ty, Encoding.sort_of model, array_length)
+        Some (symbol, Encoding.sort_of ty, Encoding.sort_of model)
+
+let find_model_function (env : Env.t) (symbols : Symbols.t) (ty : Types.ty) ~(model : Types.ty) =
+  match find_model_symbol env ty ~model with
+  | None -> None
+  | Some (symbol, input_sort, output_sort) ->
+      Symbols.declare symbols (Logic.Function (symbol, [ input_sort ], output_sort));
+      Some (fun term -> Logic.Apply (symbol, [ term ]))
+
+let axioms_for_array_model_symbol (symbol : Logic.symbol) (ty : Types.ty) =
+  match Encoding.find_array_shape (Types.erase_views ty) with
+  | Some (element, Some count_term) ->
+      let array_var = Symbols.make_variable "array.value" in
+      let elements = Logic.Apply (symbol, [ Logic.Symbol array_var ]) in
+      let len_sym = Encoding.make_sequence_length_symbol element in
+      let axiom =
+        Logic.forall ~trigger:[ elements ]
+          ( [ (array_var, Encoding.sort_of (Types.erase_views ty)) ],
+            Logic.equal (Logic.Apply (len_sym, [ elements ])) count_term )
+      in
+      Some (element, axiom)
+  | _ -> None

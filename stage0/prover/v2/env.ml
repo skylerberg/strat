@@ -79,8 +79,7 @@ let list_inductive_heads (lookups : Lookups.t) (node : Path.t) =
           | Some impl when Mir.Size_change.holds_itself lookups.interface impl.for_type -> (
               match Types.strip_view impl.for_type with Named { path; _ } -> Some path | _ -> None)
           | Some _ | None -> None)
-      | Top _ | Method _ | Member_constant _ | Default _ | Derived _ | Test _ | Law_proof _
-      | Unresolved _ ->
+      | Top _ | Method _ | Member_constant _ | Default _ | Test _ | Law_proof _ | Unresolved _ ->
           None)
     (lookups.list_proof_group node)
 
@@ -111,7 +110,7 @@ let is_in_recursion_group (env : t) (path : Path.t) =
   let is_inherited_from declaration member =
     match env.lookups.mir.find_form_origin member with
     | Some (Inherited key, _) -> Path.equal key.path declaration
-    | Some ((Written _ | Derived _), _) | None -> false
+    | Some (Written _, _) | None -> false
   in
   List.exists (Path.equal path) (env.lookups.list_recursion_group env.node)
   ||
@@ -139,11 +138,7 @@ let read_source_at_key (lookups : Lookups.t) key =
 let find_source (lookups : Lookups.t) (path : Path.t) =
   Option.map
     (fun ((origin : Interface.form_origin), substitution) ->
-      let source =
-        match origin with
-        | Written key | Inherited key -> make_source key
-        | Derived type_key -> { key = type_key; definition = path }
-      in
+      let source = match origin with Written key | Inherited key -> make_source key in
       (source, substitution, origin))
     (lookups.mir.find_form_origin path)
 

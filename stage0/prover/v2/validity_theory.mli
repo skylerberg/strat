@@ -8,10 +8,11 @@ type formula_evaluator =
   Mir.formula ->
   Logic.term * Logic.term list
 
+val make_valid_term : Env.t -> Types.ty -> Logic.term -> Logic.term
+
 val expand_validity :
   Env.t ->
   eval_formula:formula_evaluator ->
-  on_valid_predicate:(Types.ty -> unit) ->
   validating:Types.ty list ->
   includes_invariants:bool ->
   includes_ranges:bool ->
@@ -21,23 +22,6 @@ val expand_validity :
   Logic.term ->
   Logic.term * Logic.term list
 
-val axioms_for_valid :
-  Env.t ->
-  eval_formula:formula_evaluator ->
-  on_valid_predicate:(Types.ty -> unit) ->
-  Types.ty ->
-  Logic.term list
-
-val find_written_equal :
-  Env.t ->
-  declare:(Logic.declaration -> unit) ->
-  Types.ty ->
-  Logic.term ->
-  Logic.term ->
-  Logic.term option
-
-val axioms_for_derived_equality :
-  Env.t ->
-  make_equality:(Types.ty -> Logic.term -> Logic.term -> Logic.term) ->
-  Types.ty ->
-  Logic.term list
+val axioms_for_valid : Env.t -> eval_formula:formula_evaluator -> Types.ty -> Logic.term list
+val make_equality : Env.t -> Symbols.t -> Types.ty -> Logic.term -> Logic.term -> Logic.term
+val axioms_for_derived_equality : Env.t -> Symbols.t -> Types.ty -> Logic.term list

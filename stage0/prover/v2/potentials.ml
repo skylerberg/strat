@@ -18,12 +18,10 @@ let make_sequence_sum element seq measure =
   in
   Logic.Apply (symbol, [ seq; measure ])
 
-let find_buffer theory (ty : Types.ty) =
-  let env = Theory.env theory in
+let find_buffer (env : Env.t) (symbols : Symbols.t) (ty : Types.ty) =
   let ty = Types.erase_views ty in
   match Encoding.find_storage_element ty with
   | Some element ->
-      Theory.ensure_model_axioms theory ty;
       Some
         {
           kind = Storage;
@@ -36,33 +34,21 @@ let find_buffer theory (ty : Types.ty) =
         when Well_known.find_builtin_type path = Some Array ->
           Option.map
             (fun model_of -> { kind = Array; element; model_of })
-            (Theory.find_model_function theory ty ~model:(Encoding.make_sequence_type element))
+            (Sequence_theory.find_model_function env symbols ty
+               ~model:(Encoding.make_sequence_type element))
       | _ ->
           Option.bind (Encoding.find_storage_wrapper ~visible_only:false env ty)
             (fun (_, _, element) ->
               Option.map
                 (fun model_of -> { kind = Storage; element; model_of })
-                (Theory.find_model_function theory ty ~model:(Encoding.make_sequence_type element)))
-      )
+                (Sequence_theory.find_model_function env symbols ty
+                   ~model:(Encoding.make_sequence_type element))))
 
-let make_potential_measure theory (element : Types.ty) =
-  let element = Types.erase_views element in
-  let symbol = Logic.Symbol.Potential_measure element in
-  let term = Logic.Symbol symbol in
-  Theory.emit_once_potential theory term (fun () ->
-      let each = Symbols.make_variable "potential.element" in
-      let elem_sort = Encoding.sort_of element in
-      let apply_sym = Logic.Symbol.Apply [ elem_sort; Logic.Int ] in
-      Theory.add_axiom theory
-        (Logic.forall
-           ( [ (each, elem_sort) ],
-             Logic.equal
-               (Logic.Apply (apply_sym, [ term; Logic.Symbol each ]))
-               (make_held_potential element (Logic.Symbol each)) )));
-  term
+let make_potential_measure (element : Types.ty) =
+  Logic.Symbol (Logic.Symbol.Potential_measure (Types.erase_views element))
 
-let sum_element_potentials theory element seq =
-  make_sequence_sum element seq (make_potential_measure theory element)
+let sum_element_potentials element seq =
+  make_sequence_sum element seq (make_potential_measure element)
 
 let choose_by_variant ty term shape compute_variant =
   match shape with
@@ -93,8 +79,7 @@ let find_potential_clause (env : Env.t) (ty : Types.ty) =
 let has_declared_potential (env : Env.t) (ty : Types.ty) =
   Option.is_some (find_potential_clause env (Types.erase_views ty))
 
-let compute_declared_potential theory (ty : Types.ty) term =
-  let env = Theory.env theory in
+let compute_declared_potential (env : Env.t) ~eval_formula (ty : Types.ty) term =
   let ty = Types.erase_views ty in
   match find_potential_clause env ty with
   | Some (source, written) ->
@@ -104,104 +89,63 @@ let compute_declared_potential theory (ty : Types.ty) term =
         | None -> Types.no_substitution
       in
       let potential_term, assumes =
-        Theory.eval_formula theory ~source ~substitution
+        eval_formula ~source ~substitution
           ~self:(Some (ty, term))
           ~locals:[] ~result:None ~binders:[] written
       in
-      let valid = Theory.make_validity theory ty term in
-      List.iter (fun assume -> Theory.add_axiom theory Logic.(valid ==> assume)) assumes;
-      potential_term
-  | None -> Costs.zero
+      let valid = Validity_theory.make_valid_term env ty term in
+      (potential_term, List.map (fun assume -> Logic.(valid ==> assume)) assumes)
+  | None -> (Costs.zero, [])
 
-let rec has_potential theory ?(seen = []) (declared : Types.ty) =
-  let env = Theory.env theory in
+let rec has_potential (env : Env.t) (symbols : Symbols.t) ?(seen = []) (declared : Types.ty) =
   let ty = Types.erase_views declared in
   if Types.is_view declared || List.exists (Types.equal declared) seen then false
   else
     match ty with
     | Parameter _ -> not (Interface.Impls.is_plain env.lookups.interface ~list_bounds:env.bounds ty)
     | Named _ when find_potential_clause env ty <> None -> true
-    | Named _ when Option.is_some (find_buffer theory ty) -> (
-        match find_buffer theory ty with
+    | Named _ when Option.is_some (find_buffer env symbols ty) -> (
+        match find_buffer env symbols ty with
         | Some { kind = Storage; _ } -> true
         | Some { element; _ } ->
-            has_potential theory ~seen:(declared :: seen)
+            has_potential env symbols ~seen:(declared :: seen)
               (find_declared_element declared ~erased:element)
         | None -> false)
     | Types.Named _ when Types.find_builtin ty = None -> (
         match Encoding.find_declared_fields env declared with
         | Some fields ->
             List.exists
-              (fun (_, field_type) -> has_potential theory ~seen:(declared :: seen) field_type)
+              (fun (_, field_type) -> has_potential env symbols ~seen:(declared :: seen) field_type)
               fields
         | None -> false)
     | Types.Named { arguments; _ } ->
         if
           List.exists
             (function
-              | Types.Type element -> has_potential theory ~seen:(ty :: seen) element | _ -> false)
+              | Types.Type element -> has_potential env symbols ~seen:(ty :: seen) element
+              | _ -> false)
             arguments
         then Env.raise_unsupported Whole_definition Potential_of_elements
         else false
     | _ -> false
 
-let may_hold_potential theory ty = try has_potential theory ty with Env.Unsupported _ -> true
+let may_hold_potential env symbols ty =
+  try has_potential env symbols ty with Env.Unsupported _ -> true
 
-let rec compute_potential theory ?(bound = []) ?(seen = []) (declared : Types.ty) term =
-  if not (has_potential theory declared) then Costs.zero
+let rec compute_potential (env : Env.t) (symbols : Symbols.t) ?(seen = []) (declared : Types.ty)
+    term =
+  if not (has_potential env symbols declared) then Costs.zero
   else
-    let env = Theory.env theory in
     let ty = Types.erase_views declared in
     let held = make_held_potential declared term in
-    if not (Logic.mentions bound term) then
-      Theory.emit_once_potential theory held (fun () ->
-          Theory.add_axiom theory
-            Logic.(Theory.make_validity theory ty term ==> less_equal (int 0) held);
-          match (find_potential_clause env ty, Encoding.find_constructors env ty) with
-          | None, None when Option.is_some (find_buffer theory ty) -> (
-              match find_buffer theory ty with
-              | Some { kind; element; model_of } ->
-                  let sequence = model_of term in
-                  let slack = make_buffer_slack ty term in
-                  let length = Sequences.make_length theory element sequence in
-                  (match (ty, kind) with
-                  | Types.Named { path; _ }, _ when Well_known.find_builtin_type path = Some Storage
-                    ->
-                      let capacity = make_buffer_capacity element term in
-                      Theory.add_axiom theory (Logic.less_equal (Logic.int 0) capacity);
-                      let saved = Logic.subtract (Logic.multiply (Logic.int 2) length) capacity in
-                      Theory.define_term theory slack
-                        (Logic.ite (Logic.greater_equal saved (Logic.int 0)) saved (Logic.int 0))
-                  | _, Array -> Theory.define_term theory slack (Logic.int 0)
-                  | _ ->
-                      Theory.add_axiom theory
-                        Logic.(
-                          less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length)));
-                  let elements =
-                    if has_potential theory (find_declared_element declared ~erased:element) then
-                      sum_element_potentials theory element sequence
-                    else Costs.zero
-                  in
-                  Theory.define_term theory held (Logic.add slack elements)
-              | None -> ())
-          | _, Some shape -> (
-              try
-                let declared_potential = compute_declared_potential theory ty term in
-                let parts =
-                  choose_by_variant ty term shape
-                    (compute_parts_potential theory ~bound ~seen declared term)
-                in
-                Theory.define_term theory held (Logic.add declared_potential parts)
-              with Env.Unsupported _ -> ())
-          | _ -> ());
     match (find_potential_clause env ty, Encoding.find_constructors env ty) with
     | None, Some [ (None, fields) ] -> (
-        try compute_parts_potential theory ~bound ~seen declared term (None, fields)
+        try compute_parts_potential env symbols ~seen declared term (None, fields)
         with Env.Unsupported _ -> held)
     | _ -> held
 
-and compute_parts_potential theory ~bound ~seen declared term (variant, fields) =
-  let env = Theory.env theory in
+and compute_parts_potential (env : Env.t) (symbols : Symbols.t) ~seen declared term
+    (variant, fields) =
   let ty = Types.erase_views declared in
   let declared_fields = Option.value ~default:[] (Encoding.find_declared_fields env declared) in
   List.fold_left
@@ -209,19 +153,84 @@ and compute_parts_potential theory ~bound ~seen declared term (variant, fields) 
       let field_type =
         Option.value ~default:erased_field_type (List.assoc_opt (variant, field) declared_fields)
       in
-      if has_potential theory field_type then
+      if has_potential env symbols field_type then
         let part = Encoding.select_field env ty variant field term in
         Logic.add total
           (if List.exists (Types.equal field_type) (declared :: seen) then
              make_held_potential field_type part
-           else compute_potential theory ~bound ~seen:(declared :: seen) field_type part)
+           else compute_potential env symbols ~seen:(declared :: seen) field_type part)
       else total)
     Costs.zero fields
 
-let compute_elements_potential theory (declared : Types.ty) term =
-  let env = Theory.env theory in
+let axioms_for_potential_measure (element : Types.ty) : Logic.term list =
+  let element = Types.erase_views element in
+  let term = make_potential_measure element in
+  let each = Symbols.make_variable "potential.element" in
+  let elem_sort = Encoding.sort_of element in
+  let apply_sym = Logic.Symbol.Apply [ elem_sort; Logic.Int ] in
+  [
+    Logic.forall
+      ( [ (each, elem_sort) ],
+        Logic.equal
+          (Logic.Apply (apply_sym, [ term; Logic.Symbol each ]))
+          (make_held_potential element (Logic.Symbol each)) );
+  ]
+
+let axioms_for_potential (env : Env.t) (symbols : Symbols.t) ~eval_formula (declared : Types.ty)
+    term : Logic.term list =
+  let ty = Types.erase_views declared in
+  let held = make_held_potential declared term in
+  let non_negative = Logic.(Validity_theory.make_valid_term env ty term ==> less_equal (int 0) held) in
+  let body_axioms =
+    match (find_potential_clause env ty, Encoding.find_constructors env ty) with
+    | None, None -> (
+        match find_buffer env symbols ty with
+        | Some { kind; element; model_of } ->
+            let sequence = model_of term in
+            let slack = make_buffer_slack ty term in
+            let length =
+              Logic.Apply (Encoding.make_sequence_length_symbol element, [ sequence ])
+            in
+            let slack_axioms =
+              match (ty, kind) with
+              | Types.Named { path; _ }, _ when Well_known.find_builtin_type path = Some Storage ->
+                  let capacity = make_buffer_capacity element term in
+                  let saved = Logic.subtract (Logic.multiply (Logic.int 2) length) capacity in
+                  [
+                    Logic.less_equal (Logic.int 0) capacity;
+                    Logic.equal slack
+                      (Logic.ite (Logic.greater_equal saved (Logic.int 0)) saved (Logic.int 0));
+                  ]
+              | _, Array -> [ Logic.equal slack (Logic.int 0) ]
+              | _ ->
+                  [
+                    Logic.(
+                      less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length));
+                  ]
+            in
+            let elements =
+              if has_potential env symbols (find_declared_element declared ~erased:element) then
+                sum_element_potentials element sequence
+              else Costs.zero
+            in
+            slack_axioms @ [ Logic.equal held (Logic.add slack elements) ]
+        | None -> [])
+    | _, Some shape -> (
+        try
+          let declared_potential, assumes = compute_declared_potential env ~eval_formula ty term in
+          let parts =
+            choose_by_variant ty term shape
+              (compute_parts_potential env symbols ~seen:[] declared term)
+          in
+          assumes @ [ Logic.equal held (Logic.add declared_potential parts) ]
+        with Env.Unsupported _ -> [])
+    | _ -> []
+  in
+  non_negative :: body_axioms
+
+let compute_elements_potential (env : Env.t) (symbols : Symbols.t) (declared : Types.ty) term =
   let rec sum_elements ~enclosing (declared : Types.ty) term =
-    if not (has_potential theory declared) then Costs.zero
+    if not (has_potential env symbols declared) then Costs.zero
     else
       let ty = Types.erase_views declared in
       match Encoding.find_constructors env ty with
@@ -245,15 +254,15 @@ let compute_elements_potential theory (declared : Types.ty) term =
           in
           try choose_by_variant ty term shape sum_fields with Env.Unsupported _ -> Costs.zero)
       | None -> (
-          match (find_potential_clause env ty, find_buffer theory ty) with
+          match (find_potential_clause env ty, find_buffer env symbols ty) with
           | None, Some { element; model_of; _ }
-            when has_potential theory (find_declared_element declared ~erased:element) ->
-              sum_element_potentials theory element (model_of term)
+            when has_potential env symbols (find_declared_element declared ~erased:element) ->
+              sum_element_potentials element (model_of term)
           | _ -> Costs.zero)
   in
   sum_elements ~enclosing:[] declared term
 
-let compute_arguments_potential_change theory arguments ~changed =
+let compute_arguments_potential_change env symbols arguments ~changed =
   List.fold_left
     (fun total (position, mode, declared_type, term) ->
       match mode with
@@ -262,29 +271,30 @@ let compute_arguments_potential_change theory arguments ~changed =
           | Some later ->
               Logic.add total
                 (Logic.subtract
-                   (compute_potential theory declared_type later)
-                   (compute_potential theory declared_type term))
+                   (compute_potential env symbols declared_type later)
+                   (compute_potential env symbols declared_type term))
           | None -> total)
-      | Own -> Logic.subtract total (compute_potential theory declared_type term)
+      | Own -> Logic.subtract total (compute_potential env symbols declared_type term)
       | Read -> total)
     Costs.zero arguments
 
-let compute_call_potential_change theory arguments ~changed ~result_type ~result =
+let compute_call_potential_change env symbols arguments ~changed ~result_type ~result =
   Logic.add
-    (compute_arguments_potential_change theory arguments ~changed)
-    (compute_potential theory result_type result)
+    (compute_arguments_potential_change env symbols arguments ~changed)
+    (compute_potential env symbols result_type result)
 
-let assume_element_potential_change theory (sequence : Types.ty) ~before ~after ~replaced ~written =
-  match find_buffer theory sequence with
+let assume_element_potential_change env symbols (sequence : Types.ty) ~before ~after ~replaced
+    ~written =
+  match find_buffer env symbols sequence with
   | Some { element; model_of; _ } -> (
       try
-        if has_potential theory element then
-          let sum term = sum_element_potentials theory element (model_of term) in
+        if has_potential env symbols element then
+          let sum term = sum_element_potentials element (model_of term) in
           Vc.assume
             (Logic.equal (sum after)
                (Logic.add
-                  (Logic.subtract (sum before) (compute_potential theory element replaced))
-                  (compute_potential theory element written)))
+                  (Logic.subtract (sum before) (compute_potential env symbols element replaced))
+                  (compute_potential env symbols element written)))
         else []
       with Env.Unsupported _ -> [])
   | None -> []

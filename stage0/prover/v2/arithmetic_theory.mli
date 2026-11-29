@@ -6,6 +6,20 @@ val make_power_order : Logic.term -> Logic.term -> Logic.term -> Logic.term
 val make_log_facts : Logic.term -> halving:bool -> Logic.term list * Logic.term option
 val make_log_order : Logic.term -> Logic.term -> Logic.term
 val axioms_for_potential_credit : Symbols.t -> Logic.symbol -> Logic.term list
-val find_constant_initializer : Env.t -> Path.t -> (Env.source option * Mir.t) option
-val initializer_calls_function : Env.t -> Mir.t -> bool
-val find_default_constant_value : Env.t -> Path.t -> Interface.Constants.outcome
+
+val constant_term :
+  Env.t -> Symbols.t -> Path.t -> Types.substitution -> Logic.term * Logic.term list * Vc.note list
+
+val axioms_for_constant :
+  Env.t ->
+  Symbols.t ->
+  eval_initializer:
+    (source:Env.source ->
+    substitution:Types.substitution ->
+    Mir.t ->
+    (Logic.term * Logic.term list) option) ->
+  path:Path.t ->
+  substitution:Types.substitution ->
+  try_inline:bool ->
+  Logic.symbol ->
+  Logic.term list

@@ -6,4 +6,6 @@ type t = {
   find_termination : Path.t -> Mir.Size_change.verdict;
   may_abort : Path.t -> bool;
   list_proof_group : Path.t -> Path.t list;
+  list_contained : Resolve.Names.key -> Resolve.Names.key list;
+  is_private : Resolve.Names.key -> bool;
 }

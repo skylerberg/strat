@@ -40,7 +40,8 @@ val list_upper_bounds :
 val mentions_potential : Logic.term -> bool
 val list_potentials : Logic.term -> Logic.term list
 val take_potential_as_zero : Logic.term -> Logic.term
-val make_potential_credit : Theory.t -> Logic.term -> Logic.term
+val credit_symbol : Logic.symbol
+val make_potential_credit : Logic.term -> Logic.term
 val list_reached_types : Env.t -> ?entered:Path.t list -> Types.ty -> string list
 
 val count_declared_potential :

@@ -9,15 +9,11 @@ type formula_evaluator =
   Logic.term * Logic.term list
 
 let find_module (env : Env.t) path =
-  Option.map
-    (fun (key : Resolve.Names.key) -> key.module_)
-    (env.lookups.interface.names.find_key path)
+  Option.map (fun (key : Resolve.Names.key) -> key.module_) (env.lookups.interface.find_key path)
 
 let is_private_to_another_module (env : Env.t) ~current path =
-  match env.lookups.interface.names.find_key path with
-  | Some key ->
-      (env.lookups.interface.names.read_declaration key).visibility = Resolve.Names.Private
-      && Some key.module_ <> current
+  match env.lookups.interface.find_key path with
+  | Some key -> env.lookups.is_private key && Some key.module_ <> current
   | None -> false
 
 let names_private_definition (env : Env.t) ~current (clause : Mir.formula) =
@@ -37,8 +33,8 @@ let names_private_definition (env : Env.t) ~current (clause : Mir.formula) =
     clause;
   !is_hidden
 
-let rec compute_validity_body (env : Env.t) ~eval_formula ~on_valid_predicate ~validating
-    ~includes_invariants ~includes_ranges ~deep ~binders (ty : Types.ty) term =
+let rec compute_validity_body (env : Env.t) ~eval_formula ~validating ~includes_invariants
+    ~includes_ranges ~deep ~binders (ty : Types.ty) term =
   let ty = Types.erase_views ty in
   let range_part = if includes_ranges then [ Encoding.make_in_range ty term ] else [] in
   let own_invariants, own_assumes =
@@ -82,9 +78,8 @@ let rec compute_validity_body (env : Env.t) ~eval_formula ~on_valid_predicate ~v
             List.map
               (fun (field, field_type) ->
                 let selected = Encoding.select_field env ty variant field term in
-                expand_validity env ~eval_formula ~on_valid_predicate ~validating
-                  ~includes_invariants:true ~includes_ranges:true ~deep:true ~binders field_type
-                  selected)
+                expand_validity env ~eval_formula ~validating ~includes_invariants:true
+                  ~includes_ranges:true ~deep:true ~binders field_type selected)
               fields
           in
           (List.map fst parts, List.concat_map snd parts)
@@ -96,9 +91,8 @@ let rec compute_validity_body (env : Env.t) ~eval_formula ~on_valid_predicate ~v
                   List.map
                     (fun (field, field_type) ->
                       let selected = Encoding.select_field env ty variant field term in
-                      expand_validity env ~eval_formula ~on_valid_predicate ~validating
-                        ~includes_invariants:true ~includes_ranges:true ~deep:true ~binders
-                        field_type selected)
+                      expand_validity env ~eval_formula ~validating ~includes_invariants:true
+                        ~includes_ranges:true ~deep:true ~binders field_type selected)
                     fields
                 in
                 let fields_valid = Logic.conjunction (List.map fst parts) in
@@ -119,8 +113,8 @@ let rec compute_validity_body (env : Env.t) ~eval_formula ~on_valid_predicate ~v
   in
   (Logic.conjunction (range_part @ own_invariants @ field_parts), own_assumes @ field_assumes)
 
-and expand_validity (env : Env.t) ~eval_formula ~on_valid_predicate ~validating ~includes_invariants
-    ~includes_ranges ~deep ~binders (ty : Types.ty) term =
+and expand_validity (env : Env.t) ~eval_formula ~validating ~includes_invariants ~includes_ranges
+    ~deep ~binders (ty : Types.ty) term =
   let ty = Types.erase_views ty in
   let is_constructor =
     match term with Logic.Apply (Logic.Symbol.Constructor _, _) -> true | _ -> false
@@ -131,20 +125,32 @@ and expand_validity (env : Env.t) ~eval_formula ~on_valid_predicate ~validating 
   else if List.exists (Types.equal ty) validating then
     (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), [])
   else if is_constructor then
-    compute_validity_body env ~eval_formula ~on_valid_predicate ~validating ~includes_invariants
-      ~includes_ranges ~deep ~binders ty term
+    compute_validity_body env ~eval_formula ~validating ~includes_invariants ~includes_ranges ~deep
+      ~binders ty term
   else if
     includes_invariants && includes_ranges && deep
     && Option.is_some (Encoding.find_constructors env ty)
-  then (
-    on_valid_predicate ty;
-    (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), []))
+  then (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), [])
   else
-    compute_validity_body env ~eval_formula ~on_valid_predicate ~validating:(ty :: validating)
-      ~includes_invariants ~includes_ranges ~deep ~binders ty term
+    compute_validity_body env ~eval_formula ~validating:(ty :: validating) ~includes_invariants
+      ~includes_ranges ~deep ~binders ty term
 
-let axioms_for_valid (env : Env.t) ~eval_formula ~on_valid_predicate (ty : Types.ty) :
-    Logic.term list =
+let make_valid_term (env : Env.t) (ty : Types.ty) term =
+  let ty = Types.erase_views ty in
+  if not (Contracts.has_deep_validity env ty) then Logic.Boolean true
+  else if Encoding.find_bounds ty <> None then Encoding.make_in_range ty term
+  else if Option.is_some (Encoding.find_constructors env ty) then
+    Logic.Apply (Logic.Symbol.Valid ty, [ term ])
+  else
+    match ty with
+    | Types.Named _ when Types.find_builtin ty = None -> (
+        match Encoding.find_type_interface env ty with
+        | Some (interface, _) when interface.opaque ->
+            Logic.Apply (Logic.Symbol.Hidden_invariants ty, [ term ])
+        | Some _ | None -> Logic.Boolean true)
+    | _ -> Logic.Boolean true
+
+let axioms_for_valid (env : Env.t) ~eval_formula (ty : Types.ty) : Logic.term list =
   let ty = Types.erase_views ty in
   let symbol = Logic.Symbol.Valid ty in
   let value_symbol = Symbols.make_variable "valid.value" in
@@ -153,8 +159,8 @@ let axioms_for_valid (env : Env.t) ~eval_formula ~on_valid_predicate (ty : Types
   let applied = Logic.Apply (symbol, [ value_term ]) in
   let binders = [ (value_symbol, sort, Logic.Boolean true) ] in
   let body, extra_assumes =
-    compute_validity_body env ~eval_formula ~on_valid_predicate ~validating:[ ty ]
-      ~includes_invariants:true ~includes_ranges:true ~deep:true ~binders ty value_term
+    compute_validity_body env ~eval_formula ~validating:[ ty ] ~includes_invariants:true
+      ~includes_ranges:true ~deep:true ~binders ty value_term
   in
   let def_axiom =
     Logic.forall ~trigger:[ applied ] ([ (value_symbol, sort) ], Logic.equal applied body)
@@ -187,9 +193,8 @@ let axioms_for_valid (env : Env.t) ~eval_formula ~on_valid_predicate (ty : Types
                 else
                   let selected = Encoding.select_field env ty variant field value_term in
                   let field_valid, _ =
-                    expand_validity env ~eval_formula ~on_valid_predicate ~validating:[ ty ]
-                      ~includes_invariants:true ~includes_ranges:true ~deep:true ~binders field_type
-                      selected
+                    expand_validity env ~eval_formula ~validating:[ ty ] ~includes_invariants:true
+                      ~includes_ranges:true ~deep:true ~binders field_type selected
                   in
                   match field_valid with
                   | Logic.Boolean true -> None
@@ -209,9 +214,9 @@ let find_written_equal (env : Env.t) ~declare ty left right =
     { trait = Well_known.make_path equal.owner; trait_arguments = []; associated = [] }
   in
   match Encoding.find_impl env trait ty with
-  | Some (((Impl _ : Path.t) as impl), substitution) -> (
+  | Some (((Impl { is_derived = false; _ } : Path.t) as impl), substitution) -> (
       let evidence : Types.evidence = Impl { impl; substitution } in
-      match Contracts.find_method_contract env trait equal.name equal.receiver evidence with
+      match Contracts.find_method_contract env trait equal.name evidence with
       | Some contract when contract.is_logic_function ->
           let symbol =
             Logic.Symbol.Function
@@ -226,7 +231,17 @@ let find_written_equal (env : Env.t) ~declare ty left right =
       | _ -> None)
   | _ -> None
 
-let axioms_for_derived_equality (env : Env.t) ~make_equality (ty : Types.ty) : Logic.term list =
+let make_equality (env : Env.t) (symbols : Symbols.t) (ty : Types.ty) left right =
+  let ty = Types.erase_views ty in
+  if Encoding.is_equality_identity env ty then Logic.equal left right
+  else if Encoding.find_float_format ty <> None then Encoding.make_float_equal left right
+  else
+    match find_written_equal env ~declare:(Symbols.declare symbols) ty left right with
+    | Some equal -> equal
+    | None -> Logic.Apply (Logic.Symbol.Equal ty, [ left; right ])
+
+let axioms_for_derived_equality (env : Env.t) (symbols : Symbols.t) (ty : Types.ty) :
+    Logic.term list =
   let ty = Types.erase_views ty in
   match (Encoding.find_visible_type env ty, Encoding.find_constructors env ty) with
   | Some (interface, _), Some shape when List.exists Encoding.is_standard_equal interface.derives ->
@@ -240,7 +255,7 @@ let axioms_for_derived_equality (env : Env.t) ~make_equality (ty : Types.ty) : L
           (List.map
              (fun (field, field_type) ->
                let select = Encoding.select_field env ty variant field in
-               make_equality field_type (select left_var) (select right_var))
+               make_equality env symbols field_type (select left_var) (select right_var))
              fields)
       in
       let defined =

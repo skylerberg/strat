@@ -2,889 +2,437 @@ let close_check_under_binder binder sort guard (check : Vc.check) =
   { check with goal = Logic.forall ([ (binder, sort) ], Logic.( ==> ) guard check.goal) }
 
 let lift_quantified_assumptions binder sort domain match_term match_assumes body_assumes =
-  let lift_one ~guarded fact =
-    if not (Logic.mentions [ binder ] fact) then fact
-    else
+  let guard = Logic.( &&& ) domain match_term in
+  let lift cond assumption =
+    if Logic.mentions [ binder ] assumption then
       let trigger =
-        match fact with
+        match assumption with
         | Logic.Apply (Logic.Symbol.Can_call { callee; type_arguments }, args) ->
             [ Logic.Apply (Logic.Symbol.Function { callee; type_arguments }, args) ]
         | _ -> []
       in
-      let guard = if guarded then Logic.( &&& ) domain match_term else domain in
-      Logic.forall ~trigger ([ (binder, sort) ], Logic.( ==> ) guard fact)
+      Logic.forall ~trigger ([ (binder, sort) ], Logic.( ==> ) cond assumption)
+    else assumption
   in
-  List.map (lift_one ~guarded:false) match_assumes @ List.map (lift_one ~guarded:true) body_assumes
+  List.map (lift domain) match_assumes @ List.map (lift guard) body_assumes
 
-let remove_temporaries locals =
-  Locals.filter (fun key _ -> match key with Locals.Mir_local _ -> false | _ -> true) locals
-
-let with_spec_sort (ctx : Lower_state.context) expected_sort =
+let with_spec_sort (ctx : Places.context) expected_sort =
   match ctx.spec with
   | Some spec -> { ctx with spec = Some { spec with expected_sort } }
   | None -> ctx
 
-let rec lower_statements (ctx : Lower_state.context) (store : Store.t)
-    (statements : Mir.statement list) : Vc.block * Lower_state.outcome =
-  match statements with
-  | [] -> ([], Lower_state.continue_with store)
-  | statement :: rest -> (
-      let vc, out = lower_statement ctx store statement in
-      match out.fallthrough with
-      | None -> (vc, out)
-      | Some (prefix, next_store) ->
-          let rest_vc, rest_out = lower_statements ctx next_store rest in
-          let prefix_facts =
-            if rest_out.returns = [] && rest_out.yields = [] then [] else Vc.collect_assumptions vc
-          in
-          (vc @ rest_vc, Lower_state.sequence_outcome ~prefix_facts out prefix rest_out))
+let with_path (ctx : Places.context) guard =
+  if guard = Logic.Boolean true then ctx else { ctx with path = guard :: ctx.path }
 
-and lower_block (ctx : Lower_state.context) (store : Store.t) (block : Mir.block) :
-    Vc.block * Lower_state.block_outcome =
-  let wrap_out (out : Lower_state.outcome) value : Lower_state.block_outcome =
-    {
-      value;
-      breaks = out.breaks;
-      continues = out.continues;
-      returns = out.returns;
-      yields = out.yields;
-      cancels = out.cancels;
-    }
+let rec lower_statements vc (ctx : Places.context) (store : Store.t) (stmts : Mir.statement list) :
+    Places.outcome =
+  let rec step store breaks cancels = function
+    | [] -> { Places.fallthrough = Some store; breaks; cancels }
+    | stmt :: rest -> (
+        let out = lower_statement vc ctx store stmt in
+        let breaks = breaks @ out.breaks and cancels = cancels @ out.cancels in
+        match out.fallthrough with
+        | Some next_store -> step next_store breaks cancels rest
+        | None -> { Places.fallthrough = None; breaks; cancels })
   in
-  match ctx.spec with
-  | None -> (
-      let vc, out = lower_statements ctx store block.statements in
-      match out.fallthrough with
-      | None -> (vc, wrap_out out None)
-      | Some (prefix, next_store) -> (
-          match block.value with
-          | Some value ->
-              let val_vc, term = Lower_state.read_operand ctx next_store value in
-              (vc @ val_vc, wrap_out out (Some (prefix, next_store, term)))
-          | None -> Env.raise_bug "a block with no value, whose end control reaches"))
-  | Some spec -> (
-      let vc, out = lower_statements ctx store block.statements in
-      match out.fallthrough with
-      | Some (prefix, next_store) -> (
-          match block.value with
-          | Some value ->
-              let val_vc, term = Lower_state.read_operand ctx next_store value in
-              (vc @ val_vc, wrap_out out (Some (prefix, next_store, term)))
-          | None -> Env.raise_unsupported Whole_definition Nonreturning_specification_call)
-      | None -> (
-          match out.returns with
-          | ret :: _ ->
-              let term = Option.value ret.value ~default:(Logic.Apply (Logic.Symbol.Unit, [])) in
-              (vc, wrap_out { out with returns = [] } (Some ([], store, term)))
-          | [] when Vc.has_hole vc ->
-              let term =
-                match spec.expected_sort with
-                | Logic.Bool -> Logic.Boolean true
-                | sort -> Logic.Symbol (Symbols.fresh (Theory.symbols ctx.theory) "spec_todo" sort)
-              in
-              (vc, wrap_out out (Some ([], store, term)))
-          | [] when Vc.has_unreachable vc ->
-              let fresh =
-                Logic.Symbol
-                  (Symbols.fresh (Theory.symbols ctx.theory) "spec_unreach" spec.expected_sort)
-              in
-              (vc, wrap_out out (Some ([], store, fresh)))
-          | [] -> Env.raise_unsupported Whole_definition Nonreturning_specification_call))
+  step store [] [] stmts
 
-and merge_two_arms ~condition (then_vc, (then_out : Lower_state.block_outcome))
-    (else_vc, (else_out : Lower_state.block_outcome)) : Vc.block * Lower_state.block_outcome =
+and lower_block vc (ctx : Places.context) (store : Store.t) (block : Mir.block) :
+    Places.block_outcome =
+  let out = lower_statements vc ctx store block.statements in
+  let value =
+    Option.map
+      (fun next_store ->
+        let term =
+          match block.value with
+          | Some op -> Places.read_operand vc ctx next_store op
+          | None -> Logic.Apply (Logic.Symbol.Unit, [])
+        in
+        (next_store, term))
+      out.fallthrough
+  in
+  { value; breaks = out.breaks; cancels = out.cancels }
+
+and merge_two_arms vc ~condition (then_vc, (then_out : Places.block_outcome))
+    (else_vc, (else_out : Places.block_outcome)) : Places.block_outcome =
   let not_cond = Logic.not_ condition in
-  let breaks =
-    Lower_state.guard_exits condition then_out.breaks
-    @ Lower_state.guard_exits not_cond else_out.breaks
+  Vc.emit_branch vc
+    [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ];
+  let breaks = Places.guard_exits condition then_out.breaks @ Places.guard_exits not_cond else_out.breaks
+  and cancels =
+    Places.guard_cancels condition then_out.cancels @ Places.guard_cancels not_cond else_out.cancels
   in
-  let continues =
-    Lower_state.guard_exits condition then_out.continues
-    @ Lower_state.guard_exits not_cond else_out.continues
-  in
-  let returns =
-    Lower_state.guard_returns condition then_out.returns
-    @ Lower_state.guard_returns not_cond else_out.returns
-  in
-  let yields =
-    Lower_state.guard_yields condition then_out.yields
-    @ Lower_state.guard_yields not_cond else_out.yields
-  in
-  let cancels =
-    Lower_state.guard_cancels condition then_out.cancels
-    @ Lower_state.guard_cancels not_cond else_out.cancels
-  in
-  let vc, value =
+  let value =
     match (then_out.value, else_out.value) with
-    | None, None ->
-        ( Vc.branch [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ],
-          None )
-    | Some (then_prefix, then_store, then_val), None ->
-        ( Vc.branch [ { guard = not_cond; body = else_vc } ] @ Vc.guard condition @ then_vc,
-          Some (condition :: then_prefix, then_store, then_val) )
-    | None, Some (else_prefix, else_store, else_val) ->
-        ( Vc.branch [ { guard = condition; body = then_vc } ] @ Vc.guard not_cond @ else_vc,
-          Some (not_cond :: else_prefix, else_store, else_val) )
-    | Some (then_prefix, then_store, then_val), Some (else_prefix, else_store, else_val) ->
-        let merged_prefix =
-          match (then_prefix, else_prefix) with
-          | [], [] -> []
-          | _ ->
-              [
-                Logic.(
-                  condition &&& conjunction then_prefix ||| (not_cond &&& conjunction else_prefix));
-              ]
-        in
-        ( Vc.branch [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ],
-          Some
-            ( merged_prefix,
-              Store.merge ~condition then_store else_store,
-              Logic.ite condition then_val else_val ) )
+    | Some (s1, v1), Some (s2, v2) ->
+        Some (Store.merge ~condition s1 s2, if v1 = v2 then v1 else Logic.ite condition v1 v2)
+    | Some (s1, v1), None ->
+        Vc.emit_guard vc condition;
+        Some (s1, v1)
+    | None, Some (s2, v2) ->
+        Vc.emit_guard vc not_cond;
+        Some (s2, v2)
+    | None, None -> None
   in
-  (vc, { value; breaks; continues; returns; yields; cancels })
+  { value; breaks; cancels }
 
-and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.choice) :
-    Vc.block * Lower_state.block_outcome =
-  let bool_ctx = with_spec_sort ctx Logic.Bool in
-  let bind_block (first_vc, (first_out : Lower_state.block_outcome)) continue =
-    match first_out.value with
-    | None -> (first_vc, first_out)
-    | Some (prefix, next_store, term) ->
-        let next_vc, (next_out : Lower_state.block_outcome) = continue next_store term in
-        let prefix_facts =
-          if next_out.returns = [] && next_out.yields = [] then []
-          else Vc.collect_assumptions first_vc
-        in
-        ( first_vc @ next_vc,
-          Lower_state.sequence_block_outcome ~prefix_facts first_out prefix next_out )
-  in
+and lower_choice vc (ctx : Places.context) (store : Store.t) (choice : Mir.choice) :
+    Places.block_outcome =
   match choice with
-  | Conditional { condition; then_; else_ } ->
-      bind_block (lower_block bool_ctx store condition) (fun after_cond test ->
-          merge_two_arms ~condition:test
-            (lower_block ctx after_cond then_)
-            (lower_block ctx after_cond else_))
-  | Connective { connective; left; right } ->
-      bind_block (lower_block bool_ctx store left) (fun after_left left_val ->
-          let reads_right =
-            match connective with And | Implies -> left_val | Or -> Logic.not_ left_val
+  | Conditional { condition; then_; else_ } -> (
+      let cond_out = lower_block vc ctx store condition in
+      match cond_out.value with
+      | None -> { Places.empty_block_outcome with breaks = cond_out.breaks; cancels = cond_out.cancels }
+      | Some (after_cond, cond_term) ->
+          let not_cond = Logic.not_ cond_term in
+          let then_arm =
+            Vc.build (fun b -> lower_block b (with_path ctx cond_term) after_cond then_)
           in
-          let right_vc, right_out = lower_block bool_ctx after_left right in
-          let combine right_val =
+          let else_arm =
+            Vc.build (fun b -> lower_block b (with_path ctx not_cond) after_cond else_)
+          in
+          let merged = merge_two_arms vc ~condition:cond_term then_arm else_arm in
+          {
+            merged with
+            breaks = cond_out.breaks @ merged.breaks;
+            cancels = cond_out.cancels @ merged.cancels;
+          })
+  | Connective { connective; left; right } -> (
+      let left_out = lower_block vc ctx store left in
+      match left_out.value with
+      | None -> { Places.empty_block_outcome with breaks = left_out.breaks; cancels = left_out.cancels }
+      | Some (after_left, left_term) ->
+          let eval_right_on =
             match connective with
-            | And -> Logic.( &&& ) left_val right_val
-            | Or -> Logic.( ||| ) left_val right_val
-            | Implies -> Logic.( ==> ) left_val right_val
+            | Language.Connective.And | Implies -> left_term
+            | Or -> Logic.not_ left_term
           in
-          match right_out.value with
-          | Some (rp, rs, rv) ->
-              let not_reads = Logic.not_ reads_right in
-              let merged_prefix =
-                match rp with
-                | [] -> []
-                | _ -> [ Logic.(reads_right &&& conjunction rp ||| not_reads) ]
-              in
-              ( Vc.branch
-                  [ { guard = reads_right; body = right_vc }; { guard = not_reads; body = [] } ],
-                {
-                  value =
-                    Some
-                      (merged_prefix, Store.merge ~condition:reads_right rs after_left, combine rv);
-                  breaks = Lower_state.guard_exits reads_right right_out.breaks;
-                  continues = Lower_state.guard_exits reads_right right_out.continues;
-                  returns = Lower_state.guard_returns reads_right right_out.returns;
-                  yields = Lower_state.guard_yields reads_right right_out.yields;
-                  cancels = Lower_state.guard_cancels reads_right right_out.cancels;
-                } )
-          | None ->
-              let short_circuit : Lower_state.block_outcome =
-                {
-                  Lower_state.empty_block_outcome with
-                  value = Some ([], after_left, Logic.Boolean (connective <> And));
-                }
-              in
-              merge_two_arms ~condition:reads_right (right_vc, right_out) ([], short_circuit))
+          let short_value = Logic.Boolean (connective <> And) in
+          let right_vc, right_out =
+            Vc.build (fun b -> lower_block b (with_path ctx eval_right_on) after_left right)
+          in
+          let short_arm = ([], { Places.empty_block_outcome with value = Some (after_left, short_value) }) in
+          let merged =
+            match connective with
+            | And | Implies -> merge_two_arms vc ~condition:left_term (right_vc, right_out) short_arm
+            | Or -> merge_two_arms vc ~condition:left_term short_arm (right_vc, right_out)
+          in
+          let value =
+            match (merged.value, right_out.value) with
+            | Some (s, _), Some (_, right_term) ->
+                let combined =
+                  match connective with
+                  | And -> Logic.( &&& ) left_term right_term
+                  | Or -> Logic.( ||| ) left_term right_term
+                  | Implies -> Logic.( ==> ) left_term right_term
+                in
+                Some (s, combined)
+            | other, _ -> other
+          in
+          {
+            value;
+            breaks = left_out.breaks @ merged.breaks;
+            cancels = left_out.cancels @ merged.cancels;
+          })
   | Cases cases ->
-      let rec lower_cases current = function
-        | [] -> Env.raise_bug "a `match` with no case"
-        | [ (case : Mir.case) ] ->
-            bind_block (lower_block bool_ctx current case.tests) (fun after_test matched ->
-                match case.guard with
-                | None ->
-                    let val_vc, val_out = lower_block ctx after_test case.value in
-                    ( Vc.guard matched @ val_vc,
-                      Lower_state.sequence_block_outcome Lower_state.empty_block_outcome [ matched ]
-                        val_out )
-                | Some guard ->
-                    let guard_vc, guard_out = lower_block bool_ctx after_test guard in
-                    let guarded_out =
-                      Lower_state.sequence_block_outcome Lower_state.empty_block_outcome [ matched ]
-                        guard_out
-                    in
-                    bind_block
-                      (Vc.guard matched @ guard_vc, guarded_out)
-                      (fun after_guard holds ->
-                        let val_vc, val_out = lower_block ctx after_guard case.value in
-                        ( Vc.guard holds @ val_vc,
-                          Lower_state.sequence_block_outcome Lower_state.empty_block_outcome
-                            [ holds ] val_out )))
-        | (case : Mir.case) :: later ->
-            bind_block (lower_block bool_ctx current case.tests) (fun after_test matched ->
-                match case.guard with
-                | None ->
-                    merge_two_arms ~condition:matched
-                      (lower_block ctx after_test case.value)
-                      (lower_cases after_test later)
-                | Some guard -> (
-                    let guard_vc, guard_out = lower_block bool_ctx after_test guard in
-                    let guarded =
-                      Lower_state.sequence_block_outcome Lower_state.empty_block_outcome [ matched ]
-                        guard_out
-                    in
-                    match guard_out.value with
-                    | None ->
-                        let rest_vc, rest_out = lower_cases after_test later in
-                        let not_matched = Logic.not_ matched in
-                        ( Vc.branch [ { guard = matched; body = guard_vc } ]
-                          @ Vc.guard not_matched @ rest_vc,
-                          Lower_state.sequence_block_outcome guarded [ not_matched ] rest_out )
-                    | Some (_, after_guard, holds) ->
-                        let is_taken = Logic.( &&& ) matched holds in
-                        let not_taken_store =
-                          Store.merge ~condition:matched after_guard after_test
-                        in
-                        let guard_branch_vc =
-                          Vc.branch
-                            [
-                              { guard = matched; body = guard_vc };
-                              { guard = Logic.not_ matched; body = [] };
-                            ]
-                        in
-                        let case_vc, merged =
-                          merge_two_arms ~condition:is_taken
-                            (lower_block ctx after_guard case.value)
-                            (lower_cases not_taken_store later)
-                        in
-                        let prefix_facts =
-                          if merged.returns = [] && merged.yields = [] then []
-                          else Vc.collect_assumptions guard_branch_vc
-                        in
-                        ( guard_branch_vc @ case_vc,
-                          Lower_state.sequence_block_outcome ~prefix_facts guarded [] merged )))
+      let rec lower_cases vc ctx s = function
+        | [] ->
+            Vc.emit_assume vc (Logic.Boolean false);
+            Places.empty_block_outcome
+        | [ { Mir.tests; guard = None; value } ] -> (
+            let test_out = lower_block vc ctx s tests in
+            match test_out.value with
+            | None -> { Places.empty_block_outcome with breaks = test_out.breaks; cancels = test_out.cancels }
+            | Some (after_test, test_term) ->
+                Vc.emit_assume vc test_term;
+                let val_out = lower_block vc ctx after_test value in
+                {
+                  val_out with
+                  breaks = test_out.breaks @ val_out.breaks;
+                  cancels = test_out.cancels @ val_out.cancels;
+                })
+        | { Mir.tests; guard; value } :: rest -> (
+            let test_out = lower_block vc ctx s tests in
+            match test_out.value with
+            | None -> { Places.empty_block_outcome with breaks = test_out.breaks; cancels = test_out.cancels }
+            | Some (after_test, test_term) ->
+                let not_test = Logic.not_ test_term in
+                let matched_arm =
+                  Vc.build (fun b ->
+                      let inner_ctx = with_path ctx test_term in
+                      match guard with
+                      | None -> lower_block b inner_ctx after_test value
+                      | Some guard_block -> (
+                          let g_out = lower_block b inner_ctx after_test guard_block in
+                          match g_out.value with
+                          | None -> { Places.empty_block_outcome with breaks = g_out.breaks; cancels = g_out.cancels }
+                          | Some (after_guard, guard_term) ->
+                              let val_arm =
+                                Vc.build (fun vb ->
+                                    lower_block vb (with_path inner_ctx guard_term) after_guard value)
+                              in
+                              let fall_arm =
+                                Vc.build (fun fb ->
+                                    lower_cases fb (with_path inner_ctx (Logic.not_ guard_term)) after_guard rest)
+                              in
+                              let merged = merge_two_arms b ~condition:guard_term val_arm fall_arm in
+                              {
+                                merged with
+                                breaks = g_out.breaks @ merged.breaks;
+                                cancels = g_out.cancels @ merged.cancels;
+                              }))
+                and unmatched_arm =
+                  Vc.build (fun b -> lower_cases b (with_path ctx not_test) after_test rest)
+                in
+                let merged = merge_two_arms vc ~condition:test_term matched_arm unmatched_arm in
+                {
+                  merged with
+                  breaks = test_out.breaks @ merged.breaks;
+                  cancels = test_out.cancels @ merged.cancels;
+                })
       in
-      lower_cases store cases
+      lower_cases vc ctx store cases
 
-and eval_yielded (ctx : Lower_state.context) (store : Store.t) (yielded : Mir.yielded) :
-    Vc.block * Logic.term =
-  let env = Theory.env ctx.theory in
+and eval_yielded vc (ctx : Places.context) (store : Store.t) (yielded : Mir.yielded) =
+  let env = ctx.runner.env in
   match yielded with
-  | Part operand -> Lower_state.read_operand ctx store operand
-  | Built { variant; fields; type_ } ->
+  | Part operand -> Places.read_operand vc ctx store operand
+  | Built { variant; fields; type_ } -> (
       let ty = Encoding.substitute_type env ctx.substitution type_ in
-      let fields_vc, field_terms =
-        List.fold_left
-          (fun (vc, acc) (name, sub) ->
-            let v, t = eval_yielded ctx store sub in
-            (vc @ v, acc @ [ (name, t) ]))
-          ([], []) fields
-      in
-      let built =
-        match Encoding.find_constructors env ty with
-        | Some shape ->
-            let shaped = Option.value (List.assoc_opt variant shape) ~default:[] in
-            let args =
-              List.map
-                (fun (name, _) ->
-                  match List.assoc_opt name field_terms with
-                  | Some t -> t
-                  | None ->
-                      Env.raise_bug "a yielded construction of %s without field %s" (Types.show ty)
-                        name)
-                shaped
-            in
-            Logic.Apply (Encoding.make_constructor_symbol ty variant, args)
-        | None ->
-            Logic.Symbol (Symbols.fresh (Theory.symbols ctx.theory) "yielded" (Encoding.sort_of ty))
-      in
-      (fields_vc, built)
+      let field_terms = List.map (fun (n, sub) -> (n, eval_yielded vc ctx store sub)) fields in
+      match Encoding.find_constructors env ty with
+      | Some shape ->
+          let shaped = Option.value (List.assoc_opt variant shape) ~default:[] in
+          let args =
+            List.map
+              (fun (n, _) ->
+                match List.assoc_opt n field_terms with
+                | Some t -> t
+                | None -> Env.raise_bug "a yielded construction of %s without field %s" (Types.show ty) n)
+              shaped
+          in
+          Logic.Apply (Encoding.make_constructor_symbol ty variant, args)
+      | None -> Logic.Symbol (Symbols.fresh ctx.runner.symbols "yielded" (Encoding.sort_of ty)))
 
-and havoc_provided_mut (ctx : Lower_state.context) (store : Store.t) : Vc.block * Store.t =
-  if ctx.provided_mut = [] then ([], store)
-  else
-    let env = Theory.env ctx.theory in
-    let symbols = Theory.symbols ctx.theory in
-    List.fold_left
-      (fun (vc, store) place ->
-        let ty = Encoding.compute_place_type env ctx.substitution ctx.infos place in
-        let fresh = Logic.Symbol (Symbols.fresh symbols "provided.mut" (Encoding.sort_of ty)) in
-        let valid = Theory.make_validity ctx.theory ty fresh in
-        let write_vc, store = Lower_state.write_place ctx store place fresh in
-        (vc @ Vc.assume valid @ write_vc, Store.note_valid store ty fresh))
-      ([], store) ctx.provided_mut
+and havoc_provided_mut vc (ctx : Places.context) (store : Store.t) =
+  let env = ctx.runner.env and symbols = ctx.runner.symbols in
+  List.fold_left
+    (fun store place ->
+      let ty = Encoding.compute_place_type env ctx.substitution ctx.infos place in
+      let fresh = Logic.Symbol (Symbols.fresh symbols "provided.mut" (Encoding.sort_of ty)) in
+      Vc.emit_assume vc (Validity_theory.make_valid_term env ty fresh);
+      Store.note_valid (Places.write_place vc ctx store place fresh) ty fresh)
+    store ctx.provided_mut
 
-and prepare_call (ctx : Lower_state.context) (store : Store.t) ~lends (call : Mir.call) =
-  let env = Theory.env ctx.theory in
-  let is_spec = Option.is_some ctx.spec in
-  let callee =
-    Callee.resolve env ctx.substitution call.callee.target ~lends ~uses:call.callee.uses
-  in
+and prepare_call vc (ctx : Places.context) (store : Store.t) ~lends (call : Mir.call) =
+  let env = ctx.runner.env and is_spec = Option.is_some ctx.spec in
+  let callee = Callee.resolve env ctx.substitution call.callee.target ~lends ~uses:call.callee.uses in
   let is_recursive =
     match callee.target with
-    | Definition def ->
-        List.exists (Path.equal def.path) (env.lookups.list_recursion_group env.current)
-    | _ -> false
+    | Callee.Definition def -> Env.is_in_recursion_group env def.path
+    | Function_value | Intrinsic _ -> false
   in
-  let args_vc, store, values =
+  let store, passed_args =
     List.fold_left
-      (fun (vc, store, acc) (position, (argument : Mir.argument)) ->
-        let arg_vc, term = Lower_state.read_operand ctx store argument.value in
-        let acc_vc, store =
-          if is_spec then ([], store)
-          else Lower_state.record_operand_accesses ctx store argument.value
-        in
-        let passed_place =
-          if is_spec then None
-          else
-            match (argument.mode, argument.value) with
-            | Mut, Borrow { place; _ } -> Some (Lower_state.make_passed_place ctx place)
-            | _ -> None
-        in
+      (fun (s, acc) (position, (arg : Mir.argument)) ->
+        let term = Places.read_operand vc ctx s arg.value in
+        let s = if is_spec then s else Places.record_operand_accesses vc ctx s arg.value in
         let declared_type =
-          Encoding.substitute_declared_type env ctx.substitution
-            (Mir.extract_operand_type argument.value)
+          Encoding.substitute_declared_type env ctx.substitution (Mir.extract_operand_type arg.value)
         in
-        let ty = Types.erase_views declared_type in
-        let passed : Calls.passed =
-          { position; mode = argument.mode; passed_place; type_ = ty; declared_type; term }
+        let type_ = Types.erase_views declared_type in
+        let place =
+          match arg.value with
+          | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> Some place
+          | Immediate _ -> None
         in
-        (vc @ arg_vc @ acc_vc, store, acc @ [ passed ]))
-      ([], store, [])
+        (s, { Store.position; mode = arg.mode; place; type_; declared_type; term } :: acc))
+      (store, [])
       (List.mapi (fun i a -> (i, a)) call.arguments)
   in
-  let callback_args_vc =
-    if is_spec then []
-    else Lambdas.verify_callback_arguments ~lower_statements ctx store callee call values
-  in
-  let term_vc =
-    match ctx.spec with
-    | Some { in_axiom = false; _ } ->
-        let paired = List.map (fun (p : Calls.passed) -> (p.position, p.type_, p.term)) values in
-        Vc.assert_all (Theory.check_spec_call ctx.theory ~origin:call.origin callee paired)
-    | Some { in_axiom = true; _ } -> []
-    | None -> (
-        match ctx.termination with
-        | Some termination -> Termination.check_call termination ~origin:call.origin callee values
-        | None -> [])
-  in
-  (callee, is_recursive, args_vc @ callback_args_vc @ term_vc, store, values)
+  let passed_args = List.rev passed_args in
+  let arg_origins = List.map (fun (a : Mir.argument) -> Places.find_operand_origin a.value) call.arguments in
+  (store, callee, is_recursive, passed_args, arg_origins)
 
-and finish_provided_mut (ctx : Lower_state.context) (store : Store.t) (callee : Callee.t) =
-  if ctx.provided_mut <> [] && Env.remove_panic callee.uses <> Types.no_capabilities then
-    havoc_provided_mut ctx store
-  else ([], store)
-
-and lower_lend (ctx : Lower_state.context) (store : Store.t) ~(part : Mir.local) (call : Mir.call) :
-    Vc.block * Lower_state.outcome =
-  if Option.is_some ctx.spec then
-    lower_call ctx store ~destination:(Some { Mir.root = Local part; projections = [] }) call
-  else
-    let env = Theory.env ctx.theory in
-    let part_key = Locals.make_key ctx.infos part in
-    let part_declared_type =
-      Encoding.substitute_declared_type env ctx.substitution ctx.infos.(part).type_
-    in
-    let part_type = Types.erase_views part_declared_type in
-    let lend_mode =
-      match ctx.infos.(part).kind with
-      | Lent mode | Source { mode; _ } -> mode
-      | Temporary -> Language.Mode.Read
-    in
-    let callee, is_recursive, prefix_vc, store, values =
-      prepare_call ctx store ~lends:(Some lend_mode) call
-    in
-    let lend_vc, store, lent_term =
-      Calls.apply_lend ctx.theory ?charges:ctx.charges ~is_recursive ~source:ctx.source
-        ~substitution:ctx.substitution ~is_ghost:ctx.is_ghost store ~origin:call.origin ~part_key
-        ~part_type ~declared_part_type:part_declared_type ~mode:lend_mode callee values
-    in
-    let alias_vc, store =
-      match (callee.target, call.arguments) with
-      | ( Intrinsic { operation = Lend Storage_at; _ },
-          [ { value = Borrow { place = { root = Local _; _ }; _ }; _ }; { value = idx_op; _ } ] ) ->
-          let _, idx_term = Lower_state.read_operand ctx store idx_op in
-          Lower_state.note_element_access ctx store ~node:call.node ~origin:call.origin
-            (Store.Single idx_term)
-      | _ -> ([], store)
-    in
-    let prov_vc, store = finish_provided_mut ctx store callee in
-    let store = Store.bind store part_key part_type lent_term in
-    (prefix_vc @ lend_vc @ alias_vc @ prov_vc, Lower_state.continue_with store)
-
-and lower_call (ctx : Lower_state.context) (store : Store.t) ~destination (call : Mir.call) :
-    Vc.block * Lower_state.outcome =
-  let env = Theory.env ctx.theory in
-  let declared_result_type =
-    match (destination : Mir.place option) with
-    | Some { root = Local local; projections = [] } ->
-        Encoding.substitute_declared_type env ctx.substitution ctx.infos.(local).type_
-    | Some target -> Encoding.compute_place_type env ctx.substitution ctx.infos target
-    | None -> Types.unit
+and eval_spec_block (ctx : Places.context) (store : Store.t) ~expected_sort (block : Mir.block) :
+    Vc.evaluated =
+  let vc, out = Vc.build (fun b -> lower_block b (with_spec_sort ctx expected_sort) store block) in
+  let term =
+    match out.value with
+    | Some (_, t) -> t
+    | None -> Logic.Symbol (Symbols.fresh ctx.runner.symbols "spec.none" expected_sort)
   in
-  let result_type = Types.erase_views declared_result_type in
-  let callee, is_recursive, prefix_vc, store, values = prepare_call ctx store ~lends:None call in
-  let call_vc, store, result =
-    match (ctx.spec, callee.target, call.callee.target) with
-    | Some _, Callee.Function_value, Core.Indirect callee_op ->
-        let callee_vc, callee_term = Lower_state.read_operand ctx store callee_op in
-        let arg_sorts = List.map (fun (p : Calls.passed) -> Encoding.sort_of p.type_) values in
-        let out_sort = Encoding.sort_of result_type in
-        let apply_sym = Logic.Symbol.Apply (arg_sorts @ [ out_sort ]) in
-        let term =
-          Logic.Apply (apply_sym, callee_term :: List.map (fun (p : Calls.passed) -> p.term) values)
-        in
-        (callee_vc @ Vc.assume (Encoding.make_in_range result_type term), store, term)
-    | Some spec, _, _ ->
-        let arg_origins =
-          List.map
-            (fun (arg : Mir.argument) -> Lower_state.find_operand_origin arg.value)
-            call.arguments
-        in
-        Calls.apply ctx.theory ~is_recursive ~is_spec:true ~spec_binders:spec.binders
-          ~evaluating_requires:spec.evaluating_requires ~arg_origins ~source:ctx.source
-          ~substitution:ctx.substitution ~is_ghost:true store ~origin:call.origin ~result_type
-          ~declared_result_type callee values
-    | None, Callee.Function_value, Core.Indirect callee_op ->
-        Lambdas.lower_indirect_call ctx store ~callee ~callee_op ~origin:call.origin ~result_type
-          ~declared_result_type values
-    | None, _, _ ->
-        Calls.apply ctx.theory ?charges:ctx.charges ~is_recursive ~source:ctx.source
-          ~substitution:ctx.substitution ~is_ghost:ctx.is_ghost store ~origin:call.origin
-          ~result_type ~declared_result_type callee values
-  in
-  let prov_vc, store =
-    if Option.is_some ctx.spec then ([], store) else finish_provided_mut ctx store callee
-  in
-  match destination with
-  | Some target ->
-      let write_vc, store =
-        match (ctx.spec, target) with
-        | Some _, { root = Local _; projections = _ :: _ } -> ([], store)
-        | _ -> Lower_state.write_place ctx store target result
-      in
-      (prefix_vc @ call_vc @ prov_vc @ write_vc, Lower_state.continue_with store)
-  | None -> (prefix_vc @ call_vc @ prov_vc, Lower_state.continue_with store)
+  Vc.flatten_to_evaluated vc term
 
-and eval_spec_block (ctx : Lower_state.context) (store : Store.t) ~expected_sort (block : Mir.block)
-    : Store.t * Vc.evaluated =
-  let vc, out = lower_block (with_spec_sort ctx expected_sort) store block in
-  match out.value with
-  | Some (_, next_store, term) -> (next_store, Vc.flatten_to_evaluated vc term)
-  | None -> Env.raise_unsupported Whole_definition Nonreturning_specification_call
-
-and eval_quantifier (ctx : Lower_state.context) (store : Store.t) (spec : Lower_state.spec_state)
-    (quantifier : Language.Quantifier.t) (range : Mir.quantifier_range) ~parameter
-    ~(matches : Mir.block) ~(body : Mir.block) : Vc.evaluated =
-  let env = Theory.env ctx.theory in
-  let range_vc, ty, make_domain =
-    match range with
-    | Over_type ty ->
-        let ty = Encoding.substitute_type env ctx.substitution ty in
-        ([], ty, fun term -> Theory.make_validity ctx.theory ty term)
-    | Over_range { start; stop; inclusive } ->
-        let start_ty =
-          Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type start)
-        in
-        let s_vc, s_term = Lower_state.read_operand ctx store start in
-        let e_vc, e_term = Lower_state.read_operand ctx store stop in
-        ( s_vc @ e_vc,
-          start_ty,
-          fun term -> Encoding.make_in_values start_ty term ~low:s_term ~high:e_term ~inclusive )
+and eval_quantifier vc (ctx : Places.context) (store : Store.t) (spec : Places.spec_state)
+    ~quantifier ~range ~parameter ~matches ~body =
+  let env = ctx.runner.env and symbols = ctx.runner.symbols in
+  let param_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(parameter).type_ in
+  let sort = Encoding.sort_of param_ty in
+  let binder_label =
+    if (not spec.in_axiom) && Env.is_home env ctx.source then "written.quant" else "axiom.quant"
   in
-  let range_ev = Vc.flatten_to_evaluated range_vc (Logic.Boolean true) in
-  let binder = Symbols.fresh_name (Theory.symbols ctx.theory) "quant" in
-  let sort = Encoding.sort_of ty in
+  let binder = Symbols.fresh_name symbols binder_label in
   let binder_term = Logic.Symbol binder in
-  let domain = make_domain binder_term in
-  let key = Locals.make_key ctx.infos parameter in
+  let domain =
+    match range with
+    | Mir.Over_type ty ->
+        let sub_ty = Encoding.substitute_type env ctx.substitution ty in
+        Logic.( &&& ) (Encoding.make_in_range sub_ty binder_term)
+          (Validity_theory.make_valid_term env sub_ty binder_term)
+    | Mir.Over_range { start; stop; inclusive } ->
+        Encoding.make_in_values param_ty binder_term
+          ~low:(Places.read_operand vc ctx store start)
+          ~high:(Places.read_operand vc ctx store stop)
+          ~inclusive
+  in
   let inner_ctx =
     { ctx with spec = Some { spec with binders = (binder, sort, domain) :: spec.binders } }
   in
-  let inner_store = Store.bind store key ty binder_term in
-  let after_match_store, match_eval =
-    eval_spec_block inner_ctx inner_store ~expected_sort:Logic.Bool matches
-  in
-  let _, body_eval = eval_spec_block inner_ctx after_match_store ~expected_sort:Logic.Bool body in
-  let match_guard = Logic.conjunction (range_ev.assumptions @ (domain :: match_eval.assumptions)) in
-  let body_guard =
-    Logic.conjunction
-      (range_ev.assumptions
-      @ (domain :: match_eval.assumptions)
-      @ [ match_eval.term ] @ body_eval.assumptions)
-  in
-  let wrapped_checks =
-    List.map (close_check_under_binder binder sort match_guard) match_eval.checks
-    @ List.map (close_check_under_binder binder sort body_guard) body_eval.checks
-  in
-  let pure_guard = Logic.( &&& ) domain match_eval.term in
-  let term =
+  let inner_store = Store.bind store (Locals.make_key ctx.infos parameter) param_ty binder_term in
+  let match_ev = eval_spec_block inner_ctx inner_store ~expected_sort:Logic.Bool matches in
+  let body_ev = eval_spec_block inner_ctx inner_store ~expected_sort:Logic.Bool body in
+  let body_term =
     match quantifier with
-    | Forall -> Logic.forall ([ (binder, sort) ], Logic.( ==> ) pure_guard body_eval.term)
-    | Exists -> Logic.Exists ([ (binder, sort) ], Logic.( &&& ) pure_guard body_eval.term)
+    | Language.Quantifier.Forall -> Logic.( ==> ) (Logic.( &&& ) domain match_ev.term) body_ev.term
+    | Exists -> Logic.( &&& ) (Logic.( &&& ) domain match_ev.term) body_ev.term
   in
-  let lifted_assumes =
-    lift_quantified_assumptions binder sort domain match_eval.term match_eval.assumptions
-      body_eval.assumptions
+  let formula =
+    match quantifier with
+    | Forall -> Logic.forall ([ (binder, sort) ], body_term)
+    | Exists -> Logic.Exists ([ (binder, sort) ], body_term)
   in
-  Theory.note_written_quantifier ctx.theory term;
-  {
-    term;
-    assumptions = range_ev.assumptions @ lifted_assumes;
-    checks = range_ev.checks @ wrapped_checks;
-  }
+  Vc.emit_notes vc (match_ev.notes @ body_ev.notes);
+  Vc.emit_asserts vc
+    (List.map (close_check_under_binder binder sort domain) match_ev.checks
+    @ List.map
+        (close_check_under_binder binder sort
+           (Logic.conjunction (domain :: match_ev.term :: match_ev.assumptions)))
+        body_ev.checks);
+  Vc.emit_assumes vc
+    (lift_quantified_assumptions binder sort domain match_ev.term match_ev.assumptions
+       body_ev.assumptions);
+  formula
 
-and build_canonical_lambda (ctx : Lower_state.context) ~(lambda_body : Mir.body)
-    ~(captures : (Core.local * Types.ty * Logic.term) list) ~(result_type : Types.ty) :
-    Logic.term * Logic.term list =
-  let env = Theory.env ctx.theory in
-  let symbols = Theory.symbols ctx.theory in
-  let in_sorts, out_sort =
-    match result_type with
-    | Types.Function { inputs; output; _ } ->
-        (List.map (fun (_, ty) -> Encoding.sort_of ty) inputs, Encoding.sort_of output)
-    | _ -> Env.raise_unsupported Whole_definition Unreadable_function_value
-  in
-  let outer_binders, in_axiom =
-    match ctx.spec with Some spec -> (spec.binders, spec.in_axiom) | None -> ([], false)
-  in
-  let depth = List.length outer_binders in
+and build_canonical_lambda vc (ctx : Places.context) ~(lambda_body : Mir.body) ~captures ~result_type
+    =
+  let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let param_binders =
     List.mapi
       (fun index param_local ->
-        let ty =
-          Encoding.substitute_type env ctx.substitution lambda_body.locals.(param_local).type_
-        in
-        let sym = Symbols.make_variable "lam" ~numbers:[ depth; index ] in
-        (param_local, sym, ty, Encoding.sort_of ty))
+        let ty = Encoding.substitute_type env ctx.substitution lambda_body.locals.(param_local).type_ in
+        (param_local, ty, Symbols.make_variable "lam.arg" ~numbers:[ index ], Encoding.sort_of ty))
       lambda_body.parameters
   in
   let lam_store =
     List.fold_left
-      (fun acc (local, ty, term) -> Store.bind acc (Locals.Core_local local) ty term)
+      (fun s (cap_local, cap_ty, cap_term) -> Store.bind s (Locals.Core_local cap_local) cap_ty cap_term)
       Store.empty captures
   in
   let lam_store =
     List.fold_left
-      (fun acc (param_local, sym, ty, _) ->
-        Store.bind acc (Locals.make_key lambda_body.locals param_local) ty (Logic.Symbol sym))
+      (fun s (param_local, ty, sym, _) ->
+        Store.bind s (Locals.make_key lambda_body.locals param_local) ty (Logic.Symbol sym))
       lam_store param_binders
   in
-  let lam_store = Store.snapshot_old lam_store in
-  let binders =
-    List.map
-      (fun (_, sym, ty, sort) -> (sym, sort, Theory.make_validity ctx.theory ty (Logic.Symbol sym)))
-      param_binders
+  let out_sort =
+    match result_type with
+    | Types.Function { output; _ } -> Encoding.sort_of output
+    | _ -> Encoding.sort_of result_type
   in
-  let lam_spec : Lower_state.spec_state =
-    {
-      in_axiom;
-      result = None;
-      final_result = None;
-      binders = binders @ outer_binders;
-      holds_when = [];
-      evaluating_requires = [];
-      expected_sort = out_sort;
-    }
-  in
-  let lam_ctx : Lower_state.context =
+  let returned = ref None in
+  let lam_ctx : Places.context =
     {
       ctx with
       is_ghost = true;
-      spec = Some lam_spec;
-      infos = lambda_body.locals;
+      spec =
+        Some
+          {
+            in_axiom = false;
+            result = None;
+            final_result = None;
+            binders =
+              List.map
+                (fun (_, ty, sym, sort) ->
+                  (sym, sort, Validity_theory.make_valid_term env ty (Logic.Symbol sym)))
+                param_binders;
+            holds_when = [];
+            evaluating_requires = [];
+            limiting = [];
+            expected_sort = out_sort;
+          };
       charges = None;
       termination = None;
+      infos = lambda_body.locals;
       provided_mut = [];
+      path = [];
+      exits =
+        {
+          Places.no_exits with
+          on_return = (fun _ _ value _ -> Option.iter (fun t -> returned := Some t) value);
+        };
     }
   in
-  let _, body_ev = eval_spec_block lam_ctx lam_store ~expected_sort:out_sort lambda_body.code in
-  let param_syms = List.map (fun (_, sym, _, _) -> sym) param_binders in
-  let lifted_vars = ref [] in
-  let lookup_sort sym =
-    match List.find_opt (fun (b_sym, _, _) -> b_sym = sym) outer_binders with
-    | Some (_, sort, _) -> Some sort
-    | None -> Symbols.find_constant_sort symbols sym
-  in
-  Logic.iter_subterms
-    (fun ~bound term ->
-      match term with
-      | Logic.Symbol (Logic.Symbol.Variable _ as sym)
-        when (not (List.mem_assoc sym bound))
-             && (not (List.mem sym param_syms))
-             && not (List.mem_assoc sym !lifted_vars) ->
-          Option.iter (fun sort -> lifted_vars := (sym, sort) :: !lifted_vars) (lookup_sort sym)
-      | _ -> ())
-    body_ev.term;
-  let captured_vars = List.rev !lifted_vars in
-  let all_vars = captured_vars @ List.map (fun (_, sym, _, sort) -> (sym, sort)) param_binders in
-  let renamed =
-    List.mapi
-      (fun idx (sym, sort) ->
-        let canonical = Symbols.make_variable "lam.b" ~numbers:[ idx ] in
-        ((sym, Logic.Symbol canonical), (canonical, sort)))
-      all_vars
-  in
-  let canonical_subst = List.map fst renamed in
-  let canonical_all_vars = List.map snd renamed in
-  let cap_count = List.length captured_vars in
-  let canonical_cap_vars = List.take cap_count canonical_all_vars in
-  let canonical_param_vars = List.drop cap_count canonical_all_vars in
-  let canonical_body = Logic.substitute canonical_subst body_ev.term in
-  let closed_body_assumes, param_body_assumes =
-    List.partition (fun fact -> not (Logic.mentions param_syms fact)) body_ev.assumptions
-  in
-  let canonical_body_assumes =
-    List.filter_map
-      (fun fact ->
-        let rewritten = Logic.substitute canonical_subst fact in
-        let has_unbound = ref false in
-        Logic.iter_subterms
-          (fun ~bound term ->
-            match term with
-            | Logic.Symbol (Logic.Symbol.Variable _ as sym) when not (List.mem_assoc sym bound) ->
-                if
-                  not
-                    (List.exists (fun (v, _) -> v = sym) canonical_all_vars
-                    || Option.is_some (Symbols.find_constant_sort symbols sym))
-                then has_unbound := true
-            | _ -> ())
-          rewritten;
-        if !has_unbound then None else Some rewritten)
-      param_body_assumes
-  in
-  let cap_sorts = List.map snd captured_vars in
-  let lam_sym =
-    Logic.Symbol.Lambda { sorts = cap_sorts @ in_sorts @ [ out_sort ]; definition = canonical_body }
-  in
-  let result_sort = Encoding.sort_of result_type in
-  let lam_term, canonical_lam_term =
-    match captured_vars with
-    | [] ->
-        Symbols.declare symbols (Logic.Constant (lam_sym, result_sort));
-        (Logic.Symbol lam_sym, Logic.Symbol lam_sym)
-    | captured ->
-        Symbols.declare symbols (Logic.Function (lam_sym, cap_sorts, result_sort));
-        ( Logic.Apply (lam_sym, List.map (fun (sym, _) -> Logic.Symbol sym) captured),
-          Logic.Apply (lam_sym, List.map (fun (sym, _) -> Logic.Symbol sym) canonical_cap_vars) )
-  in
-  let applied_canon =
-    Logic.Apply
-      ( Logic.Symbol.Apply (in_sorts @ [ out_sort ]),
-        canonical_lam_term :: List.map (fun (sym, _) -> Logic.Symbol sym) canonical_param_vars )
-  in
-  Theory.add_axiom ctx.theory
-    (Logic.forall ~trigger:[ applied_canon ]
-       ( canonical_all_vars,
-         Logic.conjunction (Logic.equal applied_canon canonical_body :: canonical_body_assumes) ));
-  (lam_term, closed_body_assumes)
+  let body_vc, _ = Vc.build (fun b -> lower_statements b lam_ctx lam_store lambda_body.code.statements) in
+  match !returned with
+  | None -> Env.raise_unsupported Whole_definition Unreadable_function_value
+  | Some body_term ->
+      let ev = Vc.flatten_to_evaluated body_vc body_term in
+      Vc.emit_notes vc ev.notes;
+      let sorts = List.map (fun (_, _, _, s) -> s) param_binders @ [ out_sort ] in
+      let lam_sym = Logic.Symbol.Lambda { sorts; definition = body_term } in
+      Symbols.declare symbols (Logic.Constant (lam_sym, Encoding.sort_of result_type));
+      let lam_val = Logic.Symbol lam_sym in
+      let binders = List.map (fun (_, _, sym, s) -> (sym, s)) param_binders in
+      let arg_terms = List.map (fun (sym, _) -> Logic.Symbol sym) binders in
+      let applied = Logic.Apply (Logic.Symbol.Apply sorts, lam_val :: arg_terms) in
+      Vc.emit_assume vc (Logic.forall ~trigger:[ applied ] (binders, Logic.equal applied body_term));
+      lam_val
 
-and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : Mir.statement) :
-    Vc.block * Lower_state.outcome =
-  let env = Theory.env ctx.theory in
+and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir.statement) :
+    Places.outcome =
+  let env = ctx.runner.env and symbols = ctx.runner.symbols in
+  let is_spec = Option.is_some ctx.spec in
   let location = Env.locate env ctx.source statement.origin in
-  match (ctx.spec, statement.kind) with
-  | ( Some spec,
-      Basic
-        (Assign
-           {
-             target = { root = Local local; projections = [] };
-             value = Specification (Quantified { quantifier; range; parameter; matches; body });
-           }) ) ->
-      let ev = eval_quantifier ctx store spec quantifier range ~parameter ~matches ~body in
-      let ty = Encoding.substitute_type env ctx.substitution ctx.infos.(local).type_ in
-      let store = Store.bind store (Locals.make_key ctx.infos local) ty ev.term in
-      (Vc.of_evaluated ev, Lower_state.continue_with store)
-  | ( Some _,
-      Basic
-        (Assign
-           {
-             target = { root = Local local; projections = [] };
-             value = Lambda { body = body_index; captures; _ };
-           }) ) -> (
-      let result_type = Encoding.substitute_type env ctx.substitution ctx.infos.(local).type_ in
-      match result_type with
-      | Types.Function _ when body_index < Array.length ctx.lambdas ->
-          let lambda_body = ctx.lambdas.(body_index) in
-          let capture_vc, capture_values =
-            List.fold_left
-              (fun (vc, acc) (capture : Mir.capture) ->
-                let c_vc, term = Lower_state.read_place ctx store capture.place in
-                let ty = Encoding.substitute_type env ctx.substitution capture.type_ in
-                (vc @ c_vc, acc @ [ (capture.local, ty, term) ]))
-              ([], []) captures
-          in
-          let lam_term, closed_assumes =
-            build_canonical_lambda ctx ~lambda_body ~captures:capture_values ~result_type
-          in
-          let store = Store.bind store (Locals.make_key ctx.infos local) result_type lam_term in
-          (capture_vc @ Vc.assume_all closed_assumes, Lower_state.continue_with store)
-      | _ -> Env.raise_unsupported location Unreadable_function_value)
-  | ( Some _,
-      Basic
-        (Assign
-           { target = { root = Local local; projections = [] }; value = Function_value _ as rvalue })
-    ) ->
-      let result_type = Encoding.substitute_type env ctx.substitution ctx.infos.(local).type_ in
-      let rv_vc, store, fn_val =
-        Lower_state.lower_rvalue ctx store rvalue ~origin:statement.origin ~result_type
-      in
-      let store = Store.bind store (Locals.make_key ctx.infos local) result_type fn_val in
-      (rv_vc, Lower_state.continue_with store)
-  | Some _, Basic (Assign { target = { projections = _ :: _; _ }; _ }) ->
-      Env.raise_unsupported Whole_definition Nonreturning_specification_call
-  | Some _, Choose { target = { root = Local local; projections = [] }; choice } -> (
-      let target_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(local).type_ in
-      let choice_vc, choice_out =
-        lower_choice (with_spec_sort ctx (Encoding.sort_of target_ty)) store choice
-      in
-      match choice_out.value with
-      | None -> Env.raise_unsupported Whole_definition Nonreturning_specification_call
-      | Some (prefix, next_store, term) ->
-          let store = Store.bind next_store (Locals.make_key ctx.infos local) target_ty term in
-          ( choice_vc,
-            {
-              fallthrough = Some (prefix, store);
-              breaks = choice_out.breaks;
-              continues = choice_out.continues;
-              returns = choice_out.returns;
-              yields = choice_out.yields;
-              cancels = choice_out.cancels;
-            } ))
-  | ( Some spec,
-      For
-        {
-          loop = { quantified = Some { quantifier; decides }; _ };
-          iteration = Range { start; stop; inclusive };
-          part;
-          elements;
-          bindings;
-          body;
-        } ) ->
-      let start_vc, start_term = Lower_state.read_operand ctx store start in
-      let stop_ev =
-        match elements with
-        | Some { count; _ } -> snd (eval_spec_block ctx store ~expected_sort:Logic.Int count)
-        | None ->
-            let stop_vc, stop_term = Lower_state.read_operand ctx store stop in
-            Vc.flatten_to_evaluated stop_vc stop_term
-      in
-      let start_ev = Vc.flatten_to_evaluated start_vc start_term in
-      let part_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(part).type_ in
-      let binder = Symbols.fresh_name (Theory.symbols ctx.theory) "spec_q" in
-      let sort = Encoding.sort_of part_ty in
-      let binder_term = Logic.Symbol binder in
-      let domain =
-        Encoding.make_in_values part_ty binder_term ~low:start_ev.term ~high:stop_ev.term ~inclusive
-      in
-      let inner_ctx =
-        { ctx with spec = Some { spec with binders = (binder, sort, domain) :: spec.binders } }
-      in
-      let inner_store = Store.bind store (Locals.make_key ctx.infos part) part_ty binder_term in
-      let bind_vc, bind_out = lower_statements inner_ctx inner_store bindings.statements in
-      let after_bind_store =
-        match bind_out.fallthrough with Some (_, s) -> s | None -> inner_store
-      in
-      let body_vc, body_out = lower_statements inner_ctx after_bind_store body.statements in
-      let after_body_store =
-        match body_out.fallthrough with Some (_, s) -> s | None -> after_bind_store
-      in
-      let bind_ev = Vc.flatten_to_evaluated bind_vc (Logic.Boolean true) in
-      let body_ev = Vc.flatten_to_evaluated body_vc (Logic.Boolean true) in
-      let decides_key = Locals.make_key ctx.infos decides in
-      let holds =
-        match Locals.find_opt decides_key after_body_store.locals with
-        | Some term -> term
-        | None -> Logic.Boolean (quantifier = Forall)
-      in
-      let lifted_assumes =
-        lift_quantified_assumptions binder sort domain (Logic.Boolean true) bind_ev.assumptions
-          body_ev.assumptions
-      in
+  let store =
+    if is_spec || ctx.is_ghost then store
+    else
+      match statement.kind with
+      | Basic (Assign _ | Call _ | Lend _ | Assert _ | Echo _)
+      | Choose _ | While _ | For _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _ ->
+          Charges.spend_step store
+      | Basic (Live _ | Dead _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _)
+      | Assert_by_bit_vector _ ->
+          store
+  in
+  match statement.kind with
+  | Basic (Assign { target = { root = Local local; projections = [] }; value = Specification (Quantified { quantifier; range; parameter; matches; body }) })
+    when is_spec ->
       let formula =
-        match quantifier with
-        | Forall -> Logic.forall ([ (binder, sort) ], Logic.( ==> ) domain holds)
-        | Exists -> Logic.Exists ([ (binder, sort) ], Logic.( &&& ) domain holds)
+        eval_quantifier vc ctx store (Option.get ctx.spec) ~quantifier ~range ~parameter ~matches
+          ~body
       in
-      Theory.note_written_quantifier ctx.theory formula;
-      let bind_check_guard =
-        Logic.conjunction (start_ev.assumptions @ stop_ev.assumptions @ [ domain ])
-      in
-      let body_check_guard =
-        Logic.conjunction
-          (start_ev.assumptions @ stop_ev.assumptions @ (domain :: bind_ev.assumptions))
-      in
-      let wrapped_checks =
-        List.map (close_check_under_binder binder sort bind_check_guard) bind_ev.checks
-        @ List.map (close_check_under_binder binder sort body_check_guard) body_ev.checks
-      in
-      let store = Store.bind store decides_key Types.bool formula in
-      ( Vc.assert_all (start_ev.checks @ stop_ev.checks @ wrapped_checks)
-        @ Vc.assume_all (start_ev.assumptions @ stop_ev.assumptions @ lifted_assumes),
-        Lower_state.continue_with store )
-  | ( Some _,
-      Basic
-        ( Live _ | Dead _ | Loan_start _ | Loan_end _ | Echo _ | Assert _ | Ghost_assert _ | Proof _
-        | Evaluated_assert _ ) ) ->
-      ([], Lower_state.continue_with store)
-  | Some _, Jump (Return returned) ->
-      let ret_vc, term =
-        match returned with
-        | Some operand -> Lower_state.read_operand ctx store operand
-        | None -> ([], Logic.Apply (Logic.Symbol.Unit, []))
-      in
-      ( ret_vc,
-        {
-          Lower_state.terminated with
-          returns =
-            [ { path = []; facts = []; store; value = Some term; origin = statement.origin } ];
-        } )
-  | Some _, Jump (Unreachable | Written_unreachable) ->
-      (Vc.assume (Logic.Boolean false), Lower_state.terminated)
-  | Some _, Jump Todo ->
-      Theory.add_hole ctx.theory (ctx.source.key, Obligation.Node statement.origin);
-      (Vc.hole ctx.source.key (Obligation.Node statement.origin), Lower_state.terminated)
-  | ( Some _,
-      ( Choose _ | Assert_by_bit_vector _ | While _ | For _ | Fork _ | Provide _ | Resume _ | Yield _
-      | Jump (Break | Continue | Cancel _) ) ) ->
-      Env.raise_unsupported Whole_definition Nonreturning_specification_call
-  | ( None,
-      Basic
-        (Assign
-           {
-             target = { root = Local local; projections = [] };
-             value = Operand (Borrow { place; mode = Language.Mode.Mut; _ });
-           }) ) ->
-      let alias_vc, store = Lower_state.record_place_accesses ctx store place in
+      Places.continue_with (Store.bind store (Locals.make_key ctx.infos local) Types.bool formula)
+  | Basic (Assign { target = { root = Local local; projections = [] }; value = Operand (Borrow { place; mode = Mut; _ }) })
+    when not is_spec ->
+      let store = Places.record_place_accesses vc ctx store place in
       let key = Locals.make_key ctx.infos local in
       let ty = Encoding.substitute_type env ctx.substitution ctx.infos.(local).type_ in
-      let store =
+      Places.continue_with
         {
           store with
           aliases = Locals.add key [ (Logic.Boolean true, place) ] store.aliases;
           types = Locals.add key ty store.types;
         }
-      in
-      (alias_vc, Lower_state.continue_with store)
-  | None, Basic (Assign { target; value = Lambda { body = body_index; captures; is_argument } }) ->
+  | Basic (Assign { target; value = Lambda { body = body_index; captures; is_argument } }) ->
       let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
-      let symbols = Theory.symbols ctx.theory in
-      let capture_vc, eval_captures =
-        List.fold_left
-          (fun (vc, acc) (capture : Mir.capture) ->
-            let c_vc, term = Lower_state.read_place ctx store capture.place in
-            let ty = Encoding.substitute_type env ctx.substitution capture.type_ in
-            let is_valid = Store.is_known_valid store ty term in
-            (vc @ c_vc, acc @ [ (capture.local, ty, term, is_valid) ]))
-          ([], []) captures
+      let eval_captures =
+        List.map
+          (fun (cap : Mir.capture) ->
+            let term = Places.read_place vc ctx store cap.place in
+            let ty = Encoding.substitute_type env ctx.substitution cap.type_ in
+            (cap.local, ty, term, Store.is_known_valid store ty term))
+          captures
       in
       let lam_term =
         let canonical =
@@ -895,23 +443,18 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
               when lambda_body.is_functional
                    && Env.remove_panic uses = Types.no_capabilities
                    && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) inputs -> (
-                let capture_values =
-                  List.map (fun (local, ty, term, _) -> (local, ty, term)) eval_captures
-                in
                 try
-                  Some
-                    (fst
-                       (build_canonical_lambda ctx ~lambda_body ~captures:capture_values
-                          ~result_type))
+                  let cap_vals = List.map (fun (l, ty, t, _) -> (l, ty, t)) eval_captures in
+                  Some (build_canonical_lambda vc ctx ~lambda_body ~captures:cap_vals ~result_type)
                 with Env.Unsupported _ -> None)
             | _ -> None
           else None
         in
         match canonical with
-        | Some term -> term
+        | Some t -> t
         | None -> Logic.Symbol (Symbols.fresh symbols "lambda" (Encoding.sort_of result_type))
       in
-      let write_vc, store = Lower_state.write_place ctx store target lam_term in
+      let store = Places.write_place vc ctx store target lam_term in
       let store =
         match target with
         | { root = Local local; projections = [] } ->
@@ -919,22 +462,14 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
               (Lambda_body { body = body_index; captures = eval_captures; type_ = result_type })
         | _ -> store
       in
-      if is_argument then (capture_vc @ write_vc, Lower_state.continue_with store)
-      else
-        let lam_vc =
-          Lambdas.verify_lambda ~lower_statements ctx store ~body_index ~captures:eval_captures
-            ~lam_ty:result_type ~lam_term ~cb_opt:None ~lam_origin:statement.origin
-        in
-        (capture_vc @ lam_vc @ write_vc, Lower_state.continue_with store)
-  | ( None,
-      Basic
-        (Assign { target; value = Function_value { path; instantiation; is_argument } as rvalue }) )
-    ->
+      if (not is_spec) && not is_argument then
+        Lambdas.verify_lambda ~lower_statements vc ctx store ~body_index ~captures:eval_captures
+          ~lam_ty:result_type ~lam_term ~cb_opt:None ~lam_origin:statement.origin;
+      Places.continue_with store
+  | Basic (Assign { target; value = Function_value { path; instantiation; is_argument } as rvalue }) ->
       let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
-      let rv_vc, store, fn_val =
-        Lower_state.lower_rvalue ctx store rvalue ~origin:statement.origin ~result_type
-      in
-      let write_vc, store = Lower_state.write_place ctx store target fn_val in
+      let store, fn_val = Places.lower_rvalue vc ctx store rvalue ~origin:statement.origin ~result_type in
+      let store = Places.write_place vc ctx store target fn_val in
       let store =
         match target with
         | { root = Local local; projections = [] } ->
@@ -942,447 +477,452 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
               (Named_function { path; instantiation; type_ = result_type })
         | _ -> store
       in
-      let fn_vc =
-        if is_argument then []
-        else
-          Lambdas.verify_function_ref ctx ~path ~instantiation ~fn_ty:result_type ~fn_val
-            ~cb_opt:None ~origin:statement.origin
-      in
-      (rv_vc @ fn_vc @ write_vc, Lower_state.continue_with store)
-  | _, Basic (Assign { target; value }) ->
-      let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
-      let rv_vc, store, term =
-        Lower_state.lower_rvalue ctx store value ~origin:statement.origin ~result_type
-      in
-      let write_vc, store = Lower_state.write_place ctx store target term in
+      if (not is_spec) && not is_argument then
+        Lambdas.verify_function_ref vc ctx ~path ~instantiation ~fn_ty:result_type ~fn_val
+          ~cb_opt:None ~origin:statement.origin;
+      Places.continue_with store
+  | Basic (Assign { target; value }) ->
+      let from = if is_spec then Some ctx.source.definition else None in
+      let result_type = Encoding.compute_place_type ?from env ctx.substitution ctx.infos target in
+      let store, term = Places.lower_rvalue vc ctx store value ~origin:statement.origin ~result_type in
       let store =
-        if Option.is_some ctx.spec then store
+        match (target, is_spec) with
+        | { root = Local local; projections = [] }, true ->
+            Store.bind store (Locals.make_key ctx.infos local) result_type term
+        | _ -> Places.write_place vc ctx store target term
+      in
+      Places.continue_with store
+  | Basic (Call { destination; call }) ->
+      let store, callee, is_recursive, passed_args, arg_origins =
+        prepare_call vc ctx store ~lends:None call
+      in
+      let from = if is_spec then Some ctx.source.definition else None in
+      let declared_result_type =
+        match destination with
+        | Some place -> Encoding.compute_place_type ?from env ctx.substitution ctx.infos place
+        | None -> Types.unit
+      in
+      let result_type = Types.erase_views declared_result_type in
+      if is_spec then
+        Option.iter
+          (fun check_call ->
+            let args = List.map (fun (a : Store.passed_arg) -> (a.position, a.type_, a.term)) passed_args in
+            Vc.emit_asserts vc (check_call ~origin:statement.origin callee args))
+          ctx.runner.check_spec_call
+      else (
+        Option.iter
+          (fun term ->
+            let entries = List.map (fun (a : Store.passed_arg) -> (a.position, a.term)) passed_args in
+            Vc.emit_block vc (Termination.check_call term ~origin:statement.origin callee entries))
+          ctx.termination;
+        Lambdas.verify_callback_arguments ~lower_statements vc ctx store callee passed_args
+          ~arg_origins ~call_origin:statement.origin);
+      let store, result =
+        match call.callee.target with
+        | Indirect callee_op ->
+            let callee_term = Places.read_operand vc ctx store callee_op in
+            let fn_ty = Encoding.substitute_type env ctx.substitution (Mir.extract_operand_type callee_op) in
+            let callee_place =
+              match callee_op with
+              | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> Some place
+              | Immediate _ -> None
+            in
+            Lambdas.lower_indirect_call vc ctx store ~callee ~callee_place ~callee_term ~fn_ty
+              ~values:passed_args ~origin:statement.origin ~result_type ~declared_result_type
+        | _ ->
+            Calls.apply vc ctx ~is_recursive ~arg_origins store ~origin:statement.origin ~result_type
+              ~declared_result_type callee passed_args
+      in
+      let store =
+        if (not is_spec) && ctx.provided_mut <> [] && callee.uses <> Types.no_capabilities then
+          havoc_provided_mut vc ctx store
+        else store
+      in
+      let store =
+        match destination with
+        | Some { root = Local local; projections = [] } when is_spec ->
+            Store.bind store (Locals.make_key ctx.infos local) result_type result
+        | Some place -> Places.write_place vc ctx store place result
+        | None -> store
+      in
+      Places.continue_with store
+  | Basic (Lend { part; call }) ->
+      let mode =
+        match ctx.infos.(part).kind with Lent m | Source { mode = m; _ } -> m | Temporary -> Read
+      in
+      let store, callee, is_recursive, passed_args, _ =
+        prepare_call vc ctx store ~lends:(Some mode) call
+      in
+      if not is_spec then
+        Option.iter
+          (fun term ->
+            let entries = List.map (fun (a : Store.passed_arg) -> (a.position, a.term)) passed_args in
+            Vc.emit_block vc (Termination.check_call term ~origin:statement.origin callee entries))
+          ctx.termination;
+      let declared_part_type =
+        Encoding.substitute_declared_type env ctx.substitution ctx.infos.(part).type_
+      in
+      let part_type = Types.erase_views declared_part_type in
+      let part_key = Locals.make_key ctx.infos part in
+      let store, lent_term =
+        if is_spec then
+          Calls.apply vc ctx ~is_recursive store ~origin:statement.origin ~result_type:part_type
+            ~declared_result_type:declared_part_type callee passed_args
         else
-          match (target, value) with
-          | ( { root = Local dst; projections = [] },
-              ( Operand
-                  ( Use { place = { root = Local src; projections = [] }; _ }
-                  | Take { place = { root = Local src; projections = [] }; _ }
-                  | Borrow { place = { root = Local src; projections = [] }; _ } )
-              | Convert
-                  {
-                    value =
-                      ( Use { place = { root = Local src; projections = [] }; _ }
-                      | Take { place = { root = Local src; projections = [] }; _ }
-                      | Borrow { place = { root = Local src; projections = [] }; _ } );
-                    _;
-                  } ) ) -> (
-              match Store.find_callable store (Locals.make_key ctx.infos src) with
-              | Some known -> Store.record_callable store (Locals.make_key ctx.infos dst) known
-              | None -> store)
-          | _ -> store
+          Calls.apply_lend vc ctx ~is_recursive store ~origin:statement.origin ~part_key ~part_type
+            ~declared_part_type ~mode callee passed_args
       in
-      (rv_vc @ write_vc, Lower_state.continue_with store)
-  | _, Basic (Call { destination; call }) -> lower_call ctx store ~destination call
-  | _, Basic (Lend { part; call }) -> lower_lend ctx store ~part call
-  | None, Choose { target; choice } -> (
-      let choice_vc, choice_out = lower_choice ctx store choice in
-      match choice_out.value with
-      | None ->
-          ( choice_vc,
-            {
-              fallthrough = None;
-              breaks = choice_out.breaks;
-              continues = choice_out.continues;
-              returns = choice_out.returns;
-              yields = choice_out.yields;
-              cancels = choice_out.cancels;
-            } )
-      | Some (prefix, next_store, term) ->
-          let write_vc, final_store = Lower_state.write_place ctx next_store target term in
-          ( choice_vc @ write_vc,
-            {
-              fallthrough = Some (prefix, final_store);
-              breaks = choice_out.breaks;
-              continues = choice_out.continues;
-              returns = choice_out.returns;
-              yields = choice_out.yields;
-              cancels = choice_out.cancels;
-            } ))
-  | None, While { loop; condition; body; failed; compared } ->
-      Loops.lower_while ~lower_statements ~lower_block ctx store ~loop ~condition ~body ~failed
-        ~compared
-  | None, For { loop; iteration; part; elements; bindings; body; _ } ->
-      Loops.lower_for ~lower_statements ~lower_block ctx store ~loop ~iteration ~part ~elements
-        ~bindings ~body
-  | None, Basic (Assert condition) ->
-      let vc, term = Lower_state.read_operand ctx store condition in
-      let is_test =
-        match
-          Interface.Definition.find_interface (Theory.env ctx.theory).lookups.interface
-            ctx.source.key.path
-        with
-        | Some (Test_interface _) -> true
-        | _ -> false
-      in
-      if is_test then (vc @ Vc.assume term, Lower_state.continue_with store)
-      else
-        let obligation : Catalog.Prover.obligation =
-          match statement.origin with
-          | Written _ -> Assertion_may_fail { clause = Env.quote ctx.source statement.origin }
-          | Desugared _ -> Desugared_assertion_may_fail { call = { at = location; callee = None } }
-        in
-        let check = Vc.make_check location obligation term in
-        (vc @ Vc.assert_check check, Lower_state.continue_with store)
-  | None, Basic (Ghost_assert { condition; by_bit_vector }) ->
-      let spec_ctx =
-        Store.to_spec_context ctx.theory ~source:ctx.source ~substitution:ctx.substitution
-          ~holds_when:condition.holds_when store
-      in
-      let ev = Spec.eval spec_ctx condition in
-      let obligation : Catalog.Prover.obligation =
-        if by_bit_vector then
-          Bit_vector_assertion_may_fail { clause = Env.quote ctx.source condition.origin }
-        else Assertion_may_fail { clause = Env.quote ctx.source condition.origin }
-      in
-      let cited =
-        if Env.is_home env ctx.source then None else Some (ctx.source.key, condition.origin)
-      in
-      let check =
-        Vc.make_check ?cited ~holds_when:condition.holds_when ~is_bit_vector:by_bit_vector
-          (Env.locate env ctx.source condition.origin)
-          obligation ev.term
-      in
-      ( Vc.assert_all ev.checks @ Vc.assume_all ev.assumptions @ Vc.assert_check check,
-        Lower_state.continue_with store )
-  | None, Assert_by_bit_vector { condition; code; _ } -> (
-      let code_vc, code_out = lower_statements ctx store code.statements in
-      match code_out.fallthrough with
-      | None -> (code_vc, code_out)
-      | Some (_, after_code) ->
-          let cond_vc, term = Lower_state.read_operand ctx after_code condition in
-          let cited =
-            if Env.is_home env ctx.source then None else Some (ctx.source.key, statement.origin)
-          in
-          let check =
-            Vc.make_check ?cited ~is_bit_vector:true location
-              (Bit_vector_assertion_may_fail { clause = Env.quote ctx.source statement.origin })
-              term
-          in
-          (code_vc @ cond_vc @ Vc.assert_check check, Lower_state.continue_with store))
-  | None, Basic (Evaluated_assert code) ->
-      let condition_id = Core_walk.locate_origin statement.origin in
-      let eval_symbol =
-        Logic.Symbol.Evaluated (Assertion { definition = env.current; condition = condition_id })
-      in
-      Symbols.declare (Theory.symbols ctx.theory) (Logic.Constant (eval_symbol, Logic.Bool));
-      let eval_term = Logic.Symbol eval_symbol in
-      let check_vc =
-        Vc.assert_check
-          (Vc.make_check ~is_proven_by_evaluation:true location
-             (Assertion_may_fail { clause = Env.quote ctx.source statement.origin })
-             eval_term)
-      in
-      let eval_ctx = { ctx with is_ghost = true; infos = code.body.locals } in
-      let body_vc, body_out = lower_statements eval_ctx store code.body.code.statements in
-      let learned_vc =
-        match body_out.returns with
-        | [ { value = Some term; _ } ] -> Vc.assume term
-        | returns ->
-            Vc.assume_all
-              (List.filter_map
-                 (fun (ret : Lower_state.return_exit) ->
-                   Option.map
-                     (fun term -> Logic.( ==> ) (Logic.conjunction ret.path) term)
-                     ret.value)
-                 returns)
-      in
-      ( Vc.scope body_vc @ check_vc @ Vc.assume eval_term @ learned_vc,
-        Lower_state.continue_with store )
-  | None, Basic (Proof code) ->
-      let proof_ctx = { ctx with is_ghost = true; infos = code.body.locals } in
-      let proof_vc, proof_out = lower_statements proof_ctx store code.body.code.statements in
-      if proof_out.returns <> [] then (proof_vc, Lower_state.continue_with store)
-      else (proof_vc, Lower_state.terminated)
-  | None, Basic (Dead locals) ->
-      let checks_vc =
-        List.concat_map
-          (fun local ->
-            if not (Store.is_changed store local) then []
-            else
-              let info = ctx.infos.(local) in
-              let moment : Catalog.Prover.invariant_moment option =
-                match info.kind with
-                | Temporary -> Some Built_here
-                | Source { is_var = true; local; _ } ->
-                    Some
-                      (At_scope_end
-                         (match Mir.find_local_name local with
-                         | Some name -> Named name
-                         | None -> Compiler_local))
-                | Source { is_var = false; _ } | Lent _ -> None
-              in
-              match (moment, Locals.find_opt (Locals.make_key ctx.infos local) store.locals) with
-              | Some moment, Some term ->
-                  let ty = Encoding.substitute_type env ctx.substitution info.type_ in
-                  fst
-                    (Calls.assert_type_invariant ctx.theory store
-                       ~location:(Env.locate env ctx.source info.origin)
-                       ~moment ty term)
-              | _ -> [])
-          locals
-      in
-      let keys = List.map (Locals.make_key ctx.infos) locals in
-      let lend_end_vc, store = Store.finish_lends_for_locals store keys in
-      (lend_end_vc @ checks_vc, Lower_state.continue_with (Store.remove_locals store keys))
-  | None, Basic (Loan_start { loan; borrowed; _ }) ->
+      Places.continue_with (Store.bind store part_key part_type lent_term)
+  | Basic (Loan_start { loan; borrowed; _ }) ->
       let store =
         match borrowed with
+        | Use { place = { root = Local local; projections = [] }; _ }
         | Borrow { place = { root = Local local; projections = [] }; _ }
-        | Use { place = { root = Local local; projections = [] }; _ } ->
+        | Take { place = { root = Local local; projections = [] }; _ } ->
             Store.attach_loan store loan (Locals.make_key ctx.infos local)
         | _ -> store
       in
-      ([], Lower_state.continue_with store)
-  | None, Basic (Loan_end loans) ->
-      let lend_end_vc, store = Store.finish_lends_for_loans store loans in
-      (lend_end_vc, Lower_state.continue_with store)
-  | None, Basic (Live _ | Echo _) -> ([], Lower_state.continue_with store)
-  | None, Jump (Return returned) ->
-      let ret_vc, ret_term =
-        match returned with
-        | Some operand ->
-            let vc, term = Lower_state.read_operand ctx store operand in
-            (vc, Some term)
-        | None -> ([], None)
+      Places.continue_with store
+  | Basic (Loan_end loans) ->
+      let popped, store = Store.pop_lends_for_loans store loans in
+      Places.continue_with (Calls.finish_lends vc ctx store popped)
+  | Basic (Dead locals) when not is_spec ->
+      let keys = List.map (Locals.make_key ctx.infos) locals in
+      let popped, store = Store.pop_lends_for_locals store keys in
+      let store = Calls.finish_lends vc ctx store popped in
+      let forgotten =
+        List.filter_map
+          (fun local ->
+            let key = Locals.make_key ctx.infos local in
+            if Locals.mem key store.locals then
+              Some (key, Encoding.substitute_declared_type env ctx.substitution ctx.infos.(local).type_)
+            else None)
+          locals
       in
-      let prov_vc, store = havoc_provided_mut ctx store in
-      let lend_end_vc, store = Store.finish_all_lends store in
-      let exit_vc = ret_vc @ prov_vc @ lend_end_vc in
-      ( exit_vc,
-        {
-          Lower_state.terminated with
-          returns =
-            [
-              {
-                path = [];
-                facts = Vc.collect_assumptions exit_vc;
-                store;
-                value = ret_term;
-                origin = statement.origin;
-              };
-            ];
-        } )
-  | None, Yield { mode; part } ->
-      let yield_vc, lent_term = eval_yielded ctx store part in
-      ( yield_vc,
-        {
-          Lower_state.terminated with
-          yields =
-            [
-              {
-                path = [];
-                facts = Vc.collect_assumptions yield_vc;
-                store;
-                mode;
-                value = lent_term;
-                yielded = part;
-                origin = statement.origin;
-              };
-            ];
-        } )
-  | None, Jump Break -> ([], { Lower_state.terminated with breaks = [ { path = []; store } ] })
-  | None, Jump Continue -> ([], { Lower_state.terminated with continues = [ { path = []; store } ] })
-  | None, Jump Unreachable -> ([], Lower_state.terminated)
-  | None, Jump Written_unreachable ->
-      ( Vc.assert_check (Vc.make_check location Unreachable_reached (Logic.Boolean false)),
-        Lower_state.terminated )
-  | None, Jump Todo ->
-      Theory.add_hole ctx.theory (ctx.source.key, location);
-      ([], Lower_state.terminated)
-  | None, Provide { target; provided; body; _ } -> (
-      let provided_vc, provided_terms =
-        List.fold_left
-          (fun (vc, acc) (p : Mir.provided) ->
-            let p_vc, p_term = Lower_state.read_operand ctx store p.value in
-            let declared = Encoding.substitute_declared_type env ctx.substitution p.type_ in
-            (vc @ p_vc, acc @ [ (declared, p_term) ]))
-          ([], []) provided
+      let store =
+        match ctx.charges with
+        | Some tracker when not ctx.is_ghost -> Charges.spend_forgotten tracker forgotten ~before:store ~after:store
+        | _ -> store
       in
-      let provided_potential =
-        lazy
-          (List.fold_left
-             (fun total (ty, term) ->
-               Logic.add total (Potentials.compute_potential ctx.theory ty term))
-             Costs.zero provided_terms)
+      Places.continue_with (Store.remove_locals store keys)
+  | Basic (Live _ | Dead _ | Echo _) -> Places.continue_with store
+  | Basic (Assert operand) when not is_spec ->
+      let cond = Places.read_operand vc ctx store operand in
+      if not (Types.may_use (Built_in Panic) env.available) then
+        Vc.emit_assert vc
+          (Vc.make_check location (Assertion_may_fail { clause = Env.quote ctx.source statement.origin }) cond);
+      Vc.emit_assume vc cond;
+      Places.continue_with store
+  | Basic (Ghost_assert { condition; by_bit_vector }) when not is_spec ->
+      let ev =
+        Spec.eval
+          (Store.to_spec_context ctx.runner ~source:ctx.source ~substitution:ctx.substitution
+             ~holds_when:condition.holds_when store)
+          condition
       in
-      let store_with_provided =
-        Charges.spend_provided (Store.push_provided store provided) provided_potential
+      Vc.emit_evaluated vc ev;
+      Vc.emit_assert vc
+        (Vc.make_check ~is_bit_vector:by_bit_vector ~holds_when:condition.holds_when location
+           (Assertion_may_fail { clause = Env.quote ctx.source condition.origin })
+           ev.term);
+      Vc.emit_assume vc ev.term;
+      Places.continue_with store
+  | Basic (Proof mir) when not is_spec ->
+      Vc.emit_scope vc (fun inner ->
+          let proof_ctx =
+            {
+              ctx with
+              is_ghost = true;
+              charges = None;
+              termination = None;
+              infos = mir.body.locals;
+              lambdas = mir.lambdas;
+              exits = Places.no_exits;
+            }
+          in
+          ignore (lower_statements inner proof_ctx store mir.body.code.statements));
+      Places.continue_with store
+  | Basic (Evaluated_assert mir) when not is_spec ->
+      let idx =
+        let cond_index = ref 0 in
+        ignore (mir, cond_index);
+        0
       in
-      let new_mut_places =
+      let eval_sym = Logic.Symbol.Evaluated (Assertion { definition = env.current; condition = idx }) in
+      Symbols.declare symbols (Logic.Constant (eval_sym, Logic.Bool));
+      let eval_term = Logic.Symbol eval_sym in
+      Vc.emit_assert vc
+        (Vc.make_check ~is_proven_by_evaluation:true location
+           (Assertion_may_fail { clause = Env.quote ctx.source statement.origin })
+           eval_term);
+      Vc.emit_assume vc eval_term;
+      Places.continue_with store
+  | Basic (Assert _ | Ghost_assert _ | Proof _ | Evaluated_assert _) -> Places.continue_with store
+  | Choose { target; choice } -> (
+      let from = if is_spec then Some ctx.source.definition else None in
+      let target_ty = Encoding.compute_place_type ?from env ctx.substitution ctx.infos target in
+      let choice_out = lower_choice vc (with_spec_sort ctx (Encoding.sort_of target_ty)) store choice in
+      match choice_out.value with
+      | None ->
+          if is_spec then Env.raise_unsupported Whole_definition Nonreturning_specification_call
+          else { Places.terminated with breaks = choice_out.breaks; cancels = choice_out.cancels }
+      | Some (next_store, term) ->
+          let next_store =
+            match (target, is_spec) with
+            | { root = Local local; projections = [] }, true ->
+                Store.bind next_store (Locals.make_key ctx.infos local) target_ty term
+            | _ -> Places.write_place vc ctx next_store target term
+          in
+          { fallthrough = Some next_store; breaks = choice_out.breaks; cancels = choice_out.cancels })
+  | Assert_by_bit_vector { condition; code; _ } when not is_spec ->
+      let out = lower_block vc ctx store code in
+      Option.iter
+        (fun (s, _) ->
+          let cond = Places.read_operand vc ctx s condition in
+          Vc.emit_assert vc
+            (Vc.make_check ~is_bit_vector:true location
+               (Assertion_may_fail { clause = Env.quote ctx.source statement.origin })
+               cond);
+          Vc.emit_assume vc cond)
+        out.value;
+      { fallthrough = Option.map fst out.value; breaks = out.breaks; cancels = out.cancels }
+  | For { loop = { quantified = Some { quantifier; decides }; _ }; iteration = Range { start; stop; inclusive }; part; elements; bindings; body }
+    when is_spec ->
+      let spec = Option.get ctx.spec in
+      let start_ev = Vc.flatten_to_evaluated (Vc.build_block (fun _ -> ())) (Places.read_operand vc ctx store start) in
+      let stop_ev =
+        match elements with
+        | Some { count; _ } -> eval_spec_block ctx store ~expected_sort:Logic.Int count
+        | None -> Vc.pure (Places.read_operand vc ctx store stop)
+      in
+      let part_ty = Encoding.substitute_type env ctx.substitution ctx.infos.(part).type_ in
+      let binder_label =
+        if (not spec.in_axiom) && Env.is_home env ctx.source then "written.quant" else "axiom.quant"
+      in
+      let binder = Symbols.fresh_name symbols binder_label in
+      let sort = Encoding.sort_of part_ty in
+      let binder_term = Logic.Symbol binder in
+      let domain =
+        Encoding.make_in_values part_ty binder_term ~low:start_ev.term ~high:stop_ev.term ~inclusive
+      in
+      let inner_ctx = { ctx with spec = Some { spec with binders = (binder, sort, domain) :: spec.binders } } in
+      let inner_store = Store.bind store (Locals.make_key ctx.infos part) part_ty binder_term in
+      let bind_vc, bind_out = Vc.build (fun b -> lower_statements b inner_ctx inner_store bindings.statements) in
+      let after_bind = Option.value bind_out.fallthrough ~default:inner_store in
+      let body_vc, body_out = Vc.build (fun b -> lower_statements b inner_ctx after_bind body.statements) in
+      let after_body = Option.value body_out.fallthrough ~default:after_bind in
+      let bind_ev = Vc.flatten_to_evaluated bind_vc (Logic.Boolean true)
+      and body_ev = Vc.flatten_to_evaluated body_vc (Logic.Boolean true) in
+      let decides_key = Locals.make_key ctx.infos decides in
+      let holds =
+        Option.value (Locals.find_opt decides_key after_body.locals)
+          ~default:(Logic.Boolean (quantifier = Forall))
+      in
+      let formula =
+        match quantifier with
+        | Forall -> Logic.forall ([ (binder, sort) ], Logic.( ==> ) domain holds)
+        | Exists -> Logic.Exists ([ (binder, sort) ], Logic.( &&& ) domain holds)
+      in
+      Vc.emit_notes vc (stop_ev.notes @ bind_ev.notes @ body_ev.notes);
+      Vc.emit_asserts vc
+        (stop_ev.checks
+        @ List.map (close_check_under_binder binder sort (Logic.conjunction (stop_ev.assumptions @ [ domain ]))) bind_ev.checks
+        @ List.map (close_check_under_binder binder sort (Logic.conjunction (stop_ev.assumptions @ (domain :: bind_ev.assumptions)))) body_ev.checks);
+      Vc.emit_assumes vc
+        (stop_ev.assumptions
+        @ lift_quantified_assumptions binder sort domain (Logic.Boolean true) bind_ev.assumptions body_ev.assumptions);
+      Places.continue_with (Store.bind store decides_key Types.bool formula)
+  | While { loop; condition; body; failed; compared } when not is_spec ->
+      Loops.lower_while ~lower_statements ~lower_block vc ctx store ~loop ~condition ~body ~failed
+        ~compared
+  | For { loop; iteration; part; elements; bindings; body } when not is_spec ->
+      Loops.lower_for ~lower_statements ~lower_block vc ctx store ~loop ~iteration ~part ~elements
+        ~bindings ~body
+  | Fork { concurrent; branches; _ } when not is_spec ->
+      Forks.lower_fork ~lower_statements ~havoc_provided_mut vc ctx store ~concurrent ~branches
+  | Resume { winner; exits } when not is_spec ->
+      Forks.lower_resume ~lower_statements vc ctx store ~winner ~exits
+  | Provide { target; provided; body; _ } when not is_spec -> (
+      let provided_mut =
         List.filter_map
           (fun (p : Mir.provided) ->
-            if p.mode <> Language.Mode.Mut then None
-            else
-              match p.value with
-              | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> Some place
-              | Immediate _ -> None)
+            if p.mode = Mut then
+              match p.value with Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> Some place | Immediate _ -> None
+            else None)
           provided
       in
-      let body_ctx = { ctx with provided_mut = new_mut_places @ ctx.provided_mut } in
-      let body_vc, body_out = lower_block body_ctx store_with_provided body in
-      let pop_provided (s : Store.t) = { s with provided_blocks = store.provided_blocks } in
-      let havoc_exits exits =
-        List.map
-          (fun ({ path; store = exit_store } : Lower_state.exit) ->
-            let _, havocked = havoc_provided_mut body_ctx exit_store in
-            { Lower_state.path; store = pop_provided havocked })
-          exits
-      in
-      let havoc_cancels cancels =
-        List.map
-          (fun (cancel : Lower_state.cancel_exit) ->
-            let _, havocked = havoc_provided_mut body_ctx cancel.store in
-            { cancel with store = pop_provided havocked })
-          cancels
-      in
-      let provided_facts =
-        if body_out.returns = [] && body_out.yields = [] then []
-        else Vc.collect_assumptions provided_vc
-      in
-      let returns =
-        List.map
-          (fun (ret : Lower_state.return_exit) ->
-            { ret with store = pop_provided ret.store; facts = provided_facts @ ret.facts })
-          body_out.returns
-      in
-      let yields =
-        List.map
-          (fun (y : Lower_state.yield_exit) ->
-            { y with store = pop_provided y.store; facts = provided_facts @ y.facts })
-          body_out.yields
-      in
-      match body_out.value with
-      | None ->
-          ( provided_vc @ body_vc,
-            {
-              fallthrough = None;
-              breaks = havoc_exits body_out.breaks;
-              continues =
-                List.map
-                  (fun (e : Lower_state.exit) -> { e with store = pop_provided e.store })
-                  body_out.continues;
-              returns;
-              yields;
-              cancels = havoc_cancels body_out.cancels;
-            } )
-      | Some (prefix, next_store, term) ->
-          let prov_vc, next_store = havoc_provided_mut body_ctx next_store in
-          let write_vc, final_store =
-            Lower_state.write_place ctx (pop_provided next_store) target term
+      let inner_ctx = { ctx with provided_mut = provided_mut @ ctx.provided_mut } in
+      let out = lower_block vc inner_ctx (Store.push_provided store provided) body in
+      match out.value with
+      | None -> { Places.terminated with breaks = out.breaks; cancels = out.cancels }
+      | Some (next_store, term) ->
+          let next_store =
+            { next_store with provided_blocks = store.provided_blocks }
           in
-          ( provided_vc @ body_vc @ prov_vc @ write_vc,
-            {
-              fallthrough = Some (prefix, final_store);
-              breaks = havoc_exits body_out.breaks;
-              continues =
-                List.map
-                  (fun (e : Lower_state.exit) -> { e with store = pop_provided e.store })
-                  body_out.continues;
-              returns;
-              yields;
-              cancels = havoc_cancels body_out.cancels;
-            } ))
-  | None, Fork { concurrent; branches; _ } ->
-      Forks.lower_fork ~lower_statements ~havoc_provided_mut ctx store ~concurrent ~branches
-  | None, Resume { winner; exits } -> Forks.lower_resume ~lower_statements ctx store ~winner ~exits
-  | None, Jump (Cancel { winner; number; returned; _ }) ->
-      Forks.lower_cancel ~havoc_provided_mut ctx store ~winner ~number ~returned
+          let next_store = Places.write_place vc ctx next_store target term in
+          { fallthrough = Some next_store; breaks = out.breaks; cancels = out.cancels })
+  | Yield { mode; part } when not is_spec ->
+      let yielded_term = eval_yielded vc ctx store part in
+      ctx.exits.on_yield vc store mode yielded_term part statement.origin;
+      Places.terminated
+  | Jump (Return returned) ->
+      let value =
+        match returned with
+        | Some op -> Some (Places.read_operand vc ctx store op)
+        | None -> Some (Logic.Apply (Logic.Symbol.Unit, []))
+      in
+      let popped, store = Store.pop_all_lends store in
+      let store = if is_spec then store else Calls.finish_lends vc ctx store popped in
+      ctx.exits.on_return vc store value statement.origin;
+      Places.terminated
+  | Jump Break when not is_spec ->
+      { Places.terminated with breaks = [ { path = []; store } ] }
+  | Jump Continue when not is_spec ->
+      ctx.exits.on_continue vc ctx.path store;
+      Places.terminated
+  | Jump (Cancel { winner; number; returned; _ }) when not is_spec ->
+      Forks.lower_cancel ~havoc_provided_mut vc ctx store ~winner ~number ~returned
+  | Jump Unreachable ->
+      Vc.emit_assume vc (Logic.Boolean false);
+      Places.terminated
+  | Jump Written_unreachable ->
+      if (not is_spec) && not (Types.may_use (Built_in Panic) env.available) then
+        Vc.emit_assert vc (Vc.make_check location Unreachable_reached (Logic.Boolean false));
+      Vc.emit_assume vc (Logic.Boolean false);
+      Places.terminated
+  | Jump Todo ->
+      Vc.emit_note vc (Hole (ctx.source.key, Obligation.Node statement.origin));
+      Places.terminated
+  | _ -> Env.raise_unsupported Whole_definition Nonreturning_specification_call
 
-let lower_body theory ~source ~substitution ~is_ghost ?derived_default_for ?(lambdas = [||])
-    ?(callbacks = []) ?charges ~termination store (body : Mir.body) =
-  let ctx : Lower_state.context =
+let eval_spec ~in_axiom (spec_ctx : Spec.context) (formula : Mir.formula) : Vc.evaluated =
+  let env = spec_ctx.runner.env in
+  let expected_sort = Encoding.sort_of (Encoding.substitute_type env spec_ctx.substitution formula.type_) in
+  let store : Store.t =
     {
-      theory;
+      Store.empty with
+      locals = spec_ctx.locals;
+      types = spec_ctx.types;
+      old_locals = spec_ctx.old_locals;
+      visited = spec_ctx.visited;
+    }
+  in
+  let returned = ref None in
+  let ctx : Places.context =
+    {
+      runner = spec_ctx.runner;
+      lambda_costs = Charges.create_lambda_costs ();
+      source = spec_ctx.source;
+      substitution = spec_ctx.substitution;
+      is_ghost = true;
+      spec =
+        Some
+          {
+            in_axiom;
+            result = spec_ctx.result;
+            final_result = spec_ctx.final_result;
+            binders = spec_ctx.binders;
+            holds_when = spec_ctx.holds_when;
+            evaluating_requires = spec_ctx.evaluating_requires;
+            limiting = spec_ctx.limiting;
+            expected_sort;
+          };
+      lambdas = if Array.length formula.lambdas > 0 then formula.lambdas else spec_ctx.lambdas;
+      callbacks = [];
+      charges = None;
+      termination = None;
+      infos = formula.locals;
+      provided_mut = [];
+      path = [];
+      exits =
+        {
+          Places.no_exits with
+          on_return = (fun _ _ v _ -> Option.iter (fun t -> returned := Some t) v);
+        };
+    }
+  in
+  let vc, out = Vc.build (fun b -> lower_block b ctx store formula.value) in
+  let term =
+    match (out.value, !returned) with
+    | Some (_, t), _ | None, Some t -> t
+    | None, None -> Logic.Symbol (Symbols.fresh spec_ctx.runner.symbols "spec.none" expected_sort)
+  in
+  Vc.flatten_to_evaluated vc term
+
+let make_runner ?induction_bound ?find_induction_premise ?check_spec_call env symbols : Spec.runner =
+  { env; symbols; eval_spec; induction_bound; find_induction_premise; check_spec_call }
+
+let lower_body vc (runner : Spec.runner) ~lambda_costs ~source ~substitution ~is_ghost
+    ?(lambdas = [||]) ?(callbacks = []) ?charges ?(exits = Places.no_exits) ~termination
+    (store : Store.t) (body : Mir.body) =
+  let ctx : Places.context =
+    {
+      runner;
+      lambda_costs;
       source;
       substitution;
       is_ghost;
       spec = None;
-      derived_default_for;
       lambdas;
       callbacks;
       charges;
       termination;
       infos = body.locals;
       provided_mut = [];
+      path = [];
+      exits;
     }
   in
-  let vc, out = lower_statements ctx store body.code.statements in
-  match out.fallthrough with
-  | None -> (vc, out)
-  | Some _ -> Env.raise_bug "a body whose end control reaches"
+  ignore (lower_statements vc ctx store body.code.statements)
 
-let lower_body_for_cost theory ~source ~substitution ~counter self_type (body : Mir.body) =
-  let tracker =
-    Charges.create_tracker theory ~substitution ~locals:Locals.empty ~promises:[] ~body:(Some body)
-  in
-  let start = Store.init_costs Store.empty [ (counter, []) ] in
+let eval_initializer (runner : Spec.runner) ~source ~substitution (code : Mir.t) =
   try
-    let _, out =
-      lower_body theory ~source ~substitution ~is_ghost:false ~charges:tracker ~termination:None
-        start body
+    let returned = ref None in
+    let vc =
+      Vc.build_block (fun b ->
+          lower_body b runner ~lambda_costs:(Charges.create_lambda_costs ()) ~source ~substitution
+            ~is_ghost:true ~lambdas:code.lambdas ~termination:None
+            ~exits:
+              {
+                Places.no_exits with
+                on_return = (fun _ _ v _ -> Option.iter (fun t -> returned := Some t) v);
+              }
+            Store.empty code.body)
     in
-    List.fold_left
-      (fun acc (ret : Lower_state.return_exit) ->
-        match ret.value with
-        | Some term -> (
-            match (List.assoc_opt counter ret.store.costs.spent, counter.resource) with
-            | Some spent, Metric Time ->
-                Some (Logic.add spent (Potentials.compute_potential theory self_type term))
-            | Some spent, Metric (Allocations | Allocated_bytes) -> Some spent
-            | _ -> acc)
-        | None -> acc)
-      None out.returns
+    Option.map (fun term -> (term, Vc.collect_assumptions vc)) !returned
   with Env.Unsupported _ -> None
 
-let eval_spec (theory : Theory.t) ~in_axiom (spec_ctx : Theory.spec_context) (formula : Mir.formula)
-    : Vc.evaluated =
-  let env = Theory.env theory in
-  let expected_sort =
-    Encoding.sort_of (Encoding.substitute_type env spec_ctx.substitution formula.type_)
-  in
-  let store : Store.t =
-    {
-      Store.empty with
-      locals = remove_temporaries spec_ctx.locals;
-      types = spec_ctx.types;
-      old_locals = spec_ctx.old_locals;
-      self = spec_ctx.self;
-      old_self = spec_ctx.old_self;
-      self_type = spec_ctx.self_type;
-      visited = spec_ctx.visited;
-    }
-  in
-  let spec : Lower_state.spec_state =
-    {
-      in_axiom;
-      result = spec_ctx.result;
-      final_result = spec_ctx.final_result;
-      binders = spec_ctx.binders;
-      holds_when = spec_ctx.holds_when;
-      evaluating_requires = spec_ctx.evaluating_requires;
-      expected_sort;
-    }
-  in
-  let ctx : Lower_state.context =
-    {
-      theory;
-      source = spec_ctx.source;
-      substitution = spec_ctx.substitution;
-      is_ghost = true;
-      spec = Some spec;
-      derived_default_for = None;
-      lambdas = formula.lambdas;
-      callbacks = [];
-      charges = None;
-      termination = None;
-      infos = formula.locals;
-      provided_mut = [];
-    }
-  in
-  snd (eval_spec_block ctx store ~expected_sort formula.value)
+let eval_body_cost (runner : Spec.runner) metric path ~substitution ~self_type =
+  let env = runner.env in
+  match (Env.find_source env.lookups path, Mir.read_code env.lookups.mir path) with
+  | Some (source, _, _), Some { form = code; _ } -> (
+      try
+        let counter = Costs.make_operand_counter metric in
+        let lambda_costs = Charges.create_lambda_costs () in
+        let store = Store.init_costs Store.empty [ (counter, []) ] in
+        let tracker =
+          Charges.create_tracker runner ~lambda_costs ~substitution ~locals:store.locals ~promises:[]
+            ~body:(Some code.body)
+        in
+        let spents = ref [] in
+        let mark = Symbols.mark runner.symbols in
+        let vc =
+          Vc.build_block (fun b ->
+              lower_body b runner ~lambda_costs ~source ~substitution ~is_ghost:false
+                ~lambdas:code.lambdas ~charges:tracker ~termination:None
+                ~exits:
+                  {
+                    Places.no_exits with
+                    on_return = (fun _ s _ _ -> spents := Store.lookup_spent s counter :: !spents);
+                  }
+                store code.body)
+        in
+        let _ = self_type in
+        match !spents with
+        | [] -> None
+        | first :: rest ->
+            let most = List.fold_left Logic.larger first rest in
+            Costs.find_cost_bound ~varies:(Symbols.mentions_fresh_since mark)
+              ~facts:(Vc.collect_assumptions vc) most
+      with Env.Unsupported _ -> None)
+  | _ -> None

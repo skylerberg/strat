@@ -1,7 +1,6 @@
 type trait_method = {
   trait : Types.trait_reference;
   name : string;
-  receiver : Path.receiver;
   self_type : Types.ty;
   evidence : Types.evidence;
 }
@@ -65,14 +64,13 @@ let add_restated_clauses (env : Env.t) (method_ : trait_method) instantiation
             clauses with
             bindings =
               bind_generics env
-                (Path.Method
-                   { owner = subtrait.trait; name = method_.name; receiver = method_.receiver })
+                (Path.Method { owner = subtrait.trait; name = method_.name })
                 instantiation
                 ~fixed:(Contracts.make_trait_substitution env.lookups subtrait method_.self_type);
           })
         (Contracts.list_restated_clauses env
            ~packages:(Contracts.list_impl_packages env method_.self_type)
-           ~self_type:method_.self_type method_.trait method_.name method_.receiver);
+           ~self_type:method_.self_type method_.trait method_.name);
   }
 
 let bind_clauses substitution_of (clauses : Contracts.clauses) =
@@ -103,7 +101,7 @@ let rec resolve_target (env : Env.t) substitution (written : _ Core.target) =
           trait_method = None;
           capability_method = None;
         }
-  | Trait_method { trait; name; receiver; evidence; self_type; instantiation } ->
+  | Trait_method { trait; name; evidence; self_type; instantiation; _ } ->
       let instantiation = substitute_instantiation instantiation in
       let evidence =
         Interface.Impls.resolve_evidence env.lookups.interface substitution ~self_type ~trait
@@ -117,12 +115,11 @@ let rec resolve_target (env : Env.t) substitution (written : _ Core.target) =
               trait_arguments = substitute_arguments env substitution trait.trait_arguments;
             };
           name;
-          receiver;
           self_type = Encoding.substitute_type env substitution self_type;
           evidence;
         }
       in
-      let declaration = Path.Method { owner = trait.trait; name; receiver } in
+      let declaration = Path.Method { owner = trait.trait; name } in
       let declaration_substitution =
         bind_generics env declaration instantiation
           ~fixed:(Contracts.make_trait_substitution env.lookups method_.trait method_.self_type)
@@ -131,7 +128,7 @@ let rec resolve_target (env : Env.t) substitution (written : _ Core.target) =
         match evidence with
         | Impl { impl; substitution = impl_sub }
         | Derived_for_view { viewed = impl; substitution = impl_sub } ->
-            let path = Path.Method { owner = impl; name; receiver } in
+            let path = Path.Method { owner = impl; name } in
             (path, bind_generics env path instantiation ~fixed:impl_sub)
         | Bound -> (declaration, declaration_substitution)
       in
@@ -141,7 +138,7 @@ let rec resolve_target (env : Env.t) substitution (written : _ Core.target) =
           contract =
             Option.map
               (add_restated_clauses env method_ instantiation)
-              (Contracts.find_method_contract env method_.trait name receiver evidence);
+              (Contracts.find_method_contract env method_.trait name evidence);
           substitution_of =
             bind_clauses (fun clauses ->
                 if clauses.inherited then declaration_substitution else impl_substitution);
@@ -154,7 +151,7 @@ let rec resolve_target (env : Env.t) substitution (written : _ Core.target) =
           capability_method = None;
         }
   | Capability_method { capability; name } ->
-      let path = Path.make_capability_method capability name in
+      let path = Path.Method { owner = capability; name } in
       Definition
         {
           path;
