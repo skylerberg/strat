@@ -855,9 +855,12 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
         {
           kind =
             Ensures
-              (call writer (local writer "identical")
-                 [ argument (local writer "result"); argument body_expression ]);
-          condition = [];
+              {
+                value =
+                  call writer (local writer "identical")
+                    [ argument (local writer "result"); argument body_expression ];
+                condition = [];
+              };
           id = id writer;
         };
       ]
@@ -878,8 +881,11 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
             [
               {
                 kind =
-                  Ensures (binary writer (Comparison Equal) (local writer "result") specification);
-                condition = [];
+                  Ensures
+                    {
+                      value = binary writer (Comparison Equal) (local writer "result") specification;
+                      condition = [];
+                    };
                 id = id writer;
               };
             ]

@@ -1847,42 +1847,46 @@ let build_contract form env (clauses : Syntax.clause list) : Core.contract =
     List.concat_map
       (fun (clause : Syntax.clause) ->
         match choose clause with
-        | Some build ->
+        | Some (condition, build) ->
             List.concat
               (Option.to_list
                  (Option.map
                     (fun (built : _ Core.conditional) ->
                       List.map (fun each -> { built with clause = each }) built.clause)
-                    (build_under_condition form ~id:clause.id clause.condition build)))
+                    (build_under_condition form ~id:clause.id condition build)))
         | None -> [])
       clauses
   in
   let requires =
     collect_each (fun clause ->
         match clause.kind with
-        | Requires value ->
+        | Requires { value; condition } ->
             Some
-              (fun form ->
-                let value = build_expression form env value in
-                [ { Core.value; executable = is_executable form value } ])
+              ( condition,
+                fun form ->
+                  let value = build_expression form env value in
+                  [ { Core.value; executable = is_executable form value } ] )
         | _ -> None)
   in
   let ensures =
     collect_each (fun clause ->
         match clause.kind with
-        | Ensures value -> Some (fun form -> [ build_expression form env value ])
+        | Ensures { value; condition } ->
+            Some (condition, fun form -> [ build_expression form env value ])
         | _ -> None)
   in
   let decreases =
     collect_each (fun clause ->
         match clause.kind with
-        | Decreases measures -> Some (fun form -> List.map (build_expression form env) measures)
+        | Decreases { measures; condition } ->
+            Some (condition, fun form -> List.map (build_expression form env) measures)
         | _ -> None)
   in
   let costs =
     collect_each (fun clause ->
         match clause.kind with
-        | Cost cost -> Some (fun form -> [ build_cost form env ~origin:(Written clause.id) cost ])
+        | Cost { cost; condition } ->
+            Some (condition, fun form -> [ build_cost form env ~origin:(Written clause.id) cost ])
         | _ -> None)
   in
   let conditional_uses =
@@ -1957,10 +1961,12 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
                               inputs;
                           requires =
                             list_clauses (function
-                              | Syntax.Requires value -> Some value
+                              | Syntax.Requires { value; _ } -> Some value
                               | _ -> None);
                           ensures =
-                            list_clauses (function Syntax.Ensures value -> Some value | _ -> None);
+                            list_clauses (function
+                              | Syntax.Ensures { value; _ } -> Some value
+                              | _ -> None);
                         }
                   | _ -> None);
               })

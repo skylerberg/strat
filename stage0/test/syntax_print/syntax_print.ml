@@ -138,16 +138,17 @@ and show_capability_use (use : Syntax.capability_use) =
         @ List.map show_expression values)
 
 and show_clause (clause : Syntax.clause) =
-  show_conditional
-    (match clause.kind with
-    | Uses uses -> make_form "uses" (list show_capability_use uses)
-    | Requires value -> make_form "requires" [ show_expression value ]
-    | Ensures value -> make_form "ensures" [ show_expression value ]
-    | Decreases measures -> make_form "decreases" (list show_expression measures)
-    | Modifies parts -> make_form "modifies" (list show_expression parts)
-    | Cost cost_ -> show_cost cost_
-    | Clause_error -> "error")
-    clause.condition
+  match clause.kind with
+  | Uses uses -> make_form "uses" (list show_capability_use uses)
+  | Requires { value; condition } ->
+      show_conditional (make_form "requires" [ show_expression value ]) condition
+  | Ensures { value; condition } ->
+      show_conditional (make_form "ensures" [ show_expression value ]) condition
+  | Decreases { measures; condition } ->
+      show_conditional (make_form "decreases" (list show_expression measures)) condition
+  | Modifies parts -> make_form "modifies" (list show_expression parts)
+  | Cost { cost; condition } -> show_conditional (show_cost cost) condition
+  | Clause_error -> "error"
 
 and show_cost { amortized; resource; bound } =
   let resource =

@@ -197,15 +197,20 @@ and parse_function_type cursor ~clauses:with_clauses =
   let clauses = if with_clauses then parse_clauses cursor ~in_function_type:true else [] in
   List.iter
     (fun (clause : Syntax.clause) ->
-      let has_unless =
+      let has_condition =
         match clause.kind with
         | Uses uses ->
             List.exists
               (fun (use : Syntax.capability_use) -> use.unless <> [] || use.unless_values <> [])
               uses
-        | Requires _ | Ensures _ | Decreases _ | Modifies _ | Cost _ | Clause_error -> false
+        | Requires { condition; _ }
+        | Ensures { condition; _ }
+        | Decreases { condition; _ }
+        | Cost { condition; _ } ->
+            condition <> []
+        | Modifies _ | Clause_error -> false
       in
-      if clause.condition <> [] || has_unless then
+      if has_condition then
         Cursor.report cursor
           (Cursor.read_span cursor clause.id |> Cursor.make_file_span cursor)
           Function_type_condition)
@@ -213,7 +218,7 @@ and parse_function_type cursor ~clauses:with_clauses =
   List.iter
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { bound = Big_o amount | At_most amount | Exactly amount; _ } -> (
+      | Cost { cost = { bound = Big_o amount | At_most amount | Exactly amount; _ }; _ } -> (
           match amount.kind with
           | Integer _ -> ()
           | _ ->
@@ -411,7 +416,7 @@ and parse_clauses cursor ~in_function_type =
                       skip ()
                 in
                 skip ();
-                { kind = Clause_error; condition = []; id = Cursor.allocate_id_from cursor start }
+                { kind = Clause_error; id = Cursor.allocate_id_from cursor start }
         in
         reject_repeated_clause cursor ~start clauses clause;
         gather (clause :: clauses)
@@ -426,23 +431,29 @@ and parse_clause cursor : Syntax.clause =
   let keyword = Cursor.take cursor in
   let kind =
     match keyword.kind with
-    | Keyword Uses -> Syntax.Uses (parse_capability_uses cursor)
-    | Keyword Requires -> Requires (parse_expression cursor)
-    | Keyword Ensures -> Ensures (parse_expression cursor)
-    | Keyword Decreases -> Decreases (parse_expression_list cursor)
-    | Keyword Modifies -> Modifies (parse_expression_list cursor)
-    | Keyword Cost -> Cost (parse_cost cursor)
+    | Keyword Uses ->
+        let uses = parse_capability_uses cursor in
+        if Cursor.is_keyword cursor When then Cursor.fail cursor Uses_separator;
+        Syntax.Uses uses
+    | Keyword Requires ->
+        let value = parse_expression cursor in
+        Requires { value; condition = parse_condition_after cursor When }
+    | Keyword Ensures ->
+        let value = parse_expression cursor in
+        Ensures { value; condition = parse_condition_after cursor When }
+    | Keyword Decreases ->
+        let measures = parse_expression_list cursor in
+        Decreases { measures; condition = parse_condition_after cursor When }
+    | Keyword Modifies ->
+        let parts = parse_expression_list cursor in
+        if Cursor.is_keyword cursor When then Cursor.fail cursor Modifies_separator;
+        Modifies parts
+    | Keyword Cost ->
+        let cost = parse_cost cursor in
+        Cost { cost; condition = parse_condition_after cursor When }
     | _ -> Cursor.fail cursor Clause
   in
-  let condition =
-    match kind with
-    | Uses _ -> if Cursor.is_keyword cursor When then Cursor.fail cursor Uses_separator else []
-    | Modifies _ ->
-        if Cursor.is_keyword cursor When then Cursor.fail cursor Modifies_separator else []
-    | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error ->
-        parse_condition_after cursor When
-  in
-  { kind; condition; id = Cursor.allocate_id_from cursor start }
+  { kind; id = Cursor.allocate_id_from cursor start }
 
 and parse_cost cursor =
   let amortized_word =

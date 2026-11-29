@@ -390,19 +390,25 @@ and resolve_capability_use state scope (use : Syntax.capability_use) =
   List.iter (resolve_expression state (enter_specification scope)) use.unless_values
 
 and resolve_clause state scope (clause : Syntax.clause) =
-  resolve_clause_condition state scope clause.condition;
   match clause.kind with
   | Uses uses -> List.iter (resolve_capability_use state scope) uses
-  | Requires value -> resolve_expression state (enter_specification scope) value
-  | Ensures value ->
+  | Requires { value; condition } ->
+      resolve_clause_condition state scope condition;
+      resolve_expression state (enter_specification scope) value
+  | Ensures { value; condition } ->
+      resolve_clause_condition state scope condition;
       resolve_expression state
         (bind_words (enter_specification scope)
            (("result", Meaning Result_value)
            :: (if scope.is_lending_method then [ ("final", Meaning Final) ] else [])))
         value
-  | Decreases measures -> List.iter (resolve_expression state (enter_specification scope)) measures
+  | Decreases { measures; condition } ->
+      resolve_clause_condition state scope condition;
+      List.iter (resolve_expression state (enter_specification scope)) measures
   | Modifies parts -> List.iter (resolve_expression state scope) parts
-  | Cost cost -> resolve_cost state scope ~clause_words:[] ~names_result:true cost
+  | Cost { cost; condition } ->
+      resolve_clause_condition state scope condition;
+      resolve_cost state scope ~clause_words:[] ~names_result:true cost
   | Clause_error -> ()
 
 and resolve_cost state scope ~clause_words ~names_result (cost : Syntax.cost) =

@@ -79,19 +79,24 @@ let classify_self_mode (signature : Types.signature) =
 let check_clauses state env ~uses (clauses : Syntax.clause list) =
   List.iter
     (fun (clause : Syntax.clause) ->
-      Clauses.check_under_condition state ~id:clause.id clause.condition (fun () ->
-          match clause.kind with
-          | Requires value | Ensures value -> Clauses.check_condition state env value
-          | Decreases measures -> Clauses.check_measures state env measures
-          | Cost cost ->
+      let under condition check =
+        Clauses.check_under_condition state ~id:clause.id condition check
+      in
+      match clause.kind with
+      | Requires { value; condition } | Ensures { value; condition } ->
+          under condition (fun () -> Clauses.check_condition state env value)
+      | Decreases { measures; condition } ->
+          under condition (fun () -> Clauses.check_measures state env measures)
+      | Cost { cost; condition } ->
+          under condition (fun () ->
               Clauses.check_cost state env cost;
-              if cost.resource = Metric Time then Clauses.check_time_terminates state clause ~uses
-          | Uses uses ->
-              List.iter
-                (fun (use : Syntax.capability_use) ->
-                  List.iter (Clauses.check_condition state env) use.unless_values)
-                uses
-          | Modifies _ | Clause_error -> ()))
+              if cost.resource = Metric Time then Clauses.check_time_terminates state clause ~uses)
+      | Uses uses ->
+          List.iter
+            (fun (use : Syntax.capability_use) ->
+              List.iter (Clauses.check_condition state env) use.unless_values)
+            uses
+      | Modifies _ | Clause_error -> ())
     clauses
 
 let check_callback_contracts state env (written : Syntax.parameter list)
@@ -125,8 +130,8 @@ let check_callback_contracts state env (written : Syntax.parameter list)
               List.iter
                 (fun (clause : Syntax.clause) ->
                   match clause.kind with
-                  | Requires value -> check_clause env value
-                  | Ensures value ->
+                  | Requires { value; _ } -> check_clause env value
+                  | Ensures { value; _ } ->
                       check_clause { env with output = Some (Returns elaborated.output) } value
                   | _ -> ())
                 clauses

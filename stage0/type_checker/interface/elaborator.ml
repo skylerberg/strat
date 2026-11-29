@@ -648,7 +648,7 @@ and report_time_of_run_forever context ~uses (clauses : Syntax.clause list) =
     List.iter
       (fun (clause : Syntax.clause) ->
         match clause.kind with
-        | Cost { resource = Metric Time; _ } ->
+        | Cost { cost = { resource = Metric Time; _ }; _ } ->
             ignore
               (record_diagnostic context.diagnostics
                  (Time_of_run_forever { at = Written clause.id }))
@@ -712,7 +712,7 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
     List.filter_map
       (fun (clause : Syntax.clause) ->
         match clause.kind with
-        | Cost cost ->
+        | Cost { cost; _ } ->
             let resource : (Types.resource, Catalog.reported) Stdlib.result =
               match cost.resource with
               | Metric metric -> Ok (Metric metric)
@@ -772,7 +772,7 @@ let list_constant_costs (clauses : Syntax.clause list) : Types.cost list =
   List.filter_map
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { amortized; resource = Metric metric; bound } when clause.condition = [] ->
+      | Cost { cost = { amortized; resource = Metric metric; bound }; condition = [] } ->
           Option.map
             (fun bound -> { Types.amortized; resource = Metric metric; bound })
             (find_literal_bound bound)
@@ -958,7 +958,12 @@ let report_time_of_parameters_that_run_forever context ~(parameters : Types.para
   List.iter
     (fun (clause : Syntax.clause) ->
       match clause.kind with
-      | Cost { resource = Metric Time; bound = Big_o value | At_most value | Exactly value; _ } ->
+      | Cost
+          {
+            cost =
+              { resource = Metric Time; bound = Big_o value | At_most value | Exactly value; _ };
+            _;
+          } ->
           List.iter report_operand (list_cost_operands context value)
       | _ -> ())
     clauses

@@ -74,14 +74,19 @@ and walk_cost visit (cost : Syntax.cost) =
   match cost.bound with Big_o value | At_most value | Exactly value -> visit.expression value
 
 and walk_clause visit (clause : Syntax.clause) =
-  (match clause.kind with
+  match clause.kind with
   | Uses uses -> List.iter (walk_capability_use visit) uses
-  | Requires value | Ensures value -> visit.expression value
-  | Decreases measures -> List.iter visit.expression measures
+  | Requires { value; condition } | Ensures { value; condition } ->
+      visit.expression value;
+      walk_condition visit condition
+  | Decreases { measures; condition } ->
+      List.iter visit.expression measures;
+      walk_condition visit condition
   | Modifies parts -> List.iter visit.expression parts
-  | Cost cost -> walk_cost visit cost
-  | Clause_error -> ());
-  walk_condition visit clause.condition
+  | Cost { cost; condition } ->
+      walk_cost visit cost;
+      walk_condition visit condition
+  | Clause_error -> ()
 
 and walk_loop_clause visit (clause : Syntax.loop_clause) =
   (match clause.kind with

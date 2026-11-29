@@ -57,15 +57,15 @@ and capability_reference_kind =
   | Associated_capabilities of name * name
   | Generic_capability of name
 
-and clause = { kind : clause_kind; condition : condition; id : id }
+and clause = clause_kind node
 
 and clause_kind =
   | Uses of capability_use list
-  | Requires of expression
-  | Ensures of expression
-  | Decreases of expression list
+  | Requires of { value : expression; condition : condition }
+  | Ensures of { value : expression; condition : condition }
+  | Decreases of { measures : expression list; condition : condition }
   | Modifies of expression list
-  | Cost of cost
+  | Cost of { cost : cost; condition : condition }
   | Clause_error
 
 and capability_use = {
