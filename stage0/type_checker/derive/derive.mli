@@ -1,7 +1,6 @@
-val is_derivable : Path.t -> bool
+type expansion = {
+  impls : (Path.file * Syntax.top_level) list;
+  rejections : (Names.key * Catalog.diagnostic) list;
+}
 
-val expand :
-  resolve_trait:(Syntax.path -> Path.t option) ->
-  type_path:Path.t ->
-  Syntax.definition Syntax.item ->
-  Syntax.top_level list
+val expand : Names.lookups -> Resolve.Namespace.module_declarations -> expansion

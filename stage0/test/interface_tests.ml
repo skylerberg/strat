@@ -115,9 +115,6 @@ let () =
   Harness.test "deriving needs every field to implement the trait" (fun () ->
       expect_one_diagnostic Fixtures.Interface.equal_derived_over_an_opaque_field
         "types.cannot_derive");
-  Harness.test "only a record derives Default" (fun () ->
-      expect_one_diagnostic Fixtures.Interface.variant_type_deriving_default "types.cannot_derive";
-      expect_no_diagnostics [ ("app.main", "type Point(x: Int64, y: Int64)\n  derives Default\n") ]);
   Harness.test "a field with a default needs no Default of its type to derive Default" (fun () ->
       expect_no_diagnostics
         [
@@ -131,11 +128,6 @@ let () =
         "types.cannot_derive";
       expect_no_diagnostics
         [ ("app.main", Fixtures.Interface.serialize_derived_over_a_defaulted_list) ]);
-  Harness.test "deriving Ordered needs Equal derived too" (fun () ->
-      expect_one_diagnostic "type Point(x: Int64)\n  derives Ordered\n" "types.cannot_derive");
-  Harness.test "a type derives each trait once" (fun () ->
-      expect_one_diagnostic "type Point(x: Int64) derives Equal, Equal\n" "types.repeated_derive"
-        ~says:"The type already derives `Equal`.");
   Harness.test "deriving needs a field of an associated type to implement the trait" (fun () ->
       expect_one_diagnostic
         "trait Get {\n\
@@ -1187,8 +1179,6 @@ let () =
              ~list_bounds:Interface.Impls.list_no_bounds
              (Types.make_named (app "Box") [ int64 ]))
       then Harness.fail "not Copyable");
-  Harness.test "only some traits can be derived" (fun () ->
-      expect_one_diagnostic "type P()\n  derives Iterable\n" "types.not_derivable");
   Harness.test "a capability's impl must give every method" (fun () ->
       expect_one_diagnostic Fixtures.Interface.journal_impl_missing_a_method "types.missing_member");
   Harness.test "a capability's impl takes self or mut self" (fun () ->

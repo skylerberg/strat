@@ -5,30 +5,10 @@ module Size_change = Size_change
 include Walk
 include Parts
 
-let list_callee_modified_parts ~read_signature (lookups : Interface.Lookups.t) substitution
-    (callee : Tree.callee) position : Types.modified list option =
-  let list_parts_of path =
-    Option.bind (read_signature path) (fun signature ->
-        Types.list_modified_parts signature position)
-  in
-  match callee.target with
-  | Function { path; _ } -> list_parts_of path
-  | Trait_method { trait; name; evidence; self_type; _ } -> (
-      match
-        Interface.Impls.locate_method lookups
-          (Interface.Impls.resolve_evidence lookups substitution ~self_type ~trait evidence)
-          ~name
-      with
-      | Some (Method_of_impl { impl; _ }) -> list_parts_of (Method { owner = impl; name })
-      | Some Declaration_for_view | None -> list_parts_of (Method { owner = trait.trait; name }))
-  | Capability_method { capability; name } -> list_parts_of (Method { owner = capability; name })
-  | Intrinsic { operation = Buffer Storage_swap | Lend Storage_at; _ } when position = 0 ->
-      Some [ { position; field_path = []; is_elements = true } ]
-  | Intrinsic _ -> None
-  | Indirect function_value -> (
-      match Types.strip_view (Walk.extract_operand_type function_value) with
-      | Types.Function function_type -> Types.list_function_modified_parts function_type position
-      | _ -> None)
+let find_local_name : Core.local -> string option = function
+  | Declared { name; _ } | Trait_parameter { name; _ } -> Some name
+  | Self -> Some "self"
+  | Synthetic _ -> None
 
 let list_evaluated_asserts (code : Tree.t) =
   let evaluated = ref [] in
@@ -69,7 +49,7 @@ let list_defaults (definition : Core.definition) : code default list =
   | Function { parameters; _ } ->
       List.filter_map
         (fun (parameter : Core.parameter) ->
-          match (parameter.default, Core_walk.find_local_name parameter.local) with
+          match (parameter.default, find_local_name parameter.local) with
           | Some default, Some name ->
               Some { variant = None; name; value = make_code (Builder.of_expression default) }
           | Some _, None ->
@@ -83,7 +63,6 @@ let list_defaults (definition : Core.definition) : code default list =
         defaults
   | Test _ | Law_proof _ | Trait _ | Constant _ | Empty -> []
 
-let find_local_name = Core_walk.find_local_name
 let make_parameter ({ local; mode; type_; _ } : Core.parameter) : parameter = { local; mode; type_ }
 
 let of_conditional_clause ~parameters ({ holds_when; clause } : Core.expression Core.conditional) =

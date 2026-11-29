@@ -9,7 +9,7 @@ let find_source (lookups : Lookups.t) (path : Path.t) =
     (fun ((origin : Interface.form_origin), substitution) ->
       let source = match origin with Written key | Inherited key -> make_source key in
       (source, substitution, origin))
-    (lookups.mir.find_form_origin path)
+    (Interface.find_form_origin lookups.interface path)
 
 let make_trait_substitution (lookups : Lookups.t) (trait : Types.trait_reference) (ty : Types.ty) =
   Types.make_trait_substitution

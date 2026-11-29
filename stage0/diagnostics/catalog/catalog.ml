@@ -31,6 +31,7 @@ type diagnostic =
   | Package of Package.t
   | Typing of Typing.t
   | Resolve of Resolve.t
+  | Derive of Derive.t
   | Patterns of Patterns.t
   | Capabilities of Capabilities.t
   | Ownership of Ownership.t
@@ -42,6 +43,7 @@ let describe : diagnostic -> description = function
   | Package diagnostic -> Package_description.describe diagnostic
   | Typing diagnostic -> Typing_description.describe diagnostic
   | Resolve diagnostic -> Resolve_description.describe diagnostic
+  | Derive diagnostic -> Derive_description.describe diagnostic
   | Patterns diagnostic -> Patterns_description.describe diagnostic
   | Capabilities diagnostic -> Capabilities_description.describe diagnostic
   | Ownership diagnostic -> Ownership_description.describe diagnostic
@@ -65,6 +67,8 @@ module Typing = Typing
 module Typing_description = Typing_description
 module Resolve = Resolve
 module Resolve_description = Resolve_description
+module Derive = Derive
+module Derive_description = Derive_description
 module Patterns = Patterns
 module Patterns_description = Patterns_description
 module Capabilities = Capabilities
