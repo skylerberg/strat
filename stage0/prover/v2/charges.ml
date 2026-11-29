@@ -30,7 +30,7 @@ type tracker = {
   call_targets : (Logic.term * Core.local) list;
   bounded_counters : Costs.counter list;
   mutable call_amounts : call_amount list;
-  mutable recursive_costs_assumed : int;
+  recursive_costs_assumed : int ref;
 }
 
 type call_kind =
@@ -50,9 +50,9 @@ type call_kind =
 
 let list_call_amounts tracker = List.rev tracker.call_amounts
 let runner tracker = tracker.runner
-let count_recursive_costs_assumed tracker = tracker.recursive_costs_assumed
+let count_recursive_costs_assumed tracker = !(tracker.recursive_costs_assumed)
 
-let create_tracker (runner : Spec.runner) ~lambda_costs ~substitution ~locals
+let create_tracker ?enclosing (runner : Spec.runner) ~lambda_costs ~substitution ~locals
     ~(promises : Cost_promises.promise list) ~body =
   let call_targets =
     List.filter_map
@@ -62,12 +62,18 @@ let create_tracker (runner : Spec.runner) ~lambda_costs ~substitution ~locals
         | _ -> None)
       promises
   in
-  let bounded_counters =
-    List.map (fun (p : Cost_promises.promise) -> p.counter) promises
-    @ Option.fold ~none:[]
-        ~some:(fun b -> List.map fst (Cost_promises.list_loop_counters runner.env locals b))
-        body
+  let own_bounded =
+    List.filter_map
+      (fun (p : Cost_promises.promise) ->
+        if p.counter.counting = Units then Some p.counter else None)
+      promises
   in
+  let bounded_counters, recursive_costs_assumed =
+    match enclosing with
+    | Some parent -> (own_bounded @ parent.bounded_counters, parent.recursive_costs_assumed)
+    | None -> (own_bounded, ref 0)
+  in
+  ignore locals;
   {
     runner;
     lambda_costs;
@@ -75,7 +81,7 @@ let create_tracker (runner : Spec.runner) ~lambda_costs ~substitution ~locals
     call_targets;
     bounded_counters;
     call_amounts = [];
-    recursive_costs_assumed = 0;
+    recursive_costs_assumed;
   }
 
 let declare_bounded_amount vc symbols bound =
@@ -108,7 +114,9 @@ let spend_potential_delta (store : Store.t) delta =
   if delta = Costs.zero then store
   else
     Store.spend store (fun (counter : Costs.counter) ->
-        if counter.amortized then delta else Costs.zero)
+        match (counter.resource, counter.counting) with
+        | Metric Time, Units when counter.amortized -> delta
+        | _ -> Costs.zero)
 
 let make_potential_credit change =
   let sums, constant = Logic.linearize change in
@@ -128,24 +136,27 @@ let spend_operation vc tracker ~(after : Store.t) ?(note = fun _ _ -> ()) ~poten
   in
   Store.spend after (fun (counter : Costs.counter) ->
       let charge = charge_of counter in
+      let tracks_potential = counter.resource = Metric Time && counter.counting = Units in
       let amount =
-        match (charge.counted, counter.amortized) with
-        | No_potential, false | (Potential_change | Potential_growth), true -> charge.amount
-        | No_potential, true -> (
-            match find_change () with
-            | Some delta ->
-                Logic.add charge.amount
-                  (Costs.count_whole_potential ~blocked_holders:tracker.blocked_holders delta)
-            | None -> declare_unknown_amount vc symbols counter)
-        | Potential_change, false -> (
-            match find_change () with
-            | Some delta -> Logic.subtract charge.amount (make_potential_credit delta)
-            | None -> declare_unknown_amount vc symbols counter)
-        | Potential_growth, false -> (
-            match find_change () with
-            | Some delta ->
-                Logic.subtract charge.amount (make_potential_credit (Logic.at_least_zero delta))
-            | None -> charge.amount)
+        if not tracks_potential then charge.amount
+        else
+          match (charge.counted, counter.amortized) with
+          | No_potential, false | (Potential_change | Potential_growth), true -> charge.amount
+          | No_potential, true -> (
+              match find_change () with
+              | Some delta ->
+                  Logic.add charge.amount
+                    (Costs.count_whole_potential ~blocked_holders:tracker.blocked_holders delta)
+              | None -> declare_unknown_amount vc symbols counter)
+          | Potential_change, false -> (
+              match find_change () with
+              | Some delta -> Logic.subtract charge.amount (make_potential_credit delta)
+              | None -> declare_unknown_amount vc symbols counter)
+          | Potential_growth, false -> (
+              match find_change () with
+              | Some delta ->
+                  Logic.subtract charge.amount (make_potential_credit (Logic.at_least_zero delta))
+              | None -> charge.amount)
       in
       note counter amount;
       amount)
@@ -222,15 +233,16 @@ let spend_forgotten tracker roots ~(before : Store.t) ~(after : Store.t) =
   if after.costs.spent = [] then after
   else
     let env = tracker.runner.env and symbols = tracker.runner.symbols in
-    let delta =
+    let measure (at : Store.t) =
       List.fold_left
         (fun acc (key, ty) ->
-          match Locals.find_opt key before.locals with
+          match Locals.find_opt key at.locals with
           | Some term when Potentials.may_hold_potential env symbols ty ->
-              Logic.subtract acc (Potentials.compute_potential env symbols ty term)
+              Logic.add acc (Potentials.compute_potential env symbols ty term)
           | _ -> acc)
         Costs.zero roots
     in
+    let delta = Logic.subtract (Logic.at_least_zero (measure after)) (measure before) in
     if delta = Costs.zero then after
     else
       let counted = Costs.count_whole_potential ~blocked_holders:tracker.blocked_holders delta in
@@ -397,7 +409,7 @@ let compute_callee_amount vc ?method_cost ?capability_method ?(is_recursive = fa
   | Some _, Calls (Through _) -> counted Costs.zero
   | _ -> (
       if is_recursive && counter.counting = Units then
-        tracker.recursive_costs_assumed <- tracker.recursive_costs_assumed + 1;
+        tracker.recursive_costs_assumed := !(tracker.recursive_costs_assumed) + 1;
       let is_rec_call =
         is_recursive && counter.counting = Units && List.mem counter tracker.bounded_counters
       in

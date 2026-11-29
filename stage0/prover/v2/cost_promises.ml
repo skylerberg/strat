@@ -142,9 +142,7 @@ let collect_blocked_holders (runner : Spec.runner) substitution (promises : prom
             | Basic (Call { destination; call }) ->
                 let result_ty =
                   Option.map
-                    (fun p ->
-                      Encoding.substitute_declared_type env substitution
-                        (Encoding.compute_place_type env substitution body.locals p))
+                    (fun p -> Encoding.compute_declared_place_type env substitution body.locals p)
                     destination
                 in
                 check_call ~lends:None call result_ty

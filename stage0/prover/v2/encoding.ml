@@ -268,6 +268,13 @@ let rec compute_place_type ?from (env : Env.t) substitution (locals : Mir.local_
             Types.make_named (Well_known.make_path List)
               [ find_sequence_element env substitution base_type ])
 
+let compute_declared_place_type ?from (env : Env.t) substitution (locals : Mir.local_info array)
+    (place : Mir.place) =
+  match place with
+  | { root = Local local; projections = [] } ->
+      substitute_declared_type env substitution locals.(local).type_
+  | _ -> compute_place_type ?from env substitution locals place
+
 let list_method_type_arguments (trait : Types.trait_reference) ~self_type arguments =
   Types.Type self_type :: (trait.trait_arguments @ arguments)
 

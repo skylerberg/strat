@@ -61,6 +61,9 @@ val find_sequence_type_element : Types.ty -> Types.ty option
 val compute_place_type :
   ?from:Path.t -> Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
 
+val compute_declared_place_type :
+  ?from:Path.t -> Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
+
 val list_method_type_arguments :
   Types.trait_reference -> self_type:Types.ty -> Types.argument list -> Types.argument list
 

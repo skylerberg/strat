@@ -24,6 +24,7 @@ val find_lambda_cost : lambda_costs -> Logic.term -> Language.Metric.t -> Logic.
 type tracker
 
 val create_tracker :
+  ?enclosing:tracker ->
   Spec.runner ->
   lambda_costs:lambda_costs ->
   substitution:Types.substitution ->

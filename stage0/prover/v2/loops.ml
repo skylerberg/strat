@@ -242,7 +242,10 @@ let finish_loop vc (ctx : Places.context) ~(loop : Mir.loop) (started : started_
             body_out.breaks
         in
         let facts =
-          Vc.collect_assumptions (started.before_head_defs_vc @ after_head_defs_vc @ iter_prefix_vc)
+          has_more
+          :: Vc.collect_assumptions
+               (started.before_head_defs_vc @ after_head_defs_vc @ iter_prefix_vc @ body_vc
+              @ step_cost_vc)
         in
         Vc.build (fun h ->
             let checks, resolved =

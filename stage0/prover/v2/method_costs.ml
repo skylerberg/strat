@@ -103,13 +103,16 @@ let find_method_cost_bound (env : Env.t) (symbols : Symbols.t) ~eval_formula ~ev
                 let creates_no_potential =
                   List.for_all
                     (fun (parameter : Types.parameter_info) ->
-                      parameter.mode <> Language.Mode.Mut || not (holds parameter.type_))
+                      parameter.mode <> Language.Mode.Mut
+                      || not (holds (Encoding.substitute_declared_type env substitution parameter.type_)))
                     signature.parameters
-                  && (match signature.receiver with Some (Mut, ty) -> not (holds ty) | _ -> true)
+                  && (match signature.receiver with
+                    | Some (Mut, ty) -> not (holds (Encoding.substitute_declared_type env substitution ty))
+                    | _ -> true)
                   &&
                   match signature.output with
-                  | Returns ty -> not (holds ty)
-                  | Lends (_, part) -> not (holds (Types.substitute substitution part))
+                  | Returns ty -> not (holds (Encoding.substitute_declared_type env substitution ty))
+                  | Lends (_, part) -> not (holds (Encoding.substitute_declared_type env substitution part))
                 in
                 let stated_bound =
                   if includes_created_potential && not creates_no_potential then None

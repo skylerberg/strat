@@ -459,18 +459,25 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
     let promised =
       List.filter_map
         (fun (c : Types.cost) ->
-          match (c.resource, c.bound) with
-          | Types.Metric metric, ((No_more_than _ | Exactly_cost _) as b) ->
-              let counting = match b with Exactly_cost _ -> Costs.Exactly | _ -> At_most in
-              Some ({ Costs.resource = Metric metric; counting; amortized = c.amortized }, b)
-          | _ -> None)
+          match c.resource with
+          | Types.Metric metric ->
+              let counting : Costs.counting =
+                match c.bound with Order_of -> Units | No_more_than _ -> At_most | Exactly_cost _ -> Exactly
+              in
+              Some ({ Costs.resource = Metric metric; counting; amortized = c.amortized }, c.bound)
+          | Calls _ -> None)
         fn_costs
     in
     let operand_counters =
       List.filter_map
         (fun metric ->
-          if Costs.find_stated_operand fn_costs metric = None then
-            Some (metric, Costs.make_operand_counter metric)
+          let counter = Costs.make_operand_counter metric in
+          let is_counted =
+            List.exists
+              (fun ((enclosing : Costs.counter), _) -> enclosing.resource = counter.resource)
+              enclosing_store.costs.spent
+          in
+          if is_counted && Costs.find_stated_operand fn_costs metric = None then Some (metric, counter)
           else None)
         [ Language.Metric.Time; Allocations; Allocated_bytes ]
     in
@@ -482,8 +489,8 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
         @ loop_counters)
     in
     let lam_tracker =
-      Charges.create_tracker lam_runner ~lambda_costs:ctx.lambda_costs ~substitution:ctx.substitution
-        ~locals:lam_store.locals ~promises:[] ~body:(Some lambda_body)
+      Charges.create_tracker ?enclosing:ctx.charges lam_runner ~lambda_costs:ctx.lambda_costs
+        ~substitution:ctx.substitution ~locals:lam_store.locals ~promises:[] ~body:(Some lambda_body)
     in
     let out_ty_opt =
       Option.map (fun (ft : Types.function_type) -> Encoding.substitute_type lam_env ctx.substitution ft.output)
@@ -542,7 +549,7 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
                 match bound with
                 | Types.No_more_than limit -> Logic.less_equal spent (Logic.Integer limit)
                 | Types.Exactly_cost limit -> Logic.equal spent (Logic.Integer limit)
-                | Types.Order_of -> Logic.Boolean true
+                | Types.Order_of -> Logic.less_equal spent (Costs.bound (Logic.int 1))
               in
               let counting : Catalog.Prover.counting =
                 match counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact

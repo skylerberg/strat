@@ -428,17 +428,6 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
   let is_spec = Option.is_some ctx.spec in
   let location = Env.locate env ctx.source statement.origin in
-  let store =
-    if is_spec || ctx.is_ghost then store
-    else
-      match statement.kind with
-      | Basic (Assign _ | Call _ | Lend _ | Assert _ | Echo _)
-      | Choose _ | While _ | For _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _ ->
-          Charges.spend_step store
-      | Basic (Live _ | Dead _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _)
-      | Assert_by_bit_vector _ ->
-          store
-  in
   match statement.kind with
   | Basic
       (Assign
@@ -504,7 +493,14 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
                    && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) inputs -> (
                 try
                   let cap_vals = List.map (fun (l, ty, t, _) -> (l, ty, t)) eval_captures in
-                  Some (build_canonical_lambda vc ctx ~lambda_body ~captures:cap_vals ~result_type)
+                  let candidate = build_canonical_lambda vc ctx ~lambda_body ~captures:cap_vals ~result_type in
+                  if
+                    (not is_spec) && store.costs.spent <> []
+                    && List.exists
+                         (fun m -> Option.is_some (Charges.find_lambda_cost ctx.lambda_costs candidate m))
+                         [ Language.Metric.Time; Allocations; Allocated_bytes ]
+                  then None
+                  else Some candidate
                 with Env.Unsupported _ -> None)
             | _ -> None
           else None
@@ -552,7 +548,7 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       let from = if is_spec then Some ctx.source.definition else None in
       let declared_result_type =
         match destination with
-        | Some place -> Encoding.compute_place_type ?from env ctx.substitution ctx.infos place
+        | Some place -> Encoding.compute_declared_place_type ?from env ctx.substitution ctx.infos place
         | None -> Types.unit
       in
       let result_type = Types.erase_views declared_result_type in
@@ -659,20 +655,6 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       let keys = List.map (Locals.make_key ctx.infos) locals in
       let popped, store = Store.pop_lends_for_locals store keys in
       let store = Calls.finish_lends vc ctx store popped in
-      let forgotten =
-        List.filter_map
-          (fun local ->
-            let key = Locals.make_key ctx.infos local in
-            if Locals.mem key store.locals then
-              Some (key, Encoding.substitute_declared_type env ctx.substitution ctx.infos.(local).type_)
-            else None)
-          locals
-      in
-      let store =
-        match ctx.charges with
-        | Some tracker when not ctx.is_ghost -> Charges.spend_forgotten tracker forgotten ~before:store ~after:store
-        | _ -> store
-      in
       Places.continue_with (Store.remove_locals store keys)
   | Basic (Live _ | Dead _ | Echo _) -> Places.continue_with store
   | Basic (Assert operand) when not is_spec ->
