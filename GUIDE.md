@@ -1344,8 +1344,9 @@ Named(name, ..)`.
 ### Temporaries
 
 A temporary is dropped at the end of its statement, unless a `let` keeps
-it. `let middle = make_list()[1..4]` keeps the list as long as `middle` can
-be used, because `middle` views it.
+it. `let middle = make_list()[1..4]` and `let trimmed = make_text().trim()`
+keep their temporaries alive for the `let`'s block because the binding views
+them; a `var` does not extend a temporary's lifetime.
 
 ### Why ownership works this way
 

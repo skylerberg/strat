@@ -691,11 +691,19 @@ var longest: view String = words[0]
     explicit type annotation such as `let found: Option[String] = ...`).
     Once decided as `String` (as in `pick("fig".copy(), second: names[0])`),
     subsequent places do not infer a view.
+  - Unannotated list and map literals infer their element, key, and value
+    types independent of element order: when any element is a `view T` or a
+    borrowed `List` or `String` place, all elements match `T` or `view T`,
+    and `view T` satisfies every bound on the type variable, the literal
+    infers `view T` and converts every element to `view T`.
 - **A view never converts implicitly to an owned value.** Use `copy()` to
   allocate an owned `List` or `String`.
 - **Read-only parameters ignore `view` when matching types.** A `List[String]`
   parameter accepts `List[view String]`, and `Map[String, Int64]` accepts a
-  `view String` lookup key.
+  `view String` lookup key. When a read-only argument is a construction or an
+  `if`, `match`, or block yielding constructions, the expected type propagates
+  `view` into viewable type arguments whose bounds accept `view` (and wraps
+  a viewable `if`, `match`, or block in `view`).
 - **A parameter declared `view T` may be stored in the result or a `mut`
   parameter.** A plain `T` parameter is borrowed only for the duration of
   the call; storing a view of it is an error.
@@ -740,14 +748,20 @@ var longest: view String = words[0]
   ([Changed parts](#changed-parts)), guaranteeing the callee does not change
   the length.
 - **A temporary is dropped at the end of its statement,** except when a
-  `let` extends its lifetime to the end of the enclosing block. A `let`
+  `let` extends its lifetime to the end of the enclosing block. A temporary
+  in the tail expression of an `if`, `match`, or block branch that is
+  converted to a view or lends to a returned view stays alive until the end
+  of the enclosing statement (or the enclosing block when bound by a `let`);
+  locals declared inside a branch still end with that branch. A `let`
   extends the lifetime of any temporary converted directly to a view, any
   temporary base of a bound element or range (directly or through fields),
-  and any such temporary inside a constructed record/variant field, `with`
-  update, or array literal element. For example,
-  `let middle = make_list()[1..4]` keeps the list alive for `middle`,
-  whereas `let first = first_word(make_text())` does not extend `make_text()`.
-  Using a view after its owner is dropped is an error.
+  any read-only or view argument (including the receiver) of a call
+  returning a view type that may borrow from that argument, and any such
+  temporary inside a constructed record/variant field, `with` update,
+  collection literal, `if`, `match`, or block tail. For example, both
+  `let middle = make_list()[1..4]` and `let first = first_word(make_text())`
+  keep their temporary alive for the `let`'s block, whereas a `var` does not
+  extend temporaries. Using a view after its owner is dropped is an error.
 
 ## Constants
 

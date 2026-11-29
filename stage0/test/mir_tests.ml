@@ -1332,4 +1332,45 @@ let () =
             }\n\
             fn g(flag: Bool) -> Bool {\n\
            \  make_text(flag) is Some(text) ==> text.length() > 0\n\
+            }\n"));
+  Harness.test "extended temporaries in branches, collection literals, and calls lower to valid MIR"
+    (fun () ->
+      ignore
+        (lower_graph
+           "fn take(text: String) -> UInt64 {\n\
+           \  text.length()\n\
+            }\n\n\
+            fn g(ok: Bool, flag: Bool, comment: String) -> UInt64 {\n\
+           \  let direct = take(if ok { comment } else { \"${comment}!\" })\n\
+           \  let matched = take(match ok {\n\
+           \    true => comment\n\
+           \    false => \"${comment}!\"\n\
+           \  })\n\
+           \  let blocked = take({\n\
+           \    let count = 1\n\
+           \    \"${comment}${count}\"\n\
+           \  })\n\
+           \  let message: view String = if ok { comment } else { \"${comment}!\" }\n\
+           \  if flag {\n\
+           \    return direct\n\
+           \  }\n\
+           \  var total = direct + matched + blocked + message.length()\n\
+           \  for i in 0..3 {\n\
+           \    let branch_message: view String = if i == 0 { comment } else { \"${comment}${i}\" }\n\
+           \    total += branch_message.length()\n\
+           \  }\n\
+           \  total\n\
+            }\n");
+      ignore
+        (lower_graph
+           "fn make_text(text: String) -> String {\n\
+           \  \"  ${text}  \"\n\
+            }\n\n\
+            fn g(name: String, other: String) -> UInt64 {\n\
+           \  let xs = [\"${name}!\", name]\n\
+           \  let ys = [name, \"${name}!\"]\n\
+           \  let m = [\"${name}!\": other, name: \"${other}!\"]\n\
+           \  let trimmed = make_text(name).trim()\n\
+           \  let part = [1, 2, 3].split_at(1).first\n\
+           \  xs.length() + ys.length() + m.length() + trimmed.length() + part.length()\n\
             }\n"))

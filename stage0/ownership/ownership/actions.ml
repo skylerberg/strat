@@ -551,6 +551,20 @@ let read_uses builder ?(is_returned = fun _ -> false) ?(skip = fun _ -> false) u
       if not (skip use) then evaluate builder ~is_returned:(is_returned use) use)
     uses
 
+let record_temporary_views builder (place : Mir.place) (held : held) origin =
+  match place with
+  | { root = Local local; projections = [] }
+    when (lookup_local_info builder local).kind = Temporary
+         && (not (List.mem local builder.returned_temporaries))
+         && Context.is_view builder.context (lookup_local_info builder local).type_ ->
+      let views = list_held_views held in
+      if views <> [] then
+        emit builder
+          (Store
+             { place = { root = Place.Temporary local; steps = [] }; views; replaces_root = true })
+          origin
+  | _ -> ()
+
 let emit_statement builder (statement : Mir.Graph.statement) =
   let origin = statement.origin in
   let uses = Moves.list_statement_uses builder.moves statement in
@@ -613,11 +627,15 @@ let emit_statement builder (statement : Mir.Graph.statement) =
                 when List.mem local builder.returned_temporaries
                      && Option.is_some (track_place builder place) ->
                   read_uses builder ~is_returned:(fun _ -> true) uses;
-                  hold builder target (make_value (list_copy_views builder place))
+                  let held = make_value (list_copy_views builder place) in
+                  hold builder target held;
+                  record_temporary_views builder target held origin
               | Operand (Borrow _) -> raise_bug "a temporary assigned a borrow"
               | _ ->
                   read_uses builder uses;
-                  hold builder target (compute_rvalue_held builder value))
+                  let held = compute_rvalue_held builder value in
+                  hold builder target held;
+                  record_temporary_views builder target held origin)
           | Lent _ -> (
               read_uses builder uses;
               match value with
@@ -647,7 +665,9 @@ let emit_statement builder (statement : Mir.Graph.statement) =
           emit_call builder called origin;
           Option.iter
             (fun destination ->
-              hold builder destination (make_value (list_result_views builder called)))
+              let held = make_value (list_result_views builder called) in
+              hold builder destination held;
+              record_temporary_views builder destination held origin)
             destination
       | Lend { part; call = called } ->
           read_uses builder uses;

@@ -3067,3 +3067,104 @@ let () =
   Harness.test "a bound goal of the body is decided without a loop clause's condition" (fun () ->
       expect_one_diagnostic Fixtures.Infer.loop_clause_condition_after_a_pending_bound_goal
         "types.unsatisfied_bound" ~says:"`Item: Convert[Int64]`")
+
+let () =
+  Harness.test "read-only arguments propagate views through if, match, and blocks" (fun () ->
+      let option_program =
+        "fn take(value: Option[String]) -> Bool {\n\
+        \  value is Some(_)\n\
+         }\n\n\
+         fn make_opt() -> Option[String] {\n\
+        \  Some(\"ok\")\n\
+         }\n\n\
+         fn f(cond: Bool, name: String, other: Option[String]) -> Bool {\n\
+        \  let a = take(if cond { Some(name) } else { None })\n\
+        \  let b = take(match other {\n\
+        \    Some(text) => Some(text)\n\
+        \    None => None\n\
+        \  })\n\
+        \  let c = take({\n\
+        \    let copy_name = name\n\
+        \    Some(copy_name)\n\
+        \  })\n\
+        \  let d = take(if cond { make_opt() } else { None })\n\
+        \  a && b && c && d\n\
+         }\n"
+      in
+      expect_fine option_program;
+      expect_type option_program "Some(name)" "Option[view String]";
+      let list_program =
+        "fn take_list(items: List[String]) -> UInt64 {\n\
+        \  items.length()\n\
+         }\n\n\
+         fn f(cond: Bool, a: String, b: String, viewed_a: view List[String], viewed_b: view \
+         List[String]) -> UInt64 {\n\
+        \  let first = take_list(if cond { [a] } else { [b] })\n\
+        \  let second = take_list(if cond { viewed_a } else { viewed_b })\n\
+        \  first + second\n\
+         }\n"
+      in
+      expect_fine list_program;
+      expect_type list_program "[a]" "List[view String]";
+      let storable_program =
+        "type Box[Value: Storable](value: Value)\n\n\
+         fn take_box(box: Box[String]) -> UInt64 {\n\
+        \  box.value.length()\n\
+         }\n\n\
+         fn f(cond: Bool) -> UInt64 {\n\
+        \  take_box(if cond { Box(value: \"a\".copy()) } else { Box(value: \"b\".copy()) })\n\
+         }\n"
+      in
+      expect_fine storable_program;
+      let annotated_view_list =
+        "fn f() -> UInt64 {\n  let bytes: view List[UInt8] = [1, 2, 3]\n  bytes.length()\n}\n"
+      in
+      expect_fine annotated_view_list;
+      expect_type annotated_view_list "1" "UInt8");
+  Harness.test "unannotated let of an if mixing a place and a temporary stays owned" (fun () ->
+      let program =
+        "fn keep[Value: Storable](value: own Value) -> Value {\n\
+        \  value\n\
+         }\n\n\
+         fn f(ok: Bool, comment_message: String) -> String {\n\
+        \  let chosen = if ok { comment_message } else { \"${comment_message}!\" }\n\
+        \  keep(own chosen)\n\
+         }\n"
+      in
+      expect_fine program;
+      expect_type program "chosen" ~occurrence:2 "String");
+  Harness.test "unannotated list and map literals infer views independent of element order"
+    (fun () ->
+      let list_program =
+        "fn f(ok: Bool, name: String, other: String, viewed: view String) -> UInt64 {\n\
+        \  let first = [\"${name}!\", name]\n\
+        \  let second = [name, \"${name}!\"]\n\
+        \  let third = [\"${name}!\", viewed]\n\
+        \  let fourth = [viewed, \"${name}!\"]\n\
+        \  let fifth = [if ok { other } else { \"${name}!\" }, name]\n\
+        \  let sixth = [name, if ok { other } else { \"${name}!\" }]\n\
+        \  let owned = [\"${name}!\", \"${other}!\"]\n\
+        \  first.length() + second.length() + third.length() + fourth.length() + fifth.length() + \
+         sixth.length() + owned.length()\n\
+         }\n"
+      in
+      expect_fine list_program;
+      expect_type list_program "first" ~occurrence:2 "List[view String]";
+      expect_type list_program "second" ~occurrence:2 "List[view String]";
+      expect_type list_program "third" ~occurrence:2 "List[view String]";
+      expect_type list_program "fourth" ~occurrence:2 "List[view String]";
+      expect_type list_program "fifth" ~occurrence:2 "List[view String]";
+      expect_type list_program "sixth" ~occurrence:2 "List[view String]";
+      expect_type list_program "owned" ~occurrence:2 "List[String]";
+      let map_program =
+        "fn f(name: String, other: String) -> UInt64 {\n\
+        \  let first = [\"${name}!\": name, other: \"${other}!\"]\n\
+        \  let second = [other: \"${other}!\", \"${name}!\": name]\n\
+        \  let owned = [\"${name}!\": 1, \"${other}!\": 2]\n\
+        \  first.length() + second.length() + owned.length()\n\
+         }\n"
+      in
+      expect_fine map_program;
+      expect_type map_program "first" ~occurrence:2 "Map[view String, view String]";
+      expect_type map_program "second" ~occurrence:2 "Map[view String, view String]";
+      expect_type map_program "owned" ~occurrence:2 "Map[String, Int64]")
