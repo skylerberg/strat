@@ -208,7 +208,7 @@ and check_static_member state (value : Syntax.expression) type_ (member : Syntax
                  name = member.text;
                  traits;
                })
-      | _, Ok (Resolve.Names.Visible (Type_method method_path)) -> (
+      | _, Ok (Names.Visible (Type_method method_path)) -> (
           match
             Instantiation.find_function_signature state.signatures state.lookups method_path
           with
@@ -342,21 +342,20 @@ and reject_specification_call state (env : State.env) (value : Syntax.expression
 
 and list_implemented_trait_lookups ?checks_conditions (state : State.state) self_type name =
   List.filter_map
-    (fun (lookup : Path.t Resolve.Names.lookup) ->
+    (fun (lookup : Path.t Names.lookup) ->
       match lookup with
       | Visible trait | Hidden (trait, _) ->
           let reference = Instantiation.make_fresh_trait_reference state trait in
           if Option.is_some (State.find_evidence ?checks_conditions state self_type reference) then
-            Some (Resolve.Names.map_visible (fun _ -> reference) lookup)
+            Some (Names.map_visible (fun _ -> reference) lookup)
           else None
       | Absent -> None)
-    (Resolve.Names.list_declaring_trait_lookups state.lookups.names
+    (Names.list_declaring_trait_lookups state.lookups.names
        ~visible_packages:(Lazy.force state.visible_packages)
        ~from:state.key.module_ name)
 
-and lookup_trait_method (state : State.state) name
-    (candidate : Types.trait_reference Resolve.Names.lookup) :
-    (Types.trait_reference * Types.trait_method) Resolve.Names.lookup =
+and lookup_trait_method (state : State.state) name (candidate : Types.trait_reference Names.lookup)
+    : (Types.trait_reference * Types.trait_method) Names.lookup =
   match candidate with
   | Visible trait -> (
       match Interface.Definition.find_trait_method state.lookups.interface trait.trait ~name with
@@ -371,7 +370,7 @@ and lookup_trait_method (state : State.state) name
 and find_method_of_an_unmet_impl state receiver_type name =
   match
     List.filter_map
-      (function Resolve.Names.Visible candidate -> Some candidate | Hidden _ | Absent -> None)
+      (function Names.Visible candidate -> Some candidate | Hidden _ | Absent -> None)
       (List.map (lookup_trait_method state name)
          (list_implemented_trait_lookups ~checks_conditions:false state receiver_type name))
   with
@@ -380,7 +379,7 @@ and find_method_of_an_unmet_impl state receiver_type name =
 
 and list_trait_candidates (state : State.state) self_type name =
   let list_bound_candidates bounds =
-    List.map (fun bound -> Resolve.Names.Visible bound) (merge_bounds_by_trait state bounds)
+    List.map (fun bound -> Names.Visible bound) (merge_bounds_by_trait state bounds)
   in
   match (self_type, list_meeting_closures state self_type) with
   | (Types.Parameter _ | Types.Projection _), _ ->
@@ -432,11 +431,11 @@ and merge_bounds_by_trait state = function
       :: merge_bounds_by_trait state other_traits
 
 and resolve_method ?(dot = false) state self_type name :
-    (resolved_method Resolve.Names.lookup, Types.trait_reference list) Result.t =
+    (resolved_method Names.lookup, Types.trait_reference list) Result.t =
   let inherent =
     match self_type with
     | Types.Named { path; _ } ->
-        Resolve.Names.map_visible
+        Names.map_visible
           (fun method_path -> Type_method method_path)
           (Members.lookup_method state path name)
     | _ -> Absent
@@ -447,7 +446,7 @@ and resolve_method ?(dot = false) state self_type name :
   let visible_traits =
     let all =
       List.filter_map
-        (function Resolve.Names.Visible candidate -> Some candidate | _ -> None)
+        (function Names.Visible candidate -> Some candidate | _ -> None)
         trait_lookups
     in
     if not dot then all
@@ -474,7 +473,7 @@ and resolve_method ?(dot = false) state self_type name :
                   Instantiation.find_function_signature state.signatures state.lookups method_path
                 with
                 | Some { receiver = Some ((Read | Mut), _); _ } ->
-                    Resolve.Names.Visible (List_method method_path)
+                    Names.Visible (List_method method_path)
                 | Some _ | None -> Absent)
             | Hidden hidden -> Hidden hidden
             | Absent -> Absent)
@@ -489,8 +488,7 @@ and resolve_method ?(dot = false) state self_type name :
             | Visible _ | Absent -> (
                 match
                   List.find_map
-                    (function
-                      | Resolve.Names.Hidden hidden -> Some hidden | Visible _ | Absent -> None)
+                    (function Names.Hidden hidden -> Some hidden | Visible _ | Absent -> None)
                     trait_lookups
                 with
                 | Some hidden -> Some hidden

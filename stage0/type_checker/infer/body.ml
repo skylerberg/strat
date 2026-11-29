@@ -208,7 +208,7 @@ let check_bit_vector_names state (form : Core.t) =
 let check_definition (state : State.state) (elaborated : Interface.Environment.elaborated_interface)
     ~checks_body ~has_syntax_error =
   let definition = state.definition in
-  let is_broken (part : Resolve.Parts.part) =
+  let is_broken (part : Names.Parts.part) =
     has_syntax_error part || (part = Body && not checks_body)
   in
   let read_effective_signature () =
@@ -375,7 +375,7 @@ let list_law_parameters (lookups : Lookups.t) (interface : Interface.Environment
       | None -> [])
   | _ -> []
 
-let check (lookups : Lookups.t) (key : Resolve.Names.key) ~checks_body =
+let check (lookups : Lookups.t) (key : Names.key) ~checks_body =
   let resolved =
     Resolve.merge
       (List.map
@@ -385,7 +385,7 @@ let check (lookups : Lookups.t) (key : Resolve.Names.key) ~checks_body =
   let elaborated = lookups.read_elaborated_interface key in
   let module_ = key.module_ in
   let definition = lookups.names.read_definition key in
-  let has_syntax_error part = Resolve.Names.is_broken lookups.names key part in
+  let has_syntax_error part = Names.is_broken lookups.names key part in
   let context =
     Interface.Elaborator.create lookups.elaboration resolved
       (Interface.Impls.read_scope lookups.interface key)
@@ -399,7 +399,7 @@ let check (lookups : Lookups.t) (key : Resolve.Names.key) ~checks_body =
       resolved;
       order = lookups.names.read_order key;
       signatures = Signatures.create ();
-      visible_packages = lazy (Resolve.Names.list_visible_packages lookups.names module_.package);
+      visible_packages = lazy (Names.list_visible_packages lookups.names module_.package);
       tables = Tables.create (definition.id + 1);
       diagnostics = [];
       unifier =

@@ -15,11 +15,11 @@ end))
 
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Package_checks" format
 
-type placed = { key : Resolve.Names.key; diagnostic : Catalog.diagnostic }
+type placed = { key : Names.key; diagnostic : Catalog.diagnostic }
 
-let place (key : Resolve.Names.key) diagnostic = { key; diagnostic = Catalog.Package diagnostic }
+let place (key : Names.key) diagnostic = { key; diagnostic = Catalog.Package diagnostic }
 
-let read_definition (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
+let read_definition (lookups : Lookups.t) (declaration : Names.declaration) =
   lookups.names.read_definition declaration.key
 
 let find_header (definition : Syntax.definition) : Core.origin =
@@ -36,7 +36,7 @@ let list_outer_packages (impl : Types.impl_interface) =
         | Types.Type (Types.Named { path; _ }) -> Some (Path.locate_package path) | _ -> None)
       impl.implements.trait_arguments
 
-let check_location (declaration : Resolve.Names.declaration) (definition : Syntax.definition)
+let check_location (declaration : Names.declaration) (definition : Syntax.definition)
     (impl : Types.impl_interface) =
   let key = declaration.key in
   let package = key.module_.package in
@@ -47,7 +47,7 @@ let check_location (declaration : Resolve.Names.declaration) (definition : Synta
          (Impl_location
             { header = find_header definition; trait = impl.implements; for_type = impl.for_type }))
 
-let check_sealed (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
+let check_sealed (lookups : Lookups.t) (declaration : Names.declaration) =
   let is_sealed =
     match declaration.key.path with
     | Impl { trait; _ } -> Option.is_some (Types.find_sealed_implementors trait.path)
@@ -121,7 +121,7 @@ let impls_overlap (first : Types.impl_interface) (second : Types.impl_interface)
   && List.for_all2 occurs_in_argument first.implements.trait_arguments
        second.implements.trait_arguments
 
-let check_method_names (lookups : Lookups.t) (declaration : Resolve.Names.declaration)
+let check_method_names (lookups : Lookups.t) (declaration : Names.declaration)
     (definition : Syntax.definition) (impl : Types.impl_interface) =
   match
     ( impl.for_type,
@@ -134,16 +134,16 @@ let check_method_names (lookups : Lookups.t) (declaration : Resolve.Names.declar
         | Some key ->
             let member_declaration = lookups.names.read_declaration key in
             if
-              Resolve.Names.is_visible_to_package ~package:declaration.key.module_.package
+              Names.is_visible_to_package ~package:declaration.key.module_.package
                 member_declaration.key.module_ member_declaration.visibility
             then Some key
             else None
         | None -> None
       in
-      let is_forwarded_list_method (key : Resolve.Names.key) =
+      let is_forwarded_list_method (key : Names.key) =
         match lookups.names.read_definition key with
         | { kind = Function { signature; _ }; _ } -> (
-            match Resolve.Names.classify_receiver signature.parameters with
+            match Names.classify_receiver signature.parameters with
             | Some (Read | Mut) -> true
             | Some Own | None -> false)
         | _ -> false
@@ -335,7 +335,7 @@ let find_field (body : Syntax.type_body) ((variant : Types.variant option), (fie
       | None -> raise_missing ())
   | _ -> raise_missing ()
 
-let check_recursion lookups ~list_contained (declaration : Resolve.Names.declaration)
+let check_recursion lookups ~list_contained (declaration : Names.declaration)
     (definition : Syntax.definition) =
   match definition.kind with
   | Type_definition _ when grows lookups declaration.key.path ->
@@ -373,9 +373,8 @@ let check_recursion lookups ~list_contained (declaration : Resolve.Names.declara
       Option.to_list in_place @ Option.to_list function_input
   | _ -> []
 
-let check_associated_types (lookups : Lookups.t) ~list_contained
-    (declaration : Resolve.Names.declaration) (definition : Syntax.definition)
-    (impl : Types.impl_interface) =
+let check_associated_types (lookups : Lookups.t) ~list_contained (declaration : Names.declaration)
+    (definition : Syntax.definition) (impl : Types.impl_interface) =
   let key = declaration.key in
   let list_bounds =
     Interface.Properties.Bounds.close lookups.interface (Types.list_bounds impl.impl_generics)
@@ -425,7 +424,7 @@ let check_associated_types (lookups : Lookups.t) ~list_contained
               (Interface.Impls.collect_contents lookups.interface ~list_bounds type_).recursions)))
     impl.implements.associated
 
-let list_instantiations (key : Resolve.Names.key) (form : Core.t) =
+let list_instantiations (key : Names.key) (form : Core.t) =
   let grows = function
     | Types.Type (Types.Named { arguments; _ }) ->
         let mentions =
@@ -451,10 +450,10 @@ let list_instantiations (key : Resolve.Names.key) (form : Core.t) =
     form.definition;
   List.rev !edges
 
-let find_growing_cycles (lookups : Lookups.t) (stale : Resolve.Names.declaration list) =
+let find_growing_cycles (lookups : Lookups.t) (stale : Names.declaration list) =
   let keys = Path_table.create 64 and calls = Path_table.create 64 in
   List.iter
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       Path_table.replace keys declaration.key.path declaration.key)
     stale;
   let list_calls path =
@@ -463,7 +462,7 @@ let find_growing_cycles (lookups : Lookups.t) (stale : Resolve.Names.declaration
     | None ->
         let listed = lookups.list_instantiations (Path_table.find keys path) in
         List.iter
-          (fun ((callee : Resolve.Names.key), _) -> Path_table.replace keys callee.path callee)
+          (fun ((callee : Names.key), _) -> Path_table.replace keys callee.path callee)
           listed;
         Path_table.replace calls path listed;
         listed
@@ -474,22 +473,21 @@ let find_growing_cycles (lookups : Lookups.t) (stale : Resolve.Names.declaration
     (Strongly_connected.list_components
        (module Path)
        ~list_successors:(fun path ->
-         List.map (fun ((callee : Resolve.Names.key), _) -> callee.path) (list_calls path))
-       (List.map (fun (declaration : Resolve.Names.declaration) -> declaration.key.path) stale));
+         List.map (fun ((callee : Names.key), _) -> callee.path) (list_calls path))
+       (List.map (fun (declaration : Names.declaration) -> declaration.key.path) stale));
   let grows_on_a_cycle path =
     List.exists
-      (fun ((callee : Resolve.Names.key), grows) ->
+      (fun ((callee : Names.key), grows) ->
         grows && Path_table.find component callee.path = Path_table.find component path)
       (list_calls path)
   in
   let stale_paths = Path_table.create 64 in
   List.iter
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       Path_table.replace stale_paths declaration.key.path ())
     stale;
   List.sort
-    (fun ((left : Resolve.Names.key), _) ((right : Resolve.Names.key), _) ->
-      Path.compare left.path right.path)
+    (fun ((left : Names.key), _) ((right : Names.key), _) -> Path.compare left.path right.path)
     (Path_table.fold
        (fun path _ found ->
          let grows = grows_on_a_cycle path in
@@ -498,13 +496,13 @@ let find_growing_cycles (lookups : Lookups.t) (stale : Resolve.Names.declaration
          else found)
        calls [])
 
-let report_growing_cycle (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
+let report_growing_cycle (lookups : Lookups.t) (declaration : Names.declaration) =
   [
     place declaration.key
       (Instantiation_cycle { header = find_header (read_definition lookups declaration) });
   ]
 
-let check_test (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
+let check_test (lookups : Lookups.t) (declaration : Names.declaration) =
   match declaration.key.path with
   | Test { name; _ } -> (
       match lookups.list_tests declaration.key.module_.package name with
@@ -513,7 +511,7 @@ let check_test (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
       | _ -> [])
   | _ -> []
 
-let check_overlaps (lookups : Lookups.t) (declaration : Resolve.Names.declaration) definition
+let check_overlaps (lookups : Lookups.t) (declaration : Names.declaration) definition
     (impl : Types.impl_interface) =
   let package = declaration.key.module_.package in
   match Interface.Impls.find_head impl.for_type with
@@ -539,7 +537,7 @@ let check_overlaps (lookups : Lookups.t) (declaration : Resolve.Names.declaratio
             List.filter_map
               (Interface.Definition.find_impl_interface lookups.interface)
               (Interface.Impls.list_impls_of_trait_for_type lookups.interface ~trait ~type_ name))
-          (Resolve.Names.list_transitive_dependencies lookups.names package)
+          (Names.list_transitive_dependencies lookups.names package)
       in
       List.filter_map
         (fun (other : Types.impl_interface) ->
@@ -556,7 +554,7 @@ let check_overlaps (lookups : Lookups.t) (declaration : Resolve.Names.declaratio
         (earlier @ dependencies)
   | _ -> []
 
-let check_impl (lookups : Lookups.t) ~list_contained (declaration : Resolve.Names.declaration) =
+let check_impl (lookups : Lookups.t) ~list_contained (declaration : Names.declaration) =
   match
     ( Interface.Definition.find_impl_interface lookups.interface declaration.key.path,
       read_definition lookups declaration )
@@ -568,10 +566,10 @@ let check_impl (lookups : Lookups.t) ~list_contained (declaration : Resolve.Name
       @ check_associated_types lookups ~list_contained declaration definition impl
   | _ -> []
 
-let check_type lookups ~list_contained (declaration : Resolve.Names.declaration) =
+let check_type lookups ~list_contained (declaration : Names.declaration) =
   check_recursion lookups ~list_contained declaration (read_definition lookups declaration)
 
-let must_be_used (lookups : Lookups.t) (declaration : Resolve.Names.declaration) =
+let must_be_used (lookups : Lookups.t) (declaration : Names.declaration) =
   (match declaration.visibility with Private | Internal -> true | Public | Public_opaque -> false)
   && declaration.key.ordinal = 0
   && Option.is_none (lookups.names.find_container declaration.key)
@@ -624,13 +622,13 @@ let list_uses (form : Core.t) =
 let find_name (definition : Syntax.definition) : Core.origin =
   match definition.kind with
   | Function { signature; _ } | Method_declaration signature ->
-      Written (Resolve.Names.extract_signature_name signature).id
+      Written (Names.extract_signature_name signature).id
   | Constant { name = Plain_name name | Member_name (_, name); _ }
   | Definition_error { name = Some (Plain_name name | Member_name (_, name)); _ } ->
       Written name.id
   | _ -> raise_bug "an unused definition that is neither a function nor a constant"
 
-let report_unused (lookups : Lookups.t) (declaration : Resolve.Names.declaration) ~is_named =
+let report_unused (lookups : Lookups.t) (declaration : Names.declaration) ~is_named =
   let kind : Catalog.Usage.definition_kind =
     match declaration.kind with Constant | Member_constant -> Constant | _ -> Function
   in
@@ -651,13 +649,13 @@ type use = Used | Unused of { is_named : bool }
 
 exception Is_used
 
-let classify_uses (lookups : Lookups.t) (stale : Resolve.Names.declaration list) =
+let classify_uses (lookups : Lookups.t) (stale : Names.declaration list) =
   let was_unused = memoize lookups.was_unused in
   let decided = Path_table.create 64 in
   let stale_paths = Path_table.create 64 in
   let unsettled = Path_table.create 64 in
   let queued = Queue.create () in
-  let enqueue (declaration : Resolve.Names.declaration) =
+  let enqueue (declaration : Names.declaration) =
     match Path_table.find_opt decided declaration.key.path with
     | Some (_, Used) -> ()
     | Some (_, Unused _) | None ->
@@ -665,7 +663,7 @@ let classify_uses (lookups : Lookups.t) (stale : Resolve.Names.declaration list)
         Queue.add declaration queued
   in
   List.iter
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       Path_table.replace stale_paths declaration.key.path ();
       enqueue declaration)
     stale;
@@ -675,19 +673,19 @@ let classify_uses (lookups : Lookups.t) (stale : Resolve.Names.declaration list)
     | Some (_, Used) -> false
     | None -> was_unused path
   in
-  let decide (declaration : Resolve.Names.declaration) use =
+  let decide (declaration : Names.declaration) use =
     let path = declaration.key.path in
     let flips = is_believed_unused path <> (use <> Used) in
     Path_table.remove unsettled path;
     Path_table.replace decided path (declaration, use);
     if flips then List.iter enqueue (lookups.list_used declaration.key)
   in
-  let search (start : Resolve.Names.declaration) =
+  let search (start : Names.declaration) =
     let low_link = Path_table.create 16 in
     let index_on_stack = Path_table.create 16 in
     let named_by_another = Path_table.create 16 in
     let stack = ref [] in
-    let rec visit (declaration : Resolve.Names.declaration) =
+    let rec visit (declaration : Names.declaration) =
       let path = declaration.key.path in
       let index = Path_table.length low_link in
       Path_table.replace low_link path index;
@@ -697,7 +695,7 @@ let classify_uses (lookups : Lookups.t) (stale : Resolve.Names.declaration list)
         Path_table.replace low_link path (min (Path_table.find low_link path) other)
       in
       Seq.iter
-        (fun (user : Resolve.Names.declaration) ->
+        (fun (user : Names.declaration) ->
           let user_path = user.key.path in
           if not (Path.equal user_path path && user.key.ordinal = 0) then begin
             Path_table.replace named_by_another path ();
@@ -721,7 +719,7 @@ let classify_uses (lookups : Lookups.t) (stale : Resolve.Names.declaration list)
       if Path_table.find low_link path = index then
         let rec emit () =
           match !stack with
-          | (member : Resolve.Names.declaration) :: rest ->
+          | (member : Names.declaration) :: rest ->
               stack := rest;
               Path_table.remove index_on_stack member.key.path;
               decide member (Unused { is_named = Path_table.mem named_by_another member.key.path });
@@ -737,14 +735,14 @@ let classify_uses (lookups : Lookups.t) (stale : Resolve.Names.declaration list)
   let rec settle () =
     match Queue.take_opt queued with
     | None -> ()
-    | Some (declaration : Resolve.Names.declaration) ->
+    | Some (declaration : Names.declaration) ->
         if Path_table.mem unsettled declaration.key.path then
           if must_be_used lookups declaration then search declaration else decide declaration Used;
         settle ()
   in
   settle ();
   List.sort
-    (fun ((left : Resolve.Names.declaration), _) ((right : Resolve.Names.declaration), _) ->
+    (fun ((left : Names.declaration), _) ((right : Names.declaration), _) ->
       Path.compare left.key.path right.key.path)
     (Path_table.fold
        (fun path (declaration, use) classified ->
@@ -753,7 +751,7 @@ let classify_uses (lookups : Lookups.t) (stale : Resolve.Names.declaration list)
          else classified)
        decided [])
 
-let check_unexported (lookups : Lookups.t) use (declaration : Resolve.Names.declaration) =
+let check_unexported (lookups : Lookups.t) use (declaration : Names.declaration) =
   if must_be_used lookups declaration then
     match use with
     | Unused { is_named } -> [ report_unused lookups declaration ~is_named ]
@@ -761,12 +759,12 @@ let check_unexported (lookups : Lookups.t) use (declaration : Resolve.Names.decl
   else []
 
 type check =
-  | Sealed of Resolve.Names.key
-  | Impl of Resolve.Names.key
-  | Type of Resolve.Names.key
-  | Instantiation of Resolve.Names.key
-  | Test of Resolve.Names.key
-  | Unexported of Resolve.Names.key * use
+  | Sealed of Names.key
+  | Impl of Names.key
+  | Type of Names.key
+  | Instantiation of Names.key
+  | Test of Names.key
+  | Unexported of Names.key * use
 
 let check_definition (lookups : Lookups.t) key check_declaration =
   let names = lookups.names in

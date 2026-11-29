@@ -52,5 +52,5 @@ val make_obligation :
 val add_obligation : t -> Obligation.t -> unit
 val note_withheld : t -> Logic.symbol -> Path.t -> unit
 val list_obligations : t -> Obligation.t list
-val add_hole : t -> Resolve.Names.key * Obligation.location -> unit
-val list_holes : t -> (Resolve.Names.key * Obligation.location) list
+val add_hole : t -> Names.key * Obligation.location -> unit
+val list_holes : t -> (Names.key * Obligation.location) list

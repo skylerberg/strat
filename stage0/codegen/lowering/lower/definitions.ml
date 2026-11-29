@@ -70,8 +70,8 @@ let read_signature context (path : Path.t) =
   | Some signature -> signature
   | None -> raise_bug "no signature for %s" (Path.show path)
 
-let make_function_code context ~enclosing_impl (key : Resolve.Names.key)
-    ~(interface : Types.signature) ~substitution =
+let make_function_code context ~enclosing_impl (key : Names.key) ~(interface : Types.signature)
+    ~substitution =
   {
     definition = key.path;
     written = Some (read_written context key);
@@ -82,8 +82,8 @@ let make_function_code context ~enclosing_impl (key : Resolve.Names.key)
     assumed = [];
   }
 
-let make_declared_code context ~impl ~(declaration : Resolve.Names.key) ~trait_substitution
-    (path : Path.t) (instantiation : Ground.instantiation) =
+let make_declared_code context ~impl ~(declaration : Names.key) ~trait_substitution (path : Path.t)
+    (instantiation : Ground.instantiation) =
   let substitution =
     Monomorphic.make_signature_substitution (read_signature context path) instantiation
   in

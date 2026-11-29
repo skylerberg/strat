@@ -1,25 +1,25 @@
 type shown_definition = {
-  declaration : Resolve.Names.declaration;
+  declaration : Names.declaration;
   impl : Path.t option;
   file : string;
   line : int;
   text : string;
 }
 
-let list_top_level (names : Resolve.Names.lookups) declarations =
+let list_top_level (names : Names.lookups) declarations =
   List.filter
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       declaration.key.ordinal = 0
       && (not (Source.Node_order.is_synthetic (names.read_order declaration.key)))
       && names.find_container declaration.key = None)
     declarations
 
-let list_type_parts (names : Resolve.Names.lookups) declarations (type_ : Path.t) =
-  let is_member (declaration : Resolve.Names.declaration) =
+let list_type_parts (names : Names.lookups) declarations (type_ : Path.t) =
+  let is_member (declaration : Names.declaration) =
     match declaration.key.path with
     | Method { owner; _ } | Member_constant { owner; _ } -> Path.equal owner type_
     | _ -> false
-  and is_impl (declaration : Resolve.Names.declaration) =
+  and is_impl (declaration : Names.declaration) =
     match declaration.key.path with
     | Impl { for_type; _ } ->
         Path.equal for_type type_
@@ -30,12 +30,11 @@ let list_type_parts (names : Resolve.Names.lookups) declarations (type_ : Path.t
   @ Path_argument.list_array_methods_of_list names declarations type_
   @ List.filter is_impl declarations
 
-let list_target_declarations (names : Resolve.Names.lookups) packages :
-    Path_argument.target -> Resolve.Names.declaration list = function
+let list_target_declarations (names : Names.lookups) packages :
+    Path_argument.target -> Names.declaration list = function
   | Package package ->
       List.filter
-        (fun (declaration : Resolve.Names.declaration) ->
-          Resolve.Names.is_public declaration.visibility)
+        (fun (declaration : Names.declaration) -> Names.is_public declaration.visibility)
         (list_top_level names (names.list_package_declarations package))
   | Module module_ ->
       List.filter
@@ -43,7 +42,7 @@ let list_target_declarations (names : Resolve.Names.lookups) packages :
         (list_top_level names (names.list_declarations module_))
   | Definition path -> (
       let declared = Option.to_list (Option.map names.read_declaration (names.find_key path)) in
-      match Resolve.Names.find_kind names path with
+      match Names.find_kind names path with
       | Some Type ->
           declared
           @ list_type_parts names (Path_argument.list_shown_declarations names packages) path
@@ -51,14 +50,14 @@ let list_target_declarations (names : Resolve.Names.lookups) packages :
   | Trait_member { member; _ } ->
       Option.to_list (Option.map names.read_declaration (names.find_key member))
 
-let show_definition snapshot database (names : Resolve.Names.lookups) packages ~body ~impl
-    (declaration : Resolve.Names.declaration) =
+let show_definition snapshot database (names : Names.lookups) packages ~body ~impl
+    (declaration : Names.declaration) =
   let source_lookups = Database.make_source_lookups database in
   let key = declaration.key in
   let opaque =
     declaration.visibility = Public_opaque && not (List.mem key.module_.package packages)
   in
-  let ({ file = written; base } : Resolve.Names.place) = source_lookups.read_place key in
+  let ({ file = written; base } : Names.place) = source_lookups.read_place key in
   let source = Command_packages.read_source snapshot database written in
   {
     declaration;
@@ -85,7 +84,7 @@ let find snapshot database names packages ~body text =
                (list_target_declarations names packages target))
            targets)
 
-let describe_impl (names : Resolve.Names.lookups) (definition : shown_definition) =
+let describe_impl (names : Names.lookups) (definition : shown_definition) =
   let member = Path.show_name definition.declaration.key.path in
   match definition.impl with
   | Some (Impl { trait; for_type; _ } as impl_path) ->

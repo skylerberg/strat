@@ -140,7 +140,7 @@ let find_visibility (state : Checking.state) (path : Path.t) =
   | _ -> None
 
 let check_private_in_public state ~visibility paths (span : Source.origin) =
-  if Resolve.Names.is_public visibility then
+  if Names.is_public visibility then
     List.iter
       (fun path ->
         match find_visibility state path with
@@ -196,7 +196,7 @@ let check_real_implementations (state : Checking.state) (resolved : Resolve.reso
                     (No_real_implementation
                        {
                          at = Written capability.id;
-                         written = Resolve.Names.cover_path written.path;
+                         written = Names.cover_path written.path;
                          recipient;
                        })
               | None -> ())
@@ -280,7 +280,7 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
   in
   List.iteri
     (fun index (_, (written : Syntax.path_type), trait) ->
-      let shown = Resolve.Names.cover_path written.path in
+      let shown = Names.cover_path written.path in
       let is_repeated =
         List.exists
           (fun (_, _, earlier) -> Path.equal earlier trait)
@@ -289,9 +289,7 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
       if is_repeated then
         Checking.report state (Repeated_derive { at = Written written.id; written = shown })
       else if
-        not
-          (Resolve.Names.is_derivable trait || Well_known.is Copyable trait
-         || Well_known.is Plain trait)
+        not (Derive.is_derivable trait || Well_known.is Copyable trait || Well_known.is Plain trait)
       then Checking.report state (Not_derivable { at = Written written.id; written = shown })
       else if Well_known.is Copyable trait || Well_known.is Plain trait then
         begin if not interface.opaque then
@@ -415,7 +413,7 @@ let name_signature_declaring_traits lookups (signature : Types.signature) =
 
 let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_body
     (written : Types.signature) ~(trait_path : Path.t) (trait : Types.trait_interface) =
-  let name = Resolve.Names.extract_signature_name signature in
+  let name = Names.extract_signature_name signature in
   match
     List.find_opt
       (fun (restated : Types.restated_method) -> restated.restated_name = name.text)
@@ -490,7 +488,7 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
                { at = Written name.id; name = name.text; declared_by; signature = expected })
 
 let check_defaults_without_body (state : Checking.state) (signature : Syntax.signature) =
-  let name = Resolve.Names.extract_signature_name signature in
+  let name = Names.extract_signature_name signature in
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
@@ -537,7 +535,7 @@ let check (state : Checking.state) =
   let elaboration = state.elaboration in
   let definition = state.definition in
   let visibility = (elaboration.names.read_declaration state.key).visibility in
-  let is_broken part = Resolve.Names.is_broken elaboration.names state.key part in
+  let is_broken part = Names.is_broken elaboration.names state.key part in
   check_bounds state;
   let resolved = elaboration.read_resolved Interface state.key in
   if not (is_broken Header) then
@@ -545,7 +543,7 @@ let check (state : Checking.state) =
     | ( Some container,
         (Function { signature; _ } | Method_declaration signature),
         Function_interface written ) -> (
-        let name = Resolve.Names.extract_signature_name signature in
+        let name = Names.extract_signature_name signature in
         match (elaboration.names.read_definition container, lookups.read_interface container) with
         | { kind = Trait _; _ }, Trait_interface trait ->
             let has_body = match definition.kind with Function _ -> true | _ -> false in
@@ -580,7 +578,7 @@ let check (state : Checking.state) =
         let arity_matches =
           match for_type with
           | Types.Named { path; _ } -> (
-              match Resolve.Names.find_generics elaboration.names path with
+              match Names.find_generics elaboration.names path with
               | Some expected -> List.length expected = List.length generics
               | None -> true)
           | _ -> true

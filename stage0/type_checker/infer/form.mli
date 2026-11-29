@@ -5,12 +5,12 @@ val build :
   tables:Tables.t ->
   context:Interface.Elaborator.t ->
   package:Path.package ->
-  key:Resolve.Names.key ->
+  key:Names.key ->
   definition:Syntax.definition ->
   elaborated:Interface.Environment.elaborated_interface ->
   law_parameters:(string * Types.ty) list ->
   checks_body:bool ->
-  has_syntax_error:(Resolve.Parts.part -> bool) ->
+  has_syntax_error:(Names.Parts.part -> bool) ->
   Core.t
 
 val list_capability_impls :

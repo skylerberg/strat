@@ -14,7 +14,7 @@ type t = {
   withheld : Path.t Tables.Symbol_table.t;
   mutable fresh : int;
   fresh_order : int Tables.Symbol_table.t;
-  mutable holes : (Resolve.Names.key * Obligation.location) list;
+  mutable holes : (Names.key * Obligation.location) list;
   private_state : Private_state.t;
 }
 

@@ -8,7 +8,7 @@ module Impls = Impls
 module Grants = Grants
 module Check = Check
 
-type form_origin = Written of Resolve.Names.key | Inherited of Resolve.Names.key
+type form_origin = Written of Names.key | Inherited of Names.key
 
 let find_form_origin (lookups : Lookups.t) (path : Path.t) =
   match (lookups.find_key path, path) with

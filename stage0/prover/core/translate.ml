@@ -96,7 +96,7 @@ let read_parameter (parameter : Mir.parameter) (at : State.frame) =
   | None ->
       Facts.raise_bug "the parameter `%s` of `%s` has no value"
         (Facts.read_parameter_name parameter)
-        (Resolve.Names.show_key at.source.key)
+        (Names.show_key at.source.key)
 
 let list_parameter_values (parameters : Mir.parameter list) (at : State.frame) =
   List.map (fun parameter -> read_parameter parameter at) parameters
@@ -371,7 +371,7 @@ let resolve_clause_sets (environment : State.environment) (query : Query.t) (sou
               trait_clauses = Option.map fst inherited;
               restated_clauses = List.map fst added;
             } )
-    | None -> Facts.raise_bug "`%s` has no contract" (Resolve.Names.show_key source.key)
+    | None -> Facts.raise_bug "`%s` has no contract" (Names.show_key source.key)
   in
   (own, inherited, added, clause_sets)
 
@@ -431,7 +431,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
   let contract =
     match Mir.read_contract lookups.mir path with
     | Some { form; _ } -> form
-    | None -> Facts.raise_bug "`%s` has no MIR of its contract" (Resolve.Names.show_key source.key)
+    | None -> Facts.raise_bug "`%s` has no MIR of its contract" (Names.show_key source.key)
   in
   let parameters = contract.parameters in
   let run =
@@ -485,7 +485,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
   let mir =
     match Mir.read_code lookups.mir path with
     | Some { form; _ } -> form
-    | None -> Facts.raise_bug "`%s` has a body and no MIR" (Resolve.Names.show_key source.key)
+    | None -> Facts.raise_bug "`%s` has a body and no MIR" (Names.show_key source.key)
   in
   let counts_provider_potential = is_capability_implementation lookups path in
   let cases =
@@ -712,9 +712,7 @@ let prove_law (start : State.frame) ~substitution ~trait ~for_type ~proofs ~at
           let proof =
             match Mir.find_code (lookups.mir.read_body_part proof_source.key) with
             | Some proof -> proof
-            | None ->
-                Facts.raise_bug "the proof `%s` has no MIR"
-                  (Resolve.Names.show_key proof_source.key)
+            | None -> Facts.raise_bug "the proof `%s` has no MIR" (Names.show_key proof_source.key)
           in
           let parameters =
             List.map
@@ -723,7 +721,7 @@ let prove_law (start : State.frame) ~substitution ~trait ~for_type ~proofs ~at
                 | { kind = Source { local; _ }; type_; _ } -> (local, type_)
                 | { kind = Temporary | Lent _; _ } ->
                     Facts.raise_bug "a parameter of the proof `%s` is a temporary"
-                      (Resolve.Names.show_key proof_source.key))
+                      (Names.show_key proof_source.key))
               proof.body.parameters
           in
           let locals, types =

@@ -633,7 +633,7 @@ let run_definition_check stage make_check =
 let replace_classified (database : Tracker.t) stage classified =
   let placed_by_unit =
     List.map
-      (fun ((key : Resolve.Names.key), unit, reported) ->
+      (fun ((key : Names.key), unit, reported) ->
         let package = key.module_.package in
         (package, unit, Option.map (check_package_unit database stage ~unit) reported))
       classified
@@ -655,7 +655,7 @@ let classify_together (database : Tracker.t) classify (rows : Store.definition l
 let classify_uses database rows =
   replace_classified database Check_unexported
     (List.map
-       (fun ((declaration : Resolve.Names.declaration), (use : Package_checks.use)) ->
+       (fun ((declaration : Names.declaration), (use : Package_checks.use)) ->
          ( declaration.key,
            Ids.of_path declaration.key.path,
            match use with
@@ -666,7 +666,7 @@ let classify_uses database rows =
 let find_growing_cycles database rows =
   replace_classified database Check_instantiation
     (List.map
-       (fun ((key : Resolve.Names.key), grows_on_a_cycle) ->
+       (fun ((key : Names.key), grows_on_a_cycle) ->
          ( key,
            Ids.of_key key,
            if grows_on_a_cycle then Some (Package_checks.Instantiation key) else None ))
@@ -765,7 +765,7 @@ let run_prove (database : Tracker.t) (row : Store.definition) =
               match proof with
               | Obligations outcome ->
                   List.map
-                    (fun ((home : Resolve.Names.key), location) : Store.hole ->
+                    (fun ((home : Names.key), location) : Store.hole ->
                       { home = Ids.of_key home; location = Marshal.to_string location [] })
                     outcome.holes
               | Unsupported _ | Not_proven_here -> [] ))
@@ -1314,7 +1314,7 @@ let run_synthesize (database : Tracker.t) (impl : Store.definition) =
         match Option.bind trait names.find_key with
         | Some trait_key when (names.read_declaration trait_key).kind = Trait ->
             List.filter_map
-              (fun (member : Resolve.Names.key) ->
+              (fun (member : Names.key) ->
                 match member.path with
                 | Method { name; _ } ->
                     let method_ = Path.Method { owner = key.path; name } in
@@ -1595,7 +1595,7 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
       let recipe = find_recipe stage in
       let constants, others =
         List.partition
-          (fun row -> Resolve.Names.is_constant (decode_kind row))
+          (fun row -> Names.is_constant (decode_kind row))
           (List.map (read_first_definition database recipe) stale)
       in
       List.iter

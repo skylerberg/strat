@@ -1,4 +1,4 @@
-type source = { key : Resolve.Names.key; definition : Path.t }
+type source = { key : Names.key; definition : Path.t }
 
 type clauses = {
   callee : source;
@@ -49,7 +49,7 @@ type environment = {
   lookups : Lookups.t;
   current : Path.t;
   node : Path.t;
-  home : Resolve.Names.key;
+  home : Names.key;
   condition : Types.condition;
   bounds : Interface.Impls.bounds;
   disjoint : (Core.id list * Core.id list) list;

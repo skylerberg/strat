@@ -382,7 +382,7 @@ and check_arity context (path : Syntax.path_type) expected : (unit, Catalog.repo
              (Arity
                 {
                   at = Written path.id;
-                  written = Resolve.Names.cover_path path.path;
+                  written = Names.cover_path path.path;
                   expected = List.length expected;
                   given = argument_count;
                 }))
@@ -400,22 +400,22 @@ and check_arity context (path : Syntax.path_type) expected : (unit, Catalog.repo
                        (Argument_kind
                           {
                             at = Written path.id;
-                            written = Resolve.Names.cover_path path.path;
+                            written = Names.cover_path path.path;
                             parameter = name;
                             mismatch;
                           });
                    ]
                  in
                  match (kind, is_value) with
-                 | Resolve.Names.Value_kind, false -> report_argument_kind Value_for_type
-                 | Resolve.Names.Type_kind, true -> report_argument_kind Type_for_value
+                 | Names.Value_kind, false -> report_argument_kind Value_for_type
+                 | Names.Type_kind, true -> report_argument_kind Type_for_value
                  | _ -> [])
                written expected)
         in
         match errors with [] -> Ok () | error :: _ -> Error error)
 
 and elaborate_path_type context (path : Syntax.path_type) : Types.ty =
-  let written = Resolve.Names.cover_path path.path in
+  let written = Names.cover_path path.path in
   match find_target context path.path.last with
   | Some (Type_parameter _) when path.arguments <> [] ->
       report_error_type context (Arguments_to_parameter { at = Written path.id; written })
@@ -435,8 +435,7 @@ and elaborate_path_type context (path : Syntax.path_type) : Types.ty =
                 (record_diagnostic context.diagnostics
                    (Constraint_in_type_arguments { at = Written path.id }))
             else
-              check_arity context path
-                (Resolve.Names.find_generics context.lookups.names definition_path)
+              check_arity context path (Names.find_generics context.lookups.names definition_path)
           in
           match arity with
           | Error report -> Types.Error report
@@ -453,7 +452,7 @@ and elaborate_path_type context (path : Syntax.path_type) : Types.ty =
 
 and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_type) :
     (Types.trait_reference, Catalog.reported) Stdlib.result =
-  let written = Resolve.Names.cover_path path.path in
+  let written = Names.cover_path path.path in
   let build_trait_reference trait : (Types.trait_reference, Catalog.reported) Stdlib.result =
     let associated =
       List.sort compare
@@ -464,7 +463,7 @@ and elaborate_trait_reference ?(capability = false) context (path : Syntax.path_
            path.arguments)
     in
     let trait_arguments = elaborate_arguments context path in
-    match check_arity context path (Resolve.Names.find_generics context.lookups.names trait) with
+    match check_arity context path (Names.find_generics context.lookups.names trait) with
     | Error report -> Error report
     | Ok () ->
         let reference : Types.trait_reference = { trait; trait_arguments; associated } in
@@ -525,7 +524,7 @@ and elaborate_trait_bounds context paths =
     List.find_map (function Error report -> Some report | Ok _ -> None) references )
 
 and elaborate_capability_path context (path : Syntax.path_type) : Types.capability list =
-  let written = Resolve.Names.cover_path path.path in
+  let written = Names.cover_path path.path in
   match find_target context path.path.last with
   | Some (Type_parameter _) ->
       report_error_capability context
@@ -687,7 +686,7 @@ and elaborate_costs context clauses : (Types.cost list, Catalog.reported) Stdlib
   let report_error diagnostic = Error (record_diagnostic context.diagnostics diagnostic) in
   let elaborate_counted (path : Syntax.path_type) (method_ : Syntax.name option) :
       (Types.resource, Catalog.reported) Stdlib.result =
-    let written = Resolve.Names.cover_path path.path in
+    let written = Names.cover_path path.path in
     match find_target context path.path.last with
     | Some (Definition (Capability, capability)) -> (
         match method_ with
@@ -1035,13 +1034,13 @@ let elaborate_type_head context owner (head : Syntax.type_head) =
   match find_target context head.path.last with
   | Some (Definition (Type, type_path)) ->
       let type_ =
-        match Resolve.Names.find_generics context.lookups.names type_path with
+        match Names.find_generics context.lookups.names type_path with
         | Some expected when List.length expected <> List.length generics ->
             report_error_type context
               (Head_arity
                  {
                    at = Written head.id;
-                   written = Resolve.Names.cover_path head.path;
+                   written = Names.cover_path head.path;
                    expected = List.length expected;
                    given = List.length generics;
                  })
@@ -1064,8 +1063,8 @@ let elaborate_type_head context owner (head : Syntax.type_head) =
           (Head_not_a_type
              {
                at = Written head.id;
-               written = Resolve.Names.cover_path head.path;
-               kind = Resolve.Names.convert_named kind;
+               written = Names.cover_path head.path;
+               kind = Names.convert_named kind;
              }) )
   | Some (Unknown report) -> (generics, Types.Error report)
   | _ -> raise_bug "the type head `%s` is not resolved" (show_path head.path)
@@ -1285,14 +1284,13 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
             context ))
   | _ -> (Ok Capability_parts, context)
 
-let has_broken_elaborated_member (lookups : Lookups.elaboration) (key : Resolve.Names.key)
+let has_broken_elaborated_member (lookups : Lookups.elaboration) (key : Names.key)
     (definition : Syntax.definition) =
   let has_broken_member is_elaborated members =
     List.exists Fun.id
       (List.mapi
          (fun index (member : _ Syntax.node) ->
-           is_elaborated member.kind
-           && Resolve.Names.is_broken lookups.names key (Member_header index))
+           is_elaborated member.kind && Names.is_broken lookups.names key (Member_header index))
          members)
   in
   match definition.kind with
@@ -1312,12 +1310,10 @@ let has_broken_elaborated_member (lookups : Lookups.elaboration) (key : Resolve.
   | Theorem _ | Law_proof _ | Definition_error _ ->
       false
 
-let elaborate_header (lookups : Lookups.elaboration) (key : Resolve.Names.key) =
+let elaborate_header (lookups : Lookups.elaboration) (key : Names.key) =
   let resolved = lookups.read_resolved Interface key in
   let definition = lookups.names.read_definition key in
-  if
-    Resolve.Names.is_broken lookups.names key Header
-    || has_broken_elaborated_member lookups key definition
+  if Names.is_broken lookups.names key Header || has_broken_elaborated_member lookups key definition
   then Error []
   else
     match
@@ -1343,20 +1339,20 @@ let make_elaborated_interface context interface : Environment.elaborated_interfa
 
 let list_methods (lookups : Lookups.elaboration) key =
   List.filter_map
-    (fun (member : Resolve.Names.key) ->
+    (fun (member : Names.key) ->
       match (member.path, lookups.names.read_definition member) with
       | Method { name; _ }, { kind = Function { signature; _ }; _ } ->
           Some
             {
               Types.method_name = name;
-              method_receiver = Resolve.Names.classify_receiver signature.parameters;
+              method_receiver = Names.classify_receiver signature.parameters;
               provided = true;
             }
       | Method { name; _ }, { kind = Method_declaration signature; _ } ->
           Some
             {
               Types.method_name = name;
-              method_receiver = Resolve.Names.classify_receiver signature.parameters;
+              method_receiver = Names.classify_receiver signature.parameters;
               provided = false;
             }
       | _ -> None)
@@ -1383,7 +1379,7 @@ let split_restated_methods (lookups : Lookups.elaboration) (requires : Types.tra
       | None -> Either.Left method_)
     members
 
-let list_supertraits (lookups : Lookups.elaboration) (key : Resolve.Names.key) trait_generics =
+let list_supertraits (lookups : Lookups.elaboration) (key : Names.key) trait_generics =
   match
     Properties.list_bound_closure_over
       ~find_requirements:(fun trait ->
@@ -1401,7 +1397,7 @@ let list_supertraits (lookups : Lookups.elaboration) (key : Resolve.Names.key) t
   | _ :: supertraits -> supertraits
   | [] -> []
 
-let make_container_interface lookups (key : Resolve.Names.key) (header : Environment.header) :
+let make_container_interface lookups (key : Names.key) (header : Environment.header) :
     Environment.elaborated_interface =
   let methods = list_methods lookups key in
   let interface =
@@ -1469,19 +1465,19 @@ let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition 
               ~owner:path ~head:[] ~self_type:header.container_scope.self_type signature))
   | _ -> make_elaborated_interface context (Error_interface Catalog.reported_elsewhere)
 
-let elaborate_definition (lookups : Lookups.elaboration) (key : Resolve.Names.key) =
+let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
   let resolved = lookups.read_resolved Interface key in
   let definition = lookups.names.read_definition key in
   let path = key.path in
   Compiler_bug.run_while_doing ~stage:"Interface"
-    (fun () -> Resolve.Names.show_key key)
+    (fun () -> Names.show_key key)
     (fun () ->
       let context = create_declared lookups resolved empty_scope in
       let make_error_interface () =
         make_elaborated_interface context (Error_interface Catalog.reported_elsewhere)
       in
       match
-        ( Resolve.Names.find_syntax_error lookups.names key Header,
+        ( Names.find_syntax_error lookups.names key Header,
           Option.map lookups.find_header (lookups.names.find_container key) )
       with
       | Some report, _ -> make_elaborated_interface context (Error_interface report)
@@ -1492,7 +1488,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Resolve.Names.ke
           | Trait _ | Capability _ | Impl _ -> (
               match lookups.find_header key with
               | Some header -> make_container_interface lookups key header
-              | None -> raise_bug "`%s` has no header" (Resolve.Names.show_key key))
+              | None -> raise_bug "`%s` has no header" (Names.show_key key))
           | Method_declaration _ | Definition_error _ -> make_error_interface ()
           | Function { signature; _ } ->
               let head, self_type =

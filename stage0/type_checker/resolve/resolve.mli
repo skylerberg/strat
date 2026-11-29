@@ -1,22 +1,11 @@
-module Names : module type of struct
-  include Names
-end
-with module Scope := Names.Scope
-
 module Namespace = Namespace
-
-module Parts : sig
-  type part = Parts.part = Header | Body | Member_header of int | Member_body of int
-
-  val list_broken_parts :
-    spans:Source.Definition_span.t array ->
-    syntax_errors:Source.Definition_span.t list ->
-    Syntax.definition ->
-    part list
-end
 
 module Prelude : sig
   val find_type : string -> Path.module_ option
+end
+
+module Scope : sig
+  val resolve_used_module : Names.lookups -> from:Path.module_ -> Syntax.path -> Path.module_
 end
 
 type specification_function = Walk.specification_function =

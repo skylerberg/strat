@@ -14,7 +14,7 @@ type proof =
     }
   | Not_proven_here
 
-let translate_impl (lookups : Lookups.t) (key : Resolve.Names.key) source =
+let translate_impl (lookups : Lookups.t) (key : Names.key) source =
   let interface = Interface.Definition.read_impl_interface lookups.interface key.path in
   match Contracts.list_impl_holes lookups key with
   | _ :: _ as holes ->
@@ -69,7 +69,7 @@ let list_integer_instances (lookups : Lookups.t) (path : Path.t) =
     (self @ generics)
   |> List.filter (fun (shown, _) -> shown <> [])
 
-let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
+let prove (lookups : Lookups.t) (key : Names.key) =
   let interface = lookups.interface.read_interface key
   and source = Contracts.read_source_at_key lookups key in
   try
@@ -331,7 +331,7 @@ let list_states posed ~answers ~refutations =
                       withheld = obligation.withheld;
                       cited =
                         Option.map
-                          (fun ((key : Resolve.Names.key), origin) : Catalog.Prover.quoted ->
+                          (fun ((key : Names.key), origin) : Catalog.Prover.quoted ->
                             { key; origin })
                           obligation.cited;
                     })

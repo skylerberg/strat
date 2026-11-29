@@ -413,7 +413,7 @@ and is_structural ?(seen = []) state (type_ : Types.ty) =
     | _ -> false
 
 and check_qualified_constant state id at constant type_ =
-  let constant_lookup : Path.t Resolve.Names.lookup =
+  let constant_lookup : Path.t Names.lookup =
     match constant with
     | Module_constant written_path -> (
         match State.find_target state written_path.last with

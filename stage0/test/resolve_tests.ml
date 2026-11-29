@@ -34,7 +34,7 @@ let locate_name packages name text occurrence =
   let offset = Support.locate_occurrence ~sub:text ~occurrence source in
   let located =
     List.find_map
-      (fun (declaration : Resolve.Names.declaration) ->
+      (fun (declaration : Names.declaration) ->
         let key = declaration.key in
         match
           ( (Support.make_names packages).read_definition key,
@@ -331,7 +331,7 @@ let find_bracket text written occurrence =
   let offset = Support.locate_occurrence ~sub:written ~occurrence text in
   let declarations = Support.list_declarations packages (Support.parse_module "app.main") in
   List.find_map
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       let key = declaration.key in
       match
         ( (Support.make_names packages).read_definition key,
@@ -771,7 +771,7 @@ let () =
           Harness.fail "declared [%s]"
             (String.concat "; "
                (List.map
-                  (fun (declaration : Resolve.Names.declaration) -> Path.show declaration.key.path)
+                  (fun (declaration : Names.declaration) -> Path.show declaration.key.path)
                   declarations)));
       match list_codes (check packages (parse_file "app.main")) with
       | [ "resolve.intrinsic_import" ] -> ()
@@ -798,7 +798,7 @@ let () =
       match
         List.sort compare
           (List.filter_map
-             (fun (declaration : Resolve.Names.declaration) ->
+             (fun (declaration : Names.declaration) ->
                match declaration.key.path with
                | Impl _ -> Some (Path.show declaration.key.path, declaration.key.ordinal)
                | _ -> None)

@@ -10,13 +10,12 @@ type hole = {
   blocks : string list;
 }
 
-let list_holes snapshot database (names : Resolve.Names.lookups)
-    (declaration : Resolve.Names.declaration) =
+let list_holes snapshot database (names : Names.lookups) (declaration : Names.declaration) =
   let source_lookups = Database.make_source_lookups database in
   let key = declaration.key in
   match Database.read_resolved database key with
   | Some resolved ->
-      let ({ file; base } : Resolve.Names.place) = source_lookups.read_place key in
+      let ({ file; base } : Names.place) = source_lookups.read_place key in
       let source = Command_packages.read_source snapshot database file in
       List.map
         (fun (hole : Inspect.hole) ->
@@ -41,7 +40,7 @@ let gather snapshot packages database paths =
   List.concat_map
     (fun file ->
       List.concat_map
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           if declaration.key.ordinal = 0 then list_holes snapshot database names declaration else [])
         (names.list_declarations_in file))
     (Command_packages.select_files snapshot packages paths)

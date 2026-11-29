@@ -1,4 +1,4 @@
-let make_source (key : Resolve.Names.key) = { State.key; definition = key.path }
+let make_source (key : Names.key) = { State.key; definition = key.path }
 
 let read_source_at_key (lookups : Lookups.t) key =
   ignore (lookups.mir.read_body_part key);
@@ -35,7 +35,7 @@ let find_clauses (lookups : Lookups.t) path callee =
        (fun ({ form; _ } : Mir.contract Mir.sourced) -> form)
        (Mir.read_contract lookups.mir path))
 
-let list_todo_origins (lookups : Lookups.t) (key : Resolve.Names.key) =
+let list_todo_origins (lookups : Lookups.t) (key : Names.key) =
   match Mir.find_code (lookups.mir.read_body_part key) with
   | Some code ->
       let origins = ref [] in
@@ -54,7 +54,7 @@ let list_law_proofs (lookups : Lookups.t) package (trait : Types.trait_reference
        { interface = lookups.interface; mir = lookups.mir }
        package trait for_type)
 
-let list_impl_holes (lookups : Lookups.t) (key : Resolve.Names.key) =
+let list_impl_holes (lookups : Lookups.t) (key : Names.key) =
   List.concat_map
     (fun contained ->
       List.map

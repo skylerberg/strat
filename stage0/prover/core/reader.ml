@@ -123,8 +123,8 @@ let read_root (frame : State.frame) run (root : Mir.root) =
           match frame.self with
           | Some self -> self
           | None ->
-              Facts.raise_bug "`%s` reads `self` outside a method"
-                (Resolve.Names.show_key frame.source.key))
+              Facts.raise_bug "`%s` reads `self` outside a method" (Names.show_key frame.source.key)
+          )
       | key -> (
           match Locals.find_opt key frame.locals with
           | Some term ->
@@ -132,7 +132,7 @@ let read_root (frame : State.frame) run (root : Mir.root) =
               term
           | None ->
               Facts.raise_bug "`%s` reads %s before the prover binds it"
-                (Resolve.Names.show_key frame.source.key)
+                (Names.show_key frame.source.key)
                 (describe_local run.infos.(local).kind)))
 
 let rec read_resolved (frame : State.frame) run (place : Mir.place) =
@@ -605,7 +605,7 @@ let rec read_rvalue (frame : State.frame) run (value : Mir.rvalue) ~(site : Invo
       | Some result -> (frame, result)
       | None ->
           Facts.raise_bug "`%s` reads `result` outside an `ensures`"
-            (Resolve.Names.show_key frame.source.key))
+            (Names.show_key frame.source.key))
   | Specification (Entry local) -> (
       match Locals.make_key run.infos local with
       | Core_local Self -> (
@@ -613,20 +613,20 @@ let rec read_rvalue (frame : State.frame) run (value : Mir.rvalue) ~(site : Invo
           | Some self -> (frame, self)
           | None ->
               Facts.raise_bug "`%s` reads `old(self)` outside a method"
-                (Resolve.Names.show_key frame.source.key))
+                (Names.show_key frame.source.key))
       | key -> (
           match Locals.find_opt key frame.old_locals with
           | Some term -> (frame, term)
           | None ->
               Facts.raise_bug "`%s` reads the entry value of %s, which the prover did not bind"
-                (Resolve.Names.show_key frame.source.key)
+                (Names.show_key frame.source.key)
                 (describe_local run.infos.(local).kind)))
   | Specification Visited -> (
       match frame.visited with
       | Some visited -> (frame, visited)
       | None ->
           Facts.raise_bug "`%s` reads `visited` outside a loop's clause"
-            (Resolve.Names.show_key frame.source.key))
+            (Names.show_key frame.source.key))
   | Specification Final_result -> (frame, Lending.read_final_result frame)
   | Specification (Identical (first, second)) ->
       let first_value = translate_operand first and second_value = translate_operand second in

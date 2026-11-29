@@ -218,9 +218,7 @@ let find_invariants (environment : State.environment) (ty : Types.ty) =
   | _ -> None
 
 let find_module (environment : State.environment) path =
-  Option.map
-    (fun (key : Resolve.Names.key) -> key.module_)
-    (environment.lookups.interface.find_key path)
+  Option.map (fun (key : Names.key) -> key.module_) (environment.lookups.interface.find_key path)
 
 let is_private_to_another_module (environment : State.environment) ~current path =
   match environment.lookups.interface.find_key path with

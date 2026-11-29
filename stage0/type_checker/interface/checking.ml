@@ -1,7 +1,7 @@
 type state = {
   lookups : Lookups.t;
   elaboration : Lookups.elaboration;
-  key : Resolve.Names.key;
+  key : Names.key;
   definition : Syntax.definition;
   elaborated : Environment.elaborated_interface;
   diagnostics : Catalog.diagnostic list ref;

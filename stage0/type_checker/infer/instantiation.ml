@@ -116,7 +116,7 @@ and check_named_type state (value : Syntax.expression) path type_arguments =
       match check_written_arguments state items with
       | Error error -> error
       | Ok arguments -> (
-          match Resolve.Names.find_generics state.lookups.names path with
+          match Names.find_generics state.lookups.names path with
           | Some expected when List.length expected <> List.length arguments ->
               State.make_error_type state
                 (Type_arity

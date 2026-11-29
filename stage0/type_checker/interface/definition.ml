@@ -8,12 +8,12 @@ let make_builtin_shape (builtin : Language.Builtin_type.t) : Types.type_interfac
   in
   let type_generics =
     List.map
-      (fun (name, (kind : Resolve.Names.generic_kind)) : Types.generic ->
+      (fun (name, (kind : Names.generic_kind)) : Types.generic ->
         {
           generic = { owner = Well_known.make_builtin_type_path builtin; name };
           kind = (match kind with Type_kind -> Type_generic bounds | Value_kind -> Value_generic);
         })
-      (Resolve.Names.list_builtin_generics builtin)
+      (Names.list_builtin_generics builtin)
   in
   {
     type_generics;
@@ -156,10 +156,9 @@ let read_constant_type lookups path =
   | Some ty -> ty
   | None -> Compiler_bug.raise_bug ~stage:"Interface" "%s is not a constant" (Path.show path)
 
-let find_shadowed_constant (lookups : Lookups.t) ~(names : Resolve.Names.lookups) module_ ~name
-    ~type_ =
+let find_shadowed_constant (lookups : Lookups.t) ~(names : Names.lookups) module_ ~name ~type_ =
   match names.find module_ name with
-  | Some ({ kind = Constant; _ } : Resolve.Names.entry) -> (
+  | Some ({ kind = Constant; _ } : Names.entry) -> (
       let path : Path.t = Top { module_; name } in
       match find_constant_type lookups path with
       | Some constant_type when Types.equal constant_type type_ -> Some path

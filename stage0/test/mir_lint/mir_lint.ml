@@ -432,9 +432,9 @@ let check definition (body : Mir.Graph.body) =
 let check_file database (file : Path.file) =
   let parts = Database.For_testing.make_mir_lookups database in
   List.iter
-    (fun (declaration : Resolve.Names.declaration) ->
+    (fun (declaration : Names.declaration) ->
       let key = declaration.key in
-      let definition = Resolve.Names.show_key key in
+      let definition = Names.show_key key in
       match
         try Mir.find_graph (parts.read_body_part key)
         with Compiler_bug.Bug bug -> Harness.fail "%s: %s" definition bug.message

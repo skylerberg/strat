@@ -35,8 +35,7 @@ let check_resource state (resource : Syntax.resource) =
     | Some (Unknown _) -> ()
     | _ ->
         State.report state
-          (Counted_not_a_capability
-             { at = Written path.id; written = Resolve.Names.cover_path path.path })
+          (Counted_not_a_capability { at = Written path.id; written = Names.cover_path path.path })
   in
   match resource with
   | Metric _ -> ()

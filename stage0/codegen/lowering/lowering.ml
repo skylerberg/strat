@@ -30,7 +30,7 @@ type test_pass = { compiler_fingerprint : string; microseconds : int }
 type lowered_lookups = {
   system : Libc.system;
   read_source : Path.file -> Source.t;
-  source : Resolve.Names.source;
+  source : Names.source;
   interface : Interface.Lookups.t;
   find_type_name_offset : Path.t -> int option;
   find_lowered : Lowered.Item.t -> (lowered, unbuildable) result option;

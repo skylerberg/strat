@@ -1,10 +1,5 @@
 val encode_entry :
-  source:int ->
-  module_:Path.module_ ->
-  file_name:string ->
-  int ->
-  Resolve.Names.entry ->
-  Store.entry
+  source:int -> module_:Path.module_ -> file_name:string -> int -> Names.entry -> Store.entry
 
 type impl_entry = { declared_in : Path.module_; entry : (Path.t * Path.t) * Path.t }
 
@@ -13,9 +8,9 @@ val make_lookups :
   note:(Kind.lookup -> int -> string -> unit) ->
   is_package:(Path.package -> bool) ->
   list_dependency_names:(Path.package -> Path.package list) ->
-  Resolve.Names.lookups
+  Names.lookups
 
-val make_source : Store.t -> note:(Kind.lookup -> int -> string -> unit) -> Resolve.Names.source
+val make_source : Store.t -> note:(Kind.lookup -> int -> string -> unit) -> Names.source
 
 type change = { lookup : Kind.lookup; scope : int; name : string; is_spans_only : bool }
 
@@ -37,20 +32,20 @@ val inherited_method_origin : int
 
 val encode_synthesized :
   origin:int ->
-  kind:Resolve.Names.kind ->
-  Resolve.Names.key ->
+  kind:Names.kind ->
+  Names.key ->
   synthesized_from:int ->
   container:int option ->
   Store.definition
 
-val decode_key : string -> Resolve.Names.key
-val decode_entry : Store.entry -> Resolve.Names.entry
+val decode_key : string -> Names.key
+val decode_entry : Store.entry -> Names.entry
 val decode_import : Store.import -> Resolve.Namespace.import
-val decode_declaration : Store.definition -> Resolve.Names.declaration
-val list_tests : Store.t -> Path.package -> string -> Resolve.Names.key list
+val decode_declaration : Store.definition -> Names.declaration
+val list_tests : Store.t -> Path.package -> string -> Names.key list
 val decode_file : string -> Path.file
-val decode_kind : int -> Resolve.Names.kind
-val rank_kind : Resolve.Names.kind -> int
+val decode_kind : int -> Names.kind
+val rank_kind : Names.kind -> int
 
 val write_module :
   Store.t ->

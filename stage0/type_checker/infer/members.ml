@@ -1,7 +1,7 @@
 let lookup_member (state : State.state) member =
-  Resolve.Names.lookup_member state.lookups.names ~from:state.key.module_ member
+  Names.lookup_member state.lookups.names ~from:state.key.module_ member
 
-let lookup_method state owner name : Path.t Resolve.Names.lookup =
+let lookup_method state owner name : Path.t Names.lookup =
   lookup_member state (Method { owner; name })
 
 let has_visible_method state owner name =

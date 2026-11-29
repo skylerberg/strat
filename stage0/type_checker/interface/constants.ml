@@ -245,7 +245,7 @@ and construct scope type_ variant (arguments : Syntax.argument list) =
       build 0 [] declared
 
 and find_constructor_fields (lookups : Lookups.elaboration) type_ variant =
-  match Resolve.Names.find_definition lookups.names type_ with
+  match Names.find_definition lookups.names type_ with
   | Some (key, { kind = Type_definition { body; _ }; _ }) -> (
       let list_declared (fields : Syntax.field list) =
         List.filter_map
@@ -269,7 +269,7 @@ and find_constructor_fields (lookups : Lookups.elaboration) type_ variant =
 and evaluate_path lookups ~visiting path =
   if List.exists (Path.equal path) visiting then Depends_on_itself
   else
-    match Resolve.Names.find_definition lookups.names path with
+    match Names.find_definition lookups.names path with
     | Some (key, { kind = Constant { value; type_; _ }; _ }) -> (
         let declared = lookups.read_resolved Interface key in
         match
@@ -287,7 +287,7 @@ let evaluate_expression lookups resolved ~integer expression =
 let evaluate_constant lookups path = evaluate_path lookups ~visiting:[] path
 
 let is_uint64 (lookups : Lookups.elaboration) path =
-  match Resolve.Names.find_definition lookups.names path with
+  match Names.find_definition lookups.names path with
   | Some (key, { kind = Constant { type_ = { kind = Path_type written; _ }; _ }; _ }) ->
       (lookups.read_resolved Interface key).names.(written.path.last.id)
       = Some (Definition (Type, Well_known.make_builtin_type_path UInt64))

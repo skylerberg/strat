@@ -44,8 +44,7 @@ let group_by_file edits =
           edits ))
     (List.sort_uniq compare (List.map fst edits))
 
-let find_renamed (names : Resolve.Names.lookups) packages : Path_argument.target -> target option =
-  function
+let find_renamed (names : Names.lookups) packages : Path_argument.target -> target option = function
   | Module module_ when List.mem module_.package packages -> Some (Module module_)
   | Definition path -> (
       let is_declared_here =
@@ -104,14 +103,14 @@ let parse_module_path package text =
       | Some _ | None -> None)
   | { member = Some _; _ } | (exception Outcome.Cannot_run _) -> None
 
-let list_definition_occurrences database (names : Resolve.Names.lookups) (key : Resolve.Names.key) =
+let list_definition_occurrences database (names : Names.lookups) (key : Names.key) =
   if Source.Node_order.is_synthetic (names.read_order key) then []
   else
     let source_lookups = Database.make_source_lookups database in
     let definition = names.read_definition key and spans = source_lookups.read_spans key in
     match Database.read_resolved database key with
     | Some resolved ->
-        let ({ file; base } : Resolve.Names.place) = source_lookups.read_place key in
+        let ({ file; base } : Names.place) = source_lookups.read_place key in
         let tables =
           Option.map
             (fun (checked : Infer.checked) -> checked.tables)
@@ -129,11 +128,11 @@ let list_module_occurrences database snapshot packages (module_ : Path.module_) 
   let project_files = Command_packages.list_files snapshot packages in
   let importing_files = List.filter (fun file -> List.mem file project_files) importing_files in
   let definitions =
-    List.filter (fun (key : Resolve.Names.key) -> List.mem key.module_.package packages) definitions
+    List.filter (fun (key : Names.key) -> List.mem key.module_.package packages) definitions
     @ List.concat_map
         (fun file ->
           List.map
-            (fun (declaration : Resolve.Names.declaration) -> declaration.key)
+            (fun (declaration : Names.declaration) -> declaration.key)
             (names.list_declarations_in file))
         importing_files
   in
@@ -150,7 +149,7 @@ let plan_definition database packages path name =
       (List.concat_map
          (list_definition_occurrences database names)
          (List.filter
-            (fun (key : Resolve.Names.key) -> List.mem key.module_.package packages)
+            (fun (key : Names.key) -> List.mem key.module_.package packages)
             (Database.list_definitions_naming database path)))
   in
   { edits = group_by_file edits; moved = None }
@@ -218,7 +217,7 @@ let plan_module database snapshot packages (old_module : Path.module_) to_ =
               if module_ = old_module then Some (file, { span; replacement = full }) else None)
             (Inspect.References.list_uses
                ~resolve_module:
-                 (Resolve.Names.resolve_used_module
+                 (Resolve.Scope.resolve_used_module
                     (Database.make_name_lookups database)
                     ~from:file.module_)
                (Database.read_parsed database file).uses))

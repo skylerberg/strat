@@ -21,7 +21,7 @@ val resolve_method :
   State.state ->
   Types.ty ->
   string ->
-  (resolved_method Resolve.Names.lookup, Types.trait_reference list) Result.t
+  (resolved_method Names.lookup, Types.trait_reference list) Result.t
 
 val check_explicit_type_arguments :
   ?head:int ->

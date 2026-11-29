@@ -1,3 +1,5 @@
+module Parts = Parts
+
 type kind = Language.Definition_kind.t =
   | Function
   | Type
@@ -14,6 +16,8 @@ type kind = Language.Definition_kind.t =
 type named = Function | Type | Trait | Capability | Constant | Theorem
 
 val convert_named : named -> kind
+val is_type_kind : named -> bool
+val is_value_kind : named -> bool
 val is_constant : kind -> bool
 
 type visibility = Language.Visibility.t = Private | Internal | Public | Public_opaque
@@ -34,8 +38,6 @@ val is_public : visibility -> bool
 val is_visible_to_package : package:Path.package -> Path.module_ -> visibility -> bool
 
 type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
-
-val is_derivable : Path.t -> bool
 
 type lookups = {
   find : Path.module_ -> string -> entry option;
@@ -66,9 +68,7 @@ type source = {
   read_place : key -> place;
 }
 
-val resolve_used_module : lookups -> from:Path.module_ -> Syntax.path -> Path.module_
 val list_visible_packages : lookups -> Path.package -> Path.package list
-val list_package_roots : Path.package list -> string list
 val list_transitive_dependencies : lookups -> Path.package -> Path.package list
 val is_package_visible : from:Path.module_ -> dependencies:Path.package list -> Path.package -> bool
 val is_visible_module : lookups -> from:Path.module_ -> Path.module_ -> bool
@@ -83,40 +83,13 @@ val find_generics : lookups -> Path.t -> (string * generic_kind) list option
 
 type 'visible lookup = Visible of 'visible | Hidden of (Path.t * visibility) | Absent
 
-module Scope : sig
-  val extract_last_name : Path.module_ -> string
-  val is_type_kind : named -> bool
-  val is_value_kind : named -> bool
-  val is_restricted_module : from:Path.module_ -> Path.module_ -> bool
-
-  type module_lookup =
-    | Found_module of { module_ : Path.module_; imported : Path.module_ option }
-    | Restricted_module
-    | Ambiguous_module of Path.module_ * Path.module_
-    | No_module
-    | No_package
-
-  val lookup_module :
-    lookups ->
-    visible_packages:Path.package list ->
-    from:Path.module_ ->
-    imports:(string * Path.module_) list ->
-    string ->
-    string list ->
-    module_lookup
-
-  val make_top_path : Path.module_ -> string -> Path.t
-
-  val lookup_in :
-    lookups ->
-    from:Path.module_ ->
-    Path.module_ ->
-    string ->
-    is_kind:(named -> bool) ->
-    (entry * Path.t) lookup
-
-  val find_bare_type : lookups -> from:Path.module_ -> string -> (entry * Path.t) option
-end
+val lookup_in :
+  lookups ->
+  from:Path.module_ ->
+  Path.module_ ->
+  string ->
+  is_kind:(named -> bool) ->
+  (entry * Path.t) lookup
 
 val lookup_member : lookups -> from:Path.module_ -> Path.t -> Path.t lookup
 val map_visible : ('visible -> 'converted) -> 'visible lookup -> 'converted lookup

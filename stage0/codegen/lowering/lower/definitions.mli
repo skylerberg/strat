@@ -27,7 +27,7 @@ type code = {
 val make_unwritten_code :
   definition:Path.t -> substitution:Types.substitution -> result:Types.result -> code
 
-val read_written : context -> Resolve.Names.key -> written
+val read_written : context -> Names.key -> written
 val bind : Types.generic list -> Ground.argument list -> Types.substitution
 val read_impl_interface : context -> Path.t -> Types.impl_interface
 val read_trait_interface : context -> Path.t -> Types.trait_interface

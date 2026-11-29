@@ -91,9 +91,9 @@ type core_nodes = {
   patterns : Core.pattern list;
 }
 
-let collect_core_nodes packages (key : Resolve.Names.key) : core_nodes =
+let collect_core_nodes packages (key : Names.key) : core_nodes =
   match Database.read_checked_body (make_database packages) key with
-  | None -> failwith (Printf.sprintf "%s has no core form" (Resolve.Names.show_key key))
+  | None -> failwith (Printf.sprintf "%s has no core form" (Names.show_key key))
   | Some { form; _ } ->
       let expressions = ref [] and statements = ref [] and patterns = ref [] in
       Core_walk.walk_definition
@@ -276,6 +276,5 @@ let read_proofs database file =
   fun key ->
     match Database.For_testing.find_proof proofs key with
     | Some (Value proof) -> proof
-    | Some (Failed | Blocked) ->
-        failwith ("the proof of " ^ Resolve.Names.show_key key ^ " is blocked")
-    | None -> failwith (Resolve.Names.show_key key ^ " is not proven")
+    | Some (Failed | Blocked) -> failwith ("the proof of " ^ Names.show_key key ^ " is blocked")
+    | None -> failwith (Names.show_key key ^ " is not proven")

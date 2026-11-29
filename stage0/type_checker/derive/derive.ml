@@ -9,6 +9,8 @@ let find_kind (trait : Path.t) =
   else if Well_known.is Deserialize trait then Some Deserialize
   else None
 
+let is_derivable trait = Option.is_some (find_kind trait)
+
 type builder = { mutable spans : Source.Definition_span.t list; mutable count : int }
 
 let make_builder () = { spans = []; count = 0 }

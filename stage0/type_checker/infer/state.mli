@@ -81,7 +81,7 @@ type logged = { member : int; entry : entry }
 
 type state = {
   lookups : Lookups.t;
-  key : Resolve.Names.key;
+  key : Names.key;
   package : Path.package;
   definition : Syntax.definition;
   resolved : Resolve.resolved;

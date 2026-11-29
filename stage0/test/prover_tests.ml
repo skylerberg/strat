@@ -852,7 +852,7 @@ let () =
           | codes -> Harness.fail "the blocked proof reports %s" (String.concat ", " codes));
           let caller =
             List.find
-              (fun (declaration : Resolve.Names.declaration) ->
+              (fun (declaration : Names.declaration) ->
                 Path.equal declaration.key.path (Support.make_top_path "app.main" "caller"))
               (Support.list_declarations packages (Support.parse_module "app.main"))
           in
@@ -890,7 +890,7 @@ let () =
       | codes -> Harness.fail "the caller does not check: %s" (String.concat ", " codes));
       let caller =
         List.find
-          (fun (declaration : Resolve.Names.declaration) ->
+          (fun (declaration : Names.declaration) ->
             Path.equal declaration.key.path (Support.make_top_path "app.main" "caller"))
           (Support.list_declarations packages (Support.parse_module "app.main"))
       in
@@ -926,7 +926,7 @@ let () =
       | codes -> Harness.fail "the caller's proof reports %s" (String.concat ", " codes));
       let caller =
         List.find
-          (fun (declaration : Resolve.Names.declaration) ->
+          (fun (declaration : Names.declaration) ->
             Path.equal declaration.key.path (Support.make_top_path "app.main" "caller"))
           (Support.list_declarations packages (Support.parse_module "app.main"))
       in
@@ -956,7 +956,7 @@ let () =
       | codes -> Harness.fail "the caller's proof reports %s" (String.concat ", " codes));
       let caller =
         List.find
-          (fun (declaration : Resolve.Names.declaration) ->
+          (fun (declaration : Names.declaration) ->
             Path.equal declaration.key.path (Support.make_top_path "app.main" "caller"))
           (Support.list_declarations packages (Support.parse_module "app.main"))
       in
@@ -1001,7 +1001,7 @@ let () =
       | codes -> Harness.fail "a caller's proof reports %s" (String.concat ", " codes));
       let proofs = Support.prove database main in
       List.iter
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           match Database.For_testing.find_proof proofs declaration.key with
           | Some (Value (Obligations _)) -> ()
           | Some (Value (Unsupported _ | Not_proven_here)) ->
@@ -2340,7 +2340,7 @@ let count_holes ?(in_ = fun (_ : Path.t) -> true) text =
     Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main")
   in
   List.fold_left
-    (fun total (declaration : Resolve.Names.declaration) ->
+    (fun total (declaration : Names.declaration) ->
       match prove_key declaration.key with
       | Obligations outcome when in_ declaration.key.path -> total + List.length outcome.holes
       | Obligations _ | Unsupported _ | Not_proven_here -> total)
@@ -3745,7 +3745,7 @@ let () =
       | None -> List.hd declarations
       | Some name ->
           List.find
-            (fun (declaration : Resolve.Names.declaration) ->
+            (fun (declaration : Names.declaration) ->
               Path.equal declaration.key.path (Support.make_top_path "app.main" name))
             declarations
     in
@@ -3981,7 +3981,7 @@ let () =
         in
         let key =
           List.find
-            (fun (declaration : Resolve.Names.declaration) ->
+            (fun (declaration : Names.declaration) ->
               Path.equal declaration.key.path (Support.make_top_path "app.main" "f"))
             (Support.list_declarations packages (Support.parse_module "app.main"))
         in

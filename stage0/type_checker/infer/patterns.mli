@@ -1,1 +1,1 @@
-val check : Lookups.t -> Resolve.Names.key -> Core.t -> Catalog.diagnostic list
+val check : Lookups.t -> Names.key -> Core.t -> Catalog.diagnostic list

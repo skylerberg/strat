@@ -82,7 +82,7 @@ let make_definition_form text (path : Path.t) =
            (List.map (fun (diagnostic : Diagnostic.t) -> diagnostic.message) reported)));
   let definition =
     List.find_map
-      (fun (declaration : Resolve.Names.declaration) ->
+      (fun (declaration : Names.declaration) ->
         let key = declaration.key in
         if Path.equal key.path path then
           Option.map (fun core -> (key, core)) (find_core packages key)
@@ -251,7 +251,7 @@ let () =
       let text = Fixtures.Core.loop_summing_a_list in
       let packages = Support.setup [ ("app.main", text) ] in
       List.iter
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           let key = declaration.key in
           match
             ( find_core packages key,
@@ -366,7 +366,7 @@ let () =
       let text = Fixtures.Core.cost_linear_in_a_lists_length in
       let packages = Support.setup [ ("app.main", text) ] in
       List.iter
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           let key = declaration.key in
           match
             ( find_core packages key,
@@ -584,7 +584,7 @@ let () =
             };
           ]
       in
-      let key : Resolve.Names.key =
+      let key : Names.key =
         {
           module_ = probe.module_;
           path = Top { module_ = probe.module_; name = "add" };

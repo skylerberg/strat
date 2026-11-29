@@ -208,30 +208,30 @@ let () =
       let interface = make_interface packages in
       let capabilities =
         List.filter
-          (fun (declaration : Resolve.Names.declaration) -> declaration.kind = Capability)
+          (fun (declaration : Names.declaration) -> declaration.kind = Capability)
           (List.concat_map
              (Support.list_declarations packages)
              (List.sort_uniq compare
                 (List.map (fun ((file : Path.file), _) -> file.module_) Standard_library.files)))
       in
-      let has_real_implementation (capability : Resolve.Names.declaration) =
+      let has_real_implementation (capability : Names.declaration) =
         Option.is_some (Interface.Definition.find_real_implementation interface capability.key.path)
       in
       let built_in, others =
         List.partition
-          (fun (capability : Resolve.Names.declaration) ->
+          (fun (capability : Names.declaration) ->
             Option.is_some (Well_known.find_builtin_capability capability.key.path))
           capabilities
       in
       if List.length built_in <> List.length Language.Builtin_capability.all then
         Harness.fail "the standard library does not declare each built-in capability once";
       List.iter
-        (fun (capability : Resolve.Names.declaration) ->
+        (fun (capability : Names.declaration) ->
           if has_real_implementation capability then
             Harness.fail "%s has a real implementation" (Path.show capability.key.path))
         built_in;
       List.iter
-        (fun (capability : Resolve.Names.declaration) ->
+        (fun (capability : Names.declaration) ->
           if not (has_real_implementation capability) then
             Harness.fail "%s has no real implementation" (Path.show capability.key.path))
         others);
@@ -1264,7 +1264,7 @@ let () =
       let packages = Support.setup [] in
       let declared =
         List.map
-          (fun (declaration : Resolve.Names.declaration) -> declaration.key.path)
+          (fun (declaration : Names.declaration) -> declaration.key.path)
           ((Support.make_names packages).list_package_declarations Path.standard_package)
       in
       List.iter

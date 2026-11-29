@@ -2,8 +2,8 @@ type t
 type location = Catalog.Codegen.location = { file : Path.file; line : int; column : int }
 
 val create :
-  find_key:(Path.t -> Resolve.Names.key option) ->
-  source:Resolve.Names.source ->
+  find_key:(Path.t -> Names.key option) ->
+  source:Names.source ->
   read_source:(Path.file -> Source.t) ->
   t
 

@@ -6,7 +6,7 @@ let lower_tree_and_graph text =
   let packages = Support.setup [ ("app.main", text) ] in
   match
     List.find_map
-      (fun (declaration : Resolve.Names.declaration) ->
+      (fun (declaration : Names.declaration) ->
         let key = declaration.key in
         if key.path = Path.Top { module_ = Support.parse_module "app.main"; name = "g" } then
           Some key

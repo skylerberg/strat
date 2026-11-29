@@ -7,7 +7,7 @@ let select snapshot database packages ~paths ~match_ =
     (fun (file : Path.file) ->
       let source = Command_packages.read_source snapshot database file in
       List.filter_map
-        (fun (declaration : Resolve.Names.declaration) ->
+        (fun (declaration : Names.declaration) ->
           match declaration.key.path with
           | Test { name; _ }
             when declaration.key.ordinal = 0

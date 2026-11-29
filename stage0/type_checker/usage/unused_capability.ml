@@ -29,12 +29,12 @@ let list_test_entries (capabilities : Syntax.capability_reference list) =
       { capability; entry = { covering = [ Written capability.id ] } })
     capabilities
 
-let is_checked (interface : Interface.Lookups.t) (key : Resolve.Names.key) =
+let is_checked (interface : Interface.Lookups.t) (key : Names.key) =
   key.ordinal = 0 && Option.is_none (interface.find_container key)
 
 let list_bases capabilities = List.map Types.find_base (Types.list_capabilities capabilities)
 
-let find (interface : Interface.Lookups.t) ~elaboration (key : Resolve.Names.key)
+let find (interface : Interface.Lookups.t) ~elaboration (key : Names.key)
     ~(definition : Syntax.definition) ~resolved ~capability_uses =
   let entries =
     match definition.kind with
