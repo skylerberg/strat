@@ -306,12 +306,11 @@ let lower_assert_by_bit_vector ~lower_block vc (ctx : Places.context) (store : S
           | Some (iso_after, _) -> Places.read_operand builder iso_ctx iso_after condition
           | None -> Symbols.fresh ctx.runner.symbols "diverged" Logic.Bool))
     out.value;
-  { Places.fallthrough = Option.map fst out.value; breaks = out.breaks; cancels = out.cancels }
+  { Places.fallthrough = Option.map fst out.value; exits = out.exits }
 
 let lower_proof ~lower_statements vc (ctx : Places.context) (store : Store.t) (mir : Mir.t) =
-  let reached_return = ref [] in
-  let proof_vc =
-    Vc.build_block (fun inner ->
+  let proof_vc, has_exit =
+    Vc.build (fun inner ->
         let proof_ctx =
           {
             ctx with
@@ -321,25 +320,15 @@ let lower_proof ~lower_statements vc (ctx : Places.context) (store : Store.t) (m
             termination = None;
             infos = mir.body.locals;
             lambdas = mir.lambdas;
-            path = [];
-            exits =
-              {
-                Places.no_exits with
-                on_return =
-                  (fun _ ret_path _ _ _ ->
-                    reached_return := Logic.conjunction ret_path :: !reached_return);
-              };
           }
         in
         let out : Places.outcome =
           lower_statements inner proof_ctx (Store.strip_mir_locals store) mir.body.code.statements
         in
-        Option.iter
-          (fun _ -> reached_return := Logic.Boolean true :: !reached_return)
-          out.fallthrough)
+        Option.is_some out.fallthrough || out.exits.returns <> [])
   in
   Vc.emit_block vc proof_vc;
-  if Vc.has_hole proof_vc && !reached_return = [] then (
+  if Vc.has_hole proof_vc && not has_exit then (
     Vc.emit_assume vc (Logic.Boolean false);
     Places.terminated)
   else Places.continue_with store
@@ -352,7 +341,6 @@ let lower_evaluated_assert ~lower_statements vc (ctx : Places.context) (store : 
       (Assertion { definition = ctx.source.key.path; condition = Source.locate_origin origin })
   in
   Symbols.declare symbols (Logic.Constant (eval_sym, Logic.Bool));
-  let holds_ref = ref None in
   let ghost_ctx =
     {
       ctx with
@@ -361,16 +349,16 @@ let lower_evaluated_assert ~lower_statements vc (ctx : Places.context) (store : 
       charges = None;
       infos = code.body.locals;
       lambdas = code.lambdas;
-      path = [];
-      exits =
-        {
-          Places.no_exits with
-          on_return = (fun _ _ _ value _ -> Option.iter (fun term -> holds_ref := Some term) value);
-        };
     }
   in
-  ignore (lower_statements vc ghost_ctx (Store.strip_mir_locals store) code.body.code.statements);
-  let holds = Option.value !holds_ref ~default:(Logic.Symbol eval_sym) in
+  let code_vc, (out : Places.outcome) =
+    Vc.build (fun builder ->
+        lower_statements builder ghost_ctx (Store.strip_mir_locals store) code.body.code.statements)
+  in
+  Vc.emit_block vc (Vc.isolate_guards code_vc);
+  let holds =
+    Option.value (Places.merge_return_values out.exits.returns) ~default:(Logic.Symbol eval_sym)
+  in
   Vc.emit_assume vc (Logic.equal (Logic.Symbol eval_sym) holds);
   let obligation : Catalog.Prover.obligation =
     match origin with
@@ -395,5 +383,4 @@ let lower_evaluated_assert ~lower_statements vc (ctx : Places.context) (store : 
           }
   in
   Vc.emit_assert vc (Vc.make_check ~is_proven_by_evaluation:true location obligation holds);
-  Vc.emit_assume vc holds;
   Places.continue_with store

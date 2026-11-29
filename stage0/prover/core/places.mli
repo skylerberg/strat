@@ -9,13 +9,6 @@ type spec_state = {
   expected_sort : Logic.sort;
 }
 
-type exit_handlers = {
-  on_return : Vc.builder -> Logic.term list -> Store.t -> Logic.term option -> Core.origin -> unit;
-  on_yield :
-    Vc.builder -> Store.t -> Language.Mode.t -> Logic.term -> Mir.yielded -> Core.origin -> unit;
-  on_continue : Vc.builder -> Logic.term list -> Store.t -> unit;
-}
-
 type context = {
   runner : Spec.runner;
   lambda_costs : Charges.lambda_costs;
@@ -29,31 +22,37 @@ type context = {
   infos : Mir.local_info array;
   provided_mut : Mir.place list;
   bound_vars : Logic.symbol list;
-  path : Logic.term list;
-  exits : exit_handlers;
 }
 
-type exit = { path : Logic.term list; store : Store.t }
+type exit_edge = { path : Logic.term list; store : Store.t }
+type return_exit = { edge : exit_edge; value : Logic.term option; origin : Core.origin }
+
+type yield_exit = {
+  edge : exit_edge;
+  mode : Language.Mode.t;
+  value : Logic.term;
+  yielded : Mir.yielded;
+  origin : Core.origin;
+}
 
 type cancel_exit = {
-  path : Logic.term list;
+  edge : exit_edge;
   winner : Mir.local;
   number : int;
   returned_key : Locals.local option;
-  store : Store.t;
 }
 
-type outcome = { fallthrough : Store.t option; breaks : exit list; cancels : cancel_exit list }
-
-type block_outcome = {
-  value : (Store.t * Logic.term) option;
-  breaks : exit list;
+type exits = {
+  breaks : exit_edge list;
+  continues : exit_edge list;
+  returns : return_exit list;
+  yields : yield_exit list;
   cancels : cancel_exit list;
 }
 
+type outcome = { fallthrough : Store.t option; exits : exits }
+type block_outcome = { value : (Store.t * Logic.term) option; exits : exits }
 type pending_write
-
-val no_exits : exit_handlers
 
 val make_context :
   ?lambda_costs:Charges.lambda_costs ->
@@ -62,7 +61,6 @@ val make_context :
   ?lambdas:Mir.body array ->
   ?charges:Charges.tracker ->
   ?termination:Termination.t ->
-  ?exits:exit_handlers ->
   Spec.runner ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -72,12 +70,16 @@ val make_context :
 val empty_pending_write : pending_write
 val combine_pending_writes : pending_write list -> pending_write
 val finalize_write : Vc.builder -> Store.t -> pending_write -> Store.t
+val empty_exits : exits
+val has_exits : exits -> bool
 val continue_with : Store.t -> outcome
 val terminated : outcome
 val empty_block_outcome : block_outcome
-val guard_exits : Logic.term -> exit list -> exit list
-val guard_cancels : Logic.term -> cancel_exit list -> cancel_exit list
+val guard_exits : Logic.term -> exits -> exits
+val append_exits : exits -> exits -> exits
+val map_exit_stores : (Store.t -> Store.t) -> exits -> exits
 val merge_exit_stores : (Logic.term * Store.t) list -> Store.t option
+val merge_return_values : return_exit list -> Logic.term option
 val resolve_aliases : context -> Store.t -> Mir.place -> (Logic.term * Mir.place) list
 
 val note_element_access :

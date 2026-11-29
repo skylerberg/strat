@@ -184,7 +184,6 @@ let generalize_spec_lambda ~lower_statements vc (ctx : Places.context) (enclosin
             (function _, _, _, Logic.Symbol sym -> Some sym | _ -> None)
             param_entries
         in
-        let recorded_returns = ref [] in
         let lam_ctx : Places.context =
           {
             ctx with
@@ -194,26 +193,23 @@ let generalize_spec_lambda ~lower_statements vc (ctx : Places.context) (enclosin
             termination = ctx.termination;
             infos = lambda_body.locals;
             provided_mut = [];
-            path = [];
-            exits =
-              {
-                Places.no_exits with
-                on_return =
-                  (fun _ ret_path ret_store ret_val _ ->
-                    recorded_returns := (ret_path, ret_store, ret_val) :: !recorded_returns);
-              };
           }
         in
-        let body_vc, _ =
+        let body_vc, (out : Places.outcome) =
           Vc.build (fun b -> lower_statements b lam_ctx lam_store lambda_body.code.statements)
         in
         let lam_end_mark = Symbols.mark ctx.runner.symbols in
         Vc.emit_notes vc (Vc.flatten_to_evaluated body_vc (Logic.Boolean true)).notes;
+        let returns =
+          List.map
+            (fun (r : Places.return_exit) -> (r.edge.path, r.edge.store, r.value))
+            out.exits.returns
+        in
         generalize_lambda vc ctx.runner.symbols ~fn_type ~lam_ty ~lam_term ~start_mark:lam_mark
           ~end_mark:lam_end_mark ~start_decl_mark:lam_decl_mark ~param_entries
           ~premises:(Vc.export_assumptions ~include_asserts:true pre_vc)
           ~body_facts:(Vc.export_assumptions ~include_asserts:true body_vc)
-          ~returns:(List.rev !recorded_returns) ~may_abort:(body_may_abort ctx lambda_body)
+          ~returns ~may_abort:(body_may_abort ctx lambda_body)
     | _ -> ()
 
 let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store : Store.t)
@@ -289,11 +285,33 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
         fn_type_opt
     in
     let rec_mark = Charges.count_recursive_costs_assumed lam_tracker in
-    let recorded_returns = ref [] in
-    let on_return inner ret_path ret_store ret_val ret_origin =
-      let ret_loc = Env.locate lam_env ctx.source ret_origin in
-      recorded_returns := (ret_path, ret_store, ret_val) :: !recorded_returns;
+    let lam_ctx : Places.context =
+      {
+        ctx with
+        runner = lam_runner;
+        is_ghost = false;
+        spec = None;
+        charges = Some lam_tracker;
+        termination = ctx.termination;
+        infos = lambda_body.locals;
+        provided_mut = [];
+      }
+    in
+    let body_vc, (out : Places.outcome) =
+      Vc.build (fun builder ->
+          lower_statements builder lam_ctx lam_store lambda_body.code.statements)
+    in
+    let lam_end_mark = Symbols.mark symbols in
+    let return_list =
+      List.map
+        (fun (r : Places.return_exit) -> (r.edge.path, r.edge.store, r.value))
+        out.exits.returns
+    in
+    let check_return inner
+        ({ edge = { path; store = ret_store }; value = ret_val; origin } : Places.return_exit) =
+      let ret_loc = Env.locate lam_env ctx.source origin in
       Vc.emit_scope inner (fun builder ->
+          Vc.emit_guard builder (Logic.conjunction path);
           (match (ret_val, out_ty_opt) with
           | Some term, Some out_ty ->
               ignore
@@ -351,26 +369,6 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
                 (Vc.make_check ret_loc (Lambda_cost { counting; type_ = lam_ty }) goal))
             promised)
     in
-    let lam_ctx : Places.context =
-      {
-        ctx with
-        runner = lam_runner;
-        is_ghost = false;
-        spec = None;
-        charges = Some lam_tracker;
-        termination = ctx.termination;
-        infos = lambda_body.locals;
-        provided_mut = [];
-        path = [];
-        exits = { Places.no_exits with on_return };
-      }
-    in
-    let body_vc, _ =
-      Vc.build (fun builder ->
-          lower_statements builder lam_ctx lam_store lambda_body.code.statements)
-    in
-    let lam_end_mark = Symbols.mark symbols in
-    let return_list = List.rev !recorded_returns in
     let varies = Symbols.mentions_fresh_since lam_mark in
     let pre_facts = Vc.export_assumptions ~include_asserts:true pre_vc in
     let body_facts = Vc.export_assumptions ~include_asserts:true body_vc in
@@ -413,7 +411,8 @@ let verify_lambda ~lower_statements vc (ctx : Places.context) (enclosing_store :
       ~bounds;
     Vc.emit_scope vc (fun inner ->
         Vc.emit_block inner pre_vc;
-        Vc.emit_block inner body_vc;
+        Vc.emit_block inner (Vc.isolate_guards body_vc);
+        List.iter (check_return inner) out.exits.returns;
         Vc.emit_block inner bound_checks);
     Option.iter
       (fun fn_type ->

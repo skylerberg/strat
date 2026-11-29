@@ -197,22 +197,22 @@ let make_item_env lookups ?proven_laws (source : Env.source) ~path =
 
 let lower_checked_value builder runner ~lambda_costs ~source ~substitution ~moment expected_type
     (code : Mir.t) =
-  Lower.lower_body builder runner ~lambda_costs ~source ~substitution ~is_ghost:false
-    ~lambdas:code.lambdas ~termination:None
-    ~exits:
-      {
-        Places.no_exits with
-        on_return =
-          (fun inner _ return_store return_value return_origin ->
-            match (return_value, expected_type) with
-            | Some term, Some ty ->
-                ignore
-                  (Calls.assert_type_invariant ~deep:true inner runner return_store
-                     ~location:(Env.locate runner.env source return_origin)
-                     ~moment ty term)
-            | _ -> ());
-      }
-    Store.empty code.body
+  let out =
+    Lower.lower_body builder runner ~lambda_costs ~source ~substitution ~is_ghost:false
+      ~lambdas:code.lambdas ~termination:None Store.empty code.body
+  in
+  List.iter
+    (fun ({ edge; value; origin } : Places.return_exit) ->
+      match (value, expected_type) with
+      | Some term, Some ty ->
+          Vc.emit_scope builder (fun inner ->
+              Vc.emit_guard inner (Logic.conjunction edge.path);
+              ignore
+                (Calls.assert_type_invariant ~deep:true inner runner edge.store
+                   ~location:(Env.locate runner.env source origin)
+                   ~moment ty term))
+      | _ -> ())
+    out.exits.returns
 
 let verify_defaults builder (runner : Spec.runner) ~lambda_costs ~source ~substitution ~path
     ~find_type =
@@ -338,10 +338,17 @@ let run_explicit_law_proofs builder runner ~lambda_costs ~bound_values ~check_la
           let proof_store = bind_params Store.empty body_parameters bound_values in
           let raw_vc =
             Vc.build_block (fun proof_builder ->
-                Lower.lower_body proof_builder proof_runner ~lambda_costs ~source:proof_source
-                  ~substitution:renaming ~is_ghost:true ~lambdas:mir.lambdas ~termination:None
-                  ~exits:{ Places.no_exits with on_return = (fun inner _ _ _ _ -> check_law inner) }
-                  (Store.snapshot_old proof_store) mir.body)
+                let out =
+                  Lower.lower_body proof_builder proof_runner ~lambda_costs ~source:proof_source
+                    ~substitution:renaming ~is_ghost:true ~lambdas:mir.lambdas ~termination:None
+                    (Store.snapshot_old proof_store) mir.body
+                in
+                List.iter
+                  (fun ({ edge; _ } : Places.return_exit) ->
+                    Vc.emit_scope proof_builder (fun inner ->
+                        Vc.emit_guard inner (Logic.conjunction edge.path);
+                        check_law inner))
+                  out.exits.returns)
           in
           Vc.emit_block builder (Vc.cite_checks ~cited_key:proof_source.key raw_vc))
         (Mir.find_code (env.lookups.mir.read_body_part proof_source.key)))

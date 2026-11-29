@@ -292,7 +292,7 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
           (lower_block inner ctx next_store count).Places.value
     | _ -> ()
   in
-  let body_vc, body_out, continue_exits, prepared_opt, back_edge_vc =
+  let body_vc, fallthrough_guard, body_out, prepared_opt, back_edge_vc =
     Loops.run_iteration_body ~lower_statements ctx iter_store ~prefix_vc:[] ~bindings:element_prefix
       ~prepare:(fun after_bind ->
         let appended_item =
@@ -331,7 +331,7 @@ let lower_range_for ~lower_statements ~lower_block vc (ctx : Places.context) (st
     ~leave_mode:(Counted { total_count; head_count = frame.head_len; loop_facts })
     ~has_more
     ~iter_prefix_vc:(Vc.assume (Encoding.make_in_range frame.part_ty current_part) @ measure_vc)
-    ~body_vc ~body_out ~continue_exits ~step_cost_vc ~back_edge_vc ~failed_vc:[]
+    ~body_vc ~fallthrough_guard ~body_out ~step_cost_vc ~back_edge_vc ~failed_vc:[]
     ~normal_exit:(Some (Logic.not_ has_more, started.head_store))
     ~advance_for_cost:(fun target_store ->
       advance_for_invariants (Store.with_visited target_store (Some frame.next_visited_for_cost)))

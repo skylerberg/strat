@@ -15,8 +15,7 @@ val lower_body :
   is_ghost:bool ->
   ?lambdas:Mir.body array ->
   ?charges:Charges.tracker ->
-  ?exits:Places.exit_handlers ->
   termination:Termination.t option ->
   Store.t ->
   Mir.body ->
-  unit
+  Places.outcome

@@ -9,13 +9,6 @@ type spec_state = {
   expected_sort : Logic.sort;
 }
 
-type exit_handlers = {
-  on_return : Vc.builder -> Logic.term list -> Store.t -> Logic.term option -> Core.origin -> unit;
-  on_yield :
-    Vc.builder -> Store.t -> Language.Mode.t -> Logic.term -> Mir.yielded -> Core.origin -> unit;
-  on_continue : Vc.builder -> Logic.term list -> Store.t -> unit;
-}
-
 type context = {
   runner : Spec.runner;
   lambda_costs : Charges.lambda_costs;
@@ -29,27 +22,36 @@ type context = {
   infos : Mir.local_info array;
   provided_mut : Mir.place list;
   bound_vars : Logic.symbol list;
-  path : Logic.term list;
-  exits : exit_handlers;
 }
 
-type exit = { path : Logic.term list; store : Store.t }
+type exit_edge = { path : Logic.term list; store : Store.t }
+type return_exit = { edge : exit_edge; value : Logic.term option; origin : Core.origin }
+
+type yield_exit = {
+  edge : exit_edge;
+  mode : Language.Mode.t;
+  value : Logic.term;
+  yielded : Mir.yielded;
+  origin : Core.origin;
+}
 
 type cancel_exit = {
-  path : Logic.term list;
+  edge : exit_edge;
   winner : Mir.local;
   number : int;
   returned_key : Locals.local option;
-  store : Store.t;
 }
 
-type outcome = { fallthrough : Store.t option; breaks : exit list; cancels : cancel_exit list }
-
-type block_outcome = {
-  value : (Store.t * Logic.term) option;
-  breaks : exit list;
+type exits = {
+  breaks : exit_edge list;
+  continues : exit_edge list;
+  returns : return_exit list;
+  yields : yield_exit list;
   cancels : cancel_exit list;
 }
+
+type outcome = { fallthrough : Store.t option; exits : exits }
+type block_outcome = { value : (Store.t * Logic.term) option; exits : exits }
 
 type pending_write = {
   inv_vc : Vc.block;
@@ -57,15 +59,8 @@ type pending_write = {
   valid_roots : (Types.ty * Logic.term) list;
 }
 
-let no_exits =
-  {
-    on_return = (fun _ _ _ _ _ -> ());
-    on_yield = (fun _ _ _ _ _ _ -> ());
-    on_continue = (fun _ _ _ -> ());
-  }
-
 let make_context ?lambda_costs ?(is_ghost = false) ?spec ?(lambdas = [||]) ?charges ?termination
-    ?(exits = no_exits) runner ~source ~substitution ~infos =
+    runner ~source ~substitution ~infos =
   {
     runner;
     lambda_costs = Option.value lambda_costs ~default:(Charges.create_lambda_costs ());
@@ -79,8 +74,6 @@ let make_context ?lambda_costs ?(is_ghost = false) ?spec ?(lambdas = [||]) ?char
     infos;
     provided_mut = [];
     bound_vars = [];
-    path = [];
-    exits;
   }
 
 let empty_pending_write = { inv_vc = []; commit_vc = []; valid_roots = [] }
@@ -97,23 +90,58 @@ let finalize_write vc store pending =
   Vc.emit_block vc pending.commit_vc;
   List.fold_left (fun s (ty, term) -> Store.note_valid s ty term) store pending.valid_roots
 
-let continue_with store = { fallthrough = Some store; breaks = []; cancels = [] }
-let terminated = { fallthrough = None; breaks = []; cancels = [] }
-let empty_block_outcome = { value = None; breaks = []; cancels = [] }
+let empty_exits = { breaks = []; continues = []; returns = []; yields = []; cancels = [] }
 
-let guard_exits cond =
-  if cond = Logic.Boolean true then Fun.id
-  else List.map (fun (e : exit) -> { e with path = cond :: e.path })
+let has_exits (exits : exits) =
+  exits.breaks <> [] || exits.continues <> [] || exits.returns <> [] || exits.yields <> []
+  || exits.cancels <> []
 
-let guard_cancels cond =
-  if cond = Logic.Boolean true then Fun.id
-  else List.map (fun (e : cancel_exit) -> { e with path = cond :: e.path })
+let continue_with store = { fallthrough = Some store; exits = empty_exits }
+let terminated = { fallthrough = None; exits = empty_exits }
+let empty_block_outcome = { value = None; exits = empty_exits }
+
+let map_exit_edges fn (exits : exits) =
+  {
+    breaks = List.map fn exits.breaks;
+    continues = List.map fn exits.continues;
+    returns = List.map (fun (r : return_exit) -> { r with edge = fn r.edge }) exits.returns;
+    yields = List.map (fun (y : yield_exit) -> { y with edge = fn y.edge }) exits.yields;
+    cancels = List.map (fun (c : cancel_exit) -> { c with edge = fn c.edge }) exits.cancels;
+  }
+
+let guard_exits cond exits =
+  if cond = Logic.Boolean true then exits
+  else map_exit_edges (fun edge -> { edge with path = cond :: edge.path }) exits
+
+let append_exits (first : exits) (second : exits) =
+  {
+    breaks = first.breaks @ second.breaks;
+    continues = first.continues @ second.continues;
+    returns = first.returns @ second.returns;
+    yields = first.yields @ second.yields;
+    cancels = first.cancels @ second.cancels;
+  }
+
+let map_exit_stores fn exits =
+  map_exit_edges (fun edge -> { edge with store = fn edge.store }) exits
 
 let merge_exit_stores = function
   | [] -> None
   | [ (_, store) ] -> Some store
   | (_, first) :: rest ->
       Some (List.fold_left (fun acc (cond, s) -> Store.merge ~condition:cond s acc) first rest)
+
+let merge_return_values (returns : return_exit list) =
+  let pairs =
+    List.filter_map
+      (fun (ret : return_exit) ->
+        Option.map (fun value -> (Logic.conjunction ret.edge.path, value)) ret.value)
+      returns
+  in
+  match List.rev pairs with
+  | [] -> None
+  | (_, last) :: rest ->
+      Some (List.fold_left (fun acc (cond, value) -> Logic.ite cond value acc) last rest)
 
 let resolve_aliases (ctx : context) (store : Store.t) (place : Mir.place) =
   let rec resolve seen (place : Mir.place) =

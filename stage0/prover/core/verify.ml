@@ -313,37 +313,42 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                     case_promises)
                 promise_cases
           in
-          let on_return inner _ return_store return_value return_origin =
-            let location = Env.locate env source return_origin in
+          let check_return inner ({ edge; value; origin } : Places.return_exit) =
+            let location = Env.locate env source origin in
+            let guard = Logic.conjunction edge.path in
             Vc.emit_scope inner (fun scope_builder ->
-                (match (return_value, output) with
+                Vc.emit_guard scope_builder guard;
+                (match (value, output) with
                 | Some term, Some out_ty ->
                     ignore
-                      (Calls.assert_type_invariant ~deep:true scope_builder runner return_store
+                      (Calls.assert_type_invariant ~deep:true scope_builder runner edge.store
                          ~location ~moment:Returned_value out_ty term)
                 | _ -> ());
                 check_mut_parameters scope_builder runner ~substitution
-                  ~parameters:contract.parameters ~location return_store;
+                  ~parameters:contract.parameters ~location edge.store;
                 check_ensures scope_builder runner ~parameters:contract.parameters ~entry_store
-                  ~all_cases ~location ~moment:At_return ~result:return_value return_store);
+                  ~all_cases ~location ~moment:At_return ~result:value edge.store);
             Vc.emit_scope inner (fun scope_builder ->
-                check_costs scope_builder ~location ~result:return_value return_store)
+                Vc.emit_guard scope_builder guard;
+                check_costs scope_builder ~location ~result:value edge.store)
           in
-          let on_yield inner yield_store mode value yielded yield_origin =
-            let location = Env.locate env source yield_origin in
+          let check_yield inner ({ edge; mode; value; yielded; origin } : Places.yield_exit) =
+            let location = Env.locate env source origin in
+            let guard = Logic.conjunction edge.path in
             let lend_ty = match lend_output with Some (_, ty) -> Some ty | None -> output in
             Vc.emit_scope inner (fun scope_builder ->
+                Vc.emit_guard scope_builder guard;
                 Option.iter
                   (fun ty ->
                     ignore
-                      (Calls.assert_type_invariant ~deep:true scope_builder runner yield_store
+                      (Calls.assert_type_invariant ~deep:true scope_builder runner edge.store
                          ~location ~moment:Part_lent ty value))
                   lend_ty;
                 check_ensures scope_builder runner ~parameters:contract.parameters ~entry_store
                   ~all_cases ~location ~moment:Where_lent ~result:(Some value)
                   ~predicate:(fun ensured ->
                     mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end ensured))
-                  yield_store;
+                  edge.store;
                 if mode = Language.Mode.Mut then (
                   let final_ty = Option.value lend_ty ~default:Types.unit in
                   let final_term =
@@ -353,7 +358,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                     (Validity_theory.make_valid_term env final_ty final_term);
                   let final_store =
                     Lends.write_yielded scope_builder runner ~source ~substitution
-                      ~infos:mir.body.locals yield_store yielded final_term
+                      ~infos:mir.body.locals edge.store yielded final_term
                   in
                   let _, final_store = Store.pop_all_lends final_store in
                   check_mut_parameters scope_builder runner ~substitution
@@ -362,18 +367,21 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                     ~all_cases ~location ~moment:At_lend_end ~result:(Some value)
                     ~final_result:final_term ~predicate:Spec.holds_at_lend_end final_store));
             Vc.emit_scope inner (fun scope_builder ->
-                check_costs scope_builder ~location ~result:(Some value) yield_store)
+                Vc.emit_guard scope_builder guard;
+                check_costs scope_builder ~location ~result:(Some value) edge.store)
           in
           let entry_store =
             bind_callback_parameters builder runner ~source ~substitution
               ~parameters:contract.parameters ~entry_store ~own ~inherited
           in
           Vc.emit_scope builder (fun body_builder ->
-              Lower.lower_body body_builder runner ~lambda_costs ~source ~substitution
-                ~is_ghost:is_specification_only ~lambdas:mir.lambdas ~charges:cost_tracker
-                ~termination:(Some termination)
-                ~exits:{ Places.no_exits with on_return; on_yield }
-                entry_store mir.body);
+              let out =
+                Lower.lower_body body_builder runner ~lambda_costs ~source ~substitution
+                  ~is_ghost:is_specification_only ~lambdas:mir.lambdas ~charges:cost_tracker
+                  ~termination:(Some termination) entry_store mir.body
+              in
+              List.iter (check_return body_builder) out.exits.returns;
+              List.iter (check_yield body_builder) out.exits.yields);
           Vc.emit_block builder (Termination.check_body termination mir.body);
           runner)
     in

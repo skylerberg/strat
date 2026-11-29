@@ -77,6 +77,7 @@ val assume_all : Logic.term list -> block
 val assert_check : check -> block
 val assert_all : check list -> block
 val scope : block -> block
+val isolate_guards : block -> block
 val cite_checks : cited_key:Resolve.Names.key -> block -> block
 val export_assumptions : include_asserts:bool -> block -> Logic.term list
 val top_guards : block -> Logic.term

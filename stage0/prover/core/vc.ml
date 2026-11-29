@@ -82,6 +82,10 @@ let assert_check check = [ Assert check ]
 let assert_all checks = List.map (fun check -> Assert check) checks
 let scope = function [] -> [] | body -> [ Scope body ]
 
+let isolate_guards = function
+  | [] -> []
+  | body -> [ Branch [ { guard = Logic.Boolean true; body } ] ]
+
 let rec has_hole (block : block) =
   List.exists
     (function
@@ -129,7 +133,7 @@ let export_assumptions ~include_asserts (block : block) =
     | Guard cond :: rest -> walk (cond :: local_path) acc rest
     | Assert check :: rest ->
         let extras =
-          if not include_asserts then []
+          if (not include_asserts) || check.holds_when <> [] then []
           else
             let goal_part =
               if Option.is_none check.isolated && check.goal <> Logic.Boolean false then

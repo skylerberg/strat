@@ -44,7 +44,6 @@ let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_bod
     | _ -> Encoding.sort_of result_type
   in
   let own_syms = List.map (fun (_, _, sym, _, _) -> sym) param_binders in
-  let returned = ref None in
   let lam_ctx : Places.context =
     {
       ctx with
@@ -64,21 +63,15 @@ let build_canonical_lambda ~lower_statements (ctx : Places.context) ~(lambda_bod
       termination = None;
       infos = lambda_body.locals;
       provided_mut = [];
-      path = [];
-      exits =
-        {
-          Places.no_exits with
-          on_return = (fun _ _ _ value _ -> Option.iter (fun term -> returned := Some term) value);
-        };
     }
   in
   let binder_sorts = List.map (fun (_, _, sym, _, sort) -> (sym, sort)) param_binders in
-  let body_vc, _ =
+  let body_vc, (out : Places.outcome) =
     Symbols.with_binders symbols binder_sorts (fun () ->
         Vc.build (fun builder ->
             lower_statements builder lam_ctx lam_store lambda_body.code.statements))
   in
-  match !returned with
+  match Places.merge_return_values out.exits.returns with
   | None -> Env.raise_unsupported Whole_definition Unreadable_function_value
   | Some body_term ->
       let ev = Vc.flatten_to_evaluated body_vc body_term in

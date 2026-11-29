@@ -269,7 +269,7 @@ let lower_pull_for ~lower_statements vc (ctx : Places.context) (store : Store.t)
          (Store.bind after_next frame.part_key frame.part_ty pulled_part)
          frame.part_ty pulled_part)
   in
-  let body_vc, body_out, continue_exits, _, back_edge_vc =
+  let body_vc, fallthrough_guard, body_out, _, back_edge_vc =
     Loops.run_iteration_body ~lower_statements ctx iter_store ~prefix_vc:pulled_valid_vc
       ~bindings:bindings.statements
       ~prepare:(fun _ ->
@@ -286,8 +286,8 @@ let lower_pull_for ~lower_statements vc (ctx : Places.context) (store : Store.t)
   in
   Loops.finish_loop vc ctx ~loop started
     ~extra_after_head_vc:(iter_bound_vc @ pre_next_measure_vc @ next_vc @ after_next_model_vc)
-    ~iteration_bounds ~leave_mode:Uncounted ~has_more ~iter_prefix_vc:[] ~body_vc ~body_out
-    ~continue_exits ~step_cost_vc ~back_edge_vc ~failed_vc:[]
+    ~iteration_bounds ~leave_mode:Uncounted ~has_more ~iter_prefix_vc:[] ~body_vc ~fallthrough_guard
+    ~body_out ~step_cost_vc ~back_edge_vc ~failed_vc:[]
     ~normal_exit:(Some (Logic.not_ has_more, after_next))
     ~advance_for_cost:(fun target_store ->
       Store.with_visited target_store (Some frame.next_visited_for_cost))

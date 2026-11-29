@@ -1,18 +1,7 @@
-let with_path (ctx : Places.context) guard =
-  if guard = Logic.Boolean true then ctx else { ctx with path = guard :: ctx.path }
-
-let prepend_exits (outer : Places.block_outcome) (inner : Places.block_outcome) :
-    Places.block_outcome =
-  {
-    value = inner.value;
-    breaks = outer.breaks @ inner.breaks;
-    cancels = outer.cancels @ inner.cancels;
-  }
-
 let rec lower_statements vc (ctx : Places.context) (store : Store.t) (stmts : Mir.statement list) :
     Places.outcome =
   match stmts with
-  | [] -> { Places.fallthrough = Some store; breaks = []; cancels = [] }
+  | [] -> Places.continue_with store
   | stmt :: rest -> (
       let stmt_vc, out = Vc.build (fun builder -> lower_statement builder ctx store stmt) in
       Vc.emit_block vc stmt_vc;
@@ -20,11 +9,10 @@ let rec lower_statements vc (ctx : Places.context) (store : Store.t) (stmts : Mi
       | None -> out
       | Some next_store ->
           let guard = Vc.top_guards stmt_vc in
-          let rest_out = lower_statements vc (with_path ctx guard) next_store rest in
+          let rest_out = lower_statements vc ctx next_store rest in
           {
             fallthrough = rest_out.fallthrough;
-            breaks = out.breaks @ Places.guard_exits guard rest_out.breaks;
-            cancels = out.cancels @ Places.guard_cancels guard rest_out.cancels;
+            exits = Places.append_exits out.exits (Places.guard_exits guard rest_out.exits);
           })
 
 and lower_block vc (ctx : Places.context) (store : Store.t) (block : Mir.block) :
@@ -49,7 +37,7 @@ and lower_block vc (ctx : Places.context) (store : Store.t) (block : Mir.block) 
         (next_store, term))
       out.fallthrough
   in
-  { value; breaks = out.breaks; cancels = out.cancels }
+  { value; exits = out.exits }
 
 and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Places.block_outcome))
     (else_vc, (else_out : Places.block_outcome)) : Places.block_outcome =
@@ -59,20 +47,20 @@ and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Pl
         Vc.emit_guard inner guard;
         Vc.emit_block inner body)
   in
-  let breaks =
-    Places.guard_exits condition then_out.breaks @ Places.guard_exits not_cond else_out.breaks
-  and cancels =
-    Places.guard_cancels condition then_out.cancels @ Places.guard_cancels not_cond else_out.cancels
+  let exits =
+    Places.append_exits
+      (Places.guard_exits condition then_out.exits)
+      (Places.guard_exits not_cond else_out.exits)
   in
   let emit_one_sided live_guard live_vc dead_guard dead_vc (dead_out : Places.block_outcome) =
-    if dead_out.breaks = [] && dead_out.cancels = [] then (
+    if not (Places.has_exits dead_out.exits) then (
       emit_dead dead_guard dead_vc;
       Vc.emit_guard vc live_guard;
       Vc.emit_block vc live_vc)
     else (
       Vc.emit_branch vc
         [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ];
-      Vc.emit_guard vc live_guard)
+      Vc.emit_guard vc (Logic.( &&& ) live_guard (Vc.top_guards live_vc)))
   in
   let value =
     match (then_out.value, else_out.value) with
@@ -109,33 +97,31 @@ and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Pl
           [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ];
         None
   in
-  { value; breaks; cancels }
+  { value; exits }
 
 and lower_choice vc (ctx : Places.context) (store : Store.t) (choice : Mir.choice) :
     Places.block_outcome =
   let bind_block vc ctx current_store block next =
-    let out = lower_block vc ctx current_store block in
+    let block_vc, out = Vc.build (fun builder -> lower_block builder ctx current_store block) in
+    Vc.emit_block vc block_vc;
     match out.value with
-    | None -> { Places.empty_block_outcome with breaks = out.breaks; cancels = out.cancels }
-    | Some (after, term) -> prepend_exits out (next after term)
+    | None -> { Places.empty_block_outcome with exits = out.exits }
+    | Some (after, term) ->
+        let guard = Vc.top_guards block_vc in
+        let next_out : Places.block_outcome = next after term in
+        {
+          Places.value = next_out.value;
+          exits = Places.append_exits out.exits (Places.guard_exits guard next_out.exits);
+        }
   in
   match choice with
   | Conditional { condition; then_; else_ } ->
       bind_block vc ctx store condition (fun after_cond cond_term ->
-          let then_arm =
-            Vc.build (fun builder -> lower_block builder (with_path ctx cond_term) after_cond then_)
-          and else_arm =
-            Vc.build (fun builder ->
-                lower_block builder (with_path ctx (Logic.not_ cond_term)) after_cond else_)
-          in
+          let then_arm = Vc.build (fun builder -> lower_block builder ctx after_cond then_)
+          and else_arm = Vc.build (fun builder -> lower_block builder ctx after_cond else_) in
           merge_two_arms vc ctx ~condition:cond_term then_arm else_arm)
   | Connective { connective; left; right } ->
       bind_block vc ctx store left (fun after_left left_term ->
-          let eval_right_on =
-            match connective with
-            | Language.Connective.And | Implies -> left_term
-            | Or -> Logic.not_ left_term
-          in
           let short_arm =
             ( [],
               {
@@ -144,8 +130,7 @@ and lower_choice vc (ctx : Places.context) (store : Store.t) (choice : Mir.choic
               } )
           in
           let right_vc, right_out =
-            Vc.build (fun builder ->
-                lower_block builder (with_path ctx eval_right_on) after_left right)
+            Vc.build (fun builder -> lower_block builder ctx after_left right)
           in
           let merged =
             match connective with
@@ -174,32 +159,25 @@ and lower_choice vc (ctx : Places.context) (store : Store.t) (choice : Mir.choic
         | [ { Mir.tests; guard = None; value } ] ->
             bind_block vc ctx current_store tests (fun after_test test_term ->
                 Vc.emit_assume vc test_term;
-                lower_block vc ctx after_test value)
+                let out = lower_block vc ctx after_test value in
+                { out with exits = Places.guard_exits test_term out.exits })
         | { Mir.tests; guard; value } :: rest ->
             bind_block vc ctx current_store tests (fun after_test test_term ->
                 let matched_arm =
                   Vc.build (fun builder ->
-                      let inner_ctx = with_path ctx test_term in
                       match guard with
-                      | None -> lower_block builder inner_ctx after_test value
+                      | None -> lower_block builder ctx after_test value
                       | Some guard_block ->
-                          bind_block builder inner_ctx after_test guard_block
+                          bind_block builder ctx after_test guard_block
                             (fun after_guard guard_term ->
                               let val_arm =
-                                Vc.build (fun vb ->
-                                    lower_block vb (with_path inner_ctx guard_term) after_guard
-                                      value)
+                                Vc.build (fun vb -> lower_block vb ctx after_guard value)
                               and fall_arm =
-                                Vc.build (fun fb ->
-                                    lower_cases fb
-                                      (with_path inner_ctx (Logic.not_ guard_term))
-                                      after_guard rest)
+                                Vc.build (fun fb -> lower_cases fb ctx after_guard rest)
                               in
-                              merge_two_arms builder inner_ctx ~condition:guard_term val_arm
-                                fall_arm))
+                              merge_two_arms builder ctx ~condition:guard_term val_arm fall_arm))
                 and unmatched_arm =
-                  Vc.build (fun builder ->
-                      lower_cases builder (with_path ctx (Logic.not_ test_term)) after_test rest)
+                  Vc.build (fun builder -> lower_cases builder ctx after_test rest)
                 in
                 merge_two_arms vc ctx ~condition:test_term matched_arm unmatched_arm)
       in
@@ -412,14 +390,10 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       match choice_out.value with
       | None ->
           if is_spec then Env.raise_unsupported Whole_definition Nonreturning_specification_call
-          else { Places.terminated with breaks = choice_out.breaks; cancels = choice_out.cancels }
+          else { Places.terminated with exits = choice_out.exits }
       | Some (next_store, term) ->
           let next_store = bind_or_write vc ctx ~is_spec next_store target target_ty term in
-          {
-            fallthrough = Some next_store;
-            breaks = choice_out.breaks;
-            cancels = choice_out.cancels;
-          })
+          { fallthrough = Some next_store; exits = choice_out.exits })
   | Assert_by_bit_vector { names; condition; code; _ } when not is_spec ->
       Spec_lower.lower_assert_by_bit_vector ~lower_block vc ctx store ~location
         ~origin:statement.origin ~names ~condition ~code
@@ -440,22 +414,41 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       Loops.lower_while ~lower_statements ~lower_block vc ctx store ~loop ~condition ~body ~failed
         ~compared
   | For { loop; iteration; part; elements; bindings; body; exits } when not is_spec -> (
-      let out =
-        For_loops.lower_for ~lower_statements ~lower_block vc ctx store ~loop ~iteration ~part
-          ~elements ~bindings ~body
+      let out_vc, out =
+        Vc.build (fun builder ->
+            For_loops.lower_for ~lower_statements ~lower_block builder ctx store ~loop ~iteration
+              ~part ~elements ~bindings ~body)
       in
+      Vc.emit_block vc out_vc;
       match (out.fallthrough, exits) with
       | Some next, Some (winner, resume_exits) ->
+          let guard = Vc.top_guards out_vc in
           let res = Forks.lower_resume ~lower_statements vc ctx next ~winner ~exits:resume_exits in
-          { res with breaks = out.breaks @ res.breaks; cancels = out.cancels @ res.cancels }
+          { res with exits = Places.append_exits out.exits (Places.guard_exits guard res.exits) }
       | _ -> out)
   | Fork { concurrent; branches; exits; _ } when not is_spec ->
       Forks.lower_fork ~lower_statements vc ctx store ~concurrent ~branches ~exits
   | Provide { target; provided; body; _ } when not is_spec ->
       Forks.lower_provide ~lower_block vc ctx store ~target ~provided ~body
   | Yield { mode; part } when not is_spec ->
-      ctx.exits.on_yield vc store mode (Lends.eval_yielded vc ctx store part) part statement.origin;
-      Places.terminated
+      let value = Lends.eval_yielded vc ctx store part in
+      {
+        Places.terminated with
+        exits =
+          {
+            Places.empty_exits with
+            yields =
+              [
+                {
+                  edge = { path = []; store };
+                  mode;
+                  value;
+                  yielded = part;
+                  origin = statement.origin;
+                };
+              ];
+          };
+      }
   | Jump (Return returned) ->
       let value =
         match returned with
@@ -471,12 +464,24 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
       in
       let popped, store = Store.pop_all_lends store in
       let store = if is_spec then store else Lends.finish_lends vc ctx store popped in
-      ctx.exits.on_return vc ctx.path store value statement.origin;
-      Places.terminated
-  | Jump Break when not is_spec -> { Places.terminated with breaks = [ { path = []; store } ] }
+      {
+        Places.terminated with
+        exits =
+          {
+            Places.empty_exits with
+            returns = [ { edge = { path = []; store }; value; origin = statement.origin } ];
+          };
+      }
+  | Jump Break when not is_spec ->
+      {
+        Places.terminated with
+        exits = { Places.empty_exits with breaks = [ { path = []; store } ] };
+      }
   | Jump Continue when not is_spec ->
-      ctx.exits.on_continue vc ctx.path store;
-      Places.terminated
+      {
+        Places.terminated with
+        exits = { Places.empty_exits with continues = [ { path = []; store } ] };
+      }
   | Jump (Cancel { winner; number; returned; _ }) when not is_spec ->
       Forks.lower_cancel vc ctx store ~winner ~number ~returned
   | Jump Unreachable ->
@@ -507,7 +512,6 @@ let eval_spec ~in_axiom (spec_ctx : Spec.context) (formula : Mir.formula) : Vc.e
       visited = spec_ctx.visited;
     }
   in
-  let returned = ref None in
   let spec_runner = Capabilities.enter_pure spec_ctx.runner in
   let ctx =
     Places.make_context spec_runner ~is_ghost:true
@@ -523,11 +527,6 @@ let eval_spec ~in_axiom (spec_ctx : Spec.context) (formula : Mir.formula) : Vc.e
           expected_sort;
         }
       ~lambdas:(if Array.length formula.lambdas > 0 then formula.lambdas else spec_ctx.lambdas)
-      ~exits:
-        {
-          Places.no_exits with
-          on_return = (fun _ _ _ v _ -> Option.iter (fun term -> returned := Some term) v);
-        }
       ~source:spec_ctx.source ~substitution:spec_ctx.substitution ~infos:formula.locals
   in
   let binder_sorts = List.map (fun (sym, sort, _) -> (sym, sort)) spec_ctx.binders in
@@ -536,7 +535,7 @@ let eval_spec ~in_axiom (spec_ctx : Spec.context) (formula : Mir.formula) : Vc.e
         Vc.build (fun builder -> lower_block builder ctx store formula.value))
   in
   let term =
-    match (out.value, !returned) with
+    match (out.value, Places.merge_return_values out.exits.returns) with
     | Some (_, term), _ | None, Some term -> term
     | None, None ->
         if expected_sort = Logic.Bool && Vc.has_hole vc then Logic.Boolean true
@@ -551,10 +550,13 @@ let make_runner ?induction_bound ?find_induction_premise ?check_spec_call env sy
   { env; symbols; eval_spec; induction_bound; find_induction_premise; check_spec_call }
 
 let lower_body vc (runner : Spec.runner) ~lambda_costs ~source ~substitution ~is_ghost
-    ?(lambdas = [||]) ?charges ?(exits = Places.no_exits) ~termination (store : Store.t)
-    (body : Mir.body) =
+    ?(lambdas = [||]) ?charges ~termination (store : Store.t) (body : Mir.body) : Places.outcome =
   let ctx =
-    Places.make_context runner ~lambda_costs ~is_ghost ~lambdas ?charges ?termination ~exits ~source
+    Places.make_context runner ~lambda_costs ~is_ghost ~lambdas ?charges ?termination ~source
       ~substitution ~infos:body.locals
   in
-  ignore (lower_statements vc ctx store body.code.statements)
+  let body_vc, out =
+    Vc.build (fun builder -> lower_statements builder ctx store body.code.statements)
+  in
+  Vc.emit_block vc (Vc.isolate_guards body_vc);
+  out

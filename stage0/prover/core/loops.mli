@@ -86,9 +86,10 @@ val run_iteration_body :
   ?bindings:Mir.statement list ->
   prepare:(Store.t -> 'prepared * (Vc.builder -> Store.t -> unit)) ->
   Mir.statement list ->
-  Vc.block * Places.outcome * (Logic.term * Store.t) list * 'prepared option * Vc.block
+  Vc.block * Logic.term * Places.outcome * 'prepared option * Vc.block
 
 val finish_loop :
+  ?failed_exits:Places.exits ->
   Vc.builder ->
   Places.context ->
   loop:Mir.loop ->
@@ -99,8 +100,8 @@ val finish_loop :
   has_more:Logic.term ->
   iter_prefix_vc:Vc.block ->
   body_vc:Vc.block ->
+  fallthrough_guard:Logic.term ->
   body_out:Places.outcome ->
-  continue_exits:(Logic.term * Store.t) list ->
   step_cost_vc:Vc.block ->
   back_edge_vc:Vc.block ->
   failed_vc:Vc.block ->

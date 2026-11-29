@@ -3,20 +3,13 @@ let eval_initializer (runner : Spec.runner) ~source ~substitution (code : Mir.t)
     let init_runner =
       { runner with induction_bound = None; find_induction_premise = None; check_spec_call = None }
     in
-    let returned = ref None in
-    let vc =
-      Vc.build_block (fun builder ->
+    let vc, out =
+      Vc.build (fun builder ->
           Lower.lower_body builder init_runner ~lambda_costs:(Charges.create_lambda_costs ())
             ~source ~substitution ~is_ghost:false ~lambdas:code.lambdas ~termination:None
-            ~exits:
-              {
-                Places.no_exits with
-                on_return =
-                  (fun _ _ _ value _ -> Option.iter (fun term -> returned := Some term) value);
-              }
             Store.empty code.body)
     in
-    Option.map (fun term -> Vc.flatten_to_evaluated vc term) !returned
+    Option.map (Vc.flatten_to_evaluated vc) (Places.merge_return_values out.exits.returns)
   with Env.Unsupported _ -> None
 
 let rec drop_parameter_branches parameter_symbols (term : Logic.term) =
@@ -75,9 +68,8 @@ let eval_body_cost (runner : Spec.runner) metric path (signature : Types.signatu
           Charges.create_tracker runner ~lambda_costs ~substitution ~promises:[]
             ~body:(Some code.body)
         in
-        let spents = ref [] in
-        let body_vc =
-          Vc.build_block (fun builder ->
+        let body_vc, out =
+          Vc.build (fun builder ->
               Locals.iter
                 (fun key term ->
                   Option.iter
@@ -85,25 +77,19 @@ let eval_body_cost (runner : Spec.runner) metric path (signature : Types.signatu
                     (Locals.find_opt key store.types))
                 store.locals;
               Lower.lower_body builder runner ~lambda_costs ~source ~substitution ~is_ghost:false
-                ~lambdas:code.lambdas ~charges:tracker ~termination:None
-                ~exits:
-                  {
-                    Places.no_exits with
-                    on_return =
-                      (fun _ _ ret_store result_opt _ ->
-                        let raw = Store.lookup_spent ret_store counter in
-                        let spent =
-                          match (metric, result_opt) with
-                          | Language.Metric.Time, Some res ->
-                              Logic.add raw
-                                (Potentials.compute_potential env runner.symbols result_type res)
-                          | _ -> raw
-                        in
-                        spents := spent :: !spents);
-                  }
-                store code.body)
+                ~lambdas:code.lambdas ~charges:tracker ~termination:None store code.body)
         in
-        match !spents with
+        let spents =
+          List.map
+            (fun ({ edge; value; _ } : Places.return_exit) ->
+              let raw = Store.lookup_spent edge.store counter in
+              match (metric, value) with
+              | Language.Metric.Time, Some res ->
+                  Logic.add raw (Potentials.compute_potential env runner.symbols result_type res)
+              | _ -> raw)
+            out.exits.returns
+        in
+        match spents with
         | [] -> None
         | first :: rest ->
             let most = List.fold_left Logic.larger first rest in
