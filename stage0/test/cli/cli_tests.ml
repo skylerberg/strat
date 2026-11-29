@@ -770,13 +770,6 @@ let () =
       | exception Manifest.Malformed { line = 3; _ } -> ()
       | _ -> fail "accepted")
 
-let edit start stop replacement = Diagnostic.replace (Source.make_span start stop) replacement
-
-let () =
-  test "edits apply at the offsets of the text they were made for" (fun () ->
-      expect_string ~expected:"A bb C"
-        (Diagnostic.apply_edits "a bb c" [ edit 0 1 "A"; edit 5 6 "C" ]))
-
 let () =
   test "check proves, and reports each unproven obligation" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.next_count) ] in

@@ -19,7 +19,7 @@ type context = {
   lookups : Lookups.t;
   package : Path.package;
   list_bounds : Interface.Impls.bounds;
-  mode_keywords : (Core.id, Core.mode_keyword) Hashtbl.t;
+  mode_keywords : (Source.node_id, Source.node_id) Hashtbl.t;
   bare_names : (Core.id, string) Hashtbl.t Lazy.t;
   places_without_keyword : (Core.id, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
@@ -212,8 +212,7 @@ let find_owned_scrutinee context (root : Place.root) : Catalog.Ownership.scrutin
 
 let collect context (mir : Mir.Graph.t) ~mode_keywords =
   List.iter
-    (fun (keyword : Core.mode_keyword) ->
-      Hashtbl.replace context.mode_keywords keyword.place keyword)
+    (fun (place, written) -> Hashtbl.replace context.mode_keywords place written)
     mode_keywords;
   let visit_body (body : Mir.Graph.body) =
     Array.iteri
@@ -270,5 +269,5 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
 
 let cover_with_mode_keyword context (place : Core.origin) : Core.origin Catalog.range =
   match find_mode_keyword context place with
-  | Some { written; _ } -> { covering = [ Written written; place ] }
+  | Some written -> { covering = [ Written written; place ] }
   | None -> { covering = [ place ] }

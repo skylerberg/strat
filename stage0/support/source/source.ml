@@ -115,12 +115,6 @@ let compute_line_index source offset =
 
 let compute_line_start source offset = source.line_starts.(compute_line_index source offset)
 
-let compute_fragment_line_start text offset =
-  let rec scan_back at =
-    if at > 0 && text.[at - 1] <> '\n' && text.[at - 1] <> '\r' then scan_back (at - 1) else at
-  in
-  scan_back (min offset (String.length text))
-
 let compute_line_end source offset =
   let index = compute_line_index source offset in
   if index + 1 < Array.length source.line_starts then

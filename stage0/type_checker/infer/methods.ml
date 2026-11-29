@@ -323,8 +323,8 @@ and check_static_call state env ?expected (value : Syntax.expression) type_ (mem
           | None, receiver :: rest, Some (Type_overload method_path | List_overload method_path) ->
               let inner =
                 match receiver.value.kind with
-                | Mode (mode, inner) ->
-                    State.note_mode_keyword state receiver.value mode inner;
+                | Mode (_, inner) ->
+                    State.note_mode_keyword state receiver.value inner;
                     inner
                 | _ -> receiver.value
               in

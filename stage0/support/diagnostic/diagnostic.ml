@@ -598,7 +598,6 @@ module Code = struct
     | Too_many_diagnostics -> "too_many_diagnostics"
 end
 
-type 'span edit = { span : 'span; replacement : string }
 type severity = Error | Warning
 
 type 'span diagnostic = {
@@ -617,30 +616,9 @@ let show_severity : severity -> string = function Error -> "error" | Warning -> 
 type reported = Reported
 
 let reported_elsewhere = Reported
-let replace span replacement = { span; replacement }
 
 let show_count count singular plural =
   Printf.sprintf "%d %s" count (if count = 1 then singular else plural)
-
-let apply_edits text (edits : Source.span edit list) =
-  let edits =
-    List.stable_sort
-      (fun (left : Source.span edit) (right : Source.span edit) ->
-        compare left.span.start right.span.start)
-      edits
-  in
-  let buffer = Buffer.create (String.length text) in
-  let position =
-    List.fold_left
-      (fun position (edit : Source.span edit) ->
-        if edit.span.start < position then invalid_arg "Diagnostic.apply_edits: overlapping edits";
-        Buffer.add_substring buffer text position (edit.span.start - position);
-        Buffer.add_string buffer edit.replacement;
-        edit.span.stop)
-      0 edits
-  in
-  Buffer.add_substring buffer text position (String.length text - position);
-  Buffer.contents buffer
 
 let show_location source offset =
   let line, column = Source.compute_position source offset in
