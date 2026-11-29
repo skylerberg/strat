@@ -1,0 +1,47 @@
+val find_bounds : Types.ty -> (Z.t * Z.t) option
+val is_numeric : Types.ty -> bool
+val find_float_format : Types.ty -> (int * int) option
+val is_bool : Types.ty -> bool
+val make_constructor_symbol : Types.ty -> string option -> Logic.symbol
+val make_selector_symbol : Types.ty -> string option -> string -> Logic.symbol
+val is_standard_equal : Path.t -> bool
+val sequence_path : Path.t
+val make_sequence_type : Types.ty -> Types.ty
+val find_type_interface : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
+val find_visible_type : Env.t -> Types.ty -> (Types.type_interface * Types.substitution) option
+val find_constructors : Env.t -> Types.ty -> (string option * (string * Types.ty) list) list option
+val find_field_type : Env.t -> Types.ty -> string option -> string -> Types.ty option
+val sort_of : Types.ty -> Logic.sort
+
+val list_constructors :
+  Env.t -> Types.ty -> (Logic.symbol * (Logic.symbol * Logic.sort) list) list option
+
+val is_equality_identity : Env.t -> ?seen:Types.ty list -> Types.ty -> bool
+val make_in_range : Types.ty -> Logic.term -> Logic.term
+
+val make_in_values :
+  Types.ty -> Logic.term -> low:Logic.term -> high:Logic.term -> inclusive:bool -> Logic.term
+
+val substitute_declared_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
+val substitute_type : Env.t -> Types.substitution -> Types.ty -> Types.ty
+val find_impl : Env.t -> Types.trait_reference -> Types.ty -> (Path.t * Types.substitution) option
+val select_field : Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term
+
+val replace_field :
+  Env.t -> Types.ty -> string option -> string -> Logic.term -> Logic.term -> Logic.term
+
+val replace_part :
+  Env.t ->
+  Types.ty ->
+  Logic.term ->
+  string list ->
+  (Types.ty -> Logic.term -> Logic.term) ->
+  Logic.term option
+
+val find_sequence_element : Env.t -> Types.substitution -> Types.ty -> Types.ty
+
+val compute_place_type :
+  Env.t -> Types.substitution -> Mir.local_info array -> Mir.place -> Types.ty
+
+val list_method_type_arguments :
+  Types.trait_reference -> self_type:Types.ty -> Types.argument list -> Types.argument list
