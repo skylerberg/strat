@@ -1070,8 +1070,8 @@ let list_entries ~resolve_type ~parameters (clauses : Syntax.type_clause list) =
 let derive_type lookups (declarations : Resolve.Namespace.module_declarations)
     ({ declaration; file; item; _ } : Resolve.Namespace.declared_definition) =
   match item.value.kind with
-  | Type_definition { is_tuple; generics; body; clauses; _ }
-    when declaration.key.ordinal = 0 && item.positions.syntax_errors = [] ->
+  | Type_definition { is_tuple; generics; body; clauses; _ } when item.positions.syntax_errors = []
+    ->
       let type_path = declaration.key.path in
       let is_written trait =
         List.exists
@@ -1124,6 +1124,7 @@ let derive_type lookups (declarations : Resolve.Namespace.module_declarations)
                       reject (Derived_and_written { at; written = shown })
                   | Some (Ordered | Hash) when not is_equal_derived ->
                       reject (Derived_without_equal { at; written = shown })
+                  | Some _ when declaration.key.ordinal > 0 -> (impls, rejections)
                   | Some kind ->
                       ( ( file,
                           make_impl_top_level ~type_item:item

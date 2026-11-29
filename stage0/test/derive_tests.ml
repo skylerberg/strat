@@ -6,6 +6,11 @@ let expect_one_diagnostic = Support.expect_one_diagnostic ~check
 let expect_no_diagnostics = Support.expect_no_diagnostics ~check
 let expect_codes = Support.expect_codes ~check
 
+let check_bodies packages =
+  Database.For_testing.list_diagnostics
+    [ Resolve; Derive; Interface; Infer ]
+    (Support.make_database packages)
+
 let () =
   Harness.test "only a record derives Default" (fun () ->
       expect_one_diagnostic Fixtures.Derive.variant_type_deriving_default "types.cannot_derive";
@@ -35,4 +40,11 @@ let () =
         ~says:"The type already has a written `impl` of `Equal`");
   Harness.test "a derived Ordered needs a derived Equal, not a written one" (fun () ->
       expect_codes Fixtures.Derive.equal_written_and_ordered_derived
-        [ "types.cannot_derive"; "types.cannot_derive" ])
+        [ "types.cannot_derive"; "types.cannot_derive" ]);
+  Harness.test "a redefined type reports the errors of its derives clause" (fun () ->
+      expect_codes Fixtures.Derive.redefined_type_deriving_iterable
+        [ "resolve.duplicate_definition"; "types.not_derivable" ]);
+  Harness.test "a redefined type's derives clause derives nothing for the first definition"
+    (fun () ->
+      Support.expect_codes ~check:check_bodies Fixtures.Derive.redefined_type_deriving_equal
+        [ "resolve.duplicate_definition"; "types.no_impl" ])
