@@ -497,9 +497,14 @@ let rec list_conjuncts = function
   | Operation (And, parts) -> List.concat_map list_conjuncts parts
   | term -> [ term ]
 
+let rec list_condition_conjuncts = function
+  | Boolean true -> []
+  | Operation (And, [ outer; inner ]) -> list_condition_conjuncts outer @ [ inner ]
+  | condition -> [ condition ]
+
 let nest_under_conditions facts =
   let split = function
-    | Operation (Implies, [ condition; fact ]) -> (list_conjuncts condition, fact)
+    | Operation (Implies, [ condition; fact ]) -> (list_condition_conjuncts condition, fact)
     | fact -> ([], fact)
   in
   let rec nest stated entries =
