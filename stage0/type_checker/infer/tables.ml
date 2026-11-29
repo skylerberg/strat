@@ -3,7 +3,6 @@ type local = Syntax.id
 type trait_method = {
   trait : Types.trait_reference;
   name : string;
-  receiver : Path.receiver;
   self_type : Types.ty;
   instantiation : Types.instantiation;
 }
@@ -98,7 +97,6 @@ type specification_call =
       metric : Language.Metric.t;
       trait : Types.trait_reference;
       name : string;
-      receiver : Path.receiver;
       self_type : Types.ty;
     }
 
@@ -149,10 +147,9 @@ let create size =
 
 let make_method_call ?lends trait (method_ : Well_known.method_) ~self_type ~result arguments : call
     =
-  let { Well_known.name; receiver; _ } = Well_known.locate_method method_ in
+  let { Well_known.name; _ } = Well_known.locate_method method_ in
   {
-    callee =
-      Trait_method { trait; name; receiver; self_type; instantiation = Types.no_instantiation };
+    callee = Trait_method { trait; name; self_type; instantiation = Types.no_instantiation };
     arguments =
       List.mapi
         (fun index (expression, mode) -> { expression; core_argument_index = index; mode })

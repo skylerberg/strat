@@ -35,24 +35,13 @@ let describe : Package.t -> Nodes.description = function
             (Printf.sprintf "Only %s implement `%s`, so `%s` cannot: %s." implementors
                (Path.show trait) (Path.show type_) reason);
         ]
-  | Method_name_clash { header; for_type; method_name; holder; clash } ->
+  | Method_name_clash { header; for_type; method_name; holder; trait } ->
       let held = describe_holder method_name holder in
       make Method_name_clash (Build.at header)
         [
           Text
-            (match clash with
-            | Same_receiver { receiver; trait } ->
-                Printf.sprintf "`%s` has %s, which takes %s, so it cannot also get one from `%s`."
-                  (Types.show for_type) held (Path.show_receiver receiver) (Types.show_trait trait)
-            | Other_package ->
-                Printf.sprintf
-                  "`%s` has %s, so only an `impl` in its own package can give it another."
-                  (Types.show for_type) held
-            | Unwritten { trait } ->
-                Printf.sprintf
-                  "`%s` has %s, so this `impl` can give it another only by writing it, and `%s` is \
-                   left to the body `%s` provides."
-                  (Types.show for_type) held method_name (Types.show_trait trait));
+            (Printf.sprintf "`%s` has %s, so it cannot also get one from `%s`."
+               (Types.show for_type) held (Types.show_trait trait));
         ]
   | Overlapping_impls { header; trait; for_type } ->
       make Overlapping_impls (Build.at header)

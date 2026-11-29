@@ -27,7 +27,7 @@ val show_key : key -> string
 val cover_names : Syntax.name list -> Source.origin Catalog.range
 val cover_path : Syntax.path -> Source.origin Catalog.range
 val extract_signature_name : Syntax.signature -> Syntax.name
-val classify_receiver : Syntax.parameter list -> Path.receiver
+val classify_receiver : Syntax.parameter list -> Language.Mode.t option
 
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
 
@@ -121,8 +121,6 @@ module Scope : sig
 end
 
 val lookup_member : lookups -> from:Path.module_ -> Path.t -> Path.t lookup
-val list_member_lookups : lookups -> from:Path.module_ -> Path.t -> string -> Path.t lookup list
-val choose_member : Path.t lookup list -> Path.t -> Path.t lookup
 val map_visible : ('visible -> 'converted) -> 'visible lookup -> 'converted lookup
 val choose_visible : 'visible lookup list -> 'visible lookup
 val collect_visible : 'visible lookup list -> 'visible list lookup

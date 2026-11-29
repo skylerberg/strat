@@ -167,21 +167,19 @@ let find_shadowed_constant (lookups : Lookups.t) ~(names : Resolve.Names.lookups
   | _ -> None
 
 let read_method_signature lookups ~owner (method_ : Types.trait_method) =
-  let path =
-    Path.Method { owner; name = method_.method_name; receiver = method_.method_receiver }
-  in
+  let path = Path.Method { owner; name = method_.method_name } in
   match find_declared_signature lookups path with
   | Some signature -> signature
   | None ->
       Compiler_bug.raise_bug ~stage:"Interface" "the method `%s` has no signature" (Path.show path)
 
-let find_method_of_trait (interface : Types.trait_interface) ~name ~receiver =
+let find_method_of_trait (interface : Types.trait_interface) ~name =
   List.find_opt
-    (fun declared -> Types.is_implemented_by interface declared ~name ~receiver)
+    (fun (declared : Types.trait_method) -> declared.method_name = name)
     interface.methods
 
-let find_trait_method lookups trait ~name ~receiver =
-  Option.bind (find_trait_interface lookups trait) (find_method_of_trait ~name ~receiver)
+let find_trait_method lookups trait ~name =
+  Option.bind (find_trait_interface lookups trait) (find_method_of_trait ~name)
 
 let is_specification = function
   | Environment.Function_interface signature

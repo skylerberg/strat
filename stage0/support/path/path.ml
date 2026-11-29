@@ -46,11 +46,9 @@ let show_package_directory package = String.concat "/" (list_package_parts packa
 let show_file file =
   String.concat "/" (show_package_directory file.module_.package :: list_file_names file)
 
-type receiver = Static | Instance of Language.Mode.t
-
 type t =
   | Top of { module_ : module_; name : string }
-  | Method of { owner : t; name : string; receiver : receiver }
+  | Method of { owner : t; name : string }
   | Member_constant of { owner : t; name : string }
   | Default of { owner : t; variant : string option; name : string }
   | Impl of { module_ : module_; trait : reference; for_type : t; is_derived : bool }
@@ -64,7 +62,7 @@ and argument = Named of reference | Parameter of string | Count of Z.t | Constan
 let standard_package = { owner = None; name = "standard" }
 let make_standard_module modules = { package = standard_package; modules }
 let make_standard_path modules name = Top { module_ = make_standard_module modules; name }
-let make_capability_method capability name = Method { owner = capability; name; receiver = Static }
+let make_capability_method capability name = Method { owner = capability; name }
 
 let is_entry_point = function
   | Top { module_ = { modules = []; _ }; name = "main" } -> true
@@ -100,10 +98,6 @@ and is_resolved_argument = function
   | Constant path -> is_resolved path
   | Parameter _ | Count _ -> true
 
-let show_receiver = function
-  | Static -> "no `self`"
-  | Instance mode -> "`" ^ Language.Mode.show_prefix mode ^ "self`"
-
 let rec show_name = function
   | Top { name; _ } | Test { name; _ } -> name
   | Impl { trait; is_derived = true; _ } -> show_name trait.path
@@ -116,12 +110,7 @@ let rec show_name = function
 
 let rec show = function
   | Top { module_; name } -> show_module module_ ^ "." ^ name
-  | Method { owner; name; receiver } -> (
-      let base = show owner ^ "." ^ name in
-      match receiver with
-      | Static | Instance Read -> base
-      | Instance mode -> base ^ "(" ^ Language.Mode.show_prefix mode ^ "self)")
-  | Member_constant { owner; name } -> show owner ^ "." ^ name
+  | Method { owner; name } | Member_constant { owner; name } -> show owner ^ "." ^ name
   | Default { owner; variant = None; name } -> Printf.sprintf "%s(%s)" (show owner) name
   | Default { owner; variant = Some variant; name } ->
       Printf.sprintf "%s.%s(%s)" (show owner) variant name

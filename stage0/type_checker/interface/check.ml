@@ -408,11 +408,9 @@ let name_signature_declaring_traits lookups (signature : Types.signature) =
 let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_body
     (written : Types.signature) ~(trait_path : Path.t) (trait : Types.trait_interface) =
   let name = Resolve.Names.extract_signature_name signature in
-  let receiver = Resolve.Names.classify_receiver signature.parameters in
   match
     List.find_opt
-      (fun (restated : Types.restated_method) ->
-        restated.restated_name = name.text && restated.restated_receiver = receiver)
+      (fun (restated : Types.restated_method) -> restated.restated_name = name.text)
       trait.restated
   with
   | None -> ()
@@ -420,7 +418,7 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
       let declared_by = restated.declared_by in
       let original =
         Definition.read_method_signature state.lookups ~owner:restated.declared_by
-          { method_name = name.text; method_receiver = receiver; provided = false }
+          { method_name = name.text; method_receiver = None; provided = false }
       in
       let is_added (clause : Syntax.clause) =
         match clause.kind with Ensures _ | Cost _ -> true | _ -> false
@@ -447,7 +445,7 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
           (Restated_body { at = Written name.id; name = name.text; declared_by })
       else if not (List.exists is_added signature.clauses) then
         Checking.report state
-          (Redeclared_method { at = Written name.id; declared_by; name = name.text; receiver })
+          (Redeclared_method { at = Written name.id; declared_by; name = name.text })
       else
         let self = Types.Parameter (Types.make_self_parameter trait_path) in
         let substitution =
@@ -546,10 +544,7 @@ let check (state : Checking.state) =
             let has_body = match definition.kind with Function _ -> true | _ -> false in
             let is_restated =
               List.exists
-                (fun (restated : Types.restated_method) ->
-                  restated.restated_name = name.text
-                  && restated.restated_receiver
-                     = Resolve.Names.classify_receiver signature.parameters)
+                (fun (restated : Types.restated_method) -> restated.restated_name = name.text)
                 trait.restated
             in
             if not (has_body || is_restated) then check_defaults_without_body state signature;

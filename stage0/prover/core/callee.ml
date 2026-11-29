@@ -1,7 +1,6 @@
 type trait_method = {
   trait : Types.trait_reference;
   name : string;
-  receiver : Path.receiver;
   self_type : Types.ty;
   evidence : Types.evidence;
 }
@@ -71,15 +70,14 @@ let add_restated_clauses (environment : State.environment) (method_ : trait_meth
             clauses with
             bindings =
               bind_generics environment
-                (Path.Method
-                   { owner = subtrait.trait; name = method_.name; receiver = method_.receiver })
+                (Path.Method { owner = subtrait.trait; name = method_.name })
                 instantiation
                 ~fixed:
                   (Contracts.make_trait_substitution environment.lookups subtrait method_.self_type);
           })
         (Contracts.list_restated_clauses environment
            ~packages:(Operations.list_impl_packages environment method_.self_type)
-           ~self_type:method_.self_type method_.trait method_.name method_.receiver);
+           ~self_type:method_.self_type method_.trait method_.name);
   }
 
 let bind_clauses substitution_of (clauses : State.clauses) =
@@ -113,7 +111,7 @@ let rec resolve_target (frame : State.frame) (written : _ Core.target) =
           trait_method = None;
           capability_method = None;
         }
-  | Trait_method { trait; name; receiver; evidence; self_type; instantiation } ->
+  | Trait_method { trait; name; evidence; self_type; instantiation } ->
       let instantiation = substitute_instantiation instantiation in
       let evidence =
         Interface.Impls.resolve_evidence frame.environment.lookups.interface frame.substitution
@@ -123,12 +121,11 @@ let rec resolve_target (frame : State.frame) (written : _ Core.target) =
         {
           trait = { trait with trait_arguments = substitute_arguments frame trait.trait_arguments };
           name;
-          receiver;
           self_type = Encoding.substitute_type frame self_type;
           evidence;
         }
       in
-      let declaration = Path.Method { owner = trait.trait; name; receiver } in
+      let declaration = Path.Method { owner = trait.trait; name } in
       let declaration_substitution =
         bind_generics frame.environment declaration instantiation
           ~fixed:
@@ -138,7 +135,7 @@ let rec resolve_target (frame : State.frame) (written : _ Core.target) =
       let path, substitution =
         match evidence with
         | Impl { impl; substitution } | Derived_for_view { viewed = impl; substitution } ->
-            let path = Path.Method { owner = impl; name; receiver } in
+            let path = Path.Method { owner = impl; name } in
             (path, bind_generics frame.environment path instantiation ~fixed:substitution)
         | Bound -> (declaration, declaration_substitution)
       in
@@ -148,7 +145,7 @@ let rec resolve_target (frame : State.frame) (written : _ Core.target) =
           contract =
             Option.map
               (add_restated_clauses frame.environment method_ instantiation)
-              (Contracts.find_method_contract frame.environment method_.trait name receiver evidence);
+              (Contracts.find_method_contract frame.environment method_.trait name evidence);
           substitution_of =
             bind_clauses (fun clauses ->
                 if clauses.inherited then declaration_substitution else substitution);

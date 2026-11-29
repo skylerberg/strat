@@ -254,7 +254,7 @@ test "caller with Panic" uses Panic {
   earlier defaulted parameters (`connect(host, secure: false)`).
 - Clauses (`uses`, `modifies`, `requires`, `ensures`, `decreases`, `cost`) sit
   between the signature and `{`.
-- There is no overloading by argument type; definition order in a file does not
+- There is no overloading; definition order in a file does not
   matter.
 - `if` is an expression (both branches must share a type when used as a value;
   `if` without `else` has type `Unit`).
@@ -419,7 +419,10 @@ fn tail(items: List[Int64]) -> view List[Int64]
 }
 
 fn first_name(names: List[String]) -> Option[String] {
-  names.get(0).map(fn(name) { name.copy() })
+  match names.get(0) {
+    Some(name) => Some(name.copy())
+    None => None
+  }
 }
 
 test "views and lending" {
@@ -545,15 +548,8 @@ test "records, tuple types, and invariants" {
 Methods are named `Type.method` in the type's package. A method taking `self`,
 `mut self`, or `own self` is called with dot syntax (`frame.area()`) or
 qualified (`Rectangle.area(frame)`); a method without `self` is an associated
-function/constructor (`Rectangle.square(10)`).
-
-A method may have up to three overloads differing only in `self`'s mode,
-selected by the call-site mode keyword:
-
-```text
-fn List[Element: Copyable].filter(self, keep: fn(Element) -> Bool) -> List[Element]
-fn List[Element].filter(own self, keep: fn(Element) -> Bool) -> List[Element]
-```
+function/constructor (`Rectangle.square(10)`). Truss has no overloading: every
+method on a type or trait has a unique name.
 
 ```truss
 type Rectangle(width: UInt32, height: UInt32)
@@ -1034,7 +1030,7 @@ test "providing fakes" uses RunForever {
   }
   assert size == Ok(5)
   assert disk.text(Path.new("notes.txt.bak")) == Some("hello")
-  assert screen.output() == "archived notes.txt\n"
+  assert screen.captured_output() == "archived notes.txt\n"
   let clock = time.FixedClock(time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000))
   assert (provide clock { stamp("started") }) == "1700000000 started"
 }
@@ -1632,7 +1628,7 @@ test "lambdas, capability parameters, and callback contracts" {
   provide mut screen {
     visit_all(["a", "b"], visit: fn(name) { Console.print_line(name) })
   }
-  assert screen.output() == "a\nb\n"
+  assert screen.captured_output() == "a\nb\n"
   assert pick([1, 2, 3], choose: fn(count) { count - 1 }) == 3
   assert halved(Some(4)) == Some(2)
   let is_even = parity_check()
@@ -2002,9 +1998,9 @@ test "cursors" {
 | Syntax | Trait | Key methods |
 |---|---|---|
 | `for x in xs` | `Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) lends Element` |
-| `for x in mut xs` | `IterableMut` | `element(mut self, position: UInt64) lends mut Element` |
+| `for x in mut xs` | `IterableMut` | `element_mut(mut self, position: UInt64) lends mut Element` |
 | `for x in own xs` | `IntoCursor` | `cursor(own self)` |
-| `xs[k]` | `Index` / `IndexMut` | `contains_key(self, key)`, `at(self, key) lends Output` |
+| `xs[k]` | `Index` / `IndexMut` | `contains_key(self, key)`, `at(self, key) lends Output`, `at_mut(mut self, key) lends mut Output` |
 | `xs[k] = v` | `IndexAssign` | Insert/update entry (as on `Map`) |
 
 `Iterable` automatically provides `map`, `filter`, and `fold`. Both

@@ -17,16 +17,9 @@ let mangle_text value =
          | character -> Printf.sprintf "_C%02X_" (Char.code character))
        (List.of_seq (String.to_seq value)))
 
-let mangle_receiver : Path.receiver -> string = function
-  | Static -> render_marker "Static"
-  | Instance Read -> ""
-  | Instance Mut -> render_marker "Mut"
-  | Instance Own -> render_marker "Own"
-
 let rec mangle_path : Path.t -> string = function
   | Top { module_; name } -> mangle_module_path module_ ^ "__" ^ name
-  | Method { owner; name; receiver = method_receiver } ->
-      mangle_path owner ^ "_" ^ name ^ mangle_receiver method_receiver
+  | Method { owner; name } -> mangle_path owner ^ "_" ^ name
   | Member_constant { owner; name } -> mangle_path owner ^ render_marker "Member" ^ name
   | Default { owner; variant; name } ->
       mangle_path owner

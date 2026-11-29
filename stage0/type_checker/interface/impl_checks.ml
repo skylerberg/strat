@@ -130,20 +130,13 @@ let check_impl (state : Checking.state) (written_members : Syntax.impl_member Sy
           let written_methods =
             List.filter_map
               (fun (member : Resolve.Names.key) ->
-                match member.path with
-                | Method { name; receiver; _ } -> Some (name, receiver)
-                | _ -> None)
+                match member.path with Method { name; _ } -> Some name | _ -> None)
               (state.elaboration.names.list_contained state.key)
           in
           List.iter
             (function
               | Impls.Provides method_ ->
-                  let is_written =
-                    List.exists
-                      (fun (name, receiver) ->
-                        Types.is_implemented_by trait method_ ~name ~receiver)
-                      written_methods
-                  in
+                  let is_written = List.mem method_.method_name written_methods in
                   if (not is_written) && not method_.provided then
                     Checking.report state
                       (Missing_method
@@ -322,8 +315,8 @@ let check_callback_contracts (state : Checking.state) (name : Syntax.name) ~trai
                  }))
         (list_callback_contracts (elaboration.names.read_definition key))
 
-let check_impl_method (state : Checking.state) (name : Syntax.name) (receiver : Path.receiver)
-    (written : Types.signature) (impl : Types.impl_interface) =
+let check_impl_method (state : Checking.state) (name : Syntax.name)
+    (receiver : Language.Mode.t option) (written : Types.signature) (impl : Types.impl_interface) =
   let list_bounds = Checking.list_bounds state in
   match find_conformance state.lookups ~list_bounds impl with
   | None -> ()
@@ -333,8 +326,7 @@ let check_impl_method (state : Checking.state) (name : Syntax.name) (receiver : 
       | None -> (
           match
             List.find_opt
-              (fun (restated : Types.restated_method) ->
-                restated.restated_name = name.text && restated.restated_receiver = receiver)
+              (fun (restated : Types.restated_method) -> restated.restated_name = name.text)
               trait.restated
           with
           | Some restated ->
@@ -352,7 +344,7 @@ let check_impl_method (state : Checking.state) (name : Syntax.name) (receiver : 
                 (Undeclared_method
                    { at = Written name.id; trait = impl.implements.trait; name = name.text }))
       | Some implemented -> (
-          if trait.is_capability && not (receiver = Instance Read || receiver = Instance Mut) then
+          if trait.is_capability && not (receiver = Some Read || receiver = Some Mut) then
             Checking.report state (Capability_method_receiver { at = Written name.id })
           else if
             (not trait.is_capability) && implemented.declared.provided

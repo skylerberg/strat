@@ -1,10 +1,5 @@
 type holder = Own | Of_list of Types.ty
 
-type clash =
-  | Same_receiver of { receiver : Path.receiver; trait : Types.trait_reference }
-  | Other_package
-  | Unwritten of { trait : Types.trait_reference }
-
 type t =
   | Impl_location of { header : Source.origin; trait : Types.trait_reference; for_type : Types.ty }
   | Sealed_trait_impl of {
@@ -18,7 +13,7 @@ type t =
       for_type : Types.ty;
       method_name : string;
       holder : holder;
-      clash : clash;
+      trait : Types.trait_reference;
     }
   | Overlapping_impls of {
       header : Source.origin;

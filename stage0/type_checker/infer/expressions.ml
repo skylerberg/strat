@@ -99,7 +99,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | Member (base, member) -> (
       match State.find_head state value with
       | Some resolution -> Name_lookup.check_name state env value resolution
-      | None -> check_member_value state env ?expected value base member)
+      | None -> check_member_value state env value base member)
   | Bracket (base, items) -> check_bracket state env ?expected value base items
   | Call (callee, arguments) -> Methods.check_call state env ?expected value callee arguments
   | Try inner -> Operators.try_ state env value inner
@@ -206,7 +206,7 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
         implementations;
       Statements.check_block_value state env ?expected body
   | Block body -> Values.check_block state env ?expected body
-  | Method_cost_of { metric; trait; method_; receiver; self_type } ->
+  | Method_cost_of { metric; trait; method_; self_type } ->
       let self_type = Interface.Elaborator.elaborate_type (State.read_context state) self_type in
       State.elaborate state value.id
         (Specification_call
@@ -215,7 +215,6 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
                 metric;
                 trait = { trait; trait_arguments = []; associated = [] };
                 name = method_;
-                receiver;
                 self_type;
               }));
       Types.Integer
@@ -225,12 +224,12 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       Types.bool
   | Expression_error -> Types.Error Catalog.reported_elsewhere
 
-and check_member_value state env ?expected (value : Syntax.expression) (base : Syntax.expression)
+and check_member_value state env (value : Syntax.expression) (base : Syntax.expression)
     (member : Syntax.name) =
   match Instantiation.find_static state base with
-  | Some (Static_type type_) -> Name_lookup.check_static_member state ?expected value type_ member
+  | Some (Static_type type_) -> Name_lookup.check_static_member state value type_ member
   | Some (Static_trait (trait, trait_arguments)) ->
-      Name_lookup.check_trait_value_in_full state ?expected value trait ~trait_arguments member
+      Name_lookup.check_trait_value_in_full state value trait ~trait_arguments member
   | Some (Static_capability _) ->
       State.make_error_type state
         (Static_method_as_value { at = Written value.id; name = member.text })

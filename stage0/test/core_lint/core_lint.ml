@@ -9,8 +9,8 @@ let show_target : Core.operand Core.target -> string = function
   | Intrinsic { operation; _ } -> "intrinsic." ^ Intrinsic.show_operation operation
   | Indirect _ -> "a function value"
 
-let find_method_signature interface owner name receiver =
-  Interface.Definition.find_declared_signature interface (Method { owner; name; receiver })
+let find_method_signature interface owner name =
+  Interface.Definition.find_declared_signature interface (Method { owner; name })
 
 let find_declared_fields interface path arguments =
   Option.bind (Interface.Definition.find_type_interface interface path) (fun type_interface ->
@@ -106,9 +106,9 @@ let instantiate context (target : Core.operand Core.target) =
   | Intrinsic { operation; type_arguments } ->
       let signature = Intrinsic_signatures.make_signature operation in
       of_signature (make_substitution context signature.generics type_arguments ~subject) signature
-  | Trait_method { trait = reference; name; receiver; self_type; instantiation; _ } -> (
+  | Trait_method { trait = reference; name; self_type; instantiation; _ } -> (
       match
-        ( find_method_signature context.interface reference.trait name receiver,
+        ( find_method_signature context.interface reference.trait name,
           Interface.Definition.find_trait_interface context.interface reference.trait )
       with
       | Some signature, Some interface ->
@@ -123,7 +123,7 @@ let instantiate context (target : Core.operand Core.target) =
             signature
       | _ -> None)
   | Capability_method { capability; name } -> (
-      match find_method_signature context.interface capability name Static with
+      match find_method_signature context.interface capability name with
       | Some signature -> of_signature ~has_receiver:false Types.no_substitution signature
       | None -> None)
   | Indirect function_value -> (
@@ -492,13 +492,13 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Resolve.Names
     match target with
     | Function { path; _ } ->
         Option.map (of_signature ~has_receiver:true) (Interface.Impls.read_signature interface path)
-    | Trait_method { trait = reference; name; receiver; _ } ->
+    | Trait_method { trait = reference; name; _ } ->
         Option.map (of_signature ~has_receiver:true)
-          (find_method_signature interface reference.trait name receiver)
+          (find_method_signature interface reference.trait name)
     | Capability_method { capability; name } ->
         Option.map
           (of_signature ~has_receiver:false)
-          (find_method_signature interface capability name Static)
+          (find_method_signature interface capability name)
     | Intrinsic { operation; _ } ->
         Some (of_signature ~has_receiver:true (Intrinsic_signatures.make_signature operation))
     | Indirect function_value -> (

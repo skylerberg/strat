@@ -1133,18 +1133,17 @@ let () =
       expect_strings
         ~expected:[ "public fn String.trim(self) -> view String" ]
         (list_headers (run_show root "String.trim")));
-  test "the overloads of a method by its receiver's mode are shown together" (fun () ->
+  test "methods are shown by their exact name" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.point_with_a_sum_method) ] in
       expect_strings
         ~expected:[ "public fn List[Element].reverse(mut self)" ]
         (list_headers (run_show root "List.reverse"));
       expect_strings
-        ~expected:
-          [
-            "public fn String.to_bytes(self) -> List[UInt8]";
-            "public fn String.to_bytes(own self) -> List[UInt8]";
-          ]
-        (list_headers (run_show root "String.to_bytes")));
+        ~expected:[ "public fn String.to_bytes(self) -> List[UInt8]" ]
+        (list_headers (run_show root "String.to_bytes"));
+      expect_strings
+        ~expected:[ "public fn String.into_bytes(own self) -> List[UInt8]" ]
+        (list_headers (run_show root "String.into_bytes")));
   test "a type is shown with its methods and its impls" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.point_with_a_sum_method) ] in
       let headers = list_headers (run_show root "List") in
@@ -1469,13 +1468,13 @@ let () =
       let output = explain root "3:13" in
       if
         not
-          (String.includes ~affix:"means the definition demo.Counter.bump(mut self)" output
+          (String.includes ~affix:"means the definition demo.Counter.bump\n" output
           && String.includes ~affix:"fn Counter.bump(mut self)" output)
       then fail "wrote %s" output);
   test "explaining a method call's callee gives the method" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.counter) ] in
       let output = explain root "9:16" in
-      if not (String.includes ~affix:"means the definition demo.Counter.bump(mut self)" output) then
+      if not (String.includes ~affix:"means the definition demo.Counter.bump\n" output) then
         fail "wrote %s" output);
   test "explaining a variable where it is bound gives its type" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.counter) ] in
@@ -1534,8 +1533,7 @@ let () =
         (list_reads "dependents"
            (make_package [ ("main.truss", Fixtures.Cli.counter) ])
            "Counter.bump")
-        ~reader:"demo.bumped" ~parts:[ "checked body" ] ~reads:"interface"
-        ~of_:"demo.Counter.bump(mut self)");
+        ~reader:"demo.bumped" ~parts:[ "checked body" ] ~reads:"interface" ~of_:"demo.Counter.bump");
   test "a definition is found by its full path and by every suffix of its path" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.doubling) ] in
       List.iter

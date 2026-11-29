@@ -494,8 +494,21 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
                  (fun (row : Store.definition) -> row.key)
                  (Store.list_definitions store Main (Of_container container)))))
       row.container;
+    if row.kind = rank kinds Trait then begin
+      let consider_member member =
+        consider Traits_declaring (Ids.of_package package) member (fun () ->
+            Obj.repr (lookups.list_traits_declaring package member))
+      in
+      List.iter
+        (fun (contained : Store.definition) -> Option.iter consider_member contained.member)
+        (Store.list_definitions store Main (Of_container row.id));
+      List.iter
+        (fun ((contained : Store.definition), _) ->
+          if contained.container = Some row.id then Option.iter consider_member contained.member)
+        rows
+    end;
     match (key.path, row.member) with
-    | (Method { owner; name; _ } | Member_constant { owner; name }), Some member ->
+    | (Method { owner; name } | Member_constant { owner; name }), Some member ->
         consider Members (Ids.of_path owner) name (fun () ->
             Obj.repr (lookups.list_members owner name));
         consider Traits_declaring (Ids.of_package package) member (fun () ->

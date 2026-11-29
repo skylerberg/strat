@@ -414,7 +414,7 @@ let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
 
 let read_call (frame : State.frame) run (call : Mir.call) ~result_type =
   match (call.callee.target, call.arguments) with
-  | ( Trait_method { trait; name; receiver; _ },
+  | ( Trait_method { trait; name; _ },
       [
         { value = tested; _ };
         {
@@ -423,7 +423,7 @@ let read_call (frame : State.frame) run (call : Mir.call) ~result_type =
           _;
         };
       ] )
-    when Well_known.is_method Equal_equal (Method { owner = trait.trait; name; receiver }) ->
+    when Well_known.is_method Equal_equal (Method { owner = trait.trait; name }) ->
       let ty = compute_operand_type frame tested in
       Some
         ( frame,

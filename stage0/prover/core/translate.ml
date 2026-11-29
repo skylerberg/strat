@@ -354,9 +354,8 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   let trait_declaration =
     match (Interface.Impls.find_implemented_method lookups.interface path, path) with
     | Some { declaration; _ }, _ -> Some declaration
-    | None, Method { owner; name; receiver }
-      when Option.is_some
-             (Interface.Definition.find_trait_method lookups.interface owner ~name ~receiver) ->
+    | None, Method { owner; name }
+      when Option.is_some (Interface.Definition.find_trait_method lookups.interface owner ~name) ->
         Some path
     | None, _ -> None
   in

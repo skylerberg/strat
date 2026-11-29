@@ -14,7 +14,7 @@ let list_top_level (names : Resolve.Names.lookups) declarations =
       && names.find_container declaration.key = None)
     declarations
 
-let list_type_parts declarations (type_ : Path.t) =
+let list_type_parts names declarations (type_ : Path.t) =
   let is_member (declaration : Resolve.Names.declaration) =
     match declaration.key.path with
     | Method { owner; _ } | Member_constant { owner; _ } -> Path.equal owner type_
@@ -25,7 +25,7 @@ let list_type_parts declarations (type_ : Path.t) =
     | _ -> false
   in
   List.filter is_member declarations
-  @ Path_argument.list_array_methods_of_list declarations type_
+  @ Path_argument.list_array_methods_of_list names declarations type_
   @ List.filter is_impl declarations
 
 let list_target_declarations (names : Resolve.Names.lookups) packages :
@@ -42,7 +42,8 @@ let list_target_declarations (names : Resolve.Names.lookups) packages :
       let declared = Option.to_list (Option.map names.read_declaration (names.find_key path)) in
       match Resolve.Names.find_kind names path with
       | Some Type ->
-          declared @ list_type_parts (Path_argument.list_shown_declarations names packages) path
+          declared
+          @ list_type_parts names (Path_argument.list_shown_declarations names packages) path
       | Some (Function | Trait | Capability | Constant | Theorem) | None -> declared)
   | Trait_member { member; _ } ->
       Option.to_list (Option.map names.read_declaration (names.find_key member))

@@ -229,33 +229,23 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
         item;
       }
   in
-  let declare_method index ~container ~(owner : Names.declaration) ~is_capability
+  let declare_method index ~container ~(owner : Names.declaration)
       (item : Syntax.definition Syntax.item) =
     let declare = make_written index ~container ~visibility:owner.visibility item in
     let owner = owner.key.path in
     match item.value.kind with
     | Function { signature; _ } | Method_declaration signature ->
         let name = (Names.extract_signature_name signature).text in
-        declare
-          (if is_capability then Path.make_capability_method owner name
-           else Method { owner; name; receiver = Names.classify_receiver signature.parameters })
-          Method (signature.generics <> [])
+        declare (Method { owner; name }) Method (signature.generics <> [])
     | Definition_error { name = Some (Plain_name name | Member_name (_, name)); _ } ->
-        declare (Method { owner; name = name.text; receiver = Static }) Method false
+        declare (Method { owner; name = name.text }) Method false
     | _ -> None
   in
   let declare_top_level index (item : Syntax.definition Syntax.item) =
     let declare = make_written index ~visibility:(convert_visibility item.value.visibility) item in
     match item.value.kind with
-    | Function { signature = { name = Member_name (head, name); generics; parameters; _ }; _ } ->
-        declare
-          (Method
-             {
-               owner = resolve_owner head;
-               name = name.text;
-               receiver = Names.classify_receiver parameters;
-             })
-          Method (generics <> [])
+    | Function { signature = { name = Member_name (head, name); generics; _ }; _ } ->
+        declare (Method { owner = resolve_owner head; name = name.text }) Method (generics <> [])
     | Constant { name = Member_name (head, name); _ } ->
         declare
           (Member_constant { owner = resolve_owner head; name = name.text })
@@ -284,7 +274,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
         let owner = resolve_owner head in
         if intended = Some Intended_constant then
           declare (Member_constant { owner; name = name.text }) Member_constant false
-        else declare (Method { owner; name = name.text; receiver = Static }) Method false
+        else declare (Method { owner; name = name.text }) Method false
     | Function _ | Type_definition _ | Trait _ | Capability _ | Constant _ | Theorem _
     | Method_declaration _ | Definition_error _ ->
         Option.bind (find_entry item.value) (fun (entry : Names.entry) ->
@@ -311,18 +301,15 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
         let container = declare_top_level index top_level.definition in
         let owner =
           match (top_level.definition.value.kind, container) with
-          | (Trait _ | Impl _), Some container -> Some (container.declaration, false)
-          | Capability _, Some container -> Some (container.declaration, true)
+          | (Trait _ | Impl _ | Capability _), Some container -> Some container.declaration
           | _ -> None
         in
         let methods =
           match owner with
-          | Some (owner, is_capability) ->
+          | Some owner ->
               List.mapi
                 (fun offset method_item ->
-                  declare_method
-                    (index + 1 + offset)
-                    ~container:index ~owner ~is_capability method_item)
+                  declare_method (index + 1 + offset) ~container:index ~owner method_item)
                 top_level.methods
           | None -> []
         in

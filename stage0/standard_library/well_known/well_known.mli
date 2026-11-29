@@ -174,7 +174,7 @@ type field =
   | Result_ok_value
   | Result_err_error
 
-type method_location = { owner : t; name : string; receiver : Path.receiver }
+type method_location = { owner : t; name : string }
 
 val make_path : t -> Path.t
 val of_path : Path.t -> t option

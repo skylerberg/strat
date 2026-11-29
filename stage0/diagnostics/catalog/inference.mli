@@ -174,7 +174,6 @@ type t =
   | Type_arity of { at : Source.origin; type_path : Path.t; expected : int; given : int }
   | Not_a_type_argument of { at : Source.origin }
   | Hidden_member of { at : Source.origin; hidden : Path.t; visibility : Language.Visibility.t }
-  | No_receiver_overload of { at : Source.origin; name : string }
   | Old_arity of { at : Source.origin; given : int }
   | Final_misused of { at : Source.origin }
   | Identical_arity of { at : Source.origin; given : int }
@@ -216,11 +215,11 @@ type t =
       given : int;
     }
   | Receiver_missing_in_full_call of { at : Source.origin }
-  | Wrong_receiver_overload of {
+  | Wrong_receiver of {
       at : Source.origin;
       name : string;
-      wanted : Path.receiver;
-      overloads : Path.receiver list;
+      wanted : Language.Mode.t option;
+      expected : Language.Mode.t option;
     }
   | Missing_receiver_mode of { receiver : Source.origin; name : string }
   | Ambiguous_method_call of { at : Source.origin; type_ : Types.ty; name : string }
@@ -263,7 +262,7 @@ type t =
   | Method_as_field of { at : Source.origin; name : string }
   | Lending_function_value of { at : Source.origin }
   | View_passed_mut of { at : Source.origin }
-  | View_receiver of { at : Source.origin; name : string; receivers : Path.receiver list }
+  | View_receiver of { at : Source.origin; name : string; receiver : Language.Mode.t }
   | No_member of { at : Source.origin; type_ : Types.ty; name : string; list : string option }
   | Type_argument_count of { at : Source.origin; expected : int; given : int }
   | Type_for_value_argument of { at : Source.origin }

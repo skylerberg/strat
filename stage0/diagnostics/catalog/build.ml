@@ -20,8 +20,8 @@ let write_hidden path (visibility : Language.Visibility.t) =
 let rec show_callee (path : Path.t) =
   match path with
   | Top { name; _ } -> name
-  | Method { owner = Impl { for_type; _ }; name; _ }
-  | Method { owner = for_type; name; _ }
+  | Method { owner = Impl { for_type; _ }; name }
+  | Method { owner = for_type; name }
   | Member_constant { owner = for_type; name } ->
       show_callee for_type ^ "." ^ name
   | Default _ | Impl _ | Test _ | Law_proof _ | Unresolved _ -> Path.show path

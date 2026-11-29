@@ -13,9 +13,7 @@ let read (signatures : t) (interface : Interface.Lookups.t) path =
       signature
 
 let read_of_method signatures interface ~owner (method_ : Types.trait_method) =
-  let path =
-    Path.Method { owner; name = method_.method_name; receiver = method_.method_receiver }
-  in
+  let path = Path.Method { owner; name = method_.method_name } in
   match read signatures interface path with
   | Some signature -> signature
   | None ->
@@ -46,23 +44,17 @@ let find_declaration signatures (interface : Interface.Lookups.t) (target : _ Co
               substitution = Types.make_signature_substitution signature instantiation;
             }
       | None -> raise_bug "the callee `%s` has no signature" (Path.show path))
-  | Trait_method { trait; name; receiver; self_type; instantiation; _ } -> (
+  | Trait_method { trait; name; self_type; instantiation; _ } -> (
       let trait_interface = Interface.Definition.find_trait_interface interface trait.trait in
       match
-        ( Option.bind trait_interface (Interface.Definition.find_method_of_trait ~name ~receiver),
+        ( Option.bind trait_interface (Interface.Definition.find_method_of_trait ~name),
           trait_interface )
       with
       | Some method_, Some trait_interface ->
           let signature = read_of_method signatures interface ~owner:trait.trait method_ in
           Some
             {
-              definition =
-                Path.Method
-                  {
-                    owner = trait.trait;
-                    name = method_.method_name;
-                    receiver = method_.method_receiver;
-                  };
+              definition = Path.Method { owner = trait.trait; name = method_.method_name };
               signature;
               substitution =
                 Types.combine_substitutions
@@ -72,7 +64,7 @@ let find_declaration signatures (interface : Interface.Lookups.t) (target : _ Co
             }
       | _ -> raise_bug "`%s` has no method `%s`" (Path.show trait.trait) name)
   | Capability_method { capability; name } -> (
-      match Interface.Definition.find_trait_method interface capability ~name ~receiver:Static with
+      match Interface.Definition.find_trait_method interface capability ~name with
       | Some method_ ->
           Some
             {

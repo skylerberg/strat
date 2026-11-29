@@ -436,8 +436,7 @@ let () =
       | _ -> failwith "no impl"
     in
     match
-      Database.For_testing.read_core (Support.make_database packages)
-        (Method { owner; name; receiver = Instance Read })
+      Database.For_testing.read_core (Support.make_database packages) (Method { owner; name })
     with
     | Some (form, substitution) ->
         ( form,
@@ -475,9 +474,9 @@ let () =
       in
       match
         ( Database.For_testing.read_core (Support.make_database packages)
-            (Method { owner; name = "equal"; receiver = Instance Read }),
+            (Method { owner; name = "equal" }),
           Database.For_testing.read_core (Support.make_database packages)
-            (Method { owner; name = "not_equal"; receiver = Instance Read }) )
+            (Method { owner; name = "not_equal" }) )
       with
       | Some (_, derived), Some (_, inherited)
         when Types.list_arguments derived = [] && List.length (Types.list_arguments inherited) = 1

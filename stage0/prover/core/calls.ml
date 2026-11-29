@@ -172,9 +172,9 @@ let apply_logic_function (after : State.frame) (call : call) =
         ~result_type:call.result_type
     in
     (match (path, parameters) with
-    | Method { owner = Impl { trait; _ } as impl; name; receiver }, [ self ]
+    | Method { owner = Impl { trait; _ } as impl; name }, [ self ]
       when self.local = Self
-           && Well_known.is_method Model_model (Method { owner = trait.path; name; receiver }) ->
+           && Well_known.is_method Model_model (Method { owner = trait.path; name }) ->
         Models.rank_model after.environment after.query
           (Types.erase_views
              ((Interface.Impls.normalize after.environment.lookups.interface
@@ -483,10 +483,10 @@ let call_definition_without_a_contract (frame : State.frame) location (callee : 
       Without_contract (Some (frame, Encoding.arrive frame "result" result_type))
 
 let find_compiler_given_result (frame : State.frame) (callee : Callee.t)
-    ({ trait; self_type; evidence; name; receiver } : Callee.trait_method)
-    (values : State.passed list) ~declared_result_type =
+    ({ trait; self_type; evidence; name } : Callee.trait_method) (values : State.passed list)
+    ~declared_result_type =
   let operands = List.map (fun (passed : State.passed) -> passed.term) values in
-  let method_ = Well_known.find_method (Path.Method { owner = trait.trait; name; receiver }) in
+  let method_ = Well_known.find_method (Path.Method { owner = trait.trait; name }) in
   match (method_, evidence, operands) with
   | ( Some
         ( Fixed_width_integer_minimum_value | Fixed_width_integer_maximum_value

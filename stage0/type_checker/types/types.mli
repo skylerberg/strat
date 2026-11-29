@@ -277,13 +277,14 @@ val instantiate_variants : type_interface -> argument list -> variant list optio
 val list_field_types : type_interface -> ty list
 
 type associated_type = { associated_name : string; associated_bounds : trait_reference list }
-type trait_method = { method_name : string; method_receiver : Path.receiver; provided : bool }
 
-type restated_method = {
-  restated_name : string;
-  restated_receiver : Path.receiver;
-  declared_by : Path.t;
+type trait_method = {
+  method_name : string;
+  method_receiver : Language.Mode.t option;
+  provided : bool;
 }
+
+type restated_method = { restated_name : string; declared_by : Path.t }
 
 type trait_interface = {
   trait_generics : generic list;
@@ -303,14 +304,8 @@ type impl_interface = {
   for_type : ty;
   impl_uses : capability_set;
   capability_sets : (string * capability_set) list;
-  impl_methods : (string * Path.receiver) list;
+  impl_methods : string list;
 }
-
-val is_implemented_by :
-  trait_interface -> trait_method -> name:string -> receiver:Path.receiver -> bool
-
-val find_implementing_receiver :
-  trait_interface -> impl_interface -> trait_method -> Path.receiver option
 
 type constant_interface = { constant_type : ty }
 

@@ -120,8 +120,6 @@ let () =
       expect_proven Fixtures.Prover.operation_proven_where_a_bound_holds);
   Harness.test "expect returns the payload of an Option or a Result" (fun () ->
       expect_proven Fixtures.Prover.payloads_through_expect);
-  Harness.test "expect lends the payload of an Option it is lent" (fun () ->
-      expect_proven Fixtures.Prover.elements_lent_through_expect);
   Harness.test "a test that declares `Panic` lets its integer operations panic, as a function does"
     (fun () ->
       expect_codes Fixtures.Prover.test_indexing_by_a_sum_from_a_loop [ "prover.out_of_bounds" ]);
@@ -1251,7 +1249,7 @@ let () =
       expect_not_proven
         (couple ^ Fixtures.Prover.couple_loop_with_one_known_element)
         "prover.invariant");
-  Harness.test "an `IterableMut` impl's `element` must keep the collection's count" (fun () ->
+  Harness.test "an `IterableMut` impl's `element_mut` must keep the collection's count" (fun () ->
       expect_not_proven Fixtures.Prover.row_loop_changing_counts "prover.ensures");
   Harness.test "a loop over a range has visited its indexes" (fun () ->
       expect_proven Fixtures.Prover.range_loop_counted_by_visited);

@@ -3,7 +3,6 @@ val resolve_trait_method :
   Types.substitution ->
   trait:Types.trait_reference ->
   name:string ->
-  receiver:Path.receiver ->
   self_type:Types.ty ->
   instantiation:Types.instantiation ->
   evidence:Types.evidence ->
