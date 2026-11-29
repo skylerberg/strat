@@ -326,3 +326,19 @@ let lower_indirect_call vc (ctx : Places.context) (store : Store.t) ~callee_term
     | _ -> after_store
   in
   (after_store, result)
+
+let lower_assign vc (ctx : Places.context) (store : Store.t) ~target ~path ~instantiation
+    ~is_argument ~rvalue ~origin =
+  let env = ctx.runner.env in
+  let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
+  let store, fn_val = Rvalues.lower vc ctx store rvalue ~origin ~result_type in
+  let store = Places.write_place vc ctx store target fn_val in
+  let store =
+    Store.record_callable store fn_val (Named_function { path; instantiation; type_ = result_type })
+  in
+  if Option.is_some ctx.spec then
+    assume_function_ref vc ctx ~path ~instantiation ~fn_ty:result_type ~fn_val
+  else if not is_argument then
+    verify_function_ref vc ctx ~path ~instantiation ~fn_ty:result_type ~fn_val ~cb_opt:None
+      ~check_escaping:true ~origin;
+  Places.continue_with store

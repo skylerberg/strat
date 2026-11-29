@@ -52,6 +52,9 @@ let axioms_for_sequence (env : Env.t) ~include_ranges (element : Types.ty) : Log
       Logic.forall ~trigger:[ sliced ]
         ( [ (seq_var, seq_sort); (start_var, Logic.Int); (stop_var, Logic.Int) ],
           Logic.(valid_slice ==> equal (len sliced) (subtract stop start)) );
+      Logic.forall ~trigger:[ sliced ]
+        ( [ (seq_var, seq_sort); (start_var, Logic.Int); (stop_var, Logic.Int) ],
+          Logic.(equal start (int 0) &&& equal stop (len seq) ==> equal sliced seq) );
       Logic.forall
         ~trigger:[ at sliced idx ]
         ( [
@@ -71,6 +74,30 @@ let axioms_for_sequence (env : Env.t) ~include_ranges (element : Types.ty) : Log
             valid_slice &&& less_equal start idx &&& less idx stop
             ==> equal (at seq idx) (at sliced (subtract idx start))) );
     ]
+
+let axioms_for_element_field (env : Env.t) (type_ : Types.ty) ~variant ~field : Logic.term list =
+  let elem = Types.erase_views type_ in
+  match Encoding.find_field_type env elem variant field with
+  | Some field_ty -> (
+      let seq_var = Symbols.make_variable "seq.value" in
+      let idx_var = Symbols.make_variable "seq.index" in
+      let seq_sort = Encoding.sort_of (Encoding.make_sequence_type elem) in
+      let at_term =
+        Logic.Apply
+          (Encoding.make_sequence_at_symbol elem, [ Logic.Symbol seq_var; Logic.Symbol idx_var ])
+      in
+      let proj = Encoding.select_field env elem variant field at_term in
+      match Encoding.make_in_range field_ty proj with
+      | Logic.Boolean true -> []
+      | range ->
+          let body =
+            match variant with
+            | None -> range
+            | Some _ ->
+                Logic.(Is (Encoding.make_constructor_symbol elem variant, at_term) ==> range)
+          in
+          [ Logic.forall ~trigger:[ proj ] ([ (seq_var, seq_sort); (idx_var, Logic.Int) ], body) ])
+  | None -> []
 
 let make_length_in_range value =
   Logic.(less_equal (int 0) value &&& Encoding.make_in_range (Types.make_builtin Int64) value)

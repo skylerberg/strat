@@ -258,42 +258,39 @@ let axioms_for_valid (env : Env.t) ~eval_formula (ty : Types.ty) : Logic.term li
         let constructors =
           List.filter_map
             (fun (variant, fields) ->
-              let part_binders =
-                List.mapi
-                  (fun index (_, field_type) ->
-                    ( Symbols.make_variable "valid.part" ~numbers:[ index ],
-                      Encoding.sort_of field_type ))
-                  fields
-              in
-              let constructed =
-                Logic.Apply
-                  ( Encoding.make_constructor_symbol ty variant,
-                    List.map (fun (sym, _) -> Logic.Symbol sym) part_binders )
-              in
-              let valid_constructed = Logic.Apply (symbol, [ constructed ]) in
-              let part_valids =
-                List.map2
-                  (fun (_, field_type) (sym, _) ->
-                    fst
-                      (expand_validity env ~eval_formula ~validating:[ ty ]
-                         ~includes_invariants:true ~includes_ranges:true ~deep:true ~binders:[]
-                         field_type (Logic.Symbol sym)))
-                  fields part_binders
-              in
-              let has_rec_field = List.exists (fun (_, fty) -> is_recursive_field fty) fields in
-              let own_at_ctor = Logic.substitute [ (value_symbol, constructed) ] own_body in
-              let rhs = Logic.conjunction (own_at_ctor :: part_valids) in
-              let stmt =
-                if own_body <> Logic.Boolean true && not has_rec_field then
-                  Logic.equal valid_constructed rhs
-                else Logic.( ==> ) valid_constructed rhs
-              in
-              if stmt = Logic.Boolean true then None
+              if List.exists (fun (_, field_type) -> is_recursive_field field_type) fields then None
               else
-                Some
-                  (match part_binders with
-                  | [] -> stmt
-                  | _ -> Logic.forall ~trigger:[ valid_constructed ] (part_binders, stmt)))
+                let part_binders =
+                  List.mapi
+                    (fun index (_, field_type) ->
+                      ( Symbols.make_variable "valid.part" ~numbers:[ index ],
+                        Encoding.sort_of field_type ))
+                    fields
+                in
+                let constructed =
+                  Logic.Apply
+                    ( Encoding.make_constructor_symbol ty variant,
+                      List.map (fun (sym, _) -> Logic.Symbol sym) part_binders )
+                in
+                let valid_constructed = Logic.Apply (symbol, [ constructed ]) in
+                let part_valids =
+                  List.map2
+                    (fun (_, field_type) (sym, _) ->
+                      fst
+                        (expand_validity env ~eval_formula ~validating:[ ty ]
+                           ~includes_invariants:true ~includes_ranges:true ~deep:true ~binders:[]
+                           field_type (Logic.Symbol sym)))
+                    fields part_binders
+                in
+                let own_at_ctor = Logic.substitute [ (value_symbol, constructed) ] own_body in
+                let rhs = Logic.conjunction (own_at_ctor :: part_valids) in
+                let stmt = Logic.equal valid_constructed rhs in
+                if stmt = Logic.Boolean true || Logic.has_quantifier rhs then None
+                else
+                  Some
+                    (match part_binders with
+                    | [] -> stmt
+                    | _ -> Logic.forall ~trigger:[ valid_constructed ] (part_binders, stmt)))
             shape
         in
         (fields, constructors)

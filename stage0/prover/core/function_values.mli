@@ -1,12 +1,3 @@
-val assume_function_ref :
-  Vc.builder ->
-  Places.context ->
-  path:Path.t ->
-  instantiation:Types.instantiation ->
-  fn_ty:Types.ty ->
-  fn_val:Logic.term ->
-  unit
-
 val verify_function_ref :
   Vc.builder ->
   Places.context ->
@@ -18,6 +9,18 @@ val verify_function_ref :
   check_escaping:bool ->
   origin:Core.origin ->
   unit
+
+val lower_assign :
+  Vc.builder ->
+  Places.context ->
+  Store.t ->
+  target:Mir.place ->
+  path:Path.t ->
+  instantiation:Types.instantiation ->
+  is_argument:bool ->
+  rvalue:Mir.rvalue ->
+  origin:Core.origin ->
+  Places.outcome
 
 val lower_indirect_call :
   Vc.builder ->

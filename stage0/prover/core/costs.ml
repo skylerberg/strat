@@ -103,11 +103,19 @@ type polarity = Grows | Shrinks | Both
 
 let flip = function Grows -> Shrinks | Shrinks -> Grows | Both -> Both
 
-let rewrite_choices_as_most =
-  Logic.map_bottom_up (function
-    | Logic.Operation (Ite, [ _; left; right ]) ->
-        Logic.Apply (Logic.Symbol.Cost_most, [ left; right ])
-    | other -> other)
+let rec rewrite_choices_as_most = function
+  | Logic.Operation (Ite, [ _; left; right ]) ->
+      Logic.Apply
+        (Logic.Symbol.Cost_most, [ rewrite_choices_as_most left; rewrite_choices_as_most right ])
+  | Logic.Operation (((Add | Subtract | Negate | Multiply) as op), arguments) ->
+      Logic.Operation (op, List.map rewrite_choices_as_most arguments)
+  | Logic.Apply
+      ( ((Logic.Symbol.Cost_most | Logic.Symbol.Integer_log | Logic.Symbol.Integer_power) as symbol),
+        arguments ) ->
+      Logic.Apply (symbol, List.map rewrite_choices_as_most arguments)
+  | Logic.Apply (symbol, arguments) when symbol = credit_symbol ->
+      Logic.Apply (symbol, List.map rewrite_choices_as_most arguments)
+  | other -> other
 
 let rewrite_most_as_choices =
   Logic.map_bottom_up (function

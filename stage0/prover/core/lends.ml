@@ -92,8 +92,8 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
       | Storage_element { storage_place; storage_type; index; origin; _ } ->
           let current = Places.read_place vc ctx store storage_place in
           let read_before =
-            Sequences.read_element env ~source:ctx.source ~origin ~is_ghost:true storage_type
-              current index
+            Sequences.read_element env ~source:ctx.source ~origin ~is_ghost:true
+              ~assume_valid:(Option.is_none ctx.spec) storage_type current index
           in
           let write_ev =
             Sequences.write_element env symbols ~source:ctx.source ~origin storage_type current
@@ -101,9 +101,11 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
           in
           Vc.emit_assumes vc write_ev.frame_assumptions;
           Vc.emit_assumes vc write_ev.commit_assumptions;
-          Vc.emit_block vc
-            (Potentials.assume_element_potential_change env symbols storage_type ~before:current
-               ~after:write_ev.term ~replaced:read_before.term ~written:final_val);
+          if List.exists (fun ((counter : Costs.counter), _) -> counter.amortized) store.costs.spent
+          then
+            Vc.emit_block vc
+              (Potentials.assume_element_potential_change env symbols storage_type ~before:current
+                 ~after:write_ev.term ~replaced:read_before.term ~written:final_val);
           Places.write_place vc ctx store storage_place write_ev.term
       | Contract_call
           {

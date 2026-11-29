@@ -17,10 +17,15 @@ let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
   | _, Termination -> Some (Types.Built_in Run_forever)
   | _ -> None
 
-let rec sanitize_definition_triggers symbols (term : Logic.term) : Logic.term =
+let rec sanitize_definition_triggers ~drop_untriggered symbols (term : Logic.term) : Logic.term =
   let has_defined =
     Logic.exists_subterm (function
       | Logic.Apply (sym, _) -> Symbols.is_defined symbols sym
+      | _ -> false)
+  in
+  let has_non_defined_apply =
+    Logic.exists_subterm (function
+      | Logic.Apply (sym, _) -> not (Symbols.is_defined symbols sym)
       | _ -> false)
   in
   let rewrite_trigger body trigger =
@@ -34,18 +39,24 @@ let rec sanitize_definition_triggers symbols (term : Logic.term) : Logic.term =
   in
   match term with
   | Logic.Forall (vars, triggers, body) ->
-      let body = sanitize_definition_triggers symbols body in
-      let triggers =
-        if List.exists has_defined triggers then List.filter_map (rewrite_trigger body) triggers
-        else triggers
-      in
-      Logic.Forall (vars, triggers, body)
-  | Logic.Exists (vars, body) -> Logic.Exists (vars, sanitize_definition_triggers symbols body)
+      let body = sanitize_definition_triggers ~drop_untriggered:false symbols body in
+      if triggers <> [] && List.exists has_defined triggers then
+        match List.filter_map (rewrite_trigger body) triggers with
+        | [] when drop_untriggered -> Logic.Boolean true
+        | sanitized -> Logic.Forall (vars, sanitized, body)
+      else if
+        drop_untriggered && triggers = [] && has_defined body && not (has_non_defined_apply body)
+      then Logic.Boolean true
+      else Logic.Forall (vars, triggers, body)
+  | Logic.Exists (vars, body) ->
+      Logic.Exists (vars, sanitize_definition_triggers ~drop_untriggered:false symbols body)
   | Logic.Operation (op, args) ->
-      Logic.Operation (op, List.map (sanitize_definition_triggers symbols) args)
+      Logic.Operation
+        (op, List.map (sanitize_definition_triggers ~drop_untriggered:false symbols) args)
   | Logic.Apply (sym, args) ->
-      Logic.Apply (sym, List.map (sanitize_definition_triggers symbols) args)
-  | Logic.Is (sym, arg) -> Logic.Is (sym, sanitize_definition_triggers symbols arg)
+      Logic.Apply (sym, List.map (sanitize_definition_triggers ~drop_untriggered:false symbols) args)
+  | Logic.Is (sym, arg) ->
+      Logic.Is (sym, sanitize_definition_triggers ~drop_untriggered:false symbols arg)
   | (Logic.Integer _ | Boolean _ | Bits _ | Symbol _) as atom -> atom
 
 let is_trivially_valid = function
@@ -134,8 +145,15 @@ let build_obligation (runner : Spec.runner) (axioms : Axioms.t) ~substitution ~o
             {
               declarations = Symbols.list_declarations runner.symbols;
               facts =
-                List.map (sanitize_definition_triggers runner.symbols) (closed_axioms @ local_facts);
-              goal = sanitize_definition_triggers runner.symbols goal;
+                List.filter
+                  (function Logic.Boolean true -> false | _ -> true)
+                  (List.map
+                     (sanitize_definition_triggers ~drop_untriggered:true runner.symbols)
+                     closed_axioms)
+                @ List.map
+                    (sanitize_definition_triggers ~drop_untriggered:false runner.symbols)
+                    local_facts;
+              goal = sanitize_definition_triggers ~drop_untriggered:false runner.symbols goal;
             }
           in
           let prepared =

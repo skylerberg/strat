@@ -16,6 +16,7 @@ val read_element :
   source:Env.source ->
   origin:Core.origin ->
   is_ghost:bool ->
+  ?assume_valid:bool ->
   Types.ty ->
   Logic.term ->
   Logic.term ->

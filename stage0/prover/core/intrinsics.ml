@@ -118,9 +118,56 @@ let eval_runtime (env : Env.t) (symbols : Symbols.t) (operation : Intrinsic.runt
   match operation with
   | System_is_os _ | System_is_architecture _ -> pure (Logic.Symbol (Logic.Symbol.System operation))
   | Libc_number number -> pure (Logic.Symbol (Logic.Symbol.Libc_number number))
+  | Environment_entry ->
+      let term = Logic.Symbol (Symbols.fresh symbols "runtime" (Encoding.sort_of result_type)) in
+      let byte = Types.make_builtin UInt8 in
+      let model = make_storage_model byte term in
+      let len = Sequences.make_length byte model in
+      let index = Symbols.make_variable "entry.index" in
+      let at = Sequences.make_at byte model (Logic.Symbol index) in
+      let nonzero =
+        Logic.forall
+          ( [ (index, Logic.Int) ],
+            Logic.(
+              less_equal (int 0) (Symbol index)
+              &&& less (Symbol index) len
+              ==> not_ (equal at (int 0))) )
+      in
+      Vc.make_evaluated
+        ~assumptions:[ Validity_theory.make_valid_term env result_type term; nonzero ]
+        term
   | _ ->
       let term = Logic.Symbol (Symbols.fresh symbols "runtime" (Encoding.sort_of result_type)) in
       Vc.make_evaluated ~assumptions:[ Validity_theory.make_valid_term env result_type term ] term
+
+let eval_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~origin ~result_type
+    (operation : Intrinsic.operation) ~type_arguments ~arg_types ~arg_origins ~arg_terms :
+    Vc.evaluated =
+  let location = Env.locate env source origin in
+  match operation with
+  | Scalar scalar ->
+      let types =
+        match List.filter_map (function Types.Type ty -> Some ty | _ -> None) type_arguments with
+        | [] -> ( match arg_types with [] -> [ result_type ] | operand_types -> operand_types)
+        | types -> types
+      in
+      Operations.eval_primitive ~is_spec env symbols ~source ~origin scalar types arg_terms
+        ~arguments:arg_origins ~fallback:(fun () ->
+          Logic.Symbol
+            (Symbols.fresh symbols
+               (if is_spec then "spec_op" else "result")
+               (Encoding.sort_of result_type)))
+  | Buffer buffer ->
+      eval_buffer env symbols ~source ~origin buffer type_arguments result_type arg_terms
+  | Runtime runtime -> eval_runtime env symbols runtime result_type
+  | Lend Storage_at -> (
+      match (arg_types, arg_terms) with
+      | [ storage_ty; _ ], [ storage; index ] ->
+          Sequences.read_storage_element env ~source ~origin ~is_ghost:is_spec storage_ty storage
+            index
+      | _ ->
+          Env.raise_unsupported location
+            (Intrinsic_at_parameter { operation; parameter = result_type }))
 
 let eval_libc_call (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost
     (function_ : Libc.function_) result_type operands ~changed : Vc.evaluated =

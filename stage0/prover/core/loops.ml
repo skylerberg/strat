@@ -319,7 +319,7 @@ let finish_loop vc (ctx : Places.context) ~(loop : Mir.loop) (started : _ starte
         normal_exits @ break_exits)
   in
   Vc.emit_block vc (started.before_head_defs_vc @ head_defs_vc @ after_head_defs_vc);
-  if body_out.breaks = [] then (
+  if body_out.breaks = [] && body_out.cancels = [] then (
     Vc.emit_scope vc (fun inner ->
         Vc.emit_guard inner has_more;
         Vc.emit_block inner (iter_prefix_vc @ body_vc @ step_cost_vc @ back_edge_vc @ cost_check_vc));

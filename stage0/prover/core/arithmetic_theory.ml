@@ -27,7 +27,23 @@ let axioms_for_rank (env : Env.t) ~declare (ty : Types.ty) : Types.ty list * Log
               ( [ (value_symbol, sort); (idx_sym, Logic.Int) ],
                 Logic.(less_equal (int 0) idx &&& less idx len ==> less elem_rank parent_rank) );
           ] )
-    | None -> ([], [])
+    | None -> (
+        let buffer_element =
+          match Encoding.find_storage_element ty with
+          | Some element -> Some element
+          | None -> Option.map fst (Encoding.find_array_shape ty)
+        in
+        match buffer_element with
+        | Some element ->
+            let seq_ty = Encoding.make_sequence_type element in
+            let model = Logic.Apply (Logic.Symbol.Model ty, [ value_term ]) in
+            let seq_rank = Logic.Apply (Logic.Symbol.Rank seq_ty, [ model ]) in
+            ( [ seq_ty ],
+              [
+                Logic.forall ~trigger:[ parent_rank; model ]
+                  ([ (value_symbol, sort) ], Logic.less seq_rank parent_rank);
+              ] )
+        | None -> ([], []))
   in
   let field_deps, field_axioms =
     match Encoding.find_constructors env ty with

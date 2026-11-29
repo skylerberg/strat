@@ -11,16 +11,21 @@ let prepend_exits (outer : Places.block_outcome) (inner : Places.block_outcome) 
 
 let rec lower_statements vc (ctx : Places.context) (store : Store.t) (stmts : Mir.statement list) :
     Places.outcome =
-  let rec step store breaks cancels = function
-    | [] -> { Places.fallthrough = Some store; breaks; cancels }
-    | stmt :: rest -> (
-        let out = lower_statement vc ctx store stmt in
-        let breaks = breaks @ out.breaks and cancels = cancels @ out.cancels in
-        match out.fallthrough with
-        | Some next_store -> step next_store breaks cancels rest
-        | None -> { Places.fallthrough = None; breaks; cancels })
-  in
-  step store [] [] stmts
+  match stmts with
+  | [] -> { Places.fallthrough = Some store; breaks = []; cancels = [] }
+  | stmt :: rest -> (
+      let stmt_vc, out = Vc.build (fun builder -> lower_statement builder ctx store stmt) in
+      Vc.emit_block vc stmt_vc;
+      match out.fallthrough with
+      | None -> out
+      | Some next_store ->
+          let guard = Vc.top_guards stmt_vc in
+          let rest_out = lower_statements vc (with_path ctx guard) next_store rest in
+          {
+            fallthrough = rest_out.fallthrough;
+            breaks = out.breaks @ Places.guard_exits guard rest_out.breaks;
+            cancels = out.cancels @ Places.guard_cancels guard rest_out.cancels;
+          })
 
 and lower_block vc (ctx : Places.context) (store : Store.t) (block : Mir.block) :
     Places.block_outcome =
@@ -59,16 +64,34 @@ and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Pl
   and cancels =
     Places.guard_cancels condition then_out.cancels @ Places.guard_cancels not_cond else_out.cancels
   in
+  let emit_one_sided live_guard live_vc dead_guard dead_vc (dead_out : Places.block_outcome) =
+    if dead_out.breaks = [] && dead_out.cancels = [] then (
+      emit_dead dead_guard dead_vc;
+      Vc.emit_guard vc live_guard;
+      Vc.emit_block vc live_vc)
+    else (
+      Vc.emit_branch vc
+        [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ];
+      Vc.emit_guard vc live_guard)
+  in
   let value =
     match (then_out.value, else_out.value) with
     | Some (left_store, left_val), Some (right_store, right_val) ->
         Vc.emit_branch vc
           [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ];
         let then_guard = Vc.top_guards then_vc and else_guard = Vc.top_guards else_vc in
-        if then_guard <> Logic.Boolean true || else_guard <> Logic.Boolean true then
-          Vc.emit_guard vc
-            (Logic.disjunction
-               [ Logic.( &&& ) condition then_guard; Logic.( &&& ) not_cond else_guard ]);
+        (if then_guard <> Logic.Boolean true || else_guard <> Logic.Boolean true then
+           let merged_guard =
+             Logic.disjunction
+               [ Logic.( &&& ) condition then_guard; Logic.( &&& ) not_cond else_guard ]
+           in
+           if Option.is_none ctx.spec && ctx.bound_vars = [] then (
+             let guard_sym =
+               Logic.Symbol (Symbols.fresh ctx.runner.symbols "fallthrough" Logic.Bool)
+             in
+             Vc.emit_assume vc (Logic.equal guard_sym merged_guard);
+             Vc.emit_guard vc guard_sym)
+           else Vc.emit_guard vc merged_guard);
         let merged_store =
           if Option.is_none ctx.spec && ctx.bound_vars = [] then
             Store.merge ~vc ~symbols:ctx.runner.symbols ~condition left_store right_store
@@ -78,14 +101,10 @@ and merge_two_arms vc (ctx : Places.context) ~condition (then_vc, (then_out : Pl
           ( merged_store,
             if left_val = right_val then left_val else Logic.ite condition left_val right_val )
     | Some (left_store, left_val), None ->
-        emit_dead not_cond else_vc;
-        Vc.emit_guard vc condition;
-        Vc.emit_block vc then_vc;
+        emit_one_sided condition then_vc not_cond else_vc else_out;
         Some (left_store, left_val)
     | None, Some (right_store, right_val) ->
-        emit_dead condition then_vc;
-        Vc.emit_guard vc not_cond;
-        Vc.emit_block vc else_vc;
+        emit_one_sided not_cond else_vc condition then_vc then_out;
         Some (right_store, right_val)
     | None, None ->
         Vc.emit_branch vc
@@ -278,19 +297,8 @@ and lower_statement vc (ctx : Places.context) (store : Store.t) (statement : Mir
         ~is_argument ~origin:statement.origin
   | Basic (Assign { target; value = Function_value { path; instantiation; is_argument } as rvalue })
     ->
-      let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
-      let store, fn_val = Rvalues.lower vc ctx store rvalue ~origin:statement.origin ~result_type in
-      let store = Places.write_place vc ctx store target fn_val in
-      let store =
-        Store.record_callable store fn_val
-          (Named_function { path; instantiation; type_ = result_type })
-      in
-      if is_spec then
-        Function_values.assume_function_ref vc ctx ~path ~instantiation ~fn_ty:result_type ~fn_val
-      else if not is_argument then
-        Function_values.verify_function_ref vc ctx ~path ~instantiation ~fn_ty:result_type ~fn_val
-          ~cb_opt:None ~check_escaping:true ~origin:statement.origin;
-      Places.continue_with store
+      Function_values.lower_assign vc ctx store ~target ~path ~instantiation ~is_argument ~rvalue
+        ~origin:statement.origin
   | Basic (Assign { target; value }) ->
       let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
       let store, term = Rvalues.lower vc ctx store value ~origin:statement.origin ~result_type in

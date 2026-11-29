@@ -97,6 +97,26 @@ let list_axioms : Logic.symbol -> Logic.term list = function
           if other = runtime then None
           else Some Logic.(not_ (Symbol symbol &&& Symbol (Logic.Symbol.System other))))
         alternatives
+  | Integer_power as symbol ->
+      let base = Logic.Symbol.Variable { label = "power.base"; numbers = [] }
+      and first = Logic.Symbol.Variable { label = "power.first"; numbers = [] }
+      and second = Logic.Symbol.Variable { label = "power.second"; numbers = [] } in
+      let b = Logic.Symbol base and a = Logic.Symbol first and c = Logic.Symbol second in
+      let pow x = Logic.Apply (symbol, [ b; x ]) in
+      [
+        Logic.forall
+          ~trigger:[ pow a; pow c ]
+          ( [ (base, Int); (first, Int); (second, Int) ],
+            Logic.(
+              greater_equal b (int 1)
+              &&& less_equal (int 0) a
+              &&& less_equal a c
+              ==> less_equal (pow a) (pow c)
+              &&& (greater_equal b (int 2)
+                  &&& less_equal (int 0) a
+                  &&& less a c
+                  ==> less (pow a) (pow c))) );
+      ]
   | Block_bytes _ as symbol -> [ Logic.less_equal (Logic.int 1) (Logic.Symbol symbol) ]
   | Compare_bytes_order as symbol ->
       let bytes = Encoding.sort_of (Encoding.make_sequence_type (Types.make_builtin UInt8)) in

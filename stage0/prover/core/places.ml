@@ -350,8 +350,8 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
             | Element { node; index; origin; _ } ->
                 let idx_term = read_operand vc ctx store index in
                 let read_ev =
-                  Sequences.read_element env ~source:ctx.source ~origin ~is_ghost:true base_type
-                    current idx_term
+                  Sequences.read_element env ~source:ctx.source ~origin ~is_ghost:true
+                    ~assume_valid:(Option.is_none ctx.spec) base_type current idx_term
                 in
                 Vc.emit_assumes vc read_ev.assumptions;
                 let inv, commit, after, accesses = rebuild next_prefix read_ev.term rest in
@@ -387,8 +387,14 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
                 Vc.emit_asserts vc write_ev.bounds_checks;
                 Vc.emit_assumes vc write_ev.frame_assumptions;
                 let potential_vc =
-                  Potentials.assume_element_potential_change env symbols base_type ~before:current
-                    ~after:write_ev.term ~replaced:read_ev.term ~written:after
+                  if
+                    List.exists
+                      (fun ((counter : Costs.counter), _) -> counter.amortized)
+                      store.costs.spent
+                  then
+                    Potentials.assume_element_potential_change env symbols base_type ~before:current
+                      ~after:write_ev.term ~replaced:read_ev.term ~written:after
+                  else []
                 in
                 let write_inv = if rest = [] then Vc.assert_all write_ev.invariant_checks else [] in
                 ( inv @ elem_inv_vc @ write_inv,

@@ -52,18 +52,24 @@ let rec register_note cache (note : Vc.note) =
   | Withheld (symbol, path) -> Tables.Symbol_table.replace cache.withheld symbol path
   | Register_contract { definition; contract; function_symbol; can_call_symbol } ->
       let entry = { definition; contract; function_symbol; can_call_symbol } in
-      if not (Tables.Symbol_table.mem cache.contracts can_call_symbol) then
+      if not (Tables.Symbol_table.mem cache.contracts can_call_symbol) then begin
         Tables.Symbol_table.add cache.contracts can_call_symbol entry;
-      if not (Tables.Symbol_table.mem cache.contracts function_symbol) then
-        Tables.Symbol_table.add cache.contracts function_symbol entry
+        Tables.Symbol_table.remove cache.symbol_cache can_call_symbol
+      end;
+      if not (Tables.Symbol_table.mem cache.contracts function_symbol) then begin
+        Tables.Symbol_table.add cache.contracts function_symbol entry;
+        Tables.Symbol_table.remove cache.symbol_cache function_symbol
+      end
   | Register_laws { trait; for_type } -> add_law_bound cache ~trait ~for_type
   | Register_constant { symbol; path; substitution; try_inline } ->
       (match symbol with
       | Logic.Symbol.Evaluated (Constant_value eval_path) ->
           cache.evaluated_constants <- add_unique cache.evaluated_constants eval_path
       | _ -> ());
-      if not (Tables.Symbol_table.mem cache.constants symbol) then
-        Tables.Symbol_table.add cache.constants symbol { path; substitution; try_inline }
+      if not (Tables.Symbol_table.mem cache.constants symbol) then begin
+        Tables.Symbol_table.add cache.constants symbol { path; substitution; try_inline };
+        Tables.Symbol_table.remove cache.symbol_cache symbol
+      end
   | Register_sequence_elements element ->
       let element = Types.erase_views element in
       if not (Tables.Type_table.mem cache.sequence_elements element) then begin
@@ -202,30 +208,10 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
         match symbol with
         | Logic.Symbol.Named_term inner -> ([ Logic.equal (Logic.Symbol symbol) inner ], [])
         | Logic.Symbol.Valid ty -> (Validity_theory.axioms_for_valid env ~eval_formula ty, [])
-        | Field { type_; variant = None; field }
+        | Field { type_; variant; field }
           when Tables.Type_table.mem cache.sequence_elements (Types.erase_views type_)
-               && not (Contracts.has_invariants env type_) -> (
-            let elem = Types.erase_views type_ in
-            match Encoding.find_field_type env elem None field with
-            | Some field_ty -> (
-                let seq_var = Symbols.make_variable "seq.value" in
-                let idx_var = Symbols.make_variable "seq.index" in
-                let seq_sort = Encoding.sort_of (Encoding.make_sequence_type elem) in
-                let at_term =
-                  Logic.Apply
-                    ( Encoding.make_sequence_at_symbol elem,
-                      [ Logic.Symbol seq_var; Logic.Symbol idx_var ] )
-                in
-                let proj = Encoding.select_field env elem None field at_term in
-                match Encoding.make_in_range field_ty proj with
-                | Logic.Boolean true -> ([], [])
-                | range ->
-                    ( [
-                        Logic.forall ~trigger:[ proj ]
-                          ([ (seq_var, seq_sort); (idx_var, Logic.Int) ], range);
-                      ],
-                      [] ))
-            | None -> ([], []))
+               && not (Contracts.has_invariants env type_) ->
+            (Sequence_theory.axioms_for_element_field env type_ ~variant ~field, [])
         | Rank ty ->
             let _deps, rank_axioms =
               Arithmetic_theory.axioms_for_rank env ~declare:(Symbols.declare symbols) ty
@@ -464,7 +450,20 @@ let close cache ~facts ~goal =
     while not (Queue.is_empty queue) do
       scan_term (Queue.pop queue)
     done;
-    let added_law = ref false in
+    let added = ref false in
+    Tables.Symbol_table.iter
+      (fun sym () ->
+        if
+          (Tables.Symbol_table.mem cache.contracts sym
+          || Tables.Symbol_table.mem cache.constants sym)
+          && not (Tables.Symbol_table.mem cache.symbol_cache sym)
+        then begin
+          let sym_axioms, extra_scan = compute_symbol_axioms cache sym in
+          List.iter (emit ~scan:true) sym_axioms;
+          List.iter (fun term -> Queue.push term queue) extra_scan;
+          added := true
+        end)
+      seen_symbols;
     List.iter
       (fun request ->
         List.iter
@@ -475,11 +474,11 @@ let close cache ~facts ~goal =
                  || List.exists (Tables.Symbol_table.mem seen_match_symbols) match_syms)
             then begin
               emit ~scan:true axiom;
-              added_law := true
+              added := true
             end)
           (compute_law_axioms cache request))
       cache.law_requests;
-    if !added_law then drain ()
+    if !added then drain ()
   in
   drain ();
   List.rev !emitted

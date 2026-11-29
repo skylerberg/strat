@@ -281,13 +281,12 @@ let axioms_for_contract (env : Env.t) (symbols : Symbols.t) ~eval_formula ~induc
              body = Logic.ite base_premise body (Logic.Apply (unspecified, argument_terms));
            });
       let assume_axioms =
-        match Logic.nest_under_conditions assumptions with
-        | Logic.Boolean true -> []
-        | nested ->
-            let assume_trigger, guard =
-              if uses_can_call then ([ can_call ], can_call) else (trigger, base_premise)
-            in
-            [ Logic.forall ~trigger:assume_trigger (binder_sorts, Logic.( ==> ) guard nested) ]
+        if not uses_can_call then []
+        else
+          match Logic.nest_under_conditions assumptions with
+          | Logic.Boolean true -> []
+          | nested ->
+              [ Logic.forall ~trigger:[ can_call ] (binder_sorts, Logic.( ==> ) can_call nested) ]
       in
       (can_call_intro @ assume_axioms, [ body ])
   | None ->

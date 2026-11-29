@@ -62,12 +62,23 @@ let model_of (env : Env.t) (ty : Types.ty) term =
       storage_or_trait_model (Types.make_builtin UInt8)
   | _ -> None
 
-let preserve_capacity_or_slack seq_ty ~before ~after =
-  let sym =
-    if Option.is_some (Encoding.find_storage_element seq_ty) then Logic.Symbol.Capacity seq_ty
-    else Logic.Symbol.Slack seq_ty
-  in
-  Logic.equal (Logic.Apply (sym, [ after ])) (Logic.Apply (sym, [ before ]))
+let preserve_capacity_or_slack (env : Env.t) seq_ty ~before ~after =
+  if Option.is_some (Encoding.find_storage_element seq_ty) then
+    Logic.equal
+      (Logic.Apply (Logic.Symbol.Capacity seq_ty, [ after ]))
+      (Logic.Apply (Logic.Symbol.Capacity seq_ty, [ before ]))
+  else
+    match Encoding.find_constructors env seq_ty with
+    | Some [ (None, [ (field, storage_ty) ]) ]
+      when Option.is_some (Encoding.find_storage_element storage_ty) ->
+        let select term = Encoding.select_field env seq_ty None field term in
+        Logic.equal
+          (Logic.Apply (Logic.Symbol.Capacity storage_ty, [ select after ]))
+          (Logic.Apply (Logic.Symbol.Capacity storage_ty, [ select before ]))
+    | _ ->
+        Logic.equal
+          (Logic.Apply (Logic.Symbol.Slack seq_ty, [ after ]))
+          (Logic.Apply (Logic.Symbol.Slack seq_ty, [ before ]))
 
 let make_updated_sequence env symbols label seq_ty =
   let updated_term = Logic.Symbol (Symbols.fresh symbols label (Encoding.sort_of seq_ty)) in
@@ -82,16 +93,28 @@ let check_value_invariant env location moment ty value =
     | goal -> [ Vc.make_check location (Invariant_may_fail { type_ = ty; moment }) goal ]
   else []
 
-let make_range_check location source origin len start_term stop_term_opt =
-  let stop_term = Option.value stop_term_opt ~default:len in
-  let in_bounds =
-    Logic.(
-      less_equal (int 0) start_term &&& less_equal start_term stop_term &&& less_equal stop_term len)
-  in
-  (stop_term, Vc.make_check location (Out_of_bounds { at = Env.quote source origin }) in_bounds)
+let is_whole_range start_term stop_term_opt =
+  match (start_term, stop_term_opt) with
+  | Logic.Integer start, None -> Z.equal start Z.zero
+  | _ -> false
 
-let read_element_checked (env : Env.t) ~source ~origin ~is_ghost ~make_check seq_ty seq_term
-    index_term : Vc.evaluated =
+let make_range_check location source origin len start_term stop_term_opt =
+  let is_whole = is_whole_range start_term stop_term_opt in
+  let stop_term = Option.value stop_term_opt ~default:len in
+  let checks =
+    if is_whole then []
+    else
+      let in_bounds =
+        Logic.(
+          less_equal (int 0) start_term
+          &&& less_equal start_term stop_term &&& less_equal stop_term len)
+      in
+      [ Vc.make_check location (Out_of_bounds { at = Env.quote source origin }) in_bounds ]
+  in
+  (is_whole, stop_term, checks)
+
+let read_element_checked (env : Env.t) ~source ~origin ~is_ghost ~assume_valid ~make_check seq_ty
+    seq_term index_term : Vc.evaluated =
   let location = Env.locate env source origin in
   match model_of env seq_ty seq_term with
   | None -> Env.raise_unsupported location (Elements_of seq_ty)
@@ -100,22 +123,30 @@ let read_element_checked (env : Env.t) ~source ~origin ~is_ghost ~make_check seq
       let in_bounds = Logic.(less_equal (int 0) index_term &&& less index_term len) in
       let checks = if is_ghost then [] else [ make_check location in_bounds ] in
       let elem = make_at element model index_term in
-      let assumptions =
+      let range_assumptions =
         match Encoding.make_in_range element elem with
         | Logic.Boolean true -> []
         | range -> [ range ]
+      and valid_assumptions =
+        if not assume_valid then []
+        else
+          match Validity_theory.make_valid_term env element elem with
+          | Logic.Boolean true -> []
+          | valid -> [ Logic.( ==> ) in_bounds valid ]
       in
+      let assumptions = range_assumptions @ valid_assumptions in
       Vc.make_evaluated ~assumptions ~checks ~notes:[ Register_sequence_elements element ] elem
 
-let read_element (env : Env.t) ~source ~origin ~is_ghost seq_ty seq_term index_term : Vc.evaluated =
-  read_element_checked env ~source ~origin ~is_ghost
+let read_element (env : Env.t) ~source ~origin ~is_ghost ?(assume_valid = not is_ghost) seq_ty
+    seq_term index_term : Vc.evaluated =
+  read_element_checked env ~source ~origin ~is_ghost ~assume_valid
     ~make_check:(fun location in_bounds ->
       Vc.make_check location (Out_of_bounds { at = Env.quote source origin }) in_bounds)
     seq_ty seq_term index_term
 
 let read_storage_element (env : Env.t) ~source ~origin ~is_ghost seq_ty seq_term index_term :
     Vc.evaluated =
-  read_element_checked env ~source ~origin ~is_ghost
+  read_element_checked env ~source ~origin ~is_ghost ~assume_valid:(not is_ghost)
     ~make_check:(fun location in_bounds ->
       Vc.make_check location
         (Intrinsic_requirement { at = Env.quote source origin; requirement = Element_at_index })
@@ -149,7 +180,7 @@ let write_element (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq
                 &&& less other len
                 &&& not_ (equal other index_term)
                 ==> equal (make_at element new_model other) (make_at element old_model other)) );
-          preserve_capacity_or_slack seq_ty ~before:seq_term ~after:updated_term;
+          preserve_capacity_or_slack env seq_ty ~before:seq_term ~after:updated_term;
         ]
       in
       let commit_assumptions =
@@ -178,13 +209,18 @@ let read_range (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost seq
   | None -> Env.raise_unsupported location (Elements_of seq_ty)
   | Some (element, model) ->
       let len = make_length element model in
-      let stop_term, bounds_check =
+      let is_whole, stop_term, bounds_checks =
         make_range_check location source origin len start_term stop_term_opt
       in
-      let checks = if is_ghost then [] else [ bounds_check ] in
-      let sliced_model = make_range element model start_term stop_term in
+      let checks = if is_ghost then [] else bounds_checks in
+      let len_nonneg =
+        if Option.is_none stop_term_opt then [ Logic.less_equal (Logic.int 0) len ] else []
+      in
+      let sliced_model =
+        if is_whole then model else make_range element model start_term stop_term
+      in
       if Encoding.find_sequence_type_element seq_ty <> None then
-        Vc.make_evaluated ~checks sliced_model
+        Vc.make_evaluated ~assumptions:len_nonneg ~checks sliced_model
       else
         let result_ty =
           if Types.is_well_known String seq_ty then seq_ty
@@ -197,6 +233,8 @@ let read_range (env : Env.t) (symbols : Symbols.t) ~source ~origin ~is_ghost seq
         let result = Logic.Apply (symbol, [ seq_term; start_term; stop_term ]) in
         let result_valid = Validity_theory.make_valid_term env result_ty result in
         let assumptions =
+          len_nonneg
+          @
           match model_of env result_ty result with
           | Some (_, model) -> [ result_valid; Logic.equal model sliced_model ]
           | None -> [ result_valid ]
@@ -211,7 +249,7 @@ let write_range (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq_t
   | None -> Env.raise_unsupported location (Elements_of seq_ty)
   | Some (element, old_model) ->
       let len = make_length element old_model in
-      let stop_term, bounds_check =
+      let _is_whole, stop_term, bounds_checks =
         make_range_check location source origin len start_term stop_term_opt
       in
       let updated_term, new_model = make_updated_sequence env symbols "updated_range" seq_ty in
@@ -260,11 +298,11 @@ let write_range (env : Env.t) (symbols : Symbols.t) ~source ~origin seq_ty seq_t
           Validity_theory.make_valid_term env seq_ty updated_term;
           Logic.equal (make_length element new_model) len;
           outside_preserved;
-          preserve_capacity_or_slack seq_ty ~before:seq_term ~after:updated_term;
+          preserve_capacity_or_slack env seq_ty ~before:seq_term ~after:updated_term;
         ]
         @ inside_updated
       in
-      Vc.make_evaluated ~assumptions ~checks:[ bounds_check ] updated_term
+      Vc.make_evaluated ~assumptions ~checks:bounds_checks updated_term
 
 let make_empty_sum_axiom symbols element empty =
   make_each_sum symbols element (fun sum _ -> Logic.equal (sum empty) (Logic.int 0))

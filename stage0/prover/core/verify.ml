@@ -325,7 +325,8 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                 check_mut_parameters scope_builder runner ~substitution
                   ~parameters:contract.parameters ~location return_store;
                 check_ensures scope_builder runner ~parameters:contract.parameters ~entry_store
-                  ~all_cases ~location ~moment:At_return ~result:return_value return_store;
+                  ~all_cases ~location ~moment:At_return ~result:return_value return_store);
+            Vc.emit_scope inner (fun scope_builder ->
                 check_costs scope_builder ~location ~result:return_value return_store)
           in
           let on_yield inner yield_store mode value yielded yield_origin =
@@ -359,7 +360,8 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                     ~parameters:contract.parameters ~location final_store;
                   check_ensures scope_builder runner ~parameters:contract.parameters ~entry_store
                     ~all_cases ~location ~moment:At_lend_end ~result:(Some value)
-                    ~final_result:final_term ~predicate:Spec.holds_at_lend_end final_store);
+                    ~final_result:final_term ~predicate:Spec.holds_at_lend_end final_store));
+            Vc.emit_scope inner (fun scope_builder ->
                 check_costs scope_builder ~location ~result:(Some value) yield_store)
           in
           let entry_store =

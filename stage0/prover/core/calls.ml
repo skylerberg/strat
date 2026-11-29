@@ -212,35 +212,6 @@ let find_compiler_given_result (callee_trait : Callee.trait_method) operands =
       Some (Logic.equal left right)
   | _ -> None
 
-let eval_intrinsic_call (env : Env.t) (symbols : Symbols.t) ~source ~is_spec ~origin ~result_type
-    (operation : Intrinsic.operation) ~type_arguments ~arg_types ~arg_origins ~arg_terms :
-    Vc.evaluated =
-  let location = Env.locate env source origin in
-  match operation with
-  | Scalar scalar ->
-      let types =
-        match List.filter_map (function Types.Type ty -> Some ty | _ -> None) type_arguments with
-        | [] -> ( match arg_types with [] -> [ result_type ] | operand_types -> operand_types)
-        | types -> types
-      in
-      Operations.eval_primitive ~is_spec env symbols ~source ~origin scalar types arg_terms
-        ~arguments:arg_origins ~fallback:(fun () ->
-          Logic.Symbol
-            (Symbols.fresh symbols
-               (if is_spec then "spec_op" else "result")
-               (Encoding.sort_of result_type)))
-  | Buffer buffer ->
-      Intrinsics.eval_buffer env symbols ~source ~origin buffer type_arguments result_type arg_terms
-  | Runtime runtime -> Intrinsics.eval_runtime env symbols runtime result_type
-  | Lend Storage_at -> (
-      match (arg_types, arg_terms) with
-      | [ storage_ty; _ ], [ storage; index ] ->
-          Sequences.read_storage_element env ~source ~origin ~is_ghost:is_spec storage_ty storage
-            index
-      | _ ->
-          Env.raise_unsupported location
-            (Intrinsic_at_parameter { operation; parameter = result_type }))
-
 let spend_contract_call vc (ctx : Places.context) store callee values ~origin ~definition ~contract
     ~entries ~exits ~changed ~result ~result_type ~final ~is_recursive =
   match ctx.charges with
@@ -424,6 +395,7 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
         in
         let unfold_constructor =
           is_spec && is_axiomatized
+          && env.lookups.list_recursion_group definition.path <> []
           && (match ctx.spec with Some s -> not s.in_axiom | None -> false)
           && List.exists
                (function Logic.Apply (Logic.Symbol.Constructor _, _) -> true | _ -> false)
@@ -527,18 +499,26 @@ let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) 
       in
       (store, ev.term)
   | Intrinsic { operation; type_arguments } ->
+      let store, pending, written =
+        if is_spec then (store, Places.empty_pending_write, [])
+        else
+          match operation with
+          | Runtime _ -> havoc_mut vc ctx store values ~list_modified:(fun _ -> None)
+          | Scalar _ | Buffer _ | Lend _ -> (store, Places.empty_pending_write, [])
+      in
       let ev =
-        eval_intrinsic_call env symbols ~source:ctx.source ~is_spec ~origin ~result_type operation
+        Intrinsics.eval_call env symbols ~source:ctx.source ~is_spec ~origin ~result_type operation
           ~type_arguments
           ~arg_types:(List.map (fun (arg : Store.passed_arg) -> arg.type_) values)
           ~arg_origins
           ~arg_terms:(List.map (fun (arg : Store.passed_arg) -> arg.term) values)
       in
       Vc.emit_evaluated vc ev;
+      let store = Places.finalize_write vc store pending in
       let store =
         match ctx.charges with
         | Some tracker when not ctx.is_ghost ->
-            Call_charges.spend_intrinsic vc tracker store operation values ~changed:[]
+            Call_charges.spend_intrinsic vc tracker store operation values ~changed:written
               ~result_type:declared_result_type ~result:ev.term
         | _ -> store
       in
