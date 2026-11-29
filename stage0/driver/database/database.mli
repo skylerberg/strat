@@ -95,7 +95,7 @@ val list_readers_of_module : t -> Path.module_ -> Names.key list * Path.file lis
 module Kind = Kind
 
 module For_testing : sig
-  type checker = Kind.Checker.t =
+  type checker =
     | Parse
     | Resolve
     | Interface

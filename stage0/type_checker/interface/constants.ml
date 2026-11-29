@@ -293,7 +293,7 @@ let is_uint64 (lookups : Lookups.elaboration) path =
       = Some (Definition (Type, Well_known.make_builtin_type_path UInt64))
   | _ -> false
 
-type count = Count of Z.t | Invalid_count of Catalog.Typing.count_error | Unevaluated_count
+type count = Count of Z.t | Invalid_count of Catalog.Interface.count_error | Unevaluated_count
 
 let evaluate_count (lookups : Lookups.elaboration) path =
   if not (is_uint64 lookups path) then Invalid_count Not_uint64

@@ -287,7 +287,7 @@ let copy (database : t) : t =
 
 let merge_packages paths ~into = Store.merge paths ~into
 
-type checker = Kind.Checker.t =
+type checker =
   | Parse
   | Resolve
   | Interface
@@ -296,6 +296,22 @@ type checker = Kind.Checker.t =
   | Ownership
   | Package_checks
   | Unexported
+
+let find_checker : Catalog.diagnostic -> checker = function
+  | Catalog.Resolve _ -> Resolve
+  | Catalog.Interface _ -> Interface
+  | Catalog.Inference _ -> Infer
+  | Catalog.Usage _ -> Usage
+  | Catalog.Ownership _ -> Ownership
+  | Catalog.Package _ -> Package_checks
+  | Catalog.Unexported _ -> Unexported
+  | Catalog.Prover _ ->
+      Compiler_bug.raise_bug ~stage:"Database"
+        "a row of the diagnostic table holds a proof's diagnostic, which only a verdict holds"
+
+let find_file_checker : Renderer.file_diagnostic -> checker = function
+  | Renderer.Syntax _ -> Parse
+  | Renderer.Import _ -> Resolve
 
 let has_unchecked_body (database : t) (package : Path.package) =
   Store.locate_schema database.store package = Main
@@ -354,7 +370,9 @@ let decode_rows rows find_placed =
 
 let list_located (database : t) (file : Path.file) ~is_selected : Diagnostic.t list =
   let hides_unused = lazy (has_unchecked_body database file.module_.package) in
-  let is_shown (stage : Kind.stage) = stage <> Check_unexported || not (Lazy.force hides_unused) in
+  let is_shown checker located =
+    (checker <> Unexported || not (Lazy.force hides_unused)) && is_selected checker located
+  in
   let rows, placed_by_key =
     decode_rows
       (Store.list_file_diagnostics database.store
@@ -363,33 +381,22 @@ let list_located (database : t) (file : Path.file) ~is_selected : Diagnostic.t l
       (fun (located : Store.located) -> located.definition)
   in
   let lookups = make_render_lookups database placed_by_key in
-  let render (located : Store.located) stage = function
-    | Some key -> (
+  let render (located : Store.located) = function
+    | Some key ->
         let diagnostic : Catalog.diagnostic = Marshal.from_string located.detail 0 in
-        let checker =
-          match (stage, diagnostic) with
-          | Kind.Check_body, Catalog.Usage _ -> Some Usage
-          | _ -> Kind.find_checker stage
-        in
-        match checker with
-        | Some checker when is_shown stage && is_selected checker located ->
-            Some (Renderer.render lookups key diagnostic)
-        | Some _ | None -> None)
-    | None -> (
-        match Kind.find_checker stage with
-        | Some checker when is_shown stage && is_selected checker located ->
-            Some
-              (Renderer.render_file_diagnostic ~text:(lookups.read_file_text file)
-                 (Marshal.from_string located.detail 0 : Renderer.file_diagnostic))
-        | Some _ | None -> None)
+        if is_shown (find_checker diagnostic) located then
+          Some (Renderer.render lookups key diagnostic)
+        else None
+    | None ->
+        let diagnostic : Renderer.file_diagnostic = Marshal.from_string located.detail 0 in
+        if is_shown (find_file_checker diagnostic) located then
+          Some (Renderer.render_file_diagnostic ~text:(lookups.read_file_text file) diagnostic)
+        else None
   in
   List.sort_uniq
     (fun (left : Diagnostic.t) (right : Diagnostic.t) ->
       compare (left.span, left.code, left.message) (right.span, right.code, right.message))
-    (List.filter_map
-       (fun ((located : Store.located), key) ->
-         render located (List.nth Kind.stages located.stage) key)
-       rows)
+    (List.filter_map (fun ((located : Store.located), key) -> render located key) rows)
 
 let list_diagnostics checkers database file =
   list_located database file ~is_selected:(fun checker _ -> List.mem checker checkers)
@@ -514,9 +521,6 @@ let find_code_packages (database : t) package =
 let has_errors (database : t) package =
   if List.mem package (Store.list_project database.store) then
     Store.has_error database.store ~package:(Path.show_package package)
-      ~hidden_stage:
-        (if has_unchecked_body database package then Some (Kind.rank_stage Check_unexported)
-         else None)
   else if Store.locate_schema database.store package <> Main then
     list_dependency_diagnostics database package <> []
   else true

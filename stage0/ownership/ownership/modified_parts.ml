@@ -119,7 +119,7 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
                       changes
                   in
                   context.diagnostics <-
-                    Catalog.Usage
+                    Catalog.Ownership
                       (Unmodified_part
                          {
                            entry = (List.nth entries index : Lookups.written_modifies_entry).origin;

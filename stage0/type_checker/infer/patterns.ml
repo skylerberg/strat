@@ -18,7 +18,7 @@ type context = {
 }
 
 let report context diagnostic =
-  context.diagnostics <- Catalog.Patterns diagnostic :: context.diagnostics
+  context.diagnostics <- Catalog.Inference diagnostic :: context.diagnostics
 
 let read_fields context path arguments =
   Option.bind (Interface.Definition.find_type_interface context.lookups.interface path)
@@ -277,7 +277,7 @@ let rec is_useful context (types : Types.ty list) (rows : row list) (row : row) 
           | _ -> is_useful context rest_types (build_default_matrix rows) rest))
   | _ -> false
 
-let rec build_witness context type_ (pattern : space) : Catalog.Patterns.witness =
+let rec build_witness context type_ (pattern : space) : Catalog.Inference.witness =
   match pattern with
   | Wild | Alternatives [] -> Any
   | Alternatives (first :: _) -> build_witness context type_ first
@@ -291,7 +291,7 @@ let rec build_witness context type_ (pattern : space) : Catalog.Patterns.witness
       let declared = read_constructor_fields context type_ constructor in
       let fields =
         List.map2
-          (fun (field : Types.field) argument : Catalog.Patterns.field_witness ->
+          (fun (field : Types.field) argument : Catalog.Inference.field_witness ->
             { field = field.field_name; witness = build_witness context field.field_type argument })
           declared
           (if List.length arguments = List.length declared then arguments

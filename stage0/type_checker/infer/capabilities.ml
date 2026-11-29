@@ -13,14 +13,14 @@ type checking = {
 }
 
 let report checking diagnostic =
-  ignore (State.record_diagnostic checking.state (Catalog.Capabilities diagnostic))
+  ignore (State.record_diagnostic checking.state (Catalog.Inference diagnostic))
 
 type function_body = { path : Path.t; implementation : Interface.Impls.implementation option }
 
 type scope_kind =
   | Function_body of function_body
   | Lambda_body of { origin : Core.origin; enclosing : scope }
-  | Restricted of { restriction : Catalog.Capabilities.restriction; enclosing : scope option }
+  | Restricted of { restriction : Catalog.Inference.restriction; enclosing : scope option }
 
 and scope = { allowed : Types.capability_set; provided : Types.capability_set; kind : scope_kind }
 
@@ -61,7 +61,8 @@ let find_enclosing_restriction scope =
 
 let check_grant checking (origin : Core.origin) granted package (uses : Types.capability_set) =
   List.iter
-    (fun capability -> report checking (Not_granted { at = origin; granted; package; capability }))
+    (fun capability ->
+      report checking (Interface (Not_granted { at = origin; granted; package; capability })))
     (Interface.Grants.list_missing checking.state.lookups.interface ~package:checking.state.package
        ~of_:package uses)
 

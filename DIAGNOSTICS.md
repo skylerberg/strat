@@ -47,8 +47,9 @@ type inference to move an error's span.
 ## The catalog
 
 Each code becomes a constructor whose payload holds the facts the message
-needs. A family is two modules. An interface-only module, such as
-`usage.mli`, defines the payload types once, and passes construct them:
+needs. A family is two modules, and it holds the diagnostics of one pass.
+An interface-only module, such as `usage.mli`, defines the payload types
+once, and the pass constructs them:
 
 ```ocaml
 type t =
@@ -76,13 +77,34 @@ nowhere else.
 | A written path, `Core.origin Description.range` over its names | Its source text, as a quote |
 | `Path.t`, `Types.ty`, `Types.signature`, `Types.capability`, `Types.condition` | The printer of that type, called by the catalog |
 | A name, such as a field or a label | The name, in backquotes |
-| `Patterns.witness`, a value a `match` misses | A pattern, printed by the pattern family's description |
+| `Inference.witness`, a value a `match` misses | A pattern, printed by the inference family's description |
 | A count, a keyword, a mode | Written by the catalog |
 
 A pass prints nothing into a payload. A `string` field holds a name, or
 text that comes from outside the compiler: the solver's reason for
 giving up, a message that the compiled program reports when it panics,
 and the C compiler's output.
+
+A code names a topic, and a family names the pass that reports it, so a
+family's `describe` may give codes of several topics:
+
+| Family | Pass | Codes |
+|---|---|---|
+| `Resolve` | Resolution, and the check of a file's imports | `resolve` |
+| `Interface` | Elaboration of headers and interfaces, and the signature check | `types`, and `capabilities.not_granted` |
+| `Inference` | Inference of contracts and bodies | `types`, `capabilities`, `patterns` |
+| `Usage` | The usage check of a body | `usage` |
+| `Ownership` | The ownership check | `ownership`, and `usage.unmodified_part` |
+| `Package` | The checks of impls, types, instantiations, and tests | `package` |
+| `Unexported` | The check of unused functions and constants | `usage.unused_function`, `usage.unused_constant` |
+| `Prover` | The prover | `prover` |
+
+A later pass that finds an error of the interface reports it through its
+family's `Interface` constructor. Inference reports `Bound_unmet` for a type
+written in a body this way, and inference, the ownership check, and the
+package checks each report the `Recursion_limit` that deciding a type's
+properties raises. The message is written once, and the value still names
+the pass that reported it.
 
 The catalog has four libraries in one directory, `stage0/diagnostics`:
 
@@ -173,4 +195,5 @@ One pull request converts everything, and the old mechanisms go in it:
 | Does a payload hold names as a private type, so that a pass cannot format one? | No. A name comes from syntax, a type's field, or a path, so the private type needs a constructor from `string`, and a pass could format the string it passes. |
 | Does a tool render every diagnostic from examples? | No. Examples for every constructor took about 5,300 lines, more than the sentences they render. The description modules are the audit. |
 | Do manifest, lock file, and registry problems, which are `Project.problem` strings today, join the catalog? | Yes, as a family with no nodes. They are shown beside diagnostics, and an audit should see them. |
+| Is a family the codes of one topic or the diagnostics of one pass? | One pass. The database lists a diagnostic by the checker that reported it: a test lists one pass's diagnostics, and a dependency's usage and package diagnostics do not stop a build. Families by topic left the same `Typing` value to the interface, inference, ownership, and the package checks, and the database told them apart by the stage that stored the row. A code keeps its topic, so a user reads `capabilities.not_available` whichever pass finds it. |
 | Does a compiler bug's message join the catalog? | No. A bug's message is for the compiler's authors, and it names an internal state. |

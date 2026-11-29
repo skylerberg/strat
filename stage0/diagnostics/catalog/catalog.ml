@@ -27,25 +27,23 @@ type node = Nodes.node =
 type description = node t
 
 type diagnostic =
-  | Usage of Usage.t
-  | Package of Package.t
-  | Typing of Typing.t
   | Resolve of Resolve.t
-  | Patterns of Patterns.t
-  | Capabilities of Capabilities.t
-  | Ownership of Ownership.t
+  | Interface of Interface.t
   | Inference of Inference.t
+  | Usage of Usage.t
+  | Ownership of Ownership.t
+  | Package of Package.t
+  | Unexported of Unexported.t
   | Prover of Prover.t
 
 let describe : diagnostic -> description = function
-  | Usage diagnostic -> Usage_description.describe diagnostic
-  | Package diagnostic -> Package_description.describe diagnostic
-  | Typing diagnostic -> Typing_description.describe diagnostic
   | Resolve diagnostic -> Resolve_description.describe diagnostic
-  | Patterns diagnostic -> Patterns_description.describe diagnostic
-  | Capabilities diagnostic -> Capabilities_description.describe diagnostic
-  | Ownership diagnostic -> Ownership_description.describe diagnostic
+  | Interface diagnostic -> Interface_description.describe diagnostic
   | Inference diagnostic -> Inference_description.describe diagnostic
+  | Usage diagnostic -> Usage_description.describe diagnostic
+  | Ownership diagnostic -> Ownership_description.describe diagnostic
+  | Package diagnostic -> Package_description.describe diagnostic
+  | Unexported diagnostic -> Unexported_description.describe diagnostic
   | Prover diagnostic -> Prover_description.describe diagnostic
 
 let is_error diagnostic = (describe diagnostic).severity = Error
@@ -57,21 +55,15 @@ let reported_elsewhere = Diagnostic.reported_elsewhere
 
 module Codegen = Codegen
 module Codegen_description = Codegen_description
-module Usage = Usage
-module Usage_description = Usage_description
-module Package = Package
-module Package_description = Package_description
-module Typing = Typing
-module Typing_description = Typing_description
 module Resolve = Resolve
 module Resolve_description = Resolve_description
-module Patterns = Patterns
-module Patterns_description = Patterns_description
-module Capabilities = Capabilities
-module Capabilities_description = Capabilities_description
+module Interface = Interface
+module Interface_description = Interface_description
+module Inference = Inference
+module Usage = Usage
 module Ownership = Ownership
 module Ownership_description = Ownership_description
-module Inference = Inference
-module Inference_description = Inference_description
+module Package = Package
+module Unexported = Unexported
 module Prover = Prover
 module Prover_description = Prover_description

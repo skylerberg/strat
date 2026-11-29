@@ -28,3 +28,4 @@ type t =
   | Growing_type of { header : Source.origin }
   | Instantiation_cycle of { header : Source.origin }
   | Duplicate_test of { name : string }
+  | Interface of Interface.t

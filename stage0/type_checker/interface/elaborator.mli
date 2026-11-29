@@ -5,9 +5,9 @@ val create :
 
 val list_known_bounds : t -> Properties.Bounds.t
 val find_self_type : t -> Types.ty option
-val list_diagnostics : t -> Catalog.diagnostic list
+val list_diagnostics : t -> Catalog.Interface.t list
 val list_applications : t -> (Syntax.id * Types.application) list
-val record_diagnostic : Catalog.diagnostic list ref -> Catalog.Typing.t -> Catalog.reported
+val record_diagnostic : Catalog.Interface.t list ref -> Catalog.Interface.t -> Catalog.reported
 val list_trait_closure : Lookups.elaboration -> Path.t -> Path.t list
 val split_part : Syntax.expression -> (string * Syntax.name list * bool) option
 val find_bounded_type : t -> Syntax.expression -> Types.ty option
@@ -37,6 +37,6 @@ val elaborate_condition : t -> Syntax.condition -> Types.condition
 val add_condition : t -> Types.condition -> t
 
 val elaborate_header :
-  Lookups.elaboration -> Names.key -> (Environment.header, Catalog.diagnostic list) result
+  Lookups.elaboration -> Names.key -> (Environment.header, Catalog.Interface.t list) result
 
 val elaborate_definition : Lookups.elaboration -> Names.key -> Environment.elaborated_interface

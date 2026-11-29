@@ -144,16 +144,10 @@ val list_roots_among : t -> item_graph -> items:int list -> packages:string list
 val merge : string list -> into:string -> unit
 
 type placed = { file : string; base : int; stop : int; spans : string }
-
-type located = {
-  stage : int;
-  definition : (string * placed) option;
-  is_in_test : bool;
-  detail : string;
-}
+type located = { definition : (string * placed) option; is_in_test : bool; detail : string }
 
 val list_file_diagnostics : t -> schema -> file:int -> test_kind:int -> located list
-val has_error : t -> package:string -> hidden_stage:int option -> bool
+val has_error : t -> package:string -> bool
 
 type scope = Everything | Packages of string list | Files of int list
 

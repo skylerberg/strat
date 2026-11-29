@@ -36,7 +36,7 @@ let show_property : Types.property -> string = function
   | Holds_function -> "holds a function"
 
 let describe_recursion ~limit = function
-  | Typing.Property { type_; property } ->
+  | Interface.Property { type_; property } ->
       Printf.sprintf
         "Deciding whether `%s` %s needs more than %d nested types. The compiler stops there: an \
          associated type that holds a larger type can grow a type forever."
@@ -61,7 +61,7 @@ let describe_recursion ~limit = function
 let say text : _ Description.piece list = [ Text text ]
 
 let show_associated = function
-  | Typing.Associated_type -> "associated type"
+  | Interface.Associated_type -> "associated type"
   | Associated_capability_set -> "associated capability set"
 
 let show_kind : Language.Definition_kind.t -> string = function
@@ -76,9 +76,32 @@ let show_kind : Language.Definition_kind.t -> string = function
   | Test -> "a test"
   | Law_proof -> "a law's proof"
 
-let show_recipient = function Typing.Main -> "`main`" | Test -> "a test"
+let show_recipient = function Interface.Main -> "`main`" | Test -> "a test"
+let raise_bug format = Compiler_bug.raise_bug ~stage:"Catalog" format
 
-let describe : Typing.t -> Nodes.description = function
+let show_as_written : Path.t -> string = function
+  | Top { module_; name } ->
+      Grant.show_capability
+        (Grant.make_capability ~module_names:(Path.list_module_parts module_) name)
+  | path -> raise_bug "the capability %s is not a definition of a module" (Path.show path)
+
+let describe_granted = function
+  | Interface.Function path -> Printf.sprintf "`%s`" (Path.show path)
+  | Trait_method { trait; name } -> Printf.sprintf "`%s.%s`" (Path.show trait) name
+  | Implemented_method { implements; for_type } ->
+      Printf.sprintf "The `impl` of `%s` for `%s`" (Types.show_trait implements)
+        (Types.show for_type)
+  | Provided_implementation { capability; for_type } ->
+      Printf.sprintf "The `impl` of `%s` for `%s`" (Path.show capability) (Types.show for_type)
+
+let write_not_granted granted package capability =
+  let package = Path.show_package package and written = show_as_written capability in
+  Printf.sprintf
+    "%s uses `%s`, which the manifest does not grant `%s`. To grant it, add \"%s\" to the entry \
+     for `%s` in `truss.toml`."
+    (describe_granted granted) written package written package
+
+let describe : Interface.t -> Nodes.description = function
   | Recursion_limit { limit; recursion } ->
       make Recursion_limit (At Definition) [ Text (describe_recursion ~limit recursion) ]
   | Misplaced_self_type { at = origin } ->
@@ -668,3 +691,11 @@ let describe : Typing.t -> Nodes.description = function
               "`%s` exists only in specifications and has no representation in code that runs, so \
                it is not the type of a field."
               (Types.show type_)))
+  | Not_granted { at = origin; granted; package; capability } ->
+      {
+        code = Capabilities Not_granted;
+        severity = Error;
+        location = Build.at origin;
+        message = [ Text (write_not_granted granted package capability) ];
+        notes = [];
+      }

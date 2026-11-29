@@ -2,20 +2,19 @@ let list_bound_diagnostics lookups ~package ~list_bounds ~at ~definition generic
   List.concat_map
     (fun (argument, bound) ->
       match Impls.find_evidence lookups ~list_bounds argument bound with
-      | None -> [ Catalog.Typing (Bound_unmet { at; definition; arguments; argument; bound }) ]
+      | None -> [ Catalog.Interface.Bound_unmet { at; definition; arguments; argument; bound } ]
       | Some evidence ->
           List.map
             (fun ((interface : Types.impl_interface), package, capability) ->
-              Catalog.Capabilities
-                (Not_granted
-                   {
-                     at;
-                     granted =
-                       Implemented_method
-                         { implements = interface.implements; for_type = interface.for_type };
-                     package;
-                     capability;
-                   }))
+              Catalog.Interface.Not_granted
+                {
+                  at;
+                  granted =
+                    Implemented_method
+                      { implements = interface.implements; for_type = interface.for_type };
+                  package;
+                  capability;
+                })
             (Grants.list_missing_in_impls lookups ~package
                (Grants.list_evidence_uses lookups ~list_bounds evidence)))
     (Impls.list_required_bounds generics (Types.make_substitution generics arguments))
@@ -76,7 +75,7 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
           match list_ambiguous_declarations lookups ~base bounds name kind with
           | _ :: _ :: _ as traits ->
               [
-                Catalog.Typing (Ambiguous_associated { at; base; name; associated = kind; traits });
+                Catalog.Interface.Ambiguous_associated { at; base; name; associated = kind; traits };
               ]
           | [] | [ _ ] -> [])
       | Modified_part_application { parameter; root_type; fields = named_fields; is_elements } -> (
@@ -88,26 +87,26 @@ let list_application_diagnostics lookups ~package ~list_bounds applications =
                       (Types.is_error type_
                       || Option.is_some (Types.find_sequence_element type_)
                       || Types.is_builtin Storage type_) ->
-              [ Catalog.Typing (Part_without_elements { at; parameter; fields; type_ }) ]
+              [ Catalog.Interface.Part_without_elements { at; parameter; fields; type_ } ]
           | Ok _ | Error Broken_type -> []
           | Error (No_fields { type_; prefix }) ->
               [
-                Catalog.Typing
-                  (Fieldless_part { at; parameter; prefix; fields; type_; has_variants = false });
+                Catalog.Interface.Fieldless_part
+                  { at; parameter; prefix; fields; type_; has_variants = false };
               ]
           | Error (Variant_fields { type_; prefix }) ->
               [
-                Catalog.Typing
-                  (Fieldless_part { at; parameter; prefix; fields; type_; has_variants = true });
+                Catalog.Interface.Fieldless_part
+                  { at; parameter; prefix; fields; type_; has_variants = true };
               ]
-          | Error (Hidden_fields type_) -> [ Catalog.Typing (Opaque_part { at; type_ }) ]
+          | Error (Hidden_fields type_) -> [ Catalog.Interface.Opaque_part { at; type_ } ]
           | Error (Unknown_field { type_; field }) ->
               let at : Source.origin =
                 match List.find_opt (fun (_, text) -> text = field) named_fields with
                 | Some (field_id, _) -> Written field_id
                 | None -> at
               in
-              [ Catalog.Typing (Unknown_part_field { at; type_; field }) ]))
+              [ Catalog.Interface.Unknown_part_field { at; type_; field } ]))
     applications
 
 let check_bounds (state : Checking.state) =
@@ -226,7 +225,7 @@ let check_main state resolved (clauses : Syntax.clause list) (signature : Types.
   in
   if not (list_of_strings && exit_code && signature.generics = [] && signature.receiver = None) then
     Checking.report state (Main_signature { at = span });
-  check_real_implementations state resolved ~recipient:Catalog.Typing.Main
+  check_real_implementations state resolved ~recipient:Catalog.Interface.Main
     (List.concat_map
        (fun (clause : Syntax.clause) ->
          match clause.kind with
@@ -249,7 +248,7 @@ let list_trait_member_names (members : Syntax.trait_member Syntax.node list) =
     List.filter_map (fun (member : _ Syntax.node) -> select member.kind) members
   in
   [
-    ( Catalog.Typing.Associated_type_member,
+    ( Catalog.Interface.Associated_type_member,
       select (function Syntax.Associated_type (name, _) -> Some name | _ -> None) );
     ( Capability_set_member,
       select (function Syntax.Associated_capability name -> Some name | _ -> None) );
@@ -626,7 +625,7 @@ let check (state : Checking.state) =
         Impl_checks.check_impl state members impl trait_
     | None, Constant { name = Member_name (head, _); _ }, _ -> check_method_location state head
     | None, Test { uses; _ }, Test_interface _ ->
-        check_real_implementations state resolved ~recipient:Catalog.Typing.Test uses
+        check_real_implementations state resolved ~recipient:Catalog.Interface.Test uses
     | None, _, _ -> ()
 
 let list_diagnostics (elaboration : Lookups.elaboration) key =
@@ -642,5 +641,5 @@ let list_diagnostics (elaboration : Lookups.elaboration) key =
   in
   (try check state
    with Properties.Recursion_limit diagnostic ->
-     state.diagnostics := Catalog.Typing diagnostic :: !(state.diagnostics));
+     state.diagnostics := diagnostic :: !(state.diagnostics));
   List.rev !(state.diagnostics)

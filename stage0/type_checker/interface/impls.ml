@@ -947,12 +947,12 @@ let read_scope (lookups : Lookups.t) (key : Names.key) : Environment.known_bound
     ->
       scope
 
-type declaring_clause = Catalog.Capabilities.declaring_clause =
+type declaring_clause = Catalog.Inference.declaring_clause =
   | Own_uses
   | Impl_uses
   | Associated_capability_set of { name : string; is_defined : bool; is_named : bool }
 
-type capability_declaration = Catalog.Capabilities.declaration =
+type capability_declaration = Catalog.Inference.declaration =
   | Declared_by of declaring_clause
   | Fixed_by_trait of { trait : Types.trait_reference; method_name : string }
 
@@ -1024,7 +1024,7 @@ let has_property property lookups ~list_bounds type_ =
   | Depends_on open_type ->
       raise_bug "whether `%s` %s depends on the open type `%s`, so it has no bool answer"
         (Types.show type_)
-        (Catalog.Typing_description.show_property property)
+        (Catalog.Interface_description.show_property property)
         (Types.show open_type)
 
 let is_copyable = has_property Copyable

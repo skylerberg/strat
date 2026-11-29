@@ -93,3 +93,11 @@ type t =
       parameter : string;
       part : Types.modified;
     }
+  | Unmodified_part of {
+      entry : Source.origin;
+      function_ : Path.t;
+      parameter : string;
+      part : Types.modified;
+      is_parameter_changed : bool;
+    }
+  | Interface of Interface.t
