@@ -9,7 +9,7 @@ type contract_part = {
 }
 
 type lookups = {
-  find_form_origin : Path.t -> (Interface.form_origin * Types.substitution) option;
+  find_source : Path.t -> Path.key option;
   read_body_part : Path.key -> body_part;
   read_contract_part : Path.key -> contract_part;
 }
