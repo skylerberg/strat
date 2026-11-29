@@ -1,5 +1,5 @@
-let make ?(fixes = []) code location message : Nodes.description =
-  { code = Package code; severity = Error; location; message; notes = []; fixes }
+let make code location message : Nodes.description =
+  { code = Package code; severity = Error; location; message; notes = [] }
 
 let not_strictly_positive =
   "A function stored in such a value could be called on the value and call itself through it, so a \
@@ -65,13 +65,6 @@ let describe : Package.t -> Nodes.description = function
         ]
   | Variant_in_place { variant } ->
       make Needs_indirect (Build.at variant)
-        ~fixes:
-          [
-            {
-              title = [ Text "Declare the variant `indirect`." ];
-              edits = [ Build.insert_before variant [ Text "indirect " ] ];
-            };
-          ]
         [
           Text
             "This type contains itself in place, so it would be infinitely large. Declare the \

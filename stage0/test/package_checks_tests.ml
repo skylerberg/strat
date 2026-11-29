@@ -118,10 +118,9 @@ let () =
   Harness.test "a type's constant cannot share a name with a trait's method" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.constant_named_like_a_trait_method
         "package.method_name_clash");
-  Harness.test "a type that contains itself in place needs indirect, with a fix that adds it"
-    (fun () ->
+  Harness.test "a type that contains itself in place needs indirect" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.tree_with_direct_children
-        "package.needs_indirect" ~fixed:("Node", "indirect Node"));
+        "package.needs_indirect");
   Harness.test "a type that contains itself through a collection needs no indirect" (fun () ->
       expect_fine Fixtures.Package_checks.expression_with_a_list_of_arguments);
   Harness.test "a record cannot contain itself through an Option" (fun () ->
@@ -219,8 +218,7 @@ let () =
       in
       expect_fine text);
   Harness.test "a type held in place through a generic type's argument needs indirect" (fun () ->
-      expect_one_diagnostic Fixtures.Package_checks.tree_in_a_couple "package.needs_indirect"
-        ~fixed:("Node", "indirect Node"));
+      expect_one_diagnostic Fixtures.Package_checks.tree_in_a_couple "package.needs_indirect");
   Harness.test "a type held in place through an associated type needs indirect" (fun () ->
       expect_one_diagnostic Fixtures.Package_checks.tree_through_an_associated_type
         "package.needs_indirect");

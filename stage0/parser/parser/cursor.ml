@@ -191,14 +191,12 @@ let allocate_id_from cursor start_index = allocate_id cursor (make_span_from cur
 let read_span cursor id = Dynarray.get cursor.spans id
 let set_span cursor id span = Dynarray.set cursor.spans id span
 let read_file_span cursor id = make_file_span cursor (read_span cursor id)
-let has_reported cursor = not (Dynarray.is_empty cursor.diagnostics)
 
 let report cursor at (problem : Syntax_catalog.Parsing.problem) =
   (match problem with
-  | Missing_body _ -> cursor.syntax_errors := at :: !(cursor.syntax_errors)
+  | Missing_body -> cursor.syntax_errors := at :: !(cursor.syntax_errors)
   | _ -> record_syntax_error cursor ~index:cursor.index at);
-  Dynarray.add_last cursor.diagnostics
-    { Syntax_catalog.Parsing.at; problem; has_lexer_errors = false }
+  Dynarray.add_last cursor.diagnostics { Syntax_catalog.Parsing.at; problem }
 
 let fail cursor expected =
   let token = peek cursor in

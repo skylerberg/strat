@@ -163,10 +163,8 @@ val spell_reserved : reserved -> string
 val spell_punctuation : punctuation -> string
 val spell_foreign : foreign -> string
 val definition_keywords : keyword list
-val joins : char -> char -> bool
 val can_end : kind -> bool
 val can_begin : kind -> bool
-val joins_neighbor : before:char option -> after:char option -> string -> bool
 
 module For_testing : sig
   val list_texts : string_literal -> text array

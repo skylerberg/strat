@@ -51,13 +51,7 @@ let rec check_tokens text ~start ~stop (tokens : Token.t array) =
   if !stack <> [] then fail "unbalanced brackets in %s" quoted
 
 let check_diagnostic_spans text (diagnostic : Diagnostic.t) =
-  let spans =
-    (diagnostic.span :: List.map fst diagnostic.notes)
-    @ List.concat_map
-        (fun (fix : Source.span Diagnostic.fix) ->
-          List.map (fun (edit : Source.span Diagnostic.edit) -> edit.span) fix.edits)
-        diagnostic.fixes
-  in
+  let spans = diagnostic.span :: List.map fst diagnostic.notes in
   if List.exists (fun (span : Source.span) -> span.stop > String.length text) spans then
     fail "a span of %s is out of bounds in %s"
       (Diagnostic.Code.name diagnostic.code)
@@ -215,135 +209,6 @@ let check_parsers_agree text =
         (if parser_rejects then "rejects" else "accepts")
         (if reference_rejects then "rejects" else "accepts")
         (Diagnostic.quote text)
-
-let adds_none ~(before : Diagnostic.t list) ~(after : Diagnostic.t list) =
-  let list_codes diagnostics =
-    List.sort compare (List.map (fun (diagnostic : Diagnostic.t) -> diagnostic.code) diagnostics)
-  in
-  let rec is_contained smaller larger =
-    match (smaller, larger) with
-    | [], _ -> true
-    | _ :: _, [] -> false
-    | first :: rest, candidate :: larger_rest ->
-        if first = candidate then is_contained rest larger_rest
-        else if first > candidate then is_contained smaller larger_rest
-        else false
-  in
-  is_contained (list_codes after) (list_codes before)
-
-let rec list_joined_spans ~(edits : Source.span Diagnostic.edit list) ~(written : Token.t array)
-    ~(fixed : Token.t array) =
-  let is_replaced (span : Source.span) =
-    List.exists
-      (fun (edit : Source.span Diagnostic.edit) ->
-        edit.span.start < edit.span.stop && edit.span.start <= span.start
-        && span.stop <= edit.span.stop)
-      edits
-  in
-  let list_tokens ~is_kept array =
-    List.filter
-      (fun (token : Token.t) ->
-        token.kind <> Newline && token.kind <> End_of_file
-        && token.span.start < token.span.stop
-        && is_kept token)
-      (Array.to_list array)
-  in
-  let list_inside (token : Token.t) =
-    match token.kind with
-    | String literal ->
-        Array.concat
-          (Array.to_list
-             (Array.map
-                (fun (interpolation : Token.interpolation) -> interpolation.tokens)
-                (Token.list_interpolations literal)))
-    | _ -> [||]
-  in
-  let rec walk (written : Token.t list) (fixed : Token.t list) =
-    match fixed with
-    | [] -> []
-    | token :: rest -> (
-        let rec list_after = function
-          | (other : Token.t) :: others when other.span.stop <= token.span.start ->
-              list_after others
-          | written -> written
-        in
-        let written = list_after written in
-        let overlaps (other : Token.t) = other.span.start < token.span.stop in
-        match written with
-        | first :: second :: _ when overlaps first && overlaps second ->
-            token.span :: walk written rest
-        | first :: _ when overlaps first ->
-            list_joined_spans ~edits ~written:(list_inside first) ~fixed:(list_inside token)
-            @ walk written rest
-        | _ -> walk written rest)
-  in
-  walk
-    (list_tokens ~is_kept:(fun _ -> true) written)
-    (list_tokens ~is_kept:(fun (token : Token.t) -> not (is_replaced token.span)) fixed)
-
-let alters_neighbors text ~edits ~fixed_text =
-  let scan text = fst (Lexer.For_testing.scan (Source.create ~path:"fuzz.truss" text)) in
-  let written = scan text and fixed = Lexer.For_testing.to_original edits (scan fixed_text) in
-  list_joined_spans ~edits ~written ~fixed @ list_joined_spans ~edits ~written:fixed ~fixed:written
-  <> []
-
-let check_fixes_work text =
-  let list_all_diagnostics text =
-    let _, _, diagnostics = parse text in
-    diagnostics
-  in
-  let is_lexer (diagnostic : Diagnostic.t) =
-    match diagnostic.code with Lexer _ -> true | _ -> false
-  in
-  let diagnostics = list_all_diagnostics text in
-  List.iter
-    (fun (diagnostic : Diagnostic.t) ->
-      let select_judged = if is_lexer diagnostic then List.filter is_lexer else Fun.id in
-      let before = select_judged (List.filter (fun other -> other != diagnostic) diagnostics) in
-      List.iter
-        (fun (fix : Source.span Diagnostic.fix) ->
-          match Diagnostic.apply_edits text fix.edits with
-          | exception Invalid_argument _ ->
-              fail "the fix %S has overlapping edits in %s" fix.title (Diagnostic.quote text)
-          | fixed ->
-              if not (adds_none ~before ~after:(select_judged (list_all_diagnostics fixed))) then
-                fail "the fix %S for %s leaves or adds an error in %s" fix.title
-                  (Diagnostic.Code.name diagnostic.code)
-                  (Diagnostic.quote text);
-              if alters_neighbors text ~edits:fix.edits ~fixed_text:fixed then
-                fail "the fix %S for %s joins or splits a neighboring token in %s" fix.title
-                  (Diagnostic.Code.name diagnostic.code)
-                  (Diagnostic.quote text))
-        diagnostic.fixes)
-    diagnostics
-
-let check_machine_fixes_work text =
-  let _, diagnostics = lex text in
-  let applies_cleanly applied =
-    let edits =
-      List.concat_map
-        (fun (diagnostic : Diagnostic.t) ->
-          match diagnostic.fixes with [ fix ] -> fix.edits | _ -> [])
-        applied
-    in
-    let _, remaining = lex (Diagnostic.apply_edits text edits) in
-    let others = List.filter (fun diagnostic -> not (List.memq diagnostic applied)) diagnostics in
-    adds_none ~before:others ~after:remaining
-  in
-  match Diagnostic.list_machine_applicable diagnostics with
-  | [] -> ()
-  | applied ->
-      if not (applies_cleanly applied) then
-        fail "the machine-applicable fixes of the lexer leave or add an error in %s"
-          (Diagnostic.quote text);
-      if List.length applied > 1 then
-        List.iter
-          (fun (diagnostic : Diagnostic.t) ->
-            if not (applies_cleanly [ diagnostic ]) then
-              fail "the machine-applicable fix for %s leaves or adds an error alone in %s"
-                (Diagnostic.Code.name diagnostic.code)
-                (Diagnostic.quote text))
-          applied
 
 let mistakes =
   [|
@@ -622,10 +487,6 @@ let () =
     check_robust with_token_run;
     check_parse_robust with_token_run;
     check_parsers_agree !several;
-    let one = mutate (pick_example ()) in
-    check_fixes_work one;
-    check_machine_fixes_work one;
-    check_machine_fixes_work !several;
     round_trip random
   done;
   if !failures > 0 then begin

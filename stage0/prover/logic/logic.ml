@@ -653,35 +653,6 @@ let rec decreases_lexicographically before after =
       &&& (less left right ||| (equal left right &&& decreases_lexicographically before after))
   | _ -> Boolean true
 
-let find_constant_difference left right =
-  match linearize (subtract left right) with [], difference -> Some difference | _ :: _, _ -> None
-
-let decide_comparison_of_constant_difference = function
-  | Operation (operator, [ left; right ]) -> (
-      let holds_at_sign =
-        match operator with
-        | Less -> Some (fun sign -> sign < 0)
-        | Less_equal -> Some (fun sign -> sign <= 0)
-        | Greater -> Some (fun sign -> sign > 0)
-        | Greater_equal -> Some (fun sign -> sign >= 0)
-        | Equal -> Some (fun sign -> sign = 0)
-        | _ -> None
-      in
-      match (holds_at_sign, find_constant_difference left right) with
-      | Some holds_at_sign, Some difference -> Some (holds_at_sign (Z.sign difference))
-      | _ -> None)
-  | _ -> None
-
-let rec is_refuted = function
-  | Boolean value -> not value
-  | Operation (And, parts) -> List.exists is_refuted parts
-  | Operation (Or, parts) -> List.for_all is_refuted parts
-  | term -> decide_comparison_of_constant_difference term = Some false
-
-let is_valid = function
-  | Boolean value -> value
-  | term -> decide_comparison_of_constant_difference term = Some true
-
 let mentions symbols =
   exists_with_bound (fun ~bound -> function
     | Symbol name | Apply (name, _) -> List.mem name symbols && not (List.mem_assoc name bound)

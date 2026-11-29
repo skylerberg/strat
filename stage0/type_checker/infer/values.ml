@@ -29,12 +29,7 @@ let check_parameter_annotation (state : State.state) ~mode ~input
   if annotated_mode <> mode then
     State.report state
       (Lambda_parameter_mode
-         {
-           at = Written annotation.id;
-           type_expression = Written annotation.type_.id;
-           passed = mode;
-           annotated = annotated_mode;
-         });
+         { at = Written annotation.id; passed = mode; annotated = annotated_mode });
   if not (State.unify state input annotated) then
     ignore
       (Failures.add_mismatch_diagnostic state (Written annotation.type_.id)

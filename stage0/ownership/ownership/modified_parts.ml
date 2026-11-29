@@ -91,49 +91,9 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
                  || List.mem part !reported)
           then begin
             reported := part :: !reported;
-            let last_entry, replaced_entry, removed_entries =
-              match written_entries with
-              | Some (entries, read_written_part) -> (
-                  let ranges =
-                    List.map
-                      (fun (entry : Lookups.written_modifies_entry) ->
-                        { Catalog.covering = [ entry.origin ] })
-                      entries
-                  in
-                  let contained =
-                    List.filter
-                      (fun (_, entry) ->
-                        match read_written_part entry with
-                        | Some (written, _) -> Types.is_part_within ~container:part written
-                        | None -> false)
-                      (List.mapi (fun index entry -> (index, entry)) entries)
-                  in
-                  ( Option.map
-                      (fun (last : Lookups.written_modifies_entry) -> last.origin)
-                      (List.nth_opt entries (List.length entries - 1)),
-                    (match contained with
-                    | (index, _) :: _ -> Some (List.nth entries index).origin
-                    | [] -> None),
-                    match contained with
-                    | _ :: rest ->
-                        List.map
-                          (fun (index, (entry : Lookups.written_modifies_entry)) ->
-                            (entry.origin, Catalog.read_entry_siblings ranges index))
-                          rest
-                    | [] -> [] ))
-              | None -> (None, None, [])
-            in
             Context.report context
               (Undeclared_change
-                 {
-                   at = origin;
-                   function_;
-                   parameter = parameter_name part.position;
-                   part;
-                   last_entry;
-                   replaced_entry;
-                   removed_entries;
-                 })
+                 { at = origin; function_; parameter = parameter_name part.position; part })
           end)
         changes;
       match (check_unused, function_, written_entries) with
@@ -153,39 +113,20 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
               | Some ((written : Types.modified), root)
                 when List.mem written.position framed && List.mem written modifies
                      && not (is_changed written) ->
-                  let has_changed_part =
+                  let is_parameter_changed =
                     List.exists
-                      (function
-                        | Some ((other : Types.modified), _) ->
-                            other.position = written.position && is_changed other
-                        | None -> false)
-                      written_parts
-                  in
-                  let change : Catalog.Usage.part_change =
-                    if has_changed_part then
-                      Named_part_changed
-                        (Catalog.read_entry_siblings
-                           (List.map
-                              (fun (entry : Lookups.written_modifies_entry) ->
-                                { Catalog.covering = [ entry.origin ] })
-                              entries)
-                           index)
-                    else if
-                      List.exists
-                        (fun (_, (changed : Types.modified)) -> changed.position = written.position)
-                        changes
-                    then Unnamed_part_changed
-                    else Parameter_unchanged
+                      (fun (_, (changed : Types.modified)) -> changed.position = written.position)
+                      changes
                   in
                   context.diagnostics <-
                     Catalog.Usage
                       (Unmodified_part
                          {
-                           entry = (List.nth entries index).origin;
+                           entry = (List.nth entries index : Lookups.written_modifies_entry).origin;
                            function_;
                            parameter = root;
                            part = written;
-                           change;
+                           is_parameter_changed;
                          })
                     :: context.diagnostics
               | Some _ | None -> ())

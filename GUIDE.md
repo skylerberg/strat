@@ -95,7 +95,7 @@ fn main(arguments: List[String]) -> ExitCode
 
 [Appendix C](#appendix-c-the-truss-command) lists all commands and flags.
 
-### Diagnostics and `--fix`
+### Diagnostics
 
 ```text
 main.truss:3:3: error[capabilities.not_available]: This call uses `Console`, which is not available here. Declare it with `uses Console`, or `provide` an implementation.
@@ -106,10 +106,7 @@ main.truss:3:3: error[capabilities.not_available]: This call uses `Console`, whi
 ```
 
 Any error (including a failed proof) stops `run`, `test`, and `build`; warnings
-do not. Many diagnostics include a `fix:`. Read ownership errors before
-accepting a fix so you fix the cause rather than inserting an unnecessary
-`.copy()`. For routine mechanical edits (misspelled labels, missing
-parentheses), `truss check --fix` applies every unambiguous single-choice fix.
+do not.
 
 ### Variables, constants, and naming
 
@@ -192,8 +189,6 @@ shifts past the type's bit width. An unbounded `left + right` on `UInt8` fails:
 main.truss:2:3: error[prover.overflow]: `left + right` may overflow `UInt8`. It can also be checked first with an `if`, or done with the checked operation.
   |   left + right
   |   ^^^^^^^^^^^^
-  fix: Add `requires left + right <= UInt8.maximum`
-    replace " " with "\n  requires left + right <= UInt8.maximum\n" at main.truss:1:43
 
 1 error
 ```
@@ -355,11 +350,8 @@ main.truss:3:22: error[ownership.use_after_move]: `name` is used after it was mo
   |   mut names.push(own name)
   |                      ^^^^
   note: main.truss:2:22: `name` is moved here.
-  fix: Pass a copy at the move instead.
-    delete "own " at main.truss:2:18
-    insert ".copy()" at main.truss:2:26
 
-1 error. `truss check --fix` fixes it.
+1 error
 ```
 
 ### Parameter modes
@@ -696,7 +688,7 @@ callers as long as its signature holds.
 - `modifies place`: lists the parts of a `mut` argument that the function may
   mutate. Unlisted parts keep their entry values in proofs, and the borrow
   checker allows live views or sibling read-only arguments of unmodified fields
-  across the call. Missing parts are errors (fixable with `--fix`); unused parts
+  across the call. Missing parts are errors; unused parts
   warn.
 
 State what callers need in `ensures` rather than mirroring the body.
@@ -1191,7 +1183,7 @@ geometry = ["Console"]
   may use (`geometry = []` restricts `geometry` to pure computation). Calling a
   dependency function that uses an ungranted capability fails with
   `error[capabilities.not_granted]`. No tool widens grants automatically. Unused
-  dependencies warn (fixable with `--fix`).
+  dependencies warn.
 - **Projects:** a parent `truss.toml` with `[project]` builds all child packages
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
@@ -2180,7 +2172,6 @@ From tightest to loosest binding:
 |---|---|
 | `truss new NAME` | Create package `NAME` in a new directory |
 | `truss check` | Report all diagnostics for the project and dependencies |
-| `truss check --fix` | Repeatedly apply unambiguous single-choice fixes |
 | `truss test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--rerun`, `--timings`) |
 | `truss run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
 | `truss build [-o PATH]` | Release build; rejects reachable `todo` or `echo` |

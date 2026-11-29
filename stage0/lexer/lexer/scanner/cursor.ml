@@ -51,8 +51,8 @@ let lookup_char cursor index = cursor.text.[index]
 let is_at cursor index character = index < cursor.length && cursor.text.[index] = character
 let satisfies cursor index is_wanted = index < cursor.length && is_wanted cursor.text.[index]
 
-let report cursor ?(notes = []) ?(fixes = []) at problem =
-  Dynarray.add_last cursor.diagnostics { Syntax_catalog.Lexing.at; problem; notes; fixes }
+let report cursor ?(notes = []) at problem =
+  Dynarray.add_last cursor.diagnostics { Syntax_catalog.Lexing.at; problem; notes }
 
 let is_line_break character = character = '\n' || character = '\r'
 let is_end_of_line cursor index = is_at_end cursor index || is_line_break cursor.text.[index]
@@ -71,22 +71,6 @@ let is_ascii_name_byte character =
   is_ascii_letter character || is_digit character || character = '_'
 
 let is_ascii character = Char.code character < 0x80
-
-let joins_neighbor cursor (span : Source.span) code =
-  let before = if span.start > 0 then Some cursor.text.[span.start - 1] else None
-  and after = if span.stop < cursor.length then Some cursor.text.[span.stop] else None in
-  Token.joins_neighbor ~before ~after code
-
-let list_code_fixes cursor span codes =
-  List.filter_map
-    (fun code ->
-      if joins_neighbor cursor span code then None
-      else
-        Some
-          ({ action = Write code; edits = [ { replaced = span; code = Spelled code } ] }
-            : Syntax_catalog.Lexing.fix))
-    codes
-
 let decode cursor index = String.get_utf_8_uchar cursor.text index
 
 let run_length cursor index character =
@@ -109,21 +93,6 @@ let compute_end_of_line cursor index =
 
 let measure_line_break cursor index =
   if is_at cursor index '\r' && is_at cursor (index + 1) '\n' then 2 else 1
-
-let extract_indentation cursor offset =
-  let start = Source.compute_line_start cursor.source offset in
-  String.sub cursor.text start (skip_spaces cursor start - start)
-
-let count_spaces_before cursor offset =
-  let line_start = Source.compute_line_start cursor.source offset in
-  let rec loop position =
-    if position > line_start && is_space cursor.text.[position - 1] then loop (position - 1)
-    else position
-  in
-  loop offset
-
-let has_only_spaces_before cursor offset =
-  count_spaces_before cursor offset = Source.compute_line_start cursor.source offset
 
 let decode_character cursor index : Syntax_catalog.Lexing.character =
   let decoded = decode cursor index in

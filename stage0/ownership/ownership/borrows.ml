@@ -200,10 +200,8 @@ let check_body context (actions : Actions.t) moves =
           with
           | Moves -> check_mutations here [ place ] ~verb:Be_moved
           | Reads -> ()
-          | Refused refuse -> refuse context at type_)
-      | Move_out_of_lent type_ ->
-          Context.report context
-            (Moved_out_of_lent { at; copy = Context.find_copy context type_ here.origin })
+          | Refused diagnostic -> Context.report context diagnostic)
+      | Move_out_of_lent -> Context.report context (Moved_out_of_lent { at })
       | Arguments { borrowed_arguments; view_arguments; is_yielded } ->
           List.iteri
             (fun first_index (first : Actions.borrowed_argument) ->
@@ -291,9 +289,7 @@ let check_body context (actions : Actions.t) moves =
                            }))
               | _ -> ())
             dropped
-      | Bind_lent_part { scrutinee; lent_part_type } ->
-          Context.report context
-            (Lent_part_bound { at; copy = Context.find_copy context lent_part_type scrutinee })
+      | Bind_lent_part -> Context.report context (Lent_part_bound { at })
       | Pass_owned_function views -> (
           match
             List.find_opt
@@ -360,13 +356,23 @@ let check_body context (actions : Actions.t) moves =
                     (Self_referential_store { at; root = Context.find_root context place.root })
               | None, false, Some parameter_view ->
                   let parameter = (Actions.extract_viewed_place parameter_view).root in
+                  let view_type =
+                    match parameter with
+                    | Local local
+                      when local <> Self && Context.classify_binding_mode context parameter = Read
+                      -> (
+                        match Context.Local_table.find_opt context.types local with
+                        | Some type_ when Types.is_viewable type_ -> Some (Types.make_view type_)
+                        | Some _ | None -> None)
+                    | Local _ | Temporary _ | Constant _ | Environment -> None
+                  in
                   Context.report context
                     (Stored_view_of_borrowed
                        {
                          at;
                          parameter = Context.find_root context parameter;
                          holder = Context.find_root context place.root;
-                         declaration = Context.find_view_declaration context parameter;
+                         view_type;
                        })
               | None, false, None -> ())
       | Yield_point { views; parts; forwarded } -> (
@@ -426,9 +432,9 @@ let check_body context (actions : Actions.t) moves =
             with
             | Moves -> mutations := (place, here.origin) :: !mutations
             | Reads | Refused _ -> ())
-        | Move_out_of_lent _ | Bind _ | Yield_point _ | Bind_views _ | Store _ | Return_view _
-        | Drop _ | Bind_lent_part _ | Pass_owned_function _ | Start_loan _ | End_loans _
-        | Arguments _ ->
+        | Move_out_of_lent | Bind _ | Yield_point _ | Bind_views _ | Store _ | Return_view _
+        | Drop _ | Bind_lent_part | Pass_owned_function _ | Start_loan _ | End_loans _ | Arguments _
+          ->
             ());
     (!mutations, !uses)
   in

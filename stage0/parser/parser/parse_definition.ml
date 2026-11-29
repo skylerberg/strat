@@ -4,7 +4,7 @@ let make_definition_node cursor start visibility kind : Syntax.definition =
 type written_visibility = {
   visibility : Syntax.visibility option;
   tokens : Token.t list;
-  opaque : (Token.t * Token.t) option;
+  opaque : Token.t option;
 }
 
 let parse_visibility cursor =
@@ -14,11 +14,7 @@ let parse_visibility cursor =
       match Cursor.peek_kind cursor with
       | Keyword Opaque ->
           let opaque = Cursor.take cursor in
-          {
-            visibility = Some Public_opaque;
-            tokens = [ public; opaque ];
-            opaque = Some (public, opaque);
-          }
+          { visibility = Some Public_opaque; tokens = [ public; opaque ]; opaque = Some opaque }
       | _ -> { visibility = Some Public; tokens = [ public ]; opaque = None })
   | Keyword Internal ->
       { visibility = Some Internal; tokens = [ Cursor.take cursor ]; opaque = None }
@@ -29,10 +25,8 @@ let report_misplaced_visibility cursor (tokens : Token.t list) owner =
   | [] -> ()
   | first :: _ ->
       let last = List.nth tokens (List.length tokens - 1) in
-      let next = Cursor.peek cursor in
       let span = Source.make_span first.span.start last.span.stop in
-      Cursor.report cursor span
-        (Misplaced_visibility { owner; removed = Source.make_span first.span.start next.span.start })
+      Cursor.report cursor span (Misplaced_visibility { owner })
 
 let parse_type_head cursor : Syntax.type_head =
   let start = Cursor.index cursor in
@@ -93,9 +87,7 @@ let parse_result cursor =
   else if Cursor.accept_keyword cursor Lends then begin
     let own = Cursor.peek cursor in
     let mode = Atoms.parse_mode cursor in
-    if mode = Some Own then
-      Cursor.report cursor own.span
-        (Lends_own { removed = Source.make_span own.span.start (Cursor.peek cursor).span.start });
+    if mode = Some Own then Cursor.report cursor own.span Lends_own;
     Some (Lends (mode, Parse_expression.parse_type_expression cursor))
   end
   else None
@@ -116,15 +108,7 @@ let parse_body cursor =
         | _ -> false
       in
       if ends_member && not (Cursor.is_after_inserted_closer cursor) then begin
-        let has_earlier_error = Cursor.has_reported cursor in
-        Cursor.report cursor (Source.make_zero_width stop)
-          (Missing_body
-             {
-               can_add_todo =
-                 (match Cursor.find_previous_token cursor with
-                 | Some previous -> Token.can_end previous.kind && not has_earlier_error
-                 | None -> false);
-             });
+        Cursor.report cursor (Source.make_zero_width stop) Missing_body;
         let at = Cursor.make_definition_span cursor (Source.make_zero_width stop) in
         {
           statements = [ { kind = Statement_error; id = Cursor.allocate_id cursor at } ];
@@ -287,7 +271,7 @@ let parse_type_clauses cursor =
   in
   gather []
 
-let parse_type_definition cursor ~name ~(tuple : (Source.span * Source.span) option) =
+let parse_type_definition cursor ~name ~(tuple : Source.span option) =
   let generics = Parse_expression.parse_generics cursor in
   let body =
     if Cursor.is_punctuation cursor (Open Paren) then Syntax.Fields (parse_fields cursor)
@@ -299,8 +283,8 @@ let parse_type_definition cursor ~name ~(tuple : (Source.span * Source.span) opt
     match (tuple, body) with
     | Some _, Fields (_ :: _ :: _) -> true
     | None, _ -> false
-    | Some (word, removal), _ ->
-        Cursor.report cursor word (One_field_tuple { removed = removal });
+    | Some word, _ ->
+        Cursor.report cursor word One_field_tuple;
         false
   in
   Syntax.Type_definition { is_tuple; name; generics; body; clauses = parse_type_clauses cursor }
@@ -319,20 +303,7 @@ let parse_impl cursor =
   Cursor.advance cursor;
   (match if Cursor.is_punctuation cursor Less then Cursor.find_angle_closer cursor else None with
   | Some closer ->
-      let opening = Cursor.peek cursor in
-      let has_bounds =
-        List.exists
-          (fun index ->
-            match (Cursor.lookup_token cursor index).kind with
-            | Upper _ | Punctuation Comma -> false
-            | _ -> true)
-          (List.init
-             (closer - Cursor.index cursor - 1)
-             (fun offset -> Cursor.index cursor + 1 + offset))
-      in
-      Habits.report_impl_parameters cursor ~opening
-        ~closing:(Cursor.lookup_token cursor closer)
-        ~has_bounds;
+      Habits.report_impl_parameters cursor ~opening:(Cursor.peek cursor);
       Cursor.skip_to cursor (closer + 1)
   | None -> ());
   let trait_ = Parse_expression.parse_path_type cursor in
@@ -403,9 +374,7 @@ let parse_top_level cursor ~parse_function =
     | Some Public_opaque, Some _, Either.Left (Syntax.Type_definition _, _)
     | _, Some _, Left ((Impl _ | Test _ | Law_proof _), _) ->
         ()
-    | _, Some (public, opaque), _ ->
-        Cursor.report cursor opaque.span
-          (Misplaced_opaque { removed = Source.make_span public.span.stop opaque.span.stop }));
+    | _, Some opaque, _ -> Cursor.report cursor opaque.span Misplaced_opaque);
     if not (Cursor.is_at_end cursor) then Cursor.fail cursor Line_break_after_definition;
     kind
   in
@@ -438,17 +407,10 @@ let parse_top_level cursor ~parse_function =
           ~parse_name:(fun () -> parse_definition_name cursor)
           ~make_written_name:Fun.id ~parse:(parse_function cursor)
     | Lower "tuple" when Cursor.peek_ahead cursor 1 = Keyword Type ->
-        let word = (Cursor.take cursor).span in
-        parse_type (Some (word, Source.make_span word.start (Cursor.peek cursor).span.start))
+        parse_type (Some (Cursor.take cursor).span)
     | Lower written when Cursor.peek_ahead cursor 1 = Keyword Type ->
         let word = (Cursor.take cursor).span in
-        Cursor.report cursor word
-          (Misplaced_tuple_word
-             {
-               written;
-               is_misspelled = String.edit_distance written "tuple" <= 2;
-               removed = Source.make_span word.start (Cursor.peek cursor).span.start;
-             });
+        Cursor.report cursor word (Misplaced_tuple_word { written });
         parse_type None
     | Keyword Type -> parse_type None
     | Keyword Trait ->

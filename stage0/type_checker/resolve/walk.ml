@@ -139,11 +139,10 @@ let report state diagnostic = ignore (add_diagnostic state diagnostic)
 let set_target state (name : Syntax.name) target =
   (lookup_current_names state).names.(name.id) <- Some target
 
-let report_unknown state (name : Syntax.name) ~expected candidates =
+let report_unknown state (name : Syntax.name) ~expected =
   set_target state name
     (Unknown
-       (add_diagnostic state
-          (Unknown { name = Written name.id; written = name.text; expected; candidates })))
+       (add_diagnostic state (Unknown { name = Written name.id; written = name.text; expected })))
 
 let find_module_item state text = state.lookups.find state.key.module_ text
 
@@ -163,21 +162,10 @@ let find_in_module state module_ (name : Syntax.name) ~types =
         (Unknown (add_diagnostic state (Not_visible { name = Written name.id; path; visibility })));
       None
   | Absent ->
-      let candidates =
-        List.filter_map
-          (fun (item : Names.entry) ->
-            if
-              (if types then Names.Scope.is_type_kind item.kind
-               else Names.Scope.is_value_kind item.kind)
-              && Names.Scope.is_visible ~from:state.key.module_ module_ item.visibility
-            then Some item.name
-            else None)
-          (state.lookups.list_entries module_)
-      in
-      report_unknown state name ~expected:(In_module module_) candidates;
+      report_unknown state name ~expected:(In_module module_);
       None
 
-let report_unresolved_path_start state scope (first : Syntax.name) ~written ~may_start_with_value =
+let report_unresolved_path_start state (first : Syntax.name) ~written ~may_start_with_value =
   let name = Source.Written first.id in
   let module_ = state.key.module_ in
   function
@@ -192,19 +180,10 @@ let report_unresolved_path_start state scope (first : Syntax.name) ~written ~may
       if state.lookups.module_exists { package = module_.package; modules = [ first.text ] } then
         add_diagnostic state (No_module { name; written; path_start = Some module_ })
       else if may_start_with_value then
-        let candidates =
-          List.map fst (String_map.bindings scope.values)
-          @ List.filter_map
-              (fun (item : Names.entry) ->
-                if Names.Scope.is_value_kind item.kind then Some item.name else None)
-              (state.lookups.list_entries module_)
-          @ List.map fst (Lazy.force state.imports)
-          @ Names.list_package_roots (Lazy.force state.visible_packages)
-        in
-        add_diagnostic state (Unknown_value_or_module { name; written = first.text; candidates })
+        add_diagnostic state (Unknown_value_or_module { name; written = first.text })
       else add_diagnostic state (No_module { name; written; path_start = None })
 
-let resolve_path state scope (first : Syntax.name) (rest : Syntax.name list) ~module_lengths
+let resolve_path state (first : Syntax.name) (rest : Syntax.name list) ~module_lengths
     ~may_start_with_value =
   note_import_use state first.text;
   let lookup length =
@@ -233,20 +212,12 @@ let resolve_path state scope (first : Syntax.name) (rest : Syntax.name list) ~mo
       ignore (find_in_module state module_ item ~types:(item.case = Upper))
   | Error ((failure, failure_length), length) ->
       let report =
-        report_unresolved_path_start state scope first
+        report_unresolved_path_start state first
           ~written:(Names.cover_names (first :: List.take failure_length rest))
           ~may_start_with_value failure
       in
       set_target state first (Unknown report);
       set_target state (List.nth rest length) (Unknown report)
-
-let list_type_candidates state scope =
-  List.map fst (String_map.bindings scope.types)
-  @ List.filter_map
-      (fun (item : Names.entry) ->
-        if Names.Scope.is_type_kind item.kind then Some item.name else None)
-      (state.lookups.list_entries state.key.module_)
-  @ List.map fst Prelude.types
 
 let list_types_with_variant state text =
   let declared_types =
@@ -274,15 +245,15 @@ let report_bare_variant state (name : Syntax.name) owners =
               (Bare_variant { name = Written name.id; written = name.text; owner; other_owners })))
   | [] -> Compiler_bug.raise_bug ~stage:"Resolve" "`%s` is a variant of no type" name.text
 
-let resolve_written_path state scope (first : Syntax.name) (rest : Syntax.name list)
-    (last : Syntax.name) =
-  resolve_path state scope first (rest @ [ last ])
+let resolve_written_path state (first : Syntax.name) (rest : Syntax.name list) (last : Syntax.name)
+    =
+  resolve_path state first (rest @ [ last ])
     ~module_lengths:[ List.length rest ]
     ~may_start_with_value:false
 
 let resolve_type_name state scope ?(variants = false) (path : Syntax.path) =
   match path.modules with
-  | first :: rest -> resolve_written_path state scope first rest path.last
+  | first :: rest -> resolve_written_path state first rest path.last
   | [] -> (
       let text = path.last.text in
       match String_map.find_opt text scope.types with
@@ -295,10 +266,7 @@ let resolve_type_name state scope ?(variants = false) (path : Syntax.path) =
               | Some (type_, variant) -> set_target state path.last (Variant (type_, variant))
               | None when variants && list_types_with_variant state text <> [] ->
                   report_bare_variant state path.last (list_types_with_variant state text)
-              | None ->
-                  report_unknown state path.last ~expected:Type_here
-                    (list_type_candidates state scope
-                    @ if variants then List.map Well_known.show_variant Prelude.variants else []))))
+              | None -> report_unknown state path.last ~expected:Type_here)))
 
 let find_target state (name : Syntax.name) = (lookup_current_names state).names.(name.id)
 
@@ -474,13 +442,7 @@ and resolve_local_value state scope (name : Syntax.name) =
                 set_target state name
                   (Unknown (add_diagnostic state (Null { name = Written name.id; written = text })))
               end
-              else
-                report_unknown state name ~expected:Value_here
-                  (List.map fst (String_map.bindings scope.values)
-                  @ List.filter_map
-                      (fun (item : Names.entry) ->
-                        if Names.Scope.is_value_kind item.kind then Some item.name else None)
-                      (state.lookups.list_entries state.key.module_))))
+              else report_unknown state name ~expected:Value_here))
 
 and resolve_name_expression state scope (name : Syntax.name) =
   match name.case with
@@ -514,7 +476,7 @@ and resolve_member_chain state scope (value : Syntax.expression) =
   match flatten value [] with
   | ({ kind = Name ({ case = Lower; _ } as first); _ } as head), (member :: _ as members) -> (
       match classify_path_head state scope first.text with
-      | `Module -> resolve_expression_path state scope first members
+      | `Module -> resolve_expression_path state first members
       | `Ambiguous ->
           let report =
             add_diagnostic state
@@ -531,13 +493,13 @@ and resolve_member_chain state scope (value : Syntax.expression) =
       | `Value -> resolve_expression state scope head)
   | head, _ -> resolve_expression state scope head
 
-and resolve_expression_path state scope (first : Syntax.name) (members : Syntax.name list) =
+and resolve_expression_path state (first : Syntax.name) (members : Syntax.name list) =
   let rec count_lower : Syntax.name list -> int = function
     | { case = Lower; _ } :: rest -> 1 + count_lower rest
     | _ -> 0
   in
   let longest = min (count_lower members) (List.length members - 1) in
-  resolve_path state scope first members
+  resolve_path state first members
     ~module_lengths:(List.init (longest + 1) (fun shorter -> longest - shorter))
     ~may_start_with_value:true
 
@@ -602,8 +564,7 @@ and check_place state (written : Syntax.expression) (inner : Syntax.expression) 
   in
   match classify_head inner with
   | `Place _ | `Unknown -> ()
-  | `Not_a_place _ ->
-      report state (Not_a_place { written = Written written.id; inner = Written inner.id })
+  | `Not_a_place _ -> report state (Not_a_place { written = Written written.id })
 
 and resolve_expression state scope (value : Syntax.expression) =
   match value.kind with
@@ -814,9 +775,8 @@ and resolve_literal_pattern state scope = function
 
 and resolve_qualified_constant state scope = function
   | Module_constant { modules = []; last } ->
-      report_unknown state last ~expected:Constant_in_module_here []
-  | Module_constant { modules = first :: rest; last } ->
-      resolve_written_path state scope first rest last
+      report_unknown state last ~expected:Constant_in_module_here
+  | Module_constant { modules = first :: rest; last } -> resolve_written_path state first rest last
   | Type_constant (path, _) -> resolve_type_name state scope path
 
 and resolve_range_end state scope (end_ : Syntax.range_end) =

@@ -1,4 +1,4 @@
-type verdict = Moves | Reads | Refused of (Context.context -> Core.origin -> Types.ty -> unit)
+type verdict = Moves | Reads | Refused of Catalog.Ownership.t
 
 val decide_move :
   Context.context ->

@@ -14,13 +14,8 @@ type associated = Associated_type | Associated_capability_set
 type branching_block = Parallel_block | Concurrent_block
 
 type t =
-  | Unknown of {
-      name : Source.origin;
-      written : string;
-      expected : expected;
-      candidates : string list;
-    }
-  | Unknown_value_or_module of { name : Source.origin; written : string; candidates : string list }
+  | Unknown of { name : Source.origin; written : string; expected : expected }
+  | Unknown_value_or_module of { name : Source.origin; written : string }
   | Bare_variant of {
       name : Source.origin;
       written : string;
@@ -58,7 +53,7 @@ type t =
   | Not_a_constant of { name : Source.origin; written : string }
   | Null of { name : Source.origin; written : string }
   | Not_generic of { value : Source.origin; function_ : string }
-  | Not_a_place of { written : Source.origin; inner : Source.origin }
+  | Not_a_place of { written : Source.origin }
   | Shadowed of { name : Source.origin; written : string; existing : binding }
   | Shadowed_in_branch of { branch : Source.origin; block : branching_block; written : string }
   | Prelude_definition of { name : Source.origin; written : string }

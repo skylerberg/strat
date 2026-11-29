@@ -1,10 +1,5 @@
 type 'node range = 'node Description.range = { covering : 'node list }
 
-type 'node siblings = 'node Description.siblings =
-  | Next of 'node range
-  | Previous of 'node range
-  | Alone of { clause : 'node; is_only_clause : bool }
-
 type 'node location = 'node Description.location = private
   | At of 'node
   | Over of 'node range
@@ -15,28 +10,6 @@ type 'node piece = 'node Description.piece = private
   | Text of string
   | Quote of 'node
   | Quote_over of 'node range
-  | Substituted of {
-      clause : 'node;
-      replacements : ('node * string) list;
-      type_names : (string * string) list;
-    }
-
-type 'node boundary = 'node Description.boundary = private Start of 'node | Stop of 'node
-
-type 'node edit = 'node Description.edit = private
-  | Replace of 'node * 'node piece list
-  | Insert_before of 'node * 'node piece list
-  | Insert_after of 'node * 'node piece list
-  | Delete of 'node boundary * 'node boundary
-  | Remove_entry of { entry : 'node range; siblings : 'node siblings }
-  | Remove_lines of 'node range
-  | Add_lines_after of 'node * 'node piece list list
-  | Add_line_before of 'node * 'node piece list
-
-type 'node fix = 'node Description.fix = private {
-  title : 'node piece list;
-  edits : 'node edit list;
-}
 
 type 'node t = 'node Description.t = private {
   code : Diagnostic.Code.t;
@@ -44,7 +17,6 @@ type 'node t = 'node Description.t = private {
   location : 'node location;
   message : 'node piece list;
   notes : ('node location * 'node piece list) list;
-  fixes : 'node fix list;
 }
 
 type node = Nodes.node = private
@@ -72,9 +44,7 @@ type reported = Diagnostic.reported
 
 val make_reported : diagnostic -> reported
 val reported_elsewhere : reported
-val read_entry_siblings : Source.origin range list -> int -> Source.origin siblings
 
-module Code = Code
 module Codegen = Codegen
 module Codegen_description = Codegen_description
 module Usage = Usage

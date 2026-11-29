@@ -179,26 +179,6 @@ type failure =
   | Falsifiable of { failed_runs : failed_run list }
   | Undecided of { unknown : unknown; has_untriggered_fact : bool; failed_runs : failed_run list }
 
-type required =
-  | Clause of Code.t
-  | Substituted_clause of {
-      clause : quoted;
-      replacements : (Source.origin * Code.t) list;
-      type_names : (string * Types.ty) list;
-    }
-
-type clause_place = Before_clause of Source.origin | Before_body of Source.origin
-
-type fix =
-  | Add_requires of {
-      place : clause_place;
-      required : required list;
-      premise : Code.t option;
-      condition : Types.condition;
-    }
-  | Add_uses of { capability : Types.capability; place : clause_place }
-  | Add_to_uses of { capability : Types.capability; uses : Source.origin }
-
 type citation = Cited_here | Cited_at of { path : string; line : int }
 type instance = { builtins : (string * Language.Builtin_type.t) list; condition : Types.condition }
 
@@ -209,7 +189,6 @@ type t =
       instance : instance;
       obligation : obligation;
       failure : failure;
-      fixes : fix list;
       withheld : Path.t list;
       cited : quoted option;
     }

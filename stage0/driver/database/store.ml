@@ -1287,12 +1287,6 @@ let list_entries_by_module_and_name store schema ~pairs =
         ]
         read_entry
 
-let list_module_entries store schema ~module_ =
-  Sql.list_rows store.sql
-    (Printf.sprintf "SELECT %s FROM %s.entry WHERE module = ?1 ORDER BY file_name, position"
-       entry_columns (name_schema schema))
-    [ Integer module_ ] read_entry
-
 type definition = {
   id : int;
   key : string;

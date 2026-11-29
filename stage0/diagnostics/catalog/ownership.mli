@@ -20,17 +20,15 @@ type loan = {
   verb : verb;
 }
 
-type copy = { moved : Source.origin; own_keyword : (Source.origin * Source.origin) option }
-type view_declaration = { type_node : Source.origin; view_type : Types.ty }
 type dangling_act = Is | Returns | Stores_in of root | Lends
 type dangling_view = Captured_variables | Temporary_view | View_of of root
-type scrutinee = { scrutinee : root; written : Source.origin; is_part : bool }
+type scrutinee = { scrutinee : root; is_part : bool }
 
 type t =
   | Conflicting_loan of loan
   | Mutated_while_lent of loan
   | Mutated_while_viewed of { at : Source.origin; place : place; verb : verb; holder : root }
-  | Moved_out_of_lent of { at : Source.origin; copy : copy option }
+  | Moved_out_of_lent of { at : Source.origin }
   | Arguments_overlap of {
       at : Source.origin Description.range;
       exclusive : place;
@@ -45,7 +43,7 @@ type t =
     }
   | Temporary_dropped_while_viewed of { at : Source.origin; holder : string option }
   | Dropped_while_viewed of { at : Source.origin; owner : root; holder : string option }
-  | Lent_part_bound of { at : Source.origin; copy : copy option }
+  | Lent_part_bound of { at : Source.origin }
   | Capturing_lambda_stored of { at : Source.origin }
   | Unowned_function_stored of { at : Source.origin; viewed : place }
   | Dangling_view of {
@@ -61,7 +59,7 @@ type t =
       at : Source.origin;
       parameter : root;
       holder : root;
-      declaration : view_declaration option;
+      view_type : Types.ty option;
     }
   | Lent_owned_part of { at : Source.origin; part : root }
   | Lent_other_parameter of { at : Source.origin; root : root }
@@ -74,37 +72,17 @@ type t =
     }
   | Pulled_view of { at : Source.origin; element : Types.ty }
   | Lent_mut_in_variant of { at : Source.origin Description.range; variant : string }
-  | Needs_lent_mut of { at : Source.origin; place : place; copy : copy option }
-  | Returned_view_of_scrutinee of {
-      at : Source.origin;
-      place : place;
-      scrutinee : scrutinee;
-      copy : copy option;
-    }
-  | Returned_unowned of {
-      at : Source.origin;
-      place : place;
-      views_literal : bool;
-      copy : copy option;
-    }
-  | Moved_element of { at : Source.origin; place : place; copy : copy option }
-  | Moved_range of { at : Source.origin; place : place; copy : copy option; view_type : Types.ty }
-  | Moved_constant of { at : Source.origin; place : place; copy : copy option }
-  | Moved_literal_view of { at : Source.origin; place : place; copy : copy option }
-  | Moved_view_of_scrutinee of {
-      at : Source.origin;
-      place : place;
-      scrutinee : scrutinee;
-      copy : copy option;
-    }
-  | Moved_view of { at : Source.origin; place : place; copy : copy option }
-  | Needs_own_keyword of { at : Source.origin; place : place; copy : copy option }
-  | Use_after_move of {
-      at : Source.origin;
-      place : place;
-      moved : Source.origin;
-      copy : copy option;
-    }
+  | Needs_lent_mut of { at : Source.origin; place : place }
+  | Returned_view_of_scrutinee of { at : Source.origin; place : place; scrutinee : scrutinee }
+  | Returned_unowned of { at : Source.origin; place : place; views_literal : bool }
+  | Moved_element of { at : Source.origin; place : place }
+  | Moved_range of { at : Source.origin; place : place; view_type : Types.ty }
+  | Moved_constant of { at : Source.origin; place : place }
+  | Moved_literal_view of { at : Source.origin; place : place }
+  | Moved_view_of_scrutinee of { at : Source.origin; place : place; scrutinee : scrutinee }
+  | Moved_view of { at : Source.origin; place : place }
+  | Needs_own_keyword of { at : Source.origin; place : place }
+  | Use_after_move of { at : Source.origin; place : place; moved : Source.origin }
   | Not_reinitialized_at_return of { at : Source.origin; moved : Source.origin; place : place }
   | Not_reinitialized_at_scope_end of { moved : Source.origin; place : place }
   | Not_reinitialized_in_branch of { moved : Source.origin; place : place }
@@ -114,7 +92,4 @@ type t =
       function_ : Path.t option;
       parameter : string;
       part : Types.modified;
-      last_entry : Source.origin option;
-      replaced_entry : Source.origin option;
-      removed_entries : (Source.origin * Source.origin Description.siblings) list;
     }

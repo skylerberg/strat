@@ -135,7 +135,7 @@ let () =
       expect_one_diagnostic "type Point(x: Int64)\n  derives Ordered\n" "types.cannot_derive");
   Harness.test "a type derives each trait once" (fun () ->
       expect_one_diagnostic "type Point(x: Int64) derives Equal, Equal\n" "types.repeated_derive"
-        ~says:"The type already derives `Equal`." ~fixed:(", Equal\n", "\n"));
+        ~says:"The type already derives `Equal`.");
   Harness.test "deriving needs a field of an associated type to implement the trait" (fun () ->
       expect_one_diagnostic
         "trait Get {\n\
@@ -154,11 +154,8 @@ let () =
         "resolve.unknown_name");
   Harness.test "a generic type derives under conditions on its parameters" (fun () ->
       expect_no_diagnostics [ ("app.main", "type Box[Value](value: Value)\n  derives Equal\n") ]);
-  Harness.test
-    "declaring Copyable on a type that is not opaque is an error with a fix that removes it"
-    (fun () ->
-      expect_one_diagnostic "type Point(x: Int64)\n  derives Copyable\n" "types.derives_inferred"
-        ~fixed:("  derives Copyable\n", ""))
+  Harness.test "declaring Copyable on a type that is not opaque is an error" (fun () ->
+      expect_one_diagnostic "type Point(x: Int64)\n  derives Copyable\n" "types.derives_inferred")
 
 let () =
   Harness.test "an opaque type cannot declare Copyable when a field is not Copyable" (fun () ->
@@ -297,29 +294,20 @@ let () =
         scanner ^ "fn f(scanner: mut Scanner, count: UInt64)\n  modifies " ^ parts ^ "\n{ todo }\n"
       in
       List.iter
-        (fun (parts, code, says, fixed_parts) ->
-          expect_one_diagnostic (declare parts) code ~says
-            ?fixed:(Option.map (fun fixed_parts -> (parts, fixed_parts)) fixed_parts))
+        (fun (parts, code, says) -> expect_one_diagnostic (declare parts) code ~says)
         [
-          ("scanner.region[0]", "types.not_a_field_path", "One element or a narrower range", None);
-          ("scanner.position[..]", "types.not_a_field_path", "has no elements", None);
-          ("limit.bits", "types.not_a_field_path", "`limit` is not a parameter", None);
-          ("count.bits", "types.read_only_part", "`count` is not `mut`", None);
-          ("scanner", "types.not_a_field_path", "`scanner` is a whole parameter", None);
-          ( "scanner.position, scanner.position",
-            "types.repeated_part",
-            "`scanner.position` twice",
-            Some "scanner.position" );
+          ("scanner.region[0]", "types.not_a_field_path", "One element or a narrower range");
+          ("scanner.position[..]", "types.not_a_field_path", "has no elements");
+          ("limit.bits", "types.not_a_field_path", "`limit` is not a parameter");
+          ("count.bits", "types.read_only_part", "`count` is not `mut`");
+          ("scanner", "types.not_a_field_path", "`scanner` is a whole parameter");
+          ("scanner.position, scanner.position", "types.repeated_part", "`scanner.position` twice");
           ( "scanner.region.stop, scanner.region",
             "types.repeated_part",
-            "`scanner.region.stop` is a part of `scanner.region`",
-            Some "scanner.region" );
-          ( "scanner.postion",
-            "types.unknown_member",
-            "`Scanner` has no field `postion`.",
-            Some "scanner.position" );
-          ("scanner.position.bits", "types.not_a_field_path", "which has no fields to name", None);
-          ("scanner.last.value", "types.not_a_field_path", "belong to its variants", None);
+            "`scanner.region.stop` is a part of `scanner.region`" );
+          ("scanner.postion", "types.unknown_member", "`Scanner` has no field `postion`.");
+          ("scanner.position.bits", "types.not_a_field_path", "which has no fields to name");
+          ("scanner.last.value", "types.not_a_field_path", "belong to its variants");
         ]);
   Harness.test "an impl's method changes only the parts that its trait's method names" (fun () ->
       let recorder =
@@ -591,7 +579,7 @@ let () =
       expect_one_diagnostic
         Fixtures.Interface.steps_trait_giving_a_default_to_a_method_without_a_body
         "types.default_without_body" ~at:("3", 1)
-        ~says:"a method that an `impl` writes has no default" ~fixed:("Int64 = 3", "Int64"));
+        ~says:"a method that an `impl` writes has no default");
   Harness.test "an impl overrides no method that has a default" (fun () ->
       expect_one_diagnostic Fixtures.Interface.steps_impl_overriding_a_method_that_has_a_default
         "types.overridden_method_default" ~at:("step", 2)
@@ -1231,11 +1219,10 @@ let () =
   Harness.test "a function's value parameter of a type other than UInt64 is an error" (fun () ->
       expect_one_diagnostic Fixtures.Interface.offset_with_an_int64_value_parameter
         "types.wrong_value_parameter_type"
-        ~says:"`shift` is a value parameter, so its type is `UInt64`, not `Int64`."
-        ~fixed:("fn offset[shift: Int64]() -> UInt64 {", "fn offset[shift: UInt64]() -> UInt64 {"));
+        ~says:"`shift` is a value parameter, so its type is `UInt64`, not `Int64`.");
   Harness.test "a type's value parameter of a type other than UInt64 is an error" (fun () ->
       expect_one_diagnostic Fixtures.Interface.ring_with_a_bool_value_parameter
-        "types.wrong_value_parameter_type" ~fixed:("Bool", "UInt64"));
+        "types.wrong_value_parameter_type");
   Harness.test "a value parameter of an unknown type reports only the unknown name" (fun () ->
       Support.expect_one_diagnostic
         ~check:(fun packages ->

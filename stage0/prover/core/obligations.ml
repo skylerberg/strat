@@ -7,7 +7,7 @@ let find_ruled_out (frame : State.frame) =
   | Some _ | None -> None
 
 let set_available (frame : State.frame) available =
-  { frame with capabilities = { frame.capabilities with available; declared_uses = None } }
+  { frame with capabilities = { frame.capabilities with available } }
 
 let make_obligation (frame : State.frame) location obligation goal =
   Query.make_obligation frame.query ~find_signature:Signatures.find_signature
@@ -87,12 +87,10 @@ let oblige_isolated ?cited ?(transform = Fun.id) (frame : State.frame) location 
     Query.add_obligation frame.query { built with query = transform built.query; cited }
   end
 
-let oblige ?cited ?(fixes = []) ?(can_be_required = true) ?(is_proven_by_evaluation = false)
-    ?holds_when (frame : State.frame) location obligation goal =
+let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when (frame : State.frame) location
+    obligation goal =
   if is_skipped_by_policy ?holds_when frame obligation then Facts.assume frame goal
   else
-    let code = Catalog.Prover_description.find_code obligation in
-    let guarded = find_guarded_capability obligation code in
     let is_held =
       match goal with
       | Logic.Boolean _ -> false
@@ -110,25 +108,6 @@ let oblige ?cited ?(fixes = []) ?(can_be_required = true) ?(is_proven_by_evaluat
              goal)
       with
       | Some obligation ->
-          let is_home_body = Facts.is_home frame && frame.makes_obligations in
-          let fixes =
-            match fixes with
-            | [] when is_home_body && can_be_required -> (
-                match Fixes.find_goal_code frame goal with
-                | Some _ when Logic.is_refuted goal -> []
-                | Some required -> Fixes.add_requires frame [ Clause required ]
-                | None -> [])
-            | fixes -> fixes
-          in
-          let fixes =
-            match (guarded, frame.capabilities.declared_uses) with
-            | Some capability, Some declared
-              when (is_failing_operation code || code = Capability_condition)
-                   && is_home_body
-                   && not (Types.may_use capability declared) ->
-                fixes @ Fixes.make_uses_fix frame.environment capability
-            | _ -> fixes
-          in
-          Query.add_obligation frame.query { obligation with cited; fixes };
+          Query.add_obligation frame.query { obligation with cited };
           Facts.assume frame goal
       | None -> ()

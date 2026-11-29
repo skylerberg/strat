@@ -41,28 +41,10 @@ let find_confusable_token spelling : Token.kind option =
 
 type scanned = Lexed of Token.kind | Spaced
 
-let follows_joining_confusable (cursor : Cursor.t) start replacement =
-  let rec locate_character_start index =
-    if index > 0 && Char.code cursor.text.[index] land 0xC0 = 0x80 then
-      locate_character_start (index - 1)
-    else index
-  in
-  start > 0
-  &&
-  match
-    find (Uchar.utf_decode_uchar (Cursor.decode cursor (locate_character_start (start - 1))))
-  with
-  | Some (Spelled spelling) -> Token.joins spelling.[String.length spelling - 1] replacement.[0]
-  | Some (Space | Opening_quote _) | None -> false
-
 let scan (cursor : Cursor.t) ~scalar_value ~length =
   let start = cursor.position in
-  let report ~replacement ~spelled =
+  let report ~spelled =
     Cursor.report cursor
-      ~fixes:
-        (if follows_joining_confusable cursor start replacement then []
-         else
-           Cursor.list_code_fixes cursor (Source.make_span start (start + length)) [ replacement ])
       (Source.make_span start (start + length))
       (Confusable { character = Cursor.decode_character cursor start; spelled });
     cursor.position <- start + length;
@@ -70,12 +52,12 @@ let scan (cursor : Cursor.t) ~scalar_value ~length =
   in
   match find scalar_value with
   | Some Space ->
-      report ~replacement:" " ~spelled:Space_character;
+      report ~spelled:Space_character;
       Some Spaced
   | Some (Spelled spelling) -> (
       match find_confusable_token spelling with
       | Some kind ->
-          report ~replacement:spelling ~spelled:(Punctuation spelling);
+          report ~spelled:(Punctuation spelling);
           Some (Lexed kind)
       | None -> None)
   | Some (Opening_quote closing) ->

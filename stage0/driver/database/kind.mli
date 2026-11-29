@@ -74,7 +74,6 @@ type lookup =
   | Dependencies
   | Module
   | Entry
-  | Entries
   | Imports
   | Declaration
   | Tree

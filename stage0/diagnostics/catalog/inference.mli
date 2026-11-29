@@ -1,7 +1,6 @@
 type shown = Some_integer | Some_float | Exactly of Types.ty
 type decision_site = Use | Statement_end | Actual_head | Method_call
 type mutation = Assignment | Passed_mut
-type side = Left | Right
 
 type decision = {
   name : Source.origin;
@@ -11,8 +10,6 @@ type decision = {
   declares : bool;
 }
 
-type view_copy = Append_copy of Source.origin | Wrap_copy of Source.origin | Copy_where_given
-type widening = { side : side; operand : Source.origin; target : Types.ty }
 type impl_need = { needing : Types.ty; condition : Types.trait_reference }
 
 type unmet_bound =
@@ -21,10 +18,10 @@ type unmet_bound =
   | Associated_differs of { name : string; found : Types.ty }
 
 type mismatch =
-  | Expected of { expected : shown; actual : shown; copy : view_copy option }
+  | Expected of { expected : shown; actual : shown; holds_view : bool }
   | Loop_element of { element : shown; annotated : shown }
   | Lambda_parameter_type of { passed : shown; annotated : shown }
-  | Mismatched_integers of { left : Types.ty; right : Types.ty; widening : widening option }
+  | Mismatched_integers of { left : Types.ty; right : Types.ty }
   | Unsatisfied_bound of {
       of_type : Types.ty option;
       subject : Types.ty;
@@ -76,7 +73,6 @@ type not_callee =
 type not_data = Function_type | Handle | Shared_state | Type_parameter
 type empty_literal = Empty_list | Empty_map
 type integer_operator = Bitwise | Shift | Complement
-type joined_piece = Fragment of Source.origin | Interpolated of Source.origin
 type specification_call = Theorem_call | Mentions of Types.ty | Specification_function_call
 type specification_subject = Binding_subject of Source.origin | Value_subject
 
@@ -119,58 +115,37 @@ type t =
   | Not_bit_vector of { at : Source.origin; type_ : Types.ty }
   | Unchecked_invariant of { at : Source.origin }
   | Argument_count of { at : Source.origin; callee : counted_callee; expected : int; given : int }
-  | Label_in_indirect_call of { label : Source.origin; value : Source.origin }
+  | Label_in_indirect_call of { label : Source.origin }
   | Not_callable of { at : Source.origin; callee : shown }
   | Missing_parameter of { at : Source.origin; parameter : string }
-  | Unknown_variant of {
-      at : Source.origin;
-      type_ : Types.ty;
-      variant : string;
-      candidates : string list;
-    }
+  | Unknown_variant of { at : Source.origin; type_ : Types.ty; variant : string }
   | Variant_without_fields of { at : Source.origin; variant : string }
   | Not_a_record_construction of { at : Source.origin; type_ : Types.ty }
   | Opaque_construction of { at : Source.origin; type_ : Types.ty }
   | Mut_base_of_with of { at : Source.origin }
-  | Unknown_label of {
-      label : Source.origin;
-      written : string;
-      owner : owner option;
-      candidates : string list;
-    }
-  | Positional_after_labeled of { argument : Source.origin; label : string option }
+  | Unknown_label of { label : Source.origin; written : string; owner : owner option }
+  | Positional_after_labeled of { argument : Source.origin }
   | Tuple_argument_out_of_order of {
       argument : Source.origin;
       owner : owner;
       filled : string;
       field : string;
     }
-  | Bare_value of {
-      argument : Source.origin;
-      owner : bare_owner;
-      fields : string list;
-      label : string option;
-    }
+  | Bare_value of { argument : Source.origin; owner : bare_owner; fields : string list }
   | Repeated_argument of { at : Source.origin; name : string; is_pattern : bool }
   | Not_an_integer of { at : Source.origin; subject : integer_subject; excluded : shown }
-  | No_method of {
-      at : Source.origin;
-      owner : method_owner;
-      name : string;
-      candidates : string list;
-    }
+  | No_method of { at : Source.origin; owner : method_owner; name : string }
   | Counted_not_a_capability of { at : Source.origin; written : Source.origin Description.range }
   | Counted_not_a_function of { at : Source.origin; name : string; type_ : Types.ty }
   | Counted_neither of { at : Source.origin; name : string }
   | Cost_of_other_metric of {
       at : Source.origin;
       operand : cost_operand;
-      cost_function_name : Source.origin;
       bounded : Language.Metric.t;
     }
   | Cost_of_calls of { at : Source.origin; operand : cost_operand }
   | Upper_bound_in_exact_bound of { at : Source.origin; operand : cost_operand }
-  | Unbounded_time of { clause : Source.origin; condition : Types.condition; has_condition : bool }
+  | Unbounded_time of { clause : Source.origin; condition : Types.condition }
   | Clause_never_holds of { at : Source.origin }
   | Constant_out_of_range of {
       at : Source.origin;
@@ -227,12 +202,7 @@ type t =
       name : string;
       metric : Language.Metric.t;
     }
-  | New_on_literal_type of {
-      at : Source.origin;
-      type_ : Types.ty;
-      literal : empty_literal;
-      call : Source.origin option;
-    }
+  | New_on_literal_type of { at : Source.origin; type_ : Types.ty; literal : empty_literal }
   | Ambiguous_static_method of {
       at : Source.origin;
       type_ : Types.ty;
@@ -253,15 +223,7 @@ type t =
       overloads : Path.receiver list;
     }
   | Missing_receiver_mode of { receiver : Source.origin; name : string }
-  | Ambiguous_method_call of {
-      at : Source.origin;
-      call : Source.origin;
-      type_ : Types.ty;
-      name : string;
-      receiver : Source.origin;
-      arguments : Source.origin Description.range list;
-      traits : (Types.trait_reference * Language.Mode.t) list;
-    }
+  | Ambiguous_method_call of { at : Source.origin; type_ : Types.ty; name : string }
   | Index_not_mutable of { at : Source.origin; by : mutation; self_type : Types.ty; assigns : bool }
   | View_written of { at : Source.origin; by : mutation; view : Source.origin }
   | Mutation_in_formula of { at : Source.origin; by : mutation }
@@ -274,15 +236,14 @@ type t =
       keyword : Language.Mode.t;
     }
   | Not_assignable_place of { at : Source.origin }
-  | Mode_on_read_argument of { at : Source.origin; inner : Source.origin; recipient : recipient }
+  | Mode_on_read_argument of { at : Source.origin; recipient : recipient }
   | Missing_mut_argument of { at : Source.origin; recipient : recipient }
   | Lent_read_only_argument of { at : Source.origin; recipient : recipient }
   | Temporary_passed_mut of { at : Source.origin; recipient : recipient }
-  | Redundant_own of { at : Source.origin; inner : Source.origin; type_ : Types.ty }
+  | Redundant_own of { at : Source.origin; type_ : Types.ty }
   | Mut_for_own of { at : Source.origin; recipient : recipient }
   | Lambda_parameter_mode of {
       at : Source.origin;
-      type_expression : Source.origin;
       passed : Language.Mode.t;
       annotated : Language.Mode.t;
     }
@@ -297,7 +258,7 @@ type t =
       fields : string list;
     }
   | No_variants of { at : Source.origin; type_ : Types.ty }
-  | Unknown_field of { at : Source.origin; base : shown; name : string; candidates : string list }
+  | Unknown_field of { at : Source.origin; base : shown; name : string }
   | Opaque_field_read of { at : Source.origin; type_ : Types.ty }
   | Method_as_field of { at : Source.origin; name : string }
   | Lending_function_value of { at : Source.origin }
@@ -312,7 +273,7 @@ type t =
   | Shift_amount_not_unsigned of { at : Source.origin; excluded : shown }
   | Try_error_mismatch of { at : Source.origin; output_error : Types.ty; error : Types.ty }
   | Try_misused of { at : Source.origin }
-  | String_addition of { at : Source.origin; join : joined_piece list option }
+  | String_addition of { at : Source.origin }
   | Alternative_type_mismatch of {
       at : Source.origin;
       name : string;
@@ -346,7 +307,6 @@ type t =
       type_ : Types.ty;
       name : string;
       bound_field : string;
-      reorder : string list option;
     }
   | Unmatched_fields of { at : Source.origin; missing : string list }
   | Not_structural of { at : Source.origin; type_ : Types.ty }

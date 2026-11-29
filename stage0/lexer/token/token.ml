@@ -323,26 +323,6 @@ let spell_reserved = lookup_spelling reserved_words
 let spell_punctuation = lookup_spelling punctuation
 let spell_foreign = lookup_spelling foreign_sequences
 
-let joins left right =
-  let is_name_byte character =
-    (character >= 'a' && character <= 'z')
-    || (character >= 'A' && character <= 'Z')
-    || (character >= '0' && character <= '9')
-    || character = '_'
-    || Char.code character >= 0x80
-  in
-  let is_operator_byte character = String.contains "!%&*+-./:<=>^|" character in
-  (is_name_byte left && (is_name_byte right || right = '"' || right = '\''))
-  || (is_operator_byte left && is_operator_byte right)
-
-let joins_neighbor ~before ~after code =
-  match (code, before, after) with
-  | "", Some left, Some right -> joins left right
-  | "", _, _ -> false
-  | _ ->
-      Option.fold ~none:false ~some:(fun left -> joins left code.[0]) before
-      || Option.fold ~none:false ~some:(joins code.[String.length code - 1]) after
-
 let can_end = function
   | Upper _ | Lower _ | Underscore | Integer _ | Float _ | String _ -> true
   | Punctuation (Close _ | Question) -> true

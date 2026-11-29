@@ -150,8 +150,8 @@ let apply_edit text (before, after) =
           (start + String.length before)
           (String.length text - start - String.length before)
   | starts ->
-      Harness.fail "the fix's edit replaces %S, which occurs %d times in %S" before
-        (List.length starts) text
+      Harness.fail "the edit replaces %S, which occurs %d times in %S" before (List.length starts)
+        text
 
 let expect_codes ~check ?(setup = fun files -> setup files) ?(file = "app.main") ?(others = []) text
     expected =
@@ -159,10 +159,9 @@ let expect_codes ~check ?(setup = fun files -> setup files) ?(file = "app.main")
   if List.sort compare actual <> List.sort compare expected then
     Harness.fail "expected [%s], got [%s]" (String.concat "; " expected) (String.concat "; " actual)
 
-let expect_diagnostic ~list_diagnostics ?fixed ?(alternatives = []) ?(left_after_fix = []) ?says ?at
-    ?notes text code =
+let expect_diagnostic ~list_diagnostics ?says ?at ?notes text code =
   match list_diagnostics text with
-  | [ (diagnostic : Diagnostic.t) ] -> (
+  | [ (diagnostic : Diagnostic.t) ] ->
       let actual = Diagnostic.Code.name diagnostic.code in
       if actual <> code then Harness.fail "expected %s, got %s: %s" code actual diagnostic.message;
       let message = diagnostic.message in
@@ -206,29 +205,7 @@ let expect_diagnostic ~list_diagnostics ?fixed ?(alternatives = []) ?(left_after
                  (List.map
                     (fun (note, offset) -> Printf.sprintf "%S at offset %d" note offset)
                     actual_notes)))
-        notes;
-      let results =
-        List.map
-          (fun (fix : Source.span Diagnostic.fix) -> Diagnostic.apply_edits text fix.edits)
-          diagnostic.fixes
-      in
-      match (fixed, results) with
-      | None, [] -> ()
-      | None, result :: _ -> Harness.fail "expected no fix, got one giving %S" result
-      | Some _, [] -> Harness.fail "expected a fix, got none"
-      | Some fixed, results ->
-          let expected = List.map (apply_edit text) (fixed :: alternatives) in
-          if expected <> results then
-            Harness.fail "expected the fixes to give [%s], got [%s]"
-              (String.concat "; " (List.map (Printf.sprintf "%S") expected))
-              (String.concat "; " (List.map (Printf.sprintf "%S") results));
-          List.iter
-            (fun result ->
-              let left = list_codes (list_diagnostics result) in
-              if left <> left_after_fix then
-                Harness.fail "the fixed text %S has [%s], not [%s]" result (String.concat "; " left)
-                  (String.concat "; " left_after_fix))
-            results)
+        notes
   | reported ->
       Harness.fail "expected one %s, got [%s]" code
         (String.concat "; "

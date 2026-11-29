@@ -54,11 +54,6 @@ let make_quantifier_scope ~enclosing =
     ~allowed:(Types.make_capability_set [ Built_in Run_forever ])
     Quantifier_body
 
-let find_value_origin (implementation : Core.implementation) =
-  match implementation.value with
-  | Place place -> Core_walk.compute_place_origin place
-  | Value value -> value.origin
-
 let find_enclosing_restriction scope =
   match scope.kind with
   | Restricted { enclosing = Some enclosing; _ } -> Some (enclosing, scope.allowed)
@@ -417,9 +412,7 @@ and check_provide checking scope implementations body =
       if is_place && mutates && not provided_mut then
         report checking (Provide_missing_mut { implementation = implementation.origin })
       else if provided_mut && not mutates then
-        report checking
-          (Provide_needless_mut
-             { implementation = implementation.origin; place = find_value_origin implementation });
+        report checking (Provide_needless_mut { implementation = implementation.origin });
       List.iter
         (fun ((provided : Core.provided), (interface : Types.impl_interface)) ->
           check_grant checking implementation.origin

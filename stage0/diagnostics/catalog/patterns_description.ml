@@ -1,5 +1,5 @@
-let make ?(severity = Diagnostic.Error) ?(fixes = []) code location message : Nodes.description =
-  { code = Patterns code; severity; location; message; notes = []; fixes }
+let make ?(severity = Diagnostic.Error) code location message : Nodes.description =
+  { code = Patterns code; severity; location; message; notes = [] }
 
 let unreachable = "Earlier arms already match everything this arm matches, so it is never reached."
 let is_any (field : Patterns.field_witness) = field.witness = Any
@@ -30,16 +30,9 @@ and show_fields fields =
 let show_row row = String.concat ", " (List.map show_witness row)
 
 let describe : Patterns.t -> Nodes.description = function
-  | Shadowing_arm { arm; name; constant; bindings } ->
+  | Shadowing_arm { arm; name; constant } ->
       let written = Path.show constant in
       make Unreachable_arm (Build.at arm) ~severity:Warning
-        ~fixes:
-          [
-            {
-              title = [ Text (Printf.sprintf "Write `%s`." written) ];
-              edits = List.map (fun binding -> Build.replace binding [ Text written ]) bindings;
-            };
-          ]
         [
           Text
             (Printf.sprintf
@@ -48,59 +41,26 @@ let describe : Patterns.t -> Nodes.description = function
                unreachable name written);
         ]
   | Unreachable_arm { arm } ->
-      make Unreachable_arm (Build.at arm) ~severity:Warning
-        ~fixes:
-          [
-            {
-              title = [ Text "Delete the arm." ];
-              edits = [ Build.remove_lines { covering = [ arm ] } ];
-            };
-          ]
-        [ Text unreachable ]
-  | Unreachable_alternative { alternative; previous; next; is_after_alternatives } ->
-      let deletion =
-        match (previous, next) with
-        | Some previous, _ ->
-            Build.remove_entry { covering = [ alternative ] } (Previous { covering = [ previous ] })
-        | None, Some next ->
-            Build.remove_entry { covering = [ alternative ] } (Next { covering = [ next ] })
-        | None, None -> Build.delete (Start alternative) (Stop alternative)
-      in
+      make Unreachable_arm (Build.at arm) ~severity:Warning [ Text unreachable ]
+  | Unreachable_alternative { alternative; is_after_alternatives } ->
       make Unreachable_alternative (Build.at alternative) ~severity:Warning
-        ~fixes:[ { title = [ Text "Delete the alternative." ]; edits = [ deletion ] } ]
         [
           Text
             (if is_after_alternatives then
                "The alternatives before this one already match everything it matches."
              else "Earlier arms already match everything this alternative matches.");
         ]
-  | Not_covered { match_; last_arm; witness; other_witnesses; may_have_more } ->
+  | Not_covered { match_; witness; other_count; may_have_more } ->
       make Not_covered (Build.at match_)
-        ~fixes:
-          (match last_arm with
-          | Some last_arm ->
-              [
-                {
-                  title = [ Text "Add an arm for each missing case." ];
-                  edits =
-                    [
-                      Build.add_lines_after last_arm
-                        (List.map
-                           (fun row -> [ Description.Text (show_row row ^ " => todo") ])
-                           (witness :: other_witnesses));
-                    ];
-                };
-              ]
-          | None -> [])
         [
           Text
             (Printf.sprintf "This `match` does not cover every case: `%s` is not covered%s."
                (show_row witness)
-               (match (other_witnesses, may_have_more) with
-               | [], _ -> ""
+               (match (other_count, may_have_more) with
+               | 0, _ -> ""
                | _, true -> ", nor others"
-               | [ _ ], false -> ", nor 1 other"
-               | others, false -> Printf.sprintf ", nor %d others" (List.length others)));
+               | 1, false -> ", nor 1 other"
+               | count, false -> Printf.sprintf ", nor %d others" count));
         ]
   | Refutable { pattern; witness } ->
       make Refutable (Build.at pattern)

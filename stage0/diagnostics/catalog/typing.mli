@@ -190,18 +190,8 @@ type t =
   | Main_signature of { at : Source.origin }
   | Duplicate_member of { at : Source.origin; member_kind : member_kind; name : string }
   | Not_derivable of { at : Source.origin; written : Source.origin Description.range }
-  | Derives_inferred of {
-      at : Source.origin;
-      written : Source.origin Description.range;
-      entry : Source.origin Description.range;
-      siblings : Source.origin Description.siblings;
-    }
-  | Repeated_derive of {
-      at : Source.origin;
-      written : Source.origin Description.range;
-      entry : Source.origin Description.range;
-      siblings : Source.origin Description.siblings;
-    }
+  | Derives_inferred of { at : Source.origin; written : Source.origin Description.range }
+  | Repeated_derive of { at : Source.origin; written : Source.origin Description.range }
   | Field_not_derivable of { at : Source.origin; written : Source.origin Description.range }
   | Potential_not_plain of { at : Source.origin }
   | Default_of_sum of { at : Source.origin }
@@ -226,7 +216,6 @@ type t =
       parameter : string;
       part : Types.modified;
       container : Types.modified;
-      siblings : Source.origin Description.siblings;
     }
   | Fieldless_part of {
       at : Source.origin;
@@ -237,12 +226,7 @@ type t =
       has_variants : bool;
     }
   | Opaque_part of { at : Source.origin; type_ : Types.ty }
-  | Unknown_part_field of {
-      at : Source.origin;
-      type_ : Types.ty;
-      field : string;
-      candidates : string list;
-    }
+  | Unknown_part_field of { at : Source.origin; type_ : Types.ty; field : string }
   | Part_without_elements of {
       at : Source.origin;
       parameter : string;
@@ -270,12 +254,7 @@ type t =
       declared_by : Path.t;
       signature : Types.signature;
     }
-  | Default_without_body of {
-      at : Source.origin;
-      type_ : Source.origin;
-      default : Source.origin;
-      name : string;
-    }
+  | Default_without_body of { at : Source.origin; name : string }
   | Proof_bound_unmet of { at : Source.origin; generic : string; bound : Types.trait_reference }
   | Unknown_law of { at : Source.origin; trait : Types.trait_reference; law : string }
   | Law_without_impl of { at : Source.origin; for_type : Types.ty; trait : Types.trait_reference }

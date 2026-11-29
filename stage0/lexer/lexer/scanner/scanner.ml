@@ -204,20 +204,6 @@ and lex_number cursor ~inline ~nesting =
   (match checked.problem with
   | Some problem ->
       Cursor.report cursor
-        ~fixes:
-          (if Cursor.is_at cursor stop '.' then []
-           else
-             List.map
-               (fun ({ replacement; reading } : Numbers.fix) : Syntax_catalog.Lexing.fix ->
-                 {
-                   action =
-                     (match reading with
-                     | Some reading -> Write_reading { code = replacement; reading }
-                     | None -> Write replacement);
-                   edits =
-                     [ { replaced = Source.make_span start stop; code = Spelled replacement } ];
-                 })
-               checked.fixes)
         (Source.make_span (start + problem.start) (start + problem.stop))
         (Number problem.problem)
   | None -> ());
@@ -294,25 +280,7 @@ and lex_name cursor ~inline ~nesting =
       | None ->
           let checked = check_name cursor spelling in
           (match checked.problem with
-          | Some problem ->
-              let opens_literal =
-                Cursor.is_at cursor stop '"' || Cursor.is_at cursor stop '\''
-                || (Cursor.is_at cursor stop '$' && Strings.opens_raw_string cursor stop)
-              in
-              let fixes =
-                match checked.fix with
-                | Some fixed when (not opens_literal) || (fixed.[0] >= 'A' && fixed.[0] <= 'Z') ->
-                    [
-                      ({
-                         action = Write fixed;
-                         edits =
-                           [ { replaced = Source.make_span start stop; code = Spelled fixed } ];
-                       }
-                        : Syntax_catalog.Lexing.fix);
-                    ]
-                | Some _ | None -> []
-              in
-              Cursor.report cursor ~fixes (Source.make_span start stop) (Name problem)
+          | Some problem -> Cursor.report cursor (Source.make_span start stop) (Name problem)
           | None -> ());
           if checked.kind = Names.Upper then Upper checked.name else Lower checked.name
   in
@@ -346,5 +314,4 @@ let rec lex_next cursor =
           span = Source.make_span token.start token.stop;
           first_line_break = token.first_line_break;
           blank_line = token.blank_line;
-          unterminated_string = token.ending = Unterminated;
         }

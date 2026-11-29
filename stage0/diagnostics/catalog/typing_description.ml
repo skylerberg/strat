@@ -1,5 +1,5 @@
-let make ?(fixes = []) code location message : Nodes.description =
-  { code = Types code; severity = Error; location; message; notes = []; fixes }
+let make code location message : Nodes.description =
+  { code = Types code; severity = Error; location; message; notes = [] }
 
 let tick written = [ Description.Text "`"; Build.quote_over written; Text "`" ]
 let tick_node origin = [ Description.Text "`"; Build.quote origin; Text "`" ]
@@ -269,8 +269,6 @@ let describe : Typing.t -> Nodes.description = function
                "A condition on the arguments cannot be joined with a bound with `&&`."))
   | Wrong_value_parameter_type { at = origin; parameter; type_ } ->
       make Wrong_value_parameter_type (Build.at origin)
-        ~fixes:
-          [ { title = say "Write `UInt64`."; edits = [ Build.replace origin [ Text "UInt64" ] ] } ]
         (say
            (Printf.sprintf "`%s` is a value parameter, so its type is `UInt64`, not `%s`." parameter
               (Types.show type_)))
@@ -481,19 +479,14 @@ let describe : Typing.t -> Nodes.description = function
            "Only `Equal`, `Hash`, `Ordered`, `Default`, `Copyable`, `Plain`, \
             `serialization.Serialize`, and `serialization.Deserialize` can be derived, not "
         @ tick written @ say ".")
-  | Derives_inferred { at = origin; written; entry; siblings } ->
+  | Derives_inferred { at = origin; written } ->
       make Derives_inferred (Build.at origin)
-        ~fixes:
-          [
-            { title = say "Remove the declaration."; edits = [ Build.remove_entry entry siblings ] };
-          ]
         (say "Whether " @ tick written
         @ say
             " holds for this type is derived from its fields, which are visible. Only an opaque \
              type declares it.")
-  | Repeated_derive { at = origin; written; entry; siblings } ->
+  | Repeated_derive { at = origin; written } ->
       make Repeated_derive (Build.at origin)
-        ~fixes:[ { title = say "Remove it."; edits = [ Build.remove_entry entry siblings ] } ]
         (say "The type already derives " @ tick written @ say ".")
   | Field_not_derivable { at = origin; written } ->
       make Cannot_derive (Build.at origin)
@@ -580,15 +573,8 @@ let describe : Typing.t -> Nodes.description = function
               parameter
               (Types.show_modified_part ~root:parameter part)
               parameter))
-  | Repeated_part { at = origin; parameter; part; container; siblings } ->
+  | Repeated_part { at = origin; parameter; part; container } ->
       make Repeated_part (Build.at origin)
-        ~fixes:
-          [
-            {
-              title = say "Remove it.";
-              edits = [ Build.remove_entry { covering = [ origin ] } siblings ];
-            };
-          ]
         (say
            (if container = part then
               Printf.sprintf "The clause names `%s` twice."
@@ -621,9 +607,8 @@ let describe : Typing.t -> Nodes.description = function
         (say
            (Printf.sprintf "`%s` is opaque, so its fields can be named only in its own package."
               (Types.show type_)))
-  | Unknown_part_field { at = origin; type_; field; candidates } ->
+  | Unknown_part_field { at = origin; type_; field } ->
       make Unknown_member (Build.at origin)
-        ~fixes:(Build.list_spelling_fixes origin ~written:field candidates)
         (say (Printf.sprintf "`%s` has no field `%s`." (Types.show type_) field))
   | Part_without_elements { at = origin; parameter; fields; type_ } ->
       make Not_a_field_path (Build.at origin)
@@ -673,15 +658,8 @@ let describe : Typing.t -> Nodes.description = function
               | [] -> ""
               | capabilities ->
                   " uses " ^ String.concat ", " (List.map Types.show_capability capabilities))))
-  | Default_without_body { at = origin; type_; default; name } ->
+  | Default_without_body { at = origin; name } ->
       make Default_without_body (Build.at origin)
-        ~fixes:
-          [
-            {
-              title = say "Remove the default";
-              edits = [ Build.delete (Stop type_) (Stop default) ];
-            };
-          ]
         (say
            (Printf.sprintf
               "`%s` has no body, so each `impl` writes it, and a method that an `impl` writes has \

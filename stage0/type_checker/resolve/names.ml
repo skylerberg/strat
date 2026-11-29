@@ -72,7 +72,6 @@ type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
 
 type lookups = {
   find : Path.module_ -> string -> entry option;
-  list_entries : Path.module_ -> entry list;
   list_imports : key -> (string * Path.module_) list;
   module_exists : Path.module_ -> bool;
   split_module : string list -> Path.module_ option;

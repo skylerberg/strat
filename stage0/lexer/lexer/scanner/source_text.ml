@@ -1,28 +1,5 @@
 type context = Code | Ordinary_string | Raw_string
 
-let remove_trivia cursor ~start ~stop ~line_break : Syntax_catalog.Lexing.edit =
-  let before = Cursor.count_spaces_before cursor start in
-  let after = Cursor.skip_spaces cursor stop in
-  let code_before = not (Cursor.has_only_spaces_before cursor start) in
-  let code_after = not (Cursor.is_end_of_line cursor after) in
-  match (code_before, code_after) with
-  | true, true ->
-      {
-        replaced = Source.make_span before after;
-        code =
-          (if line_break then Line_break_indented (Cursor.extract_indentation cursor start)
-           else Space);
-      }
-  | true, false -> { replaced = Source.make_span before after; code = Removed }
-  | false, true -> { replaced = Source.make_span start after; code = Removed }
-  | false, false ->
-      let line_start = Source.compute_line_start cursor.source start in
-      let stop =
-        if Cursor.is_at_end cursor after then after
-        else after + Cursor.measure_line_break cursor after
-      in
-      { replaced = Source.make_span line_start stop; code = Removed }
-
 let report_forbidden_run (cursor : Cursor.t) ~context =
   let start = cursor.position in
   let rec collect characters =
@@ -38,27 +15,7 @@ let report_forbidden_run (cursor : Cursor.t) ~context =
   in
   let characters = collect [] in
   let stop = cursor.position in
-  let is_plural = List.length characters > 1 in
-  let fixes : Syntax_catalog.Lexing.fix list =
-    match context with
-    | Code ->
-        [
-          {
-            action = Delete_characters { is_plural };
-            edits = [ remove_trivia cursor ~start ~stop ~line_break:false ];
-          };
-        ]
-    | Ordinary_string ->
-        let code_points = List.map Uchar.to_int characters in
-        [
-          {
-            action = Replace_with_escapes code_points;
-            edits = [ { replaced = Source.make_span start stop; code = Escapes code_points } ];
-          };
-        ]
-    | Raw_string -> []
-  in
-  Cursor.report cursor ~fixes (Source.make_span start stop)
+  Cursor.report cursor (Source.make_span start stop)
     (Forbidden_characters
        {
          characters =
@@ -121,16 +78,7 @@ let consume_line_break (cursor : Cursor.t) =
   let start = cursor.position in
   let length = Cursor.measure_line_break cursor start in
   if length = 1 && Cursor.is_at cursor start '\r' then
-    Cursor.report cursor
-      ~fixes:
-        [
-          {
-            action = Replace_with_line_feed;
-            edits = [ { replaced = Source.make_span start (start + 1); code = Line_feed } ];
-          };
-        ]
-      (Source.make_span start (start + 1))
-      Carriage_return;
+    Cursor.report cursor (Source.make_span start (start + 1)) Carriage_return;
   cursor.position <- start + length;
   Source.make_span start cursor.position
 

@@ -221,7 +221,6 @@ val list_file_entries : t -> file:int -> entry list
 val replace_file_entries : t -> file:int -> entry list -> unit
 val find_entry : t -> schema -> module_:int -> name:string -> entry option
 val list_entries_by_module_and_name : t -> schema -> pairs:(int * string) list -> entry list
-val list_module_entries : t -> schema -> module_:int -> entry list
 
 type definition = {
   id : int;

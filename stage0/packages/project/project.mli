@@ -29,7 +29,6 @@ type selection = {
   missing : (Path.package * Registry.Version.t * string) list;
   failed : string list;
   lock_problems : problem list;
-  lock_fix : string option;
 }
 
 type place = { root : root; directory : string; manifest : Manifest.package }

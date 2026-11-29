@@ -10,19 +10,10 @@ val add_mismatch_diagnostic :
   Catalog.reported
 
 val add_operand_mismatch :
-  State.state ->
-  at:Core.origin ->
-  left:Core.origin * Types.ty ->
-  right:Core.origin * Types.ty ->
-  Catalog.reported
+  State.state -> at:Core.origin -> left:Types.ty -> right:Core.origin * Types.ty -> Catalog.reported
 
 val report_mismatch :
-  ?copy:Catalog.Inference.view_copy ->
-  State.state ->
-  Core.origin ->
-  expected:Types.ty ->
-  actual:Types.ty ->
-  unit
+  ?holds_view:bool -> State.state -> Core.origin -> expected:Types.ty -> actual:Types.ty -> unit
 
 val report_requirement :
   State.state ->

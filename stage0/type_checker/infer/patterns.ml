@@ -452,13 +452,7 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
             | Some shadowing ->
                 report context
                   (Shadowing_arm
-                     {
-                       arm = arm.origin;
-                       name = shadowing.name;
-                       constant = shadowing.constant;
-                       bindings =
-                         List.map (fun (bound : Core.pattern) -> bound.origin) shadowing.bindings;
-                     })
+                     { arm = arm.origin; name = shadowing.name; constant = shadowing.constant })
             | None -> report context (Unreachable_arm { arm = arm.origin })
             end
           else
@@ -472,17 +466,10 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
                     let before = List.take index alternatives in
                     let prior = if before = [] then !rows else !rows @ [ build_row_with before ] in
                     if not (is_useful context types prior (build_row_with [ alternative ])) then
-                      let origin_of (pattern : Core.pattern) = pattern.origin in
                       report context
                         (Unreachable_alternative
                            {
                              alternative = alternative.origin;
-                             previous =
-                               Option.map origin_of
-                                 (if index > 0 then List.nth_opt alternatives (index - 1) else None);
-                             next =
-                               (if index > 0 then None
-                                else Option.map origin_of (List.nth_opt alternatives 1));
                              is_after_alternatives = before <> [];
                            }))
                   alternatives)
@@ -507,10 +494,8 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
           (Not_covered
              {
                match_ = node.origin;
-               last_arm =
-                 Option.map (fun (last : Core.arm) -> last.origin) (List.nth_opt (List.rev arms) 0);
                witness = build_row context types first;
-               other_witnesses = List.map (build_row context types) others;
+               other_count = List.length others;
                may_have_more = List.length all >= witness_limit;
              })
   end

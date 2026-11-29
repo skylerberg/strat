@@ -237,7 +237,7 @@ Rules: [Type definitions](SPECIFICATION.md#type-definitions).
 
 | Rule | Reason |
 |---|---|
-| A type keeps its fields in declared order. | Diagnostics, fixes, derived `Ordered`, and derived `Serialize` all read one canonical field order. |
+| A type keeps its fields in declared order. | Diagnostics, derived `Ordered`, and derived `Serialize` all read one canonical field order. |
 | Record memory layout is unspecified. | Reordering fields reduces padding without breaking programs, as in Rust and Zig. C interop would need an explicit layout declaration such as Rust's `repr(C)`. |
 
 ### Tuple types
@@ -615,7 +615,7 @@ for [tuple types](#tuple-types)).
 
 | Rule | Reason |
 |---|---|
-| Arguments are positional, with optional labels. | Most languages pass arguments positionally (*LLM habits*), and requiring labels does not prevent swaps when automated fixes label by position. |
+| Arguments are positional, with optional labels. | Most languages pass arguments positionally (*LLM habits*), and optional labels let callers name arguments where clarity matters. |
 | Labeled arguments follow positional ones, in any order. | Labels exist so callers need not recall order; Python, Kotlin, and C# allow any order, whereas Swift requires parameter order. |
 | A positional argument cannot follow a labeled one. | Its target parameter would depend on preceding labels. |
 | Arguments are evaluated in written order. | Readers follow left-to-right order, matching record construction. |

@@ -115,21 +115,7 @@ and check_pattern_with ?(accepts_tuple_pattern = false) state env (written : Syn
                   check_unknown
                   @@ State.make_error_type state
                        (Unknown_variant
-                          {
-                            at = Written variant_name.id;
-                            type_;
-                            variant = variant_name.text;
-                            candidates =
-                              List.filter_map
-                                (fun (variant : Types.variant) ->
-                                  let has_fields =
-                                    match variant.fields with Some (_ :: _) -> true | _ -> false
-                                  in
-                                  if has_fields = Option.is_some fields then
-                                    Some variant.variant_name
-                                  else None)
-                                variants;
-                          }))
+                          { at = Written variant_name.id; type_; variant = variant_name.text }))
           | None ->
               check_unknown
                 (State.make_error_type state (No_variants { at = Written written.id; type_ })))
@@ -282,20 +268,8 @@ and check_tuple_fields state env (written : Syntax.pattern) type_ (declared : Ty
   in
   Option.iter
     (fun (name, bound_field) ->
-      let field_names = List.map (fun (field : Types.field) -> field.field_name) declared in
-      let bare_names = List.filter_map find_bare_name patterns in
       State.report state
-        (Tuple_pattern_out_of_order
-           {
-             at = Written written.id;
-             type_;
-             name;
-             bound_field;
-             reorder =
-               (if List.sort compare bare_names = List.sort compare field_names then
-                  Some field_names
-                else None);
-           }))
+        (Tuple_pattern_out_of_order { at = Written written.id; type_; name; bound_field }))
     misplaced;
   List.iter2
     (fun (inner : Syntax.pattern) (field : Types.field) ->

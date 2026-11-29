@@ -25,7 +25,7 @@ type requirement = Implements of Types.trait_reference | Within of Language.Buil
 
 type cause =
   | Bound of { at : Core.origin; of_type : Types.ty option }
-  | Operator of { at : Core.origin; operands : (Core.origin * Core.origin) option }
+  | Operator of { at : Core.origin; right_operand : Core.origin option }
   | Method_call of Core.origin
   | Loop of Core.origin
   | Quantifier of Core.origin

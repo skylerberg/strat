@@ -131,20 +131,14 @@ and check_variant_value state (value : Syntax.expression) type_path variant ~arg
                  fields = List.map (fun (field : Types.field) -> field.field_name) fields;
                })
       | None ->
-          State.make_error_type state
-            (Unknown_variant { at = Written value.id; type_; variant; candidates = [] }))
+          State.make_error_type state (Unknown_variant { at = Written value.id; type_; variant }))
   | None -> State.make_error_type state (No_variants { at = Written value.id; type_ })
 
 and check_field state (value : Syntax.expression) base_type (member : Syntax.name) =
-  let report_unknown candidates =
+  let report_unknown () =
     State.make_error_type state
       (Unknown_field
-         {
-           at = Written member.id;
-           base = State.make_shown state base_type;
-           name = member.text;
-           candidates;
-         })
+         { at = Written member.id; base = State.make_shown state base_type; name = member.text })
   in
   let base_type = Types.strip_view base_type in
   match base_type with
@@ -172,15 +166,13 @@ and check_field state (value : Syntax.expression) base_type (member : Syntax.nam
                 State.make_error_type state
                   (Method_as_field { at = Written member.id; name = member.text })
               end
-              else
-                report_unknown (List.map (fun (written : Types.field) -> written.field_name) fields)
-          )
+              else report_unknown ())
       | None ->
           if Members.has_visible_method state path member.text then
             State.make_error_type state
               (Method_as_field { at = Written member.id; name = member.text })
-          else report_unknown [])
-  | _ -> report_unknown []
+          else report_unknown ())
+  | _ -> report_unknown ()
 
 and check_function_value state (value : Syntax.expression) (instance : Instantiation.instance) =
   match Types.make_function_type instance.signature with
@@ -273,8 +265,7 @@ and check_trait_value_in_full state ?expected (value : Syntax.expression) trait 
   with
   | [] ->
       State.make_error_type state
-        (No_method
-           { at = Written member.id; owner = Path_owner trait; name = member.text; candidates = [] })
+        (No_method { at = Written member.id; owner = Path_owner trait; name = member.text })
   | overloads -> (
       match choose_value_overload state ?expected overloads with
       | Trait_overload (trait, method_) ->

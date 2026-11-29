@@ -9,7 +9,7 @@ type field_path_error =
   | No_fields of { type_ : Types.ty; prefix : string list }
   | Variant_fields of { type_ : Types.ty; prefix : string list }
   | Hidden_fields of Types.ty
-  | Unknown_field of { type_ : Types.ty; field : string; candidates : string list }
+  | Unknown_field of { type_ : Types.ty; field : string }
 
 val find_field_path_type :
   Lookups.t ->

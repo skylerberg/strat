@@ -63,9 +63,9 @@ let () =
         (Cli.Arguments.move_leading_options [ "truss"; "-C"; "dir"; "test"; "--rerun" ]));
   test "--no-server before the command is read as an option of the command" (fun () ->
       expect_strings
-        ~expected:[ "truss"; "check"; "--no-server"; "-C"; "dir"; "--fix" ]
+        ~expected:[ "truss"; "check"; "--no-server"; "-C"; "dir"; "--json" ]
         (Cli.Arguments.move_leading_options
-           [ "truss"; "--no-server"; "-C"; "dir"; "check"; "--fix" ]));
+           [ "truss"; "--no-server"; "-C"; "dir"; "check"; "--json" ]));
   test "an option before -- is an option of run, not the program's" (fun () ->
       let status, output = run_truss [ "run"; "input.txt"; "-v" ] in
       if status <> 2 || not (String.includes ~affix:"-v" output) then
@@ -609,8 +609,7 @@ let () =
         "The package name `same` is already used by one/truss.toml")
 
 let () =
-  test "a dependency nothing uses is a warning, which check --fix fixes by deleting its entry"
-    (fun () ->
+  test "a dependency nothing uses is a warning" (fun () ->
       let root =
         make_directory
           [
@@ -634,16 +633,9 @@ let () =
                  problem)
              problems)
       then fail "problems: [%s]" (String.concat "; " problems);
-      (match run_truss [ "check"; "-C"; app ] with
+      match run_truss [ "check"; "-C"; app ] with
       | 0, output when String.includes ~affix:"1 warning" output -> ()
-      | status, output -> fail "status %d: %s" status output);
-      if run_quietly [ "check"; "-C"; app; "--fix" ] <> 0 then fail "still has errors";
-      let manifest = read root "app/truss.toml" in
-      if
-        String.includes ~affix:"other" manifest
-        || String.includes ~affix:"Clock" manifest
-        || not (String.includes ~affix:"library = []" manifest)
-      then fail "wrote %s" manifest)
+      | status, output -> fail "status %d: %s" status output)
 
 let owned =
   [
@@ -780,67 +772,10 @@ let () =
 
 let edit start stop replacement = Diagnostic.replace (Source.make_span start stop) replacement
 
-let make_diagnostic ~fixes start stop =
-  Diagnostic.For_rendering.make ~fixes ~code:(Usage Unused_variable) (Source.make_span start stop)
-    "x."
-
-let expect_checks_cleanly root =
-  let status, output = run_truss [ "check"; "-C"; root ] in
-  if
-    status <> 0
-    || String.includes ~affix:"error[" output
-    || String.includes ~affix:"warning[" output
-  then fail "after the fix, check exited with %d: %s" status output
-
 let () =
   test "edits apply at the offsets of the text they were made for" (fun () ->
       expect_string ~expected:"A bb C"
-        (Diagnostic.apply_edits "a bb c" [ edit 0 1 "A"; edit 5 6 "C" ]));
-  test "a fix that overlaps an earlier one waits for the next round" (fun () ->
-      let first =
-        make_diagnostic ~fixes:[ Diagnostic.For_rendering.fix "one" [ edit 0 3 "x" ] ] 0 3
-      in
-      let second =
-        make_diagnostic ~fixes:[ Diagnostic.For_rendering.fix "two" [ edit 2 4 "y" ] ] 2 4
-      in
-      if Diagnostic.list_machine_applicable [ first; second ] <> [ first ] then fail "chose both");
-  test "a diagnostic with several fixes is left for the person or agent to choose" (fun () ->
-      let choice =
-        make_diagnostic
-          ~fixes:
-            [
-              Diagnostic.For_rendering.fix "one" [ edit 0 1 "x" ];
-              Diagnostic.For_rendering.fix "two" [ edit 0 1 "y" ];
-            ]
-          0 1
-      in
-      if Diagnostic.list_machine_applicable [ choice ] <> [] then fail "chose one");
-  test "check --fix writes the only fix and leaves no diagnostic" (fun () ->
-      let root = make_package [ ("main.truss", Fixtures.Cli.twice_with_one_fix) ] in
-      let status = run_quietly [ "check"; "-C"; root; "--fix" ] in
-      if status <> 0 then fail "status %d" status;
-      if not (String.includes ~affix:"let _ = value" (read root "main.truss")) then
-        fail "wrote %s" (read root "main.truss");
-      expect_checks_cleanly root);
-  test "check's summary counts the diagnostics that --fix fixes" (fun () ->
-      let root = make_package [ ("main.truss", Fixtures.Cli.twice_with_one_fix) ] in
-      let _, output = run_truss [ "check"; "-C"; root ] in
-      if not (String.includes ~affix:"1 warning. `truss check --fix` fixes it." output) then
-        fail "%s" output);
-  test "check's summary does not count a prover error's fix, which --fix does not apply" (fun () ->
-      let root = make_package [ ("main.truss", Fixtures.Cli.next_count) ] in
-      let _, output = run_truss [ "check"; "-C"; root ] in
-      if String.includes ~affix:"`truss check --fix`" output then fail "%s" output);
-  test "check --fix removes each RunForever that nothing uses, a callee before its caller"
-    (fun () ->
-      let root =
-        make_package [ ("main.truss", Fixtures.Cli.run_forever_through_a_chain_of_calls) ]
-      in
-      let status = run_quietly [ "check"; "-C"; root; "--fix" ] in
-      if status <> 0 then fail "status %d" status;
-      if String.includes ~affix:"RunForever" (read root "main.truss") then
-        fail "wrote %s" (read root "main.truss");
-      expect_checks_cleanly root)
+        (Diagnostic.apply_edits "a bb c" [ edit 0 1 "A"; edit 5 6 "C" ]))
 
 let () =
   test "check proves, and reports each unproven obligation" (fun () ->
@@ -1901,7 +1836,6 @@ let make_stocked_registry () =
 
 let uses_geometry = ("main.truss", Fixtures.Cli.length_through_vector)
 let add root names = run_quietly ([ "add"; "-C"; root ] @ names)
-let lock_lines root = String.split_on_char '\n' (String.trim (read root "truss.lock"))
 
 let list_versions root =
   List.map
@@ -2011,33 +1945,21 @@ let () =
       expect_problem_in root
         "units/truss.toml: Packages cannot depend on each other in a cycle: `acme.units` -> \
          `acme.geometry` -> `acme.units`");
-  test "a lock file that is not the one the manifests give is a problem, which check --fix fixes"
-    (fun () ->
+  test "a lock file that is not the one the manifests give is a problem" (fun () ->
       let _ = make_stocked_registry () in
       let root = make_package [ uses_geometry ] in
       ignore (add root [ "acme.geometry" ]);
       rewrite root "truss.toml"
         (make_manifest "demo" ^ "[dependencies]\n\"acme.geometry\" = [\"Clock\"]\n");
       expect_problem_in root
-        "`acme.geometry` is said to hold nothing, and the manifests grant it Clock";
-      if run_quietly [ "check"; "-C"; root; "--fix" ] <> 0 then fail "still has errors";
-      if
-        not
-          (List.exists
-             (fun line ->
-               String.includes ~affix:"acme.geometry 1.0.0" line
-               && String.includes ~affix:" holds Clock" line)
-             (lock_lines root))
-      then fail "the lock file is %s" (read root "truss.lock"));
-  test "a line that no package uses is a problem, which check --fix fixes by deleting it" (fun () ->
+        "`acme.geometry` is said to hold nothing, and the manifests grant it Clock");
+  test "a line that no package uses is a problem" (fun () ->
       let _ = make_stocked_registry () in
       let root = make_package [ uses_geometry ] in
       ignore (add root [ "acme.geometry" ]);
       rewrite root "main.truss" "";
       rewrite root "truss.toml" (make_manifest "demo");
-      expect_problem_in root "Nothing in the build uses `acme.geometry`";
-      if run_quietly [ "check"; "-C"; root; "--fix" ] <> 0 then fail "still has errors";
-      expect_versions root []);
+      expect_problem_in root "Nothing in the build uses `acme.geometry`");
   test "files in the registry that do not have the lock file's hash are not used" (fun () ->
       let registry = make_stocked_registry () in
       publish registry "acme.angles" (1, 0, 0) [ ("degrees/degrees.truss", "") ];
@@ -2154,7 +2076,7 @@ let () =
       ignore (add root [ "acme.geometry" ]);
       rewrite root "truss.toml"
         (make_manifest "demo" ^ "[dependencies]\n\"acme.geometry\" = [\"Clock\"]\n");
-      ignore (run_quietly [ "check"; "-C"; root; "--fix" ]);
+      ignore (upgrade root [ "acme.geometry" ]);
       publish registry "acme.geometry" (1, 1, 0)
         ~dependencies:[ ("acme.units", [ "Clock" ]) ]
         ~record:[ ({ Path.owner = Some "acme"; name = "units" }, (1, 0, 0)) ]

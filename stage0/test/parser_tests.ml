@@ -16,13 +16,11 @@ let () =
           file.uses
         <> [ "standard.json"; "weather.forecast.hourly" ]
       then Harness.fail "wrong use lines");
-  Harness.test "a use line after a definition moves up" (fun () ->
+  Harness.test "a use line after a definition is an error" (fun () ->
       Parse_support.expect_error "use a.b\n\nfn f() {}\nuse c.d\n" ~code:Use_after_definition
-        ~at:"use c.d"
-        ~fixed:("\nfn f() {}\nuse c.d", "use c.d\n\nfn f() {}"));
-  Harness.test "a use line after the first definition moves above it" (fun () ->
-      Parse_support.expect_error "fn f() {}\nuse c.d\n" ~code:Use_after_definition ~at:"use c.d"
-        ~fixed:("fn f() {}\nuse c.d", "use c.d\nfn f() {}"));
+        ~at:"use c.d");
+  Harness.test "a use line after the first definition is an error" (fun () ->
+      Parse_support.expect_error "fn f() {}\nuse c.d\n" ~code:Use_after_definition ~at:"use c.d");
   Harness.test "a statement at the top level is one error" (fun () ->
       Parse_support.expect_error "fn f() {}\nx = 1\nfn g() {}" ~code:Statement_at_top_level ~at:"x");
   Harness.test "a definition records where its syntax errors are" (fun () ->
@@ -52,29 +50,6 @@ let () =
           if container.positions.syntax_errors <> [] then Harness.fail "recorded in the container";
           if method_.positions.syntax_errors = [] then Harness.fail "not recorded in the method"
       | items -> Harness.fail "expected a container and a method, got %d items" (List.length items));
-  Harness.test "a parser error in a definition with a lexer error has no fix" (fun () ->
-      let _, diagnostics = Parse_support.parse "fn f() {\n  let x = 0755\n  count++\n}" in
-      match
-        List.find_opt
-          (fun (diagnostic : Diagnostic.t) -> diagnostic.code = Parser Increment)
-          diagnostics
-      with
-      | Some { fixes = []; _ } -> ()
-      | Some _ -> Harness.fail "offered a fix"
-      | None -> Harness.fail "no parser.increment");
-  Harness.test "a missing body after another error in the definition has no fix" (fun () ->
-      let _, diagnostics =
-        Parse_support.parse
-          "fn f(key: UInt64) -> Bool\n  cost allocations == match\n  {\n    key < 1\n  }\n"
-      in
-      match
-        List.find_opt
-          (fun (diagnostic : Diagnostic.t) -> diagnostic.code = Parser Missing_body)
-          diagnostics
-      with
-      | Some { fixes = []; _ } -> ()
-      | Some _ -> Harness.fail "offered a fix"
-      | None -> Harness.fail "no parser.missing_body");
   Harness.test "a missing body's syntax error is where the body starts" (fun () ->
       let tokens, _ = Lexer.lex (Parse_support.make_source "fn f(x: Int64) -> Int64\nfn g() {}") in
       match
@@ -691,8 +666,7 @@ let () =
   Harness.test "a range that includes its end has an end" (fun () ->
       Parse_support.expect_body_error "let x = items[1..=]" ~code:Open_range ~at:"..=");
   Harness.test "an open range has no comma after it" (fun () ->
-      Parse_support.expect_body_error "let x = items[1..,]" ~code:Open_range ~at:","
-        ~fixed:("let x = items[1..,]", "let x = items[1..]"));
+      Parse_support.expect_body_error "let x = items[1..,]" ~code:Open_range ~at:",");
   Harness.test "a bare name does not end a range pattern" (fun () ->
       Parse_support.expect_body_error "match x {\n  lo..hi => 1\n  _ => 0\n}" ~code:Unexpected_token
         ~at:"lo");
@@ -786,8 +760,7 @@ let () =
         "(let (Some user) (call find id) (else (block (return))))");
   Harness.test "the expression before let ... else cannot end with }" (fun () ->
       Parse_support.expect_body_error "let Some(x) = if ready { a } else { b } else { return }"
-        ~code:Let_else_brace ~at:"else { return"
-        ~fixed:("if ready { a } else { b }", "(if ready { a } else { b })"));
+        ~code:Let_else_brace ~at:"else { return");
   Harness.test "assignments" (fun () ->
       Parse_support.expect_statements "a = 1\nitems[i] += 2\nflags |= mask"
         [ "(= a 1)"; "(+= ([] items i) 2)"; "(|= flags mask)" ]);
