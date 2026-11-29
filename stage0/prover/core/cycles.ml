@@ -1,6 +1,6 @@
 let is_in_recursion_group (environment : State.environment) node =
   let is_inherited_from declaration member =
-    match environment.lookups.mir.find_form_origin member with
+    match Interface.find_form_origin environment.lookups.interface member with
     | Some (Inherited key, _) -> Path.equal key.path declaration
     | Some (Written _, _) | None -> false
   in

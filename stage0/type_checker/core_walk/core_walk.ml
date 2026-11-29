@@ -346,8 +346,3 @@ let traverse_indirect (change : 'a -> 'b option) : 'a Core.target -> 'b Core.tar
   | Capability_method { capability; name } -> Some (Capability_method { capability; name })
   | Intrinsic { operation; type_arguments } -> Some (Intrinsic { operation; type_arguments })
   | Indirect value -> Option.map (fun value -> Core.Indirect value) (change value)
-
-let find_local_name : Core.local -> string option = function
-  | Declared { name; _ } | Trait_parameter { name; _ } -> Some name
-  | Self -> Some "self"
-  | Synthetic _ -> None

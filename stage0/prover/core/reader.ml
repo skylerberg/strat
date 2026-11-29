@@ -333,7 +333,7 @@ let compute_changes ?(also = []) (environment : State.environment) run (frame : 
          (fun (changed : Mir.changed) -> list_parts changed.place)
          (Mir.list_changed_places
             ~list_modified:
-              (Mir.list_callee_modified_parts
+              (Mir.Call_edges.list_callee_modified_parts
                  ~read_signature:(Contracts.read_signature environment)
                  environment.lookups.interface frame.substitution)
             blocks)

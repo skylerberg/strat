@@ -91,6 +91,7 @@ family's `describe` may give codes of several topics:
 | Family | Pass | Codes |
 |---|---|---|
 | `Resolve` | Resolution, and the check of a file's imports | `resolve` |
+| `Derive` | The expansion of `derives` entries when a module is declared | `types` |
 | `Interface` | Elaboration of headers and interfaces, and the signature check | `types`, and `capabilities.not_granted` |
 | `Inference` | Inference of contracts and bodies | `types`, `capabilities`, `patterns` |
 | `Usage` | The usage check of a body | `usage` |

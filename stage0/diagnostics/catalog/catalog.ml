@@ -28,6 +28,7 @@ type description = node t
 
 type diagnostic =
   | Resolve of Resolve.t
+  | Derive of Derive.t
   | Interface of Interface.t
   | Inference of Inference.t
   | Usage of Usage.t
@@ -38,6 +39,7 @@ type diagnostic =
 
 let describe : diagnostic -> description = function
   | Resolve diagnostic -> Resolve_description.describe diagnostic
+  | Derive diagnostic -> Derive_description.describe diagnostic
   | Interface diagnostic -> Interface_description.describe diagnostic
   | Inference diagnostic -> Inference_description.describe diagnostic
   | Usage diagnostic -> Usage_description.describe diagnostic
@@ -57,6 +59,7 @@ module Codegen = Codegen
 module Codegen_description = Codegen_description
 module Resolve = Resolve
 module Resolve_description = Resolve_description
+module Derive = Derive
 module Interface = Interface
 module Interface_description = Interface_description
 module Inference = Inference

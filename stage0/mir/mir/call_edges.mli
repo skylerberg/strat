@@ -26,6 +26,15 @@ val list_impls_of_bounds :
   Interface.Lookups.t -> (Types.ty * Types.trait_reference) list -> Path.t list * assumption list
 
 val resolve_callee : Interface.Lookups.t -> Types.substitution -> 'operand Core.target -> resolution
+
+val list_callee_modified_parts :
+  read_signature:(Path.t -> Types.signature option) ->
+  Interface.Lookups.t ->
+  Types.substitution ->
+  Tree.callee ->
+  int ->
+  Types.modified list option
+
 val find_instance : lookups -> Path.t -> Types.substitution
 val find_code : lookups -> Path.t -> Tree.t option
 

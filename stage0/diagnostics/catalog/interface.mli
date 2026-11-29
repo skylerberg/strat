@@ -187,14 +187,9 @@ type t =
     }
   | Main_signature of { at : Source.origin }
   | Duplicate_member of { at : Source.origin; member_kind : member_kind; name : string }
-  | Not_derivable of { at : Source.origin; written : Source.origin Description.range }
   | Derives_inferred of { at : Source.origin; written : Source.origin Description.range }
-  | Repeated_derive of { at : Source.origin; written : Source.origin Description.range }
   | Field_not_derivable of { at : Source.origin; written : Source.origin Description.range }
   | Potential_not_plain of { at : Source.origin }
-  | Default_of_sum of { at : Source.origin }
-  | Deserialize_with_invariant of { at : Source.origin }
-  | Derived_without_equal of { at : Source.origin; written : Source.origin Description.range }
   | Field_lacks_impl of {
       at : Source.origin;
       type_ : Types.ty;

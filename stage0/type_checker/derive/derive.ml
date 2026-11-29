@@ -9,8 +9,6 @@ let find_kind (trait : Path.t) =
   else if Well_known.is Deserialize trait then Some Deserialize
   else None
 
-let is_derivable trait = Option.is_some (find_kind trait)
-
 type builder = { mutable spans : Source.Definition_span.t list; mutable count : int }
 
 let make_builder () = { spans = []; count = 0 }
@@ -1050,40 +1048,97 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
   let method_item = make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind in
   { Syntax.definition; methods = [ method_item ] }
 
-let expand ~resolve_trait ~type_path (type_item : Syntax.definition Syntax.item) =
-  match type_item.value.kind with
-  | Type_definition { is_tuple; generics; body; clauses; _ } ->
-      let shape = extract_shape ~is_tuple body in
+type expansion = {
+  impls : (Path.file * Syntax.top_level) list;
+  rejections : (Names.key * Catalog.diagnostic) list;
+}
+
+let list_entries ~resolve_type ~parameters (clauses : Syntax.type_clause list) =
+  List.concat_map
+    (fun (clause : Syntax.type_clause) ->
+      match clause.kind with
+      | Derives traits ->
+          List.filter_map
+            (fun (written : Syntax.path_type) ->
+              match written.path with
+              | { modules = []; last; _ } when List.mem last.text parameters -> Some (written, None)
+              | _ -> Option.map (fun trait -> (written, Some trait)) (resolve_type written.path))
+            traits
+      | Type_invariant _ | Potential _ -> [])
+    clauses
+
+let derive_type lookups (declarations : Resolve.Namespace.module_declarations)
+    ({ declaration; file; item; _ } : Resolve.Namespace.declared_definition) =
+  match item.value.kind with
+  | Type_definition { is_tuple; generics; body; clauses; _ } when item.positions.syntax_errors = []
+    ->
+      let type_path = declaration.key.path in
+      let is_written trait =
+        List.exists
+          (fun ((written_trait, for_type), _) ->
+            Path.equal written_trait trait && Path.equal for_type type_path)
+          declarations.impls
+      in
+      let entries =
+        list_entries
+          ~resolve_type:(Resolve.Namespace.find_type_path lookups declarations file)
+          ~parameters:(Resolve.Namespace.list_parameter_names generics)
+          clauses
+      in
+      let is_equal_derived =
+        List.exists
+          (function
+            | _, Some trait -> Well_known.is Equal trait && not (is_written trait)
+            | _, None -> false)
+          entries
+      in
+      let is_sum = match body with Variants _ -> true | Fields _ | Type_todo -> false in
       let has_invariants =
         List.exists
           (fun (clause : Syntax.type_clause) ->
             match clause.kind with Type_invariant _ -> true | Derives _ | Potential _ -> false)
           clauses
       in
-      let seen = ref [] in
-      List.concat_map
-        (fun (clause : Syntax.type_clause) ->
-          match clause.kind with
-          | Derives traits ->
-              List.filter_map
-                (fun (written : Syntax.path_type) ->
-                  match resolve_trait written.path with
-                  | Some trait_path -> (
-                      match find_kind trait_path with
-                      | Some kind
-                        when (not (List.exists (Path.equal trait_path) !seen))
-                             && not
-                                  ((kind = Default
-                                   && match body with Variants _ -> true | _ -> false)
-                                  || (kind = Deserialize && has_invariants)) ->
-                          seen := trait_path :: !seen;
-                          let entry_span = type_item.positions.spans.(written.id) in
-                          Some
-                            (make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path
-                               ~generics ~shape kind)
-                      | _ -> None)
-                  | None -> None)
-                traits
-          | Type_invariant _ | Potential _ -> [])
-        clauses
-  | _ -> []
+      let shape = extract_shape ~is_tuple body in
+      let _, impls, rejections =
+        List.fold_left
+          (fun (seen, impls, rejections) ((written : Syntax.path_type), target) ->
+            let at : Source.origin = Written written.id and shown = Names.cover_path written.path in
+            let reject (diagnostic : Catalog.Derive.t) =
+              (impls, (declaration.key, Catalog.Derive diagnostic) :: rejections)
+            in
+            let impls, rejections =
+              match target with
+              | None -> reject (Not_derivable { at; written = shown })
+              | Some trait when List.exists (Path.equal trait) seen ->
+                  reject (Repeated_derive { at; written = shown })
+              | Some trait when Well_known.is Copyable trait || Well_known.is Plain trait ->
+                  (impls, rejections)
+              | Some trait -> (
+                  match find_kind trait with
+                  | None -> reject (Not_derivable { at; written = shown })
+                  | Some Default when is_sum -> reject (Default_of_sum { at })
+                  | Some Deserialize when has_invariants ->
+                      reject (Deserialize_with_invariant { at })
+                  | Some _ when is_written trait ->
+                      reject (Derived_and_written { at; written = shown })
+                  | Some (Ordered | Hash) when not is_equal_derived ->
+                      reject (Derived_without_equal { at; written = shown })
+                  | Some _ when declaration.key.ordinal > 0 -> (impls, rejections)
+                  | Some kind ->
+                      ( ( file,
+                          make_impl_top_level ~type_item:item
+                            ~entry_span:item.positions.spans.(written.id) ~trait_path:trait
+                            ~type_path ~generics ~shape kind )
+                        :: impls,
+                        rejections ))
+            in
+            (Option.fold ~none:seen ~some:(fun trait -> trait :: seen) target, impls, rejections))
+          ([], [], []) entries
+      in
+      (List.rev impls, List.rev rejections)
+  | _ -> ([], [])
+
+let expand lookups (declarations : Resolve.Namespace.module_declarations) =
+  let derived = List.map (derive_type lookups declarations) declarations.definitions in
+  { impls = List.concat_map fst derived; rejections = List.concat_map snd derived }

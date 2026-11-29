@@ -1340,10 +1340,17 @@ let run_declare (database : Tracker.t) id =
         List.iter
           (fun ((file : Path.file), _) -> recorder.note Reads (Lookup Source) (Ids.of_file file) "")
           files;
-        let declarations =
-          Resolve.Namespace.declare
-            (Lookups.make_names database recorder)
+        let names = Lookups.make_names database recorder in
+        let written_declarations =
+          Resolve.Namespace.declare names
             (List.map (fun (file, text) -> (file, fst (parse file text), text)) files)
+        in
+        let expansion = Derive.expand names written_declarations in
+        List.iter
+          (fun (key, diagnostic) -> recorder.report (On_definition (key, diagnostic)))
+          expansion.rejections;
+        let declarations =
+          Resolve.Namespace.add_definitions names ~files written_declarations expansion.impls
         in
         let roots = list_roots declarations in
         List.iter (fun root -> recorder.note Roots (Entity Item) (Ids.of_item root) "") roots;

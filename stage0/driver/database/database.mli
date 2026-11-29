@@ -98,6 +98,7 @@ module For_testing : sig
   type checker =
     | Parse
     | Resolve
+    | Derive
     | Interface
     | Infer
     | Usage

@@ -279,6 +279,25 @@ let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Core.t
   | Capability_method _ | Intrinsic _ | Indirect _ ->
       { target = None; callee = None; dictionaries = lazy [] }
 
+let list_callee_modified_parts ~read_signature interface instance (callee : Tree.callee) position :
+    Types.modified list option =
+  let list_parts_of path =
+    Option.bind (read_signature path) (fun signature ->
+        Types.list_modified_parts signature position)
+  in
+  match callee.target with
+  | Function _ | Trait_method _ ->
+      Option.bind (resolve_callee interface instance callee.target).callee list_parts_of
+  | Capability_method { capability; name } ->
+      list_parts_of (Path.Method { owner = capability; name })
+  | Intrinsic { operation = Buffer Storage_swap | Lend Storage_at; _ } when position = 0 ->
+      Some [ { position; field_path = []; is_elements = true } ]
+  | Intrinsic _ -> None
+  | Indirect function_value -> (
+      match Types.strip_view (Walk.extract_operand_type function_value) with
+      | Types.Function function_type -> Types.list_function_modified_parts function_type position
+      | _ -> None)
+
 let resolve_node (lookups : lookups) (declaration : Path.t) instance =
   let find_inheriting_method owner name =
     let ( let* ) = Option.bind in
@@ -306,7 +325,7 @@ let resolve_node (lookups : lookups) (declaration : Path.t) instance =
       | Impl { impl; _ } -> Some (Path.Method { owner = impl; name })
       | Derived_for_view _ | Bound -> None
     in
-    match lookups.mir.find_form_origin method_ with
+    match Interface.find_form_origin lookups.interface method_ with
     | Some (Inherited key, _) when Path.equal key.path declaration -> Some method_
     | Some ((Inherited _ | Written _), _) | None -> None
   in
@@ -504,7 +523,7 @@ let list_paths dependencies =
   List.map (fun (dependency : dependency) -> dependency.path) dependencies
 
 let find_instance (lookups : lookups) path =
-  match lookups.mir.find_form_origin path with
+  match Interface.find_form_origin lookups.interface path with
   | Some (_, substitution) -> substitution
   | None -> Types.no_substitution
 
