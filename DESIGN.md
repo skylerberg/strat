@@ -515,6 +515,7 @@ be stored, passed, and returned.
 | A terminating cursor implements `FiniteCursor`, adding a decreasing `remaining()`. | Loops over it terminate without annotations, and generic code and adapters such as `Take` can bound on it. |
 | `Zip` is a `FiniteCursor` when its first cursor is. | A type has only one `impl` of each trait, so `Zip` cannot also implement it when only its second cursor is finite. |
 | `Chain` and `Peekable` are not `FiniteCursor`s. | Adding two `UInt64` counts can overflow, and a saturating sum need not decrease. |
+| `Enumerate` ends when its next index would be `UInt64.maximum`. | Every index it gives then has a successor, so `index + 1` proves over any source. A `FiniteCursor` source runs out first. Over a source that may never end, a saturated index would repeat, and a checked increment would make every loop over the cursor use `Panic`. A type invariant takes no `when` condition, so the prover cannot carry `index + source.remaining() <= UInt64.maximum` from one `next` to the next to show that a `FiniteCursor` source never reaches the end. |
 
 ### Lambdas
 

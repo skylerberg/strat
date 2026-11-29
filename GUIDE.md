@@ -4922,6 +4922,13 @@ test "a cursor's provided methods" {
   `enumerate`, and `zip` give one where their source does, `zip` where its
   first cursor does. `chain` and `peekable` give a plain `Cursor`: their
   count of remaining values could overflow a `UInt64`.
+- **Every index that `enumerate` gives is below `UInt64.maximum`,** so
+  `index + 1` fits over any source, with no `requires` and no `Panic`. The
+  cursor that `enumerate` returns ends when its next index would be
+  `UInt64.maximum`. A `FiniteCursor` source runs out first, since its
+  `remaining()` is a `UInt64` that each value decreases. Only a source that
+  may never end, such as a channel's `Messages`, reaches that end, after
+  `UInt64.maximum` values.
 - A function generic over a cursor writes the same condition. One that
   collects `own items` of type `Items: Cursor` declares
   `uses Items.Uses, RunForever unless Items: FiniteCursor`, and its caller

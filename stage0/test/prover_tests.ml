@@ -1390,6 +1390,12 @@ let () =
       expect_proven Fixtures.Prover.range_loop_with_an_index_cost_clause);
   Harness.test "an element that a cursor gives has the range of its type" (fun () ->
       expect_proven Fixtures.Prover.cursor_element_keeps_its_range);
+  Harness.test "an index that `enumerate` gives is below `UInt64.maximum`, so adding one fits"
+    (fun () ->
+      expect_proven Fixtures.Prover.index_from_enumerating_characters_incremented;
+      expect_proven Fixtures.Prover.index_from_enumerating_a_list_incremented;
+      expect_proven Fixtures.Prover.index_from_enumerating_a_generic_cursor_incremented;
+      expect_proven Fixtures.Prover.index_from_enumerating_an_endless_cursor_incremented);
   Harness.test "a loop over a type's own cursor calls its next" (fun () ->
       expect_proven Fixtures.Prover.countdown_loop);
   Harness.test "a loop over a cursor in a field calls its next and keeps the other fields"
