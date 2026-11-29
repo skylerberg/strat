@@ -113,7 +113,7 @@ let add_requires (frame : State.frame) required : Catalog.Prover.fix list =
   match find_signature frame.environment with
   | Some (signature, body) when not frame.environment.inherits_precondition ->
       let place : Catalog.Prover.clause_place =
-        match frame.requires_being_read with
+        match frame.reading.requires_being_read with
         | Some origin -> Before_clause (Written (read_requires_clause signature origin).id)
         | None -> Before_body (Written body.id)
       in

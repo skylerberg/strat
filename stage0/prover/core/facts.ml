@@ -95,6 +95,16 @@ let remove_panic (uses : Types.capability_set) =
     uses
 
 let quote (source : State.source) origin : Catalog.Prover.quoted = { key = source.key; origin }
+let empty_costs : State.cost_state = { spent = []; conditional_counters = [] }
+
+let empty_capabilities : State.capability_state =
+  { available = Types.no_capabilities; declared_uses = None; provided = [] }
+
+let empty_guards : State.recursion_guards =
+  { validating = []; instantiating = []; callees_whose_requires_are_read = [] }
+
+let empty_reading : State.reading_state =
+  { obligation_condition = []; requires_being_read = None; is_reading_callback = false }
 
 let make_empty_frame (environment : State.environment) (query : Query.t) source =
   {
@@ -118,22 +128,15 @@ let make_empty_frame (environment : State.environment) (query : Query.t) source 
     aliases = Locals.empty;
     lends = Locals.empty;
     callbacks = [];
-    requires_being_read = None;
-    callees_whose_requires_are_read = [];
-    provided = [];
-    available = Types.no_capabilities;
-    declared_uses = None;
-    instantiating = [];
-    obligation_condition = [];
-    is_reading_callback = false;
-    validating = [];
+    costs = empty_costs;
+    capabilities = empty_capabilities;
+    guards = empty_guards;
+    reading = empty_reading;
     terminates = environment.terminates;
     lent_part_type = None;
     definition_entry = None;
     visited = None;
     final_result = None;
-    spent = [];
-    conditional_counters = [];
   }
 
 let enter_top_level ?(bound = []) (frame : State.frame) =
@@ -143,8 +146,9 @@ let enter_top_level ?(bound = []) (frame : State.frame) =
     bound;
     binders = [];
     makes_obligations = false;
-    spent = [];
-    conditional_counters = [];
+    costs = empty_costs;
+    capabilities = empty_capabilities;
+    reading = empty_reading;
   }
 
 let run_once_at_top_level (frame : State.frame) stated run =
@@ -175,9 +179,7 @@ let make_clause_frame ?(locals = Locals.empty) ?(types = Locals.empty) ?old_loca
     binders = frame.binders;
     substitution;
     callbacks;
-    callees_whose_requires_are_read = frame.callees_whose_requires_are_read;
-    instantiating = frame.instantiating;
-    validating = frame.validating;
+    guards = frame.guards;
     terminates = frame.terminates;
     definition_entry = frame.definition_entry;
   }

@@ -149,27 +149,25 @@ let note_place (frame : State.frame) ~node ~origin value =
 
 let run_as_specification (frame : State.frame) read =
   let (after : State.frame), value =
-    read (Counters.stop_counting (Obligations.set_available frame Types.no_capabilities))
+    read { frame with costs = Facts.empty_costs; capabilities = Facts.empty_capabilities }
   in
-  ( {
-      after with
-      spent = frame.spent;
-      conditional_counters = frame.conditional_counters;
-      available = frame.available;
-      declared_uses = frame.declared_uses;
-    },
-    value )
+  ({ after with costs = frame.costs; capabilities = frame.capabilities }, value)
 
 let read_specification ?holds_when (frame : State.frame) (formula : Mir.formula) =
   let after, term =
     run_as_specification
       {
         frame with
-        obligation_condition = Option.value holds_when ~default:frame.obligation_condition;
+        reading =
+          {
+            frame.reading with
+            obligation_condition =
+              Option.value holds_when ~default:frame.reading.obligation_condition;
+          };
       }
       (fun specification -> frame.environment.read_formula specification formula ~arguments:[])
   in
-  ({ after with obligation_condition = frame.obligation_condition }, term)
+  ({ after with reading = frame.reading }, term)
 
 let check_defined (frame : State.frame) ~holds_when (formula : Mir.formula) =
   ignore (read_specification ~holds_when frame formula)
@@ -311,7 +309,7 @@ let read_invariants (frame : State.frame) ty term =
       in
       let inner =
         make_type_frame
-          { frame with validating = ty :: frame.validating }
+          { frame with guards = { frame.guards with validating = ty :: frame.guards.validating } }
           source ty ~self:(Some term)
       in
       Logic.conjunction
@@ -353,7 +351,7 @@ let rec is_built_in_place ty = function
 let rec make_typed_validity (frame : State.frame) ~includes_ranges ty term =
   match (Encoding.find_constructors frame.environment ty, term) with
   | None, _ -> if includes_ranges then Encoding.make_in_range ty term else Logic.Boolean true
-  | Some _, _ when is_among ty frame.validating -> Logic.Boolean true
+  | Some _, _ when is_among ty frame.guards.validating -> Logic.Boolean true
   | Some _, Logic.Operation (Ite, [ condition; chosen; other ]) when is_built_in_place ty term -> (
       match
         ( make_typed_validity frame ~includes_ranges ty chosen,
@@ -392,7 +390,8 @@ and state_predicate (frame : State.frame) ty =
   let sort = Encoding.sort_of ty in
   let holds term = Logic.Apply (Logic.Symbol.Valid ty, [ term ]) in
   let outside =
-    { (Facts.enter_top_level ~bound:[ symbol ] frame) with validating = ty :: frame.validating }
+    let top_level = Facts.enter_top_level ~bound:[ symbol ] frame in
+    { top_level with guards = { top_level.guards with validating = ty :: frame.guards.validating } }
   in
   let is_recursive_predicate field_type =
     is_recursive_part environment ~whole:ty field_type && has_predicate outside field_type
@@ -400,7 +399,7 @@ and state_predicate (frame : State.frame) ty =
   let mark = Query.mark query in
   let invariants, facts =
     Facts.run_in_axiom_scope frame [ symbol ] (fun scope ->
-        match read_invariants { scope with validating = outside.validating } ty value with
+        match read_invariants { scope with guards = outside.guards } ty value with
         | invariants when not (Query.mentions_fresh_since query mark invariants) -> Some invariants
         | _ -> None
         | exception Facts.Unsupported _ -> None)
@@ -478,7 +477,7 @@ and state_predicate (frame : State.frame) ty =
 let rec make_checked_validity (frame : State.frame) ~deep ~includes_invariants ty term =
   match (Encoding.find_constructors frame.environment ty, term) with
   | None, _ -> Logic.Boolean true
-  | Some _, _ when is_among ty frame.validating -> Logic.Boolean true
+  | Some _, _ when is_among ty frame.guards.validating -> Logic.Boolean true
   | Some _, Logic.Operation (Ite, [ condition; chosen; other ]) ->
       Logic.ite condition
         (make_checked_validity frame ~deep ~includes_invariants ty chosen)

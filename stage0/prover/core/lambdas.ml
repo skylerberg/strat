@@ -166,7 +166,7 @@ let run_lambda_body ?(enter = Fun.id) (frame : State.frame) ~(lambdas : Mir.body
          (fun (exit_ : State.function_exit) -> (exit_.frame, exit_.returned))
          exits.returns)
   with
-  | Some (returned, Some term) -> Some ({ frame with spent = returned.spent }, term)
+  | Some (returned, Some term) -> Some ({ frame with costs = returned.costs }, term)
   | Some (_, None) | None -> None
 
 let run_code (frame : State.frame) (code : Mir.t) ~type_ =
@@ -343,7 +343,7 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
       (Callbacks.find_logic_link function_type term)
   in
   let fast_definition =
-    if (not frame.makes_obligations) && frame.spent = [] && states_application then
+    if (not frame.makes_obligations) && frame.costs.spent = [] && states_application then
       find_lambda_definition frame function_type written ~stated
     else None
   in
@@ -443,7 +443,7 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
       let captures = list_captured_locals written in
       let term =
         let defined =
-          if states_application && (frame.makes_obligations || frame.spent <> []) then
+          if states_application && (frame.makes_obligations || frame.costs.spent <> []) then
             find_lambda_definition frame function_type written ~stated
           else None
         in

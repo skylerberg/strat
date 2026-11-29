@@ -150,10 +150,10 @@ let merge ?value_type ~condition (paths : (Logic.term * State.frame * Logic.term
     | _ -> renamings
   in
   let spent =
-    Costs.join_spent first.spent
+    Costs.join_spent first.costs.spent
       ~paths:
         (List.map
-           (fun (on, (frame : State.frame), _) -> (on, list_renamings frame, frame.spent))
+           (fun (on, (frame : State.frame), _) -> (on, list_renamings frame, frame.costs.spent))
            paths)
       ~name:(fun amount ->
         if Logic.mentions first.bound amount then amount
@@ -183,7 +183,7 @@ let merge ?value_type ~condition (paths : (Logic.term * State.frame * Logic.term
       merged with
       locals;
       types;
-      spent;
+      costs = { first.costs with spent };
       self;
       result = merge_part (fun frame -> frame.result);
       final_result = merge_part (fun frame -> frame.final_result);

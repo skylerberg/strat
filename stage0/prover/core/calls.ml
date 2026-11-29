@@ -99,14 +99,21 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
   let call : Catalog.Prover.call = { at = location; callee = Some path } in
   let precondition_clauses = Contracts.select_precondition_clauses contract in
   let required =
-    if List.exists (Path.equal path) frame.callees_whose_requires_are_read then Logic.Boolean true
+    if List.exists (Path.equal path) frame.guards.callees_whose_requires_are_read then
+      Logic.Boolean true
     else
       Logic.conjunction
         (oblige_each precondition_clauses
-           {
-             (read_entry_frame frame precondition_clauses) with
-             callees_whose_requires_are_read = path :: frame.callees_whose_requires_are_read;
-           }
+           (let entry = read_entry_frame frame precondition_clauses in
+            {
+              entry with
+              guards =
+                {
+                  entry.guards with
+                  callees_whose_requires_are_read =
+                    path :: frame.guards.callees_whose_requires_are_read;
+                };
+            })
            precondition_clauses.requires
            ~make_obligation:(fun (clause : Mir.formula) ~fixes ~cited ~quoted term ->
              Obligations.oblige ~cited ~fixes ~holds_when:clause.holds_when frame location
@@ -229,11 +236,18 @@ let enter_instantiation (frame : State.frame) (definition : Callee.definition) =
   if
     List.for_all
       (fun (outer, outer_size) -> (not (Path.equal definition.path outer)) || size < outer_size)
-      frame.instantiating
+      frame.guards.instantiating
   then
     Some
       (fun (entered : State.frame) ->
-        { entered with instantiating = (definition.path, size) :: frame.instantiating })
+        {
+          entered with
+          guards =
+            {
+              entered.guards with
+              instantiating = (definition.path, size) :: frame.guards.instantiating;
+            };
+        })
   else None
 
 let state_axiom (after : State.frame) (call : call) applied =

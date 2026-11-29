@@ -22,5 +22,13 @@ val make_closed_obligation :
   Logic.term ->
   Obligation.t option
 
-val make_obligation :
-  State.frame -> Obligation.location -> Catalog.Prover.obligation -> Logic.term -> Obligation.t
+val emit : Query.t -> Obligation.t -> unit
+
+val oblige_isolated :
+  ?cited:Resolve.Names.key * Core.origin ->
+  ?transform:(Logic.query -> Logic.query) ->
+  State.frame ->
+  Obligation.location ->
+  Catalog.Prover.obligation ->
+  read:(State.frame -> State.frame * Logic.term) ->
+  unit
