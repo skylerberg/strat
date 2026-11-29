@@ -378,17 +378,19 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
       in
       let body = Query.mark frame.query in
       let premises = Query.list_facts_since frame.query start in
+      let available =
+        Conditions.decide_available frame.environment.lookups ~current:frame.environment.current
+          ~condition:frame.environment.condition function_type.uses
+      in
       let body_frame =
         bind_parameters
           (Obligations.set_available
              {
                inside with
                locals = remove_temporaries inside.locals;
-               terminates = Types.terminates function_type.uses;
+               terminates = not (Types.may_use (Built_in Run_forever) available);
              }
-             (Conditions.decide_available frame.environment.lookups
-                ~current:frame.environment.current ~condition:frame.environment.condition
-                function_type.uses))
+             available)
           written.code arguments
       in
       let returns =

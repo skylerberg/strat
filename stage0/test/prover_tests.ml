@@ -4893,4 +4893,6 @@ let () =
     "a failing bit-vector assertion under a conditional capability is reported once, not per \
      capability run" (fun () ->
       expect_codes Fixtures.Prover.bit_vector_assertion_under_conditional_capability
-        [ "prover.assertion" ])
+        [ "prover.assertion" ]);
+  Harness.test "a failing bit-vector assertion in a parallel branch is reported once" (fun () ->
+      expect_codes Fixtures.Prover.bit_vector_assertion_in_parallel_branch [ "prover.assertion" ])

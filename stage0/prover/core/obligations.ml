@@ -44,7 +44,9 @@ let is_skipped_by_policy ?holds_when (frame : State.frame) obligation =
     | None -> false)
   || not (holds_when = frame.environment.condition || is_kept)
 
-let make_closed_obligation ?holds_when (frame : State.frame) location obligation goal =
+type deferred = Obligation.t
+
+let make_deferred ?holds_when (frame : State.frame) location obligation goal =
   if (not frame.makes_obligations) || is_skipped_by_policy ?holds_when frame obligation then None
   else if not (Logic.mentions frame.bound goal || Logic.mentions frame.bound frame.condition) then
     Some (make_obligation frame location obligation goal)
@@ -61,10 +63,14 @@ let make_closed_obligation ?holds_when (frame : State.frame) location obligation
           (make_obligation { frame with condition = Logic.Boolean true } location obligation closed)
     | None -> None
 
-let emit query obligation = Query.add_obligation query obligation
+let emit_deferred query obligation = Query.add_obligation query obligation
 
 let oblige_isolated ?cited ?(transform = Fun.id) (frame : State.frame) location obligation ~read =
-  if not (is_skipped_by_policy frame obligation) then begin
+  let checks_in_law_proof =
+    Option.is_some frame.environment.proven_laws && not (Facts.is_home frame)
+  in
+  if (frame.makes_obligations || checks_in_law_proof) && not (is_skipped_by_policy frame obligation)
+  then begin
     let isolated_query = Query.create () in
     let isolated_base =
       {
@@ -98,7 +104,7 @@ let oblige ?cited ?(fixes = []) ?(can_be_required = true) ?(is_proven_by_evaluat
     if is_held then Facts.assume frame goal
     else
       match
-        make_closed_obligation ?holds_when frame location obligation
+        make_deferred ?holds_when frame location obligation
           (Query.add_quantifier_facts frame.query
              ~binders:(List.map (fun (name, _, _) -> name) frame.binders)
              goal)

@@ -2,7 +2,7 @@ exception Blocks_credited_potential of string list
 
 type lambda_bound = {
   bound : Logic.term;
-  mutable obligations : Obligation.t list;
+  mutable obligations : Obligations.deferred list;
   mutable emitted : bool;
 }
 
@@ -65,7 +65,7 @@ let read_lambda_cost query lambda metric =
         (fun cost ->
           if not cost.emitted then begin
             cost.emitted <- true;
-            List.iter (Obligations.emit query) cost.obligations
+            List.iter (Obligations.emit_deferred query) cost.obligations
           end;
           cost.bound)
         (List.assoc_opt metric record.costs))
@@ -392,8 +392,8 @@ let check_lambda_exits (query : Query.t) counters (exits : State.frame list) loc
               obligations =
                 List.filter_map
                   (fun ((exit_ : State.frame), spent) ->
-                    Obligations.make_closed_obligation ~holds_when:(read_condition exit_ counter)
-                      exit_ location
+                    Obligations.make_deferred ~holds_when:(read_condition exit_ counter) exit_
+                      location
                       (Lambda_call_above_bound { metric })
                       (Logic.less_equal spent bound))
                   (List.combine exits spent);
@@ -426,7 +426,8 @@ let note_lambda (frame : State.frame) counters term ~captures ~bounds =
         (fun (metric, incoming) ->
           match List.assoc_opt metric record.costs with
           | Some existing when existing.bound = incoming.bound ->
-              if existing.emitted then List.iter (Obligations.emit frame.query) incoming.obligations
+              if existing.emitted then
+                List.iter (Obligations.emit_deferred frame.query) incoming.obligations
               else existing.obligations <- existing.obligations @ incoming.obligations
           | Some _ | None ->
               record.costs <- (metric, incoming) :: List.remove_assoc metric record.costs)
