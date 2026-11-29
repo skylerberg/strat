@@ -1549,6 +1549,7 @@ let () =
   in
   expect_moved_twice "`&&`" "flag && take(%s)";
   expect_moved_twice "`||`" "flag || take(%s)";
+  expect_moved_twice "`==>`" "flag ==> take(%s)";
   expect_moved_twice "a negated `&&`" "!(flag && take(%s))";
   Harness.test "an operand that is evaluated last sees the moves of the operands before it"
     (fun () ->
@@ -1574,4 +1575,53 @@ let () =
         "ownership.needs_owned"
         ~fixed:("own config with (name: name)", "own config with (name: own name)")
         ~alternatives:[ ("own config with (name: name)", "own config with (name: name.copy())") ];
-      expect_fine Fixtures.Ownership.record_update_shorthand_passed_own)
+      expect_fine Fixtures.Ownership.record_update_shorthand_passed_own);
+  Harness.test "a lending call on the left of ==> ends its loan after the implication" (fun () ->
+      expect_fine
+        "fn f(items: mut List[Int64]) -> Bool {\n\
+        \  let holds = items.get(0) is Some(first) ==> first > 0\n\
+        \  mut items.push(1)\n\
+        \  holds\n\
+         }\n";
+      expect_fine
+        "fn f(items: mut List[Int64]) {\n\
+        \  if items.get(0) is Some(first) ==> first > 0 {\n\
+        \    mut items.push(1)\n\
+        \  }\n\
+         }\n";
+      expect_fine
+        "fn f(items: mut List[Int64]) -> Bool {\n\
+        \  (items.get(0) is Some(first) ==> first > 0) && (items.get(0) is Some(second) ==> second \
+         < 10)\n\
+         }\n";
+      expect_fine
+        "fn f(flag: Option[Int64], items: mut List[Int64]) -> Bool {\n\
+        \  let holds = flag is Some(limit) ==> items.get(0) is Some(first) && first < limit\n\
+        \  mut items.push(1)\n\
+        \  holds\n\
+         }\n");
+  Harness.test "a lending call on the left of ==> keeps its loan during the right operand"
+    (fun () ->
+      expect_one_diagnostic
+        "fn f(items: mut List[Int64]) -> Bool {\n\
+        \  items.get(0) is Some(first) ==> {\n\
+        \    mut items.push(1)\n\
+        \    first > 0\n\
+        \  }\n\
+         }\n"
+        "ownership.mutated_while_viewed");
+  Harness.test "a viewed local on the left of ==> cannot change while live on the right" (fun () ->
+      expect_one_diagnostic
+        "fn f(entry: mut Option[String]) -> Bool {\n\
+        \  entry is Some(text) ==> {\n\
+        \    entry = None\n\
+        \    text.length() > 0\n\
+        \  }\n\
+         }\n"
+        "ownership.mutated_while_viewed";
+      expect_fine
+        "fn f(entry: mut Option[String]) {\n\
+        \  if entry is Some(text) ==> text.length() > 0 {\n\
+        \    entry = None\n\
+        \  }\n\
+         }\n")

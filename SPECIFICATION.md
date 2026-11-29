@@ -1889,9 +1889,10 @@ while mut queue.pop() is Some(task) {
 ```
 
 `value is pattern` is `true` when the value matches. The names the pattern
-binds can be used only where the test is known to be true: in the rest of an
-`&&` chain, in the block of the `if` or `while`, and in an arm whose guard
-contains the test.
+binds are in scope only where the test holds: in the rest of an `&&` chain, on
+the right of `==>`, in the block of the `if` or `while`, and in an arm whose
+guard contains the test. Bindings introduced on the left of `==>` do not escape
+the implication.
 
 ### `let ... else`
 
