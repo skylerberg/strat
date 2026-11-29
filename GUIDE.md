@@ -2982,7 +2982,8 @@ A derived method costs what its fields' methods cost, plus a constant. A
 record of numbers compares in constant time, so sorting a list of them
 proves `cost time O(n * log(n))`. A `String` field compares in time that
 grows with its text, so a record that holds one has no constant bound on
-`compare`.
+`compare`. `max`, `min`, and `clamp` cost `O(time(Self.compare))`, so they
+take constant time on an integer and on a record of numbers.
 
 #### Display
 

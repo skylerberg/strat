@@ -504,16 +504,23 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                               impl_generics))
                        signature.generics
                 in
+                let holds_at_impl ty =
+                  holds
+                    (Interface.Impls.normalize frame.environment.lookups.interface
+                       ~list_bounds:frame.environment.bounds
+                       (Types.substitute substitution ty))
+                in
                 let creates_no_potential =
                   List.for_all
                     (fun (parameter : Types.parameter_info) ->
-                      parameter.mode <> Language.Mode.Mut || not (holds parameter.type_))
+                      parameter.mode <> Language.Mode.Mut || not (holds_at_impl parameter.type_))
                     signature.parameters
-                  && (match signature.receiver with Some (Mut, ty) -> not (holds ty) | _ -> true)
+                  && (match signature.receiver with
+                    | Some (Mut, ty) -> not (holds_at_impl ty)
+                    | _ -> true)
                   &&
                   match signature.output with
-                  | Returns ty -> not (holds ty)
-                  | Lends (_, part) -> not (holds (Types.substitute substitution part))
+                  | Returns ty | Lends (_, ty) -> not (holds_at_impl ty)
                 in
                 let stated_bound =
                   if includes_created_potential && not creates_no_potential then None
