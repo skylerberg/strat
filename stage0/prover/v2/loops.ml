@@ -426,15 +426,7 @@ let lower_bindings_and_body ~lower_statements (ctx : Lower_state.context) (iter_
       let ft_vc = Option.fold ~none:[] ~some:(fun (_, s) -> check_back_edge s) b_out.fallthrough in
       ( extra,
         bind_vc @ b_vc,
-        {
-          fallthrough =
-            Option.map
-              (fun (path, s) -> (Lower_state.prepend_path bind_prefix path, s))
-              b_out.fallthrough;
-          breaks = bind_out.breaks @ Lower_state.prepend_exits bind_prefix b_out.breaks;
-          continues = bind_out.continues @ Lower_state.prepend_exits bind_prefix b_out.continues;
-          cancels = bind_out.cancels @ Lower_state.prepend_cancels bind_prefix b_out.cancels;
-        },
+        Lower_state.sequence_outcome bind_out bind_prefix b_out,
         head_measure_vc,
         ft_vc )
 

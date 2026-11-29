@@ -72,6 +72,28 @@ let guard_cancels condition (cancels : cancel_exit list) =
         (fun (cancel : cancel_exit) -> { cancel with path = condition :: cancel.path })
         cancels
 
+let sequence_outcome (first : outcome) prefix (second : outcome) : outcome =
+  {
+    fallthrough =
+      Option.map
+        (fun (rest_prefix, store) -> (prepend_path prefix rest_prefix, store))
+        second.fallthrough;
+    breaks = first.breaks @ prepend_exits prefix second.breaks;
+    continues = first.continues @ prepend_exits prefix second.continues;
+    cancels = first.cancels @ prepend_cancels prefix second.cancels;
+  }
+
+let sequence_block_outcome (first : block_outcome) prefix (second : block_outcome) : block_outcome =
+  {
+    value =
+      Option.map
+        (fun (rest_prefix, store, term) -> (prepend_path prefix rest_prefix, store, term))
+        second.value;
+    breaks = first.breaks @ prepend_exits prefix second.breaks;
+    continues = first.continues @ prepend_exits prefix second.continues;
+    cancels = first.cancels @ prepend_cancels prefix second.cancels;
+  }
+
 let rec resolve_aliases (ctx : context) (store : Store.t) (place : Mir.place) :
     (Logic.term * Mir.place) list =
   match place.root with
@@ -266,27 +288,18 @@ and write_resolved_staged (ctx : context) (store : Store.t) (place : Mir.place) 
             let base_type = Encoding.compute_place_type env ctx.substitution ctx.infos base in
             let next_prefix = prefix @ [ projection ] in
             match projection with
-            | Field field ->
-                let inner_before = Encoding.select_field env base_type None field current in
+            | Field field | Variant_field { field; _ } ->
+                let variant =
+                  match projection with Variant_field { variant; _ } -> Some variant | _ -> None
+                in
+                let inner_before = Encoding.select_field env base_type variant field current in
                 let inner_setup, inner_inv, inner_commit, inner_after, accesses =
                   rebuild next_prefix inner_before rest
                 in
                 ( inner_setup,
                   inner_inv,
                   inner_commit,
-                  Encoding.replace_field env base_type None field current inner_after,
-                  accesses )
-            | Variant_field { variant; field } ->
-                let inner_before =
-                  Encoding.select_field env base_type (Some variant) field current
-                in
-                let inner_setup, inner_inv, inner_commit, inner_after, accesses =
-                  rebuild next_prefix inner_before rest
-                in
-                ( inner_setup,
-                  inner_inv,
-                  inner_commit,
-                  Encoding.replace_field env base_type (Some variant) field current inner_after,
+                  Encoding.replace_field env base_type variant field current inner_after,
                   accesses )
             | Element { node; index; origin; _ } ->
                 let idx_vc, idx_term = read_operand ctx store index in
@@ -426,8 +439,6 @@ and read_operand (ctx : context) (store : Store.t) (operand : Mir.operand) : Vc.
       ~read_place:(read_place_eval ctx store) operand
   in
   (Vc.of_evaluated ev, ev.term)
-
-let find_operand_origin = Eval.find_operand_origin
 
 let make_passed_place (ctx : context) (place : Mir.place) : Calls.passed_place =
   {
@@ -673,7 +684,7 @@ let collect_modified_parts (ctx : context) (store : Store.t) (blocks : Mir.block
   in
   let rec scan_block (block : Mir.block) = List.iter scan_statement block.statements
   and scan_statement (statement : Mir.statement) =
-    match statement.kind with
+    (match statement.kind with
     | Basic (Assign { target; _ }) -> add_place target
     | Basic (Call { destination; call }) ->
         Option.iter add_place destination;
@@ -681,33 +692,12 @@ let collect_modified_parts (ctx : context) (store : Store.t) (blocks : Mir.block
     | Basic (Lend { part; call }) ->
         add_local_with_fields part [];
         add_call_mut_args call
-    | Choose { target; choice } -> (
-        add_place target;
-        match choice with
-        | Conditional { condition; then_; else_ } ->
-            scan_block condition;
-            scan_block then_;
-            scan_block else_
-        | Connective { left; right; _ } ->
-            scan_block left;
-            scan_block right
-        | Cases cases ->
-            List.iter
-              (fun (case : Mir.case) ->
-                scan_block case.tests;
-                Option.iter scan_block case.guard;
-                scan_block case.value)
-              cases)
-    | While { condition; body; failed; _ } ->
-        scan_block condition;
-        scan_block body;
-        List.iter scan_statement failed
-    | For { iteration; part; bindings; body; _ } ->
+    | Choose { target; _ } -> add_place target
+    | While { failed; _ } -> List.iter scan_statement failed
+    | For { iteration; part; _ } -> (
         add_local_with_fields part [];
-        (match iteration with Pull { cursor; _ } -> add_place cursor | Range _ -> ());
-        scan_block bindings;
-        scan_block body
-    | Provide { target; provided; body; _ } ->
+        match iteration with Pull { cursor; _ } -> add_place cursor | Range _ -> ())
+    | Provide { target; provided; _ } ->
         add_place target;
         List.iter
           (fun (p : Mir.provided) ->
@@ -715,27 +705,15 @@ let collect_modified_parts (ctx : context) (store : Store.t) (blocks : Mir.block
               match p.value with
               | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> add_place place
               | Immediate _ -> ())
-          provided;
-        scan_block body
-    | Fork { branches; _ } -> List.iter scan_block branches
-    | Resume { exits; _ } ->
-        List.iter (fun (exit : Mir.early_exit) -> scan_block exit.resumed) exits
-    | Assert_by_bit_vector { code; _ } -> scan_block code
+          provided
     | Jump (Cancel { winner; returned; _ }) ->
         add_local_with_fields winner [];
         Option.iter (fun (_, local) -> add_local_with_fields local []) returned
-    | Basic
-        ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _
-        | Evaluated_assert _ )
-    | Yield _ | Jump _ ->
-        ()
+    | Basic _ | Fork _ | Resume _ | Assert_by_bit_vector _ | Yield _ | Jump _ -> ());
+    List.iter scan_block (Mir.list_nested_blocks statement)
   in
   List.iter scan_block blocks;
   collapse_modified_parts (List.rev !parts)
-
-let collect_modified_keys (ctx : context) (store : Store.t) (blocks : Mir.block list) :
-    Locals.local list =
-  List.sort_uniq compare (List.map fst (collect_modified_parts ctx store blocks))
 
 let merge_exit_stores (exits : (Logic.term * Store.t) list) : Store.t option =
   match exits with

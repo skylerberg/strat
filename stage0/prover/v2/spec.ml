@@ -983,27 +983,19 @@ and build_canonical_lambda (ctx : context) ~(lambda_body : Mir.body)
         (param_local, sym, ty, Encoding.sort_of ty))
       lambda_body.parameters
   in
-  let locals =
+  let locals, types =
     List.fold_left
-      (fun map (local, _, term) -> Locals.add (Locals.Core_local local) term map)
-      Locals.empty captures
+      (fun (locals, types) (local, ty, term) ->
+        let key = Locals.Core_local local in
+        (Locals.add key term locals, Locals.add key ty types))
+      (Locals.empty, Locals.empty) captures
   in
-  let locals =
+  let locals, types =
     List.fold_left
-      (fun map (param_local, sym, _, _) ->
-        Locals.add (Locals.make_key lambda_body.locals param_local) (Logic.Symbol sym) map)
-      locals param_binders
-  in
-  let types =
-    List.fold_left
-      (fun map (local, ty, _) -> Locals.add (Locals.Core_local local) ty map)
-      Locals.empty captures
-  in
-  let types =
-    List.fold_left
-      (fun map (param_local, _, ty, _) ->
-        Locals.add (Locals.make_key lambda_body.locals param_local) ty map)
-      types param_binders
+      (fun (locals, types) (param_local, sym, ty, _) ->
+        let key = Locals.make_key lambda_body.locals param_local in
+        (Locals.add key (Logic.Symbol sym) locals, Locals.add key ty types))
+      (locals, types) param_binders
   in
   let binders =
     List.map
@@ -1025,31 +1017,24 @@ and build_canonical_lambda (ctx : context) ~(lambda_body : Mir.body)
       | Logic.Symbol (Logic.Symbol.Variable _ as sym)
         when (not (List.mem_assoc sym bound))
              && (not (List.mem sym param_syms))
-             && not (List.mem_assoc sym !lifted_vars) -> (
-          match lookup_sort sym with
-          | Some sort -> lifted_vars := (sym, sort) :: !lifted_vars
-          | None -> ())
+             && not (List.mem_assoc sym !lifted_vars) ->
+          Option.iter (fun sort -> lifted_vars := (sym, sort) :: !lifted_vars) (lookup_sort sym)
       | _ -> ())
     body_ev.term;
   let captured_vars = List.rev !lifted_vars in
-  let cap_renamed =
+  let all_vars = captured_vars @ List.map (fun (_, sym, _, sort) -> (sym, sort)) param_binders in
+  let renamed =
     List.mapi
       (fun idx (sym, sort) ->
         let canonical = Symbols.make_variable "lam.b" ~numbers:[ idx ] in
         ((sym, Logic.Symbol canonical), (canonical, sort)))
-      captured_vars
+      all_vars
   in
+  let canonical_subst = List.map fst renamed in
+  let canonical_all_vars = List.map snd renamed in
   let cap_count = List.length captured_vars in
-  let param_renamed =
-    List.mapi
-      (fun idx (_, sym, _, sort) ->
-        let canonical = Symbols.make_variable "lam.b" ~numbers:[ cap_count + idx ] in
-        ((sym, Logic.Symbol canonical), (canonical, sort)))
-      param_binders
-  in
-  let canonical_subst = List.map fst cap_renamed @ List.map fst param_renamed in
-  let canonical_cap_vars = List.map snd cap_renamed in
-  let canonical_param_vars = List.map snd param_renamed in
+  let canonical_cap_vars = List.take cap_count canonical_all_vars in
+  let canonical_param_vars = List.drop cap_count canonical_all_vars in
   let canonical_body = Logic.substitute canonical_subst body_ev.term in
   let closed_body_assumes, param_body_assumes =
     List.partition (fun fact -> not (Logic.mentions param_syms fact)) body_ev.assumptions
@@ -1065,8 +1050,7 @@ and build_canonical_lambda (ctx : context) ~(lambda_body : Mir.body)
             | Logic.Symbol (Logic.Symbol.Variable _ as sym) when not (List.mem_assoc sym bound) ->
                 if
                   not
-                    (List.exists (fun (v, _) -> v = sym) canonical_cap_vars
-                    || List.exists (fun (v, _) -> v = sym) canonical_param_vars
+                    (List.exists (fun (v, _) -> v = sym) canonical_all_vars
                     || Option.is_some (Symbols.find_constant_sort symbols sym))
                 then has_unbound := true
             | _ -> ())
@@ -1074,44 +1058,30 @@ and build_canonical_lambda (ctx : context) ~(lambda_body : Mir.body)
         if !has_unbound then None else Some rewritten)
       param_body_assumes
   in
-  let canonical_arg_terms = List.map (fun (sym, _) -> Logic.Symbol sym) canonical_param_vars in
-  let lam_term, def_axiom =
+  let cap_sorts = List.map snd captured_vars in
+  let lam_sym =
+    Logic.Symbol.Lambda { sorts = cap_sorts @ in_sorts @ [ out_sort ]; definition = canonical_body }
+  in
+  let result_sort = Encoding.sort_of result_type in
+  let lam_term, canonical_lam_term =
     match captured_vars with
     | [] ->
-        let lam_sym =
-          Logic.Symbol.Lambda { sorts = in_sorts @ [ out_sort ]; definition = canonical_body }
-        in
-        Symbols.declare symbols (Logic.Constant (lam_sym, Encoding.sort_of result_type));
-        let lam_term = Logic.Symbol lam_sym in
-        let applied =
-          Logic.Apply (Logic.Symbol.Apply (in_sorts @ [ out_sort ]), lam_term :: canonical_arg_terms)
-        in
-        ( lam_term,
-          Logic.forall ~trigger:[ applied ]
-            ( canonical_param_vars,
-              Logic.conjunction (Logic.equal applied canonical_body :: canonical_body_assumes) ) )
+        Symbols.declare symbols (Logic.Constant (lam_sym, result_sort));
+        (Logic.Symbol lam_sym, Logic.Symbol lam_sym)
     | captured ->
-        let cap_sorts = List.map snd captured in
-        let cap_terms = List.map (fun (sym, _) -> Logic.Symbol sym) captured in
-        let canonical_cap_terms = List.map (fun (sym, _) -> Logic.Symbol sym) canonical_cap_vars in
-        let lam_sym =
-          Logic.Symbol.Lambda
-            { sorts = cap_sorts @ in_sorts @ [ out_sort ]; definition = canonical_body }
-        in
-        Symbols.declare symbols (Logic.Function (lam_sym, cap_sorts, Encoding.sort_of result_type));
-        let lam_term = Logic.Apply (lam_sym, cap_terms) in
-        let applied_canon =
-          Logic.Apply
-            ( Logic.Symbol.Apply (in_sorts @ [ out_sort ]),
-              Logic.Apply (lam_sym, canonical_cap_terms) :: canonical_arg_terms )
-        in
-        ( lam_term,
-          Logic.forall ~trigger:[ applied_canon ]
-            ( canonical_cap_vars @ canonical_param_vars,
-              Logic.conjunction (Logic.equal applied_canon canonical_body :: canonical_body_assumes)
-            ) )
+        Symbols.declare symbols (Logic.Function (lam_sym, cap_sorts, result_sort));
+        ( Logic.Apply (lam_sym, List.map (fun (sym, _) -> Logic.Symbol sym) captured),
+          Logic.Apply (lam_sym, List.map (fun (sym, _) -> Logic.Symbol sym) canonical_cap_vars) )
   in
-  Theory.add_axiom ctx.theory def_axiom;
+  let applied_canon =
+    Logic.Apply
+      ( Logic.Symbol.Apply (in_sorts @ [ out_sort ]),
+        canonical_lam_term :: List.map (fun (sym, _) -> Logic.Symbol sym) canonical_param_vars )
+  in
+  Theory.add_axiom ctx.theory
+    (Logic.forall ~trigger:[ applied_canon ]
+       ( canonical_all_vars,
+         Logic.conjunction (Logic.equal applied_canon canonical_body :: canonical_body_assumes) ));
   (lam_term, closed_body_assumes)
 
 let eval_requirements = eval_requirements_inner

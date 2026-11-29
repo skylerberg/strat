@@ -11,17 +11,7 @@ let rec lower_statements (ctx : Lower_state.context) (store : Store.t)
       | None -> (vc, out)
       | Some (prefix, next_store) ->
           let rest_vc, rest_out = lower_statements ctx next_store rest in
-          ( vc @ rest_vc,
-            {
-              fallthrough =
-                Option.map
-                  (fun (rest_prefix, final_store) ->
-                    (Lower_state.prepend_path prefix rest_prefix, final_store))
-                  rest_out.fallthrough;
-              breaks = out.breaks @ Lower_state.prepend_exits prefix rest_out.breaks;
-              continues = out.continues @ Lower_state.prepend_exits prefix rest_out.continues;
-              cancels = out.cancels @ Lower_state.prepend_cancels prefix rest_out.cancels;
-            } ))
+          (vc @ rest_vc, Lower_state.sequence_outcome out prefix rest_out))
 
 and lower_block (ctx : Lower_state.context) (store : Store.t) (block : Mir.block) :
     Vc.block * Lower_state.block_outcome =
@@ -44,266 +34,143 @@ and lower_block (ctx : Lower_state.context) (store : Store.t) (block : Mir.block
 
 and merge_two_arms ~condition (then_vc, (then_out : Lower_state.block_outcome))
     (else_vc, (else_out : Lower_state.block_outcome)) : Vc.block * Lower_state.block_outcome =
+  let not_cond = Logic.not_ condition in
   let breaks =
     Lower_state.guard_exits condition then_out.breaks
-    @ Lower_state.guard_exits (Logic.not_ condition) else_out.breaks
+    @ Lower_state.guard_exits not_cond else_out.breaks
   in
   let continues =
     Lower_state.guard_exits condition then_out.continues
-    @ Lower_state.guard_exits (Logic.not_ condition) else_out.continues
+    @ Lower_state.guard_exits not_cond else_out.continues
   in
   let cancels =
     Lower_state.guard_cancels condition then_out.cancels
-    @ Lower_state.guard_cancels (Logic.not_ condition) else_out.cancels
+    @ Lower_state.guard_cancels not_cond else_out.cancels
   in
-  match (then_out.value, else_out.value) with
-  | None, None ->
-      ( Vc.branch
-          [
-            { guard = condition; body = then_vc }; { guard = Logic.not_ condition; body = else_vc };
-          ],
-        { value = None; breaks; continues; cancels } )
-  | Some (then_prefix, then_store, then_val), None ->
-      ( Vc.branch [ { guard = Logic.not_ condition; body = else_vc } ] @ Vc.guard condition @ then_vc,
-        {
-          value = Some (condition :: then_prefix, then_store, then_val);
-          breaks;
-          continues;
-          cancels;
-        } )
-  | None, Some (else_prefix, else_store, else_val) ->
-      ( Vc.branch [ { guard = condition; body = then_vc } ]
-        @ Vc.guard (Logic.not_ condition)
-        @ else_vc,
-        {
-          value = Some (Logic.not_ condition :: else_prefix, else_store, else_val);
-          breaks;
-          continues;
-          cancels;
-        } )
-  | Some (then_prefix, then_store, then_val), Some (else_prefix, else_store, else_val) ->
-      let merged_prefix =
-        match (then_prefix, else_prefix) with
-        | [], [] -> []
-        | _ ->
-            [
-              Logic.(
-                condition &&& conjunction then_prefix
-                ||| (not_ condition &&& conjunction else_prefix));
-            ]
-      in
-      ( Vc.branch
-          [
-            { guard = condition; body = then_vc }; { guard = Logic.not_ condition; body = else_vc };
-          ],
-        {
-          value =
-            Some
-              ( merged_prefix,
-                Store.merge ~condition then_store else_store,
-                Logic.ite condition then_val else_val );
-          breaks;
-          continues;
-          cancels;
-        } )
+  let vc, value =
+    match (then_out.value, else_out.value) with
+    | None, None ->
+        ( Vc.branch [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ],
+          None )
+    | Some (then_prefix, then_store, then_val), None ->
+        ( Vc.branch [ { guard = not_cond; body = else_vc } ] @ Vc.guard condition @ then_vc,
+          Some (condition :: then_prefix, then_store, then_val) )
+    | None, Some (else_prefix, else_store, else_val) ->
+        ( Vc.branch [ { guard = condition; body = then_vc } ] @ Vc.guard not_cond @ else_vc,
+          Some (not_cond :: else_prefix, else_store, else_val) )
+    | Some (then_prefix, then_store, then_val), Some (else_prefix, else_store, else_val) ->
+        let merged_prefix =
+          match (then_prefix, else_prefix) with
+          | [], [] -> []
+          | _ ->
+              [
+                Logic.(
+                  condition &&& conjunction then_prefix ||| (not_cond &&& conjunction else_prefix));
+              ]
+        in
+        ( Vc.branch [ { guard = condition; body = then_vc }; { guard = not_cond; body = else_vc } ],
+          Some
+            ( merged_prefix,
+              Store.merge ~condition then_store else_store,
+              Logic.ite condition then_val else_val ) )
+  in
+  (vc, { value; breaks; continues; cancels })
 
 and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.choice) :
     Vc.block * Lower_state.block_outcome =
+  let bind_block (first_vc, (first_out : Lower_state.block_outcome)) continue =
+    match first_out.value with
+    | None -> (first_vc, first_out)
+    | Some (prefix, next_store, term) ->
+        let next_vc, next_out = continue next_store term in
+        (first_vc @ next_vc, Lower_state.sequence_block_outcome first_out prefix next_out)
+  in
   match choice with
-  | Conditional { condition; then_; else_ } -> (
-      let cond_vc, cond_out = lower_block ctx store condition in
-      match cond_out.value with
-      | None -> (cond_vc, cond_out)
-      | Some (cond_prefix, after_cond, test) ->
-          let then_res = lower_block ctx after_cond then_ in
-          let else_res = lower_block ctx after_cond else_ in
-          let branch_vc, merged = merge_two_arms ~condition:test then_res else_res in
-          ( cond_vc @ branch_vc,
-            {
-              value =
-                Option.map
-                  (fun (prefix, s, v) -> (Lower_state.prepend_path cond_prefix prefix, s, v))
-                  merged.value;
-              breaks = cond_out.breaks @ Lower_state.prepend_exits cond_prefix merged.breaks;
-              continues =
-                cond_out.continues @ Lower_state.prepend_exits cond_prefix merged.continues;
-              cancels = cond_out.cancels @ Lower_state.prepend_cancels cond_prefix merged.cancels;
-            } ))
-  | Connective { connective; left; right } -> (
-      let left_vc, left_out = lower_block ctx store left in
-      match left_out.value with
-      | None -> (left_vc, left_out)
-      | Some (left_prefix, after_left, left_val) ->
+  | Conditional { condition; then_; else_ } ->
+      bind_block (lower_block ctx store condition) (fun after_cond test ->
+          merge_two_arms ~condition:test
+            (lower_block ctx after_cond then_)
+            (lower_block ctx after_cond else_))
+  | Connective { connective; left; right } ->
+      bind_block (lower_block ctx store left) (fun after_left left_val ->
           let reads_right =
             match connective with And | Implies -> left_val | Or -> Logic.not_ left_val
           in
           let right_vc, right_out = lower_block ctx after_left right in
-          let short_circuit_val = Logic.Boolean (connective <> And) in
+          let combine right_val =
+            match connective with
+            | And -> Logic.( &&& ) left_val right_val
+            | Or -> Logic.( ||| ) left_val right_val
+            | Implies -> Logic.( ==> ) left_val right_val
+          in
           let right_combined =
             {
               right_out with
-              value =
-                Option.map
-                  (fun (right_prefix, right_store, right_val) ->
-                    let combined =
-                      match connective with
-                      | And -> Logic.( &&& ) left_val right_val
-                      | Or -> Logic.( ||| ) left_val right_val
-                      | Implies -> Logic.( ==> ) left_val right_val
-                    in
-                    (right_prefix, right_store, combined))
-                  right_out.value;
+              value = Option.map (fun (p, s, v) -> (p, s, combine v)) right_out.value;
             }
           in
-          let branch_vc, merged =
-            merge_two_arms ~condition:reads_right (right_vc, right_combined)
-              ( [],
-                {
-                  value = Some ([], after_left, short_circuit_val);
-                  breaks = [];
-                  continues = [];
-                  cancels = [];
-                } )
-          in
-          ( left_vc @ branch_vc,
+          let short_circuit : Lower_state.block_outcome =
             {
-              value =
-                Option.map
-                  (fun (prefix, s, v) -> (Lower_state.prepend_path left_prefix prefix, s, v))
-                  merged.value;
-              breaks = left_out.breaks @ Lower_state.prepend_exits left_prefix merged.breaks;
-              continues =
-                left_out.continues @ Lower_state.prepend_exits left_prefix merged.continues;
-              cancels = left_out.cancels @ Lower_state.prepend_cancels left_prefix merged.cancels;
-            } ))
+              value = Some ([], after_left, Logic.Boolean (connective <> And));
+              breaks = [];
+              continues = [];
+              cancels = [];
+            }
+          in
+          merge_two_arms ~condition:reads_right (right_vc, right_combined) ([], short_circuit))
   | Cases cases ->
       let rec lower_cases current = function
         | [] -> Env.raise_bug "a `match` with no case"
-        | [ (case : Mir.case) ] -> (
-            let test_vc, test_out = lower_block ctx current case.tests in
-            match test_out.value with
-            | None -> (test_vc, test_out)
-            | Some (test_prefix, after_test, matched) -> (
+        | [ (case : Mir.case) ] ->
+            bind_block (lower_block ctx current case.tests) (fun after_test matched ->
                 match case.guard with
-                | Some guard -> (
-                    let guard_vc, guard_out = lower_block ctx after_test guard in
-                    let guard_prefix = test_prefix @ [ matched ] in
-                    match guard_out.value with
-                    | None ->
-                        ( test_vc @ Vc.guard matched @ guard_vc,
-                          {
-                            value = None;
-                            breaks =
-                              test_out.breaks
-                              @ Lower_state.prepend_exits guard_prefix guard_out.breaks;
-                            continues =
-                              test_out.continues
-                              @ Lower_state.prepend_exits guard_prefix guard_out.continues;
-                            cancels =
-                              test_out.cancels
-                              @ Lower_state.prepend_cancels guard_prefix guard_out.cancels;
-                          } )
-                    | Some (g_prefix, after_guard, holds) ->
-                        let val_vc, val_out = lower_block ctx after_guard case.value in
-                        let val_prefix = guard_prefix @ g_prefix @ [ holds ] in
-                        ( test_vc @ Vc.guard matched @ guard_vc @ Vc.guard holds @ val_vc,
-                          {
-                            value =
-                              Option.map
-                                (fun (vp, s, v) -> (Lower_state.prepend_path val_prefix vp, s, v))
-                                val_out.value;
-                            breaks =
-                              test_out.breaks
-                              @ Lower_state.prepend_exits guard_prefix guard_out.breaks
-                              @ Lower_state.prepend_exits val_prefix val_out.breaks;
-                            continues =
-                              test_out.continues
-                              @ Lower_state.prepend_exits guard_prefix guard_out.continues
-                              @ Lower_state.prepend_exits val_prefix val_out.continues;
-                            cancels =
-                              test_out.cancels
-                              @ Lower_state.prepend_cancels guard_prefix guard_out.cancels
-                              @ Lower_state.prepend_cancels val_prefix val_out.cancels;
-                          } ))
                 | None ->
                     let val_vc, val_out = lower_block ctx after_test case.value in
-                    let val_prefix = test_prefix @ [ matched ] in
-                    ( test_vc @ Vc.guard matched @ val_vc,
-                      {
-                        value =
-                          Option.map
-                            (fun (vp, s, v) -> (Lower_state.prepend_path val_prefix vp, s, v))
-                            val_out.value;
-                        breaks =
-                          test_out.breaks @ Lower_state.prepend_exits val_prefix val_out.breaks;
-                        continues =
-                          test_out.continues
-                          @ Lower_state.prepend_exits val_prefix val_out.continues;
-                        cancels =
-                          test_out.cancels @ Lower_state.prepend_cancels val_prefix val_out.cancels;
-                      } )))
-        | (case : Mir.case) :: later -> (
-            let test_vc, test_out = lower_block ctx current case.tests in
-            match test_out.value with
-            | None -> (test_vc, test_out)
-            | Some (test_prefix, after_test, matched) -> (
+                    ( Vc.guard matched @ val_vc,
+                      Lower_state.sequence_block_outcome
+                        { value = None; breaks = []; continues = []; cancels = [] }
+                        [ matched ] val_out )
+                | Some guard ->
+                    let guard_vc, guard_out = lower_block ctx after_test guard in
+                    let empty_out : Lower_state.block_outcome =
+                      { value = None; breaks = []; continues = []; cancels = [] }
+                    in
+                    let guarded_out =
+                      Lower_state.sequence_block_outcome empty_out [ matched ] guard_out
+                    in
+                    bind_block
+                      (Vc.guard matched @ guard_vc, guarded_out)
+                      (fun after_guard holds ->
+                        let val_vc, val_out = lower_block ctx after_guard case.value in
+                        ( Vc.guard holds @ val_vc,
+                          Lower_state.sequence_block_outcome empty_out [ holds ] val_out )))
+        | (case : Mir.case) :: later ->
+            bind_block (lower_block ctx current case.tests) (fun after_test matched ->
                 match case.guard with
                 | None ->
-                    let val_res = lower_block ctx after_test case.value in
-                    let rest_res = lower_cases after_test later in
-                    let branch_vc, merged = merge_two_arms ~condition:matched val_res rest_res in
-                    ( test_vc @ branch_vc,
-                      {
-                        value =
-                          Option.map
-                            (fun (vp, s, v) -> (Lower_state.prepend_path test_prefix vp, s, v))
-                            merged.value;
-                        breaks =
-                          test_out.breaks @ Lower_state.prepend_exits test_prefix merged.breaks;
-                        continues =
-                          test_out.continues
-                          @ Lower_state.prepend_exits test_prefix merged.continues;
-                        cancels =
-                          test_out.cancels @ Lower_state.prepend_cancels test_prefix merged.cancels;
-                      } )
+                    merge_two_arms ~condition:matched
+                      (lower_block ctx after_test case.value)
+                      (lower_cases after_test later)
                 | Some guard -> (
                     let guard_vc, guard_out = lower_block ctx after_test guard in
+                    let empty_out : Lower_state.block_outcome =
+                      { value = None; breaks = []; continues = []; cancels = [] }
+                    in
+                    let guarded =
+                      Lower_state.sequence_block_outcome empty_out [ matched ] guard_out
+                    in
                     match guard_out.value with
                     | None ->
                         let rest_vc, rest_out = lower_cases after_test later in
-                        let rest_prefix = test_prefix @ [ Logic.not_ matched ] in
-                        ( test_vc
-                          @ Vc.branch [ { guard = matched; body = guard_vc } ]
-                          @ Vc.guard (Logic.not_ matched)
-                          @ rest_vc,
-                          {
-                            value =
-                              Option.map
-                                (fun (vp, s, v) -> (Lower_state.prepend_path rest_prefix vp, s, v))
-                                rest_out.value;
-                            breaks =
-                              test_out.breaks
-                              @ Lower_state.prepend_exits (test_prefix @ [ matched ])
-                                  guard_out.breaks
-                              @ Lower_state.prepend_exits rest_prefix rest_out.breaks;
-                            continues =
-                              test_out.continues
-                              @ Lower_state.prepend_exits (test_prefix @ [ matched ])
-                                  guard_out.continues
-                              @ Lower_state.prepend_exits rest_prefix rest_out.continues;
-                            cancels =
-                              test_out.cancels
-                              @ Lower_state.prepend_cancels (test_prefix @ [ matched ])
-                                  guard_out.cancels
-                              @ Lower_state.prepend_cancels rest_prefix rest_out.cancels;
-                          } )
+                        let not_matched = Logic.not_ matched in
+                        ( Vc.branch [ { guard = matched; body = guard_vc } ]
+                          @ Vc.guard not_matched @ rest_vc,
+                          Lower_state.sequence_block_outcome guarded [ not_matched ] rest_out )
                     | Some (_, after_guard, holds) ->
                         let is_taken = Logic.( &&& ) matched holds in
-                        let val_vc, val_out = lower_block ctx after_guard case.value in
                         let not_taken_store =
                           Store.merge ~condition:matched after_guard after_test
                         in
-                        let rest_vc, rest_out = lower_cases not_taken_store later in
                         let guard_branch_vc =
                           Vc.branch
                             [
@@ -312,30 +179,12 @@ and lower_choice (ctx : Lower_state.context) (store : Store.t) (choice : Mir.cho
                             ]
                         in
                         let case_vc, merged =
-                          merge_two_arms ~condition:is_taken (val_vc, val_out) (rest_vc, rest_out)
+                          merge_two_arms ~condition:is_taken
+                            (lower_block ctx after_guard case.value)
+                            (lower_cases not_taken_store later)
                         in
-                        ( test_vc @ guard_branch_vc @ case_vc,
-                          {
-                            value =
-                              Option.map
-                                (fun (vp, s, v) -> (Lower_state.prepend_path test_prefix vp, s, v))
-                                merged.value;
-                            breaks =
-                              test_out.breaks
-                              @ Lower_state.prepend_exits (test_prefix @ [ matched ])
-                                  guard_out.breaks
-                              @ Lower_state.prepend_exits test_prefix merged.breaks;
-                            continues =
-                              test_out.continues
-                              @ Lower_state.prepend_exits (test_prefix @ [ matched ])
-                                  guard_out.continues
-                              @ Lower_state.prepend_exits test_prefix merged.continues;
-                            cancels =
-                              test_out.cancels
-                              @ Lower_state.prepend_cancels (test_prefix @ [ matched ])
-                                  guard_out.cancels
-                              @ Lower_state.prepend_cancels test_prefix merged.cancels;
-                          } ))))
+                        ( guard_branch_vc @ case_vc,
+                          Lower_state.sequence_block_outcome guarded [] merged )))
       in
       lower_cases store cases
 
@@ -708,19 +557,12 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
             ~lam_ty:result_type ~lam_term ~cb_opt:None ~lam_origin:statement.origin
         in
         (capture_vc @ lam_vc @ write_vc, Lower_state.continue_with store)
-  | Basic (Assign { target; value = Function_value { path; instantiation; is_argument } }) ->
+  | Basic (Assign { target; value = Function_value { path; instantiation; is_argument } as rvalue })
+    ->
       let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
-      let type_arguments =
-        List.map
-          (function
-            | Types.Type ty -> Types.Type (Encoding.substitute_type env ctx.substitution ty)
-            | other -> other)
-          instantiation.type_arguments
+      let rv_vc, store, fn_val =
+        Lower_state.lower_rvalue ctx store rvalue ~origin:statement.origin ~result_type
       in
-      let fn_val_sym = Logic.Symbol.Function_value { callee = path; type_arguments } in
-      let sort = Encoding.sort_of result_type in
-      Symbols.declare (Theory.symbols ctx.theory) (Logic.Constant (fn_val_sym, sort));
-      let fn_val = Logic.Symbol fn_val_sym in
       let write_vc, store = Lower_state.write_place ctx store target fn_val in
       let store =
         match target with
@@ -729,13 +571,13 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
               (Named_function { path; instantiation; type_ = result_type })
         | _ -> store
       in
-      if is_argument then (write_vc, Lower_state.continue_with store)
-      else
-        let fn_vc =
+      let fn_vc =
+        if is_argument then []
+        else
           Lambdas.verify_function_ref ctx ~path ~instantiation ~fn_ty:result_type ~fn_val
             ~cb_opt:None ~origin:statement.origin
-        in
-        (fn_vc @ write_vc, Lower_state.continue_with store)
+      in
+      (rv_vc @ fn_vc @ write_vc, Lower_state.continue_with store)
   | Basic (Assign { target; value }) ->
       let result_type = Encoding.compute_place_type env ctx.substitution ctx.infos target in
       let rv_vc, store, term =
@@ -910,26 +752,12 @@ and lower_statement (ctx : Lower_state.context) (store : Store.t) (statement : M
                 | Source { is_var = false; _ } | Lent _ -> None
               in
               match (moment, Locals.find_opt (Locals.make_key ctx.infos local) store.locals) with
-              | Some moment, Some term -> (
+              | Some moment, Some term ->
                   let ty = Encoding.substitute_type env ctx.substitution info.type_ in
-                  if
-                    (not (Theory.has_invariants ctx.theory ty))
-                    || Store.is_known_valid store ty term
-                  then []
-                  else
-                    let goal, assumes =
-                      Theory.make_validity_with_assumptions ctx.theory ~includes_ranges:false ty
-                        term
-                    in
-                    match goal with
-                    | Logic.Boolean true -> []
-                    | goal ->
-                        Vc.assume_all assumes
-                        @ Vc.assert_check
-                            (Vc.make_check
-                               (Env.locate env ctx.source info.origin)
-                               (Invariant_may_fail { type_ = ty; moment })
-                               goal))
+                  fst
+                    (Calls.assert_type_invariant ctx.theory store
+                       ~location:(Env.locate env ctx.source info.origin)
+                       ~moment ty term)
               | _ -> [])
           locals
       in
