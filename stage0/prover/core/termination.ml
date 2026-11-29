@@ -261,8 +261,7 @@ let collect_vc_checks block =
   in
   walk [] block
 
-let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store ~decreases
-    ~conditional_uses:_ =
+let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store ~decreases =
   let env = runner.env in
   let spec_ctx = Store.to_spec_context runner ~source ~substitution entry_store in
   let allows_run_forever = not env.terminates in
@@ -330,71 +329,68 @@ let create (runner : Spec.runner) ~source ~substitution ~parameters ~entry_store
 
 let allows_run_forever termination = termination.allows_run_forever
 
-let check_body termination (body : Mir.body) =
+let check_body termination (code : Mir.t) =
   let env = termination.runner.env in
   if not env.terminates then []
   else
     let checks = ref [] in
     let add_vc vc = if vc <> [] then checks := vc @ !checks in
-    let rec scan_statements statements = List.iter scan_statement statements
-    and scan_statement (statement : Mir.statement) =
-      let location = Env.locate env termination.source statement.origin in
-      let edges =
-        Mir.Call_edges.list_statement_edges env.lookups.interface termination.substitution statement
-      in
-      List.iter
-        (function
-          | Mir.Call_edges.Calls _ -> ()
-          | Mir.Call_edges.Passes { argument; code } ->
-              let recursive =
-                List.filter
-                  (fun target ->
-                    Env.is_in_recursion_group env target
-                    &&
-                    match argument with
-                    | Handler -> true
-                    | Dictionary | Function_value _ -> Option.is_some termination.entry_measures)
-                  code
-              in
-              (match argument with
-              | Dictionary | Function_value _ ->
-                  let call_origin = Mir.Call_edges.locate_call statement in
-                  List.iter
-                    (fun callee ->
-                      add_vc (check_size_change termination location ~origin:call_origin ~callee))
+    Mir.iter_code
+      (fun (statement : Mir.statement) ->
+        let location = Env.locate env termination.source statement.origin in
+        let edges =
+          Mir.Call_edges.list_statement_edges env.lookups.interface termination.substitution
+            statement
+        in
+        List.iter
+          (function
+            | Mir.Call_edges.Calls _ -> ()
+            | Mir.Call_edges.Passes { argument; code } ->
+                let recursive =
+                  List.filter
+                    (fun target ->
+                      Env.is_in_recursion_group env target
+                      &&
+                      match argument with
+                      | Handler -> true
+                      | Dictionary | Function_value _ -> Option.is_some termination.entry_measures)
                     code
-              | Handler -> ());
-              (match argument with
-              | Function_value path when List.exists (Path.equal path) recursive ->
-                  add_vc
-                    (Vc.assert_check
-                       (Vc.make_check location (Recursion_through_argument (Function_value path))
-                          (Logic.Boolean false)))
-              | Function_value _ | Dictionary | Handler -> ());
-              List.iter
-                (fun owner ->
-                  let reason : Catalog.Prover.higher_order_recursion =
-                    match argument with
-                    | Dictionary ->
-                        Dictionary_through_call { call = { at = location; callee = None }; owner }
-                    | Function_value path -> Dictionary_through_name { path; owner }
-                    | Handler -> Handler owner
-                  in
-                  add_vc
-                    (Vc.assert_check
-                       (Vc.make_check location (Recursion_through_argument reason)
-                          (Logic.Boolean false))))
-                (List.sort_uniq Path.compare
-                   (List.filter_map
-                      (fun (node : Path.t) ->
-                        match node with Path.Method { owner; _ } -> Some owner | _ -> None)
-                      recursive)))
-        edges;
-      List.iter
-        (fun (block : Mir.block) -> scan_statements block.statements)
-        (Mir.list_nested_blocks statement)
-    in
-    scan_statements body.code.statements;
+                in
+                (match argument with
+                | Dictionary | Function_value _ ->
+                    let call_origin = Mir.Call_edges.locate_call statement in
+                    List.iter
+                      (fun callee ->
+                        add_vc (check_size_change termination location ~origin:call_origin ~callee))
+                      code
+                | Handler -> ());
+                (match argument with
+                | Function_value path when List.exists (Path.equal path) recursive ->
+                    add_vc
+                      (Vc.assert_check
+                         (Vc.make_check location (Recursion_through_argument (Function_value path))
+                            (Logic.Boolean false)))
+                | Function_value _ | Dictionary | Handler -> ());
+                List.iter
+                  (fun owner ->
+                    let reason : Catalog.Prover.higher_order_recursion =
+                      match argument with
+                      | Dictionary ->
+                          Dictionary_through_call { call = { at = location; callee = None }; owner }
+                      | Function_value path -> Dictionary_through_name { path; owner }
+                      | Handler -> Handler owner
+                    in
+                    add_vc
+                      (Vc.assert_check
+                         (Vc.make_check location (Recursion_through_argument reason)
+                            (Logic.Boolean false))))
+                  (List.sort_uniq Path.compare
+                     (List.filter_map
+                        (fun (node : Path.t) ->
+                          match node with Path.Method { owner; _ } -> Some owner | _ -> None)
+                        recursive)))
+          edges)
+      code;
     let unreached_vc =
       if Option.is_some termination.entry_measures then []
       else

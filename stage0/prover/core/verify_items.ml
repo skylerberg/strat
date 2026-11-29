@@ -402,9 +402,12 @@ let prove_trait_law env ~trait_source ~implements ~for_type ~substitution ~expli
   in
   outcome_of_generated (Vc_gen.generate runner ~lambda_costs vc)
 
-let verify_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligation.outcome option =
+let verify_impl ?(substitution = Types.no_substitution) (lookups : Lookups.t) (source : Env.source)
+    ~path : Obligation.outcome option =
   Option.bind (Interface.Definition.find_impl_interface lookups.interface path) (fun interface ->
-      Option.bind (Env.find_source lookups interface.implements.trait) (fun (trait_source, _, _) ->
+      let for_type = Types.substitute_erased substitution interface.for_type
+      and implements = Types.substitute_trait_erased substitution interface.implements in
+      Option.bind (Env.find_source lookups implements.trait) (fun (trait_source, _, _) ->
           match (lookups.mir.read_contract_part trait_source.key).laws with
           | [] -> None
           | laws -> (
@@ -413,26 +416,23 @@ let verify_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
                   Some { Obligation.obligations = []; holes; evaluated_constants = [] }
               | [] ->
                   let explicit_proofs =
-                    Contracts.list_law_proofs lookups (Path.locate_package path)
-                      interface.implements interface.for_type
+                    Contracts.list_law_proofs lookups (Path.locate_package path) implements for_type
                   in
                   let env =
-                    make_item_env lookups
-                      ~proven_laws:(interface.implements, interface.for_type)
-                      source ~path
+                    make_item_env lookups ~proven_laws:(implements, for_type) source ~path
                   in
                   let cycle_vc = Vc.scope (Cycles.check_impl env source path) in
-                  let substitution =
-                    Contracts.make_trait_substitution lookups interface.implements
-                      interface.for_type
+                  let law_substitution =
+                    Types.substitute_substitution substitution
+                      (Contracts.make_trait_substitution lookups implements for_type)
                   in
                   Some
                     (merge_outcomes
                        (List.mapi
                           (fun index law ->
-                            prove_trait_law env ~trait_source ~implements:interface.implements
-                              ~for_type:interface.for_type ~substitution ~explicit_proofs ~cycle_vc
-                              law (index = 0))
+                            prove_trait_law env ~trait_source ~implements ~for_type
+                              ~substitution:law_substitution ~explicit_proofs ~cycle_vc law
+                              (index = 0))
                           laws)))))
 
 let verify_law_proof (lookups : Lookups.t) (source : Env.source) ~path : Obligation.outcome option =

@@ -451,13 +451,41 @@ let list_bound_law_requests (env : Env.t) ~induction_bound ~(trait : Types.trait
         && Types.equal (Types.erase_views proven_type) for_type
     | None -> false
   in
+  let is_provided_method_of_law (required : Types.trait_reference) =
+    match (env.current, for_type) with
+    | Path.Method { owner; _ }, Types.Parameter self
+      when Path.equal owner required.trait && Types.is_self_parameter self -> (
+        match read_trait_laws env required.trait with
+        | None -> false
+        | Some (_, laws) ->
+            let lookups : Mir.Call_edges.lookups =
+              { interface = env.lookups.interface; mir = env.lookups.mir }
+            in
+            List.exists
+              (fun (law : Mir.law) ->
+                List.exists
+                  (fun formula ->
+                    List.exists
+                      (fun (dep : Mir.Call_edges.dependency) -> Path.equal dep.path env.current)
+                      (Mir.Call_edges.list_formula_dependencies lookups Types.no_substitution
+                         formula))
+                  (law.requires @ [ law.states ]))
+              laws)
+    | _ -> false
+  in
   List.filter_map
     (fun (required : Types.trait_reference) ->
       let impls, assumptions =
         Mir.Call_edges.list_impls_of_bounds env.lookups.interface [ (for_type, required) ]
       in
-      if not (is_self_proven required || List.exists (Env.is_in_proof_cycle env) impls) then
-        Some (required, for_type, None, true)
+      let is_cyclic_or_self =
+        is_self_proven required
+        || is_provided_method_of_law required
+        || List.exists
+             (fun impl -> Path.equal impl env.node || Env.is_in_proof_cycle env impl)
+             impls
+      in
+      if not is_cyclic_or_self then Some (required, for_type, None, true)
       else
         match induction_bound with
         | Some bound

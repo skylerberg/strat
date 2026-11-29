@@ -56,7 +56,9 @@ let convert_from_integer ?(is_spec = false) env ~source ~origin ty term : Vc.eva
       (Out_of_range { at = Env.quote source origin; type_ = ty })
       in_range
   in
-  Vc.make_evaluated ~assumptions:(if is_spec then [] else [ in_range ]) ~checks term
+  Vc.make_evaluated
+    ~assumptions:(if (not is_spec) && checks = [] then [ in_range ] else [])
+    ~checks term
 
 let declare_opaque symbols ty operation arguments : Vc.evaluated =
   let integer =
@@ -139,7 +141,7 @@ let eval_shift env symbols ~source ~origin ~amount_origin (operation : Intrinsic
   let opaque = declare_opaque symbols ty operation [ left; right ] in
   let extra =
     match Encoding.find_bounds ty with
-    | Some (low, high) when Z.equal low Z.zero ->
+    | Some (_, high) ->
         let scale = Encoding.make_power_term (Logic.int 2) right in
         let valid_inputs = Logic.(less_equal (int 0) left &&& shift_in_range) in
         [
@@ -155,7 +157,7 @@ let eval_shift env symbols ~source ~origin ~amount_origin (operation : Intrinsic
                 ==> equal opaque.term (multiply left scale))
           | _ -> Logic.(valid_inputs ==> equal opaque.term (Logic.truncated_divide left scale)));
         ]
-    | _ -> []
+    | None -> []
   in
   Vc.make_evaluated ~assumptions:(opaque.assumptions @ extra) ~checks opaque.term
 
@@ -260,7 +262,9 @@ let eval_convert ~is_spec env symbols ~source ~origin source_ty target value ~fa
   | None, None, Some _, Some _, _ when Types.is_builtin Character target ->
       let in_range = Encoding.make_in_range target value in
       let checks = panic_check env location (Not_a_scalar_value { at }) in_range in
-      Vc.make_evaluated ~assumptions:(if is_spec then [] else [ in_range ]) ~checks value
+      Vc.make_evaluated
+        ~assumptions:(if (not is_spec) && checks = [] then [ in_range ] else [])
+        ~checks value
   | None, None, Some _, Some _, Some _ ->
       let opaque = declare_opaque symbols target Convert [ value ] in
       Vc.make_evaluated ~assumptions:opaque.assumptions
@@ -320,7 +324,9 @@ let eval_primitive ?(is_spec = false) env symbols ~source ~origin (operation : I
                 (Overflow { at = Env.quote source origin; type_ = ty })
                 in_range
             in
-            Vc.make_evaluated ~assumptions:(if is_spec then [] else [ in_range ]) ~checks negated
+            Vc.make_evaluated
+              ~assumptions:(if (not is_spec) && checks = [] then [ in_range ] else [])
+              ~checks negated
           else if ty <> Types.Integer then Env.raise_unsupported location (Negation_of ty)
           else pure negated
       | (Complement | Swap_bytes), ty :: _, [ value ] when has_fixed_width ty ->

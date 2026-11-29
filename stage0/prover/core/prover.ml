@@ -15,17 +15,22 @@ type proof =
   | Not_proven_here
 
 let list_integer_instances (lookups : Lookups.t) (path : Path.t) =
-  let generics =
+  let raw_generics =
     match Interface.Impls.read_signature lookups.interface path with
-    | Some signature ->
-        List.filter_map
-          (fun (generic : Types.generic) ->
-            match generic.kind with
-            | Type_generic bounds ->
-                Some (generic.generic, Types.find_bound_integer_implementors bounds)
-            | Value_generic -> None)
-          signature.generics
-    | None -> []
+    | Some signature -> signature.generics
+    | None -> (
+        match Interface.Definition.find_interface lookups.interface path with
+        | Some (Impl_interface iface) -> iface.impl_generics
+        | Some (Type_interface iface) -> iface.type_generics
+        | _ -> [])
+  in
+  let generics =
+    List.filter_map
+      (fun (generic : Types.generic) ->
+        match generic.kind with
+        | Type_generic bounds -> Some (generic.generic, Types.find_bound_integer_implementors bounds)
+        | Value_generic -> None)
+      raw_generics
   in
   let self =
     match path with
@@ -52,6 +57,26 @@ let list_integer_instances (lookups : Lookups.t) (path : Path.t) =
     (self @ generics)
   |> List.filter (fun (shown, _) -> shown <> [])
 
+let prove_for_instances lookups path prove_with =
+  match list_integer_instances lookups path with
+  | [] -> prove_with Types.no_substitution
+  | instances ->
+      let outcomes =
+        List.map
+          (fun (builtins, substitution) ->
+            let outcome : Obligation.outcome = prove_with substitution in
+            {
+              outcome with
+              obligations =
+                List.map
+                  (fun (obligation : Obligation.t) ->
+                    { obligation with instance = { obligation.instance with builtins } })
+                  outcome.obligations;
+            })
+          instances
+      in
+      Verify_items.merge_outcomes outcomes
+
 let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
   try
     let interface = lookups.interface.read_interface key
@@ -66,32 +91,31 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
         | Some outcome -> Obligations outcome
         | None -> Not_proven_here)
     | Impl_interface _ -> (
-        match Verify_items.verify_impl lookups source ~path:key.path with
-        | Some outcome -> Obligations outcome
-        | None -> Not_proven_here)
-    | Theorem_interface _ -> Obligations (Verify.verify_function lookups source ~path:key.path)
-    | Function_interface _ | Test_interface _ -> (
-        let prove_with substitution =
-          Verify.verify_function ~substitution lookups source ~path:key.path
-        in
-        match list_integer_instances lookups key.path with
-        | [] -> Obligations (prove_with Types.no_substitution)
-        | instances ->
-            let outcomes =
-              List.map
-                (fun (builtins, substitution) ->
-                  let outcome = prove_with substitution in
+        let outcomes =
+          List.filter_map
+            (fun (builtins, substitution) ->
+              Option.map
+                (fun (outcome : Obligation.outcome) ->
                   {
                     outcome with
-                    Obligation.obligations =
+                    obligations =
                       List.map
                         (fun (obligation : Obligation.t) ->
                           { obligation with instance = { obligation.instance with builtins } })
                         outcome.obligations;
                   })
-                instances
-            in
-            Obligations (Verify_items.merge_outcomes outcomes))
+                (Verify_items.verify_impl ~substitution lookups source ~path:key.path))
+            (match list_integer_instances lookups key.path with
+            | [] -> [ ([], Types.no_substitution) ]
+            | instances -> instances)
+        in
+        match outcomes with
+        | [] -> Not_proven_here
+        | _ -> Obligations (Verify_items.merge_outcomes outcomes))
+    | Function_interface _ | Test_interface _ | Theorem_interface _ ->
+        Obligations
+          (prove_for_instances lookups key.path (fun substitution ->
+               Verify.verify_function ~substitution lookups source ~path:key.path))
     | Constant_interface _ ->
         Obligations (Verify_items.verify_constant lookups source ~path:key.path)
     | Type_interface _ ->

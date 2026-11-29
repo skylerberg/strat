@@ -750,18 +750,27 @@ and walk_choice walk state (choice : Tree.choice) =
   let ends =
     match choice with
     | Cases cases ->
-        List.map
-          (fun (case : Tree.case) ->
-            let tested, _ = walk_block walk state case.tests in
-            let guarded =
-              match (tested, case.guard) with
-              | Some tested, Some guard -> fst (walk_block walk tested guard)
-              | _ -> tested
-            in
-            match guarded with
-            | Some guarded -> walk_block walk guarded case.value
-            | None -> (None, []))
-          cases
+        let _, ends =
+          List.fold_left
+            (fun (incoming, ends) (case : Tree.case) ->
+              match incoming with
+              | None -> (None, ends)
+              | Some current -> (
+                  let tested, _ = walk_block walk current case.tests in
+                  match (tested, case.guard) with
+                  | Some tested, Some guard ->
+                      let guarded, _ = walk_block walk tested guard in
+                      let arm_end =
+                        match guarded with
+                        | Some guarded -> walk_block walk guarded case.value
+                        | None -> (None, [])
+                      in
+                      (join (Some tested) guarded, arm_end :: ends)
+                  | Some tested, None -> (Some tested, walk_block walk tested case.value :: ends)
+                  | None, _ -> (None, ends)))
+            (Some state, []) cases
+        in
+        List.rev ends
     | Conditional { condition; then_; else_ } -> (
         match fst (walk_block walk state condition) with
         | Some tested -> [ walk_block walk tested then_; walk_block walk tested else_ ]
@@ -996,8 +1005,15 @@ let rec iter_called_statements visit (code : Tree.t) =
     code
 
 let states_decreases (lookups : Call_edges.lookups) path =
-  match Parts.read_contract lookups.mir path with
-  | Some { form; _ } -> form.decreases <> []
+  let has_own target =
+    match Parts.read_contract lookups.mir target with
+    | Some { form; _ } -> form.decreases <> []
+    | None -> false
+  in
+  has_own path
+  ||
+  match Interface.Impls.find_implemented_method lookups.interface path with
+  | Some { declaration; _ } -> has_own declaration
   | None -> false
 
 let list_sites (lookups : Call_edges.lookups) ~instance (code : Tree.t) =

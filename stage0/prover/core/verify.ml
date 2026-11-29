@@ -267,7 +267,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
           let entry_store = bind_parameters builder env symbols substitution contract.parameters in
           let term_entry_vc, termination, find_induction_premise, check_spec_call =
             Termination.create base_runner ~source ~substitution ~parameters:contract.parameters
-              ~entry_store ~decreases:active_decreases ~conditional_uses:contract.conditional_uses
+              ~entry_store ~decreases:active_decreases
           in
           let runner = Lower.make_runner ~find_induction_premise ~check_spec_call env symbols in
           let raw_promise_cases =
@@ -382,7 +382,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
               in
               List.iter (check_return body_builder) out.exits.returns;
               List.iter (check_yield body_builder) out.exits.yields);
-          Vc.emit_block builder (Termination.check_body termination mir.body);
+          Vc.emit_block builder (Termination.check_body termination mir);
           runner)
     in
     let generated = Vc_gen.generate ~substitution ~only_conditional runner ~lambda_costs full_vc in
@@ -394,51 +394,67 @@ let collect_conditional_runs (lookups : Lookups.t) ~(source : Env.source) ~path 
     Env.make lookups ~home:source.key ~current:path ~terminates:false ~measures:[]
       ~inherits_precondition:false
   in
-  let clause_conditions sub ensures decreases costs =
-    List.map (fun (formula : Mir.formula) -> (sub, formula.holds_when)) (ensures @ decreases)
+  let clauses_conditions sub ~requires ~ensures ~decreases ~costs ~callbacks =
+    List.map (fun (req : Mir.requirement) -> (sub, req.clause.holds_when)) requires
+    @ List.map (fun (formula : Mir.formula) -> (sub, formula.holds_when)) (ensures @ decreases)
     @ List.map (fun (cost : Mir.cost) -> (sub, cost.holds_when)) costs
+    @ List.concat_map
+        (fun (_, (cb : Mir.callback)) ->
+          List.map (fun (f : Mir.formula) -> (sub, f.holds_when)) (cb.requires @ cb.ensures))
+        callbacks
   in
-  let rec collect_loop_conditions acc (block : Mir.block) =
-    List.fold_left
-      (fun acc (stmt : Mir.statement) ->
-        let acc =
-          match stmt.kind with
-          | While { loop; _ } | For { loop; _ } ->
-              List.fold_left
-                (fun acc -> function
-                  | Mir.Cost cost -> (substitution, cost.holds_when) :: acc
-                  | Mir.Invariant formula -> (substitution, formula.holds_when) :: acc
-                  | Mir.Decreases formulas ->
-                      List.fold_left
-                        (fun acc (f : Mir.formula) -> (substitution, f.holds_when) :: acc)
-                        acc formulas)
-                acc loop.clauses
-          | _ -> acc
-        in
-        List.fold_left collect_loop_conditions acc (Mir.list_nested_blocks stmt))
-      acc block.statements
-  in
-  let cap_conditions =
-    Option.fold ~none:[]
-      ~some:(fun (sig_ : Types.signature) ->
+  let body_conditions = ref [] in
+  Mir.iter_code
+    (fun (stmt : Mir.statement) ->
+      match stmt.kind with
+      | Basic (Ghost_assert { condition; _ }) ->
+          body_conditions := (substitution, condition.holds_when) :: !body_conditions
+      | While { loop; _ } | For { loop; _ } ->
+          List.iter
+            (function
+              | Mir.Cost cost ->
+                  body_conditions := (substitution, cost.holds_when) :: !body_conditions
+              | Mir.Invariant formula ->
+                  body_conditions := (substitution, formula.holds_when) :: !body_conditions
+              | Mir.Decreases formulas ->
+                  List.iter
+                    (fun (f : Mir.formula) ->
+                      body_conditions := (substitution, f.holds_when) :: !body_conditions)
+                    formulas)
+            loop.clauses
+      | _ -> ())
+    mir;
+  let uses_conditions sub = function
+    | None -> []
+    | Some (sig_ : Types.signature) ->
         List.filter_map
-          (function
-            | Types.Capability_unless { unless; _ } -> Some (Types.no_substitution, unless)
-            | _ -> None)
-          (Types.list_capabilities sig_.uses))
-      signature
+          (function Types.Capability_unless { unless; _ } -> Some (sub, unless) | _ -> None)
+          (Types.list_capabilities sig_.uses)
+  in
+  let inherited_cap_conditions =
+    match Interface.Impls.find_implemented_method lookups.interface path with
+    | Some implemented ->
+        uses_conditions
+          (Types.substitute_substitution substitution implemented.implementation.substitution)
+          (Interface.Impls.read_signature lookups.interface implemented.declaration)
+    | None -> []
+  in
+  let extra_clause_sets =
+    Option.to_list (Contracts.find_inherited_clauses base_env path)
+    @ Contracts.list_added_clauses base_env path
   in
   let raw_conditions =
-    cap_conditions
-    @ List.map
-        (fun (req : Mir.requirement) -> (substitution, req.clause.holds_when))
-        contract.requires
-    @ clause_conditions substitution contract.ensures contract.decreases contract.costs
-    @ List.rev (collect_loop_conditions [] mir.body.code)
+    uses_conditions substitution signature
+    @ inherited_cap_conditions
+    @ clauses_conditions substitution ~requires:contract.requires ~ensures:contract.ensures
+        ~decreases:contract.decreases ~costs:contract.costs ~callbacks:contract.callbacks
+    @ List.rev !body_conditions
     @ List.concat_map
         (fun ((clauses : Contracts.clauses), sub) ->
-          clause_conditions sub clauses.ensures clauses.decreases clauses.costs)
-        (Contracts.list_added_clauses base_env path)
+          let composed = Types.substitute_substitution substitution sub in
+          clauses_conditions composed ~requires:clauses.requires ~ensures:clauses.ensures
+            ~decreases:clauses.decreases ~costs:clauses.costs ~callbacks:clauses.callbacks)
+        extra_clause_sets
   in
   List.fold_left
     (fun acc (sub, cond) ->
