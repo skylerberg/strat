@@ -19,6 +19,7 @@ val verify_function_ref :
   fn_ty:Types.ty ->
   fn_val:Logic.term ->
   cb_opt:(Contracts.clauses * Types.substitution * (int * Logic.term) list * Mir.callback) option ->
+  check_escaping:bool ->
   origin:Core.origin ->
   unit
 
@@ -33,12 +34,30 @@ val verify_callback_arguments :
   call_origin:Core.origin ->
   unit
 
+val check_escaping_callback :
+  Vc.builder ->
+  Places.context ->
+  Store.t ->
+  term:Logic.term ->
+  fn_ty:Types.ty ->
+  unit
+
+val check_impl_contract :
+  Vc.builder ->
+  Spec.runner ->
+  source:Env.source ->
+  substitution:Types.substitution ->
+  store:Store.t ->
+  parameter:string ->
+  function_type:Types.function_type ->
+  own:Mir.callback ->
+  trait:(Store.callback_context * Mir.callback) option ->
+  unit
+
 val lower_indirect_call :
   Vc.builder ->
   Places.context ->
   Store.t ->
-  callee:Callee.t ->
-  callee_place:Mir.place option ->
   callee_term:Logic.term ->
   fn_ty:Types.ty ->
   values:Store.passed_arg list ->

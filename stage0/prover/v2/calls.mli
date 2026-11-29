@@ -1,6 +1,5 @@
 val assert_type_invariant :
-  ?includes_ranges:bool ->
-  ?assume_valid:bool ->
+  ?deep:bool ->
   Vc.builder ->
   Spec.runner ->
   Store.t ->

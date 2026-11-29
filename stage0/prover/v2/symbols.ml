@@ -49,6 +49,11 @@ let fresh arena label sort =
   symbol
 
 let mark arena = arena.fresh_counter
+let decl_mark arena = List.length arena.declarations
+
+let is_fresh_between start_mark end_mark = function
+  | Logic.Symbol.Variable { numbers = [ id ]; _ } -> id > start_mark && id <= end_mark
+  | _ -> false
 
 let mentions_fresh_since mark term =
   Logic.exists_subterm
@@ -59,3 +64,7 @@ let mentions_fresh_since mark term =
 let find_argument_sorts arena symbol = Tables.Symbol_table.find_opt arena.declared symbol
 let find_constant_sort arena symbol = Tables.Symbol_table.find_opt arena.constant_sorts symbol
 let list_declarations arena = List.rev arena.declarations
+
+let list_declarations_since arena mark =
+  let count = List.length arena.declarations - mark in
+  if count <= 0 then [] else List.rev (List.take count arena.declarations)

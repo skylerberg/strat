@@ -10,7 +10,7 @@ type spec_state = {
 }
 
 type exit_handlers = {
-  on_return : Vc.builder -> Store.t -> Logic.term option -> Core.origin -> unit;
+  on_return : Vc.builder -> Logic.term list -> Store.t -> Logic.term option -> Core.origin -> unit;
   on_yield :
     Vc.builder -> Store.t -> Language.Mode.t -> Logic.term -> Mir.yielded -> Core.origin -> unit;
   on_continue : Vc.builder -> Logic.term list -> Store.t -> unit;
@@ -24,7 +24,6 @@ type context = {
   is_ghost : bool;
   spec : spec_state option;
   lambdas : Mir.body array;
-  callbacks : (Locals.local * string * Mir.callback) list;
   charges : Charges.tracker option;
   termination : Termination.t option;
   infos : Mir.local_info array;
@@ -50,9 +49,9 @@ type pending_write = {
 }
 
 let no_exits =
-  { on_return = (fun _ _ _ _ -> ()); on_yield = (fun _ _ _ _ _ _ -> ()); on_continue = (fun _ _ _ -> ()) }
+  { on_return = (fun _ _ _ _ _ -> ()); on_yield = (fun _ _ _ _ _ _ -> ()); on_continue = (fun _ _ _ -> ()) }
 
-let make_context ?lambda_costs ?(is_ghost = false) ?spec ?(lambdas = [||]) ?(callbacks = [])
+let make_context ?lambda_costs ?(is_ghost = false) ?spec ?(lambdas = [||])
     ?charges ?termination ?(exits = no_exits) runner ~source ~substitution ~infos =
   {
     runner;
@@ -62,7 +61,6 @@ let make_context ?lambda_costs ?(is_ghost = false) ?spec ?(lambdas = [||]) ?(cal
     is_ghost;
     spec;
     lambdas;
-    callbacks;
     charges;
     termination;
     infos;
@@ -290,6 +288,18 @@ let record_place_accesses vc (ctx : context) (store : Store.t) (place : Mir.plac
         fst (walk_resolved vc ctx store ~record_accesses:true ~guard ~emit_checks:false resolved))
       store (resolve_aliases ctx store place)
 
+let expand_validity vc (runner : Spec.runner) ~includes_ranges ~deep ty term =
+  let eval_formula ~source ~substitution ~self ~locals ~result ~binders formula =
+    let t, assumes, notes =
+      Spec.eval_formula runner ~in_axiom:false ~source ~substitution ~self ~locals ~result ~binders
+        formula
+    in
+    Vc.emit_notes vc notes;
+    (t, assumes)
+  in
+  Validity_theory.expand_validity runner.env ~eval_formula ~validating:[] ~includes_invariants:true
+    ~includes_ranges ~deep ~binders:[] ty term
+
 let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.place)
     (value : Logic.term) : Store.t * pending_write =
   let env = ctx.runner.env and symbols = ctx.runner.symbols in
@@ -327,6 +337,27 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
                 in
                 Vc.emit_assumes vc read_ev.assumptions;
                 let inv, commit, after, accesses = rebuild next_prefix read_ev.term rest in
+                let elem_inv_vc =
+                  if rest = [] then []
+                  else
+                    let elem_ty =
+                      Encoding.compute_place_type env ctx.substitution ctx.infos
+                        { root = place.root; projections = next_prefix }
+                    in
+                    if Store.is_known_valid store elem_ty after then []
+                    else
+                      let goal, assumes = expand_validity vc ctx.runner ~includes_ranges:false ~deep:true elem_ty after in
+                      match goal with
+                      | Logic.Boolean true -> []
+                      | _ ->
+                          Vc.assume_all assumes
+                          @ [
+                              Vc.Assert
+                                (Vc.make_check (Env.locate env ctx.source origin)
+                                   (Invariant_may_fail { type_ = elem_ty; moment = When_lend_ends })
+                                   goal);
+                            ]
+                in
                 let write_ev =
                   Sequences.write_element env symbols ~source:ctx.source ~origin base_type current
                     idx_term after
@@ -336,7 +367,7 @@ let write_resolved_staged vc (ctx : context) (store : Store.t) (place : Mir.plac
                 Vc.emit_block vc
                   (Potentials.assume_element_potential_change env symbols base_type ~before:current
                      ~after:write_ev.term ~replaced:read_ev.term ~written:after);
-                ( inv @ Vc.assume_all write_ev.invariant_assumptions @ Vc.assert_all write_ev.invariant_checks,
+                ( inv @ elem_inv_vc @ Vc.assume_all write_ev.invariant_assumptions @ Vc.assert_all write_ev.invariant_checks,
                   commit @ Vc.assume write_ev.valid_assumption,
                   write_ev.term,
                   (node, origin, Store.Single idx_term) :: accesses )
@@ -416,18 +447,6 @@ let write_yielded vc (runner : Spec.runner) ~source ~substitution ~infos (store 
           acc fields
   in
   write store final_val yielded
-
-let expand_validity vc (runner : Spec.runner) ~includes_ranges ~deep ty term =
-  let eval_formula ~source ~substitution ~self ~locals ~result ~binders formula =
-    let t, assumes, notes =
-      Spec.eval_formula runner ~in_axiom:false ~source ~substitution ~self ~locals ~result ~binders
-        formula
-    in
-    Vc.emit_notes vc notes;
-    (t, assumes)
-  in
-  Validity_theory.expand_validity runner.env ~eval_formula ~validating:[] ~includes_invariants:true
-    ~includes_ranges ~deep ~binders:[] ty term
 
 let rec extract_field_prefix = function
   | Mir.Field field :: rest -> field :: extract_field_prefix rest

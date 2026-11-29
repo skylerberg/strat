@@ -5,8 +5,11 @@ val make_variable : ?numbers:int list -> string -> Logic.symbol
 val fresh_name : t -> string -> Logic.symbol
 val fresh : t -> string -> Logic.sort -> Logic.symbol
 val mark : t -> int
+val decl_mark : t -> int
+val is_fresh_between : int -> int -> Logic.symbol -> bool
 val mentions_fresh_since : int -> Logic.term -> bool
 val declare : t -> Logic.declaration -> unit
 val find_argument_sorts : t -> Logic.symbol -> Logic.sort list option
 val find_constant_sort : t -> Logic.symbol -> Logic.sort option
 val list_declarations : t -> Logic.declaration list
+val list_declarations_since : t -> int -> Logic.declaration list

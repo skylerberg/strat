@@ -92,11 +92,11 @@ let verify_defaults vc (runner : Spec.runner) ~lambda_costs ~source ~substitutio
                     {
                       Places.no_exits with
                       on_return =
-                        (fun b ret_store ret_val ret_origin ->
+                        (fun b _ ret_store ret_val ret_origin ->
                           match (ret_val, expected_ty) with
                           | Some term, Some ty ->
                               ignore
-                                (Calls.assert_type_invariant b runner ret_store
+                                (Calls.assert_type_invariant ~deep:true b runner ret_store
                                    ~location:(Env.locate env source ret_origin)
                                    ~moment:Built_here ty term)
                           | _ -> ());
@@ -368,7 +368,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                         | Self -> Self_at_return
                         | _ -> Mut_parameter_at_return (Env.read_parameter_name p)
                       in
-                      ignore (Calls.assert_type_invariant inner runner store ~location ~moment ty term))
+                      ignore (Calls.assert_type_invariant ~deep:true inner runner store ~location ~moment ty term))
                     (Locals.find_opt (Locals.Core_local p.local) store.locals))
               contract.parameters
           in
@@ -416,13 +416,13 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
             | Some { output = Lends (mode, ty); _ } -> Some (mode, Encoding.substitute_type env substitution ty)
             | _ -> None
           in
-          let on_return inner ret_store ret_val ret_origin =
+          let on_return inner _ ret_store ret_val ret_origin =
             let location = Env.locate env source ret_origin in
             Vc.emit_scope inner (fun b ->
                 (match (ret_val, output) with
                 | Some term, Some out_ty ->
                     ignore
-                      (Calls.assert_type_invariant ~includes_ranges:true b runner ret_store ~location
+                      (Calls.assert_type_invariant ~deep:true b runner ret_store ~location
                          ~moment:Returned_value out_ty term)
                 | _ -> ());
                 check_mut_params b ~location ret_store;
@@ -435,7 +435,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
             Vc.emit_scope inner (fun b ->
                 Option.iter
                   (fun ty ->
-                    ignore (Calls.assert_type_invariant b runner y_store ~location ~moment:Part_lent ty value))
+                    ignore (Calls.assert_type_invariant ~deep:true b runner y_store ~location ~moment:Part_lent ty value))
                   lend_ty;
                 check_ensures b ~location ~moment:Where_lent ~result:(Some value)
                   ~predicate:(fun e -> mode <> Language.Mode.Mut || not (Spec.holds_at_lend_end e))
@@ -456,22 +456,60 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
                     ~final_result:final_term ~predicate:Spec.holds_at_lend_end final_store);
                 check_costs b ~location ~result:(Some value) y_store)
           in
-          let callbacks =
-            List.filter_map
-              (fun (index, cb) ->
-                Option.map
-                  (fun (p : Mir.parameter) -> (Locals.Core_local p.local, Env.read_parameter_name p, cb))
-                  (List.nth_opt contract.parameters index))
-              contract.callbacks
+          let bind_callback_param s index cb inherited =
+            match List.nth_opt contract.parameters index with
+            | Some (p : Mir.parameter) -> (
+                match Locals.find_opt (Locals.Core_local p.local) s.Store.locals with
+                | Some term ->
+                    Store.record_callable s term
+                      (Callback_parameter { name = Env.read_parameter_name p; contract = cb; inherited })
+                | None -> s)
+            | None -> s
           in
           let entry_store =
-            List.fold_left
-              (fun s (k, name, cb) -> Store.record_callable s k (Callback_parameter { name; contract = cb }))
-              entry_store callbacks
+            List.fold_left (fun s (index, cb) -> bind_callback_param s index cb None) entry_store own.callbacks
+          in
+          let entry_store =
+            match inherited with
+            | Some (trait_clauses, trait_sub) when env.inherits_precondition ->
+                let trait_spec =
+                  make_clause_context runner trait_clauses ~substitution:trait_sub
+                    ~entry_parameters:contract.parameters ~entry_store ~exit_store:entry_store ~result:None ()
+                in
+                let inherited_ctx : Store.callback_context =
+                  {
+                    cb_source = trait_clauses.callee;
+                    cb_substitution = trait_sub;
+                    cb_locals = trait_spec.locals;
+                    cb_types = trait_spec.types;
+                  }
+                in
+                List.iter
+                  (fun (pos, own_cb) ->
+                    match List.nth_opt contract.parameters pos with
+                    | Some (p : Mir.parameter) -> (
+                        match Encoding.substitute_type env substitution p.type_ with
+                        | Types.Function function_type ->
+                            let trait =
+                              Option.map
+                                (fun cb -> (inherited_ctx, cb))
+                                (List.assoc_opt pos trait_clauses.callbacks)
+                            in
+                            Lambdas.check_impl_contract vc runner ~source ~substitution ~store:entry_store
+                              ~parameter:(Env.read_parameter_name p) ~function_type ~own:own_cb ~trait
+                        | _ -> ())
+                    | None -> ())
+                  own.callbacks;
+                List.fold_left
+                  (fun s (index, trait_cb) ->
+                    if Option.is_some (List.assoc_opt index own.callbacks) then s
+                    else bind_callback_param s index trait_cb (Some inherited_ctx))
+                  entry_store trait_clauses.callbacks
+            | _ -> entry_store
           in
           Vc.emit_scope vc (fun body_vc ->
               Lower.lower_body body_vc runner ~lambda_costs ~source ~substitution
-                ~is_ghost:is_specification_only ~lambdas:mir.lambdas ~callbacks ~charges:cost_tracker
+                ~is_ghost:is_specification_only ~lambdas:mir.lambdas ~charges:cost_tracker
                 ~termination:(Some termination) ~exits:{ Places.no_exits with on_return; on_yield }
                 entry_store mir.body);
           Vc.emit_block vc (Termination.check_body termination mir.body);
@@ -606,11 +644,11 @@ let verify_constant (lookups : Lookups.t) (source : Env.source) ~path : Obligati
                   {
                     Places.no_exits with
                     on_return =
-                      (fun inner ret_store ret_val ret_origin ->
+                      (fun inner _ ret_store ret_val ret_origin ->
                         Option.iter
                           (fun term ->
                             ignore
-                              (Calls.assert_type_invariant inner runner ret_store
+                              (Calls.assert_type_invariant ~deep:true inner runner ret_store
                                  ~location:(Env.locate env source ret_origin)
                                  ~moment:Returned_value ty term))
                           ret_val);
@@ -775,7 +813,7 @@ let verify_impl (lookups : Lookups.t) (source : Env.source) ~path : Obligation.o
                                             ~exits:
                                               {
                                                 Places.no_exits with
-                                                on_return = (fun _ _ _ _ -> returned_any := true);
+                                                on_return = (fun _ _ _ _ _ -> returned_any := true);
                                               }
                                             (Store.snapshot_old proof_store) mir.body)
                                     in

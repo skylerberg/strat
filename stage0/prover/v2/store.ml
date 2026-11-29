@@ -1,5 +1,12 @@
 type access_region = Single of Logic.term | Slice of { start : Logic.term; stop : Logic.term }
 
+type callback_context = {
+  cb_source : Env.source;
+  cb_substitution : Types.substitution;
+  cb_locals : Logic.term Locals.t;
+  cb_types : Types.ty Locals.t;
+}
+
 type callable_knowledge =
   | Lambda_body of {
       body : int;
@@ -7,7 +14,11 @@ type callable_knowledge =
       type_ : Types.ty;
     }
   | Named_function of { path : Path.t; instantiation : Types.instantiation; type_ : Types.ty }
-  | Callback_parameter of { name : string; contract : Mir.callback }
+  | Callback_parameter of {
+      name : string;
+      contract : Mir.callback;
+      inherited : callback_context option;
+    }
   | Unknown_callable
 
 type passed_arg = {
@@ -70,7 +81,7 @@ and t = {
   visited : Logic.term option;
   active_lends : active_lend list;
   element_accesses : element_access list;
-  callables : callable_knowledge Locals.t;
+  callables : (Logic.term * callable_knowledge) list;
   costs : cost_state;
   provided_blocks : Mir.provided list list;
 }
@@ -86,7 +97,7 @@ let empty =
     visited = None;
     active_lends = [];
     element_accesses = [];
-    callables = Locals.empty;
+    callables = [];
     costs = { spent = []; conditional_counters = [] };
     provided_blocks = [];
   }
@@ -166,10 +177,10 @@ let pop_all_lends store = (store.active_lends, { store with active_lends = [] })
 let record_element_access store access =
   { store with element_accesses = access :: store.element_accesses }
 
-let record_callable store key knowledge =
-  { store with callables = Locals.add key knowledge store.callables }
+let record_callable store term knowledge =
+  { store with callables = (term, knowledge) :: List.remove_assoc term store.callables }
 
-let find_callable store key = Locals.find_opt key store.callables
+let find_callable store term = List.assoc_opt term store.callables
 let snapshot_old store = { store with old_locals = store.locals }
 
 let mark_changed store local =
@@ -192,7 +203,6 @@ let remove_locals store keys =
         acc with
         locals = Locals.remove key acc.locals;
         aliases = Locals.remove key acc.aliases;
-        callables = Locals.remove key acc.callables;
       })
     store keys
 
@@ -232,8 +242,8 @@ let merge ~condition left right =
   in
   let valid_terms = List.filter (fun entry -> List.mem entry right.valid_terms) left.valid_terms in
   let callables =
-    Locals.merge
-      (fun _ a b -> match (a, b) with Some x, Some y when x = y -> Some x | _ -> None)
+    List.fold_left
+      (fun acc (term, knowledge) -> if List.mem_assoc term acc then acc else (term, knowledge) :: acc)
       left.callables right.callables
   in
   let spent =

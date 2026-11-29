@@ -49,9 +49,11 @@ let rec register_note cache (note : Vc.note) =
   | Undecided condition -> cache.undecided <- add_unique cache.undecided condition
   | Withheld (symbol, path) -> Tables.Symbol_table.replace cache.withheld symbol path
   | Register_contract { definition; contract; function_symbol; can_call_symbol } ->
+      let entry = { definition; contract; function_symbol; can_call_symbol } in
       if not (Tables.Symbol_table.mem cache.contracts can_call_symbol) then
-        Tables.Symbol_table.add cache.contracts can_call_symbol
-          { definition; contract; function_symbol; can_call_symbol }
+        Tables.Symbol_table.add cache.contracts can_call_symbol entry;
+      if not (Tables.Symbol_table.mem cache.contracts function_symbol) then
+        Tables.Symbol_table.add cache.contracts function_symbol entry
   | Register_laws { trait; for_type } -> add_law_bound cache ~trait ~for_type
   | Register_constant { symbol; path; substitution; try_inline } ->
       (match symbol with
@@ -237,7 +239,7 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list =
                   ~eval_initializer:(Lower.eval_initializer cache.runner)
                   ~path ~substitution ~try_inline symbol
             | None -> [])
-        | Can_call _ -> (
+        | Can_call _ | Function _ -> (
             match Tables.Symbol_table.find_opt cache.contracts symbol with
             | Some { definition; contract; function_symbol; can_call_symbol } ->
                 let find_induction_premise =

@@ -10,7 +10,7 @@ type spec_state = {
 }
 
 type exit_handlers = {
-  on_return : Vc.builder -> Store.t -> Logic.term option -> Core.origin -> unit;
+  on_return : Vc.builder -> Logic.term list -> Store.t -> Logic.term option -> Core.origin -> unit;
   on_yield :
     Vc.builder -> Store.t -> Language.Mode.t -> Logic.term -> Mir.yielded -> Core.origin -> unit;
   on_continue : Vc.builder -> Logic.term list -> Store.t -> unit;
@@ -24,7 +24,6 @@ type context = {
   is_ghost : bool;
   spec : spec_state option;
   lambdas : Mir.body array;
-  callbacks : (Locals.local * string * Mir.callback) list;
   charges : Charges.tracker option;
   termination : Termination.t option;
   infos : Mir.local_info array;
@@ -52,7 +51,6 @@ val make_context :
   ?is_ghost:bool ->
   ?spec:spec_state ->
   ?lambdas:Mir.body array ->
-  ?callbacks:(Locals.local * string * Mir.callback) list ->
   ?charges:Charges.tracker ->
   ?termination:Termination.t ->
   ?exits:exit_handlers ->

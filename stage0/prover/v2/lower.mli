@@ -14,7 +14,6 @@ val lower_body :
   substitution:Types.substitution ->
   is_ghost:bool ->
   ?lambdas:Mir.body array ->
-  ?callbacks:(Locals.local * string * Mir.callback) list ->
   ?charges:Charges.tracker ->
   ?exits:Places.exit_handlers ->
   termination:Termination.t option ->

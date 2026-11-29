@@ -1,5 +1,12 @@
 type access_region = Single of Logic.term | Slice of { start : Logic.term; stop : Logic.term }
 
+type callback_context = {
+  cb_source : Env.source;
+  cb_substitution : Types.substitution;
+  cb_locals : Logic.term Locals.t;
+  cb_types : Types.ty Locals.t;
+}
+
 type callable_knowledge =
   | Lambda_body of {
       body : int;
@@ -7,7 +14,11 @@ type callable_knowledge =
       type_ : Types.ty;
     }
   | Named_function of { path : Path.t; instantiation : Types.instantiation; type_ : Types.ty }
-  | Callback_parameter of { name : string; contract : Mir.callback }
+  | Callback_parameter of {
+      name : string;
+      contract : Mir.callback;
+      inherited : callback_context option;
+    }
   | Unknown_callable
 
 type passed_arg = {
@@ -70,7 +81,7 @@ and t = {
   visited : Logic.term option;
   active_lends : active_lend list;
   element_accesses : element_access list;
-  callables : callable_knowledge Locals.t;
+  callables : (Logic.term * callable_knowledge) list;
   costs : cost_state;
   provided_blocks : Mir.provided list list;
 }
@@ -90,8 +101,8 @@ val pop_lends_for_loans : t -> int list -> active_lend list * t
 val pop_lends_for_locals : t -> Locals.local list -> active_lend list * t
 val pop_all_lends : t -> active_lend list * t
 val record_element_access : t -> element_access -> t
-val record_callable : t -> Locals.local -> callable_knowledge -> t
-val find_callable : t -> Locals.local -> callable_knowledge option
+val record_callable : t -> Logic.term -> callable_knowledge -> t
+val find_callable : t -> Logic.term -> callable_knowledge option
 val snapshot_old : t -> t
 val mark_changed : t -> Mir.local -> t
 val is_changed : t -> Mir.local -> bool

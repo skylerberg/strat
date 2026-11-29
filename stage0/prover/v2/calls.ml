@@ -4,8 +4,8 @@ let entries_of (values : Store.passed_arg list) =
 let exits_of entries written =
   List.map (fun (pos, entry) -> (pos, Option.value (List.assoc_opt pos written) ~default:entry)) entries
 
-let assert_type_invariant ?(includes_ranges = false) ?(assume_valid = false) vc
-    (runner : Spec.runner) (store : Store.t) ~location ~moment ty term =
+let assert_type_invariant ?(deep = false) vc (runner : Spec.runner) (store : Store.t) ~location
+    ~moment ty term =
   if Store.is_known_valid store ty term then store
   else
     let eval_formula ~source ~substitution ~self ~locals ~result ~binders formula =
@@ -18,21 +18,23 @@ let assert_type_invariant ?(includes_ranges = false) ?(assume_valid = false) vc
     in
     let goal, assumes =
       Validity_theory.expand_validity runner.env ~eval_formula ~validating:[]
-        ~includes_invariants:true ~includes_ranges ~deep:false ~binders:[] ty term
+        ~includes_invariants:true ~includes_ranges:false ~deep ~binders:[] ty term
     in
-    match goal with
-    | Logic.Boolean true -> Store.note_valid store ty term
+    (match goal with
+    | Logic.Boolean true -> ()
     | goal ->
         Vc.emit_assumes vc assumes;
-        Vc.emit_assert vc (Vc.make_check location (Invariant_may_fail { type_ = ty; moment }) goal);
-        if assume_valid then Vc.emit_assume vc goal;
-        Store.note_valid store ty term
+        Vc.emit_assert vc (Vc.make_check location (Invariant_may_fail { type_ = ty; moment }) goal));
+    if deep then (
+      Vc.emit_assume vc (Validity_theory.make_valid_term runner.env ty term);
+      Store.note_valid store ty term)
+    else store
 
 let check_argument_invariants vc (runner : Spec.runner) store ~location
     (values : Store.passed_arg list) =
   List.fold_left
     (fun store (arg : Store.passed_arg) ->
-      assert_type_invariant ~includes_ranges:true ~assume_valid:true vc runner store ~location
+      assert_type_invariant ~deep:true vc runner store ~location
         ~moment:(When_passed { at = location; callee = None })
         arg.type_ arg.term)
     store values
@@ -345,7 +347,8 @@ let apply_contract vc (ctx : Places.context) ~is_recursive (store : Store.t) ~or
               applied
           | None -> Logic.Symbol (Symbols.fresh symbols "result" (Encoding.sort_of result_type))
         in
-        Vc.emit_assume vc (Encoding.make_in_range result_type result_term);
+        if not is_unspecified_ghost then
+          Vc.emit_assume vc (Encoding.make_in_range result_type result_term);
         let after_store =
           if is_unspecified_ghost || is_spec then after_store
           else (
@@ -374,7 +377,7 @@ let apply vc (ctx : Places.context) ?(is_recursive = false) ?(arg_origins = []) 
     match callee.target with
     | Intrinsic _ -> store
     | Definition _ | Function_value ->
-        if is_spec then store else check_argument_invariants vc runner store ~location values
+        if is_spec || ctx.is_ghost then store else check_argument_invariants vc runner store ~location values
   in
   let apply_definition (definition : Callee.definition) =
     register_trait_laws vc definition;
@@ -500,8 +503,8 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
       match lend.target with
       | Storage_element { storage_place; storage_type; index; origin; location; _ } ->
           ignore
-            (assert_type_invariant ~includes_ranges:true vc runner store ~location
-               ~moment:When_lend_ends lend.part_type final_val);
+            (assert_type_invariant ~deep:true vc runner store ~location ~moment:When_lend_ends
+               lend.part_type final_val);
           let current = Places.read_place vc ctx store storage_place in
           let read_before =
             Sequences.read_element env ~source:ctx.source ~origin ~is_ghost:true storage_type
@@ -521,8 +524,8 @@ let finish_one_lend vc (ctx : Places.context) (store : Store.t) (lend : Store.ac
           { origin; location; callee; definition; contract; passed_args; lent_term; part_type; declared_part_type; is_recursive }
         ->
           ignore
-            (assert_type_invariant ~includes_ranges:true vc runner store ~location
-               ~moment:When_lend_ends part_type final_val);
+            (assert_type_invariant ~deep:true vc runner store ~location ~moment:When_lend_ends
+               part_type final_val);
           let entries = entries_of passed_args in
           let lender = List.filter (fun (a : Store.passed_arg) -> a.position = 0) passed_args in
           let store, pending_end, lender_written =

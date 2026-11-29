@@ -72,14 +72,32 @@ let rec compute_validity_body (env : Env.t) ~eval_formula ~validating ~includes_
   let field_parts, field_assumes =
     if not deep then ([], [])
     else
+      let check_field field_type selected =
+        if not includes_ranges then
+          if (not (Contracts.has_deep_validity env field_type)) || Encoding.find_bounds field_type <> None then
+            (Logic.Boolean true, [])
+          else
+            match selected with
+            | Logic.Apply (Logic.Symbol.Constructor _, _) ->
+                expand_validity env ~eval_formula ~validating ~includes_invariants:true
+                  ~includes_ranges:false ~deep:true ~binders field_type selected
+            | _ ->
+                let valid =
+                  if Option.is_some (Encoding.find_constructors env field_type) then
+                    Logic.Apply (Logic.Symbol.Valid field_type, [ selected ])
+                  else Logic.Boolean true
+                in
+                (valid, [])
+        else
+          expand_validity env ~eval_formula ~validating ~includes_invariants:true
+            ~includes_ranges:true ~deep:true ~binders field_type selected
+      in
       match Encoding.find_constructors env ty with
       | Some [ (variant, fields) ] ->
           let parts =
             List.map
               (fun (field, field_type) ->
-                let selected = Encoding.select_field env ty variant field term in
-                expand_validity env ~eval_formula ~validating ~includes_invariants:true
-                  ~includes_ranges:true ~deep:true ~binders field_type selected)
+                check_field field_type (Encoding.select_field env ty variant field term))
               fields
           in
           (List.map fst parts, List.concat_map snd parts)
@@ -90,9 +108,7 @@ let rec compute_validity_body (env : Env.t) ~eval_formula ~validating ~includes_
                 let parts =
                   List.map
                     (fun (field, field_type) ->
-                      let selected = Encoding.select_field env ty variant field term in
-                      expand_validity env ~eval_formula ~validating ~includes_invariants:true
-                        ~includes_ranges:true ~deep:true ~binders field_type selected)
+                      check_field field_type (Encoding.select_field env ty variant field term))
                     fields
                 in
                 let fields_valid = Logic.conjunction (List.map fst parts) in
@@ -104,7 +120,7 @@ let rec compute_validity_body (env : Env.t) ~eval_formula ~validating ~includes_
           ([ Logic.conjunction (List.map fst arms) ], List.concat_map snd arms)
       | None -> (
           match ty with
-          | Types.Named _ when Types.find_builtin ty = None -> (
+          | Types.Named _ when includes_ranges && Types.find_builtin ty = None -> (
               match Encoding.find_type_interface env ty with
               | Some (interface, _) when interface.opaque && includes_invariants ->
                   ([ Logic.Apply (Logic.Symbol.Hidden_invariants ty, [ term ]) ], [])
@@ -119,21 +135,36 @@ and expand_validity (env : Env.t) ~eval_formula ~validating ~includes_invariants
   let is_constructor =
     match term with Logic.Apply (Logic.Symbol.Constructor _, _) -> true | _ -> false
   in
-  if not (Contracts.has_deep_validity env ty) then (Logic.Boolean true, [])
-  else if Encoding.find_bounds ty <> None then
-    ((if includes_ranges then Encoding.make_in_range ty term else Logic.Boolean true), [])
-  else if List.exists (Types.equal ty) validating then
-    (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), [])
-  else if is_constructor then
-    compute_validity_body env ~eval_formula ~validating ~includes_invariants ~includes_ranges ~deep
-      ~binders ty term
-  else if
-    includes_invariants && includes_ranges && deep
-    && Option.is_some (Encoding.find_constructors env ty)
-  then (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), [])
-  else
-    compute_validity_body env ~eval_formula ~validating:(ty :: validating) ~includes_invariants
-      ~includes_ranges ~deep ~binders ty term
+  match term with
+  | Logic.Operation (Ite, [ cond; left; right ]) when not includes_ranges ->
+      let left_goal, left_assumes =
+        expand_validity env ~eval_formula ~validating ~includes_invariants ~includes_ranges ~deep
+          ~binders ty left
+      and right_goal, right_assumes =
+        expand_validity env ~eval_formula ~validating ~includes_invariants ~includes_ranges ~deep
+          ~binders ty right
+      in
+      ( Logic.ite cond left_goal right_goal,
+        List.map (Logic.( ==> ) cond) left_assumes
+        @ List.map (Logic.( ==> ) (Logic.not_ cond)) right_assumes )
+  | _ ->
+      if not (Contracts.has_deep_validity env ty) then (Logic.Boolean true, [])
+      else if Encoding.find_bounds ty <> None then
+        ((if includes_ranges then Encoding.make_in_range ty term else Logic.Boolean true), [])
+      else if (not includes_ranges) && Option.is_none (Encoding.find_constructors env ty) then
+        (Logic.Boolean true, [])
+      else if List.exists (Types.equal ty) validating then
+        (if includes_ranges then (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), []) else (Logic.Boolean true, []))
+      else if is_constructor then
+        compute_validity_body env ~eval_formula ~validating ~includes_invariants ~includes_ranges
+          ~deep ~binders ty term
+      else if
+        includes_invariants && includes_ranges && deep
+        && Option.is_some (Encoding.find_constructors env ty)
+      then (Logic.Apply (Logic.Symbol.Valid ty, [ term ]), [])
+      else
+        compute_validity_body env ~eval_formula ~validating:(ty :: validating) ~includes_invariants
+          ~includes_ranges ~deep ~binders ty term
 
 let make_valid_term (env : Env.t) (ty : Types.ty) term =
   let ty = Types.erase_views ty in
