@@ -294,7 +294,12 @@ and check_loop_iterable state env (written : Syntax.statement) ~mode (iterable :
           let cause : State.cause = Loop at and cursor = make_trait Cursor in
           let by_mode =
             match mode with
-            | Language.Mode.Read | Mut -> find_elements_loop state ~cause ~at type_ mode
+            | Language.Mode.Read when not (Places.is_borrowed state.resolved state.tables iterable)
+              -> (
+                match find_consuming_loop state ~cause ~at type_ with
+                | Some _ as consuming -> consuming
+                | None -> find_elements_loop state ~cause ~at type_ mode)
+            | Read | Mut -> find_elements_loop state ~cause ~at type_ mode
             | Own -> find_consuming_loop state ~cause ~at type_
           in
           match by_mode with
