@@ -15,6 +15,15 @@ type stated =
 
 module Symbol_table : Hashtbl.S with type key = Logic.symbol
 module Term_table : Hashtbl.S with type key = Logic.term
+
+module Type_key : sig
+  type t = Types.ty
+
+  val equal : t -> t -> bool
+  val hash : t -> int
+  val compare : t -> t -> int
+end
+
 module Type_table : Hashtbl.S with type key = Types.ty
 module Path_table : Hashtbl.S with type key = Path.t
 module Stated_table : Hashtbl.S with type key = stated

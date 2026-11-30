@@ -21,10 +21,11 @@ module Term_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Logic.term
 end))
 
-module Type_table = Hashtbl.Make (Structural_key.Make (struct
+module Type_key = Structural_key.Make (struct
   type t = Types.ty
-end))
+end)
 
+module Type_table = Hashtbl.Make (Type_key)
 module Path_table = Hashtbl.Make (Path)
 
 module Stated_table = Hashtbl.Make (Structural_key.Make (struct

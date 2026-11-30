@@ -805,7 +805,13 @@ develop as well as make it easier to bootstrap the compiler in parts.
   written where a premise asks for them, and nothing where a value is
   assumed valid. A type that holds itself, as a tree does, has the
   predicate even without invariants, since its constructor axioms state the
-  ranges of every part. A valid tree has valid children, which an
+  ranges of every part. `Validity` decides these properties from the
+  strongly connected components of the graph whose edges lead from a type
+  to the types of its fields. A part is recursive when its type shares the
+  enclosing type's component; a type has invariants, or a bounded scalar,
+  when a type in its component or in a component it reaches does. Each
+  type joins a component once per environment, so a type whose parts reach
+  one type along many paths costs one visit of that type, not one per path. A valid tree has valid children, which an
   induction over the tree's size needs: for a recursive part whose type
   reaches back to the enclosing type, the selector axiom states
   the part's predicate, triggered by that predicate alone, as Dafny's `$Is`
