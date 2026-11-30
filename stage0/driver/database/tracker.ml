@@ -8,6 +8,16 @@ type t = {
 let create store ~records_reads =
   { store; records_reads; bugs = Hashtbl.create 8; broken = Hashtbl.create 8 }
 
+exception Cancelled
+
+let cancellation_check : (unit -> bool) ref = ref (fun () -> false)
+
+let with_cancellation is_cancelled run =
+  let previous = !cancellation_check in
+  cancellation_check := is_cancelled;
+  Fun.protect ~finally:(fun () -> cancellation_check := previous) run
+
+let check_cancelled () = if !cancellation_check () then raise Cancelled
 let failing_unit : (Kind.stage * int * exn option) option ref = ref None
 
 let with_failing_unit ?raising stage id run =

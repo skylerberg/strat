@@ -2,7 +2,9 @@ type t = Tracker.t
 type 'value outcome = 'value Tracker.outcome = Value of 'value | Failed | Blocked
 
 exception Unusable = Sql.Failed
+exception Cancelled = Tracker.Cancelled
 
+let with_cancellation = Tracker.with_cancellation
 let make_name_lookups database = Lookups.make_names database Tracker.untracked
 let make_source_lookups database = Lookups.make_source database Tracker.untracked
 

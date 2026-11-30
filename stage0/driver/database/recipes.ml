@@ -802,19 +802,16 @@ type answered_unit = {
   solver_runs : Store.solver_run list;
 }
 
-let hash_solver_input = Blake3.derive_key ~context:"truss 2026-11-25 solver input"
-
 let list_distinct_solver_runs (solved : Solver.solved list) =
   let listed = Hashtbl.create 16 in
   List.concat_map
     (fun (solved : Solver.solved) ->
       List.filter_map
         (fun (run : Solver.run) : Store.solver_run option ->
-          let input_hash = hash_solver_input run.input in
-          if Hashtbl.mem listed input_hash then None
+          if Hashtbl.mem listed run.input_hash then None
           else begin
-            Hashtbl.replace listed input_hash ();
-            Some { input_hash; output = run.output }
+            Hashtbl.replace listed run.input_hash ();
+            Some { input_hash = run.input_hash; output = run.output }
           end)
         solved.runs)
     solved
@@ -828,39 +825,41 @@ let split_by_counts counts values =
       own)
     counts
 
-let solve_units (database : Tracker.t) solver (rows : Store.definition list) =
-  let posed =
-    List.map
-      (fun (row : Store.definition) ->
-        let notes = ref [] in
-        let recorder : Tracker.recorder =
-          {
-            Tracker.untracked with
-            note = (fun marker target id name -> notes := (marker, target, id, name) :: !notes);
-          }
-        in
-        match pose_unit database recorder row with
-        | unit -> (row.id, Ok (unit, List.rev !notes))
-        | exception ((Compiler_bug.Bug _ | Interface.Properties.Recursion_limit _) as raised) ->
-            (row.id, Error raised))
-      rows
+let pose_row (database : Tracker.t) (row : Store.definition) =
+  let notes = ref [] in
+  let recorder : Tracker.recorder =
+    {
+      Tracker.untracked with
+      note = (fun marker target id name -> notes := (marker, target, id, name) :: !notes);
+    }
   in
+  match pose_unit database recorder row with
+  | unit -> Ok (unit, List.rev !notes)
+  | exception ((Compiler_bug.Bug _ | Interface.Properties.Recursion_limit _) as raised) ->
+      Error raised
+
+let max_cached_solver_outputs = 100_000
+let decide_batch_definitions = 32
+let decide_batch_obligations = 64
+
+let solve_posed_batch (database : Tracker.t) solver outputs
+    (batch : (Store.definition * (posed_unit option * note list, exn) result) list) =
+  if Hashtbl.length outputs > max_cached_solver_outputs then Hashtbl.reset outputs;
+  List.iter
+    (fun ((row : Store.definition), _) ->
+      List.iter
+        (fun (run : Store.solver_run) -> Hashtbl.replace outputs run.input_hash run.output)
+        (Store.list_solver_runs database.store ~definition:row.id))
+    batch;
+  let find_output input_hash = Hashtbl.find_opt outputs input_hash in
   let list_of_posed list_requests =
     List.map
       (fun (_, unit) ->
         match unit with
         | Ok (Some { posed; _ }, _) -> list_requests posed
         | Ok (None, _) | Error _ -> [])
-      posed
+      batch
   in
-  let outputs = Hashtbl.create 64 in
-  List.iter
-    (fun (row : Store.definition) ->
-      List.iter
-        (fun (run : Store.solver_run) -> Hashtbl.replace outputs run.input_hash run.output)
-        (Store.list_solver_runs database.store ~definition:row.id))
-    rows;
-  let find_output input = Hashtbl.find_opt outputs (hash_solver_input input) in
   let solve_each requests =
     split_by_counts (List.map List.length requests)
       (Solver.solve_all ~find_output solver (List.concat requests))
@@ -875,12 +874,16 @@ let solve_units (database : Tracker.t) solver (rows : Store.definition list) =
            | Ok (Some { posed; _ }, _) ->
                Prover.list_refutation_requests posed (list_answers solved)
            | Ok (None, _) | Error _ -> [])
-         posed solved_requests)
+         batch solved_requests)
   in
-  let answered = Hashtbl.create (List.length rows) in
+  let answered = Hashtbl.create (List.length batch) in
   List.iter2
-    (fun (id, unit) (requests, refutations) ->
-      Hashtbl.replace answered id
+    (fun ((row : Store.definition), unit) (requests, refutations) ->
+      let solver_runs = list_distinct_solver_runs (requests @ refutations) in
+      List.iter
+        (fun (run : Store.solver_run) -> Hashtbl.replace outputs run.input_hash run.output)
+        solver_runs;
+      Hashtbl.replace answered row.id
         (Result.map
            (fun (unit, notes) ->
              {
@@ -888,10 +891,10 @@ let solve_units (database : Tracker.t) solver (rows : Store.definition list) =
                notes;
                answers = list_answers requests;
                refutations = list_answers refutations;
-               solver_runs = list_distinct_solver_runs (requests @ refutations);
+               solver_runs;
              })
            unit))
-    posed
+    batch
     (List.combine solved_requests solved_refutations);
   answered
 
@@ -1528,6 +1531,7 @@ let guard_units (database : Tracker.t) ?on_bug (stage : Kind.stage) ids run =
 let run_units (database : Tracker.t) ?on_bug (stage : Kind.stage) ids run =
   List.iter
     (fun id ->
+      Tracker.check_cancelled ();
       if
         (not (Tracker.is_broken database stage id))
         && Store.unmark_stale database.store ~stage:(Kind.rank_stage stage) ~id
@@ -1542,13 +1546,42 @@ let drain_decide (database : Tracker.t) ?on_bug ~scope solver =
   with
   | [] -> ()
   | rows ->
-      let answered = solve_units database (Lazy.force solver) rows in
-      List.iter
-        (fun (row : Store.definition) ->
-          if Store.unmark_stale database.store ~stage:(Kind.rank_stage Decide) ~id:row.id then
-            guard_units database ?on_bug Decide [ row.id ] (fun () ->
-                run_decide database answered row))
-        rows
+      let solver = Lazy.force solver in
+      let outputs = Hashtbl.create 64 in
+      let flush_batch batch =
+        if batch <> [] then begin
+          Tracker.check_cancelled ();
+          let batch = List.rev batch in
+          let answered = solve_posed_batch database solver outputs batch in
+          List.iter
+            (fun ((row : Store.definition), _) ->
+              if Store.unmark_stale database.store ~stage:(Kind.rank_stage Decide) ~id:row.id then
+                guard_units database ?on_bug Decide [ row.id ] (fun () ->
+                    run_decide database answered row))
+            batch
+        end
+      in
+      let rec drain_rows batch definitions obligations = function
+        | [] -> flush_batch batch
+        | row :: rest ->
+            Tracker.check_cancelled ();
+            let posed_entry = pose_row database row in
+            let added_obligations =
+              match posed_entry with
+              | Ok (Some { posed; _ }, _) -> List.length (Prover.list_requests posed)
+              | Ok (None, _) | Error _ -> 0
+            in
+            let batch = (row, posed_entry) :: batch in
+            let definitions = definitions + 1 in
+            let obligations = obligations + added_obligations in
+            if definitions >= decide_batch_definitions || obligations >= decide_batch_obligations
+            then begin
+              flush_batch batch;
+              drain_rows [] 0 0 rest
+            end
+            else drain_rows batch definitions obligations rest
+      in
+      drain_rows [] 0 0 rows
 
 let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
   let rank = Kind.rank_stage stage in

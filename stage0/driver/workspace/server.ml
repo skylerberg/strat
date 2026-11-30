@@ -229,6 +229,13 @@ let send channel value =
 
 type 'response message = Progress of string | Final of 'response
 
+let is_disconnected client =
+  match Unix.select [ client ] [] [] 0.0 with
+  | _ :: _, _, _ -> true
+  | [], _, _ -> false
+  | exception Unix.Unix_error (EINTR, _, _) -> false
+  | exception Unix.Unix_error _ -> true
+
 let serve_on ~key ~identity ~is_alive ~collect ~list_watcher_descriptors ~propagate ~handle ~save
     ~close server_path path socket =
   let lock = Lock_file.acquire (server_path ^ ".lock") in
@@ -247,17 +254,23 @@ let serve_on ~key ~identity ~is_alive ~collect ~list_watcher_descriptors ~propag
     | _ -> (
         match Unix.accept ~cloexec:true socket with
         | exception Unix.Unix_error _ -> ()
-        | client, _ -> (
+        | client, _ ->
             last := Unix.time ();
             let input = Unix.in_channel_of_descr client in
             let output = Unix.out_channel_of_descr client in
             (try
                let request = Marshal.from_channel input in
                let report_progress text = send output (Progress text) in
-               send output (Final (handle ~report_progress request))
+               let response =
+                 Database.with_cancellation
+                   (fun () -> is_disconnected client)
+                   (fun () -> handle ~report_progress request)
+               in
+               send output (Final response)
              with _ -> ());
             (try Unix.close client with Unix.Unix_error _ -> ());
-            try save () with failure -> prerr_endline (Printexc.to_string failure))));
+            (try save () with failure -> prerr_endline (Printexc.to_string failure));
+            Gc.compact ()));
     let now = Unix.time () in
     if now >= !next_collection then begin
       next_collection := now +. collection_interval;
