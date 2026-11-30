@@ -577,51 +577,6 @@ fn Backend.find_unfinished(
   None
 }
 
-fn Backend.render_units_source(
-  mut self,
-  build_profile: profile.Profile,
-  fragments: List[emit_c.Fragment],
-) -> String
-  uses Panic, RunForever
-{
-  var layout_cache = mut self.take_layout_cache()
-  let rendered = {
-    let interface_table = self.lowering_context.mir_context.interface_table
-    let names_table = self.lowering_context.mir_context.names_table
-    var local_layout_env = memory_layout.LayoutEnvironment.from_cache(
-      self.compiler.system,
-      cache: own layout_cache,
-      compute_shape: fn(shape_type) {
-        lowering.compute_lowering_shape(
-          interface_table,
-          names_table: names_table,
-          type_value: shape_type,
-        )
-      },
-    )
-    let lowering_context = self.lowering_context
-    let is_worked_on = self.is_worked_on
-    let lowered_items = self.lowered_items
-    let text = emit_c.render_units(
-      mut local_layout_env,
-      build_profile: build_profile,
-      resolve_position: fn(site) { lowering.resolve_position(lowering_context, site) },
-      is_worked_on: fn(package) { is_worked_on(package) },
-      find_fragment: fn(called) {
-        match lowered_items.get(emit_c.make_symbol(called)) {
-          Some(Ok(Compiled(copy) | Folded(fragment: copy, ..))) => Some(copy.copy())
-          _ => None
-        }
-      },
-      fragments: fragments,
-    )
-    layout_cache = own local_layout_env.into_cache()
-    own text
-  }
-  self.layout_cache = Some(own layout_cache)
-  rendered
-}
-
 fn run_test_program(
   program: files.Path,
   test_count: UInt64,
@@ -754,7 +709,7 @@ fn Backend.run_evaluators(
   mut self,
   evaluators: List[lowered.Item],
 ) -> Result[Unit, catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks, Tasks
 {
   var dependencies: Map[String, List[lowered.Item]] = Map.with_capacity(16)
   var evaluator_by_key: Map[String, lowered.Item] = Map.with_capacity(16)
@@ -842,7 +797,7 @@ fn Backend.resolve_linked_units(
   mut self,
   roots: List[lowered.Item],
 ) -> Result[List[CompiledUnit], catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks, Tasks
 {
   while true {
     let linked = mut self.collect_linked(roots)?
@@ -880,34 +835,23 @@ fn Backend.resolve_linked_units(
 }
 
 let unit_batch_size: UInt64 = 64
+let parallel_batch_window: UInt64 = 8
 
 type SortedUnitIndex(symbol: String, index: UInt64)
 
-fn compile_unit_object(
-  compiler: c_compiler.Compiler,
-  build_profile: profile.Profile,
+type StaticCompileJob(
   object_name: String,
   source_name: String,
-  text: own String,
-  object_paths: mut List[files.Path],
-) -> Result[Unit, catalog.Failure]
-  uses Environment, FileWrite, Processes
-{
-  let object_path = compiler.objects_directory.join(object_name)
-  let source = c_compiler.Source(name: source_name.copy(), text: own text)
-  match c_compiler.compile_source(
-    compiler,
-    build_profile: build_profile,
-    source: source,
-    object_path: object_path,
-  ) {
-    Ok(_) => {
-      mut object_paths.push(own object_path)
-      Ok(Unit)
-    }
-    Err(message) => Err(catalog.Failure.CCompilerFailed(message: own message))
-  }
-}
+  text: String,
+  outcome: Result[files.Path, String],
+)
+
+type BatchCompileJob(
+  object_name: String,
+  source_name: String,
+  fragments: List[emit_c.Fragment],
+  outcome: Result[files.Path, String],
+)
 
 fn Backend.build_executable_from_roots(
   mut self,
@@ -918,7 +862,7 @@ fn Backend.build_executable_from_roots(
   tests: Bool,
   dsym_bundle: Option[files.Path],
 ) -> Result[Unit, catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks, Tasks
 {
   let units = mut self.resolve_linked_units(roots)?
   match files.create_directories(self.compiler.objects_directory) {
@@ -940,79 +884,153 @@ fn Backend.build_executable_from_roots(
   mut sorted_indices.sort_by_stable(fn(left, right) { left.symbol.compare(right.symbol) })
 
   var all_sites: List[lowered.Site] = []
-  var object_paths: List[files.Path] = List.with_capacity((units.length() / unit_batch_size) + 4)
-  compile_unit_object(
-    self.compiler,
-    build_profile: build_profile,
-    object_name: "the_runtime.o",
-    source_name: "the runtime",
-    text: startup.render_runtime(tests: tests),
-    object_paths: mut object_paths,
-  )?
-
-  var offset: UInt64 = 0
-  var batch_index: UInt64 = 0
-  while offset < sorted_indices.length() {
-    let remaining = sorted_indices.length() - offset
-    let count = if remaining < unit_batch_size { remaining } else { unit_batch_size }
-    var batch_fragments: List[emit_c.Fragment] = List.with_capacity(count)
-    var single_item_name = ""
-    for position in offset..(offset + count) {
-      let unit_index = sorted_indices[position].index
-      if unit_index < units.length() {
-        let unit = units[unit_index]
-        if count == 1 {
-          single_item_name = lowered.show_item(unit.item)
-        }
-        for site in unit.fragment.sites() {
-          mut all_sites.push(site.copy())
-        }
-        mut batch_fragments.push(unit.fragment.copy())
+  for position in 0..sorted_indices.length() {
+    let unit_index = sorted_indices[position].index
+    if unit_index < units.length() {
+      for site in units[unit_index].fragment.sites() {
+        mut all_sites.push(site.copy())
       }
     }
-    let rendered = mut self.render_units_source(
-      build_profile: build_profile,
-      fragments: batch_fragments,
-    )
-    let source_name = if count == 1 {
-      own single_item_name
-    } else {
-      "batch ${batch_index} (${count} items)"
-    }
-    compile_unit_object(
-      self.compiler,
-      build_profile: build_profile,
-      object_name: "batch_${batch_index}.o",
-      source_name: source_name,
-      text: own rendered,
-      object_paths: mut object_paths,
-    )?
-    offset += count
-    batch_index += 1
   }
 
-  compile_unit_object(
-    self.compiler,
-    build_profile: build_profile,
-    object_name: "startup.o",
-    source_name: "startup",
-    text: startup_source.copy(),
-    object_paths: mut object_paths,
-  )?
-
+  let compiler = self.compiler
+  let interface_table = self.lowering_context.mir_context.interface_table
+  let names_table = self.lowering_context.mir_context.names_table
   let lowering_context = self.lowering_context
+  let is_worked_on = self.is_worked_on
+  let lowered_items = self.lowered_items
+
   let sites_source = emit_c.render_sites_file(
     all_sites,
     resolve_position: fn(site) { lowering.resolve_position(lowering_context, site) },
   )
-  compile_unit_object(
-    self.compiler,
-    build_profile: build_profile,
-    object_name: "sites.o",
-    source_name: "sites",
-    text: own sites_source,
-    object_paths: mut object_paths,
-  )?
+
+  var static_jobs: List[StaticCompileJob] = [
+    StaticCompileJob(
+      object_name: "the_runtime.o",
+      source_name: "the runtime",
+      text: startup.render_runtime(tests: tests),
+      outcome: Err(""),
+    ),
+    StaticCompileJob(
+      object_name: "startup.o",
+      source_name: "startup",
+      text: startup_source.copy(),
+      outcome: Err(""),
+    ),
+    StaticCompileJob(
+      object_name: "sites.o",
+      source_name: "sites",
+      text: own sites_source,
+      outcome: Err(""),
+    ),
+  ]
+  concurrent for job in mut static_jobs {
+    let object_path = compiler.objects_directory.join(job.object_name)
+    let source = c_compiler.Source(name: job.source_name.copy(), text: job.text.copy())
+    job.outcome = match c_compiler.compile_source(
+      compiler,
+      build_profile: build_profile,
+      source: source,
+      object_path: object_path,
+    ) {
+      Ok(_) => Ok(own object_path)
+      Err(message) => Err(own message)
+    }
+  }
+  var static_object_paths: List[files.Path] = List.with_capacity(static_jobs.length())
+  for job in own static_jobs {
+    match own job.outcome {
+      Ok(path) => mut static_object_paths.push(own path)
+      Err(message) => return Err(catalog.Failure.CCompilerFailed(message: own message))
+    }
+  }
+
+  var object_paths: List[files.Path] = List.with_capacity((units.length() / unit_batch_size) + 4)
+  if !static_object_paths.is_empty() {
+    mut object_paths.push(static_object_paths[0].copy())
+  }
+
+  var offset: UInt64 = 0
+  var batch_index: UInt64 = 0
+  while offset < sorted_indices.length() {
+    var batch_jobs: List[BatchCompileJob] = List.with_capacity(parallel_batch_window)
+    while offset < sorted_indices.length() && batch_jobs.length() < parallel_batch_window {
+      let remaining = sorted_indices.length() - offset
+      let count = if remaining < unit_batch_size { remaining } else { unit_batch_size }
+      var batch_fragments: List[emit_c.Fragment] = List.with_capacity(count)
+      var single_item_name = ""
+      for position in offset..(offset + count) {
+        let unit_index = sorted_indices[position].index
+        if unit_index < units.length() {
+          let unit = units[unit_index]
+          if count == 1 {
+            single_item_name = lowered.show_item(unit.item)
+          }
+          mut batch_fragments.push(unit.fragment.copy())
+        }
+      }
+      let source_name = if count == 1 {
+        own single_item_name
+      } else {
+        "batch ${batch_index} (${count} items)"
+      }
+      mut batch_jobs.push(BatchCompileJob(
+        object_name: "batch_${batch_index}.o",
+        source_name: own source_name,
+        fragments: own batch_fragments,
+        outcome: Err(""),
+      ))
+      offset += count
+      batch_index += 1
+    }
+    concurrent for job in mut batch_jobs {
+      var local_layout_env = memory_layout.LayoutEnvironment.create(
+        compiler.system,
+        compute_shape: fn(shape_type) {
+          lowering.compute_lowering_shape(
+            interface_table,
+            names_table: names_table,
+            type_value: shape_type,
+          )
+        },
+      )
+      let rendered = emit_c.render_units(
+        mut local_layout_env,
+        build_profile: build_profile,
+        resolve_position: fn(site) { lowering.resolve_position(lowering_context, site) },
+        is_worked_on: fn(package) { is_worked_on(package) },
+        find_fragment: fn(called) {
+          match lowered_items.get(emit_c.make_symbol(called)) {
+            Some(Ok(Compiled(copy) | Folded(fragment: copy, ..))) => Some(copy.copy())
+            _ => None
+          }
+        },
+        fragments: job.fragments,
+      )
+      let object_path = compiler.objects_directory.join(job.object_name)
+      let source = c_compiler.Source(name: job.source_name.copy(), text: own rendered)
+      job.outcome = match c_compiler.compile_source(
+        compiler,
+        build_profile: build_profile,
+        source: source,
+        object_path: object_path,
+      ) {
+        Ok(_) => Ok(own object_path)
+        Err(message) => Err(own message)
+      }
+    }
+    for job in own batch_jobs {
+      match own job.outcome {
+        Ok(path) => mut object_paths.push(own path)
+        Err(message) => return Err(catalog.Failure.CCompilerFailed(message: own message))
+      }
+    }
+  }
+
+  for index in 1..static_object_paths.length() {
+    mut object_paths.push(static_object_paths[index].copy())
+  }
 
   let link_result = match dsym_bundle {
     None => c_compiler.link_objects(
@@ -1043,7 +1061,7 @@ fn Backend.build_test_program_with_profile(
   roots: List[lowered.Item],
   output: files.Path,
 ) -> Result[Unit, catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   let runner_item = lowering.test_runner_item()
   var all_roots: List[lowered.Item] = List.with_capacity(roots.length() + 1)
@@ -1076,7 +1094,7 @@ public fn Backend.build_test_program(
   output: files.Path,
   cpu_time_limit_ms: UInt64 = 0,
 ) -> Result[Unit, catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   let build_profile = self.build_profile
   mut self.build_test_program_with_profile(
@@ -1134,7 +1152,7 @@ public fn Backend.build_program(
   output: files.Path,
   is_kept: Bool,
 ) -> Result[Unit, catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   let root = lowering.make_root(main)
   let todo_types = mut self.collect_todo_types(root)
@@ -1184,7 +1202,7 @@ public fn Backend.run_tests_with_progress(
   tests: List[path.ItemPath],
   report_progress: (fn(Progress) -> Unit uses generic Granted),
 ) -> Result[List[TestRecord], catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, generic Granted
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks, generic Granted
 {
   report_progress(Progress.Lowering)
   var scheduled: List[ScheduledTest] = List.with_capacity(tests.length())
@@ -1279,7 +1297,7 @@ public fn Backend.run_tests(
   time_limit_ms: UInt64,
   tests: List[path.ItemPath],
 ) -> Result[List[TestRecord], catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   mut self.run_tests_with_progress(
     time_limit_ms: time_limit_ms,
@@ -1429,7 +1447,7 @@ public fn Backend.evaluate(
   mut self,
   items: List[lowered.Item],
 ) -> List[Ran[lowered.StaticValue]]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   var lowered_results: List[Result[lowering.LoweredItem, catalog.Failure]] = List.with_capacity(
     items.length(),
@@ -1520,7 +1538,7 @@ public fn Backend.compile_fragment(
   mut self,
   item: lowered.Item,
 ) -> Result[emit_c.Fragment, catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   let needed = mut self.list_needed_evaluators([item.copy()])?
   mut self.run_evaluators(needed)?
@@ -1531,7 +1549,7 @@ public fn Backend.render_unit(
   mut self,
   item: lowered.Item,
 ) -> Result[String, catalog.Failure]
-  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, Tasks
 {
   let fragment = mut self.compile_fragment(item)?
   var layout_cache = mut self.take_layout_cache()

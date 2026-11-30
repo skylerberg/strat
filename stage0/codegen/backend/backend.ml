@@ -176,7 +176,7 @@ let split_batches size items =
   in
   partition [] [] 0 items
 
-let make_batch_source backend index items : C_compiler.source =
+let make_batch_source backend ~lock ~make_worker_env index items : C_compiler.source =
   match items with
   | [ (item, text_hash) ] ->
       {
@@ -185,7 +185,7 @@ let make_batch_source backend index items : C_compiler.source =
         read_text =
           (fun () ->
             Atomic.incr unit_texts_read;
-            backend.lookups.read_unit_text backend.profile item);
+            Mutex.protect lock (fun () -> backend.lookups.read_unit_text backend.profile item));
       }
   | _ ->
       let text_hash = C_compiler.hash_text (String.concat "" ("batch-v1:" :: List.map snd items)) in
@@ -195,14 +195,20 @@ let make_batch_source backend index items : C_compiler.source =
         read_text =
           (fun () ->
             Atomic.incr unit_texts_read;
-            let fragments = List.map (fun (item, _) -> compile_fragment backend item) items in
-            Emit_c.render_units (make_env backend) backend.profile
-              ~resolve_position:(resolve_position backend)
-              ~is_worked_on:backend.lookups.is_worked_on
+            let fragments =
+              Mutex.protect lock (fun () ->
+                  List.map (fun (item, _) -> compile_fragment backend item) items)
+            in
+            Emit_c.render_units (make_worker_env ()) backend.profile
+              ~resolve_position:(fun site ->
+                Mutex.protect lock (fun () -> resolve_position backend site))
+              ~is_worked_on:(fun package ->
+                Mutex.protect lock (fun () -> backend.lookups.is_worked_on package))
               ~find_fragment:(fun called ->
-                match backend.lookups.find_lowered called with
-                | Some (Ok (Compiled copy | Folded (_, copy))) -> Some copy
-                | Some (Ok (Evaluate _) | Error _) | None -> None)
+                Mutex.protect lock (fun () ->
+                    match backend.lookups.find_lowered called with
+                    | Some (Ok (Compiled copy | Folded (_, copy))) -> Some copy
+                    | Some (Ok (Evaluate _) | Error _) | None -> None))
               fragments);
       }
 
@@ -217,9 +223,15 @@ let rec build ?report_progress ?(tests = false) ?dsym_bundle backend ~roots ~sta
   let batches =
     split_batches batch_size (List.map (fun (item, text_hash, _) -> (item, text_hash)) sorted_units)
   in
+  let lock = Mutex.create () in
+  let base_env = make_env backend in
+  let make_worker_env () =
+    Memory_layout.create backend.lookups.system ~compute_shape:(fun ty ->
+        Mutex.protect lock (fun () -> Memory_layout.compute_shape base_env ty))
+  in
   let sources =
     C_compiler.make_source ~name:"the runtime" (Startup.render_runtime ~tests)
-    :: List.mapi (make_batch_source backend) batches
+    :: List.mapi (make_batch_source backend ~lock ~make_worker_env) batches
     @ [
         C_compiler.make_source ~name:"startup" startup;
         C_compiler.make_source ~name:"sites"
