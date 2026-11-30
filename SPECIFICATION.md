@@ -2,8 +2,7 @@
 
 This document defines the Truss language: its grammar, and the rules that
 decide a program's semantics and whether it compiles. [DESIGN.md](DESIGN.md)
-gives the reasons for these rules, and [PACKAGES.md](PACKAGES.md) defines
-packages.
+gives the reasons for these rules.
 
 ## Contents
 
