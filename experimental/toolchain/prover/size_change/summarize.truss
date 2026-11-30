@@ -1,0 +1,1835 @@
+use mir.call_edges
+use mir.mir
+use prover.catalog
+use support.language
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type Source =
+  | Parameter(position: UInt64)
+  | LambdaParameter(code: UInt64, lambda: UInt64, position: UInt64)
+  derives Equal, Hash, Ordered
+
+type Bound(limit: Source, is_strict: Bool)
+  derives Equal, Hash
+
+type RawArc(from: Source, into: UInt64, is_strict_arc: Bool)
+
+type OutcomePair(when_true: Option[State], when_false: Option[State])
+
+type State(
+  bounds: Map[UInt64, List[Bound]],
+  outcomes: Map[UInt64, OutcomePair],
+)
+
+type SiteKey(origin: core.Origin, target_key: String)
+  derives Equal, Hash, Ordered
+
+type LambdaKey(code: UInt64, lambda: UInt64, position: UInt64)
+  derives Equal, Hash, Ordered
+
+type RecordedSite(
+  origin: core.Origin,
+  target: path.ItemPath,
+  raw_graphs: List[List[RawArc]],
+  passage: catalog.Passage,
+)
+
+type WalkTables(
+  recorded: Map[SiteKey, RecordedSite],
+  site_keys: List[SiteKey],
+  lambda_alternatives: Map[LambdaKey, List[List[Bound]]],
+  count_codes: UInt64,
+)
+
+type WalkFrame(
+  code_number: UInt64,
+  lambdas: List[mir.Body],
+  scope: List[mir.LocalInfo],
+)
+
+type BlockOutcome(state: Option[State], value: List[Bound])
+
+type PositionAlternatives(position: UInt64, alternatives: List[List[Bound]])
+
+fn empty_state() -> State {
+  State(bounds: Map.with_capacity(0), outcomes: Map.with_capacity(0))
+}
+
+fn strengthen(bounds: List[Bound]) -> List[Bound] {
+  var strict_bounds: List[Bound] = []
+  for bound in bounds {
+    mut strict_bounds.push(Bound(limit: bound.limit.copy(), is_strict: true))
+  }
+  strict_bounds
+}
+
+fn relate_place(state: State, place: mir.Place) -> List[Bound] {
+  match place.root {
+    Local(local) => {
+      let bounds = match state.bounds.get(local) {
+        Some(existing) => existing.copy()
+        None => []
+      }
+      var has_strict_projection = false
+      for projection in place.projections {
+        match projection {
+          Field(_) | VariantField(..) | Element(..) => {
+            has_strict_projection = true
+            break
+          }
+          Range(..) => {}
+        }
+      }
+      if has_strict_projection {
+        strengthen(bounds)
+      } else {
+        bounds
+      }
+    }
+    Constant(..) | Literal(..) => []
+  }
+}
+
+fn relate_operand(state: State, operand: mir.Operand) -> List[Bound] {
+  match operand {
+    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => relate_place(state, place)
+    Immediate(..) => []
+  }
+}
+
+fn relate_rvalue(state: State, value: mir.Rvalue) -> List[Bound] {
+  match value {
+    Operand(operand) | Copy(operand) | Convert(conversion: ToView, value: operand, ..) =>
+      relate_operand(state, operand)
+    Convert(conversion: Widen | ToInteger | FromInteger, ..)
+    | Operation(..)
+    | Compare(..)
+    | Not(_)
+    | Construct(..)
+    | Array(_)
+    | IsVariant(..)
+    | FunctionValue(..)
+    | Lambda(..)
+    | ValueParameter(_)
+    | Specification(_) => []
+  }
+}
+
+fn assign_local(state: State, local: UInt64, bounds: List[Bound]) -> State {
+  var updated_bounds = state.bounds.copy()
+  if bounds.is_empty() {
+    mut updated_bounds.remove(local)
+  } else {
+    mut updated_bounds.insert(local, value: bounds.copy())
+  }
+  State(bounds: own updated_bounds, outcomes: Map.with_capacity(0))
+}
+
+fn forget_local(state: State, local: UInt64) -> State {
+  var updated_bounds = state.bounds.copy()
+  mut updated_bounds.remove(local)
+  State(bounds: own updated_bounds, outcomes: Map.with_capacity(0))
+}
+
+fn clear_outcomes(state: State) -> State {
+  State(bounds: state.bounds.copy(), outcomes: Map.with_capacity(0))
+}
+
+fn find_root_local(place: mir.Place) -> Option[UInt64] {
+  match place.root {
+    Local(local) => Some(local)
+    Constant(..) | Literal(..) => None
+  }
+}
+
+fn join_bounds(left: List[Bound], right: List[Bound]) -> List[Bound] {
+  var joined: List[Bound] = []
+  for bound in left {
+    for other in right {
+      if other.limit == bound.limit {
+        mut joined.push(
+          Bound(limit: bound.limit.copy(), is_strict: bound.is_strict && other.is_strict),
+        )
+        break
+      }
+    }
+  }
+  joined
+}
+
+fn join_states(left: Option[State], right: Option[State]) -> Option[State] {
+  match left {
+    None => match right {
+      Some(state) => Some(clear_outcomes(state))
+      None => None
+    }
+    Some(left_state) => match right {
+      None => Some(clear_outcomes(left_state))
+      Some(right_state) => {
+        var merged_bounds: Map[UInt64, List[Bound]] = Map.with_capacity(left_state.bounds.length())
+        for local in left_state.bounds.keys() {
+          match left_state.bounds.get(local) {
+            Some(left_bounds) => match right_state.bounds.get(local) {
+              Some(right_bounds) => {
+                let common = join_bounds(left_bounds, right: right_bounds)
+                if !common.is_empty() {
+                  mut merged_bounds.insert(local, value: own common)
+                }
+              }
+              None => {}
+            }
+            None => {}
+          }
+        }
+        Some(State(bounds: own merged_bounds, outcomes: Map.with_capacity(0)))
+      }
+    }
+  }
+}
+
+fn list_mut_argument_places(call: mir.Call) -> List[mir.Place] {
+  var places: List[mir.Place] = []
+  for argument in call.arguments {
+    match argument.value {
+      Borrow(place, mode: Mut, ..) => mut places.push(place.copy())
+      Use(place, ..) | Take(place, ..) if argument.mode == language.Mode.Mut =>
+        mut places.push(place.copy())
+      _ => {}
+    }
+  }
+  places
+}
+
+fn list_written_places(statement: mir.Statement) -> List[mir.Place] {
+  match statement.kind {
+    Basic(Assign(target, value: Operand(operand) | Copy(operand) | Convert(value: operand, ..))) => {
+      var places: List[mir.Place] = [target.copy()]
+      match operand {
+        Borrow(place, mode: Mut, ..) => mut places.push(place.copy())
+        Use(..) | Borrow(..) | Take(..) | Immediate(..) => {}
+      }
+      places
+    }
+    Basic(Assign(target, ..)) | Choose(target, ..) | Provide(target, ..) => [target.copy()]
+    Basic(Call(destination, call)) => {
+      var places: List[mir.Place] = []
+      match destination {
+        Some(place) => mut places.push(place.copy())
+        None => {}
+      }
+      for place in list_mut_argument_places(call) {
+        mut places.push(place.copy())
+      }
+      places
+    }
+    Basic(Lend(part, call)) => {
+      var places: List[mir.Place] = [
+        mir.Place(root: mir.Root.Local(local: part), projections: []),
+      ]
+      for place in list_mut_argument_places(call) {
+        mut places.push(place.copy())
+      }
+      places
+    }
+    Basic(LoanStart(borrowed, mode: Mut, ..)) => match borrowed {
+      Use(place, ..) | Borrow(place, ..) | Take(place, ..) => [place.copy()]
+      Immediate(..) => []
+    }
+    For(iteration: Pull(cursor, ..), ..) => [cursor.copy()]
+    Basic(
+      Live(_) | Dead(_) | Assert(_) | Echo(_) | LoanStart(..) | LoanEnd(_) | GhostAssert(..)
+        | Proof(_) | EvaluatedAssert(_),
+    )
+    | For(..)
+    | AssertByBitVector(..)
+    | While(..)
+    | Fork(..)
+    | Resume(..)
+    | Yield(..)
+    | Jump(_) => []
+  }
+}
+
+fn collect_written_locals(block: mir.Block, written: mut List[UInt64])
+  uses RunForever
+{
+  for statement in block.statements {
+    for place in list_written_places(statement) {
+      match find_root_local(place) {
+        Some(local) => mut written.push(local)
+        None => {}
+      }
+    }
+    for nested in mir.list_nested_blocks(statement) {
+      collect_written_locals(nested, written: mut written)
+    }
+  }
+}
+
+fn forget_locals(state: State, locals: List[UInt64]) -> State {
+  var current = clear_outcomes(state)
+  for local in locals {
+    current = forget_local(current, local)
+  }
+  current
+}
+
+fn forget_written_places(state: State, statement: mir.Statement) -> State {
+  let places = list_written_places(statement)
+  if places.is_empty() {
+    return state.copy()
+  }
+  var current = clear_outcomes(state)
+  for place in places {
+    match find_root_local(place) {
+      Some(local) => current = forget_local(current, local)
+      None => {}
+    }
+  }
+  current
+}
+
+fn record_outcome(local: UInt64, outcome: OutcomePair) -> Option[State] {
+  let when_true = match outcome.when_true {
+    Some(state) => Some(forget_local(state, local))
+    None => None
+  }
+  let when_false = match outcome.when_false {
+    Some(state) => Some(forget_local(state, local))
+    None => None
+  }
+  match join_states(when_true, right: when_false) {
+    Some(joined) => {
+      var outcomes: Map[UInt64, OutcomePair] = Map.with_capacity(1)
+      mut outcomes.insert(
+        local,
+        value: OutcomePair(when_true: own when_true, when_false: own when_false),
+      )
+      Some(State(bounds: own joined.bounds, outcomes: own outcomes))
+    }
+    None => None
+  }
+}
+
+fn find_assigned_outcome(state: State, value: mir.Rvalue) -> Option[OutcomePair] {
+  match value {
+    Operand(Use(place, ..)) | Copy(Use(place, ..)) if place.projections.is_empty() =>
+      match place.root {
+        Local(local) => match state.outcomes.get(local) {
+          Some(outcome) => Some(outcome.copy())
+          None => None
+        }
+        Constant(..) | Literal(..) => None
+      }
+    Not(Use(place, ..)) if place.projections.is_empty() => match place.root {
+      Local(local) => match state.outcomes.get(local) {
+        Some(outcome) => Some(
+          OutcomePair(
+            when_true: outcome.when_false.copy(),
+            when_false: outcome.when_true.copy(),
+          ),
+        )
+        None => None
+      }
+      Constant(..) | Literal(..) => None
+    }
+    _ => None
+  }
+}
+
+fn record_site(
+  tables: mut WalkTables,
+  origin: core.Origin,
+  target: path.ItemPath,
+  passage: catalog.Passage,
+  raw_graphs: List[List[RawArc]],
+) {
+  let key = SiteKey(origin: origin.copy(), target_key: path.show(target))
+  let existing_site = match tables.recorded.get(key) {
+    Some(existing) => Some(existing.copy())
+    None => None
+  }
+  match existing_site {
+    Some(existing) => {
+      var updated_graphs = existing.raw_graphs.copy()
+      for graph in raw_graphs {
+        mut updated_graphs.push(graph.copy())
+      }
+      mut tables.recorded.insert(
+        own key,
+        value: RecordedSite(
+          origin: existing.origin.copy(),
+          target: existing.target.copy(),
+          raw_graphs: own updated_graphs,
+          passage: existing.passage.copy(),
+        ),
+      )
+    }
+    None => {
+      mut tables.site_keys.push(key.copy())
+      mut tables.recorded.insert(
+        own key,
+        value: RecordedSite(
+          origin: origin.copy(),
+          target: target.copy(),
+          raw_graphs: raw_graphs.copy(),
+          passage: passage.copy(),
+        ),
+      )
+    }
+  }
+}
+
+fn find_owner(method_path: path.ItemPath) -> path.ItemPath {
+  match method_path {
+    Method(owner, ..) => owner.copy()
+    _ => method_path.copy()
+  }
+}
+
+fn make_raw_arcs(bounds: List[Bound], into: UInt64) -> List[RawArc] {
+  var arcs: List[RawArc] = []
+  for bound in bounds {
+    mut arcs.push(
+      RawArc(from: bound.limit.copy(), into: into, is_strict_arc: bound.is_strict),
+    )
+  }
+  arcs
+}
+
+fn make_raw_graphs(choices: List[PositionAlternatives]) -> List[List[RawArc]] {
+  var graphs: List[List[RawArc]] = [[]]
+  for choice in choices {
+    let alternatives: List[List[Bound]] = if choice.alternatives.is_empty() {
+      [[]]
+    } else {
+      choice.alternatives.copy()
+    }
+    var next_graphs: List[List[RawArc]] = []
+    for graph in graphs {
+      for alternative in alternatives {
+        var extended = graph.copy()
+        for arc in make_raw_arcs(alternative, into: choice.position) {
+          mut extended.push(arc)
+        }
+        mut next_graphs.push(own extended)
+      }
+    }
+    graphs = own next_graphs
+  }
+  graphs
+}
+
+fn list_alternatives(
+  interface_table: interface.InterfaceTable,
+  signature: types.Signature,
+  parameter: path.Parameter,
+  arguments: List[List[Bound]],
+) -> List[List[Bound]]
+  uses Panic, RunForever
+{
+  var alternatives: List[List[Bound]] = []
+  let declared = list_declared_types(signature)
+  for position in 0..declared.length() {
+    if position < arguments.length() {
+      match classify(interface_table, parameter, visiting: [], type_value: declared[position]) {
+        Whole => mut alternatives.push(arguments[position].copy())
+        Within => mut alternatives.push(strengthen(arguments[position]))
+        Absent | Consumed | OutOfReach(_) => {}
+      }
+    }
+  }
+  alternatives
+}
+
+fn record_dictionary_methods(
+  context: call_edges.Context,
+  tables: mut WalkTables,
+  origin: core.Origin,
+  incomparable: Option[catalog.Incomparable],
+  methods: List[path.ItemPath],
+  alternatives: List[List[Bound]],
+)
+  uses Panic, RunForever
+{
+  for method_path in methods {
+    let raw_graphs: List[List[RawArc]] = match incomparable {
+      Some(_) => [[]]
+      None => {
+        var choices: List[PositionAlternatives] = []
+        for position in list_self_positions(
+          context.interface_table,
+          context.names_table,
+          method_path,
+        ) {
+          mut choices.push(
+            PositionAlternatives(position, alternatives: alternatives.copy()),
+          )
+        }
+        make_raw_graphs(choices)
+      }
+    }
+    record_site(
+      mut tables,
+      origin,
+      target: method_path,
+      passage: catalog.Passage.Dictionary(
+        owner: find_owner(method_path),
+        incomparable: incomparable.copy(),
+      ),
+      raw_graphs: raw_graphs,
+    )
+  }
+}
+
+fn record_dictionary(
+  context: call_edges.Context,
+  tables: mut WalkTables,
+  origin: core.Origin,
+  signature: types.Signature,
+  arguments: List[List[Bound]],
+  dictionary: call_edges.Dictionary,
+)
+  uses Panic, RunForever
+{
+  match find_incomparable(
+    allow_projections: false,
+    context: context,
+    signature: signature,
+    parameter: dictionary.parameter,
+  ) {
+    Some(incomparable) => record_dictionary_methods(
+      context,
+      mut tables,
+      origin,
+      incomparable: Some(own incomparable),
+      methods: call_edges.list_dictionary_methods(dictionary),
+      alternatives: [],
+    )
+    None => {
+      let alternatives = list_alternatives(
+        context.interface_table,
+        signature,
+        parameter: dictionary.parameter,
+        arguments: arguments,
+      )
+      record_dictionary_methods(
+        context,
+        mut tables,
+        origin,
+        incomparable: None,
+        methods: dictionary.methods,
+        alternatives: alternatives,
+      )
+      var strengthened: List[List[Bound]] = []
+      for alternative in alternatives {
+        mut strengthened.push(strengthen(alternative))
+      }
+      record_dictionary_methods(
+        context,
+        mut tables,
+        origin,
+        incomparable: find_assumption_out_of_reach(context, dictionary),
+        methods: dictionary.assumed_methods,
+        alternatives: strengthened,
+      )
+    }
+  }
+}
+
+fn resolve_evidence_option(
+  interface_table: interface.InterfaceTable,
+  names_table: names.NamesTable,
+  substitution: types.Substitution,
+  self_type: types.Type,
+  trait_reference: types.TraitReference,
+  evidence: types.Evidence,
+) -> types.Evidence
+  uses Panic, RunForever
+{
+  match interface.resolve_evidence(
+    interface_table,
+    names_table,
+    substitution,
+    self_type,
+    trait_reference,
+    evidence,
+  ) {
+    Ok(resolved) => resolved
+    Err(_) => types.Evidence.Bound
+  }
+}
+
+fn find_signature_callee(
+  interface_table: interface.InterfaceTable,
+  names_table: names.NamesTable,
+  instance: types.Substitution,
+  callee: core.Target[mir.Operand],
+  resolution: call_edges.Resolution,
+) -> Option[path.ItemPath]
+  uses Panic, RunForever
+{
+  match callee {
+    TraitMethod(trait_reference, name, self_type, evidence, ..) => match
+      resolve_evidence_option(
+        interface_table,
+        names_table,
+        substitution: instance,
+        self_type: self_type,
+        trait_reference: trait_reference,
+        evidence: evidence,
+      )
+    {
+      Impl(impl_path, ..) => Some(
+        path.ItemPath.Method(owner: impl_path.copy(), name: name.copy()),
+      )
+      DerivedForView(viewed, ..) => Some(
+        path.ItemPath.Method(owner: viewed.copy(), name: name.copy()),
+      )
+      Bound => resolution.callee.copy()
+    }
+    Function(..) | CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => resolution.callee.copy()
+  }
+}
+
+fn bind_generics(
+  substitution: types.Substitution,
+  generics: List[types.Generic],
+  arguments: List[types.Argument],
+) -> types.Substitution {
+  let count = if generics.length() < arguments.length() {
+    generics.length()
+  } else {
+    arguments.length()
+  }
+  var current = substitution.copy()
+  for index in 0..count {
+    current = types.bind_argument(
+      parameter: generics[index].generic,
+      argument: arguments[index],
+      substitution: current,
+    )
+  }
+  current
+}
+
+fn bind_remaining_generics(
+  instance: types.Substitution,
+  signature: types.Signature,
+  bound_by_owner: types.Substitution,
+  arguments: List[types.Argument],
+) -> types.Substitution {
+  var remaining_generics: List[types.Generic] = []
+  for generic in signature.generics {
+    if types.find_argument(generic.generic, substitution: bound_by_owner) is None {
+      mut remaining_generics.push(generic.copy())
+    }
+  }
+  var substituted_arguments: List[types.Argument] = []
+  for argument in arguments {
+    mut substituted_arguments.push(types.substitute_argument(instance, argument))
+  }
+  bind_generics(bound_by_owner, generics: remaining_generics, arguments: substituted_arguments)
+}
+
+fn make_call_substitution(
+  interface_table: interface.InterfaceTable,
+  names_table: names.NamesTable,
+  instance: types.Substitution,
+  signature: types.Signature,
+  callee: core.Target[mir.Operand],
+) -> types.Substitution
+  uses Panic, RunForever
+{
+  match callee {
+    Function(instantiation, ..) => bind_remaining_generics(
+      instance,
+      signature,
+      bound_by_owner: types.no_substitution(),
+      arguments: instantiation.type_arguments,
+    )
+    TraitMethod(trait_reference, self_type, evidence, instantiation, ..) => match
+      resolve_evidence_option(
+        interface_table,
+        names_table,
+        substitution: instance,
+        self_type: self_type,
+        trait_reference: trait_reference,
+        evidence: evidence,
+      )
+    {
+      Impl(substitution, ..) | DerivedForView(substitution, ..) => bind_remaining_generics(
+        instance,
+        signature,
+        bound_by_owner: substitution,
+        arguments: instantiation.type_arguments,
+      )
+      Bound => {
+        let substituted_self = types.substitute(instance, type_value: self_type)
+        let substituted_trait = types.substitute_trait(instance, trait_reference)
+        let owner = match interface.find_trait_interface(interface_table, substituted_trait.trait_path) {
+          Some(trait_interface) => types.make_trait_substitution(
+            generics: trait_interface.trait_generics,
+            self_type: substituted_self,
+            trait_reference: substituted_trait,
+          )
+          None => types.no_substitution()
+        }
+        bind_remaining_generics(
+          instance,
+          signature,
+          bound_by_owner: owner,
+          arguments: instantiation.type_arguments,
+        )
+      }
+    }
+    CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => types.no_substitution()
+  }
+}
+
+fn find_function_inputs(type_value: types.Type) -> List[types.Type] {
+  match types.strip_view(type_value) {
+    Function(function_type) => {
+      var inputs: List[types.Type] = []
+      for input in function_type.inputs {
+        mut inputs.push(types.strip_view(input.value))
+      }
+      inputs
+    }
+    _ => []
+  }
+}
+
+fn contains_generic_parameter(generics: List[types.Generic], parameter: path.Parameter) -> Bool {
+  for generic in generics {
+    if generic.generic == parameter {
+      return true
+    }
+  }
+  false
+}
+
+fn find_associated_binding(
+  bindings: List[types.AssociatedTypeBinding],
+  name: String,
+) -> Option[types.Type] {
+  for binding in bindings {
+    if binding.name == name {
+      return Some(binding.value.copy())
+    }
+  }
+  None
+}
+
+fn find_projection_alternatives(
+  context: call_edges.Context,
+  signature: types.Signature,
+  call_substitution: types.Substitution,
+  arguments: List[List[Bound]],
+  base_parameter: path.Parameter,
+  projected_trait: types.TraitReference,
+  associated_name: String,
+) -> Option[List[List[Bound]]]
+  uses Panic, RunForever
+{
+  let is_signature_parameter =
+    contains_generic_parameter(signature.generics, parameter: base_parameter)
+      || types.is_self_parameter(base_parameter)
+  if !is_signature_parameter {
+    return None
+  }
+  if find_incomparable(
+    allow_projections: true,
+    context: context,
+    signature: signature,
+    parameter: base_parameter,
+  ) is Some(_)
+  {
+    return None
+  }
+  let base_argument = types.substitute(
+    call_substitution,
+    type_value: types.Type.Parameter(parameter: base_parameter.copy()),
+  )
+  let trait_instance = types.substitute_trait(call_substitution, trait_reference: projected_trait)
+  let resolved_impl = match resolve_evidence_option(
+    context.interface_table,
+    context.names_table,
+    substitution: types.no_substitution(),
+    self_type: base_argument,
+    trait_reference: trait_instance,
+    evidence: types.Evidence.Bound,
+  ) {
+    Impl(impl_path, ..) => Some(impl_path.copy())
+    DerivedForView(viewed, ..) => Some(viewed.copy())
+    Bound => None
+  }
+  match resolved_impl {
+    Some(impl_path) => match interface.find_impl_interface(context.interface_table, impl_path) {
+      Some(impl_interface) => {
+        let direct_associated =
+          if path.equal(projected_trait.trait_path, impl_interface.implements.trait_path) {
+            find_associated_binding(impl_interface.implements.associated, name: associated_name)
+          } else {
+            None
+          }
+        let projected = match direct_associated {
+          Some(associated) => Some(associated.copy())
+          None => match interface.project_associated_type(
+            context.interface_table,
+            context.names_table,
+            bounds: interface.Bounds.none(),
+            type_value: impl_interface.for_type,
+            trait_reference: projected_trait,
+            name: associated_name,
+          ) {
+            Ok(result_type) => result_type
+            Err(_) => None
+          }
+        }
+        match projected {
+          Some(projected_type) => match types.strip_view(projected_type) {
+            Parameter(impl_parameter) => {
+              var mentions_in_trait_arguments = false
+              for argument in impl_interface.implements.trait_arguments {
+                if mentions_argument(
+                  allow_projection_base: false,
+                  parameter: impl_parameter,
+                  argument: argument,
+                ) {
+                  mentions_in_trait_arguments = true
+                  break
+                }
+              }
+              if contains_generic_parameter(impl_interface.impl_generics, parameter: impl_parameter)
+                && !mentions_in_trait_arguments
+                && find_value_maker(
+                  context,
+                  generics: impl_interface.impl_generics,
+                  parameter: impl_parameter,
+                ) is None
+              {
+                match classify(
+                  context.interface_table,
+                  parameter: impl_parameter,
+                  visiting: [],
+                  type_value: impl_interface.for_type,
+                ) {
+                  Within => {
+                    var strengthened: List[List[Bound]] = []
+                    for alternative in list_alternatives(
+                      context.interface_table,
+                      signature,
+                      parameter: base_parameter,
+                      arguments: arguments,
+                    ) {
+                      mut strengthened.push(strengthen(alternative))
+                    }
+                    Some(own strengthened)
+                  }
+                  Whole => Some(
+                    list_alternatives(
+                      context.interface_table,
+                      signature,
+                      parameter: base_parameter,
+                      arguments: arguments,
+                    ),
+                  )
+                  Absent | Consumed | OutOfReach(_) => None
+                }
+              } else {
+                None
+              }
+            }
+            _ => None
+          }
+          None => None
+        }
+      }
+      None => None
+    }
+    None => None
+  }
+}
+
+fn list_function_argument_alternatives(
+  context: call_edges.Context,
+  signature: types.Signature,
+  call_substitution: types.Substitution,
+  arguments: List[List[Bound]],
+  type_value: types.Type,
+) -> List[Option[List[List[Bound]]]]
+  uses Panic, RunForever
+{
+  var results: List[Option[List[List[Bound]]]] = []
+  for input in find_function_inputs(type_value) {
+    let alternatives = match input {
+      Parameter(parameter) => {
+        if contains_generic_parameter(signature.generics, parameter)
+          && find_incomparable(
+            allow_projections: false,
+            context: context,
+            signature: signature,
+            parameter: parameter,
+          ) is None
+        {
+          Some(list_alternatives(context.interface_table, signature, parameter, arguments))
+        } else {
+          None
+        }
+      }
+      Projection(base, trait_reference, name) => match types.strip_view(base) {
+        Parameter(base_parameter) => find_projection_alternatives(
+          context,
+          signature,
+          call_substitution,
+          arguments,
+          base_parameter,
+          projected_trait: trait_reference,
+          associated_name: name,
+        )
+        _ => None
+      }
+      _ => None
+    }
+    mut results.push(own alternatives)
+  }
+  results
+}
+
+fn record_function_arguments(
+  context: call_edges.Context,
+  frame: WalkFrame,
+  tables: mut WalkTables,
+  signature: types.Signature,
+  call_substitution: types.Substitution,
+  arguments: List[List[Bound]],
+  call: mir.Call,
+)
+  uses Panic, RunForever
+{
+  let declared = list_declared_types(signature)
+  for position in 0..call.arguments.length() {
+    if position < declared.length() {
+      match call.arguments[position].function_argument {
+        Some(LambdaExpression(body, ..)) => {
+          let all_alternatives = list_function_argument_alternatives(
+            context,
+            signature,
+            call_substitution,
+            arguments,
+            type_value: declared[position],
+          )
+          for input_index in 0..all_alternatives.length() {
+            match all_alternatives[input_index] {
+              Some(alternatives) => {
+                let key = LambdaKey(
+                  code: frame.code_number,
+                  lambda: body,
+                  position: input_index,
+                )
+                var merged = match tables.lambda_alternatives.get(key) {
+                  Some(existing) => existing.copy()
+                  None => []
+                }
+                for alternative in alternatives {
+                  mut merged.push(alternative.copy())
+                }
+                mut tables.lambda_alternatives.insert(key, value: own merged)
+              }
+              None => {}
+            }
+          }
+        }
+        Some(FunctionReference(item_path, origin)) => {
+          let all_alternatives = list_function_argument_alternatives(
+            context,
+            signature,
+            call_substitution,
+            arguments,
+            type_value: declared[position],
+          )
+          var choices: List[PositionAlternatives] = []
+          for input_index in 0..all_alternatives.length() {
+            match all_alternatives[input_index] {
+              Some(alternatives) => mut choices.push(
+                PositionAlternatives(position: input_index, alternatives: alternatives.copy()),
+              )
+              None => {}
+            }
+          }
+          record_site(
+            mut tables,
+            origin,
+            target: item_path,
+            passage: catalog.Passage.FunctionValue(item_path: item_path.copy()),
+            raw_graphs: make_raw_graphs(choices),
+          )
+        }
+        None => {}
+      }
+    }
+  }
+}
+
+fn record_call(
+  context: call_edges.Context,
+  instance: types.Substitution,
+  frame: WalkFrame,
+  tables: mut WalkTables,
+  origin: core.Origin,
+  callee: mir.Callee,
+  arguments: List[List[Bound]],
+  call: Option[mir.Call],
+)
+  uses Panic, RunForever
+{
+  let resolution = call_edges.resolve_callee(
+    context.interface_table,
+    context.names_table,
+    instance,
+    target: callee.target,
+  )
+  match resolution.target {
+    Some(target) => {
+      var direct_arcs: List[RawArc] = []
+      for position in 0..arguments.length() {
+        for arc in make_raw_arcs(arguments[position], into: position) {
+          mut direct_arcs.push(arc)
+        }
+      }
+      record_site(
+        mut tables,
+        origin,
+        target,
+        passage: catalog.Passage.DirectCall,
+        raw_graphs: [own direct_arcs],
+      )
+    }
+    None => {}
+  }
+  let signature_callee = find_signature_callee(
+    context.interface_table,
+    context.names_table,
+    instance,
+    callee: callee.target,
+    resolution: resolution,
+  )
+  let signature_option = match signature_callee {
+    Some(callee_path) =>
+      read_signature_option(context.interface_table, context.names_table, item_path: callee_path)
+    None => None
+  }
+  match signature_option {
+    Some(signature) => {
+      let call_substitution = make_call_substitution(
+        context.interface_table,
+        context.names_table,
+        instance,
+        signature,
+        callee: callee.target,
+      )
+      for dictionary in resolution.dictionaries {
+        record_dictionary(context, mut tables, origin, signature, arguments, dictionary)
+      }
+      match call {
+        Some(call_value) => record_function_arguments(
+          context,
+          frame,
+          mut tables,
+          signature,
+          call_substitution,
+          arguments,
+          call: call_value,
+        )
+        None => {}
+      }
+    }
+    None => {
+      for dictionary in resolution.dictionaries {
+        for method_path in call_edges.list_dictionary_methods(dictionary) {
+          record_site(
+            mut tables,
+            origin,
+            target: method_path,
+            passage: catalog.Passage.Dictionary(owner: find_owner(method_path), incomparable: None),
+            raw_graphs: [[]],
+          )
+        }
+      }
+    }
+  }
+}
+
+fn join_branch_results(ends: List[BlockOutcome]) -> BlockOutcome {
+  var joined_state: Option[State] = None
+  var value: List[Bound] = []
+  var has_reached = false
+  for outcome in ends {
+    joined_state = join_states(joined_state, right: outcome.state)
+    if outcome.state is Some(_) {
+      if !has_reached {
+        value = outcome.value.copy()
+        has_reached = true
+      } else {
+        value = join_bounds(value, right: outcome.value)
+      }
+    }
+  }
+  BlockOutcome(state: own joined_state, value: own value)
+}
+
+fn walk_block(
+  context: call_edges.Context,
+  instance: types.Substitution,
+  frame: WalkFrame,
+  tables: mut WalkTables,
+  initial_state: State,
+  block: mir.Block,
+) -> BlockOutcome
+  uses Panic, RunForever
+{
+  var current_state: Option[State] = Some(initial_state.copy())
+  for statement in block.statements {
+    match current_state {
+      Some(state) => {
+        current_state = walk_statement(context, instance, frame, mut tables, state, statement)
+      }
+      None => {
+        let _ = walk_statement(
+          context,
+          instance,
+          frame,
+          mut tables,
+          state: empty_state(),
+          statement: statement,
+        )
+        current_state = None
+      }
+    }
+  }
+  let value = match current_state {
+    Some(state) => match block.value {
+      Some(operand) => relate_operand(state, operand)
+      None => []
+    }
+    None => []
+  }
+  BlockOutcome(state: own current_state, value: own value)
+}
+
+fn walk_condition(
+  context: call_edges.Context,
+  instance: types.Substitution,
+  frame: WalkFrame,
+  tables: mut WalkTables,
+  initial_state: State,
+  block: mir.Block,
+) -> OutcomePair
+  uses Panic, RunForever
+{
+  let block_outcome = walk_block(context, instance, frame, mut tables, initial_state, block)
+  match block_outcome.state {
+    None => OutcomePair(when_true: None, when_false: None)
+    Some(state) => match block.value {
+      Some(Immediate(value: Boolean(true), ..)) =>
+        OutcomePair(when_true: Some(state.copy()), when_false: None)
+      Some(Immediate(value: Boolean(false), ..)) =>
+        OutcomePair(when_true: None, when_false: Some(state.copy()))
+      Some(Use(place, ..)) if place.projections.is_empty() => match place.root {
+        Local(local) => match state.outcomes.get(local) {
+          Some(outcome) => outcome.copy()
+          None => OutcomePair(when_true: Some(state.copy()), when_false: Some(state.copy()))
+        }
+        Constant(..) | Literal(..) =>
+          OutcomePair(when_true: Some(state.copy()), when_false: Some(state.copy()))
+      }
+      _ => OutcomePair(when_true: Some(state.copy()), when_false: Some(state.copy()))
+    }
+  }
+}
+
+fn walk_connective(
+  context: call_edges.Context,
+  instance: types.Substitution,
+  frame: WalkFrame,
+  tables: mut WalkTables,
+  state: State,
+  connective: language.Connective,
+  left: mir.Block,
+  right: mir.Block,
+) -> OutcomePair
+  uses Panic, RunForever
+{
+  let left_outcome = walk_condition(context, instance, frame, mut tables, initial_state: state, block: left)
+  let enter_right = match connective {
+    And | Implies => left_outcome.when_true.copy()
+    Or => left_outcome.when_false.copy()
+  }
+  let right_outcome = match enter_right {
+    Some(after_left) =>
+      walk_condition(context, instance, frame, mut tables, initial_state: after_left, block: right)
+    None => OutcomePair(when_true: None, when_false: None)
+  }
+  match connective {
+    And => OutcomePair(
+      when_true: own right_outcome.when_true,
+      when_false: join_states(left_outcome.when_false, right: right_outcome.when_false),
+    )
+    Or => OutcomePair(
+      when_true: join_states(left_outcome.when_true, right: right_outcome.when_true),
+      when_false: own right_outcome.when_false,
+    )
+    Implies => OutcomePair(
+      when_true: join_states(left_outcome.when_false, right: right_outcome.when_true),
+      when_false: own right_outcome.when_false,
+    )
+  }
+}
+
+fn walk_lambda(
+  context: call_edges.Context,
+  instance: types.Substitution,
+  frame: WalkFrame,
+  tables: mut WalkTables,
+  state: State,
+  body: UInt64,
+  captures: List[mir.Capture],
+)
+  uses Panic, RunForever
+{
+  let lambda = frame.lambdas[body]
+  let lambda_frame = WalkFrame(
+    code_number: frame.code_number,
+    lambdas: frame.lambdas.copy(),
+    scope: lambda.locals.copy(),
+  )
+  var start = empty_state()
+  let capture_count = if lambda.captures.length() < captures.length() {
+    lambda.captures.length()
+  } else {
+    captures.length()
+  }
+  for index in 0..capture_count {
+    start = assign_local(
+      start,
+      local: lambda.captures[index],
+      bounds: relate_place(state, place: captures[index].place),
+    )
+  }
+  for position in 0..lambda.parameters.length() {
+    start = assign_local(
+      start,
+      local: lambda.parameters[position],
+      bounds: [
+        Bound(
+          limit: Source.LambdaParameter(
+            code: frame.code_number,
+            lambda: body,
+            position: position,
+          ),
+          is_strict: false,
+        ),
+      ],
+    )
+  }
+  let _ = walk_block(
+    context,
+    instance,
+    frame: lambda_frame,
+    tables: mut tables,
+    initial_state: start,
+    block: lambda.code,
+  )
+}
+
+fn walk_nested_code(
+  context: call_edges.Context,
+  instance: types.Substitution,
+  frame: WalkFrame,
+  tables: mut WalkTables,
+  state: State,
+  code: mir.Tree,
+)
+  uses Panic, RunForever
+{
+  let nested_number = tables.count_codes
+  tables.count_codes = nested_number + 1
+  let nested_frame = WalkFrame(
+    code_number: nested_number,
+    lambdas: code.lambdas.copy(),
+    scope: code.body.locals.copy(),
+  )
+  var start = empty_state()
+  for local in code.body.parameters {
+    match code.body.locals[local].kind {
+      Source(local: source_local, ..) => {
+        var matched_bounds: List[List[Bound]] = []
+        for outer_local in 0..frame.scope.length() {
+          match frame.scope[outer_local].kind {
+            Source(local: candidate, ..) if candidate == source_local => {
+              let existing = match state.bounds.get(outer_local) {
+                Some(bounds) => bounds.copy()
+                None => []
+              }
+              mut matched_bounds.push(own existing)
+            }
+            _ => {}
+          }
+        }
+        let related = if matched_bounds.is_empty() {
+          []
+        } else {
+          var combined = matched_bounds[0].copy()
+          for index in 1..matched_bounds.length() {
+            combined = join_bounds(combined, right: matched_bounds[index])
+          }
+          combined
+        }
+        start = assign_local(start, local, bounds: related)
+      }
+      Temporary | Lent(_) => {}
+    }
+  }
+  let _ = walk_block(
+    context,
+    instance,
+    frame: nested_frame,
+    tables: mut tables,
+    initial_state: start,
+    block: code.body.code,
+  )
+}
+
+fn assign_choice_result(
+  target: mir.Place,
+  statement: mir.Statement,
+  ends: List[BlockOutcome],
+) -> Option[State] {
+  let joined = join_branch_results(ends)
+  match joined.state {
+    Some(state) => match target.root {
+      Local(local) if target.projections.is_empty() =>
+        Some(assign_local(state, local, bounds: joined.value))
+      _ => Some(forget_written_places(state, statement))
+    }
+    None => None
+  }
+}
+
+fn relate_call_arguments(state: State, call: mir.Call) -> List[List[Bound]] {
+  var related: List[List[Bound]] = []
+  for argument in call.arguments {
+    mut related.push(relate_operand(state, operand: argument.value))
+  }
+  related
+}
+
+fn walk_statement(
+  context: call_edges.Context,
+  instance: types.Substitution,
+  frame: WalkFrame,
+  tables: mut WalkTables,
+  state: State,
+  statement: mir.Statement,
+) -> Option[State]
+  uses Panic, RunForever
+{
+  let origin = call_edges.locate_call(statement)
+  match statement.kind {
+    Basic(Assign(target, value)) => {
+      if target.projections.is_empty() {
+        match target.root {
+          Local(local) => match find_assigned_outcome(state, value) {
+            Some(outcome) => return record_outcome(local, outcome)
+            None => {}
+          }
+          Constant(..) | Literal(..) => {}
+        }
+      }
+      match value {
+        Lambda(body, captures, ..) =>
+          walk_lambda(context, instance, frame, mut tables, state, body, captures)
+        Specification(Quantified(matches, body, ..)) => {
+          let match_outcome =
+            walk_condition(context, instance, frame, mut tables, initial_state: state, block: matches)
+          let matched_state = match match_outcome.when_true {
+            Some(matched) => matched.copy()
+            None => state.copy()
+          }
+          let _ = walk_block(context, instance, frame, mut tables, initial_state: matched_state, block: body)
+        }
+        _ => {}
+      }
+      let bounds = relate_rvalue(state, value)
+      let after_write = forget_written_places(state, statement)
+      match target.root {
+        Local(local) if target.projections.is_empty() =>
+          Some(assign_local(after_write, local, bounds))
+        _ => Some(own after_write)
+      }
+    }
+    Basic(Call(call, ..) | Lend(call, ..)) => {
+      record_call(
+        context,
+        instance,
+        frame,
+        mut tables,
+        origin,
+        callee: call.callee,
+        arguments: relate_call_arguments(state, call),
+        call: Some(call.copy()),
+      )
+      Some(forget_written_places(state, statement))
+    }
+    For(iteration, bindings, body, elements, ..) => {
+      match iteration {
+        Pull(cursor, next, ..) => record_call(
+          context,
+          instance,
+          frame,
+          mut tables,
+          origin,
+          callee: next,
+          arguments: [relate_place(state, place: cursor)],
+          call: None,
+        )
+        Range(..) => {}
+      }
+      var written: List[UInt64] = []
+      collect_written_locals(bindings, written: mut written)
+      collect_written_locals(body, written: mut written)
+      match elements {
+        Some(loop_elements) => collect_written_locals(loop_elements.count, written: mut written)
+        None => {}
+      }
+      let looping = forget_locals(forget_written_places(state, statement), locals: written)
+      match elements {
+        Some(loop_elements) => {
+          let _ = walk_block(
+            context,
+            instance,
+            frame,
+            mut tables,
+            initial_state: looping,
+            block: loop_elements.count,
+          )
+        }
+        None => {}
+      }
+      match walk_block(context, instance, frame, mut tables, initial_state: looping, block: bindings).state {
+        Some(bound) => {
+          let _ = walk_block(context, instance, frame, mut tables, initial_state: bound, block: body)
+        }
+        None => {}
+      }
+      Some(own looping)
+    }
+    While(condition, body, failed, ..) => {
+      let failed_block = mir.Block(statements: failed.copy(), value: None)
+      var written: List[UInt64] = []
+      collect_written_locals(condition, written: mut written)
+      collect_written_locals(body, written: mut written)
+      collect_written_locals(failed_block, written: mut written)
+      let looping = forget_locals(state, locals: written)
+      let condition_outcome =
+        walk_condition(context, instance, frame, mut tables, initial_state: looping, block: condition)
+      match condition_outcome.when_true {
+        Some(tested) => {
+          let _ = walk_block(context, instance, frame, mut tables, initial_state: tested, block: body)
+        }
+        None => {}
+      }
+      match condition_outcome.when_false {
+        Some(tested) => {
+          let _ = walk_block(
+            context,
+            instance,
+            frame,
+            mut tables,
+            initial_state: tested,
+            block: failed_block,
+          )
+        }
+        None => {}
+      }
+      Some(own looping)
+    }
+    Choose(target, choice: Connective(connective, left, right)) => {
+      let outcome =
+        walk_connective(context, instance, frame, mut tables, state, connective, left, right)
+      match target.root {
+        Local(local) if target.projections.is_empty() => record_outcome(local, outcome)
+        _ => match join_states(outcome.when_true, right: outcome.when_false) {
+          Some(joined) => Some(forget_written_places(joined, statement))
+          None => None
+        }
+      }
+    }
+    Choose(target, choice: Cases(cases)) => {
+      var ends: List[BlockOutcome] = []
+      for arm in cases {
+        let tested =
+          walk_condition(context, instance, frame, mut tables, initial_state: state, block: arm.tests).when_true
+        let guarded = match tested {
+          Some(tested_state) => match arm.guard {
+            Some(guard_block) => walk_condition(
+              context,
+              instance,
+              frame,
+              mut tables,
+              initial_state: tested_state,
+              block: guard_block,
+            ).when_true
+            None => Some(tested_state.copy())
+          }
+          None => None
+        }
+        match guarded {
+          Some(guarded_state) => mut ends.push(
+            walk_block(
+              context,
+              instance,
+              frame,
+              mut tables,
+              initial_state: guarded_state,
+              block: arm.value,
+            ),
+          )
+          None => mut ends.push(BlockOutcome(state: None, value: []))
+        }
+      }
+      assign_choice_result(target, statement, ends)
+    }
+    Choose(target, choice: Conditional(condition, then_branch, else_branch)) => {
+      let outcome =
+        walk_condition(context, instance, frame, mut tables, initial_state: state, block: condition)
+      var ends: List[BlockOutcome] = []
+      match outcome.when_true {
+        Some(tested) => mut ends.push(
+          walk_block(context, instance, frame, mut tables, initial_state: tested, block: then_branch),
+        )
+        None => {}
+      }
+      match outcome.when_false {
+        Some(tested) => mut ends.push(
+          walk_block(context, instance, frame, mut tables, initial_state: tested, block: else_branch),
+        )
+        None => {}
+      }
+      assign_choice_result(target, statement, ends)
+    }
+    Fork(branches, ..) => {
+      var joined: Option[State] = None
+      for branch in branches {
+        let branch_state =
+          walk_block(context, instance, frame, mut tables, initial_state: state, block: branch).state
+        joined = join_states(joined, right: branch_state)
+      }
+      joined
+    }
+    Provide(body, ..) => {
+      match walk_block(context, instance, frame, mut tables, initial_state: state, block: body).state {
+        Some(after_body) => Some(forget_written_places(after_body, statement))
+        None => None
+      }
+    }
+    Resume(exits, ..) => {
+      var joined: Option[State] = None
+      for exit in exits {
+        let exit_state = walk_block(
+          context,
+          instance,
+          frame,
+          mut tables,
+          initial_state: state,
+          block: exit.resumed,
+        ).state
+        joined = join_states(joined, right: exit_state)
+      }
+      joined
+    }
+    AssertByBitVector(code, ..) =>
+      walk_block(context, instance, frame, mut tables, initial_state: state, block: code).state
+    Basic(Proof(code) | EvaluatedAssert(code)) => {
+      walk_nested_code(context, instance, frame, mut tables, state, code)
+      Some(state.copy())
+    }
+    Basic(GhostAssert(..)) => Some(state.copy())
+    Basic(Live(_) | Dead(_) | Assert(_) | Echo(_) | LoanEnd(_) | LoanStart(..)) =>
+      Some(forget_written_places(state, statement))
+    Yield(..) => Some(state.copy())
+    Jump(Return(_) | Break | Continue | Cancel(..) | Unreachable | WrittenUnreachable | Todo) => None
+  }
+}
+
+fn find_first_lambda_key(raw: List[RawArc]) -> Option[LambdaKey] {
+  var smallest: Option[LambdaKey] = None
+  for arc in raw {
+    match arc.from {
+      LambdaParameter(code, lambda, position) => {
+        let candidate = LambdaKey(code, lambda, position)
+        match smallest {
+          None => smallest = Some(candidate)
+          Some(current) => {
+            if candidate.compare(current) == Ordering.Less {
+              smallest = Some(candidate)
+            }
+          }
+        }
+      }
+      Parameter(_) => {}
+    }
+  }
+  smallest
+}
+
+fn substitute_lambda_key(
+  raw: List[RawArc],
+  key: LambdaKey,
+  alternative: Option[List[Bound]],
+) -> List[RawArc] {
+  var substituted: List[RawArc] = []
+  for arc in raw {
+    match arc.from {
+      LambdaParameter(code, lambda, position) => {
+        if code == key.code && lambda == key.lambda && position == key.position {
+          match alternative {
+            Some(bounds) => {
+              for bound in bounds {
+                mut substituted.push(
+                  RawArc(
+                    from: bound.limit.copy(),
+                    into: arc.into,
+                    is_strict_arc: arc.is_strict_arc || bound.is_strict,
+                  ),
+                )
+              }
+            }
+            None => {}
+          }
+        } else {
+          mut substituted.push(arc.copy())
+        }
+      }
+      _ => mut substituted.push(arc.copy())
+    }
+  }
+  substituted
+}
+
+fn expand_graph(tables: WalkTables, depth: UInt64, raw: List[RawArc]) -> List[List[Arc]]
+  uses RunForever
+{
+  match find_first_lambda_key(raw) {
+    None => {
+      var arcs: List[Arc] = []
+      for arc in raw {
+        match arc.from {
+          Parameter(source) => mut arcs.push(
+            Arc(source, target: arc.into, is_strict: arc.is_strict_arc),
+          )
+          LambdaParameter(..) => {}
+        }
+      }
+      [normalize_graph(arcs)]
+    }
+    Some(key) => {
+      let alternatives: List[List[Bound]] = if depth > 4 {
+        []
+      } else {
+        match tables.lambda_alternatives.get(key) {
+          Some(existing) => existing.copy()
+          None => []
+        }
+      }
+      if alternatives.is_empty() {
+        expand_graph(
+          tables,
+          depth: depth + 1,
+          raw: substitute_lambda_key(raw, key, alternative: None),
+        )
+      } else {
+        var expanded: List[List[Arc]] = []
+        for alternative in alternatives {
+          for graph in expand_graph(
+            tables,
+            depth: depth + 1,
+            raw: substitute_lambda_key(raw, key, alternative: Some(alternative.copy())),
+          ) {
+            mut expanded.push(graph.copy())
+          }
+        }
+        expanded
+      }
+    }
+  }
+}
+
+fn collect_called_statements(statements: mut List[mir.Statement], code: mir.Tree)
+  uses RunForever
+{
+  mir.iter_run_code(
+    mut statements,
+    code,
+    visit: fn(collected, statement) {
+      mut collected.push(statement.copy())
+      match statement.kind {
+        Basic(Proof(nested) | EvaluatedAssert(nested)) =>
+          collect_called_statements(mut collected, code: nested)
+        _ => {}
+      }
+    },
+  )
+}
+
+fn states_decreases(context: call_edges.Context, item_path: path.ItemPath) -> Bool
+  uses Panic
+{
+  match find_contract(context, item_path) {
+    Some(contract) => !contract.decreases_clauses.is_empty()
+    None => false
+  }
+}
+
+fn record_unrelated_site(
+  tables: mut WalkTables,
+  origin: core.Origin,
+  target: path.ItemPath,
+  passage: catalog.Passage,
+) {
+  let key = SiteKey(origin: origin.copy(), target_key: path.show(target))
+  if !tables.recorded.contains(key) {
+    record_site(mut tables, origin, target, passage, raw_graphs: [[]])
+  }
+}
+
+fn list_sites(
+  context: call_edges.Context,
+  instance: types.Substitution,
+  code: mir.Tree,
+) -> List[Site]
+  uses Panic, RunForever
+{
+  var tables = WalkTables(
+    recorded: Map.with_capacity(16),
+    site_keys: [],
+    lambda_alternatives: Map.with_capacity(4),
+    count_codes: 1,
+  )
+  let root_frame = WalkFrame(
+    code_number: 0,
+    lambdas: code.lambdas.copy(),
+    scope: code.body.locals.copy(),
+  )
+  var start = empty_state()
+  for position in 0..code.body.parameters.length() {
+    start = assign_local(
+      start,
+      local: code.body.parameters[position],
+      bounds: [Bound(limit: Source.Parameter(position), is_strict: false)],
+    )
+  }
+  let _ = walk_block(
+    context,
+    instance,
+    frame: root_frame,
+    tables: mut tables,
+    initial_state: start,
+    block: code.body.code,
+  )
+  var called_statements: List[mir.Statement] = []
+  collect_called_statements(mut called_statements, code)
+  for statement in called_statements {
+    let origin = call_edges.locate_call(statement)
+    for edge in call_edges.list_statement_edges(
+      context.interface_table,
+      context.names_table,
+      instance,
+      statement,
+    ) {
+      match edge {
+        Calls(target) =>
+          record_unrelated_site(mut tables, origin, target, passage: catalog.Passage.DirectCall)
+        Passes(argument: Dictionary, code: targets) => {
+          for target in targets {
+            record_unrelated_site(
+              mut tables,
+              origin,
+              target,
+              passage: catalog.Passage.Dictionary(owner: find_owner(target), incomparable: None),
+            )
+          }
+        }
+        Passes(argument: FunctionValue(function_path), code: targets) => {
+          for target in targets {
+            record_unrelated_site(
+              mut tables,
+              origin,
+              target,
+              passage: catalog.Passage.FunctionValue(item_path: function_path.copy()),
+            )
+          }
+        }
+        Passes(argument: Handler, ..) => {}
+      }
+    }
+  }
+  var sites: List[Site] = []
+  for key in tables.site_keys {
+    match tables.recorded.get(key) {
+      Some(recorded) => {
+        var expanded: List[List[Arc]] = []
+        for raw_graph in recorded.raw_graphs {
+          for graph in expand_graph(tables, depth: 0, raw: raw_graph) {
+            mut expanded.push(graph.copy())
+          }
+        }
+        mut sites.push(
+          Site(
+            origin: recorded.origin.copy(),
+            target: recorded.target.copy(),
+            graphs: sort_unique_graphs(own expanded),
+            passage: recorded.passage.copy(),
+          ),
+        )
+      }
+      None => {}
+    }
+  }
+  mut sites.sort_by_stable(fn(left, right) { compare_site(left, right) })
+  sites
+}
+
+fn is_ranked_type(type_value: types.Type) -> Bool {
+  let stripped = types.strip_view(type_value)
+  match stripped {
+    Named(..) => types.find_builtin(stripped) is None
+    _ => false
+  }
+}
+
+public fn summarize(context: call_edges.Context, item_path: path.ItemPath) -> Summary
+  uses Panic, RunForever
+{
+  match call_edges.find_code(context, item_path) {
+    Some(code) if !states_decreases(context, item_path) => {
+      let instance = call_edges.find_instance(context, item_path)
+      let sites = list_sites(context, instance, code)
+      var ranked_parameters: List[UInt64] = []
+      for position in 0..code.body.parameters.length() {
+        let local = code.body.parameters[position]
+        let substituted = types.substitute(instance, type_value: code.body.locals[local].local_type)
+        if is_ranked_type(substituted) {
+          mut ranked_parameters.push(position)
+        }
+      }
+      Summary(sites: own sites, ranked_parameters: own ranked_parameters)
+    }
+    Some(_) | None => Summary(sites: [], ranked_parameters: [])
+  }
+}
