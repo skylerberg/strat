@@ -1024,6 +1024,21 @@ Every stage of stage0 is tested the same way:
 stage1 follows the structure of the program rather than the units of
 stage0's database.
 
+### Syntax tree
+
+- **A container holds its methods.** `Trait`, `Impl` and `Capability`
+  keep their methods in `methods: List[Definition]`, and the parser parses
+  each method where it appears.
+- **A definition numbers its own nodes.** A method's node ids index the
+  method's span table, not its container's. A walk over a definition's
+  nodes therefore never descends into `methods`; each method is walked as a
+  definition of its own.
+- **A definition carries what later stages read about its syntax.**
+  `Definition.spans` gives each node's span in the file,
+  `Definition.broken_parts` lists the parts that hold a syntax error, and
+  `Definition.resolved_names` maps a name in derived code to the item it
+  names, so the name resolves to that item whatever the file imports.
+
 ### Declarations
 
 - **`names.Program` holds every declared definition.** Declaration gives
