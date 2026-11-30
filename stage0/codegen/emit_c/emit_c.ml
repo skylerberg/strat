@@ -344,14 +344,33 @@ let list_copies ~is_worked_on ~find_fragment (fragment : fragment) =
         (List.sort_uniq Lowered.Item.compare fragment.called)
   | _ -> []
 
-let render_unit env (profile : Profile.t) ~resolve_position ~is_worked_on ~find_fragment fragment =
+let render_units env (profile : Profile.t) ~resolve_position ~is_worked_on ~find_fragment fragments
+    =
+  let included = Item_table.create (List.length fragments) in
+  List.iter (fun (fragment : fragment) -> Item_table.replace included fragment.item ()) fragments;
   let copies =
     match profile with
-    | Development -> list_copies ~is_worked_on ~find_fragment fragment
+    | Development ->
+        let added = Item_table.create 16 in
+        List.concat_map
+          (fun fragment ->
+            List.filter
+              (fun (copy : fragment) ->
+                if Item_table.mem included copy.item || Item_table.mem added copy.item then false
+                else begin
+                  Item_table.replace added copy.item ();
+                  true
+                end)
+              (list_copies ~is_worked_on ~find_fragment fragment))
+          fragments
     | Release -> []
   in
   render_file env profile ~resolve_position
-    ((fragment, External) :: List.map (fun copy -> (copy, Internal)) copies)
+    (List.map (fun fragment -> (fragment, External)) fragments
+    @ List.map (fun copy -> (copy, Internal)) copies)
+
+let render_unit env profile ~resolve_position ~is_worked_on ~find_fragment fragment =
+  render_units env profile ~resolve_position ~is_worked_on ~find_fragment [ fragment ]
 
 let render_sites_file ~resolve_position:resolve sites =
   let positions = List.map (fun site -> (site, resolve site)) (List.sort_uniq compare sites) in
