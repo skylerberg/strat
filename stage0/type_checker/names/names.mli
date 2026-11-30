@@ -39,10 +39,14 @@ val is_visible_to_package : package:Path.package -> Path.module_ -> visibility -
 
 type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
 
-type lookups = {
-  find : Path.module_ -> string -> entry option;
-  list_imports : key -> (string * Path.module_) list;
+type symbol_table = {
+  find_entry : Path.module_ -> string -> entry option;
   module_exists : Path.module_ -> bool;
+}
+
+type lookups = {
+  symbols : symbol_table;
+  list_imports : key -> (string * Path.module_) list;
   split_module : string list -> Path.module_ option;
   list_dependency_names : Path.package -> Path.package list;
   find_key : Path.t -> key option;
@@ -76,6 +80,7 @@ val find_definition : lookups -> Path.t -> (key * Syntax.definition) option
 
 type generic_kind = Type_kind | Value_kind
 
+val list_parameter_names : Syntax.generic_parameter list -> string list
 val find_syntax_error : lookups -> key -> Parts.part -> Catalog.reported option
 val is_broken : lookups -> key -> Parts.part -> bool
 val list_builtin_generics : Language.Builtin_type.t -> (string * generic_kind) list
@@ -84,7 +89,7 @@ val find_generics : lookups -> Path.t -> (string * generic_kind) list option
 type 'visible lookup = Visible of 'visible | Hidden of (Path.t * visibility) | Absent
 
 val lookup_in :
-  lookups ->
+  symbol_table ->
   from:Path.module_ ->
   Path.module_ ->
   string ->
@@ -97,4 +102,4 @@ val map_visible : ('visible -> 'converted) -> 'visible lookup -> 'converted look
 val list_declaring_trait_lookups :
   lookups -> visible_packages:Path.package list -> from:Path.module_ -> string -> Path.t lookup list
 
-val find_kind : lookups -> Path.t -> named option
+val find_kind : symbol_table -> Path.t -> named option

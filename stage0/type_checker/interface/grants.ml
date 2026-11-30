@@ -3,7 +3,7 @@ let resolve_capability (names : Names.lookups) ~package (capability : Grant.capa
   let find_visible_capability (module_ : Path.module_) name =
     if not (Names.is_visible_module names ~from:{ package; modules = [] } module_) then None
     else
-      match names.find module_ name with
+      match names.symbols.find_entry module_ name with
       | Some { kind = Capability; visibility; _ }
         when Names.is_visible_to_package ~package module_ visibility ->
           Some (Path.Top { module_; name })

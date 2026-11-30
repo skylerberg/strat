@@ -65,10 +65,14 @@ let is_visible_to_package ~(package : Path.package) (module_ : Path.module_) vis
 
 type law_proof_name = { trait : Path.t; law : string; type_head : Path.t }
 
-type lookups = {
-  find : Path.module_ -> string -> entry option;
-  list_imports : key -> (string * Path.module_) list;
+type symbol_table = {
+  find_entry : Path.module_ -> string -> entry option;
   module_exists : Path.module_ -> bool;
+}
+
+type lookups = {
+  symbols : symbol_table;
+  list_imports : key -> (string * Path.module_) list;
   split_module : string list -> Path.module_ option;
   list_dependency_names : Path.package -> Path.package list;
   find_key : Path.t -> key option;
@@ -109,7 +113,7 @@ let is_visible_module lookups ~(from : Path.module_) (module_ : Path.module_) =
   is_package_visible ~from
     ~dependencies:(lookups.list_dependency_names from.package)
     module_.package
-  && lookups.module_exists module_
+  && lookups.symbols.module_exists module_
 
 type source = {
   read_text : key -> string;
@@ -126,6 +130,14 @@ let find_definition lookups path =
   Option.map (fun key -> (key, lookups.read_definition key)) (lookups.find_key path)
 
 type generic_kind = Type_kind | Value_kind
+
+let list_parameter_names (generics : Syntax.generic_parameter list) =
+  List.filter_map
+    (fun (generic : Syntax.generic_parameter) ->
+      match generic.kind with
+      | Type_parameter (name, _) | Value_parameter (name, _) -> Some name.text
+      | Generic_error -> None)
+    generics
 
 let list_generic_kinds (generics : Syntax.generic_parameter list) =
   List.filter_map
@@ -159,10 +171,10 @@ let find_generics lookups (path : Path.t) =
             | _ -> None)
       | None -> None)
 
-let find_kind lookups (path : Path.t) =
+let find_kind symbols (path : Path.t) =
   match path with
   | Top { module_; name } ->
-      Option.map (fun (entry : entry) -> entry.kind) (lookups.find module_ name)
+      Option.map (fun (entry : entry) -> entry.kind) (symbols.find_entry module_ name)
   | _ -> None
 
 type 'visible lookup = Visible of 'visible | Hidden of (Path.t * visibility) | Absent
@@ -170,8 +182,8 @@ type 'visible lookup = Visible of 'visible | Hidden of (Path.t * visibility) | A
 let is_visible ~(from : Path.module_) (module_ : Path.module_) visibility =
   module_ = from || is_public visibility || (visibility = Internal && module_.package = from.package)
 
-let lookup_in lookups ~(from : Path.module_) module_ name ~is_kind =
-  match lookups.find module_ name with
+let lookup_in symbols ~(from : Path.module_) module_ name ~is_kind =
+  match symbols.find_entry module_ name with
   | Some item when is_kind item.kind ->
       let path : Path.t = Top { module_; name } in
       if is_visible ~from module_ item.visibility then Visible (item, path)
@@ -199,7 +211,7 @@ let list_declaring_trait_lookups lookups ~visible_packages ~(from : Path.module_
           match trait with
           | Top { module_; name = trait_name } ->
               map_visible snd
-                (lookup_in lookups ~from module_ trait_name ~is_kind:(fun (kind : named) ->
+                (lookup_in lookups.symbols ~from module_ trait_name ~is_kind:(fun (kind : named) ->
                      kind = Trait))
           | _ ->
               Compiler_bug.raise_bug ~stage:"Names" "the trait %s is not a top-level definition"

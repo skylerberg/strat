@@ -39,13 +39,13 @@ let list_shown_declarations (names : Names.lookups) packages =
 
 let find_module (names : Names.lookups) written =
   match names.split_module written with
-  | Some module_ when names.module_exists module_ -> Some module_
+  | Some module_ when names.symbols.module_exists module_ -> Some module_
   | Some _ | None -> None
 
 let list_bare_name_modules (names : Names.lookups) packages name =
   match
     List.filter
-      (fun module_ -> Option.is_some (names.find module_ name))
+      (fun module_ -> Option.is_some (names.symbols.find_entry module_ name))
       (List.map (fun package : Path.module_ -> { package; modules = [] }) packages)
   with
   | [] -> Option.to_list (Resolve.Prelude.find_type name)
@@ -61,7 +61,7 @@ let resolve_exactly (names : Names.lookups) packages written =
       | name :: reversed_prefix ->
           List.filter_map
             (fun (module_ : Path.module_) ->
-              match names.find module_ name with
+              match names.symbols.find_entry module_ name with
               | Some entry when is_visible packages module_ entry.visibility ->
                   Some (Definition (Top { module_; name }))
               | Some _ | None -> None)

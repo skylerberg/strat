@@ -4,10 +4,6 @@ module Item_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Path.file * int
 end))
 
-module File_table = Hashtbl.Make (Structural_key.Make (struct
-  type t = Path.file
-end))
-
 let convert_visibility : Syntax.visibility option -> Names.visibility = function
   | None -> Private
   | Some Internal -> Internal
@@ -65,68 +61,60 @@ let builtin_entries =
         })
       Intrinsic.operations
 
-let find_head_type (lookups : Names.lookups) ~(from : Path.module_) ~imports (path : Syntax.path) =
-  match path.resolved with
-  | Some target ->
-      let kind = Option.value ~default:Names.Type (Names.find_kind lookups target) in
-      Some
-        ( ({ name = path.last.text; kind; visibility = Public; generic = false } : Names.entry),
-          target )
-  | None -> (
-      match path.modules with
-      | [] -> Scope.find_bare_type lookups ~from path.last.text
-      | first :: rest -> (
+type scope = {
+  symbols : Names.symbol_table;
+  visible_packages : Path.package list;
+  file : Path.file;
+  imports : (string * Path.module_) list;
+}
+
+let find_type_path scope (path : Syntax.path) =
+  let from = scope.file.module_ in
+  match (path.resolved, path.modules) with
+  | Some target, _ -> Some target
+  | None, [] -> Option.map snd (Scope.find_bare_type scope.symbols ~from path.last.text)
+  | None, first :: rest -> (
+      match
+        Scope.lookup_module scope.symbols ~visible_packages:scope.visible_packages ~from
+          ~imports:scope.imports first.text
+          (List.map (fun (name : Syntax.name) -> name.text) rest)
+      with
+      | Found_module { module_; _ } -> (
           match
-            Scope.lookup_module lookups
-              ~visible_packages:(Names.list_visible_packages lookups from.package)
-              ~from ~imports first.text
-              (List.map (fun (name : Syntax.name) -> name.text) rest)
+            Names.lookup_in scope.symbols ~from module_ path.last.text ~is_kind:Names.is_type_kind
           with
-          | Found_module { module_; _ } -> (
-              match
-                Names.lookup_in lookups ~from module_ path.last.text ~is_kind:Names.is_type_kind
-              with
-              | Visible (item, path) -> Some (item, path)
-              | Hidden _ | Absent -> None)
-          | Restricted_module | Ambiguous_module _ | No_module | No_package -> None))
+          | Visible (_, path) -> Some path
+          | Hidden _ | Absent -> None)
+      | Restricted_module | Ambiguous_module _ | No_module | No_package -> None)
 
 let make_unresolved_path (file : Path.file) names : Path.t = Unresolved { file; names }
 
-let resolve_type_path (lookups : Names.lookups) ~(file : Path.file) ~imports (path : Syntax.path) :
-    Path.t =
-  match find_head_type lookups ~from:file.module_ ~imports path with
-  | Some (_, resolved) -> resolved
+let resolve_type_path scope (path : Syntax.path) : Path.t =
+  match find_type_path scope path with
+  | Some resolved -> resolved
   | None ->
-      make_unresolved_path file
+      make_unresolved_path scope.file
         (List.map (fun (name : Syntax.name) -> name.text) (path.modules @ [ path.last ]))
 
-let list_parameter_names (generics : Syntax.generic_parameter list) =
-  List.filter_map
-    (fun (generic : Syntax.generic_parameter) ->
-      match generic.kind with
-      | Type_parameter (name, _) | Value_parameter (name, _) -> Some name.text
-      | Generic_error -> None)
-    generics
-
-let resolve_count (lookups : Names.lookups) ~(file : Path.file) ~parameters (name : Syntax.name) :
-    Path.argument =
+let resolve_count scope ~parameters (name : Syntax.name) : Path.argument =
+  let module_ = scope.file.module_ in
   if List.mem name.text parameters then Parameter name.text
   else
-    match lookups.find file.module_ name.text with
-    | Some { kind = Constant; _ } -> Constant (Top { module_ = file.module_; name = name.text })
-    | _ -> Constant (make_unresolved_path file [ name.text ])
+    match scope.symbols.find_entry module_ name.text with
+    | Some { kind = Constant; _ } -> Constant (Top { module_; name = name.text })
+    | _ -> Constant (make_unresolved_path scope.file [ name.text ])
 
-let rec resolve_reference (lookups : Names.lookups) ~file ~imports ~spell ~parameters ~self
-    (written : Syntax.path_type) : Path.reference =
-  let resolve_local_argument = resolve_argument lookups ~file ~imports ~spell ~parameters ~self in
+let rec resolve_reference scope ~spell ~parameters ~self (written : Syntax.path_type) :
+    Path.reference =
+  let resolve_local_argument = resolve_argument scope ~spell ~parameters ~self in
   {
-    path = resolve_type_path lookups ~file ~imports written.path;
+    path = resolve_type_path scope written.path;
     arguments =
       List.filter_map
         (function
           | Syntax.Type_argument type_ -> Some (resolve_local_argument type_)
           | Count (value, _) -> Some (Path.Count value)
-          | Count_name name -> Some (resolve_count lookups ~file ~parameters name)
+          | Count_name name -> Some (resolve_count scope ~parameters name)
           | Constraint _ -> None)
         written.arguments;
     associated =
@@ -138,14 +126,13 @@ let rec resolve_reference (lookups : Names.lookups) ~file ~imports ~spell ~param
            written.arguments);
   }
 
-and resolve_argument (lookups : Names.lookups) ~file ~imports ~spell ~parameters ~self
-    (type_ : Syntax.type_expression) : Path.argument =
+and resolve_argument scope ~spell ~parameters ~self (type_ : Syntax.type_expression) : Path.argument
+    =
   match type_.kind with
   | Path_type { path = { modules = []; last; resolved = None }; arguments = []; _ }
     when List.mem last.text parameters ->
       Parameter last.text
-  | Path_type written ->
-      Named (resolve_reference lookups ~file ~imports ~spell ~parameters ~self written)
+  | Path_type written -> Named (resolve_reference scope ~spell ~parameters ~self written)
   | Self_type None ->
       Named
         {
@@ -154,13 +141,17 @@ and resolve_argument (lookups : Names.lookups) ~file ~imports ~spell ~parameters
           associated = [];
         }
   | Self_type (Some _) | Associated _ | Function_type _ | View_type _ | Type_error ->
-      Named { path = make_unresolved_path file [ spell type_.id ]; arguments = []; associated = [] }
+      Named
+        {
+          path = make_unresolved_path scope.file [ spell type_.id ];
+          arguments = [];
+          associated = [];
+        }
 
-let resolve_header (lookups : Names.lookups) ~file ~imports ~spell (trait_ : Syntax.path_type)
-    (head : Syntax.type_head) =
-  let for_type = resolve_type_path lookups ~file ~imports head.path in
-  ( resolve_reference lookups ~file ~imports ~spell
-      ~parameters:(list_parameter_names head.generics)
+let resolve_header scope ~spell (trait_ : Syntax.path_type) (head : Syntax.type_head) =
+  let for_type = resolve_type_path scope head.path in
+  ( resolve_reference scope ~spell
+      ~parameters:(Names.list_parameter_names head.generics)
       ~self:for_type trait_,
     for_type )
 
@@ -178,12 +169,12 @@ and list_argument_paths : Path.argument -> Path.t list = function
   | Constant path -> [ path ]
   | Parameter _ | Count _ -> []
 
-let derive_header_visibility (lookups : Names.lookups) (trait : Path.reference) for_type =
+let derive_header_visibility (symbols : Names.symbol_table) (trait : Path.reference) for_type =
   List.fold_left
     (fun visibility (path : Path.t) ->
       match path with
       | Top { module_; name } -> (
-          match lookups.find module_ name with
+          match symbols.find_entry module_ name with
           | Some entry -> restrict_visibility visibility entry.visibility
           | None -> visibility)
       | _ -> visibility)
@@ -198,24 +189,22 @@ type written = {
   item : Syntax.definition Syntax.item;
 }
 
-let is_head_kind (lookups : Names.lookups) (path : Path.t) ~(kinds : Names.named list) =
-  match Names.find_kind lookups path with
+let is_head_kind (symbols : Names.symbol_table) (path : Path.t) ~(kinds : Names.named list) =
+  match Names.find_kind symbols path with
   | Some kind when List.mem kind kinds -> (
       match Well_known.find_builtin_type path with Some (Never | Integer) -> false | _ -> true)
   | _ -> false
 
-let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports ~text ~first_index
-    (top_levels : Syntax.top_level list) =
+let list_file_declarations (scope : scope) ~text ~first_index (top_levels : Syntax.top_level list) =
+  let file = scope.file in
   let module_ = file.module_ in
-  let resolve_owner (head : Syntax.type_head) =
-    resolve_type_path lookups ~file ~imports head.path
-  in
+  let resolve_owner (head : Syntax.type_head) = resolve_type_path scope head.path in
   let resolve_local_header (item : Syntax.definition Syntax.item) =
     let spell id =
       let span : Source.Definition_span.t = item.positions.spans.(id) in
       String.sub text (item.base + span.start) (span.stop - span.start)
     in
-    resolve_header lookups ~file ~imports ~spell
+    resolve_header scope ~spell
   in
   let make_written index ?container ~visibility (item : Syntax.definition Syntax.item) path kind
       generic =
@@ -252,7 +241,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
     | Impl { trait_; type_; _ } ->
         let trait, for_type = resolve_local_header item trait_ type_ in
         make_written index
-          ~visibility:(derive_header_visibility lookups trait for_type)
+          ~visibility:(derive_header_visibility scope.symbols trait for_type)
           item
           (Impl { module_; trait; for_type })
           Impl (type_.generics <> [])
@@ -265,7 +254,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
     | Law_proof { trait_; law; type_; _ } ->
         let trait, for_type = resolve_local_header item trait_ type_ in
         make_written index
-          ~visibility:(derive_header_visibility lookups trait for_type)
+          ~visibility:(derive_header_visibility scope.symbols trait for_type)
           item
           (Law_proof { module_; trait; law = law.text; for_type })
           Law_proof false
@@ -281,7 +270,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
               (Top { module_; name = entry.name })
               (Names.convert_named entry.kind) entry.generic)
   in
-  let _, declared =
+  let next_index, declared =
     List.fold_left
       (fun (index, declared) (top_level : Syntax.top_level) ->
         let container = declare_top_level index top_level.definition in
@@ -302,7 +291,7 @@ let list_file_declarations (lookups : Names.lookups) (file : Path.file) ~imports
         (index + 1 + List.length top_level.methods, List.rev_append methods (container :: declared)))
       (first_index, []) top_levels
   in
-  List.filter_map Fun.id (List.rev declared)
+  (next_index, List.filter_map Fun.id (List.rev declared))
 
 let compare_key (left : Names.key) (right : Names.key) =
   match compare left.module_ right.module_ with
@@ -324,27 +313,19 @@ let number_written counts (written : written list) =
       })
     written
 
-let find_impl_heads (lookups : Names.lookups) (impl : Path.t) =
+let find_impl_heads (symbols : Names.symbol_table) (impl : Path.t) =
   match impl with
   | Impl { trait = { path = trait; _ }; for_type; _ }
-    when is_head_kind lookups trait ~kinds:[ Trait; Capability ]
-         && is_head_kind lookups for_type ~kinds:[ Type ] ->
+    when is_head_kind symbols trait ~kinds:[ Trait; Capability ]
+         && is_head_kind symbols for_type ~kinds:[ Type ] ->
       Some (trait, for_type)
   | _ -> None
 
-let list_impl_entries (lookups : Names.lookups) (declaration : Names.declaration) =
-  match declaration.key.path with
-  | Impl _ ->
-      List.map
-        (fun heads -> (heads, declaration.key.path))
-        (Option.to_list (find_impl_heads lookups declaration.key.path))
-  | _ -> []
-
-let find_law_proof_entry (lookups : Names.lookups) (declaration : Names.declaration) =
+let find_law_proof_entry (symbols : Names.symbol_table) (declaration : Names.declaration) =
   match declaration.key.path with
   | Law_proof { trait = { path = trait; _ }; law; for_type; _ }
-    when is_head_kind lookups trait ~kinds:[ Trait ]
-         && is_head_kind lookups for_type ~kinds:[ Type ] ->
+    when is_head_kind symbols trait ~kinds:[ Trait ]
+         && is_head_kind symbols for_type ~kinds:[ Type ] ->
       Some ({ trait; law; type_head = for_type } : Names.law_proof_name)
   | _ -> None
 
@@ -357,12 +338,14 @@ type declared_definition = {
 }
 
 type import = { name : string; module_ : Path.module_; base : int; stop : int }
+type parsed_file = { file : Path.file; text : string; syntax : Syntax.file }
 
 type module_declarations = {
   definitions : declared_definition list;
   imports : (Path.file * import list) list;
   impls : ((Path.t * Path.t) * Path.t) list;
   law_proofs : (Names.law_proof_name * Names.key) list;
+  diagnostics : (Names.key * Catalog.diagnostic) list;
 }
 
 let list_entries (file : Syntax.file) = list_file_entries file.definitions
@@ -370,97 +353,111 @@ let list_entries (file : Syntax.file) = list_file_entries file.definitions
 let extract_last_name (module_ : Path.module_) =
   match List.rev (Path.list_module_parts module_) with last :: _ -> last | [] -> ""
 
-let list_imports lookups (file : Path.file) (parsed : Syntax.file) =
+let list_imports ~visible_packages (file : Syntax.file) =
   List.map
     (fun (item : Syntax.path Syntax.item) ->
-      let module_ = Scope.resolve_used_module lookups ~from:file.module_ item.value in
+      let module_ = Scope.resolve_used_module ~visible_packages item.value in
       { name = extract_last_name module_; module_; base = item.base; stop = item.stop })
-    parsed.uses
+    file.uses
 
-let list_file_imports imports file =
-  List.map
-    (fun import -> (import.name, import.module_))
-    (Option.value ~default:[] (List.assoc_opt file imports))
+let is_first (written : written) = written.declaration.key.ordinal = 0
 
-let make_declarations lookups ~imports (written : written list) =
+let list_impls symbols (written : written list) =
+  List.concat_map
+    (fun (written : written) ->
+      let impl = written.declaration.key.path in
+      if is_first written then
+        List.map (fun heads -> (heads, impl)) (Option.to_list (find_impl_heads symbols impl))
+      else [])
+    written
+
+let list_law_proofs symbols (written : written list) =
+  List.filter_map
+    (fun (written : written) ->
+      if is_first written then
+        Option.map
+          (fun name -> (name, written.declaration.key))
+          (find_law_proof_entry symbols written.declaration)
+      else None)
+    written
+
+let list_definitions (written : written list) =
   let at_index = Item_table.create 64 in
   List.iter
     (fun (written : written) -> Item_table.replace at_index (written.file, written.index) written)
     written;
-  let first_written =
-    List.filter (fun (written : written) -> written.declaration.key.ordinal = 0) written
-  in
-  {
-    definitions =
-      List.map
-        (fun (written : written) ->
-          {
-            declaration = written.declaration;
-            file = written.file;
-            position = written.index;
-            container =
-              Option.map
-                (fun (container : written) -> container.declaration.key)
-                (Option.bind written.container (fun index ->
-                     Item_table.find_opt at_index (written.file, index)));
-            item = written.item;
-          })
-        written;
-    imports;
-    impls =
-      List.concat_map
-        (fun (written : written) -> list_impl_entries lookups written.declaration)
-        first_written;
-    law_proofs =
-      List.filter_map
-        (fun (written : written) ->
+  List.map
+    (fun (written : written) ->
+      {
+        declaration = written.declaration;
+        file = written.file;
+        position = written.index;
+        container =
           Option.map
-            (fun name -> (name, written.declaration.key))
-            (find_law_proof_entry lookups written.declaration))
-        first_written;
-  }
+            (fun (container : written) -> container.declaration.key)
+            (Option.bind written.container (fun index ->
+                 Item_table.find_opt at_index (written.file, index)));
+        item = written.item;
+      })
+    written
 
-let declare (lookups : Names.lookups) (files : (Path.file * Syntax.file * string) list) =
-  let imports =
-    List.map (fun ((file : Path.file), parsed, _) -> (file, list_imports lookups file parsed)) files
+type declared_file = {
+  parsed : parsed_file;
+  imports : import list;
+  scope : scope;
+  next_index : int;
+  written : written list;
+}
+
+let declare_file symbols ~visible_packages counts (parsed : parsed_file) =
+  let imports = list_imports ~visible_packages parsed.syntax in
+  let scope =
+    {
+      symbols;
+      visible_packages;
+      file = parsed.file;
+      imports = List.map (fun (import : import) -> (import.name, import.module_)) imports;
+    }
   in
-  make_declarations lookups ~imports
-    (number_written (Path_table.create 16)
-       (List.concat_map
-          (fun ((file : Path.file), (parsed : Syntax.file), text) ->
-            list_file_declarations lookups file ~imports:(list_file_imports imports file) ~text
-              ~first_index:0 parsed.definitions)
-          files))
-
-let find_type_path lookups (declarations : module_declarations) (file : Path.file) =
-  let imports = list_file_imports declarations.imports file in
-  fun path -> Option.map snd (find_head_type lookups ~from:file.module_ ~imports path)
-
-let add_definitions lookups ~files (declarations : module_declarations) top_levels =
-  let counts = Path_table.create 16 and next_indices = File_table.create 4 in
-  List.iter
-    (fun (declared : declared_definition) ->
-      let path = declared.declaration.key.path in
-      Path_table.replace counts path (1 + Option.value ~default:0 (Path_table.find_opt counts path));
-      File_table.replace next_indices declared.file
-        (max (declared.position + 1)
-           (Option.value ~default:0 (File_table.find_opt next_indices declared.file))))
-    declarations.definitions;
-  let added =
-    make_declarations lookups ~imports:declarations.imports
-      (number_written counts
-         (List.concat_map
-            (fun ((file : Path.file), (top_level : Syntax.top_level)) ->
-              let first_index = Option.value ~default:0 (File_table.find_opt next_indices file) in
-              File_table.replace next_indices file (first_index + 1 + List.length top_level.methods);
-              list_file_declarations lookups file
-                ~imports:(list_file_imports declarations.imports file)
-                ~text:(List.assoc file files) ~first_index [ top_level ])
-            top_levels))
+  let next_index, written =
+    list_file_declarations scope ~text:parsed.text ~first_index:0 parsed.syntax.definitions
   in
+  { parsed; imports; scope; next_index; written = number_written counts written }
+
+let derive_file ~written_impl_heads counts (declared : declared_file) =
+  let expansions =
+    List.map
+      (fun (written : written) ->
+        let key = written.declaration.key in
+        ( key,
+          Derive.expand ~resolve_type:(find_type_path declared.scope) ~written_impl_heads key
+            written.item ))
+      declared.written
+  in
+  let _, derived =
+    list_file_declarations declared.scope ~text:declared.parsed.text
+      ~first_index:declared.next_index
+      (List.concat_map (fun (_, (expansion : Derive.expansion)) -> expansion.impls) expansions)
+  in
+  ( number_written counts derived,
+    List.concat_map
+      (fun (key, (expansion : Derive.expansion)) ->
+        List.map (fun diagnostic -> (key, diagnostic)) expansion.rejections)
+      expansions )
+
+let declare_module symbols ~visible_packages (files : parsed_file list) =
+  let counts = Path_table.create 16 in
+  let declared_files = List.map (declare_file symbols ~visible_packages counts) files in
+  let written = List.concat_map (fun declared -> declared.written) declared_files in
+  let written_impls = list_impls symbols written in
+  let derived_files =
+    List.map (derive_file ~written_impl_heads:(List.map fst written_impls) counts) declared_files
+  in
+  let derived = List.concat_map fst derived_files in
   {
-    definitions = declarations.definitions @ added.definitions;
-    imports = declarations.imports;
-    impls = declarations.impls @ added.impls;
-    law_proofs = declarations.law_proofs @ added.law_proofs;
+    definitions = list_definitions (written @ derived);
+    imports = List.map (fun declared -> (declared.parsed.file, declared.imports)) declared_files;
+    impls = written_impls @ list_impls symbols derived;
+    law_proofs = list_law_proofs symbols (written @ derived);
+    diagnostics = List.concat_map snd derived_files;
   }

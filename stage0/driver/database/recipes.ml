@@ -21,21 +21,21 @@ let parse (file : Path.file) text =
 
 let replace_entries (database : Tracker.t) ~source (module_ : Path.module_) ~file_name entries =
   let module_id = Ids.of_module module_ in
-  let names = Lookups.make_names database Tracker.untracked in
+  let symbols = (Lookups.make_names database Tracker.untracked).symbols in
   let entries = List.mapi (Declarations.encode_entry ~source ~module_ ~file_name) entries in
   let entries_before = Store.list_file_entries database.store ~file:source in
   if entries_before <> entries then begin
     let list_names rows = List.map (fun (entry : Store.entry) -> entry.name) rows in
     let touched = List.sort_uniq String.compare (list_names entries_before @ list_names entries) in
-    let entries_found_before = List.map (names.find module_) touched in
-    let existed = names.module_exists module_ in
+    let entries_found_before = List.map (symbols.find_entry module_) touched in
+    let existed = symbols.module_exists module_ in
     Store.replace_file_entries database.store ~file:source entries;
     List.iter2
       (fun name before ->
-        if names.find module_ name <> before then
+        if symbols.find_entry module_ name <> before then
           Tracker.mark_readers database (Lookup Entry) module_id name)
       touched entries_found_before;
-    if names.module_exists module_ <> existed then
+    if symbols.module_exists module_ <> existed then
       Tracker.mark_readers database (Lookup Module) module_id ""
   end;
   entries_before <> entries
@@ -65,8 +65,9 @@ let run_parse (database : Tracker.t) id =
 
 let write_file (database : Tracker.t) ~package (file : Path.file) text =
   let id = Ids.of_file file and module_id = Ids.of_module file.module_ in
-  let names = Lookups.make_names database Tracker.untracked in
-  let existed = names.module_exists file.module_ in
+  let existed =
+    (Lookups.make_names database Tracker.untracked).symbols.module_exists file.module_
+  in
   let is_new = Option.is_none (Store.find_file database.store Main ~id) in
   Store.replace_file database.store
     { id; package; module_ = module_id; name = file.name; key = Ids.encode file; text };
@@ -88,7 +89,7 @@ let remove_file (database : Tracker.t) (file : Path.file) =
     Tracker.mark_stale database Declare module_id;
     Tracker.mark_readers database (Lookup Source) id "";
     Tracker.mark_readers database (Lookup Files) module_id "";
-    if not ((Lookups.make_names database Tracker.untracked).module_exists file.module_) then
+    if not ((Lookups.make_names database Tracker.untracked).symbols.module_exists file.module_) then
       Tracker.mark_readers database (Lookup Module) module_id ""
   end
 
@@ -1341,17 +1342,17 @@ let run_declare (database : Tracker.t) id =
           (fun ((file : Path.file), _) -> recorder.note Reads (Lookup Source) (Ids.of_file file) "")
           files;
         let names = Lookups.make_names database recorder in
-        let written_declarations =
-          Resolve.Namespace.declare names
-            (List.map (fun (file, text) -> (file, fst (parse file text), text)) files)
+        let declarations =
+          Resolve.Namespace.declare_module names.symbols
+            ~visible_packages:(Names.list_visible_packages names module_.package)
+            (List.map
+               (fun ((file : Path.file), text) : Resolve.Namespace.parsed_file ->
+                 { file; text; syntax = fst (parse file text) })
+               files)
         in
-        let expansion = Derive.expand names written_declarations in
         List.iter
           (fun (key, diagnostic) -> recorder.report (On_definition (key, diagnostic)))
-          expansion.rejections;
-        let declarations =
-          Resolve.Namespace.add_definitions names ~files written_declarations expansion.impls
-        in
+          declarations.diagnostics;
         let roots = list_roots declarations in
         List.iter (fun root -> recorder.note Roots (Entity Item) (Ids.of_item root) "") roots;
         (declarations, roots))

@@ -1048,10 +1048,7 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
   let method_item = make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind in
   { Syntax.definition; methods = [ method_item ] }
 
-type expansion = {
-  impls : (Path.file * Syntax.top_level) list;
-  rejections : (Names.key * Catalog.diagnostic) list;
-}
+type expansion = { impls : Syntax.top_level list; rejections : Catalog.diagnostic list }
 
 let list_entries ~resolve_type ~parameters (clauses : Syntax.type_clause list) =
   List.concat_map
@@ -1067,23 +1064,20 @@ let list_entries ~resolve_type ~parameters (clauses : Syntax.type_clause list) =
       | Type_invariant _ | Potential _ -> [])
     clauses
 
-let derive_type lookups (declarations : Resolve.Namespace.module_declarations)
-    ({ declaration; file; item; _ } : Resolve.Namespace.declared_definition) =
+let expand ~resolve_type ~written_impl_heads (key : Names.key)
+    (item : Syntax.definition Syntax.item) =
   match item.value.kind with
   | Type_definition { is_tuple; generics; body; clauses; _ } when item.positions.syntax_errors = []
     ->
-      let type_path = declaration.key.path in
+      let type_path = key.path in
       let is_written trait =
         List.exists
-          (fun ((written_trait, for_type), _) ->
+          (fun (written_trait, for_type) ->
             Path.equal written_trait trait && Path.equal for_type type_path)
-          declarations.impls
+          written_impl_heads
       in
       let entries =
-        list_entries
-          ~resolve_type:(Resolve.Namespace.find_type_path lookups declarations file)
-          ~parameters:(Resolve.Namespace.list_parameter_names generics)
-          clauses
+        list_entries ~resolve_type ~parameters:(Names.list_parameter_names generics) clauses
       in
       let is_equal_derived =
         List.exists
@@ -1105,7 +1099,7 @@ let derive_type lookups (declarations : Resolve.Namespace.module_declarations)
           (fun (seen, impls, rejections) ((written : Syntax.path_type), target) ->
             let at : Source.origin = Written written.id and shown = Names.cover_path written.path in
             let reject (diagnostic : Catalog.Derive.t) =
-              (impls, (declaration.key, Catalog.Derive diagnostic) :: rejections)
+              (impls, Catalog.Derive diagnostic :: rejections)
             in
             let impls, rejections =
               match target with
@@ -1124,21 +1118,16 @@ let derive_type lookups (declarations : Resolve.Namespace.module_declarations)
                       reject (Derived_and_written { at; written = shown })
                   | Some (Ordered | Hash) when not is_equal_derived ->
                       reject (Derived_without_equal { at; written = shown })
-                  | Some _ when declaration.key.ordinal > 0 -> (impls, rejections)
+                  | Some _ when key.ordinal > 0 -> (impls, rejections)
                   | Some kind ->
-                      ( ( file,
-                          make_impl_top_level ~type_item:item
-                            ~entry_span:item.positions.spans.(written.id) ~trait_path:trait
-                            ~type_path ~generics ~shape kind )
+                      ( make_impl_top_level ~type_item:item
+                          ~entry_span:item.positions.spans.(written.id) ~trait_path:trait ~type_path
+                          ~generics ~shape kind
                         :: impls,
                         rejections ))
             in
             (Option.fold ~none:seen ~some:(fun trait -> trait :: seen) target, impls, rejections))
           ([], [], []) entries
       in
-      (List.rev impls, List.rev rejections)
-  | _ -> ([], [])
-
-let expand lookups (declarations : Resolve.Namespace.module_declarations) =
-  let derived = List.map (derive_type lookups declarations) declarations.definitions in
-  { impls = List.concat_map fst derived; rejections = List.concat_map snd derived }
+      { impls = List.rev impls; rejections = List.rev rejections }
+  | _ -> { impls = []; rejections = [] }

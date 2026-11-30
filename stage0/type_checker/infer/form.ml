@@ -394,7 +394,7 @@ let list_capability_impls (lookups : Lookups.t) ~list_bounds ~package (type_ : T
   | Types.Named { path; _ } ->
       List.filter_map
         (fun (trait, _) ->
-          if Names.find_kind lookups.names trait = Some Capability then
+          if Names.find_kind lookups.names.symbols trait = Some Capability then
             match
               Interface.Impls.find_evidence lookups.interface ~list_bounds type_
                 (Types.make_trait_reference ~arguments:[] trait)

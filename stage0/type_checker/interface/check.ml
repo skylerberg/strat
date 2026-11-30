@@ -133,7 +133,7 @@ let list_trait_paths (trait : Types.trait_reference) =
 let find_visibility (state : Checking.state) (path : Path.t) =
   match path with
   | Top { module_; name } -> (
-      match state.elaboration.names.find module_ name with
+      match state.elaboration.names.symbols.find_entry module_ name with
       | Some entry -> Some entry.visibility
       | None -> None)
   | _ -> None
@@ -155,7 +155,7 @@ let check_method_location (state : Checking.state) (head : Syntax.type_head) =
   in
   match owner with
   | Some (Top { module_ = owner_module; name } as owner) -> (
-      match state.elaboration.names.find owner_module name with
+      match state.elaboration.names.symbols.find_entry owner_module name with
       | Some { kind = Type; visibility; _ } ->
           if owner_module.package <> state.key.module_.package then
             Checking.report state

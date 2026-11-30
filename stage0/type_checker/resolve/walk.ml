@@ -148,7 +148,7 @@ let report_unresolved state name diagnostic =
 let report_unknown state (name : Syntax.name) ~expected =
   report_unresolved state name (Unknown { name = Written name.id; written = name.text; expected })
 
-let find_module_item state text = state.lookups.find state.key.module_ text
+let find_module_item state text = state.lookups.symbols.find_entry state.key.module_ text
 
 let is_package_root state text =
   List.exists
@@ -162,7 +162,9 @@ let note_import_use state text =
 
 let find_in_module state module_ (name : Syntax.name) ~types =
   let is_kind = if types then Names.is_type_kind else Names.is_value_kind in
-  match Names.lookup_in state.lookups ~from:state.key.module_ module_ name.text ~is_kind with
+  match
+    Names.lookup_in state.lookups.symbols ~from:state.key.module_ module_ name.text ~is_kind
+  with
   | Visible (item, path) ->
       set_target state name (Definition (item.kind, path));
       Some (path, item)
@@ -185,8 +187,8 @@ let report_unresolved_path_start state (first : Syntax.name) ~written ~may_start
       report state (Import_or_package { name; written = first.text; imported; package })
   | No_module -> report state (No_module { name; written; path_start = None })
   | No_package ->
-      if state.lookups.module_exists { package = module_.package; modules = [ first.text ] } then
-        report state (No_module { name; written; path_start = Some module_ })
+      if state.lookups.symbols.module_exists { package = module_.package; modules = [ first.text ] }
+      then report state (No_module { name; written; path_start = Some module_ })
       else if may_start_with_value then
         report state (Unknown_value_or_module { name; written = first.text })
       else report state (No_module { name; written; path_start = None })
@@ -195,7 +197,7 @@ let resolve_path state (first : Syntax.name) (rest : Syntax.name list) ~module_l
     ~may_start_with_value =
   note_import_use state first.text;
   let lookup length =
-    Scope.lookup_module state.lookups
+    Scope.lookup_module state.lookups.symbols
       ~visible_packages:(Lazy.force state.visible_packages)
       ~from:state.key.module_ ~imports:(Lazy.force state.imports) first.text
       (List.map (fun (name : Syntax.name) -> name.text) (List.take length rest))
@@ -258,7 +260,7 @@ let resolve_written_path state (first : Syntax.name) (rest : Syntax.name list) (
 let resolve_type_name state scope ?(variants = false) (path : Syntax.path) =
   match path.resolved with
   | Some target ->
-      let kind = Option.value ~default:Names.Type (Names.find_kind state.lookups target) in
+      let kind = Option.value ~default:Names.Type (Names.find_kind state.lookups.symbols target) in
       set_target state path.last (Definition (kind, target))
   | None -> (
       match path.modules with
@@ -268,7 +270,7 @@ let resolve_type_name state scope ?(variants = false) (path : Syntax.path) =
           match String_map.find_opt text scope.types with
           | Some parameter -> set_target state path.last parameter
           | None -> (
-              match Scope.find_bare_type state.lookups ~from:state.key.module_ text with
+              match Scope.find_bare_type state.lookups.symbols ~from:state.key.module_ text with
               | Some (item, found) -> set_target state path.last (Definition (item.kind, found))
               | None -> (
                   match if variants then Prelude.find_variant text else None with
@@ -514,7 +516,9 @@ and resolve_bracket state scope (value : Syntax.expression) base items =
             Type_arguments
         | Some (Definition ((Function | Theorem), Top { module_; name })) ->
             let generic =
-              match state.lookups.find module_ name with Some item -> item.generic | None -> false
+              match state.lookups.symbols.find_entry module_ name with
+              | Some item -> item.generic
+              | None -> false
             in
             if not generic then
               report state (Not_generic { value = Written value.id; function_ = name });
@@ -578,7 +582,7 @@ and resolve_expression state scope (value : Syntax.expression) =
   | String literal -> resolve_string_literal state scope literal
   | Name name -> resolve_name_expression state scope name
   | Resolved { name; path; variant = None } ->
-      let kind = Option.value ~default:Names.Type (Names.find_kind state.lookups path) in
+      let kind = Option.value ~default:Names.Type (Names.find_kind state.lookups.symbols path) in
       set_target state name (Definition (kind, path))
   | Resolved { name; path; variant = Some variant } ->
       set_target state name (Variant (path, variant))

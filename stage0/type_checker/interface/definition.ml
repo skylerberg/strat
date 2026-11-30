@@ -157,7 +157,7 @@ let read_constant_type lookups path =
   | None -> Compiler_bug.raise_bug ~stage:"Interface" "%s is not a constant" (Path.show path)
 
 let find_shadowed_constant (lookups : Lookups.t) ~(names : Names.lookups) module_ ~name ~type_ =
-  match names.find module_ name with
+  match names.symbols.find_entry module_ name with
   | Some ({ kind = Constant; _ } : Names.entry) -> (
       let path : Path.t = Top { module_; name } in
       match find_constant_type lookups path with

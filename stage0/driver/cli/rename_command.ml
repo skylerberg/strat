@@ -218,8 +218,10 @@ let plan_module database snapshot packages (old_module : Path.module_) to_ =
             (Inspect.References.list_uses
                ~resolve_module:
                  (Resolve.Scope.resolve_used_module
-                    (Database.make_name_lookups database)
-                    ~from:file.module_)
+                    ~visible_packages:
+                      (Names.list_visible_packages
+                         (Database.make_name_lookups database)
+                         file.module_.package))
                (Database.read_parsed database file).uses))
         importing_files
   in
