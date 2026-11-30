@@ -1,0 +1,296 @@
+use prover.catalog
+use prover.logic
+use support.diagnostic
+use support.language
+use type_checker.core
+use type_checker.types
+
+fn is_capability_available(frame: Frame, capability_value: types.Capability) -> Bool {
+  types.may_use(capability_value, frame.available)
+}
+
+fn find_ruled_out(frame: Frame) -> Option[RuledOut] {
+  match frame.environment.policy.ruled_out {
+    Some(ruled_out) =>
+      if !is_capability_available(frame, capability_value: ruled_out.capability_value) {
+        Some(ruled_out.copy())
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
+fn is_failing_operation(code: diagnostic.ProverCode) -> Bool {
+  match code {
+    Overflow | Division | Shift => true
+    _ => false
+  }
+}
+
+fn find_guarded_capability(
+  obligation: catalog.Obligation,
+  code: diagnostic.ProverCode,
+) -> Option[types.Capability] {
+  match obligation {
+    PreconditionMayUse(capability_value, ..) | UsesWhereRuledOut(capability_value, ..) =>
+      Some(capability_value.copy())
+    _ => match code {
+      Overflow | Division | Shift =>
+        Some(types.Capability.BuiltIn(builtin: language.BuiltinCapability.Panic))
+      Termination =>
+        Some(types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever))
+      _ => None
+    }
+  }
+}
+
+fn contains_capability(
+  capabilities: List[types.Capability],
+  target: types.Capability,
+) -> Bool {
+  for candidate in capabilities {
+    if types.equal_capability(candidate, right: target) {
+      return true
+    }
+  }
+  false
+}
+
+fn is_skipped_by_policy(
+  frame: Frame,
+  obligation: catalog.Obligation,
+  holds_when: Option[List[types.BoundCondition]] = None,
+) -> Bool {
+  let code = catalog.find_code(obligation)
+  let clause_condition = match holds_when {
+    Some(condition) => condition.copy()
+    None => frame.obligation_condition.copy()
+  }
+  let guarded = find_guarded_capability(obligation, code)
+  let policy = frame.environment.policy
+  let is_kept = match policy.keeps {
+    EveryCapability => guarded is Some(_)
+    Capabilities(kept) => match guarded {
+      Some(capability_value) => contains_capability(kept, target: capability_value)
+      None => false
+    }
+  }
+  let panic_cap = types.Capability.BuiltIn(builtin: language.BuiltinCapability.Panic)
+  if is_failing_operation(code) && is_capability_available(frame, capability_value: panic_cap) {
+    return true
+  }
+  match policy.ruled_out {
+    Some(ruled_out) => match guarded {
+      Some(capability_value) =>
+        if !types.equal_capability(capability_value, right: ruled_out.capability_value) {
+          return true
+        }
+      None => return true
+    }
+    None => {}
+  }
+  !(equal_condition_list(clause_condition, right: frame.environment.condition) || is_kept)
+}
+
+fn make_deferred_under(
+  query: Query,
+  frame: Frame,
+  condition: logic.Term,
+  location: catalog.Location,
+  obligation: catalog.Obligation,
+  goal: logic.Term,
+  holds_when: Option[List[types.BoundCondition]] = None,
+) -> Option[Obligation]
+  uses Panic, RunForever
+{
+  if !frame.makes_obligations || is_skipped_by_policy(frame, obligation, holds_when) {
+    return None
+  }
+  if !logic.mentions(frame.bound, term: goal) && !logic.mentions(frame.bound, term: condition) {
+    return Some(
+      query_make_obligation(query, environment: frame.environment, condition: condition, location: location, obligation: obligation, goal: goal),
+    )
+  }
+  let names = list_binder_names(frame)
+  let scope_facts = query_list_scope_facts(query, names)
+  let guarded_goal = if scope_facts.is_empty() {
+    goal.copy()
+  } else {
+    logic.implies(logic.conjunction(scope_facts), conclusion: goal)
+  }
+  match close_over_binders(frame, term: logic.implies(condition, conclusion: guarded_goal)) {
+    Some(closed) =>
+      Some(
+        query_make_obligation(
+          query,
+          environment: frame.environment,
+          condition: logic.Term.Boolean(value: true),
+          location: location,
+          obligation: obligation,
+          goal: closed,
+        ),
+      )
+    None => None
+  }
+}
+
+fn make_deferred(
+  query: Query,
+  frame: Frame,
+  location: catalog.Location,
+  obligation: catalog.Obligation,
+  goal: logic.Term,
+  holds_when: Option[List[types.BoundCondition]] = None,
+) -> Option[Obligation]
+  uses Panic, RunForever
+{
+  make_deferred_under(query, frame, condition: frame.condition, location: location, obligation: obligation, goal: goal, holds_when: holds_when)
+}
+
+fn emit_deferred(query: mut Query, obligation: Obligation) {
+  query_add_obligation(mut query, obligation: obligation.copy())
+}
+
+type IsolatedGoal(frame: Frame, goal: logic.Term)
+
+fn oblige_isolated(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  obligation: catalog.Obligation,
+  read: (fn(mut Query, Frame) -> Result[IsolatedGoal, ProverAbort] uses generic Granted),
+  cited: Option[catalog.Quoted] = None,
+  transform: Option[(fn(logic.Query) -> logic.Query uses Panic, RunForever)] = None,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever, generic Granted
+{
+  let checks_in_law_proof = frame.environment.proven_laws is Some(_) && !is_home(frame)
+  if (frame.makes_obligations || checks_in_law_proof) && !is_skipped_by_policy(frame, obligation) {
+    var isolated_query = query_create()
+    let isolated_base = without_obligations(
+      make_empty_frame(
+        frame.environment,
+        source: frame.source,
+        substitution: frame.substitution,
+        is_ghost: true,
+      ),
+    )
+    let result = read(mut isolated_query, isolated_base)?
+    var built = query_make_obligation(
+      isolated_query,
+      environment: result.frame.environment,
+      condition: result.frame.condition,
+      location: location,
+      obligation: obligation,
+      goal: result.goal,
+    )
+    merge_undecided_conditions(from_query: isolated_query, into_query: mut query)
+    for hole in query_list_holes(isolated_query) {
+      query_add_hole(mut query, hole)
+    }
+    if transform is Some(transform_query) {
+      built.query = transform_query(built.query)
+    }
+    built.cited = cited.copy()
+    query_add_obligation(mut query, obligation: own built)
+  }
+  Ok(Unit)
+}
+
+fn oblige(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  obligation: catalog.Obligation,
+  goal: logic.Term,
+  cited: Option[catalog.Quoted] = None,
+  is_proven_by_evaluation: Bool = false,
+  holds_when: Option[List[types.BoundCondition]] = None,
+  under: Option[logic.Term] = None,
+)
+  uses Panic, RunForever
+{
+  let condition = match under {
+    Some(override_condition) => override_condition.copy()
+    None => frame.condition.copy()
+  }
+  if is_skipped_by_policy(frame, obligation, holds_when) {
+    assume_fact(mut query, frame, term: goal, under: Some(own condition))
+    return
+  }
+  let is_held = match goal {
+    Boolean(_) => false
+    _ =>
+      !is_proven_by_evaluation
+        && frame.makes_obligations
+        && !logic.mentions(frame.bound, term: goal)
+        && !logic.mentions(frame.bound, term: condition)
+        && query_holds(query, under: condition, goal: goal)
+  }
+  if is_held {
+    assume_fact(mut query, frame, term: goal, under: Some(own condition))
+    return
+  }
+  let with_quantifiers = query_add_quantifier_facts(
+    query,
+    binders: list_binder_names(frame),
+    term: goal,
+  )
+  match
+    make_deferred_under(
+      query,
+      frame,
+      condition,
+      location,
+      obligation,
+      goal: with_quantifiers,
+      holds_when: holds_when,
+    )
+  {
+    Some(built_obligation) => {
+      var final_obligation = own built_obligation
+      final_obligation.cited = cited.copy()
+      query_add_obligation(mut query, obligation: own final_obligation)
+      assume_fact(mut query, frame, term: goal, under: Some(own condition))
+    }
+    None => {}
+  }
+}
+
+fn check_ruled_out_uses(
+  query: mut Query,
+  frame: Frame,
+  origin: core.Origin,
+  uses_set: types.CapabilitySet,
+)
+  uses Panic, RunForever
+{
+  match find_ruled_out(frame) {
+    Some(ruled_out) => {
+      if
+        may_use_for_every_value(
+          frame.environment.context,
+          current: frame.environment.current,
+          condition: frame.environment.condition,
+          capability_value: ruled_out.capability_value,
+          uses_set: uses_set,
+        )
+      {
+        let location = locate(frame, origin)
+        oblige(
+          mut query,
+          frame,
+          location,
+          obligation: catalog.Obligation.UsesWhereRuledOut(
+            capability_value: ruled_out.capability_value.copy(),
+            call: catalog.Call(at: location.copy(), callee: None),
+            condition: ruled_out.condition.copy(),
+          ),
+          goal: logic.Term.Boolean(value: false),
+        )
+      }
+    }
+    None => {}
+  }
+}

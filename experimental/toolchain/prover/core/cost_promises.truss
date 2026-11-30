@@ -1,0 +1,204 @@
+use mir.mir
+use prover.catalog
+use prover.logic
+use support.path
+use type_checker.core
+use type_checker.types
+
+type CostPromise(
+  counter: CostCounter,
+  clause: mir.Cost,
+  written_in: Source,
+  inherited: Bool,
+)
+
+fn find_call_target(query: Query, target: logic.Term) -> Option[core.Local]
+  uses RunForever
+{
+  for entry in query.call_targets {
+    if logic.equal_term(entry.target, right: target) {
+      return Some(entry.local.copy())
+    }
+  }
+  None
+}
+
+fn is_counter_bounded(query: Query, counter: CostCounter) -> Bool
+  uses RunForever
+{
+  contains_counter(query.bounded_counters, target: counter)
+}
+
+fn list_cost_promises(
+  query: mut Query,
+  environment: ProofEnvironment,
+  source: Source,
+  locals: Map[LocalKey, logic.Term],
+  costs: List[mir.Cost],
+  inherited: Bool,
+  counts_provider_potential: Bool,
+) -> Result[List[CostPromise], ProverAbort]
+  uses RunForever
+{
+  var promises: List[CostPromise] = []
+  for cost_item in costs {
+    match find_cost_resource(cost_item, locals) {
+      None =>
+        return make_unsupported(
+          location: locate_source(environment, source, origin: cost_item.origin),
+          construct: catalog.Construct.CallsTarget,
+        )
+      Some(resource) => {
+        let counting = classify_cost_counting(cost_item)
+        let is_metric = resource is MetricResource(_)
+        let counter = CostCounter(
+          resource: resource.copy(),
+          counting: counting,
+          is_amortized: cost_item.is_amortized || (counts_provider_potential && counting == CostCounting.Units && is_metric),
+        )
+        if cost_item.resource is Calls(FunctionParameter(local)) {
+          if resource is CallsResource(Through(term)) {
+            mut query.call_targets.push(CallTargetEntry(target: term.copy(), local: local.copy()))
+          }
+        }
+        if counter.counting == CostCounting.Units && !contains_counter(query.bounded_counters, target: counter) {
+          mut query.bounded_counters.push(counter.copy())
+        }
+        mut promises.push(
+          CostPromise(
+            counter: own counter,
+            clause: cost_item.copy(),
+            written_in: source.copy(),
+            inherited: inherited,
+          ),
+        )
+      }
+    }
+  }
+  Ok(own promises)
+}
+
+fn enter_definition_costs(
+  query: mut Query,
+  frame: Frame,
+  promises: List[CostPromise],
+  body: Option[mir.Body],
+) -> Result[Frame, ProverAbort]
+  uses Panic, RunForever
+{
+  var sources: List[CounterSource] = []
+  for promise in promises {
+    mut sources.push(
+      CounterSource(
+        counter: promise.counter.copy(),
+        condition: promise.clause.holds_when.copy(),
+      ),
+    )
+  }
+  enter_body_counters(mut query, frame, sources, body)
+}
+
+fn check_promise_amounts(
+  query: mut Query,
+  start: Frame,
+  promises: List[CostPromise],
+  output: Option[types.Type],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  for promise in promises {
+    if !promise.inherited {
+      let amount = match promise.clause.bound {
+        OrderOf(formula) | AtMost(formula) | Exactly(formula) => formula.copy().copy()
+      }
+      let at_return = match output {
+        Some(output_type) =>
+          if mentions_result(amount) {
+            let returned = suppose(mut query, frame: start, label: "returned").frame
+            let result = arrive(mut query, frame: returned, prefix: "result", value_type: output_type)
+            assume_valid(mut query, frame: returned, value_type: output_type, term: result)?
+            with_result(returned, result_term: Some(own result))
+          } else {
+            start.copy()
+          }
+        None => start.copy()
+      }
+      check_formula_defined(
+        mut query,
+        frame: at_return,
+        holds_when: promise.clause.holds_when,
+        formula: amount,
+      )?
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_cost_promise(
+  query: mut Query,
+  frame: Frame,
+  promise: CostPromise,
+  at: Frame,
+  location: catalog.Location,
+  cited: Option[catalog.Quoted] = None,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let spent = lookup_spent(frame, counter: promise.counter)
+  let amount_formula = match promise.clause.bound {
+    OrderOf(formula) | AtMost(formula) | Exactly(formula) => formula.copy()
+  }
+  let amount = read_specification(mut query, frame: without_obligations(at), formula: amount_formula)?.term
+  let raw_goal = match promise.counter.counting {
+    Units => logic.less_equal(spent, right: cost_bound(amount))
+    Exactly => logic.equal(spent, right: amount)
+    AtMost => logic.less_equal(spent, right: amount)
+  }
+  let amount_unbounded = list_unbounded_method_costs(query, amount)
+  var unstated: List[catalog.UnstatedCost] = []
+  for candidate in list_unbounded_method_costs(query, amount: spent) {
+    var in_amount = false
+    for allowed in amount_unbounded {
+      if path.equal(allowed.method_path, right: candidate.method_path)
+        && types.equal(allowed.self_type, right: candidate.self_type)
+      {
+        in_amount = true
+      }
+    }
+    if !in_amount {
+      mut unstated.push(candidate.copy())
+    }
+  }
+  let goal = if unstated.is_empty() {
+    own raw_goal
+  } else {
+    logic.Term.Boolean(value: false)
+  }
+  let counting = match promise.counter.counting {
+    Units | AtMost => catalog.Counting.UpperBound
+    Exactly => catalog.Counting.Exact
+  }
+  let clause = quote_origin(promise.written_in, origin: promise.clause.origin)
+  let catalog_promise = if promise.inherited {
+    catalog.Promise.InheritedPromise(
+      counting: counting,
+      promiser: find_promiser(promise.written_in),
+      clause: own clause,
+    )
+  } else {
+    catalog.Promise.OwnPromise(counting: counting, clause: own clause)
+  }
+  oblige(
+    mut query,
+    frame,
+    location,
+    obligation: catalog.Obligation.CostPromise(
+      promise: own catalog_promise,
+      unstated: own unstated,
+    ),
+    goal: goal,
+    cited: cited,
+    holds_when: Some(promise.clause.holds_when),
+  )
+  Ok(Unit)
+}

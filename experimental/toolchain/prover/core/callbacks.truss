@@ -1,0 +1,1290 @@
+use mir.mir
+use prover.catalog
+use prover.logic
+use support.language
+use support.path
+use type_checker.core
+use type_checker.types
+
+type CallbackPremiseAndEnsures(premise: logic.Term, postconditions: List[logic.Term])
+
+type OwnCallbackEntry(
+  local: core.Local,
+  name: String,
+  callback: mir.Callback,
+  inherited: Option[Frame],
+)
+
+type IndexedVariable(index: UInt64, variable: logic.BoundVariable)
+
+type RelationVariables(
+  inputs: List[logic.BoundVariable],
+  changed: List[IndexedVariable],
+  returned: List[logic.BoundVariable],
+  entries: List[logic.Term],
+  exits: List[logic.Term],
+  result: logic.Term,
+)
+
+type DeclaredResults(exits: List[logic.Term], result: logic.Term)
+
+type CallbackUse =
+  | CalledUse
+  | NotCalledUse(use_kind: catalog.FunctionUse)
+
+fn note_named_callback(
+  query: mut Query,
+  term: logic.Term,
+  function_type: types.FunctionType,
+  known: KnownFunction,
+)
+  uses RunForever
+{
+  for existing in query.named_callbacks {
+    if logic.equal_term(existing.term, right: term) {
+      return
+    }
+  }
+  mut query.named_callbacks.push(
+    CallbackBinding(
+      term: term.copy(),
+      callback: TypedCallback(function_type: function_type.copy(), known: known.copy()),
+    ),
+  )
+}
+
+fn find_typed_callback(query: Query, frame: Frame, term: logic.Term) -> Option[TypedCallback]
+  uses RunForever
+{
+  for binding in frame.callbacks {
+    if logic.equal_term(binding.term, right: term) {
+      return Some(binding.callback.copy())
+    }
+  }
+  for binding in query.named_callbacks {
+    if logic.equal_term(binding.term, right: term) {
+      return Some(binding.callback.copy())
+    }
+  }
+  None
+}
+
+fn find_known_callback(query: Query, frame: Frame, term: logic.Term) -> Option[KnownFunction]
+  uses RunForever
+{
+  match find_typed_callback(query, frame, term) {
+    Some(typed) => Some(typed.known.copy())
+    None => None
+  }
+}
+
+fn bind_own_callbacks(frame: Frame, own_callbacks: List[OwnCallbackEntry]) -> Frame
+  uses Panic, RunForever
+{
+  var current = frame.copy()
+  for entry in own_callbacks {
+    let key = LocalKey.CoreLocal(local: entry.local.copy())
+    let found_term = match current.locals.get(key) {
+      Some(t) => Some(t.copy())
+      None => None
+    }
+    match found_term {
+      Some(term) => match find_local_type(current, local: key) {
+        Some(Function(function_type)) => {
+          current = bind_callback(
+            current,
+            term,
+            function_type,
+            known: KnownFunction.OwnCallback(
+              name: entry.name.copy(),
+              callback: entry.callback.copy(),
+              inherited: entry.inherited.copy(),
+            ),
+          )
+        }
+        _ =>
+          Panic.crash(
+            "Prover: the callback parameter `${entry.name}` is not a function bound at entry",
+          )
+      }
+      None =>
+        Panic.crash(
+          "Prover: the callback parameter `${entry.name}` is not a function bound at entry",
+        )
+    }
+  }
+  current
+}
+
+fn apply_function(
+  function_type: types.FunctionType,
+  callee: logic.Term,
+  arguments: List[logic.Term],
+) -> logic.Term
+  uses RunForever
+{
+  var sorts: List[logic.Sort] = [sort_of(types.Type.Function(function_type: function_type.copy()))]
+  for input in function_type.inputs {
+    mut sorts.push(sort_of(input.value))
+  }
+  mut sorts.push(sort_of(function_type.output))
+  var all_args: List[logic.Term] = [callee.copy()]
+  for argument in arguments {
+    mut all_args.push(argument.copy())
+  }
+  logic.Term.Apply(symbol: logic.Symbol.Apply(sorts: own sorts), arguments: own all_args)
+}
+
+fn function_returns_value(function_type: types.FunctionType) -> Bool {
+  !types.equal(function_type.output, right: types.unit_type())
+}
+
+fn make_input_variables(
+  function_type: types.FunctionType,
+  label: String,
+  numbers: List[UInt64],
+) -> List[logic.BoundVariable]
+  uses RunForever
+{
+  var variables: List[logic.BoundVariable] = []
+  for index in 0..function_type.inputs.length() {
+    var var_numbers = numbers.copy()
+    mut var_numbers.push(index)
+    mut variables.push(
+      logic.BoundVariable(
+        symbol: make_variable_symbol("${label}.argument", numbers: var_numbers),
+        sort: sort_of(function_type.inputs[index].value),
+      ),
+    )
+  }
+  variables
+}
+
+fn make_relation_variables(
+  function_type: types.FunctionType,
+  label: String,
+  numbers: List[UInt64],
+) -> RelationVariables
+  uses RunForever
+{
+  let inputs = make_input_variables(function_type, label, numbers)
+  var changed: List[IndexedVariable] = []
+  for index in 0..function_type.inputs.length() {
+    if function_type.inputs[index].mode == language.Mode.Mut {
+      var var_numbers = numbers.copy()
+      mut var_numbers.push(index)
+      mut changed.push(
+        IndexedVariable(
+          index: index,
+          variable: logic.BoundVariable(
+            symbol: make_variable_symbol("${label}.changed", numbers: var_numbers),
+            sort: sort_of(function_type.inputs[index].value),
+          ),
+        ),
+      )
+    }
+  }
+  let returned = if function_returns_value(function_type) {
+    [
+      logic.BoundVariable(
+        symbol: make_variable_symbol("${label}.result", numbers),
+        sort: sort_of(function_type.output),
+      ),
+    ]
+  } else {
+    []
+  }
+  var entries: List[logic.Term] = []
+  for input in inputs {
+    mut entries.push(logic.Term.Symbol(symbol: input.symbol.copy()))
+  }
+  var exits: List[logic.Term] = []
+  for index in 0..entries.length() {
+    var matched: Option[logic.Symbol] = None
+    for entry in changed {
+      if entry.index == index {
+        matched = Some(entry.variable.symbol.copy())
+      }
+    }
+    match matched {
+      Some(sym) => mut exits.push(logic.Term.Symbol(symbol: sym.copy()))
+      None => mut exits.push(entries[index].copy())
+    }
+  }
+  let result = if returned.length() == 1 {
+    logic.Term.Symbol(symbol: returned[0].symbol.copy())
+  } else {
+    logic.Term.Apply(symbol: logic.Symbol.Unit, arguments: [])
+  }
+  RelationVariables(
+    inputs: own inputs,
+    changed: own changed,
+    returned: own returned,
+    entries: own entries,
+    exits: own exits,
+    result: own result,
+  )
+}
+
+fn make_callback_ensures(
+  function_type: types.FunctionType,
+  callee: logic.Term,
+  entries: List[logic.Term],
+  exits: List[logic.Term],
+  result_term: logic.Term,
+) -> logic.Term
+  uses RunForever
+{
+  var sorts: List[logic.Sort] = [sort_of(types.Type.Function(function_type: function_type.copy()))]
+  for input in function_type.inputs {
+    let sort = sort_of(input.value)
+    match input.mode {
+      Mut => {
+        mut sorts.push(sort.copy())
+        mut sorts.push(own sort)
+      }
+      Read | Own => mut sorts.push(own sort)
+    }
+  }
+  if function_returns_value(function_type) {
+    mut sorts.push(sort_of(function_type.output))
+  }
+  var arguments: List[logic.Term] = [callee.copy()]
+  for index in 0..function_type.inputs.length() {
+    if index < entries.length() && index < exits.length() {
+      match function_type.inputs[index].mode {
+        Mut => {
+          mut arguments.push(entries[index].copy())
+          mut arguments.push(exits[index].copy())
+        }
+        Read | Own => mut arguments.push(entries[index].copy())
+      }
+    }
+  }
+  if function_returns_value(function_type) {
+    mut arguments.push(result_term.copy())
+  }
+  logic.Term.Apply(symbol: logic.Symbol.CallbackEnsures(sorts: own sorts), arguments: own arguments)
+}
+
+fn apply_callback_ensures(function_type: types.FunctionType, values: List[logic.Term]) -> logic.Term
+  uses Panic, RunForever
+{
+  if values.is_empty() {
+    Panic.crash("Prover: `.postconditions` without the function it describes")
+  }
+  let callee = values[0]
+  var entries: List[logic.Term] = []
+  var exits: List[logic.Term] = []
+  var cursor: UInt64 = 1
+  for input in function_type.inputs {
+    match input.mode {
+      Mut => {
+        if cursor + 1 >= values.length() {
+          Panic.crash("Prover: `.postconditions` with fewer arguments than its function type has inputs")
+        }
+        mut entries.push(values[cursor].copy())
+        mut exits.push(values[cursor + 1].copy())
+        cursor += 2
+      }
+      Read | Own => {
+        if cursor >= values.length() {
+          Panic.crash("Prover: `.postconditions` with fewer arguments than its function type has inputs")
+        }
+        mut entries.push(values[cursor].copy())
+        mut exits.push(values[cursor].copy())
+        cursor += 1
+      }
+    }
+  }
+  let remaining = values.length() - cursor
+  if remaining == 1 {
+    make_callback_ensures(function_type, callee, entries, exits, result_term: values[cursor])
+  } else if remaining == 0 && !function_returns_value(function_type) {
+    make_callback_ensures(
+      function_type,
+      callee,
+      entries,
+      exits,
+      result_term: logic.Term.Apply(symbol: logic.Symbol.Unit, arguments: []),
+    )
+  } else {
+    Panic.crash("Prover: `.postconditions` with arguments that do not match its function type")
+  }
+}
+
+fn is_callback_in_the_logic(function_type: types.FunctionType) -> Bool {
+  if !types.equal_capability_set(function_type.used_capabilities, right: types.no_capabilities()) {
+    return false
+  }
+  for input in function_type.inputs {
+    if input.mode == language.Mode.Mut {
+      return false
+    }
+  }
+  true
+}
+
+fn declare_callback_arguments(
+  query: mut Query,
+  frame: Frame,
+  inputs: List[types.FunctionInput],
+) -> Result[List[logic.Term], ProverAbort]
+  uses Panic, RunForever
+{
+  var arguments: List[logic.Term] = []
+  for input in inputs {
+    let input_type = substitute_type(frame, value_type: input.value)
+    let term = arrive(mut query, frame, prefix: "argument", value_type: input_type)
+    assume_valid(mut query, frame, value_type: input_type, term: term)?
+    mut arguments.push(own term)
+  }
+  Ok(own arguments)
+}
+
+fn declare_callback_results(
+  query: mut Query,
+  frame: Frame,
+  function_type: types.FunctionType,
+  list_modified: (fn(mut Query, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+  entries: List[logic.Term],
+) -> Result[DeclaredResults, ProverAbort]
+  uses Panic, RunForever, generic Granted
+{
+  var exits: List[logic.Term] = []
+  for position in 0..function_type.inputs.length() {
+    if position >= entries.length() {
+      break
+    }
+    let input = function_type.inputs[position]
+    let entry = entries[position]
+    match input.mode {
+      Mut => {
+        let input_type = substitute_type(frame, value_type: input.value)
+        let exit_term = match list_modified(mut query, position) {
+          Some(parts) => match havoc_modified_parts(mut query, frame, value_type: input_type, before: entry, parts: parts)? {
+            Some(term) => own term
+            None => arrive(mut query, frame, prefix: "changed", value_type: input_type)
+          }
+          None => arrive(mut query, frame, prefix: "changed", value_type: input_type)
+        }
+        assume_valid(mut query, frame, value_type: input_type, term: exit_term)?
+        mut exits.push(own exit_term)
+      }
+      Read | Own => mut exits.push(entry.copy())
+    }
+  }
+  let output = substitute_type(frame, value_type: function_type.output)
+  let result = arrive(mut query, frame, prefix: "result", value_type: output)
+  assume_valid(mut query, frame, value_type: output, term: result)?
+  Ok(DeclaredResults(exits: own exits, result: own result))
+}
+
+fn bind_callback_inputs(frame: Frame, inputs: List[core.Local], terms: List[logic.Term]) -> Frame {
+  var current = frame.copy()
+  let count = if inputs.length() < terms.length() { inputs.length() } else { terms.length() }
+  for index in 0..count {
+    current = update_local(current, key: LocalKey.CoreLocal(local: inputs[index].copy()), term: terms[index])
+  }
+  current
+}
+
+fn read_callback_clauses(
+  query: mut Query,
+  source: Source,
+  inside: Frame,
+  clauses: List[mir.Formula],
+) -> Result[List[QuotedTerm], ProverAbort]
+  uses Panic, RunForever
+{
+  var results: List[QuotedTerm] = []
+  for clause in clauses {
+    let evaluated = read_specification(mut query, frame: inside, formula: clause)?
+    mut results.push(
+      QuotedTerm(quoted: quote_origin(source, origin: clause.origin), term: evaluated.term.copy()),
+    )
+  }
+  Ok(own results)
+}
+
+fn read_parameter_requires(
+  query: mut Query,
+  stated: Option[FoundCallback],
+  arguments: List[logic.Term],
+) -> Result[List[QuotedTerm], ProverAbort]
+  uses Panic, RunForever
+{
+  match stated {
+    Some(found) => {
+      let at = without_obligations(at_entry(found.frame))
+      read_callback_clauses(
+        mut query,
+        source: found.source,
+        inside: bind_callback_inputs(at, inputs: found.callback.inputs, terms: arguments),
+        clauses: found.callback.preconditions,
+      )
+    }
+    None => Ok([])
+  }
+}
+
+fn read_parameter_ensures(
+  query: mut Query,
+  stated: Option[FoundCallback],
+  entries: List[logic.Term],
+  exits: List[logic.Term],
+  result_term: logic.Term,
+) -> Result[List[QuotedTerm], ProverAbort]
+  uses Panic, RunForever
+{
+  match stated {
+    Some(found) => {
+      let at = without_obligations(at_entry(found.frame))
+      let at_entries = snapshot_entry(bind_callback_inputs(at, inputs: found.callback.inputs, terms: entries))
+      let at_exits = with_result(
+        bind_callback_inputs(at_entries, inputs: found.callback.inputs, terms: exits),
+        result_term: Some(result_term.copy()),
+      )
+      read_callback_clauses(mut query, source: found.source, inside: at_exits, clauses: found.callback.postconditions)
+    }
+    None => Ok([])
+  }
+}
+
+fn find_named_function(
+  query: mut Query,
+  frame: Frame,
+  item_path: path.ItemPath,
+  instantiation: types.Instantiation,
+) -> Option[KnownFunction]
+  uses Panic, RunForever
+{
+  let callee = resolve_callee(
+    mut query,
+    frame,
+    written: core.Target.Function(item_path: item_path.copy(), instantiation: instantiation.copy()),
+    lent_mode: None,
+    uses_capabilities: types.no_capabilities(),
+  )
+  match callee.target {
+    DefinitionTarget(definition) => match definition.contract {
+      Some(contract) =>
+        Some(
+          KnownFunction.NamedFunction(
+            item_path: item_path.copy(),
+            contract: contract.copy(),
+            substitutions: definition.substitutions.copy(),
+            type_arguments: definition.type_arguments.copy(),
+            group_member: callee.group_member.copy(),
+            may_abort: callee_may_abort(mut query, environment: frame.environment, definition: definition),
+          ),
+        )
+      None => None
+    }
+    FunctionValueTarget | IntrinsicTarget(..) => None
+  }
+}
+
+fn number_terms(terms: List[logic.Term]) -> List[PositionTerm] {
+  var result: List[PositionTerm] = []
+  for position in 0..terms.length() {
+    mut result.push(PositionTerm(position: position, term: terms[position].copy()))
+  }
+  result
+}
+
+fn make_own_contract(
+  frame: Frame,
+  inherited: Option[Frame],
+  callback: mir.Callback,
+) -> Option[FoundCallback] {
+  match inherited {
+    None => Some(FoundCallback(source: frame.source.copy(), frame: frame.copy(), callback: callback.copy()))
+    Some(inside) =>
+      Some(
+        FoundCallback(
+          source: inside.source.copy(),
+          frame: in_caller_context(from_frame: frame, frame: inside),
+          callback: callback.copy(),
+        ),
+      )
+  }
+}
+
+fn list_known_requires(
+  query: mut Query,
+  frame: Frame,
+  known: KnownFunction,
+  arguments: List[logic.Term],
+) -> Result[List[QuotedTerm], ProverAbort]
+  uses Panic, RunForever
+{
+  match known {
+    NamedFunction(contract, substitutions, ..) => {
+      let clauses = select_precondition_clauses(contract)
+      let substitution = apply_clause_substitution(substitutions, clauses)
+      let entry = make_entry_frame(frame, clauses, arguments: number_terms(arguments), substitution: substitution)
+      read_callback_clauses(
+        mut query,
+        source: clauses.callee,
+        inside: entry,
+        clauses: list_requirement_clauses(clauses.preconditions),
+      )
+    }
+    OwnCallback(callback, inherited, ..) =>
+      read_parameter_requires(mut query, stated: make_own_contract(frame, inherited, callback), arguments: arguments)
+  }
+}
+
+fn list_known_ensures(
+  query: mut Query,
+  frame: Frame,
+  known: KnownFunction,
+  entries: List[logic.Term],
+  exits: List[logic.Term],
+  result_term: logic.Term,
+) -> Result[List[QuotedTerm], ProverAbort]
+  uses Panic, RunForever
+{
+  match known {
+    NamedFunction(contract, substitutions, ..) => {
+      let clauses = contract.callee_clauses
+      let substitution = apply_clause_substitution(substitutions, clauses)
+      let exit_frame = make_exit_frame(
+        frame,
+        clauses,
+        entries: number_terms(entries),
+        exits: number_terms(exits),
+        result_term: Some(result_term.copy()),
+        substitution: substitution,
+      )
+      read_callback_clauses(mut query, source: clauses.callee, inside: exit_frame, clauses: clauses.postconditions)
+    }
+    OwnCallback(callback, inherited, ..) =>
+      read_parameter_ensures(
+        mut query,
+        stated: make_own_contract(frame, inherited, callback),
+        entries: entries,
+        exits: exits,
+        result_term: result_term,
+      )
+  }
+}
+
+fn known_has_requires(known: KnownFunction) -> Bool {
+  match known {
+    NamedFunction(contract, ..) => !select_precondition_clauses(contract).preconditions.is_empty()
+    OwnCallback(callback, ..) => !callback.preconditions.is_empty()
+  }
+}
+
+fn describe_known_requirement(
+  location: catalog.Location,
+  known: KnownFunction,
+  use_kind: CallbackUse,
+  clause: catalog.Quoted,
+) -> catalog.Obligation {
+  match use_kind {
+    CalledUse => match known {
+      NamedFunction(item_path, ..) =>
+        catalog.Obligation.PreconditionMayFail(
+          clause: clause.copy(),
+          call: catalog.Call(at: location.copy(), callee: Some(item_path.copy())),
+        )
+      OwnCallback(name, ..) =>
+        catalog.Obligation.CallbackPrecondition(
+          clause: clause.copy(),
+          call: catalog.Call(at: location.copy(), callee: None),
+          name: name.copy(),
+        )
+    }
+    NotCalledUse(fn_use) => match known {
+      NamedFunction(item_path, ..) =>
+        catalog.Obligation.FunctionRequirement(
+          function_value: catalog.FunctionValue.NamedFunction(item_path: item_path.copy()),
+          use_kind: fn_use.copy(),
+          clause: clause.copy(),
+        )
+      OwnCallback(name, ..) =>
+        catalog.Obligation.FunctionRequirement(
+          function_value: catalog.FunctionValue.CallbackParameter(name: name.copy()),
+          use_kind: fn_use.copy(),
+          clause: clause.copy(),
+        )
+    }
+  }
+}
+
+fn oblige_known_requires(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  known: KnownFunction,
+  use_kind: CallbackUse,
+  arguments: List[logic.Term],
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  let required = list_known_requires(mut query, frame, known, arguments)?
+  oblige_quoted_clauses(
+    mut query,
+    frame,
+    location,
+    clauses: required,
+    describe: fn(clause: catalog.Quoted) {
+      describe_known_requirement(location, known, use_kind, clause)
+    },
+  )
+  Ok(conjoin_quoted_terms(required))
+}
+
+fn check_escaping_callback(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  known: KnownFunction,
+  function_type: types.FunctionType,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  if known_has_requires(known) {
+    let supposed = suppose(mut query, frame, label: "called").frame
+    let args = declare_callback_arguments(mut query, frame: supposed, inputs: function_type.inputs)?
+    let _ = oblige_known_requires(
+      mut query,
+      frame: supposed,
+      location: location,
+      known: known,
+      use_kind: CallbackUse.NotCalledUse(
+        use_kind: catalog.FunctionUse.UsedAsValue(
+          type_value: types.Type.Function(function_type: function_type.copy()),
+        ),
+      ),
+      arguments: args,
+    )?
+  }
+  Ok(Unit)
+}
+
+fn check_callback_read(query: mut Query, frame: Frame, term: logic.Term) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  if frame.makes_obligations && !frame.is_reading_callback {
+    if find_typed_callback(query, frame, term) is Some(typed) {
+      if typed.known is OwnCallback(callback, inherited, ..) {
+        if !callback.preconditions.is_empty() {
+          let source = match inherited {
+            Some(inside) => inside.source.copy()
+            None => frame.source.copy()
+          }
+          check_escaping_callback(
+            mut query,
+            frame,
+            location: locate_source(frame.environment, source, origin: callback.preconditions[0].origin),
+            known: typed.known,
+            function_type: typed.function_type,
+          )?
+        }
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_passed_callback(
+  query: mut Query,
+  frame: Frame,
+  at: core.Origin,
+  callee: Callee,
+  passed: Passed,
+  arguments: List[PositionTerm],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let known = find_known_callback(query, frame, term: passed.term)
+  let location = locate(
+    frame,
+    origin: match passed.origin {
+      Some(origin) => origin
+      None => at
+    },
+  )
+  match find_callee_parameter_type(mut query, environment: frame.environment, callee: callee, index: passed.position) {
+    Some(Function(expected)) => {
+      let stated = find_callee_callback(mut query, frame, callee, position: passed.position, known: arguments)
+      let has_ensures = match stated {
+        Some(found) => !found.callback.postconditions.is_empty()
+        None => false
+      }
+      let known_requires = match known {
+        Some(known_fn) => known_has_requires(known_fn)
+        None => false
+      }
+      if has_ensures || known_requires {
+        let supposed = suppose(mut query, frame, label: "called").frame
+        let unpromised = match known {
+          Some(NamedFunction(item_path, ..)) => catalog.Unpromised.EnsuresMayNotPromise(item_path: item_path.copy())
+          Some(OwnCallback(name, ..)) => catalog.Unpromised.TypeMayNotPromise(name: name.copy())
+          None => catalog.Unpromised.NothingPromises
+        }
+        let entries = declare_callback_arguments(mut query, frame: supposed, inputs: expected.inputs)?
+        let refined_requires = read_parameter_requires(mut query, stated, arguments: entries)?
+        let at_call = restrict_frame(supposed, condition: conjoin_quoted_terms(refined_requires))
+        let returned_opt = match known {
+          Some(known_fn) => {
+            let required = oblige_known_requires(
+              mut query,
+              frame: at_call,
+              location: location,
+              known: known_fn,
+              use_kind: CallbackUse.NotCalledUse(use_kind: catalog.FunctionUse.PassedForParameter),
+              arguments: entries,
+            )?
+            Some(restrict_unless_proven(at_call, precondition: required))
+          }
+          None => None
+        }
+        if has_ensures {
+          let declared = declare_callback_results(
+            mut query,
+            frame: supposed,
+            function_type: expected,
+            list_modified: fn(inner_query: mut Query, position: UInt64) {
+              match known {
+                Some(NamedFunction(item_path, ..)) =>
+                  list_callee_modified_parts(mut inner_query, environment: frame.environment, item_path: item_path, position: position)
+                Some(OwnCallback(..)) => match find_typed_callback(inner_query, frame, term: passed.term) {
+                  Some(typed) => types.list_function_modified_parts(typed.function_type, position)
+                  None => types.list_function_modified_parts(expected, position)
+                }
+                None => match passed.value_type {
+                  Function(passed_type) => match types.list_function_modified_parts(passed_type, position) {
+                    Some(parts) => Some(own parts)
+                    None => types.list_function_modified_parts(expected, position)
+                  }
+                  _ => types.list_function_modified_parts(expected, position)
+                }
+              }
+            },
+            entries: entries,
+          )?
+          if known is Some(known_fn) && returned_opt is Some(returned) {
+            let by_ensures = list_known_ensures(
+              mut query,
+              frame: returned,
+              known: known_fn,
+              entries: entries,
+              exits: declared.exits,
+              result_term: declared.result,
+            )?
+            assume_quoted_clauses(mut query, frame: returned, clauses: by_ensures)
+          }
+          let refined_ensures = read_parameter_ensures(
+            mut query,
+            stated,
+            entries,
+            exits: declared.exits,
+            result_term: declared.result,
+          )?
+          oblige_quoted_clauses(
+            mut query,
+            frame: at_call,
+            location: location,
+            clauses: refined_ensures,
+            describe: fn(promise: catalog.Quoted) {
+              catalog.Obligation.CallbackPromise(promise: promise.copy(), unpromised: unpromised.copy())
+            },
+          )
+        }
+      }
+      Ok(Unit)
+    }
+    _ => match passed.value_type {
+      Function(passed_type) => {
+        if known is Some(known_fn) {
+          check_escaping_callback(mut query, frame, location, known: known_fn, function_type: passed_type)?
+        }
+        Ok(Unit)
+      }
+      _ => Ok(Unit)
+    }
+  }
+}
+
+fn check_impl_callback_contract(
+  query: mut Query,
+  frame: Frame,
+  parameter: String,
+  function_type: types.FunctionType,
+  own_callback: mir.Callback,
+  trait_contract: Option[FoundCallback],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let first_origin = if !own_callback.preconditions.is_empty() {
+    own_callback.preconditions[0].origin.copy()
+  } else if !own_callback.postconditions.is_empty() {
+    own_callback.postconditions[0].origin.copy()
+  } else {
+    Panic.crash("Prover: a callback contract for `${parameter}` has no clauses")
+  }
+  let impl_location = locate(frame, origin: first_origin)
+  let supposed_impl = suppose(mut query, frame, label: "callback.impl").frame
+  let impl_entries = declare_callback_arguments(mut query, frame: supposed_impl, inputs: function_type.inputs)?
+  let own_stated_impl = Some(
+    FoundCallback(source: frame.source.copy(), frame: supposed_impl.copy(), callback: own_callback.copy()),
+  )
+  let own_reqs = read_parameter_requires(mut query, stated: own_stated_impl, arguments: impl_entries)?
+  let at_call_impl = restrict_frame(supposed_impl, condition: conjoin_quoted_terms(own_reqs))
+  let trait_at_impl = match trait_contract {
+    Some(found) =>
+      Some(
+        FoundCallback(
+          source: found.source.copy(),
+          frame: in_caller_context(from_frame: at_call_impl, frame: found.frame),
+          callback: found.callback.copy(),
+        ),
+      )
+    None => None
+  }
+  let trait_reqs = read_parameter_requires(mut query, stated: trait_at_impl, arguments: impl_entries)?
+  for req in trait_reqs {
+    oblige(
+      mut query,
+      frame: at_call_impl,
+      location: impl_location,
+      obligation: catalog.Obligation.TraitCallbackRequires(
+        parameter: parameter.copy(),
+        clause: req.quoted.copy(),
+      ),
+      goal: req.term,
+    )
+  }
+  let returned_impl = restrict_unless_proven(at_call_impl, precondition: conjoin_quoted_terms(trait_reqs))
+  if !own_callback.postconditions.is_empty() {
+    let declared = declare_callback_results(
+      mut query,
+      frame: supposed_impl,
+      function_type: function_type,
+      list_modified: fn(unused_inner_query: mut Query, position: UInt64) {
+        types.list_function_modified_parts(function_type, position)
+      },
+      entries: impl_entries,
+    )?
+    let trait_ens = read_parameter_ensures(
+      mut query,
+      stated: trait_at_impl,
+      entries: impl_entries,
+      exits: declared.exits,
+      result_term: declared.result,
+    )?
+    assume_quoted_clauses(mut query, frame: returned_impl, clauses: trait_ens)
+    let own_ens = read_parameter_ensures(
+      mut query,
+      stated: own_stated_impl,
+      entries: impl_entries,
+      exits: declared.exits,
+      result_term: declared.result,
+    )?
+    for ens in own_ens {
+      oblige(
+        mut query,
+        frame: at_call_impl,
+        location: locate(frame, origin: ens.quoted.origin),
+        obligation: catalog.Obligation.ImplCallbackEnsures(
+          parameter: parameter.copy(),
+          clause: ens.quoted.copy(),
+        ),
+        goal: ens.term,
+      )
+    }
+  }
+  let supposed_trait = suppose(mut query, frame, label: "callback.trait").frame
+  let trait_entries = declare_callback_arguments(mut query, frame: supposed_trait, inputs: function_type.inputs)?
+  let trait_at_supposed = match trait_contract {
+    Some(found) =>
+      Some(
+        FoundCallback(
+          source: found.source.copy(),
+          frame: in_caller_context(from_frame: supposed_trait, frame: found.frame),
+          callback: found.callback.copy(),
+        ),
+      )
+    None => None
+  }
+  let trait_refined_reqs = read_parameter_requires(mut query, stated: trait_at_supposed, arguments: trait_entries)?
+  let at_call_trait = restrict_frame(supposed_trait, condition: conjoin_quoted_terms(trait_refined_reqs))
+  let own_at_trait = Some(
+    FoundCallback(source: frame.source.copy(), frame: at_call_trait.copy(), callback: own_callback.copy()),
+  )
+  let own_required = read_parameter_requires(mut query, stated: own_at_trait, arguments: trait_entries)?
+  for req in own_required {
+    oblige(
+      mut query,
+      frame: at_call_trait,
+      location: locate(frame, origin: req.quoted.origin),
+      obligation: catalog.Obligation.ImplCallbackRequires(
+        parameter: parameter.copy(),
+        clause: req.quoted.copy(),
+      ),
+      goal: req.term,
+    )
+  }
+  let returned_trait = restrict_unless_proven(at_call_trait, precondition: conjoin_quoted_terms(own_required))
+  let trait_has_ensures = match trait_contract {
+    Some(found) => !found.callback.postconditions.is_empty()
+    None => false
+  }
+  if trait_has_ensures {
+    let declared = declare_callback_results(
+      mut query,
+      frame: supposed_trait,
+      function_type: function_type,
+      list_modified: fn(unused_inner_query: mut Query, position: UInt64) {
+        types.list_function_modified_parts(function_type, position)
+      },
+      entries: trait_entries,
+    )?
+    let own_ens = read_parameter_ensures(
+      mut query,
+      stated: own_at_trait,
+      entries: trait_entries,
+      exits: declared.exits,
+      result_term: declared.result,
+    )?
+    assume_quoted_clauses(mut query, frame: returned_trait, clauses: own_ens)
+    let trait_ens = read_parameter_ensures(
+      mut query,
+      stated: trait_at_supposed,
+      entries: trait_entries,
+      exits: declared.exits,
+      result_term: declared.result,
+    )?
+    for ens in trait_ens {
+      oblige(
+        mut query,
+        frame: at_call_trait,
+        location: impl_location,
+        obligation: catalog.Obligation.TraitCallbackEnsures(
+          parameter: parameter.copy(),
+          clause: ens.quoted.copy(),
+        ),
+        goal: ens.term,
+      )
+    }
+  }
+  Ok(Unit)
+}
+
+fn oblige_callback_requires(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  called: logic.Term,
+  arguments: List[logic.Term],
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  match find_known_callback(query, frame, term: called) {
+    Some(known) =>
+      oblige_known_requires(
+        mut query,
+        frame,
+        location: locate(frame, origin: site.origin),
+        known: known,
+        use_kind: CallbackUse.CalledUse,
+        arguments: arguments,
+      )
+    None => Ok(logic.Term.Boolean(value: true))
+  }
+}
+
+fn assume_callback_returned(
+  query: mut Query,
+  frame: Frame,
+  function_type: types.FunctionType,
+  called: logic.Term,
+  entries: List[logic.Term],
+  exits: List[logic.Term],
+  result_term: logic.Term,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  assume_fact(
+    mut query,
+    frame,
+    term: make_callback_ensures(function_type, callee: called, entries: entries, exits: exits, result_term: result_term),
+  )
+  if find_known_callback(query, frame, term: called) is Some(known) {
+    let postconditions = list_known_ensures(mut query, frame, known, entries, exits, result_term)?
+    assume_quoted_clauses(mut query, frame, clauses: postconditions)
+  }
+  Ok(Unit)
+}
+
+fn find_logic_link(function_type: types.FunctionType, term: logic.Term) -> Option[logic.Term]
+  uses RunForever
+{
+  if is_callback_in_the_logic(function_type) && function_returns_value(function_type) {
+    let vars = make_relation_variables(function_type, label: "relation", numbers: [])
+    let holds = make_callback_ensures(
+      function_type,
+      callee: term,
+      entries: vars.entries,
+      exits: vars.entries,
+      result_term: vars.result,
+    )
+    var all_vars = vars.inputs.copy()
+    for ret in vars.returned {
+      mut all_vars.push(ret.copy())
+    }
+    Some(
+      logic.make_forall(
+        all_vars,
+        trigger: [holds.copy()],
+        body: logic.equal(
+          holds,
+          right: logic.equal(
+            vars.result,
+            right: apply_function(function_type, callee: term, arguments: vars.entries),
+          ),
+        ),
+      ),
+    )
+  } else {
+    None
+  }
+}
+
+fn state_callback_relation(
+  query: mut Query,
+  frame: Frame,
+  function_type: types.FunctionType,
+  term: logic.Term,
+  known: KnownFunction,
+  proven_by: path.ItemPath,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let vars = make_relation_variables(function_type, label: "named", numbers: [])
+  var parameters = vars.inputs.copy()
+  for entry in vars.changed {
+    mut parameters.push(entry.variable.copy())
+  }
+  for ret in vars.returned {
+    mut parameters.push(ret.copy())
+  }
+  let holds = make_callback_ensures(
+    function_type,
+    callee: term,
+    entries: vars.entries,
+    exits: vars.exits,
+    result_term: vars.result,
+  )
+  let mark = query_mark(query)
+  var bound: List[logic.Symbol] = []
+  for param in parameters {
+    mut bound.push(param.symbol.copy())
+  }
+  let inside = enter_top_level(frame, bound)
+  query_push_scope(mut query, symbols: bound)
+  let outcome: Result[CallbackPremiseAndEnsures, ProverAbort] = {
+    var premise_parts: List[logic.Term] = []
+    for index in 0..function_type.inputs.length() {
+      if index >= vars.entries.length() {
+        break
+      }
+      let input_type = function_type.inputs[index].value
+      let entry = vars.entries[index]
+      let valid = make_validity(mut query, frame: inside, assuming: true, value_type: input_type, term: entry)?
+      mut premise_parts.push(logic.and(make_in_range(input_type, term: entry), right: valid))
+    }
+    for req in list_known_requires(mut query, frame: inside, known: known, arguments: vars.entries)? {
+      mut premise_parts.push(req.term.copy())
+    }
+    var ensures_terms: List[logic.Term] = []
+    for ens in list_known_ensures(
+      mut query,
+      frame: inside,
+      known: known,
+      entries: vars.entries,
+      exits: vars.exits,
+      result_term: vars.result,
+    )? {
+      mut ensures_terms.push(ens.term.copy())
+    }
+    Ok(CallbackPremiseAndEnsures(premise: logic.conjunction(premise_parts), postconditions: own ensures_terms))
+  }
+  let _ = query_pop_scope(mut query)
+  let checked = outcome?
+  let premise = checked.premise
+  let postconditions = checked.postconditions
+  var mentions_fresh = query_mentions_fresh_since(query, since: mark, term: premise)
+  for ens in postconditions {
+    if query_mentions_fresh_since(query, since: mark, term: ens) {
+      mentions_fresh = true
+    }
+  }
+  if !postconditions.is_empty() && !mentions_fresh {
+    query_add_theorem(
+      mut query,
+      because: TheoremReason.ProvenBy(item_path: proven_by.copy()),
+      theorem_term: logic.make_forall(
+        parameters,
+        trigger: [holds.copy()],
+        body: logic.implies(
+          holds,
+          conclusion: logic.implies(premise, conclusion: logic.conjunction(postconditions)),
+        ),
+      ),
+    )
+  }
+  Ok(Unit)
+}
+
+fn state_named_function_definition(
+  query: mut Query,
+  frame: Frame,
+  function_type: types.FunctionType,
+  term: logic.Term,
+  item_path: path.ItemPath,
+  contract: Contract,
+  substitutions: ClauseSubstitutions,
+  type_arguments: List[types.Argument],
+  group_member: Option[path.ItemPath],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let parameters = make_input_variables(function_type, label: "parameter", numbers: [frame.bound.length()])
+  var inputs: List[logic.Term] = []
+  var sorts: List[logic.Sort] = []
+  for param in parameters {
+    mut inputs.push(logic.Term.Symbol(symbol: param.symbol.copy()))
+    mut sorts.push(param.sort.copy())
+  }
+  let symbol = declare_contract_function(
+    mut query,
+    item_path,
+    type_arguments,
+    sorts,
+    result_type: function_type.output,
+  )
+  let value = logic.Term.Apply(symbol: symbol.copy(), arguments: inputs.copy())
+  state_contract_axiom(
+    mut query,
+    outer: frame,
+    application: ContractApplication(
+      symbol: own symbol,
+      sorts: own sorts,
+      term: value.copy(),
+      is_limited: false,
+    ),
+    contract: contract,
+    substitutions: substitutions,
+    result_type: function_type.output,
+    group_member: group_member,
+    is_on_bound_values: true,
+  )?
+  add_theorem(
+    mut query,
+    frame,
+    because: TheoremReason.Defines(subject: term.copy()),
+    theorem_term: logic.make_forall(
+      parameters,
+      trigger: [],
+      body: logic.equal(apply_function(function_type, callee: term, arguments: inputs), right: value),
+    ),
+  )
+  Ok(Unit)
+}
+
+fn read_named_function(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  item_path: path.ItemPath,
+  instantiation: types.Instantiation,
+  is_argument: Bool,
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  let location = locate(frame, origin: site.origin)
+  let value_type = substitute_type(frame, value_type: site.site_type)
+  match find_named_function(mut query, frame, item_path, instantiation) {
+    Some(known) => match known {
+      NamedFunction(contract, substitutions, type_arguments, group_member, may_abort, ..) => match value_type {
+        Function(function_type) => {
+          if frame.makes_obligations && !is_argument {
+            check_escaping_callback(mut query, frame, location, known, function_type)?
+          }
+          if frame.makes_obligations && types.states_no_allocation(function_type.costs) && may_abort {
+            oblige(
+              mut query,
+              frame,
+              location,
+              obligation: catalog.Obligation.MayNotReturnUnderNoAllocation(
+                returning: catalog.Returning.NamedFunction(item_path: item_path.copy()),
+              ),
+              goal: logic.Term.Boolean(value: false),
+            )
+          }
+          let symbol = logic.Symbol.FunctionValue(
+            callee: item_path.copy(),
+            type_arguments: type_arguments.copy(),
+          )
+          query_declare(
+            mut query,
+            declaration: logic.Declaration.Constant(symbol: symbol.copy(), sort: sort_of(value_type)),
+          )
+          let term = logic.Term.Symbol(symbol: symbol.copy())
+          note_named_callback(mut query, term, function_type, known)
+          if query_begin_once(mut query, stated: Stated.ValueOf(symbol: symbol.copy())) {
+            let top_level = enter_top_level(frame)
+            if !may_abort {
+              if is_callback_in_the_logic(function_type) && contract.is_logic_function {
+                state_named_function_definition(
+                  mut query,
+                  frame: top_level,
+                  function_type: function_type,
+                  term: term,
+                  item_path: item_path,
+                  contract: contract,
+                  substitutions: substitutions,
+                  type_arguments: type_arguments,
+                  group_member: group_member,
+                )?
+              }
+              if find_logic_link(function_type, term) is Some(link) {
+                query_add_theorem(mut query, because: TheoremReason.Lemma, theorem_term: link)
+              }
+            }
+            state_callback_relation(
+              mut query,
+              frame: top_level,
+              function_type: function_type,
+              term: term,
+              known: known,
+              proven_by: item_path,
+            )?
+          }
+          Ok(own term)
+        }
+        _ =>
+          make_unsupported(
+            location,
+            construct: catalog.Construct.UnreadableFunctionValue,
+          )
+      }
+      OwnCallback(..) =>
+        make_unsupported(
+          location,
+          construct: catalog.Construct.UnreadableFunctionValue,
+        )
+    }
+    None =>
+      make_unsupported(
+        location,
+        construct: catalog.Construct.UnreadableFunctionValue,
+      )
+  }
+}

@@ -1,0 +1,492 @@
+use mir.mir
+use standard_library.intrinsic
+use support.language
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type FoundCallback(source: Source, frame: Frame, callback: mir.Callback)
+
+fn substitute_call_arguments(frame: Frame, arguments: List[types.Argument]) -> List[types.Argument]
+  uses Panic, RunForever
+{
+  var results: List[types.Argument] = []
+  for argument in arguments {
+    match types.substitute_argument_erased(frame.substitution, argument) {
+      Type(value_type) =>
+        mut results.push(types.Argument.Type(value: substitute_type(frame, value_type)))
+      Value(value) => mut results.push(types.Argument.Value(value: own value))
+    }
+  }
+  results
+}
+
+fn bind_callee_generics(
+  query: mut Query,
+  environment: ProofEnvironment,
+  item_path: path.ItemPath,
+  instantiation: types.Instantiation,
+  fixed: types.Substitution,
+) -> types.Substitution
+  uses Panic, RunForever
+{
+  var generics: List[path.Parameter] = []
+  var capability_parameters: List[path.Parameter] = []
+  if read_callee_signature(mut query, environment, item_path) is Some(signature) {
+    for generic in signature.generics {
+      mut generics.push(generic.generic.copy())
+    }
+    capability_parameters = signature.capability_parameters.copy()
+  }
+  var remaining: List[path.Parameter] = []
+  for parameter in generics {
+    if types.find_argument(parameter, fixed) is None {
+      mut remaining.push(parameter.copy())
+    }
+  }
+  var bound = fixed.copy()
+  let count = if remaining.length() < instantiation.type_arguments.length() {
+    remaining.length()
+  } else {
+    instantiation.type_arguments.length()
+  }
+  for index in 0..count {
+    bound = types.bind_argument(
+      remaining[index],
+      argument: instantiation.type_arguments[index],
+      substitution: bound,
+    )
+  }
+  types.combine_substitutions(
+    bound,
+    right: types.make_capability_substitution(
+      capability_parameters,
+      arguments: instantiation.capability_arguments,
+    ),
+  )
+}
+
+fn add_restated_clauses(
+  query: mut Query,
+  environment: ProofEnvironment,
+  method_info: TraitMethodInfo,
+  instantiation: types.Instantiation,
+  contract: Contract,
+) -> Contract
+  uses Panic, RunForever
+{
+  var restated: List[Clauses] = []
+  for entry in list_restated_clauses(
+    mut query,
+    environment,
+    packages: list_impl_packages(environment, value_type: method_info.self_type),
+    self_type: method_info.self_type,
+    trait_reference: method_info.trait_reference,
+    name: method_info.name,
+  ) {
+    var updated = entry.clauses.copy()
+    updated.bindings = bind_callee_generics(
+      mut query,
+      environment,
+      item_path: path.ItemPath.Method(
+        owner: entry.subtrait.trait_path.copy(),
+        name: method_info.name.copy(),
+      ),
+      instantiation: instantiation,
+      fixed: make_trait_substitution(environment.context, trait_reference: entry.subtrait, value_type: method_info.self_type),
+    )
+    mut restated.push(own updated)
+  }
+  var updated_contract = contract.copy()
+  updated_contract.restated_clauses = own restated
+  updated_contract
+}
+
+fn substitute_instantiation(frame: Frame, instantiation: types.Instantiation) -> types.Instantiation
+  uses Panic, RunForever
+{
+  var capability_arguments: List[types.CapabilityArgument] = []
+  for binding in instantiation.capability_arguments {
+    mut capability_arguments.push(
+      types.CapabilityArgument(
+        name: binding.name.copy(),
+        capabilities: types.substitute_capabilities(frame.substitution, capabilities: binding.capabilities),
+      ),
+    )
+  }
+  types.Instantiation(
+    type_arguments: substitute_call_arguments(frame, arguments: instantiation.type_arguments),
+    capability_arguments: own capability_arguments,
+  )
+}
+
+fn resolve_callee_target(
+  query: mut Query,
+  frame: Frame,
+  written: core.Target[mir.Operand],
+) -> CalleeTarget
+  uses Panic, RunForever
+{
+  match written {
+    Function(item_path, instantiation) => {
+      let substituted = substitute_instantiation(frame, instantiation)
+      let substitution = bind_callee_generics(
+        mut query,
+        environment: frame.environment,
+        item_path: item_path,
+        instantiation: substituted,
+        fixed: types.no_substitution(),
+      )
+      CalleeTarget.DefinitionTarget(
+        definition: CalleeDefinition(
+          item_path: item_path.copy(),
+          contract: find_function_contract(mut query, environment: frame.environment, item_path: item_path),
+          substitutions: ClauseSubstitutions(
+            own_substitution: substitution.copy(),
+            inherited_substitution: substitution.copy(),
+          ),
+          type_arguments: substituted.type_arguments.copy(),
+          declaration: item_path.copy(),
+          declaration_substitution: own substitution,
+          trait_method: None,
+          capability_method: None,
+        ),
+      )
+    }
+    TraitMethod(trait_reference, name, evidence, self_type, instantiation) => {
+      let substituted = substitute_instantiation(frame, instantiation)
+      let resolved_evidence = match
+        interface.resolve_evidence(
+          frame.environment.context.call_context.interface_table,
+          frame.environment.context.call_context.names_table,
+          substitution: frame.substitution,
+          self_type: self_type,
+          trait_reference: trait_reference,
+          evidence: evidence,
+        )
+      {
+        Ok(resolved) => own resolved
+        Err(_) => types.Evidence.Bound
+      }
+      let method_trait = types.TraitReference(
+        trait_path: trait_reference.trait_path.copy(),
+        trait_arguments: substitute_call_arguments(frame, arguments: trait_reference.trait_arguments),
+        associated: trait_reference.associated.copy(),
+      )
+      let method_self_type = substitute_type(frame, value_type: self_type)
+      let method_info = TraitMethodInfo(
+        trait_reference: method_trait.copy(),
+        name: name.copy(),
+        self_type: method_self_type.copy(),
+        evidence: resolved_evidence.copy(),
+      )
+      let declaration = path.ItemPath.Method(
+        owner: trait_reference.trait_path.copy(),
+        name: name.copy(),
+      )
+      let declaration_substitution = bind_callee_generics(
+        mut query,
+        environment: frame.environment,
+        item_path: declaration,
+        instantiation: substituted,
+        fixed: make_trait_substitution(
+          frame.environment.context,
+          trait_reference: method_trait,
+          value_type: method_self_type,
+        ),
+      )
+      let resolved_path = match resolved_evidence {
+        Impl(impl_path, ..) | DerivedForView(viewed: impl_path, ..) =>
+          path.ItemPath.Method(owner: impl_path.copy(), name: name.copy())
+        Bound => declaration.copy()
+      }
+      let own_substitution = match resolved_evidence {
+        Impl(substitution: impl_sub, ..) | DerivedForView(substitution: impl_sub, ..) =>
+          bind_callee_generics(
+            mut query,
+            environment: frame.environment,
+            item_path: resolved_path,
+            instantiation: substituted,
+            fixed: impl_sub,
+          )
+        Bound => declaration_substitution.copy()
+      }
+      let base_contract = find_method_contract(
+        mut query,
+        environment: frame.environment,
+        trait_reference: method_trait,
+        name: name,
+        evidence: resolved_evidence,
+      )
+      let contract = match base_contract {
+        Some(found_contract) =>
+          Some(
+            add_restated_clauses(
+              mut query,
+              environment: frame.environment,
+              method_info: method_info,
+              instantiation: substituted,
+              contract: found_contract,
+            ),
+          )
+        None => None
+      }
+      CalleeTarget.DefinitionTarget(
+        definition: CalleeDefinition(
+          item_path: own resolved_path,
+          contract: own contract,
+          substitutions: ClauseSubstitutions(
+            own_substitution: own own_substitution,
+            inherited_substitution: declaration_substitution.copy(),
+          ),
+          type_arguments: list_method_type_arguments(
+            method_trait,
+            self_type: method_self_type,
+            arguments: substituted.type_arguments,
+          ),
+          declaration: own declaration,
+          declaration_substitution: own declaration_substitution,
+          trait_method: Some(own method_info),
+          capability_method: None,
+        ),
+      )
+    }
+    CapabilityMethod(capability_path, name) => {
+      let method_path = path.ItemPath.Method(owner: capability_path.copy(), name: name.copy())
+      CalleeTarget.DefinitionTarget(
+        definition: CalleeDefinition(
+          item_path: method_path.copy(),
+          contract: find_capability_contract(mut query, environment: frame.environment, capability_path: capability_path, name: name),
+          substitutions: ClauseSubstitutions(
+            own_substitution: types.no_substitution(),
+            inherited_substitution: types.no_substitution(),
+          ),
+          type_arguments: [],
+          declaration: own method_path,
+          declaration_substitution: types.no_substitution(),
+          trait_method: None,
+          capability_method: Some(
+            CapabilityMethodInfo(
+              capability_path: capability_path.copy(),
+              method_name: name.copy(),
+            ),
+          ),
+        ),
+      )
+    }
+    Indirect(_) => CalleeTarget.FunctionValueTarget
+    Intrinsic(operation, type_arguments) => {
+      if intrinsic.has_contract(operation) {
+        let contract_path = intrinsic.make_contract_path(operation)
+        if find_callee_clauses(mut query, environment: frame.environment, item_path: contract_path) is None {
+          Panic.crash(
+            "Prover: `${intrinsic.show_operation(operation)}` has no contract in `standard.intrinsic_contracts`",
+          )
+        }
+        resolve_callee_target(
+          mut query,
+          frame,
+          written: core.Target.Function(
+            item_path: own contract_path,
+            instantiation: types.Instantiation(
+              type_arguments: type_arguments.copy(),
+              capability_arguments: [],
+            ),
+          ),
+        )
+      } else {
+        CalleeTarget.IntrinsicTarget(
+          operation: operation.copy(),
+          type_arguments: type_arguments.copy(),
+        )
+      }
+    }
+  }
+}
+
+fn keep_holding_definition_clauses(
+  query: mut Query,
+  frame: Frame,
+  definition: CalleeDefinition,
+) -> CalleeDefinition
+  uses Panic, RunForever
+{
+  match definition.contract {
+    None => definition.copy()
+    Some(contract) => {
+      let callee_clauses = keep_holding_clauses(
+        mut query,
+        environment: frame.environment,
+        substitution: apply_clause_substitution(definition.substitutions, clauses: contract.callee_clauses),
+        clauses: contract.callee_clauses,
+      )
+      let trait_clauses = match contract.trait_clauses {
+        Some(clauses) =>
+          Some(
+            keep_holding_clauses(
+              mut query,
+              environment: frame.environment,
+              substitution: apply_clause_substitution(definition.substitutions, clauses),
+              clauses: clauses,
+            ),
+          )
+        None => None
+      }
+      var restated_clauses: List[Clauses] = []
+      for clauses in contract.restated_clauses {
+        mut restated_clauses.push(
+          keep_holding_clauses(
+            mut query,
+            environment: frame.environment,
+            substitution: apply_clause_substitution(definition.substitutions, clauses),
+            clauses: clauses,
+          ),
+        )
+      }
+      var updated_contract = contract.copy()
+      updated_contract.callee_clauses = own callee_clauses
+      updated_contract.trait_clauses = own trait_clauses
+      updated_contract.restated_clauses = own restated_clauses
+      var updated_def = definition.copy()
+      updated_def.contract = Some(own updated_contract)
+      updated_def
+    }
+  }
+}
+
+fn resolve_callee(
+  query: mut Query,
+  frame: Frame,
+  written: core.Target[mir.Operand],
+  lent_mode: Option[language.Mode],
+  uses_capabilities: types.CapabilitySet,
+) -> Callee
+  uses Panic, RunForever
+{
+  let target = match resolve_callee_target(mut query, frame, written) {
+    DefinitionTarget(definition) =>
+      CalleeTarget.DefinitionTarget(definition: keep_holding_definition_clauses(mut query, frame, definition))
+    other => own other
+  }
+  Callee(
+    target: own target,
+    group_member: find_group_member(frame, callee: written),
+    lent_mode: lent_mode.copy(),
+    uses_capabilities: uses_capabilities.copy(),
+  )
+}
+
+fn callee_may_abort(
+  query: mut Query,
+  environment: ProofEnvironment,
+  definition: CalleeDefinition,
+) -> Bool
+  uses Panic, RunForever
+{
+  if context_may_abort(environment.context, item_path: definition.item_path) {
+    return true
+  }
+  if definition.trait_method is Some(_) && path.equal(definition.item_path, right: definition.declaration) {
+    match read_callee_signature(mut query, environment, item_path: definition.declaration) {
+      Some(signature) => !(signature.is_specification_only || types.states_no_allocation(signature.costs))
+      None => true
+    }
+  } else {
+    false
+  }
+}
+
+fn find_callee_parameter_type(
+  query: mut Query,
+  environment: ProofEnvironment,
+  callee: Callee,
+  index: UInt64,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  match callee.target {
+    DefinitionTarget(definition) => match
+      read_callee_signature(mut query, environment, item_path: definition.declaration)
+    {
+      Some(signature) => {
+        var param_types: List[types.Type] = []
+        if signature.receiver is Some(receiver) {
+          mut param_types.push(receiver.value.copy())
+        }
+        for info in signature.parameters {
+          mut param_types.push(info.parameter_type.copy())
+        }
+        if index < param_types.length() {
+          Some(types.substitute_erased(definition.declaration_substitution, type_value: param_types[index]))
+        } else {
+          None
+        }
+      }
+      None => None
+    }
+    FunctionValueTarget | IntrinsicTarget(..) => None
+  }
+}
+
+fn find_callback_entry(entries: List[mir.CallbackEntry], position: UInt64) -> Option[mir.Callback] {
+  for entry in entries {
+    if entry.position == position {
+      return Some(entry.callback.copy())
+    }
+  }
+  None
+}
+
+fn find_callee_callback(
+  query: mut Query,
+  frame: Frame,
+  callee: Callee,
+  position: UInt64,
+  known: List[PositionTerm],
+) -> Option[FoundCallback]
+  uses Panic, RunForever
+{
+  match callee.target {
+    DefinitionTarget(definition) => {
+      if find_callee_clauses(mut query, environment: frame.environment, item_path: definition.declaration) is Some(clauses) {
+        if find_callback_entry(clauses.callbacks, position) is Some(callback) {
+          return Some(
+            FoundCallback(
+              source: clauses.callee.copy(),
+              frame: make_entry_frame(
+                frame,
+                clauses,
+                arguments: known,
+                substitution: definition.declaration_substitution,
+              ),
+              callback: own callback,
+            ),
+          )
+        }
+      }
+      if find_inherited_clauses(mut query, environment: frame.environment, item_path: definition.declaration) is Some(inherited) {
+        if find_callback_entry(inherited.clauses.callbacks, position) is Some(callback) {
+          let combined_sub = types.combine_substitutions(
+            types.substitute_substitution(definition.declaration_substitution, inner: inherited.substitution),
+            right: definition.declaration_substitution,
+          )
+          return Some(
+            FoundCallback(
+              source: inherited.clauses.callee.copy(),
+              frame: make_entry_frame(
+                frame,
+                clauses: inherited.clauses,
+                arguments: known,
+                substitution: combined_sub,
+              ),
+              callback: own callback,
+            ),
+          )
+        }
+      }
+      None
+    }
+    FunctionValueTarget | IntrinsicTarget(..) => None
+  }
+}

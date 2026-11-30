@@ -1,0 +1,1000 @@
+use mir.call_edges
+use mir.mir
+use prover.catalog
+use prover.logic
+use support.big_int
+use support.language
+use support.path
+use type_checker.core
+use type_checker.types
+
+type CounterSource(counter: CostCounter, condition: List[types.BoundCondition])
+
+type PromisedLambdaCounter(counter: CostCounter, bound: types.CostBound)
+
+type MetricCounter(metric: language.Metric, counter: CostCounter)
+
+type LambdaCounters(
+  promised: List[PromisedLambdaCounter],
+  operand_counters: List[MetricCounter],
+  recursive_costs_mark: UInt64,
+)
+
+fn count_recursive_costs_assumed(query: Query) -> UInt64 {
+  query.recursive_costs_assumed
+}
+
+fn note_recursive_cost_assumed(query: mut Query) {
+  query.recursive_costs_assumed = query.recursive_costs_assumed.saturating_add(1)
+}
+
+fn note_unbounded_method_cost(
+  query: mut Query,
+  symbol: logic.Symbol,
+  method_path: path.ItemPath,
+  self_type: types.Type,
+) {
+  mut query.unbounded_method_costs.push(
+    UnboundedMethodCost(
+      symbol: symbol.copy(),
+      method_path: method_path.copy(),
+      self_type: self_type.copy(),
+    ),
+  )
+}
+
+fn list_unbounded_method_costs(query: Query, amount: logic.Term) -> List[catalog.UnstatedCost]
+  uses RunForever
+{
+  let symbols = logic.list_free_constants(amount)
+  var result: List[catalog.UnstatedCost] = []
+  for entry in query.unbounded_method_costs {
+    if contains_symbol(symbols, target: entry.symbol) {
+      var already_exists = false
+      for existing in result {
+        if path.equal(existing.method_path, right: entry.method_path)
+          && types.equal(existing.self_type, right: entry.self_type)
+        {
+          already_exists = true
+        }
+      }
+      if !already_exists {
+        mut result.push(
+          catalog.UnstatedCost(
+            method_path: entry.method_path.copy(),
+            self_type: entry.self_type.copy(),
+          ),
+        )
+      }
+    }
+  }
+  result
+}
+
+fn find_lambda_record(query: Query, lambda: logic.Term) -> Option[LambdaRecord]
+  uses RunForever
+{
+  term_table_find(query.lambdas, key: lambda)
+}
+
+fn find_lambda_captures(query: Query, lambda: logic.Term) -> Option[List[core.Local]]
+  uses RunForever
+{
+  match find_lambda_record(query, lambda) {
+    Some(record) => Some(record.captures.copy())
+    None => None
+  }
+}
+
+fn lambda_assumes_recursive_costs(query: Query, lambda: logic.Term) -> Bool
+  uses RunForever
+{
+  match find_lambda_record(query, lambda) {
+    Some(record) => record.assumes_recursive_costs
+    None => false
+  }
+}
+
+fn read_lambda_cost(
+  query: mut Query,
+  lambda: logic.Term,
+  metric: language.Metric,
+) -> Option[logic.Term]
+  uses RunForever
+{
+  match term_table_find(query.lambdas, key: lambda) {
+    Some(record) => {
+      var updated_record = own record
+      for index in 0..updated_record.costs.length() {
+        if index < updated_record.costs.length() && updated_record.costs[index].metric == metric {
+          let bound = updated_record.costs[index].bound.bound.copy()
+          if !updated_record.costs[index].bound.emitted {
+            updated_record.costs[index].bound.emitted = true
+            let obligations = updated_record.costs[index].bound.obligations.copy()
+            term_table_replace(mut query.lambdas, key: lambda.copy(), value: own updated_record)
+            for obligation in obligations {
+              emit_deferred(mut query, obligation)
+            }
+          }
+          return Some(own bound)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+fn lookup_spent(frame: Frame, counter: CostCounter) -> logic.Term
+  uses Panic, RunForever
+{
+  match find_spent_amount(frame.spent, counter) {
+    Some(spent) => spent
+    None => Panic.crash("Prover: a frame is asked for the amount of a counter that it does not count")
+  }
+}
+
+fn read_counter_condition(frame: Frame, counter: CostCounter) -> List[types.BoundCondition]
+  uses RunForever
+{
+  if contains_counter(frame.conditional_counters, target: counter) {
+    frame.environment.condition.copy()
+  } else {
+    []
+  }
+}
+
+fn collect_loop_counters_in_block(
+  query: mut Query,
+  environment: ProofEnvironment,
+  locals: Map[LocalKey, logic.Term],
+  block: mir.Block,
+  counters: mut List[CounterSource],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  for statement in block.statements {
+    match statement.kind {
+      While(loop_info, ..) | For(loop_info, ..) => {
+        for clause in loop_info.clauses {
+          if clause is Cost(cost_item) {
+            if
+              find_obligation_condition(
+                decide_condition(
+                  mut query,
+                  environment,
+                  substitution: types.no_substitution(),
+                  holds_when: cost_item.holds_when,
+                ),
+              ) is Some(condition)
+            {
+              match find_cost_resource(cost_item, locals) {
+                Some(resource) => {
+                  mut counters.push(
+                    CounterSource(
+                      counter: CostCounter(
+                        resource: own resource,
+                        counting: classify_cost_counting(cost_item),
+                        is_amortized: false,
+                      ),
+                      condition: own condition,
+                    ),
+                  )
+                }
+                None =>
+                  return make_unsupported(
+                    location: catalog.Location.WholeDefinition,
+                    construct: catalog.Construct.CallsTarget,
+                  )
+              }
+            }
+          }
+        }
+      }
+      _ => {}
+    }
+    for nested in mir.list_nested_blocks(statement) {
+      collect_loop_counters_in_block(mut query, environment, locals, block: nested, counters: mut counters)?
+    }
+  }
+  Ok(Unit)
+}
+
+fn list_loop_counters(
+  query: mut Query,
+  environment: ProofEnvironment,
+  locals: Map[LocalKey, logic.Term],
+  body: mir.Body,
+) -> Result[List[CounterSource], ProverAbort]
+  uses Panic, RunForever
+{
+  var counters: List[CounterSource] = []
+  collect_loop_counters_in_block(mut query, environment, locals, block: body.code, counters: mut counters)?
+  Ok(own counters)
+}
+
+fn deduplicate_counters(counters: List[CostCounter]) -> List[CostCounter]
+  uses RunForever
+{
+  var distinct: List[CostCounter] = []
+  for counter in counters {
+    if !contains_counter(distinct, target: counter) {
+      mut distinct.push(counter.copy())
+    }
+  }
+  distinct
+}
+
+fn count_frame_costs(frame: Frame, sources: List[CounterSource]) -> Frame
+  uses RunForever
+{
+  var all_counters: List[CostCounter] = []
+  for source in sources {
+    mut all_counters.push(source.counter.copy())
+  }
+  let counters = deduplicate_counters(all_counters)
+  var conditional: List[CostCounter] = []
+  var spent: List[SpentEntry] = []
+  for counter in counters {
+    var has_unconditional = false
+    for source in sources {
+      if equal_cost_counter(source.counter, right: counter) && source.condition.is_empty() {
+        has_unconditional = true
+      }
+    }
+    if !has_unconditional {
+      mut conditional.push(counter.copy())
+    }
+    mut spent.push(SpentEntry(counter: counter.copy(), amount: cost_zero()))
+  }
+  set_costs(frame, spent, conditional_counters: Some(own conditional))
+}
+
+fn spend_frame(
+  frame: Frame,
+  amount_of: (fn(CostCounter) -> logic.Term uses generic Granted),
+) -> Frame
+  uses generic Granted
+{
+  var updated: List[SpentEntry] = []
+  for entry in frame.spent {
+    mut updated.push(
+      SpentEntry(
+        counter: entry.counter.copy(),
+        amount: logic.add(entry.amount, right: amount_of(entry.counter)),
+      ),
+    )
+  }
+  set_costs(frame, spent: updated)
+}
+
+fn spend_frame_with_query(
+  query: mut Query,
+  frame: Frame,
+  amount_of: (fn(mut Query, CostCounter) -> logic.Term uses generic Granted),
+) -> Frame
+  uses generic Granted
+{
+  var updated: List[SpentEntry] = []
+  for entry in frame.spent {
+    mut updated.push(
+      SpentEntry(
+        counter: entry.counter.copy(),
+        amount: logic.add(entry.amount, right: amount_of(mut query, entry.counter)),
+      ),
+    )
+  }
+  set_costs(frame, spent: updated)
+}
+
+fn spend_frame_result(
+  frame: Frame,
+  amount_of: (fn(CostCounter) -> Result[logic.Term, ProverAbort] uses generic Granted),
+) -> Result[Frame, ProverAbort]
+  uses generic Granted
+{
+  var updated: List[SpentEntry] = []
+  for entry in frame.spent {
+    let delta = amount_of(entry.counter)?
+    mut updated.push(
+      SpentEntry(
+        counter: entry.counter.copy(),
+        amount: logic.add(entry.amount, right: delta),
+      ),
+    )
+  }
+  Ok(set_costs(frame, spent: updated))
+}
+
+fn declare_unknown_amount(query: mut Query, frame: Frame, counter: CostCounter) -> logic.Term
+  uses Panic, RunForever
+{
+  let amount = declare_fresh(mut query, frame, label: "spent", sort: logic.Sort.Int)
+  assume_fact(
+    mut query,
+    frame,
+    term: logic.less_equal(least_cost_amount(counter.resource), right: amount),
+  )
+  amount
+}
+
+fn make_potential_credit(query: mut Query, change: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  let credit = credit_symbol()
+  if query_find_argument_sorts(query, symbol: credit) is None {
+    let is_credited = make_variable_symbol("cost.is_credited")
+    let saved = make_variable_symbol("cost.saved")
+    query_declare(
+      mut query,
+      declaration: logic.Declaration.Constant(symbol: is_credited.copy(), sort: logic.Sort.Bool),
+    )
+    query_declare(
+      mut query,
+      declaration: logic.Declaration.Function(
+        symbol: credit.copy(),
+        inputs: [logic.Sort.Int],
+        output: logic.Sort.Int,
+      ),
+    )
+    let applied = logic.Term.Apply(
+      symbol: credit.copy(),
+      arguments: [logic.Term.Symbol(symbol: saved.copy())],
+    )
+    query_add_theorem(
+      mut query,
+      because: TheoremReason.Defines(subject: logic.Term.Symbol(symbol: credit.copy())),
+      theorem_term: logic.make_forall(
+        [logic.BoundVariable(symbol: saved.copy(), sort: logic.Sort.Int)],
+        trigger: [applied.copy()],
+        body: logic.equal(
+          applied,
+          right: logic.ite(
+            logic.Term.Symbol(symbol: own is_credited),
+            then_branch: logic.Term.Symbol(symbol: own saved),
+            else_branch: cost_zero(),
+          ),
+        ),
+      ),
+    )
+  }
+  let linear = logic.linearize(change)
+  var credited_terms: List[logic.LinearTerm] = []
+  for entry in linear.terms {
+    mut credited_terms.push(
+      logic.LinearTerm(
+        atom: logic.Term.Apply(symbol: credit.copy(), arguments: [entry.atom.copy()]),
+        coefficient: entry.coefficient.copy(),
+      ),
+    )
+  }
+  let sum_part = logic.combine_linear(
+    logic.LinearForm(terms: own credited_terms, constant: big_int.BigInt.zero()),
+  )
+  let constant_part = if linear.constant.is_zero() {
+    cost_zero()
+  } else {
+    logic.Term.Apply(symbol: own credit, arguments: [logic.Term.Integer(value: linear.constant.copy())])
+  }
+  logic.add(sum_part, right: constant_part)
+}
+
+fn whole_values_holder() -> String {
+  "*".copy()
+}
+
+fn list_blocked_holders(environment: ProofEnvironment, query: Query) -> List[String] {
+  var blocked = query.newly_blocked_holders.copy()
+  for holder in environment.blocked_holders {
+    mut blocked.push(holder.copy())
+  }
+  blocked
+}
+
+fn count_held_potential(
+  query: mut Query,
+  environment: ProofEnvironment,
+  holder: String,
+  change: logic.Term,
+) -> logic.Term
+  uses RunForever
+{
+  if contains_string(list_blocked_holders(environment, query), target: holder) {
+    logic.at_least_zero(change)
+  } else {
+    if !logic.equal_term(change, right: cost_zero())
+      && !contains_string(query.credited_holders, target: holder)
+    {
+      mut query.credited_holders.push(holder.copy())
+    }
+    change.copy()
+  }
+}
+
+fn count_declared_potential(
+  query: mut Query,
+  environment: ProofEnvironment,
+  of_type: types.Type,
+  change: logic.Term,
+) -> logic.Term
+  uses RunForever
+{
+  let holder = match types.erase_views(of_type) {
+    Named(item_path, ..) => path.show(item_path)
+    _ => whole_values_holder()
+  }
+  count_held_potential(mut query, environment, holder, change)
+}
+
+fn count_whole_potential(
+  query: mut Query,
+  environment: ProofEnvironment,
+  change: logic.Term,
+) -> logic.Term
+  uses RunForever
+{
+  count_held_potential(mut query, environment, holder: whole_values_holder(), change: change)
+}
+
+fn list_reached_types_inner(
+  environment: ProofEnvironment,
+  entered: List[path.ItemPath],
+  value_type: types.Type,
+) -> List[String]
+  uses Panic, RunForever
+{
+  match types.erase_views(value_type) {
+    Named(item_path, arguments) => {
+      if contains_path(entered, target: item_path) {
+        return []
+      }
+      var next_entered = [item_path.copy()]
+      for existing in entered {
+        mut next_entered.push(existing.copy())
+      }
+      var reached = [path.show(item_path)]
+      for field_type in call_edges.list_instance_field_types(
+        environment.context.call_context.interface_table,
+        type_value: value_type,
+      ) {
+        for name in list_reached_types_inner(environment, entered: next_entered, value_type: field_type) {
+          mut reached.push(name.copy())
+        }
+      }
+      for argument in arguments {
+        if argument is Type(arg_type) {
+          for name in list_reached_types_inner(environment, entered: next_entered, value_type: arg_type) {
+            mut reached.push(name.copy())
+          }
+        }
+      }
+      reached
+    }
+    _ => []
+  }
+}
+
+fn block_saved_potential(
+  query: mut Query,
+  environment: ProofEnvironment,
+  held: List[types.Type],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let blocked = list_blocked_holders(environment, query)
+  var raw_reached: List[String] = []
+  for value_type in held {
+    for name in list_reached_types_inner(environment, entered: [], value_type: value_type) {
+      if !contains_string(raw_reached, target: name) {
+        mut raw_reached.push(name.copy())
+      }
+    }
+  }
+  var unblocked: List[String] = []
+  if !raw_reached.is_empty() {
+    let whole = whole_values_holder()
+    if !contains_string(blocked, target: whole) {
+      mut unblocked.push(own whole)
+    }
+    for name in raw_reached {
+      if !contains_string(blocked, target: name) {
+        mut unblocked.push(name.copy())
+      }
+    }
+  }
+  if unblocked.is_empty() {
+    return Ok(Unit)
+  }
+  for holder in unblocked {
+    if contains_string(query.credited_holders, target: holder) {
+      var combined = unblocked.copy()
+      for existing in blocked {
+        mut combined.push(existing.copy())
+      }
+      return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: own combined))
+    }
+  }
+  for holder in unblocked {
+    mut query.newly_blocked_holders.push(holder.copy())
+  }
+  Ok(Unit)
+}
+
+fn spend_operation_core(
+  query: mut Query,
+  frame: Frame,
+  has_potential_change: Bool,
+  compute_potential_change: (fn(mut Query) -> Result[logic.Term, ProverAbort] uses generic Granted),
+  compute_held: (fn(mut Query) -> List[types.Type] uses generic Granted),
+  note_amount: (fn(mut Query, CostCounter, logic.Term) uses generic Granted),
+  charge_of: (fn(mut Query, CostCounter) -> Result[CostCharge, ProverAbort] uses generic Granted),
+) -> Result[Frame, ProverAbort]
+  uses Panic, RunForever, generic Granted
+{
+  var cached_change: Option[Option[logic.Term]] = None
+  var updated: List[SpentEntry] = []
+  for entry in frame.spent {
+    let counter = entry.counter
+    let charge = charge_of(mut query, counter)?
+    let amount = match charge.counted {
+      NoPotential =>
+        if !counter.is_amortized {
+          charge.amount.copy()
+        } else {
+          let found_change = match cached_change {
+            Some(cached) => cached.copy()
+            None => {
+              let evaluated = if !has_potential_change {
+                None
+              } else {
+                match compute_potential_change(mut query) {
+                  Ok(term) => Some(own term)
+                  Err(Unsupported(_)) => None
+                  Err(BlocksCreditedPotential(blocked)) =>
+                    return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: own blocked))
+                }
+              }
+              cached_change = Some(evaluated.copy())
+              evaluated
+            }
+          }
+          match found_change {
+            Some(change) =>
+              logic.add(
+                charge.amount,
+                right: count_whole_potential(mut query, environment: frame.environment, change: change),
+              )
+            None => declare_unknown_amount(mut query, frame, counter)
+          }
+        }
+      PotentialChange =>
+        if counter.is_amortized {
+          let held = compute_held(mut query)
+          block_saved_potential(mut query, environment: frame.environment, held: held)?
+          charge.amount.copy()
+        } else {
+          let found_change = match cached_change {
+            Some(cached) => cached.copy()
+            None => {
+              let evaluated = if !has_potential_change {
+                None
+              } else {
+                match compute_potential_change(mut query) {
+                  Ok(term) => Some(own term)
+                  Err(Unsupported(_)) => None
+                  Err(BlocksCreditedPotential(blocked)) =>
+                    return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: own blocked))
+                }
+              }
+              cached_change = Some(evaluated.copy())
+              evaluated
+            }
+          }
+          match found_change {
+            Some(change) =>
+              logic.subtract(charge.amount, right: make_potential_credit(mut query, change))
+            None => declare_unknown_amount(mut query, frame, counter)
+          }
+        }
+      PotentialGrowth =>
+        if counter.is_amortized {
+          let held = compute_held(mut query)
+          block_saved_potential(mut query, environment: frame.environment, held: held)?
+          charge.amount.copy()
+        } else {
+          let found_change = match cached_change {
+            Some(cached) => cached.copy()
+            None => {
+              let evaluated = if !has_potential_change {
+                None
+              } else {
+                match compute_potential_change(mut query) {
+                  Ok(term) => Some(own term)
+                  Err(Unsupported(_)) => None
+                  Err(BlocksCreditedPotential(blocked)) =>
+                    return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: own blocked))
+                }
+              }
+              cached_change = Some(evaluated.copy())
+              evaluated
+            }
+          }
+          match found_change {
+            Some(change) =>
+              logic.subtract(
+                charge.amount,
+                right: make_potential_credit(mut query, change: logic.at_least_zero(change)),
+              )
+            None => charge.amount.copy()
+          }
+        }
+    }
+    note_amount(mut query, counter, amount)
+    mut updated.push(
+      SpentEntry(
+        counter: counter.copy(),
+        amount: logic.add(entry.amount, right: amount),
+      ),
+    )
+  }
+  Ok(set_costs(frame, spent: updated))
+}
+
+fn spend_quantifier(
+  query: mut Query,
+  frame: Frame,
+  count: logic.Term,
+  mark: QueryMark,
+  bound: logic.Symbol,
+  before: Frame,
+  after: Frame,
+) -> Frame
+  uses Panic, RunForever
+{
+  spend_frame_with_query(
+    mut query,
+    frame: frame,
+    amount_of: fn(inner_query: mut Query, counter: CostCounter) {
+      let spent = match find_spent_amount(before.spent, counter) {
+        Some(start) => match find_spent_amount(after.spent, counter) {
+          Some(total) => cost_since(start, total)
+          None => cost_zero()
+        }
+        None => cost_zero()
+      }
+      if query_mentions_fresh_since(inner_query, since: mark, term: spent)
+        || logic.mentions([bound.copy()], term: spent)
+      {
+        declare_unknown_amount(mut inner_query, frame, counter)
+      } else {
+        match counter.counting {
+          Units =>
+            logic.add(
+              logic.multiply(logic.at_least_zero(count), right: logic.add(spent, right: logic.int(1))),
+              right: logic.int(1),
+            )
+          AtMost | Exactly =>
+            if logic.equal_term(spent, right: cost_zero()) {
+              cost_zero()
+            } else {
+              declare_unknown_amount(mut inner_query, frame, counter)
+            }
+        }
+      }
+    },
+  )
+}
+
+fn enter_body_counters(
+  query: mut Query,
+  frame: Frame,
+  sources: List[CounterSource],
+  body: Option[mir.Body],
+) -> Result[Frame, ProverAbort]
+  uses Panic, RunForever
+{
+  var combined = sources.copy()
+  if body is Some(mir_body) {
+    for loop_counter in list_loop_counters(
+      mut query,
+      environment: frame.environment,
+      locals: frame.locals,
+      body: mir_body,
+    )? {
+      mut combined.push(loop_counter.copy())
+    }
+  }
+  Ok(count_frame_costs(frame, sources: combined))
+}
+
+type EnteredLambdaCounters(counters: LambdaCounters, frame: Frame)
+
+fn all_metrics() -> List[language.Metric] {
+  [language.Metric.Time, language.Metric.Allocations, language.Metric.AllocatedBytes]
+}
+
+fn enter_lambda_counters(
+  query: mut Query,
+  inside: Frame,
+  function_type: types.FunctionType,
+  body: mir.Body,
+) -> Result[EnteredLambdaCounters, ProverAbort]
+  uses Panic, RunForever
+{
+  var promised: List[PromisedLambdaCounter] = []
+  for cost_item in function_type.costs {
+    let counting = match cost_item.bound {
+      OrderOf => CostCounting.Units
+      NoMoreThan(_) => CostCounting.AtMost
+      ExactlyCost(_) => CostCounting.Exactly
+    }
+    if cost_item.resource is Metric(metric) {
+      mut promised.push(
+        PromisedLambdaCounter(
+          counter: CostCounter(
+            resource: CostResource.MetricResource(metric: metric),
+            counting: counting,
+            is_amortized: cost_item.is_amortized,
+          ),
+          bound: cost_item.bound.copy(),
+        ),
+      )
+    }
+  }
+  var operand_counters: List[MetricCounter] = []
+  for metric in all_metrics() {
+    let counter = make_operand_counter(metric)
+    var is_counted = false
+    for entry in inside.spent {
+      if equal_cost_resource(entry.counter.resource, right: counter.resource) {
+        is_counted = true
+      }
+    }
+    if is_counted && find_stated_operand_cost(function_type.costs, metric) is None {
+      mut operand_counters.push(MetricCounter(metric: metric, counter: own counter))
+    }
+  }
+  var sources: List[CounterSource] = []
+  for entry in operand_counters {
+    var all_conditional = true
+    for enclosing in inside.spent {
+      if equal_cost_resource(enclosing.counter.resource, right: entry.counter.resource)
+        && !contains_counter(inside.conditional_counters, target: enclosing.counter)
+      {
+        all_conditional = false
+      }
+    }
+    mut sources.push(
+      CounterSource(
+        counter: entry.counter.copy(),
+        condition: if all_conditional { inside.environment.condition.copy() } else { [] },
+      ),
+    )
+  }
+  for entry in promised {
+    mut sources.push(CounterSource(counter: entry.counter.copy(), condition: []))
+  }
+  for loop_counter in list_loop_counters(
+    mut query,
+    environment: inside.environment,
+    locals: inside.locals,
+    body: body,
+  )? {
+    mut sources.push(loop_counter.copy())
+  }
+  let counters = LambdaCounters(
+    promised: own promised,
+    operand_counters: own operand_counters,
+    recursive_costs_mark: query.recursive_costs_assumed,
+  )
+  Ok(EnteredLambdaCounters(counters: own counters, frame: count_frame_costs(inside, sources)))
+}
+
+fn check_lambda_exits(
+  query: mut Query,
+  counters: LambdaCounters,
+  exits: List[Frame],
+  location: catalog.Location,
+  lambda_type: types.Type,
+  mark: QueryMark,
+) -> List[MetricLambdaBound]
+  uses Panic, RunForever
+{
+  for exit_frame in exits {
+    for entry in counters.promised {
+      let spent = lookup_spent(exit_frame, counter: entry.counter)
+      let goal = match entry.bound {
+        OrderOf => logic.less_equal(spent, right: cost_bound(logic.int(1)))
+        NoMoreThan(limit) => logic.less_equal(spent, right: logic.Term.Integer(value: limit.copy()))
+        ExactlyCost(limit) => logic.equal(spent, right: logic.Term.Integer(value: limit.copy()))
+      }
+      let counting = match entry.counter.counting {
+        Units | AtMost => catalog.Counting.UpperBound
+        Exactly => catalog.Counting.Exact
+      }
+      oblige(
+        mut query,
+        frame: exit_frame,
+        location: location,
+        obligation: catalog.Obligation.LambdaCost(counting: counting, type_value: lambda_type.copy()),
+        goal: goal,
+      )
+    }
+  }
+  var facts = query_list_facts_since(query, mark)
+  for exit_frame in exits {
+    mut facts.push(exit_frame.condition.copy())
+  }
+  var inferred: List[MetricLambdaBound] = []
+  for entry in counters.operand_counters {
+    var spent_list: List[logic.Term] = []
+    for exit_frame in exits {
+      mut spent_list.push(lookup_spent(exit_frame, counter: entry.counter))
+    }
+    var most = cost_zero()
+    if !spent_list.is_empty() {
+      most = spent_list[0].copy()
+      for index in 1..spent_list.length() {
+        most = logic.larger(most, right: spent_list[index])
+      }
+    }
+    if
+      find_cost_bound(
+        varies: fn(term: logic.Term) {
+          query_mentions_fresh_since(query, since: mark, term: term)
+        },
+        facts: facts,
+        cost_item: most,
+      ) is Some(bound)
+    {
+      var deferred_list: List[Obligation] = []
+      for index in 0..exits.length() {
+        if index >= spent_list.length() {
+          break
+        }
+        let exit_frame = exits[index]
+        let spent_term = spent_list[index]
+        if
+          make_deferred(
+            query,
+            frame: exit_frame,
+            location: location,
+            obligation: catalog.Obligation.LambdaCallAboveBound(metric: entry.metric),
+            goal: logic.less_equal(spent_term, right: bound),
+            holds_when: Some(read_counter_condition(exit_frame, counter: entry.counter)),
+          ) is Some(deferred)
+        {
+          mut deferred_list.push(own deferred)
+        }
+      }
+      mut inferred.push(
+        MetricLambdaBound(
+          metric: entry.metric,
+          bound: LambdaBound(
+            bound: own bound,
+            obligations: own deferred_list,
+            emitted: false,
+          ),
+        ),
+      )
+    }
+  }
+  inferred
+}
+
+fn list_bound_terms(bounds: List[MetricLambdaBound]) -> List[MetricTermBound] {
+  var result: List[MetricTermBound] = []
+  for entry in bounds {
+    mut result.push(MetricTermBound(metric: entry.metric, bound: entry.bound.bound.copy()))
+  }
+  result
+}
+
+fn equal_checked_lambda_bounds(left: CheckedLambdaBounds, right: CheckedLambdaBounds) -> Bool
+  uses RunForever
+{
+  if left.bounds.length() != right.bounds.length() || left.captures != right.captures {
+    return false
+  }
+  for index in 0..left.bounds.length() {
+    if left.bounds[index].metric != right.bounds[index].metric
+      || !logic.equal_term(left.bounds[index].bound, right: right.bounds[index].bound)
+    {
+      return false
+    }
+  }
+  true
+}
+
+fn has_another_lambda_cost(
+  query: Query,
+  term: logic.Term,
+  captures: List[core.Local],
+  bounds: List[MetricLambdaBound],
+) -> Bool
+  uses RunForever
+{
+  match find_lambda_record(query, lambda: term) {
+    Some(record) => match record.checked_bounds {
+      Some(noted) =>
+        !equal_checked_lambda_bounds(
+          noted,
+          right: CheckedLambdaBounds(bounds: list_bound_terms(bounds), captures: captures.copy()),
+        )
+      None => false
+    }
+    None => false
+  }
+}
+
+fn note_lambda_record(
+  query: mut Query,
+  frame: Frame,
+  counters: LambdaCounters,
+  term: logic.Term,
+  captures: List[core.Local],
+  bounds: List[MetricLambdaBound],
+)
+  uses RunForever
+{
+  let assumes_recursive = query.recursive_costs_assumed > counters.recursive_costs_mark
+  let checked_bounds = if frame.makes_obligations {
+    Some(CheckedLambdaBounds(bounds: list_bound_terms(bounds), captures: captures.copy()))
+  } else {
+    None
+  }
+  match term_table_find(query.lambdas, key: term) {
+    None => {
+      term_table_replace(
+        mut query.lambdas,
+        key: term.copy(),
+        value: LambdaRecord(
+          captures: captures.copy(),
+          assumes_recursive_costs: assumes_recursive,
+          checked_bounds: own checked_bounds,
+          costs: bounds.copy(),
+        ),
+      )
+    }
+    Some(existing) => {
+      var record = own existing
+      if record.checked_bounds is None {
+        record.checked_bounds = own checked_bounds
+      }
+      if assumes_recursive {
+        record.assumes_recursive_costs = true
+      }
+      var to_emit: List[Obligation] = []
+      for incoming in bounds {
+        var matched = false
+        for index in 0..record.costs.length() {
+          if index < record.costs.length() && record.costs[index].metric == incoming.metric {
+            matched = true
+            if logic.equal_term(record.costs[index].bound.bound, right: incoming.bound.bound) {
+              if record.costs[index].bound.emitted {
+                for obligation in incoming.bound.obligations {
+                  mut to_emit.push(obligation.copy())
+                }
+              } else {
+                var merged_obligations = record.costs[index].bound.obligations.copy()
+                for obligation in incoming.bound.obligations {
+                  mut merged_obligations.push(obligation.copy())
+                }
+                record.costs[index].bound.obligations = own merged_obligations
+              }
+            } else {
+              record.costs[index] = incoming.copy()
+            }
+          }
+        }
+        if !matched {
+          mut record.costs.push(incoming.copy())
+        }
+      }
+      term_table_replace(mut query.lambdas, key: term.copy(), value: own record)
+      for obligation in to_emit {
+        emit_deferred(mut query, obligation)
+      }
+    }
+  }
+}

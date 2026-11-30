@@ -1,0 +1,483 @@
+use mir.call_edges
+use mir.mir
+use prover.catalog
+use prover.logic
+use prover.size_change
+use standard_library.well_known
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type CircularProof(location: catalog.Location, proof_item: catalog.CircularProof)
+
+fn is_in_recursion_group(environment: ProofEnvironment, node: path.ItemPath) -> Bool
+  uses Panic
+{
+  if contains_path(list_recursion_group(environment.context, item_path: environment.node), target: node) {
+    return true
+  }
+  match environment.node {
+    Method(owner, ..) => {
+      if interface.find_trait_interface(environment.context.call_context.interface_table, item_path: owner) is Some(_) {
+        for member in list_recursion_group(environment.context, item_path: node) {
+          match
+            interface.find_form_origin(
+              environment.context.call_context.interface_table,
+              environment.context.call_context.names_table,
+              item_path: member,
+            )
+          {
+            Some(origin_match) => match origin_match.origin {
+              Inherited(key) => {
+                if path.equal(key.path, right: environment.node) {
+                  return true
+                }
+              }
+              Written(_) => {}
+            }
+            None => {}
+          }
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn find_group_member(frame: Frame, callee: core.Target[mir.Operand]) -> Option[path.ItemPath]
+  uses Panic, RunForever
+{
+  let resolution = call_edges.resolve_callee(
+    frame.environment.context.call_context.interface_table,
+    frame.environment.context.call_context.names_table,
+    instance: frame.substitution,
+    target: callee,
+  )
+  match resolution.target {
+    Some(target) =>
+      if is_in_recursion_group(frame.environment, node: target) {
+        Some(target.copy())
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
+fn is_made_for_a_literal(target: core.Target[mir.Operand]) -> Bool {
+  match target {
+    Function(item_path, ..) =>
+      path.equal(item_path, right: well_known.make_method_path(well_known.Method.ListFromStorage))
+    TraitMethod(trait_reference, ..) =>
+      path.equal(trait_reference.trait_path, right: well_known.make_path(well_known.Item.FromElements))
+        || path.equal(trait_reference.trait_path, right: well_known.make_path(well_known.Item.FromEntries))
+    Intrinsic(..) => true
+    CapabilityMethod(..) | Indirect(_) => false
+  }
+}
+
+fn is_constant_expression(code: mir.Tree) -> Bool
+  uses RunForever
+{
+  var calls_function = false
+  mir.iter_code(
+    mut calls_function,
+    code,
+    visit: fn(flag: mut Bool, statement: mir.Statement) {
+      if mir.find_callee(statement) is Some(callee) {
+        if !is_made_for_a_literal(callee.target) {
+          flag = true
+        }
+      }
+    },
+  )
+  !calls_function
+}
+
+fn is_evaluated_constant(
+  environment: ProofEnvironment,
+  item_path: path.ItemPath,
+  code: mir.Tree,
+) -> Bool
+  uses Panic, RunForever
+{
+  !is_constant_expression(code)
+    && list_recursion_group(environment.context, item_path).is_empty()
+    && types.find_specification_only_type(
+      interface.read_constant_type(environment.context.call_context.interface_table, item_path),
+    ) is None
+}
+
+fn make_catalog_dependency(
+  environment: ProofEnvironment,
+  dependency: call_edges.Dependency,
+) -> catalog.Dependency
+  uses Panic
+{
+  let kind = match dependency.kind {
+    Read => catalog.DependencyKind.Reads
+    DirectCall => catalog.DependencyKind.Calls
+    Passed(_) => catalog.DependencyKind.Uses
+  }
+  let omitted = match dependency.default_path {
+    Some(default_path) => match default_path {
+      Default(owner, variant: None, name) =>
+        if interface.find_type_interface(environment.context.call_context.interface_table, item_path: owner) is None {
+          Some(catalog.Omitted.OmittedArgument(parameter: name.copy()))
+        } else {
+          Some(catalog.Omitted.OmittedField(field: path.show_name(default_path)))
+        }
+      _ => Some(catalog.Omitted.OmittedField(field: path.show_name(default_path)))
+    }
+    None => None
+  }
+  catalog.Dependency(kind: kind, item_path: dependency.item_path.copy(), omitted: own omitted)
+}
+
+fn reject_constant_cycle(
+  query: mut Query,
+  frame: Frame,
+  is_constant: Bool,
+  code: mir.Tree,
+)
+  uses Panic, RunForever
+{
+  let environment = frame.environment
+  if list_recursion_group(environment.context, item_path: environment.node).is_empty() {
+    return
+  }
+  let dependencies = call_edges.list_dependencies(
+    environment.context.call_context,
+    instance: types.no_substitution(),
+    code: code,
+  )
+  for dependency in dependencies {
+    if is_in_recursion_group(environment, node: dependency.item_path) {
+      let cyclic = if is_constant {
+        Some(environment.node.copy())
+      } else {
+        dependency.default_path.copy()
+      }
+      if cyclic is Some(cyclic_path) {
+        oblige(
+          mut query,
+          frame,
+          location: catalog.Location.Node(origin: dependency.origin.copy()),
+          obligation: catalog.Obligation.ConstantCycle(
+            cyclic: cyclic_path.copy(),
+            dependency: make_catalog_dependency(environment, dependency),
+          ),
+          goal: logic.Term.Boolean(value: false),
+        )
+      }
+    }
+  }
+}
+
+fn list_inductive_heads(context: ProverContext, node: path.ItemPath) -> List[path.ItemPath]
+  uses Panic, RunForever
+{
+  let table = context.call_context.interface_table
+  var heads: List[path.ItemPath] = []
+  for member in list_proof_group(context, item_path: node) {
+    if member is Impl(..) {
+      if interface.find_impl_interface(table, item_path: member) is Some(impl_interface) {
+        if size_change.holds_itself(table, type_value: impl_interface.for_type) {
+          if types.strip_view(impl_interface.for_type) is Named(item_path, ..) {
+            mut heads.push(item_path.copy())
+          }
+        }
+      }
+    }
+  }
+  heads
+}
+
+fn is_proven_by_induction(environment: ProofEnvironment, impl_path: path.ItemPath) -> Bool
+  uses Panic
+{
+  match interface.find_impl_interface(environment.context.call_context.interface_table, item_path: impl_path) {
+    Some(impl_interface) => match impl_interface.for_type {
+      Named(item_path, ..) => contains_path(environment.inductive_heads, target: item_path)
+      _ => false
+    }
+    None => false
+  }
+}
+
+fn is_in_proof_cycle(environment: ProofEnvironment, item_path: path.ItemPath) -> Bool
+  uses Panic
+{
+  contains_path(list_proof_group(environment.context, item_path: environment.node), target: item_path)
+    && !is_in_recursion_group(environment, node: item_path)
+}
+
+fn has_proof_cycle(environment: ProofEnvironment) -> Bool
+  uses Panic
+{
+  for member in list_proof_group(environment.context, item_path: environment.node) {
+    if !is_in_recursion_group(environment, node: member) {
+      return true
+    }
+  }
+  false
+}
+
+fn list_circular_dependencies(
+  environment: ProofEnvironment,
+  dependencies: List[call_edges.Dependency],
+  make_proof: (fn(catalog.Dependency) -> catalog.CircularProof uses generic Granted),
+) -> List[CircularProof]
+  uses Panic, generic Granted
+{
+  var results: List[CircularProof] = []
+  for dependency in dependencies {
+    if is_in_proof_cycle(environment, item_path: dependency.item_path) {
+      mut results.push(
+        CircularProof(
+          location: catalog.Location.Node(origin: dependency.origin.copy()),
+          proof_item: make_proof(make_catalog_dependency(environment, dependency)),
+        ),
+      )
+    }
+  }
+  results
+}
+
+fn list_circular_instance_uses(frame: Frame) -> List[CircularProof]
+  uses Panic, RunForever
+{
+  var reported: List[path.ItemPath] = []
+  var results: List[CircularProof] = []
+  for instance in call_edges.list_instance_uses(frame.environment.context.call_context, item_path: frame.environment.node) {
+    var matched: Option[path.ItemPath] = None
+    for dependency in instance.dependencies {
+      if matched is None && is_in_proof_cycle(frame.environment, item_path: dependency) {
+        matched = Some(dependency.copy())
+      }
+    }
+    if matched is Some(dependency) {
+      if !contains_path(reported, target: dependency) {
+        mut reported.push(dependency.copy())
+        let location = match instance.used.origin {
+          Some(origin) => locate(frame, origin)
+          None => catalog.Location.WholeDefinition
+        }
+        mut results.push(
+          CircularProof(
+            location: location,
+            proof_item: catalog.CircularProof.CircularInstance(
+              type_value: instance.used.type_value.copy(),
+              dependency: dependency.copy(),
+              cyclic: frame.environment.node.copy(),
+            ),
+          ),
+        )
+      }
+    }
+  }
+  results
+}
+
+fn list_impls_of_required_traits(environment: ProofEnvironment) -> List[path.ItemPath]
+  uses Panic, RunForever
+{
+  match interface.find_impl_interface(environment.context.call_context.interface_table, item_path: environment.node) {
+    Some(impl_interface) => {
+      var impls: List[path.ItemPath] = []
+      for required in interface.list_bound_closure(
+        environment.context.call_context.interface_table,
+        self_type: impl_interface.for_type,
+        bound: impl_interface.implements,
+      ) {
+        if find_impl(environment, trait_reference: required, value_type: impl_interface.for_type) is Some(found_impl) {
+          mut impls.push(found_impl.impl_path.copy())
+        }
+      }
+      impls
+    }
+    None => []
+  }
+}
+
+fn proves_laws(environment: ProofEnvironment) -> Bool
+  uses Panic
+{
+  let table = environment.context.call_context.interface_table
+  match interface.find_interface(table, item_path: environment.node) {
+    Some(LawProofInterface(..)) => true
+    _ => interface.find_impl_interface(table, item_path: environment.node) is Some(_)
+  }
+}
+
+fn list_circular_laws(frame: Frame) -> List[CircularProof]
+  uses Panic, RunForever
+{
+  let required = list_impls_of_required_traits(frame.environment)
+  let assumes_its_own = proves_laws(frame.environment)
+  var results: List[CircularProof] = []
+  for laws in call_edges.list_assumed_laws(frame.environment.context.call_context, item_path: frame.environment.node) {
+    if is_in_proof_cycle(frame.environment, item_path: laws.impl_path)
+      && !is_proven_by_induction(frame.environment, impl_path: laws.impl_path)
+      && (laws.is_assumed_by_the_callee
+        || (assumes_its_own && !contains_path(required, target: laws.impl_path)))
+    {
+      let location = match laws.origin {
+        Some(origin) => locate(frame, origin)
+        None => catalog.Location.WholeDefinition
+      }
+      mut results.push(
+        CircularProof(
+          location: location,
+          proof_item: catalog.CircularProof.CircularLaws(
+            trait_reference: laws.trait_reference.copy(),
+            type_value: laws.type_value.copy(),
+          ),
+        ),
+      )
+    }
+  }
+  results
+}
+
+fn list_circular_clauses(frame: Frame, value_type: types.Type) -> List[CircularProof]
+  uses Panic, RunForever
+{
+  if !has_proof_cycle(frame.environment) {
+    return []
+  }
+  let call_context = frame.environment.context.call_context
+  var results = list_circular_dependencies(
+    frame.environment,
+    dependencies: call_edges.list_invariant_dependencies(call_context, type_path: frame.environment.node),
+    make_proof: fn(dependency: catalog.Dependency) {
+      catalog.CircularProof.CircularClause(
+        clause: catalog.TypeClause.InvariantClause,
+        type_value: value_type.copy(),
+        dependency: dependency.copy(),
+      )
+    },
+  )
+  for entry in list_circular_dependencies(
+    frame.environment,
+    dependencies: call_edges.list_potential_dependencies(call_context, type_path: frame.environment.node),
+    make_proof: fn(dependency: catalog.Dependency) {
+      catalog.CircularProof.CircularClause(
+        clause: catalog.TypeClause.PotentialClause,
+        type_value: value_type.copy(),
+        dependency: dependency.copy(),
+      )
+    },
+  ) {
+    mut results.push(entry.copy())
+  }
+  for entry in list_circular_instance_uses(frame) {
+    mut results.push(entry.copy())
+  }
+  results
+}
+
+fn has_circular_clause(
+  call_context: call_edges.Context,
+  group: List[path.ItemPath],
+  member: path.ItemPath,
+) -> Bool
+  uses Panic, RunForever
+{
+  for dependency in call_edges.list_invariant_dependencies(call_context, type_path: member) {
+    if contains_path(group, target: dependency.item_path) {
+      return true
+    }
+  }
+  for dependency in call_edges.list_potential_dependencies(call_context, type_path: member) {
+    if contains_path(group, target: dependency.item_path) {
+      return true
+    }
+  }
+  false
+}
+
+fn list_circular_contracts(frame: Frame) -> List[CircularProof]
+  uses Panic, RunForever
+{
+  if !has_proof_cycle(frame.environment) {
+    return []
+  }
+  let call_context = frame.environment.context.call_context
+  let written = call_edges.list_contract_dependencies(call_context, item_path: frame.environment.node)
+  var results = list_circular_dependencies(
+    frame.environment,
+    dependencies: written,
+    make_proof: fn(dependency: catalog.Dependency) {
+      catalog.CircularProof.CircularContract(
+        cyclic: frame.environment.node.copy(),
+        dependency: dependency.copy(),
+      )
+    },
+  )
+  var inherited_only: List[call_edges.Dependency] = []
+  for inherited in call_edges.list_inherited_contract_dependencies(call_context, item_path: frame.environment.node) {
+    var is_written = false
+    for dep in written {
+      if path.equal(dep.item_path, right: inherited.item_path) {
+        is_written = true
+      }
+    }
+    if !is_written {
+      mut inherited_only.push(inherited.copy())
+    }
+  }
+  for entry in list_circular_dependencies(
+    frame.environment,
+    dependencies: inherited_only,
+    make_proof: fn(dependency: catalog.Dependency) {
+      catalog.CircularProof.CircularInheritedContract(
+        cyclic: frame.environment.node.copy(),
+        dependency: dependency.copy(),
+      )
+    },
+  ) {
+    mut results.push(
+      CircularProof(location: catalog.Location.WholeDefinition, proof_item: entry.proof_item.copy()),
+    )
+  }
+  for entry in list_circular_instance_uses(frame) {
+    mut results.push(entry.copy())
+  }
+  if results.is_empty() {
+    return []
+  }
+  let group = list_proof_group(frame.environment.context, item_path: frame.environment.node)
+  for member in group {
+    if has_circular_clause(call_context, group, member) {
+      return []
+    }
+  }
+  results
+}
+
+fn list_circular_proofs(frame: Frame) -> List[CircularProof]
+  uses Panic, RunForever
+{
+  var results = list_circular_laws(frame)
+  if !proves_laws(frame.environment) {
+    for entry in list_circular_contracts(frame) {
+      mut results.push(entry.copy())
+    }
+  }
+  results
+}
+
+fn reject_circular_proof(query: mut Query, frame: Frame, circular: CircularProof)
+  uses Panic, RunForever
+{
+  oblige(
+    mut query,
+    frame,
+    location: circular.location,
+    obligation: catalog.Obligation.CircularProof(circular: circular.proof_item.copy()),
+    goal: logic.Term.Boolean(value: false),
+  )
+}

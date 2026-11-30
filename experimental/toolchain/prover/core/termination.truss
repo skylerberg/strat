@@ -1,0 +1,895 @@
+use mir.call_edges
+use mir.mir
+use prover.catalog
+use prover.logic
+use prover.size_change
+use support.big_int
+use support.language
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type LoopMeasureSource =
+  | WrittenMeasures(measures: List[mir.Formula])
+  | ComparisonMeasure(
+      comparison: language.Comparison,
+      statements: List[mir.Statement],
+      left: mir.Operand,
+      right: mir.Operand,
+      infos: List[mir.LocalInfo],
+      lambdas: List[mir.Body],
+    )
+
+type LoopMeasure(source: LoopMeasureSource, at_head: List[logic.Term])
+
+fn is_datatype_for_ranking(value_type: types.Type) -> Bool {
+  match types.strip_view(value_type) {
+    Named(..) => types.find_builtin(types.strip_view(value_type)) is None
+    _ => false
+  }
+}
+
+fn list_entry_values(entry: Frame, parameters: List[mir.Parameter]) -> List[RankedValue]
+  uses Panic, RunForever
+{
+  var values: List[RankedValue] = []
+  for position in 0..parameters.length() {
+    let key = LocalKey.CoreLocal(local: parameters[position].local.copy())
+    if entry.old_locals.get(key) is Some(value) {
+      if find_local_type(entry, local: key) is Some(value_type) {
+        mut values.push(
+          RankedValue(position: position, value_type: own value_type, value: value.copy()),
+        )
+      }
+    }
+  }
+  values
+}
+
+fn holds_inductive_type(environment: ProofEnvironment, value_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  if environment.inductive_heads.is_empty() {
+    return false
+  }
+  match
+    size_change.classify_holding(
+      environment.context.call_context.interface_table,
+      heads: environment.inductive_heads,
+      root: value_type,
+    )
+  {
+    Whole | Within => true
+    Absent | Consumed | OutOfReach(_) => false
+  }
+}
+
+fn find_induction_bound(
+  query: mut Query,
+  frame: Frame,
+  values: List[RankedValue],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  var ranks: List[logic.Term] = []
+  for value in values {
+    if holds_inductive_type(frame.environment, value_type: value.value_type) {
+      mut ranks.push(
+        rank_term(
+          mut query,
+          environment: frame.environment,
+          value_type: types.erase_views(value.value_type),
+          term: value.value,
+        ),
+      )
+    }
+  }
+  if ranks.is_empty() {
+    return None
+  }
+  var largest = ranks[0].copy()
+  for index in 1..ranks.length() {
+    largest = logic.larger(largest, right: ranks[index])
+  }
+  Some(own largest)
+}
+
+fn read_induction_bound(frame: Frame) -> Option[logic.Term] {
+  match frame.definition_entry {
+    Some(entry) => entry.induction_bound.copy()
+    None => None
+  }
+}
+
+fn is_in_proof_group(environment: ProofEnvironment, item_path: path.ItemPath) -> Bool {
+  contains_path(list_proof_group(environment.context, item_path: environment.node), target: item_path)
+}
+
+fn makes_inductive_values(
+  environment: ProofEnvironment,
+  generics: List[types.Generic],
+  substitution: types.Substitution,
+  assumptions: List[call_edges.Assumption],
+) -> Bool
+  uses Panic, RunForever
+{
+  let call_context = environment.context.call_context
+  for generic in generics {
+    if types.find_argument(generic.generic, substitution) is Some(Type(argument)) {
+      if holds_inductive_type(environment, value_type: argument)
+        && size_change.find_value_maker(call_context, generics, parameter: generic.generic) is Some(_)
+      {
+        return true
+      }
+    }
+  }
+  for assumption in assumptions {
+    if holds_inductive_type(environment, value_type: assumption.assumed.subject) {
+      match assumption.parameter {
+        Some(parameter) => match
+          interface.find_impl_interface(call_context.interface_table, item_path: assumption.assumer)
+        {
+          Some(impl_interface) => {
+            if size_change.find_value_maker(call_context, generics: impl_interface.impl_generics, parameter: parameter) is Some(_) {
+              return true
+            }
+          }
+          None => return true
+        }
+        None => return true
+      }
+    }
+  }
+  false
+}
+
+fn rank_against_bound(
+  query: mut Query,
+  frame: Frame,
+  value_type: types.Type,
+  value: logic.Term,
+  is_strict: Bool,
+  bound: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let ranked = rank_term(
+    mut query,
+    environment: frame.environment,
+    value_type: types.erase_views(value_type),
+    term: value,
+  )
+  if is_strict {
+    logic.less(ranked, right: bound)
+  } else {
+    logic.less_equal(ranked, right: bound)
+  }
+}
+
+fn find_law_induction_premise(
+  query: mut Query,
+  frame: Frame,
+  clauses: Clauses,
+  substitution: types.Substitution,
+  inputs: List[logic.Term],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let environment = frame.environment
+  if environment.inductive_heads.is_empty() {
+    return Some(logic.Term.Boolean(value: true))
+  }
+  let table = environment.context.call_context.interface_table
+  let names_table = environment.context.call_context.names_table
+  let generics = match read_signature_for_context(environment.context, item_path: clauses.callee.definition) {
+    Some(signature) => signature.generics
+    None => []
+  }
+  var required_conditions: List[types.BoundCondition] = []
+  for required in interface.list_required_bounds_of_parameters(generics, substitution) {
+    mut required_conditions.push(
+      types.BoundCondition(subject: required.argument.copy(), bound: required.bound.copy()),
+    )
+  }
+  let impls_of_bounds = call_edges.list_impls_of_bounds(table, names_table, roots: required_conditions)
+  var assumes_group_laws = false
+  for impl_path in impls_of_bounds.impls {
+    if is_in_proof_cycle(environment, item_path: impl_path) {
+      assumes_group_laws = true
+    }
+  }
+  if !assumes_group_laws && !is_in_proof_group(environment, item_path: clauses.callee.definition) {
+    return Some(logic.Term.Boolean(value: true))
+  }
+  if assumes_group_laws
+    && makes_inductive_values(environment, generics, substitution, assumptions: impls_of_bounds.assumptions)
+  {
+    return None
+  }
+  let bound = match read_induction_bound(frame) {
+    Some(term) => own term
+    None => return None
+  }
+  var compared: List[logic.Term] = []
+  for index in 0..clauses.parameters.length() {
+    if index < inputs.length() {
+      let param_type = types.substitute_erased(
+        substitution,
+        type_value: clauses.parameters[index].parameter_type,
+      )
+      let holding = size_change.classify_holding(
+        table,
+        heads: environment.inductive_heads,
+        root: param_type,
+      )
+      match holding {
+        Whole => {
+          mut compared.push(
+            rank_against_bound(
+              mut query,
+              frame,
+              value_type: param_type,
+              value: inputs[index],
+              is_strict: assumes_group_laws,
+              bound: bound,
+            ),
+          )
+        }
+        Within => {
+          mut compared.push(
+            rank_against_bound(
+              mut query,
+              frame,
+              value_type: param_type,
+              value: inputs[index],
+              is_strict: false,
+              bound: bound,
+            ),
+          )
+        }
+        OutOfReach(_) => {
+          if assumes_group_laws {
+            return None
+          }
+          mut compared.push(logic.Term.Boolean(value: true))
+        }
+        Absent | Consumed => mut compared.push(logic.Term.Boolean(value: true))
+      }
+    }
+  }
+  Some(logic.conjunction(compared))
+}
+
+fn enter_definition_termination(
+  query: mut Query,
+  start: Frame,
+  parameters: List[mir.Parameter],
+) -> Result[Frame, ProverAbort]
+  uses Panic, RunForever
+{
+  let at_entry_frame = without_obligations(start)
+  let values = list_entry_values(start, parameters)
+  var entry_measures: List[logic.Term] = []
+  for measure in start.environment.measures {
+    let result = read_specification(mut query, frame: at_entry_frame, formula: measure)?
+    mut entry_measures.push(result.term.copy())
+  }
+  var entry_ranks: List[RankedValue] = []
+  for value in values {
+    if is_datatype_for_ranking(value.value_type) {
+      mut entry_ranks.push(value.copy())
+    }
+  }
+  let induction_bound = find_induction_bound(mut query, frame: start, values: values)
+  Ok(
+    with_definition_entry(
+      start,
+      entry: DefinitionEntry(
+        entry_measures: own entry_measures,
+        entry_ranks: own entry_ranks,
+        induction_bound: own induction_bound,
+      ),
+    ),
+  )
+}
+
+fn read_definition_entry(frame: Frame) -> DefinitionEntry
+  uses Panic
+{
+  match frame.definition_entry {
+    Some(entry) => entry.copy()
+    None => Panic.crash("Prover: a recursive call is compared before the definition is entered")
+  }
+}
+
+fn makes_size_change_obligations(frame: Frame) -> Bool {
+  frame.terminates && frame.makes_obligations && frame.environment.measures.is_empty()
+}
+
+fn oblige_call_without_decrease(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  call: size_change.Call,
+)
+  uses Panic, RunForever
+{
+  let callee = match call.passage {
+    DirectCall | FunctionValue(_) => Some(call.callee.copy())
+    Dictionary(..) => None
+  }
+  oblige(
+    mut query,
+    frame,
+    location,
+    obligation: catalog.Obligation.RecursionWithoutSmallerPart(
+      call: catalog.Call(at: location.copy(), callee: own callee),
+      passage: call.passage.copy(),
+      is_self_call: path.equal(call.callee, right: frame.environment.node),
+    ),
+    goal: logic.Term.Boolean(value: false),
+  )
+}
+
+fn check_size_change(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  origin: core.Origin,
+  callee: path.ItemPath,
+)
+  uses Panic, RunForever
+{
+  if !makes_size_change_obligations(frame) {
+    return
+  }
+  for call in frame.environment.termination.calls_without_decrease {
+    if call.origin == origin && path.equal(call.callee, right: callee) {
+      mut query.reached_calls.push(ReachedCall(origin: origin.copy(), callee: callee.copy()))
+      oblige_call_without_decrease(mut query, frame, location, call)
+      return
+    }
+  }
+}
+
+fn is_rejected_at_its_call(environment: ProofEnvironment, call: size_change.Call) -> Bool
+  uses Panic
+{
+  match
+    interface.find_form_origin(
+      environment.context.call_context.interface_table,
+      environment.context.call_context.names_table,
+      item_path: call.callee,
+    )
+  {
+    Some(origin_match) => origin_match.origin is Inherited(_)
+    None => false
+  }
+}
+
+fn reject_unreached_calls_without_decrease(query: mut Query, frame: Frame)
+  uses Panic, RunForever
+{
+  if !makes_size_change_obligations(frame) {
+    return
+  }
+  for call in frame.environment.termination.calls_without_decrease {
+    let reached = ReachedCall(origin: call.origin.copy(), callee: call.callee.copy())
+    if !query.reached_calls.contains(reached) && !is_rejected_at_its_call(frame.environment, call) {
+      oblige_call_without_decrease(mut query, frame, location: locate(frame, origin: call.origin), call: call)
+    }
+  }
+}
+
+fn compare_measures(
+  query: mut Query,
+  frame: Frame,
+  callee_entry: Frame,
+  callee_measures: List[mir.Formula],
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  var after: List[logic.Term] = []
+  for measure in callee_measures {
+    let result = read_specification(mut query, frame: callee_entry, formula: measure)?
+    mut after.push(result.term.copy())
+  }
+  let entry_measures = read_definition_entry(frame).entry_measures
+  let count = if entry_measures.length() < after.length() {
+    entry_measures.length()
+  } else {
+    after.length()
+  }
+  var paired_before: List[logic.Term] = []
+  var paired_after: List[logic.Term] = []
+  for index in 0..count {
+    mut paired_before.push(entry_measures[index].copy())
+    mut paired_after.push(after[index].copy())
+  }
+  Ok(logic.decreases_lexicographically(before: paired_before, after: paired_after))
+}
+
+fn check_recursive_call(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  origin: core.Origin,
+  item_path: path.ItemPath,
+  clauses: Clauses,
+  is_self_call: Bool,
+  callee_entry: Frame,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  if frame.environment.measures.is_empty() && clauses.decreases_clauses.is_empty() {
+    check_size_change(mut query, frame, location, origin, callee: item_path)
+  } else if !frame.environment.measures.is_empty() && !clauses.decreases_clauses.is_empty() {
+    var quoted_measures: List[catalog.Quoted] = []
+    for measure in frame.environment.measures {
+      mut quoted_measures.push(quote_origin(frame.source, origin: measure.origin))
+    }
+    let decreased = compare_measures(mut query, frame, callee_entry, callee_measures: clauses.decreases_clauses)?
+    oblige(
+      mut query,
+      frame,
+      location,
+      obligation: catalog.Obligation.MeasureMayNotDecrease(
+        call: catalog.Call(at: location.copy(), callee: None),
+        measures: own quoted_measures,
+      ),
+      goal: decreased,
+    )
+  } else if callee_entry.terminates {
+    oblige(
+      mut query,
+      frame,
+      location,
+      obligation: catalog.Obligation.RecursionMayNotEnd(
+        call: catalog.Call(at: location.copy(), callee: Some(item_path.copy())),
+        is_self_call: is_self_call,
+      ),
+      goal: logic.Term.Boolean(value: false),
+    )
+  }
+  Ok(Unit)
+}
+
+fn compute_rank_component(
+  query: mut Query,
+  frame: Frame,
+  ranks: List[RankedValue],
+  component: size_change.Component,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  match component {
+    Level(level) => Some(logic.Term.Integer(value: big_int.BigInt.of_uint64(level)))
+    LargestRank(positions) => {
+      var rank_terms: List[logic.Term] = []
+      for position in positions {
+        var matched: Option[RankedValue] = None
+        for rank in ranks {
+          if rank.position == position {
+            matched = Some(rank.copy())
+          }
+        }
+        match matched {
+          Some(found) => {
+            mut rank_terms.push(
+              rank_term(
+                mut query,
+                environment: frame.environment,
+                value_type: types.erase_views(found.value_type),
+                term: found.value,
+              ),
+            )
+          }
+          None => return None
+        }
+      }
+      if rank_terms.is_empty() {
+        Some(logic.int(0))
+      } else {
+        var largest = rank_terms[0].copy()
+        for index in 1..rank_terms.length() {
+          largest = logic.larger(largest, right: rank_terms[index])
+        }
+        Some(logic.add(logic.int(1), right: largest))
+      }
+    }
+  }
+}
+
+fn compare_rank_lists(before: List[logic.Term], after: List[logic.Term], start: UInt64 = 0) -> Option[logic.Term]
+  uses RunForever
+{
+  if start >= before.length() && start >= after.length() {
+    return None
+  }
+  if start < before.length() && start < after.length() {
+    if before[start] is Integer(earlier) && after[start] is Integer(later) {
+      if later < earlier {
+        return Some(logic.Term.Boolean(value: true))
+      } else if later > earlier {
+        return None
+      } else {
+        return compare_rank_lists(before, after, start: start + 1)
+      }
+    }
+  }
+  var rem_before: List[logic.Term] = []
+  var rem_after: List[logic.Term] = []
+  for index in start..before.length() {
+    mut rem_before.push(before[index].copy())
+  }
+  for index in start..after.length() {
+    mut rem_after.push(after[index].copy())
+  }
+  Some(logic.decreases_lexicographically(before: rem_before, after: rem_after))
+}
+
+fn find_ranked_premise(
+  query: mut Query,
+  frame: Frame,
+  clauses: Clauses,
+  callee: path.ItemPath,
+  callee_entry: Frame,
+  inputs: List[logic.Term],
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let ranking = match frame.environment.termination.ranking {
+    Some(list) => list.copy()
+    None => return None
+  }
+  var callee_ranks: List[RankedValue] = []
+  for position in 0..clauses.parameters.length() {
+    if position < inputs.length() {
+      let param_type = substitute_type(callee_entry, value_type: clauses.parameters[position].parameter_type)
+      if is_datatype_for_ranking(param_type) {
+        mut callee_ranks.push(
+          RankedValue(position: position, value_type: own param_type, value: inputs[position].copy()),
+        )
+      }
+    }
+  }
+  var before_components: Option[List[size_change.Component]] = None
+  var after_components: Option[List[size_change.Component]] = None
+  for entry in ranking {
+    if path.equal(entry.item_path, right: frame.environment.node) {
+      before_components = Some(entry.components.copy())
+    }
+    if path.equal(entry.item_path, right: callee) {
+      after_components = Some(entry.components.copy())
+    }
+  }
+  let before_list = match before_components {
+    Some(comps) => comps.copy()
+    None => return None
+  }
+  let after_list = match after_components {
+    Some(comps) => comps.copy()
+    None => return None
+  }
+  var before_terms: List[logic.Term] = []
+  let entry_ranks = read_definition_entry(frame).entry_ranks
+  for comp in before_list {
+    match compute_rank_component(mut query, frame, ranks: entry_ranks, component: comp) {
+      Some(term) => mut before_terms.push(own term)
+      None => return None
+    }
+  }
+  var after_terms: List[logic.Term] = []
+  for comp in after_list {
+    match compute_rank_component(mut query, frame, ranks: callee_ranks, component: comp) {
+      Some(term) => mut after_terms.push(own term)
+      None => return None
+    }
+  }
+  compare_rank_lists(before: before_terms, after: after_terms)
+}
+
+fn find_induction_premise(
+  query: mut Query,
+  frame: Frame,
+  clauses: Clauses,
+  callee: path.ItemPath,
+  callee_entry: Frame,
+  inputs: List[logic.Term],
+) -> Result[Option[logic.Term], ProverAbort]
+  uses Panic, RunForever
+{
+  if frame.environment.measures.is_empty() && clauses.decreases_clauses.is_empty() && callee_entry.terminates {
+    Ok(find_ranked_premise(mut query, frame, clauses, callee, callee_entry, inputs))
+  } else if !frame.environment.measures.is_empty() && !clauses.decreases_clauses.is_empty() {
+    let compared = compare_measures(mut query, frame, callee_entry, callee_measures: clauses.decreases_clauses)?
+    Ok(Some(own compared))
+  } else {
+    Ok(None)
+  }
+}
+
+fn find_recursive_callee(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  group_member: Option[path.ItemPath],
+) -> Option[path.ItemPath]
+  uses Panic, RunForever
+{
+  match group_member {
+    Some(target) => {
+      if !frame.makes_obligations {
+        return None
+      }
+      match
+        interface.find_form_origin(
+          frame.environment.context.call_context.interface_table,
+          frame.environment.context.call_context.names_table,
+          item_path: target,
+        )
+      {
+        Some(origin_match) => {
+          if origin_match.origin is Inherited(_) && frame.terminates {
+            oblige(
+              mut query,
+              frame,
+              location,
+              obligation: catalog.Obligation.RecursionThroughImpl(
+                call: catalog.Call(at: location.copy(), callee: Some(target.copy())),
+                impl_kind: catalog.RecursionImpl.Inherits,
+              ),
+              goal: logic.Term.Boolean(value: false),
+            )
+            return None
+          }
+          Some(target.copy())
+        }
+        None => Some(target.copy())
+      }
+    }
+    None => None
+  }
+}
+
+fn reject_uncompared_recursion(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  recursive_callee: Option[path.ItemPath],
+)
+  uses Panic, RunForever
+{
+  if frame.terminates {
+    if recursive_callee is Some(callee) {
+      oblige(
+        mut query,
+        frame,
+        location,
+        obligation: catalog.Obligation.UncomparedRecursion(
+          call: catalog.Call(at: location.copy(), callee: Some(callee.copy())),
+        ),
+        goal: logic.Term.Boolean(value: false),
+      )
+    }
+  }
+}
+
+fn reject_recursion_through_higher_order_argument(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  statement: mir.Statement,
+)
+  uses Panic, RunForever
+{
+  if !frame.terminates || !frame.makes_obligations {
+    return
+  }
+  let environment = frame.environment
+  let edges = call_edges.list_statement_edges(
+    environment.context.call_context.interface_table,
+    environment.context.call_context.names_table,
+    instance: frame.substitution,
+    statement: statement,
+  )
+  for edge in edges {
+    if edge is Passes(argument, code) {
+      var recursive: List[path.ItemPath] = []
+      for target in code {
+        let counts = match argument {
+          Handler => true
+          Dictionary | FunctionValue(_) => !environment.measures.is_empty()
+        }
+        if is_in_recursion_group(environment, node: target) && counts {
+          mut recursive.push(target.copy())
+        }
+      }
+      match argument {
+        Dictionary | FunctionValue(_) => {
+          let call_origin = call_edges.locate_call(statement)
+          for callee in code {
+            check_size_change(mut query, frame, location, origin: call_origin, callee: callee)
+          }
+        }
+        Handler => {}
+      }
+      if argument is FunctionValue(item_path) {
+        if contains_path(recursive, target: item_path) {
+          oblige(
+            mut query,
+            frame,
+            location,
+            obligation: catalog.Obligation.RecursionThroughArgument(
+              recursion: catalog.HigherOrderRecursion.FunctionValue(item_path: item_path.copy()),
+            ),
+            goal: logic.Term.Boolean(value: false),
+          )
+        }
+      }
+      var owners: List[path.ItemPath] = []
+      for node in recursive {
+        if node is Method(owner, ..) {
+          mut owners.push(owner.copy())
+        }
+      }
+      for owner in sort_paths_unique(owners) {
+        let recursion = match argument {
+          Dictionary =>
+            catalog.HigherOrderRecursion.DictionaryThroughCall(
+              call: catalog.Call(at: location.copy(), callee: None),
+              owner: owner.copy(),
+            )
+          FunctionValue(item_path) =>
+            catalog.HigherOrderRecursion.DictionaryThroughName(
+              item_path: item_path.copy(),
+              owner: owner.copy(),
+            )
+          Handler => catalog.HigherOrderRecursion.Handler(owner: owner.copy())
+        }
+        oblige(
+          mut query,
+          frame,
+          location,
+          obligation: catalog.Obligation.RecursionThroughArgument(recursion: own recursion),
+          goal: logic.Term.Boolean(value: false),
+        )
+      }
+    }
+  }
+}
+
+fn find_written_measures(clauses: List[mir.LoopClause]) -> Option[List[mir.Formula]] {
+  for clause in clauses {
+    if clause is Decreases(measures) {
+      return Some(measures.copy())
+    }
+  }
+  None
+}
+
+fn read_measures_at(
+  query: mut Query,
+  at: Frame,
+  measures: List[mir.Formula],
+) -> Result[List[logic.Term], ProverAbort]
+  uses Panic, RunForever
+{
+  let quiet = without_obligations(at)
+  var terms: List[logic.Term] = []
+  for measure in measures {
+    let result = read_specification(mut query, frame: quiet, formula: measure)?
+    mut terms.push(result.term.copy())
+  }
+  Ok(own terms)
+}
+
+fn evaluate_loop_measure(
+  query: mut Query,
+  at: Frame,
+  source: LoopMeasureSource,
+) -> Result[List[logic.Term], ProverAbort]
+  uses Panic, RunForever
+{
+  match source {
+    WrittenMeasures(measures) => read_measures_at(mut query, at, measures)
+    ComparisonMeasure(comparison, statements, left, right, infos, lambdas) => {
+      var run = make_reader_run(infos, lambdas)
+      var current = without_obligations(stop_counting(at))
+      for statement in statements {
+        if read_statement(mut query, frame: current, run: mut run, statement: statement)? is Some(next_frame) {
+          current = own next_frame
+        }
+      }
+      let left_term = read_operand(mut query, frame: current, run: run, operand: left)?
+      let right_term = read_operand(mut query, frame: current, run: run, operand: right)?
+      let measure_term = match comparison {
+        Less => logic.subtract(right_term, right: left_term)
+        LessEqual => logic.add(logic.subtract(right_term, right: left_term), right: logic.int(1))
+        Greater => logic.subtract(left_term, right: right_term)
+        GreaterEqual => logic.add(logic.subtract(left_term, right: right_term), right: logic.int(1))
+        Equal | NotEqual => Panic.crash("Prover: an equality gives a loop its measure")
+      }
+      Ok([own measure_term])
+    }
+  }
+}
+
+fn read_loop_measure(
+  query: mut Query,
+  clauses: List[mir.LoopClause],
+  head: Frame,
+  implicit: Option[LoopMeasureSource] = None,
+) -> Result[Option[LoopMeasure], ProverAbort]
+  uses Panic, RunForever
+{
+  let source = match find_written_measures(clauses) {
+    Some(written) => Some(LoopMeasureSource.WrittenMeasures(measures: own written))
+    None =>
+      if head.terminates {
+        implicit.copy()
+      } else {
+        None
+      }
+  }
+  match source {
+    Some(found_source) => {
+      let at_head = evaluate_loop_measure(mut query, at: head, source: found_source)?
+      Ok(Some(LoopMeasure(source: found_source.copy(), at_head: own at_head)))
+    }
+    None => Ok(None)
+  }
+}
+
+fn require_loop_measure(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  loop_name: String,
+  is_measured: Bool,
+)
+  uses Panic, RunForever
+{
+  if frame.terminates && !is_measured {
+    match find_ruled_out(frame) {
+      Some(ruled_out) => {
+        if ruled_out.capability_value is BuiltIn(RunForever) {
+          oblige(
+            mut query,
+            frame,
+            location,
+            obligation: catalog.Obligation.UnmeasuredLoopWhereRuledOut(
+              condition: ruled_out.condition.copy(),
+            ),
+            goal: logic.Term.Boolean(value: false),
+          )
+          return
+        }
+      }
+      None => {}
+    }
+    Panic.crash("Prover: ${loop_name} has no measure in a body that terminates")
+  }
+}
+
+fn check_loop_measure(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  measure: Option[LoopMeasure],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  if measure is Some(loop_measure) {
+    let at_end = evaluate_loop_measure(mut query, at: frame, source: loop_measure.source)?
+    oblige(
+      mut query,
+      frame,
+      location,
+      obligation: catalog.Obligation.LoopMeasureMayNotDecrease,
+      goal: logic.decreases_lexicographically(before: loop_measure.at_head, after: at_end),
+    )
+  }
+  Ok(Unit)
+}
