@@ -170,3 +170,29 @@ Both variables reach the background `truss` server with every command, and
 both are part of the fingerprint that names an object, so changing them never
 reuses a stale object. Do not set the SDK through `SDKROOT`: the server keeps
 the value it started with, and the fingerprint leaves it out.
+
+## Seeding a worktree's database
+
+`truss` keeps a project's results in `.truss/database.sqlite` under the
+project's root. A new worktree has none, so its first check of
+`stage1/toolchain` starts cold and proves everything again. Before that
+check, copy the database of a worktree whose `stage0/` matches yours, such
+as the one you branched from. With `SOURCE` set to that worktree's root, run
+this from the new worktree's root:
+
+```sh
+mkdir -p stage1/toolchain/.truss
+sqlite3 "$SOURCE/stage1/toolchain/.truss/database.sqlite" \
+  "VACUUM INTO '$PWD/stage1/toolchain/.truss/database.sqlite'"
+```
+
+- Copy with `VACUUM INTO`, not `cp`. The source's server holds the database
+  open in WAL mode, so a copy of the file alone can miss committed pages or
+  contain a torn page.
+- A copy is never stale. The database records a digest of stage0's sources,
+  and `truss` deletes a database that a different compiler wrote, so a copy
+  from another stage0 costs only the time to copy it.
+- The copy serves until you rebuild stage0 with a change, since the new
+  compiler's digest differs.
+- Nothing else needs copying. The database stores paths relative to the
+  project's root, and `truss` writes `.truss/.gitignore` itself.
