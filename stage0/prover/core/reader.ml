@@ -86,11 +86,14 @@ let rec compute_place_type (frame : State.frame) run (place : Mir.place) =
       | Field field -> find_field_type None field
       | Variant_field { variant; field } -> find_field_type (Some variant) field
       | Element _ -> Intrinsics.find_sequence_element frame base_type
-      | Range _ ->
-          if Types.is_well_known String base_type then base_type
-          else
-            Types.make_named (Well_known.make_path List)
-              [ Intrinsics.find_sequence_element frame base_type ])
+      | Range _ -> (
+          match Types.strip_view base_type with
+          | Types.Named { path; _ } as sequence when Path.equal path Encoding.sequence_path ->
+              sequence
+          | _ when Types.is_well_known String base_type -> base_type
+          | _ ->
+              Types.make_named (Well_known.make_path List)
+                [ Intrinsics.find_sequence_element frame base_type ]))
 
 let rec resolve_aliases (frame : State.frame) run (place : Mir.place) :
     (Logic.term * Mir.place) list =

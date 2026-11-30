@@ -160,6 +160,8 @@ let is_relevant_law trait ~method_name (law : Mir.law) =
   | [] -> true
   | methods -> List.mem method_name methods
 
+let is_relevant_supertrait_law trait (law : Mir.law) = list_mentioned_trait_methods trait law = []
+
 type law_assumption = Unbounded | Smaller_values of Logic.term | Unavailable
 
 let classify_law_assumption (frame : State.frame) (required : Types.trait_reference) (ty : Types.ty)
@@ -194,7 +196,10 @@ let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Type
       let assumption = classify_law_assumption frame required ty in
       let is_direct = Path.equal required.trait trait.trait in
       let assume_law (source, (law : Mir.law)) =
-        if (not is_direct) || is_relevant_law required.trait ~method_name law then
+        if
+          if is_direct then is_relevant_law required.trait ~method_name law
+          else is_relevant_supertrait_law required.trait law
+        then
           let assume key ?below () =
             Facts.run_once_at_top_level frame key @@ fun top_level ->
             let substitution = Contracts.make_trait_substitution environment.lookups required ty in

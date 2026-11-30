@@ -53,22 +53,27 @@ let list_discriminant_axioms (environment : State.environment) ty =
       let is_fieldless (variant : Types.variant) =
         match variant.fields with None | Some [] -> true | Some (_ :: _) -> false
       in
+      let is_all_fieldless = List.for_all is_fieldless variants in
       let variant_axioms =
-        List.mapi
-          (fun index (variant : Types.variant) ->
-            let constructor = Encoding.make_constructor_symbol ty (Some variant.variant_name) in
-            if is_fieldless variant then
-              Logic.equal (discriminant (Logic.Apply (constructor, []))) (Logic.int index)
-            else
-              Logic.forall ~trigger:[ discriminant_of_value ]
-                ( [ (value, sort) ],
-                  Logic.equal
-                    (Logic.Is (constructor, Logic.Symbol value))
-                    (Logic.equal discriminant_of_value (Logic.int index)) ))
-          variants
+        List.concat
+          (List.mapi
+             (fun index (variant : Types.variant) ->
+               let constructor = Encoding.make_constructor_symbol ty (Some variant.variant_name) in
+               let names_variant =
+                 Logic.forall ~trigger:[ discriminant_of_value ]
+                   ( [ (value, sort) ],
+                     Logic.equal
+                       (Logic.Is (constructor, Logic.Symbol value))
+                       (Logic.equal discriminant_of_value (Logic.int index)) )
+               in
+               if is_fieldless variant then
+                 Logic.equal (discriminant (Logic.Apply (constructor, []))) (Logic.int index)
+                 :: (if is_all_fieldless then [] else [ names_variant ])
+               else [ names_variant ])
+             variants)
       in
       let inverse_axioms =
-        if List.for_all is_fieldless variants then
+        if is_all_fieldless then
           [
             Logic.forall ~trigger:[ discriminant_of_value ]
               ( [ (value, sort) ],

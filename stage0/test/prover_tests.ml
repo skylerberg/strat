@@ -285,16 +285,33 @@ let () =
       expect_proven Fixtures.Prover.nodes_and_blocks_equal_through_each_other);
   Harness.test "the laws of `Ordered` and `Hash` for a type that holds itself are proven" (fun () ->
       expect_proven Fixtures.Prover.tree_compare_stating_its_comparison_of_children;
-      expect_proven Fixtures.Prover.tree_hash_stating_its_hash_of_children);
+      expect_proven Fixtures.Prover.tree_hash_hinting_the_words_it_writes);
   Harness.test "the laws of derived `Hash` over mutually recursive types are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_over_mutually_recursive_types);
+  Harness.test "an assertion in a law proof is checked" (fun () ->
+      expect_not_proven Fixtures.Prover.law_proof_asserting_a_false_condition "prover.assertion");
+  Harness.test "a slice of a sequence's slice is a sequence" (fun () ->
+      expect_proven Fixtures.Prover.slice_of_a_sequence_slice);
+  Harness.test "a derived `Hash` encodes a string's length before its bytes" (fun () ->
+      expect_proven Fixtures.Prover.derived_hash_of_a_string_and_a_list);
+  Harness.test "a derived `Hash` of a record without fields writes no words" (fun () ->
+      expect_proven Fixtures.Prover.derived_hash_of_a_record_without_fields);
+  Harness.test
+    "the laws of a derived `Hash` over a sum of fieldless variants and variants with large fields \
+     are proven" (fun () ->
+      expect_proven Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants);
+  Harness.test "an encoding that skips a field breaks the injective law of `Encode`" (fun () ->
+      expect_not_proven Fixtures.Prover.hash_writing_one_of_two_fields "prover.law"
+        ~says:"Encode.encoding_is_injective");
+  Harness.test "a `hash` that writes other words than its encoding breaks its contract" (fun () ->
+      expect_not_proven Fixtures.Prover.hash_writing_other_words_than_its_encoding "prover.ensures");
   Harness.test "an induction on size proves no law that fails for the smallest values" (fun () ->
       expect_codes Fixtures.Prover.tree_equal_stating_an_order_of_values
         [ "prover.law"; "prover.law" ]);
   Harness.test "a law proof learns nothing of laws assumed for a value no smaller than its own"
     (fun () ->
       expect_codes Fixtures.Prover.tree_law_proof_comparing_a_list_of_the_value
-        [ "prover.law"; "prover.law" ]);
+        [ "prover.assertion"; "prover.law"; "prover.law" ]);
   Harness.test "the laws of an impl depend on the methods that its laws call" (fun () ->
       expect_codes Fixtures.Prover.equal_stated_through_a_compare_that_breaks_its_laws
         [ "prover.law"; "prover.law" ]);

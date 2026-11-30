@@ -1,4 +1,4 @@
-type kind = Equal | Hash | Ordered | Default | Serialize | Deserialize
+type kind = Equal | Encode | Hash | Ordered | Default | Serialize | Deserialize
 
 let find_kind (trait : Path.t) =
   if Well_known.is Equal trait then Some Equal
@@ -351,58 +351,403 @@ let build_equal_body writer shape =
                    else_ = Some (Else (expression_block writer same_variant));
                  }))
 
+type subject = Self_subject | Named_subject of string
+
+let build_subject writer = function
+  | Self_subject -> expression writer Self_value
+  | Named_subject name -> local writer name
+
+let encode writer value = call_trait_method writer Encode "encoding" [ argument value ]
+
+let build_no_words writer =
+  call writer
+    (member writer
+       (expression writer
+          (Bracket
+             ( resolved_expression writer (Well_known.make_path Sequence),
+               [ Item_type (builtin_type writer UInt64) ] )))
+       "empty")
+    []
+
+let build_concatenation writer = function
+  | [] -> build_no_words writer
+  | first :: rest ->
+      List.fold_left
+        (fun joined encoding ->
+          call writer (member writer joined "concatenate") [ argument (encoding ()) ])
+        (first ()) rest
+
+let list_field_values writer subject fields =
+  List.map (fun field () -> record_field_place writer (build_subject writer subject) field) fields
+
+let list_bound_values writer ~prefix count =
+  List.init count (fun index () -> local writer (Printf.sprintf "%s%d" prefix index))
+
+let list_encodings writer values = List.map (fun value () -> encode writer (value ())) values
+let count_fields (variant : variant_info) = List.length (Option.value variant.fields ~default:[])
+
+let build_discriminant_encoding writer subject =
+  encode writer (build_discriminant writer (build_subject writer subject))
+
+let build_payload_encoding writer subject ~prefix variants =
+  let payload_arms =
+    List.filter_map
+      (fun variant ->
+        if is_fieldless variant then None
+        else
+          Some
+            (arm writer
+               [ variant_pattern writer ~prefix variant ]
+               (build_concatenation writer
+                  (list_encodings writer (list_bound_values writer ~prefix (count_fields variant))))))
+      variants
+  in
+  let wildcard =
+    if List.exists is_fieldless variants then
+      [ arm writer [ pattern writer Wildcard ] (build_no_words writer) ]
+    else []
+  in
+  match_on writer (build_subject writer subject) (payload_arms @ wildcard)
+
+let build_encoding_of writer subject ~prefix = function
+  | No_body -> build_no_words writer
+  | Record { fields; _ } ->
+      build_concatenation writer (list_encodings writer (list_field_values writer subject fields))
+  | Sum variants when is_fieldless_sum variants -> build_discriminant_encoding writer subject
+  | Sum variants ->
+      call writer
+        (member writer (build_discriminant_encoding writer subject) "concatenate")
+        [ argument (build_payload_encoding writer subject ~prefix variants) ]
+
+let bound_prefix = "__derived_mine_"
+
+let build_encoding_body writer shape =
+  build_encoding_of writer Self_subject ~prefix:bound_prefix shape
+
+let call_theorem writer known arguments =
+  statement writer
+    (Expression
+       (call writer (resolved_function_expression writer (Well_known.make_path known)) arguments))
+
+let with_proof writer hints value =
+  match hints with
+  | [] -> value
+  | _ ->
+      expression writer
+        (Block
+           (block writer
+              [ statement writer (Proof (block writer hints)); statement writer (Expression value) ]))
+
+let list_prefixes encodings =
+  let rec list_from prefix = function
+    | [] -> []
+    | encoding :: rest -> (prefix, encoding) :: list_from (prefix @ [ encoding ]) rest
+  in
+  match encodings with [] -> [] | first :: rest -> list_from [ first ] rest
+
+let list_concatenation_hints writer ~base encodings =
+  match encodings with
+  | [] -> [ call_theorem writer After_no_words [ argument (base ()) ] ]
+  | _ ->
+      List.map
+        (fun (prefix, encoding) ->
+          call_theorem writer After_concatenation
+            [
+              argument (base ());
+              argument ~label:(lower_name writer "first") (build_concatenation writer prefix);
+              argument ~label:(lower_name writer "second") (encoding ());
+            ])
+        (list_prefixes encodings)
+
+let build_hashes writer ~base values =
+  List.fold_left
+    (fun state value ->
+      call_trait_method writer Hash "hash" [ argument (value ()); argument state ])
+    (base ()) values
+
+let build_hash_of_values writer ~base values =
+  with_proof writer
+    (list_concatenation_hints writer ~base (list_encodings writer values))
+    (build_hashes writer ~base values)
+
 let build_hash_body writer shape =
-  let fold_fields start places =
-    List.fold_left
-      (fun state (_, place) ->
-        call_trait_method writer Hash "hash" [ argument place; argument state ])
-      start places
+  let hasher () = local writer "hasher" in
+  let discriminant () = build_discriminant writer (expression writer Self_value) in
+  match shape with
+  | No_body -> hasher ()
+  | Record { fields; _ } ->
+      build_hash_of_values writer ~base:hasher (list_field_values writer Self_subject fields)
+  | Sum variants when is_fieldless_sum variants -> build_hashes writer ~base:hasher [ discriminant ]
+  | Sum variants ->
+      let tagged_name = "__derived_tagged" in
+      let tagged () = local writer tagged_name in
+      let payload_arms =
+        List.filter_map
+          (fun variant ->
+            if is_fieldless variant then None
+            else
+              Some
+                (arm writer
+                   [ variant_pattern writer ~prefix:bound_prefix variant ]
+                   (build_hash_of_values writer ~base:tagged
+                      (list_bound_values writer ~prefix:bound_prefix (count_fields variant)))))
+          variants
+      in
+      let wildcard =
+        if List.exists is_fieldless variants then
+          [ arm writer [ pattern writer Wildcard ] (build_hash_of_values writer ~base:tagged []) ]
+        else []
+      in
+      expression writer
+        (Block
+           (block writer
+              [
+                let_statement writer tagged_name (build_hashes writer ~base:hasher [ discriminant ]);
+                statement writer
+                  (Proof
+                     (block writer
+                        [
+                          call_theorem writer After_concatenation
+                            [
+                              argument (hasher ());
+                              argument ~label:(lower_name writer "first")
+                                (build_discriminant_encoding writer Self_subject);
+                              argument ~label:(lower_name writer "second")
+                                (build_payload_encoding writer Self_subject ~prefix:bound_prefix
+                                   variants);
+                            ];
+                        ]));
+                statement writer
+                  (Expression
+                     (match_on writer (expression writer Self_value) (payload_arms @ wildcard)));
+              ]))
+
+let list_divergence_hints writer ~first ~second =
+  List.map2
+    (fun (first_prefix, first_encoding) (second_prefix, second_encoding) ->
+      call_theorem writer Concatenation_preserves_divergence
+        [
+          argument (build_concatenation writer first_prefix);
+          argument ~label:(lower_name writer "second_head")
+            (build_concatenation writer second_prefix);
+          argument ~label:(lower_name writer "first_tail") (first_encoding ());
+          argument ~label:(lower_name writer "second_tail") (second_encoding ());
+        ])
+    (list_prefixes first) (list_prefixes second)
+
+let first_prefix = "__derived_first_"
+let second_prefix = "__derived_second_"
+
+let call_concatenation_divergence writer ~first_head ~second_head ~first_tail ~second_tail =
+  call_theorem writer Concatenation_preserves_divergence
+    [
+      argument first_head;
+      argument ~label:(lower_name writer "second_head") second_head;
+      argument ~label:(lower_name writer "first_tail") first_tail;
+      argument ~label:(lower_name writer "second_tail") second_tail;
+    ]
+
+let call_identical writer first second =
+  call writer (local writer "identical") [ argument first; argument second ]
+
+let assert_encoding writer subject encodings =
+  statement writer
+    (Assert
+       {
+         value =
+           call_identical writer
+             (encode writer (build_subject writer subject))
+             (call writer
+                (member writer (build_discriminant_encoding writer subject) "concatenate")
+                [ argument (build_concatenation writer encodings) ]);
+         by = None;
+       })
+
+let assert_value writer value = statement writer (Assert { value; by = None })
+
+let build_agreement_proof writer shape =
+  let first = Named_subject "first" and second = Named_subject "second" in
+  match shape with
+  | Sum variants when not (is_fieldless_sum variants) ->
+      let conclusion () =
+        assert_value writer
+          (call_identical writer
+             (encode writer (build_subject writer first))
+             (encode writer (build_subject writer second)))
+      in
+      let otherwise () =
+        block_arm writer [ pattern writer Wildcard ] (block writer [ conclusion () ])
+      in
+      let same_variant_arm variant =
+        let count = count_fields variant in
+        let first_values = list_bound_values writer ~prefix:first_prefix count
+        and second_values = list_bound_values writer ~prefix:second_prefix count in
+        let field_facts =
+          List.concat
+            (List.map2
+               (fun first_value second_value ->
+                 [
+                   assert_value writer
+                     (binary writer (Comparison Equal) (first_value ()) (second_value ()));
+                   assert_value writer
+                     (call_identical writer
+                        (encode writer (first_value ()))
+                        (encode writer (second_value ())));
+                 ])
+               first_values second_values)
+        in
+        arm writer
+          [ variant_pattern writer ~prefix:first_prefix variant ]
+          (match_on writer (local writer "second")
+             [
+               block_arm writer
+                 [ variant_pattern writer ~prefix:second_prefix variant ]
+                 (block writer
+                    (field_facts
+                    @ [
+                        assert_encoding writer first (list_encodings writer first_values);
+                        assert_encoding writer second (list_encodings writer second_values);
+                        conclusion ();
+                      ]));
+               otherwise ();
+             ])
+      in
+      [
+        statement writer
+          (Expression
+             (match_on writer (local writer "first")
+                (List.map same_variant_arm
+                   (List.filter (fun variant -> not (is_fieldless variant)) variants)
+                @ [ otherwise () ])));
+      ]
+  | No_body | Record _ | Sum _ -> []
+
+let call_encodings_diverge writer first second =
+  call writer
+    (resolved_function_expression writer (Well_known.make_path Encodings_diverge))
+    [ argument first; argument second ]
+
+type encoding_law = Injective | Prefix_free
+
+let state_encoding_law writer law ~first_value ~second_value =
+  let first_encoding () = encode writer (first_value ())
+  and second_encoding () = encode writer (second_value ()) in
+  match law with
+  | Injective ->
+      binary writer (Connective Implies)
+        (call_identical writer (first_encoding ()) (second_encoding ()))
+        (binary writer (Comparison Equal) (first_value ()) (second_value ()))
+  | Prefix_free ->
+      binary writer (Connective Or)
+        (call_identical writer (first_encoding ()) (second_encoding ()))
+        (call_encodings_diverge writer (first_encoding ()) (second_encoding ()))
+
+let assert_encoding_law_of_pairs writer law first_values second_values =
+  List.map2
+    (fun first_value second_value ->
+      assert_value writer (state_encoding_law writer law ~first_value ~second_value))
+    first_values second_values
+
+let assert_equal_by_fields writer first_values second_values =
+  let fields_equal =
+    match
+      List.map2
+        (fun first_value second_value ->
+          binary writer (Comparison Equal) (first_value ()) (second_value ()))
+        first_values second_values
+    with
+    | [] -> expression writer True
+    | first :: rest ->
+        List.fold_left (fun all equal -> binary writer (Connective And) all equal) first rest
+  in
+  assert_value writer
+    (binary writer (Comparison Equal)
+       (binary writer (Comparison Equal) (local writer "first") (local writer "second"))
+       fields_equal)
+
+let build_encoding_law_proof writer law shape =
+  let first = Named_subject "first" and second = Named_subject "second" in
+  let conclusion () =
+    assert_value writer
+      (state_encoding_law writer law
+         ~first_value:(fun () -> build_subject writer first)
+         ~second_value:(fun () -> build_subject writer second))
   in
   match shape with
-  | No_body -> local writer "hasher"
+  | No_body -> []
+  | Sum variants when is_fieldless_sum variants -> []
   | Record { fields; _ } ->
-      let places =
-        List.map
-          (fun field -> (field, record_field_place writer (expression writer Self_value) field))
-          fields
-      in
-      fold_fields (local writer "hasher") places
+      let first_values = list_field_values writer first fields
+      and second_values = list_field_values writer second fields in
+      assert_encoding_law_of_pairs writer law first_values second_values
+      @ list_divergence_hints writer
+          ~first:(list_encodings writer first_values)
+          ~second:(list_encodings writer second_values)
+      @ [ conclusion () ]
   | Sum variants ->
-      let state_name = "__derived_hasher" in
-      let write_discriminant =
-        call writer
-          (member writer (local writer "hasher") "write")
-          [ argument (build_discriminant writer (expression writer Self_value)) ]
+      let otherwise () =
+        block_arm writer [ pattern writer Wildcard ] (block writer [ conclusion () ])
       in
-      if is_fieldless_sum variants then write_discriminant
-      else
-        let payload_arms =
-          List.filter_map
-            (fun variant ->
-              if is_fieldless variant then None
-              else
-                Some
-                  (arm writer
-                     [ variant_pattern writer ~prefix:"__derived_mine_" variant ]
-                     (fold_fields (local writer state_name)
-                        (bound_variant_places writer ~prefix:"__derived_mine_" variant))))
-            variants
+      let same_variant_arm variant =
+        let count = count_fields variant in
+        let first_values = list_bound_values writer ~prefix:first_prefix count
+        and second_values = list_bound_values writer ~prefix:second_prefix count in
+        let first_encodings = list_encodings writer first_values
+        and second_encodings = list_encodings writer second_values in
+        let equal_by_fields =
+          match law with
+          | Injective -> [ assert_equal_by_fields writer first_values second_values ]
+          | Prefix_free -> []
         in
-        let wildcard =
-          if List.exists is_fieldless variants then
-            [ arm writer [ pattern writer Wildcard ] (local writer state_name) ]
-          else []
+        let hints =
+          assert_encoding_law_of_pairs writer law first_values second_values
+          @ equal_by_fields
+          @ list_divergence_hints writer ~first:first_encodings ~second:second_encodings
+          @ [
+              call_concatenation_divergence writer
+                ~first_head:(build_discriminant_encoding writer first)
+                ~second_head:(build_discriminant_encoding writer second)
+                ~first_tail:(build_concatenation writer first_encodings)
+                ~second_tail:(build_concatenation writer second_encodings);
+              assert_encoding writer first first_encodings;
+              assert_encoding writer second second_encodings;
+              conclusion ();
+            ]
         in
-        let match_payload =
-          match_on writer (expression writer Self_value) (payload_arms @ wildcard)
-        in
-        expression writer
-          (Block
-             (block writer
-                [
-                  let_statement writer state_name write_discriminant;
-                  statement writer (Expression match_payload);
-                ]))
+        arm writer
+          [ variant_pattern writer ~prefix:first_prefix variant ]
+          (match_on writer (local writer "second")
+             [
+               block_arm writer
+                 [ variant_pattern writer ~prefix:second_prefix variant ]
+                 (block writer hints);
+               otherwise ();
+             ])
+      in
+      let same_discriminant =
+        match_on writer (local writer "first") (List.map same_variant_arm variants)
+      in
+      let different_discriminants =
+        call_concatenation_divergence writer
+          ~first_head:(build_discriminant_encoding writer first)
+          ~second_head:(build_discriminant_encoding writer second)
+          ~first_tail:(build_payload_encoding writer first ~prefix:first_prefix variants)
+          ~second_tail:(build_payload_encoding writer second ~prefix:second_prefix variants)
+      in
+      [
+        statement writer
+          (Expression
+             (expression writer
+                (If
+                   {
+                     condition =
+                       binary writer (Comparison Equal)
+                         (build_discriminant writer (local writer "first"))
+                         (build_discriminant writer (local writer "second"));
+                     then_ = block writer [ statement writer (Expression same_discriminant) ];
+                     else_ = Some (Else (block writer [ different_discriminants; conclusion () ]));
+                   })));
+      ]
 
 let build_compare_body ?(uses_then = false) writer ~(trait : Well_known.t) ~method_ shape =
   let ordering variant = well_known_variant writer variant in
@@ -801,6 +1146,7 @@ let build_deserialize_body writer ~type_path ~generics shape =
 
 type derived_method =
   | Equal_equal
+  | Encode_encoding
   | Hash_hash
   | Hash_tiebreak
   | Ordered_compare
@@ -810,6 +1156,7 @@ type derived_method =
 
 let list_derived_methods = function
   | Equal -> [ Equal_equal ]
+  | Encode -> [ Encode_encoding ]
   | Hash -> [ Hash_hash; Hash_tiebreak ]
   | Ordered -> [ Ordered_compare ]
   | Default -> [ Default_default ]
@@ -892,6 +1239,25 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
           else Some (expression_block writer (build_equal_body writer shape))
         in
         (signature, body)
+    | Encode_encoding ->
+        let signature : Syntax.signature =
+          {
+            name = Plain_name (lower_name writer "encoding");
+            generics = [];
+            parameters = [ self_parameter () ];
+            result =
+              Some
+                (Returns
+                   (well_known_type writer Sequence
+                      ~arguments:[ Type_argument (builtin_type writer UInt64) ]));
+            clauses = make_ensures_identical (build_encoding_body writer shape);
+          }
+        in
+        let body =
+          if shape = No_body then None
+          else Some (expression_block writer (build_encoding_body writer shape))
+        in
+        (signature, body)
     | Hash_hash ->
         let signature : Syntax.signature =
           {
@@ -900,7 +1266,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
             parameters =
               [ self_parameter (); named_parameter "hasher" (well_known_type writer Hasher) ];
             result = Some (Returns (well_known_type writer Hasher));
-            clauses = make_ensures_identical (build_hash_body writer shape);
+            clauses = [];
           }
         in
         let body =
@@ -987,8 +1353,36 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
   in
   finish_item type_item builder definition
 
-let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape kind :
-    Syntax.top_level =
+let make_law_proof writer ~trait_path ~type_path ~generics ~law statements : Syntax.definition =
+  {
+    visibility = None;
+    kind =
+      Law_proof
+        {
+          trait_ = resolved_path_type writer trait_path;
+          law = lower_name writer law;
+          type_ =
+            {
+              path = resolved_path writer type_path;
+              generics = List.map (clone_generic writer ~extra_bound:(Some trait_path)) generics;
+              id = id writer;
+            };
+          body = block writer statements;
+        };
+    id = id writer;
+  }
+
+let list_law_proofs ~shape = function
+  | Encode ->
+      [
+        ("encoding_agrees_with_equal", fun writer -> build_agreement_proof writer shape);
+        ("encoding_is_injective", fun writer -> build_encoding_law_proof writer Injective shape);
+        ("encoding_is_prefix_free", fun writer -> build_encoding_law_proof writer Prefix_free shape);
+      ]
+  | Equal | Hash | Ordered | Default | Serialize | Deserialize -> []
+
+let make_impl_top_levels ~type_item ~entry_span ~trait_path ~type_path ~generics ~shape kind :
+    Syntax.top_level list =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let impl_generics = List.map (clone_generic writer ~extra_bound:(Some trait_path)) generics in
@@ -1013,7 +1407,24 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
       (make_method_item ~type_item ~entry_span ~type_path ~generics ~shape)
       (list_derived_methods kind)
   in
-  { Syntax.definition; methods }
+  let law_proofs =
+    List.filter_map
+      (fun (law, build) ->
+        let builder = make_builder () in
+        let writer = { builder; span = entry_span } in
+        match build writer with
+        | [] -> None
+        | statements ->
+            Some
+              {
+                Syntax.definition =
+                  finish_item type_item builder
+                    (make_law_proof writer ~trait_path ~type_path ~generics ~law statements);
+                methods = [];
+              })
+      (list_law_proofs ~shape kind)
+  in
+  { Syntax.definition; methods } :: law_proofs
 
 type expansion = { impls : Syntax.top_level list; rejections : Catalog.diagnostic list }
 
@@ -1087,11 +1498,17 @@ let expand ~resolve_type ~written_impl_heads (key : Names.key)
                       reject (Derived_without_equal { at; written = shown })
                   | Some _ when key.ordinal > 0 -> (impls, rejections)
                   | Some kind ->
-                      ( make_impl_top_level ~type_item:item
-                          ~entry_span:item.positions.spans.(written.id) ~trait_path:trait ~type_path
+                      let make (trait_path, kind) =
+                        make_impl_top_levels ~type_item:item
+                          ~entry_span:item.positions.spans.(written.id) ~trait_path ~type_path
                           ~generics ~shape kind
-                        :: impls,
-                        rejections ))
+                      in
+                      let derived =
+                        match kind with
+                        | Hash -> [ (Well_known.make_path Encode, Encode); (trait, Hash) ]
+                        | _ -> [ (trait, kind) ]
+                      in
+                      (List.rev_append (List.concat_map make derived) impls, rejections))
             in
             (Option.fold ~none:seen ~some:(fun trait -> trait :: seen) target, impls, rejections))
           ([], [], []) entries

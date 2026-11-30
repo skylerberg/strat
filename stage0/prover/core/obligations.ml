@@ -64,11 +64,13 @@ let make_deferred ?holds_when (frame : State.frame) location obligation goal =
 
 let emit_deferred query obligation = Query.add_obligation query obligation
 
+let is_in_law_proof (frame : State.frame) =
+  Option.is_some frame.environment.proven_laws && not (Facts.is_home frame)
+
 let oblige_isolated ?cited ?(transform = Fun.id) (frame : State.frame) location obligation ~read =
-  let checks_in_law_proof =
-    Option.is_some frame.environment.proven_laws && not (Facts.is_home frame)
-  in
-  if (frame.makes_obligations || checks_in_law_proof) && not (is_skipped_by_policy frame obligation)
+  if
+    (frame.makes_obligations || is_in_law_proof frame)
+    && not (is_skipped_by_policy frame obligation)
   then begin
     let isolated_query = Query.create () in
     let isolated_base =

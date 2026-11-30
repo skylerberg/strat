@@ -120,6 +120,7 @@ let check_assertion (frame : State.frame) ~origin ~bit_vector term =
   | _ -> ());
   if is_test frame.environment || bit_vector <> None then Facts.assume frame term
   else
+    let frame = if Obligations.is_in_law_proof frame then State.with_obligations frame else frame in
     Obligations.oblige frame (Facts.locate frame origin)
       (Assertion_may_fail { clause = Facts.quote frame.source origin })
       term

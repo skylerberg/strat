@@ -956,8 +956,15 @@ let () =
         (Method { owner = make_derived_impl "Shape" Hash; name = "hash" })
         ~expected:
           [
+            "app.main.impl standard.core.Encode for app.main.Meters.encoding";
             "app.main.impl standard.core.Hash for app.main.Meters.hash";
-            "standard.core.Hasher.write";
+            "standard.core.after_concatenation";
+            "standard.core.after_no_words";
+            "standard.numbers.unsigned.impl standard.core.Encode for \
+             standard.intrinsic.UInt64.encoding";
+            "standard.numbers.unsigned.impl standard.core.Hash for standard.intrinsic.UInt64.hash";
+            "standard.specification.Sequence.concatenate";
+            "standard.specification.Sequence.empty";
           ]);
   Harness.test "a derived method of a type that holds itself calls itself" (fun () ->
       expect_edges (equal_of "Tree")

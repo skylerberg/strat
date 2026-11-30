@@ -172,6 +172,7 @@ val is_unreachable : frame -> bool
 val restrict_unless_proven : frame -> Logic.term -> frame
 val collapse_unchanged_condition : outer:frame -> entered:frame -> frame -> frame
 val without_obligations : frame -> frame
+val with_obligations : frame -> frame
 val run_without_obligations : frame -> (frame -> frame option) -> frame option
 val with_bound : frame -> Logic.symbol list -> frame
 val under_binder : frame -> Logic.symbol -> Logic.sort -> Logic.term -> frame

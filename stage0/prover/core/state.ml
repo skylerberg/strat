@@ -250,6 +250,7 @@ let collapse_unchanged_condition ~(outer : frame) ~(entered : frame) (after : fr
   if after.condition == entered.condition then { after with condition = outer.condition } else after
 
 let without_obligations (frame : frame) = { frame with makes_obligations = false }
+let with_obligations (frame : frame) = { frame with makes_obligations = true }
 
 let run_without_obligations (frame : frame) run =
   Option.map

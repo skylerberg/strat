@@ -2887,7 +2887,7 @@ type Priority =
 | Trait | Derived implementation |
 |---|---|
 | `Equal` | Equal variants with equal fields |
-| `Hash` | `hash` combines the hashes of the fields. `tiebreak` orders variants in declaration order, then fields in declaration order, each by its own `tiebreak` |
+| `Hash` | `hash` hashes the discriminant of a variant, then each field in declaration order. `tiebreak` orders variants in declaration order, then fields in declaration order, each by its own `tiebreak`. Deriving `Hash` derives `Encode` too: `encoding` is the discriminant's encoding of a variant, followed by the concatenated encodings of the fields in declaration order |
 | `Ordered` | Variants in declaration order, then fields in declaration order |
 | `Default` | For a record, each field's written default, or its type's `default()` for a field without one. The value must meet the type's invariant |
 | `serialization.Serialize` | A record as its fields by name, in declaration order. A variant with no fields as its name, and a variant with fields as a record of them under its name |
@@ -3247,7 +3247,7 @@ The prelude is in scope in every file, and all its names are
 
 - the built-in types, `String`, `Option`, `Result`, `List`, `Map`, `Set`,
   `Ordering`, and `ExitCode`
-- the traits `Equal`, `Ordered`, `Hash`, `Display`, `Default`, `From`,
+- the traits `Equal`, `Ordered`, `Encode`, `Hash`, `Display`, `Default`, `From`,
   `TryFrom`, `Copyable`, `Plain`, `Storable`, `FixedWidthInteger`,
   `SignedInteger`, `UnsignedInteger`, and `FloatingPoint`, and the
   `Hasher` that `Hash` takes
