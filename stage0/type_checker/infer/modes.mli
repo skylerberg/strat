@@ -1,6 +1,10 @@
 type mutation = Catalog.Inference.mutation = Assignment | Passed_mut
 
 val mutate : State.state -> State.env -> by:mutation -> Syntax.expression -> unit
+
+val check_keyword_operand :
+  State.state -> State.env -> keyword:Syntax.expression -> mutates:bool -> Syntax.expression -> unit
+
 val find_lent_field_mode : State.state -> Syntax.expression -> Types.ty -> Language.Mode.t option
 
 val check_mode :

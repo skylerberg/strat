@@ -532,42 +532,6 @@ and resolve_bracket state scope (value : Syntax.expression) base items =
       | Item_constraint (_, type_) | Item_type type_ -> resolve_type_expression state scope type_)
     items
 
-and check_place state (written : Syntax.expression) (inner : Syntax.expression) =
-  let is_unresolved (name : Syntax.name) =
-    List.mem name.id (lookup_current_names state).unresolved
-  in
-  let classify_target value = function
-    | Some (Local _ | Field _) -> `Place false
-    | Some (Definition (Constant, _)) -> `Place false
-    | _ -> `Not_a_place value
-  in
-  let rec classify_head (value : Syntax.expression) =
-    match value.kind with
-    | Member (base, name) -> (
-        match find_target state name with
-        | Some _ as target -> classify_target value target
-        | None when is_unresolved name -> `Unresolved
-        | None -> classify_head base)
-    | Parenthesized inner -> classify_head inner
-    | Bracket (base, _) -> (
-        match (lookup_current_names state).brackets.(value.id) with
-        | Some (Index | Method_bracket) -> classify_head base
-        | _ -> `Not_a_place value)
-    | Call ({ kind = Member (base, _); _ }, _)
-    | Call ({ kind = Bracket ({ kind = Member (base, _); _ }, _); _ }, _)
-    | With (base, _) -> (
-        match classify_head base with `Place _ -> `Place true | other -> other)
-    | Try base -> (
-        match classify_head base with `Place false -> `Not_a_place value | other -> other)
-    | Self_value -> `Place false
-    | Name name when is_unresolved name -> `Unresolved
-    | Name name -> classify_target value (find_target state name)
-    | _ -> `Not_a_place value
-  in
-  match classify_head inner with
-  | `Place _ | `Unresolved -> ()
-  | `Not_a_place _ -> report state (Not_a_place { written = Written written.id })
-
 and resolve_expression state scope (value : Syntax.expression) =
   match value.kind with
   | Todo ->
@@ -598,11 +562,8 @@ and resolve_expression state scope (value : Syntax.expression) =
       List.iter
         (fun (argument : Syntax.argument) -> resolve_expression state scope argument.value)
         arguments
-  | Try inner | Prefix (_, inner) | Echo inner | Parenthesized inner ->
+  | Try inner | Prefix (_, inner) | Echo inner | Parenthesized inner | Mode (_, inner) ->
       resolve_expression state scope inner
-  | Mode (_, inner) ->
-      resolve_expression state scope inner;
-      check_place state value inner
   | With (base, updates) ->
       resolve_expression state scope base;
       List.iter

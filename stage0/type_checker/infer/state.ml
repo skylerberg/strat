@@ -425,17 +425,6 @@ let make_shown state type_ : Catalog.Inference.shown =
   | Some domain -> if is_float_domain domain then Some_float else Some_integer
   | None -> Exactly (normalize_known state type_)
 
-let note_mode_keyword state (written : Syntax.expression) (operand : Syntax.expression) =
-  let rec strip_parentheses (value : Syntax.expression) =
-    match value.kind with Parenthesized inner -> strip_parentheses inner | _ -> value
-  in
-  let place =
-    match Places.find_keyword_operation state.resolved state.tables operand with
-    | Some (_, receiver) -> receiver
-    | None -> operand
-  in
-  state.mode_keywords <- ((strip_parentheses place).id, written.id) :: state.mode_keywords
-
 let find_local state (name : Syntax.name) =
   match find_target state name with
   | Some (Local id) -> Hashtbl.find_opt state.locals id

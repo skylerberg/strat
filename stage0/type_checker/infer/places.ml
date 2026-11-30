@@ -25,15 +25,24 @@ let rec is_place resolved tables (value : Syntax.expression) =
   | Parenthesized inner -> is_place resolved tables inner
   | _ -> false
 
-let rec find_keyword_operation resolved tables (value : Syntax.expression) =
+let rec find_keyword_operation (value : Syntax.expression) =
   match value.kind with
   | Call ({ kind = Member (base, _); _ }, _)
   | Call ({ kind = Bracket ({ kind = Member (base, _); _ }, _); _ }, _)
-  | With (base, _) ->
-      if is_place resolved tables base then Some (value.id, base)
-      else find_keyword_operation resolved tables base
-  | Member (base, _) | Bracket (base, _) | Try base -> find_keyword_operation resolved tables base
+  | With (base, _) -> (
+      match find_keyword_operation base with
+      | Some _ as operation -> operation
+      | None -> Some (value.id, base))
+  | Member (base, _) | Bracket (base, _) | Try base -> find_keyword_operation base
   | _ -> None
+
+type keyword_operand = Operation of { receiver : Syntax.expression } | Place | Temporary
+
+let classify_keyword_operand resolved tables operand =
+  match find_keyword_operation operand with
+  | Some (_, receiver) when is_place resolved tables receiver -> Operation { receiver }
+  | Some _ -> Temporary
+  | None -> if is_place resolved tables operand then Place else Temporary
 
 let rec find_lent_mode resolved (tables : Tables.t) (value : Syntax.expression) :
     Language.Mode.t option =
@@ -43,7 +52,7 @@ let rec find_lent_mode resolved (tables : Tables.t) (value : Syntax.expression) 
   | Member (base, _) | Parenthesized base -> find_lent_mode resolved tables base
   | Bracket (base, _) when resolved.Resolve.brackets.(value.id) <> Some Type_arguments ->
       find_lent_mode resolved tables base
-  | Mode (_, inner) when Option.is_some (find_keyword_operation resolved tables inner) ->
+  | Mode (_, inner) when Option.is_some (find_keyword_operation inner) ->
       find_lent_mode resolved tables inner
   | _ -> None
 
@@ -66,6 +75,6 @@ let is_borrowed resolved tables (value : Syntax.expression) =
 
 let classify_scrutinee_mode resolved tables (scrutinee : Syntax.expression) : Language.Mode.t =
   match scrutinee.kind with
-  | Mode (Own, inner) when Option.is_none (find_keyword_operation resolved tables inner) -> Own
-  | Mode (Mut, inner) when Option.is_none (find_keyword_operation resolved tables inner) -> Mut
+  | Mode (Own, inner) when Option.is_none (find_keyword_operation inner) -> Own
+  | Mode (Mut, inner) when Option.is_none (find_keyword_operation inner) -> Mut
   | _ -> if is_borrowed resolved tables scrutinee then Read else Own

@@ -89,11 +89,7 @@ and check_argument state env value (parameter : Types.parameter_info) =
 and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Language.Mode.t) type_ =
   let inner =
     match value.kind with
-    | Mode (_, inner)
-      when Option.is_none
-             (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-        State.note_mode_keyword state value inner;
-        inner
+    | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) -> inner
     | _ -> value
   in
   let satisfies_bounds path arguments =
@@ -200,7 +196,8 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
   in
   let actual = Hooks.check_expression state env ~expected inner in
   if inner != value then begin
-    State.record state value actual
+    State.record state value actual;
+    Modes.check_keyword_operand state env ~keyword:value ~mutates:false inner
   end;
   let mode = Option.value (Modes.find_lent_field_mode state value actual) ~default:mode in
   if mode = Own then Modes.infer_view_of_borrowed_place state env value ~actual ~expected:type_;
@@ -453,8 +450,9 @@ and check_record_update state env (value : Syntax.expression) (base : Syntax.exp
   let base_type = Conversions.read_checked_head state env base in
   (match List.assoc_opt value.id state.keyword_modes with
   | None -> Modes.note_owned_value state env base
-  | Some Own -> ()
-  | Some Mut -> State.report state (Mut_base_of_with { at = Written base.id })
+  | Some Mut when Places.is_place state.State.resolved state.State.tables base ->
+      State.report state (Mut_base_of_with { at = Written base.id })
+  | Some (Own | Mut) -> ()
   | Some Read -> State.raise_bug "a mode keyword recorded as `Read`");
   let written =
     List.filter_map

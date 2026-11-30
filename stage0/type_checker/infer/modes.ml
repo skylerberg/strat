@@ -1,6 +1,12 @@
 type mutation = Catalog.Inference.mutation = Assignment | Passed_mut
 type immutable = Read_only of string | Captured of string | Lent_read_only | Not_a_place
 
+let find_mode_keyword (state : State.state) (value : Syntax.expression) =
+  match value.kind with
+  | Mode (mode, operand) ->
+      Some (mode, operand, Places.classify_keyword_operand state.resolved state.tables operand)
+  | _ -> None
+
 let find_immutable_name state (name : Syntax.name) =
   match State.find_target state name with
   | Some (Local id) -> (
@@ -27,9 +33,7 @@ let rec find_immutable state (env : State.env) (value : Syntax.expression) : imm
       else if env.self_mode = Language.Mode.Mut then None
       else Some (Read_only "self")
   | Member (base, _) | Bracket (base, _) | Parenthesized base -> find_immutable state env base
-  | Mode (Mut, inner)
-    when Option.is_some
-           (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
+  | Mode (Mut, inner) when Option.is_some (Places.find_keyword_operation inner) ->
       find_immutable state env inner
   | Call _ -> (
       match Places.find_lent_mode state.State.resolved state.State.tables value with
@@ -119,8 +123,8 @@ let mutate state env ~(by : mutation) (value : Syntax.expression) =
   | Some (Read_only name), _ -> State.report state (Read_only_mutation { at; by; name })
   | Some Lent_read_only, Assignment -> State.report state (Lent_read_only_assigned { at })
   | Some Not_a_place, Assignment -> (
-      match value.kind with
-      | Mode (mode, inner) when Places.is_place state.State.resolved state.State.tables inner ->
+      match find_mode_keyword state value with
+      | Some (mode, inner, Places.Place) ->
           State.report state
             (Mode_on_assignment_target
                {
@@ -128,7 +132,8 @@ let mutate state env ~(by : mutation) (value : Syntax.expression) =
                  inner = Written inner.id;
                  keyword = (match mode with Mut -> Mut | Own -> Own);
                })
-      | _ -> State.report state (Not_assignable_place { at }))
+      | Some (_, _, Places.Temporary) -> ()
+      | Some (_, _, Places.Operation _) | None -> State.report state (Not_assignable_place { at }))
   | Some (Lent_read_only | Not_a_place), Passed_mut -> ());
   (match find_immutable state env value with
   | None when not (State.is_formula env) -> check_view_writes state ~by value
@@ -139,6 +144,22 @@ let mutate state env ~(by : mutation) (value : Syntax.expression) =
       | None when not (State.is_formula env) -> Some by
       | _ -> None)
 
+let check_keyword_operand (state : State.state) env ~(keyword : Syntax.expression) ~mutates
+    (operand : Syntax.expression) =
+  let rec strip_parentheses (value : Syntax.expression) =
+    match value.kind with Parenthesized inner -> strip_parentheses inner | _ -> value
+  in
+  let note_keyword_place (place : Syntax.expression) =
+    state.mode_keywords <- ((strip_parentheses place).id, keyword.id) :: state.mode_keywords
+  in
+  match Places.classify_keyword_operand state.resolved state.tables operand with
+  | Places.Operation { receiver } -> note_keyword_place receiver
+  | Places.Place ->
+      note_keyword_place operand;
+      if mutates then mutate state env ~by:Passed_mut operand
+  | Places.Temporary ->
+      State.report state (Catalog.Inference.Not_a_place { at = Written keyword.id })
+
 let rec note_place_without_keyword (state : State.state) env (place : Syntax.expression) ~needs =
   match place.kind with
   | Parenthesized inner -> note_place_without_keyword state env inner ~needs
@@ -148,17 +169,17 @@ let rec note_place_without_keyword (state : State.state) env (place : Syntax.exp
 
 type argument_form =
   | With_mode of Language.Mode.t * Syntax.expression
+  | Keyword_on_temporary
   | Place
   | Lent of Language.Mode.t
   | Temporary
 
 let classify_argument state (value : Syntax.expression) =
-  match value.kind with
-  | Mode (mode, inner)
-    when Option.is_none
-           (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
+  match find_mode_keyword state value with
+  | Some (mode, inner, Places.Place) ->
       With_mode ((match mode with Mut -> Mut | Own -> Own), inner)
-  | _ -> (
+  | Some (_, _, Places.Temporary) -> Keyword_on_temporary
+  | Some (_, _, Places.Operation _) | None -> (
       match Places.find_lent_mode state.State.resolved state.State.tables value with
       | Some mode -> Lent mode
       | None ->
@@ -201,7 +222,7 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
       note_place_without_keyword state env value ~needs:Mut
   | Own, Place -> note_place_without_keyword state env value ~needs:Own
   | Own, With_mode (Mut, _) -> State.report state (Mut_for_own { at = Written value.id; recipient })
-  | (Mut | Own), With_mode (Read, _) -> ()
+  | (Mut | Own), With_mode (Read, _) | _, Keyword_on_temporary -> ()
 
 let find_view_of_borrowed_place (state : State.state) env (value : Syntax.expression) ~actual =
   if not (State.runs env) then None
@@ -236,4 +257,4 @@ let infer_view_of_borrowed_place (state : State.state) env (value : Syntax.expre
 let note_owned_value state env (value : Syntax.expression) =
   match classify_argument state value with
   | Place -> note_place_without_keyword state env value ~needs:Own
-  | With_mode _ | Lent _ | Temporary -> ()
+  | With_mode _ | Keyword_on_temporary | Lent _ | Temporary -> ()

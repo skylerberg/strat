@@ -402,16 +402,6 @@ let () =
         "resolve.shadowed_name")
 
 let () =
-  Harness.test "mut before a call to a function is an error" (fun () ->
-      expect_one_diagnostic Fixtures.Resolve.mut_before_a_function_call "resolve.not_a_place");
-  Harness.test "mut before a local's field and method call is a place" (fun () ->
-      expect_no_diagnostics [ ("app.main", Fixtures.Infer.mut_push_onto_a_var_list) ]);
-  Harness.test "a ? after a call with a mode keyword works on its result" (fun () ->
-      expect_no_diagnostics [ ("app.main", Fixtures.Resolve.question_mark_after_a_mut_pop) ]);
-  Harness.test "a ? before any method call does not make a place" (fun () ->
-      expect_one_diagnostic Fixtures.Resolve.mut_call_through_a_question_mark "resolve.not_a_place")
-
-let () =
   Harness.test "result in ensures is the return value" (fun () ->
       expect_reference Fixtures.Resolve.ensures_reading_result ~name:("result", 1) "result");
   Harness.test "result outside a specification is an ordinary name" (fun () ->

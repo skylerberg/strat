@@ -828,6 +828,11 @@ let describe : Inference.t -> Nodes.description = function
   | Not_assignable_place { at = origin } ->
       make Not_assignable (Build.at origin)
         (say "Only a place, such as a variable, a field, or an element, can be assigned.")
+  | Not_a_place { at = origin } ->
+      make Not_a_place (Build.at origin)
+        (say
+           "Only a place, such as a variable, a field, or an element, can take `mut` or `own`. A \
+            temporary value is always passed as owned.")
   | Mode_on_read_argument { at = origin; recipient } ->
       make Redundant_mode (Build.at origin)
         (say

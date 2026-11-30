@@ -106,7 +106,6 @@ module Code = struct
     | Intrinsic_import
     | Shadowed_name
     | Duplicate_definition
-    | Not_a_place
     | Not_generic
     | Not_a_constant
     | Alternative_bindings
@@ -148,6 +147,7 @@ module Code = struct
     | Upper_bound_in_exact_bound
     | Cost_of_other_resource
     | Not_assignable
+    | Not_a_place
     | Wrong_try
     | Not_a_record
     | Not_a_tuple_type
@@ -401,7 +401,6 @@ module Code = struct
     | Intrinsic_import -> "intrinsic_import"
     | Shadowed_name -> "shadowed_name"
     | Duplicate_definition -> "duplicate_definition"
-    | Not_a_place -> "not_a_place"
     | Not_generic -> "not_generic"
     | Not_a_constant -> "not_a_constant"
     | Alternative_bindings -> "alternative_bindings"
@@ -444,6 +443,7 @@ module Code = struct
     | Upper_bound_in_exact_bound -> "upper_bound_in_exact_bound"
     | Cost_of_other_resource -> "cost_of_other_resource"
     | Not_assignable -> "not_assignable"
+    | Not_a_place -> "not_a_place"
     | Wrong_try -> "wrong_try"
     | Not_a_record -> "not_a_record"
     | Not_a_tuple_type -> "not_a_tuple_type"
