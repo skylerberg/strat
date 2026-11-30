@@ -25,17 +25,18 @@ let compute_operand_origin : Core.operand -> Core.origin = function
   | Value value -> value.origin
 
 module Scrutinee = struct
-  type t = { place : Mir.place; origin : Core.origin; is_local : bool }
+  type t = { place : Mir.place; origin : Core.origin; is_local : bool; is_owned : bool }
 
   let of_operand place (written : Core.operand) =
     {
       place;
       origin = compute_operand_origin written;
       is_local = (match written with Place (Local _) -> true | Place _ | Value _ -> false);
+      is_owned = (match written with Value _ -> true | Place _ -> false);
     }
 
   let of_pattern place (pattern : Core.pattern) =
-    { place; origin = pattern.origin; is_local = false }
+    { place; origin = pattern.origin; is_local = false; is_owned = false }
 end
 
 module In_order = struct
@@ -823,32 +824,45 @@ and lower_pattern_tests ~bind_matched builder (patterns : Core.pattern list) pla
     (Some (Immediate { value = Boolean true; type_ = Types.bool }))
     !tested
 
-and match_patterns ?(covers = false) ?owned builder (patterns : Core.pattern list) scrutinees origin
-    : Mir.operand option =
+and match_patterns ?(covers = false) ?owned ?(defer_owned = false) ?record_alternative builder
+    (patterns : Core.pattern list) scrutinees origin : Mir.operand option =
   let places = List.map (fun (scrutinee : Scrutinee.t) -> scrutinee.place) scrutinees in
-  let bind_matched patterns () =
+  let bind_matched index patterns () =
+    Option.iter (fun record -> record index) record_alternative;
     List.iter2
       (fun pattern (scrutinee : Scrutinee.t) ->
-        bind ?owned ~is_local_scrutinee:scrutinee.is_local builder pattern scrutinee.place
+        bind ?owned
+          ~defer_owned:(defer_owned && scrutinee.is_owned)
+          ~is_local_scrutinee:scrutinee.is_local builder pattern scrutinee.place
           ~scrutinee_origin:scrutinee.origin)
       patterns scrutinees
   in
-  let rec lower_alternatives = function
+  let rec lower_alternatives index = function
     | [] -> raise_bug "a pattern with no alternative"
     | [ patterns ] when covers ->
-        bind_matched patterns ();
+        bind_matched index patterns ();
         Some (Mir.Immediate { value = Boolean true; type_ = Types.bool })
     | [ patterns ] ->
-        lower_pattern_tests builder patterns places ~bind_matched:(bind_matched patterns)
+        lower_pattern_tests builder patterns places ~bind_matched:(bind_matched index patterns)
     | patterns :: later ->
         let* left =
           lower_condition_block builder (fun () ->
-              lower_pattern_tests builder patterns places ~bind_matched:(bind_matched patterns))
+              lower_pattern_tests builder patterns places
+                ~bind_matched:(bind_matched index patterns))
         in
-        let right = Emitter.build_block builder (fun () -> lower_alternatives later) in
+        let right = Emitter.build_block builder (fun () -> lower_alternatives (index + 1) later) in
         Emitter.hold_choice builder Types.bool origin (Connective { connective = Or; left; right })
   in
-  lower_alternatives (expand_patterns patterns)
+  lower_alternatives 0 (expand_patterns patterns)
+
+and collect_owned_bindings (pattern : Core.pattern) : Core.local list =
+  match pattern.kind with
+  | Bind { local; mode = Own; _ } -> [ local ]
+  | Variant { fields; _ } | Record fields ->
+      List.concat_map (fun (_, inner) -> collect_owned_bindings inner) fields
+  | Alternatives (first :: _) -> collect_owned_bindings first
+  | Alternatives [] | Wildcard | Literal _ | Range _ | Equal_to _ | Bind { mode = Read | Mut; _ } ->
+      []
 
 and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Core.arm list) :
     Mir.operand option =
@@ -883,12 +897,41 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
   let unmatched_ends = ref [] in
   let lower_case (arm : Core.arm) : Mir.case =
     let scope = Emitter.make_arm_scope ~scrutinee:scrutinee_lends in
+    let deferred_locals =
+      if Option.is_some arm.guard then
+        List.concat
+          (List.map2
+             (fun pattern (scrutinee : Scrutinee.t) ->
+               if scrutinee.is_owned then collect_owned_bindings pattern else [])
+             arm.patterns scrutinee_places)
+      else []
+    in
+    let defer_owned = deferred_locals <> [] in
+    let alternatives = if defer_owned then expand_patterns arm.patterns else [] in
+    let alternative_local = ref None in
     let tests, guard =
       Emitter.run_in_condition builder scope (fun () ->
+          let record_alternative =
+            if defer_owned && List.length alternatives > 1 then begin
+              let local =
+                Emitter.allocate_temporary builder (Types.make_builtin UInt64) arm.origin
+              in
+              alternative_local := Some local;
+              Some
+                (fun index ->
+                  Emitter.assign builder (Emitter.make_local_place local)
+                    (Operand
+                       (Immediate
+                          { value = Integer (Z.of_int index); type_ = Types.make_builtin UInt64 }))
+                    arm.origin)
+            end
+            else None
+          in
           let tests =
             Emitter.build_block builder (fun () ->
                 emit_statements builder !unmatched_ends;
-                match_patterns builder arm.patterns scrutinee_places arm.origin)
+                match_patterns ~defer_owned ?record_alternative builder arm.patterns
+                  scrutinee_places arm.origin)
           in
           let guard =
             Option.map
@@ -912,8 +955,70 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
           (tests, guard))
     in
     unmatched_ends := Emitter.list_unmatched_ends scope ~scrutinee:scrutinee_lends arm.origin;
+    let bind_owned_alternative patterns =
+      List.iter2
+        (fun pattern (scrutinee : Scrutinee.t) ->
+          if scrutinee.is_owned then
+            bind ~only_owned:true ~is_local_scrutinee:scrutinee.is_local builder pattern
+              scrutinee.place ~scrutinee_origin:scrutinee.origin)
+        patterns scrutinee_places
+    in
+    let materialize_owned_bindings () =
+      if defer_owned then begin
+        let guard_views = List.filter_map (Emitter.find_source builder) deferred_locals in
+        List.iter (Emitter.remove_source builder) deferred_locals;
+        List.iter (Emitter.remove_binding scope) guard_views;
+        if guard_views <> [] then Emitter.emit builder (Basic (Dead guard_views)) arm.origin;
+        Emitter.run_in_condition builder scope (fun () ->
+            match (!alternative_local, alternatives) with
+            | None, [ patterns ] -> bind_owned_alternative patterns
+            | Some alternative, _ :: _ ->
+                let rec emit_alternative index = function
+                  | [] -> raise_bug "a pattern with no alternative"
+                  | [ patterns ] -> bind_owned_alternative patterns
+                  | patterns :: later ->
+                      let is_this =
+                        Emitter.hold builder Types.bool arm.origin
+                          (Compare
+                             {
+                               comparison = Equal;
+                               left =
+                                 Mir.Use
+                                   {
+                                     place = Emitter.make_local_place alternative;
+                                     type_ = Types.make_builtin UInt64;
+                                     origin = arm.origin;
+                                   };
+                               right =
+                                 Mir.Immediate
+                                   {
+                                     value = Integer (Z.of_int index);
+                                     type_ = Types.make_builtin UInt64;
+                                   };
+                             })
+                      in
+                      let then_ =
+                        Emitter.build_block builder (fun () ->
+                            bind_owned_alternative patterns;
+                            Some Emitter.unit_value)
+                      in
+                      let else_ =
+                        Emitter.build_block builder (fun () ->
+                            emit_alternative (index + 1) later;
+                            Some Emitter.unit_value)
+                      in
+                      ignore
+                        (Emitter.hold_choice builder Types.unit arm.origin
+                           (Conditional
+                              { condition = { statements = []; value = is_this }; then_; else_ }))
+                in
+                emit_alternative 0 alternatives
+            | _ -> raise_bug "deferred owned bindings without alternatives")
+      end
+    in
     let value =
       Emitter.build_block builder (fun () ->
+          materialize_owned_bindings ();
           Emitter.run_in_guarded_block builder scope arm.origin (fun () ->
               match (lower_branch ?final_return builder arm.body ~enclosing:arm.origin, result) with
               | Some value, Some local ->
@@ -1079,17 +1184,28 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
       | _ -> ())
   | Alternatives _ -> raise_bug "alternatives are expanded before they are tested"
 
-and bind ?(owned = false) ?(is_local_scrutinee = false) builder (pattern : Core.pattern)
-    (scrutinee : Mir.place) ~scrutinee_origin =
-  let bind = bind ~owned ~is_local_scrutinee ~scrutinee_origin in
+and bind ?(owned = false) ?(defer_owned = false) ?(only_owned = false) ?(is_local_scrutinee = false)
+    builder (pattern : Core.pattern) (scrutinee : Mir.place) ~scrutinee_origin =
+  let bind = bind ~owned ~defer_owned ~only_owned ~is_local_scrutinee ~scrutinee_origin in
   match pattern.kind with
-  | Wildcard when Mir.is_in_sequence scrutinee ->
+  | Wildcard when (not only_owned) && Mir.is_in_sequence scrutinee ->
       ignore
         (Emitter.hold_operand builder
            (Borrow
               { place = scrutinee; type_ = pattern.type_; mode = Read; origin = scrutinee_origin })
            pattern.type_ pattern.origin)
   | Wildcard | Literal _ | Range _ | Equal_to _ -> ()
+  | Bind { mode = Read | Mut; _ } when only_owned -> ()
+  | Bind { local; mode = Own; _ } when defer_owned && not owned ->
+      let bound = Emitter.bind_guard_view builder local pattern.type_ pattern.origin in
+      if is_local_scrutinee then Emitter.note_bound_from_a_local builder bound;
+      if Emitter.reaches builder then Emitter.note_bound_to_place builder bound;
+      Emitter.emit builder (Basic (Live [ bound ])) pattern.origin;
+      Emitter.assign builder (Emitter.make_local_place bound)
+        (Operand
+           (Borrow
+              { place = scrutinee; type_ = pattern.type_; mode = Read; origin = scrutinee_origin }))
+        pattern.origin
   | Bind { local; mode; is_var; may_alias } ->
       let bound =
         Emitter.bind_source ~is_var builder local

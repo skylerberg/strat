@@ -634,7 +634,19 @@ let () =
         (bump ^ Fixtures.Ownership.guard_mutating_the_scrutinee)
         "ownership.mutated_while_viewed");
   Harness.test "a guard can mutate another place, and an arm's body can mutate the scrutinee"
-    (fun () -> expect_fine (bump ^ Fixtures.Ownership.guard_mutating_another_place))
+    (fun () -> expect_fine (bump ^ Fixtures.Ownership.guard_mutating_another_place));
+  Harness.test "a guard cannot move a pattern binding of `match own`" (fun () ->
+      expect_one_diagnostic
+        "fn consume(items: own List[Int64]) -> Bool {\n\
+        \  items.length() > 0\n\
+         }\n\n\
+         fn check(opt: own Option[List[Int64]]) -> Option[List[Int64]] {\n\
+        \  match own opt {\n\
+        \    Some(items) if consume(own items) => None\n\
+        \    other => other\n\
+        \  }\n\
+         }\n"
+        "ownership.not_owned")
 
 let () =
   let names = "let names: List[Int64] = [1, 2]\n\n" in

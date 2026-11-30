@@ -177,6 +177,22 @@ let bind_source ?(is_var = false) builder (local : Core.local) mode type_ origin
       | None -> register_binding builder bound);
       bound
 
+let bind_guard_view builder (local : Core.local) type_ origin =
+  match Local_table.find_opt builder.sources local with
+  | Some bound -> bound
+  | None ->
+      let synthetic = Core.Synthetic (-(builder.local_count + 1)) in
+      let bound =
+        allocate_local builder
+          (Source { local = synthetic; mode = Read; is_var = false; is_binding = true })
+          type_ origin
+      in
+      Local_table.replace builder.sources local bound;
+      (match builder.deferred with
+      | Some deferred -> builder.deferred <- Some (bound :: deferred)
+      | None -> register_binding builder bound);
+      bound
+
 let start_loan builder borrowed mode duration origin =
   let loan = builder.loan_count in
   if not builder.is_specification then begin
@@ -311,6 +327,9 @@ let make_arm_scope ~scrutinee =
     loans = scrutinee.loans;
     temporaries = scrutinee.temporaries;
   }
+
+let remove_binding scope local =
+  scope.bound <- List.filter (fun bound -> bound <> local) scope.bound
 
 let run_in_guarded_block builder scope origin build =
   let lent_parts, others = partition_lent_parts builder scope.temporaries in
@@ -477,6 +496,7 @@ let lookup_local_info builder local = Hashtbl.find builder.infos local
 let collect_locals builder = Array.init builder.local_count (Hashtbl.find builder.infos)
 let find_source builder local = Local_table.find_opt builder.sources local
 let add_source builder core local = Local_table.replace builder.sources core local
+let remove_source builder core = Local_table.remove builder.sources core
 let free_locals builder = List.rev builder.free
 let statements builder = List.rev builder.statements
 let emitted builder = builder.statements
