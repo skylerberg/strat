@@ -42,7 +42,7 @@ let list_target_declarations (names : Names.lookups) packages :
         (list_top_level names (names.list_declarations module_))
   | Definition path -> (
       let declared = Option.to_list (Option.map names.read_declaration (names.find_key path)) in
-      match Names.find_kind names path with
+      match Names.find_kind names.symbols path with
       | Some Type ->
           declared
           @ list_type_parts names (Path_argument.list_shown_declarations names packages) path

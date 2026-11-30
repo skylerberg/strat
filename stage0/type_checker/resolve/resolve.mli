@@ -5,7 +5,7 @@ module Prelude : sig
 end
 
 module Scope : sig
-  val resolve_used_module : Names.lookups -> from:Path.module_ -> Syntax.path -> Path.module_
+  val resolve_used_module : visible_packages:Path.package list -> Syntax.path -> Path.module_
 end
 
 type specification_function = Walk.specification_function =

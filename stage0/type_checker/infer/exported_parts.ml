@@ -1,5 +1,5 @@
 let is_public (lookups : Lookups.t) (module_ : Path.module_) name =
-  match lookups.names.find module_ name with
+  match lookups.names.symbols.find_entry module_ name with
   | Some entry -> Names.is_public entry.visibility
   | None -> true
 

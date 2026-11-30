@@ -135,11 +135,20 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
             (Store.list_impls store (locate package) ~package:(Path.show_package package) selection)))
   in
   {
-    find =
-      (fun module_ name ->
-        let id = Ids.of_module module_ in
-        note Entry id name;
-        Option.map decode_entry (Store.find_entry store (locate module_.package) ~module_:id ~name));
+    symbols =
+      {
+        find_entry =
+          (fun module_ name ->
+            let id = Ids.of_module module_ in
+            note Entry id name;
+            Option.map decode_entry
+              (Store.find_entry store (locate module_.package) ~module_:id ~name));
+        module_exists =
+          (fun module_ ->
+            let id = Ids.of_module module_ in
+            note Module id "";
+            Store.has_module store (locate module_.package) ~module_:id);
+      };
     list_imports =
       (fun key ->
         look_up Imports key (fun schema id ->
@@ -151,11 +160,6 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
                     (import.name, import.module_))
                   (Store.list_imports store schema ~file)
             | None -> []));
-    module_exists =
-      (fun module_ ->
-        let id = Ids.of_module module_ in
-        note Module id "";
-        Store.has_module store (locate module_.package) ~module_:id);
     split_module =
       (fun parts ->
         note Packages 0 "";

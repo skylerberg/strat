@@ -54,7 +54,8 @@ let check_sealed (lookups : Lookups.t) (declaration : Names.declaration) =
     | _ -> false
   in
   match
-    if is_sealed then Resolve.Namespace.find_impl_heads lookups.names declaration.key.path else None
+    if is_sealed then Resolve.Namespace.find_impl_heads lookups.names.symbols declaration.key.path
+    else None
   with
   | Some (trait, type_) -> (
       match (Types.find_sealed_implementors trait, Well_known.find_builtin_type type_) with
