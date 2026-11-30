@@ -1,0 +1,417 @@
+use mir.mir
+use support.language
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type EvaluatedAssertSource(node: UInt64, tree: mir.Tree)
+
+fn locate_origin(origin: core.Origin) -> UInt64 {
+  match origin {
+    Written(node_id) => node_id
+    Desugared(construct, ..) => construct
+  }
+}
+
+fn list_evaluated_asserts(code: mir.Tree) -> List[EvaluatedAssertSource] {
+  var evaluated: List[EvaluatedAssertSource] = []
+  mir.iter_code(
+    mut evaluated,
+    code: code,
+    visit: fn(collected: mut List[EvaluatedAssertSource], statement) {
+      match statement.kind {
+        Basic(EvaluatedAssert(asserted)) => mut collected.push(
+          EvaluatedAssertSource(node: locate_origin(statement.origin), tree: asserted.copy()),
+        )
+        _ => {}
+      }
+    },
+  )
+  evaluated
+}
+
+public fn build_code(tree: own mir.Tree) -> mir.Code
+  uses Panic, RunForever
+{
+  let graph = expand(tree)
+  let raw_asserts = list_evaluated_asserts(tree)
+  var evaluated_asserts: List[mir.EvaluatedAssert] = []
+  for index in 0..raw_asserts.length() {
+    let entry = raw_asserts[index]
+    mut evaluated_asserts.push(
+      mir.EvaluatedAssert(node: entry.node, graph: expand(entry.tree)),
+    )
+  }
+  mir.Code(tree: own tree, graph: own graph, evaluated_asserts: own evaluated_asserts)
+}
+
+public fn make_body_part(
+  definition: core.Definition,
+  item_interface: Option[interface.Interface] = None,
+) -> mir.BodyPart
+  uses Panic, RunForever
+{
+  match definition.kind {
+    Constant(Some(value)) => mir.BodyPart.Initializer(code: build_code(build_expression_tree(value)))
+    _ => {
+      let is_specification = match item_interface {
+        Some(resolved) => interface.is_specification(resolved)
+        None => false
+      }
+      match build_definition_tree(
+        is_specification: is_specification,
+        origin: definition.origin,
+        kind: definition.kind,
+      ) {
+        Some(tree) => mir.BodyPart.Body(code: build_code(own tree))
+        None => mir.BodyPart.NoCode
+      }
+    }
+  }
+}
+
+public fn build_body_part(
+  interfaces: interface.InterfaceTable,
+  item_path: path.ItemPath,
+  definition: core.Definition,
+) -> mir.BodyPart
+  uses Panic, RunForever
+{
+  let item_interface = interface.find_interface(interfaces, item_path: item_path)
+  make_body_part(definition, item_interface: item_interface)
+}
+
+fn list_defaults(kind: core.DefinitionKind) -> List[mir.FieldDefault[mir.Code]]
+  uses Panic, RunForever
+{
+  var defaults: List[mir.FieldDefault[mir.Code]] = []
+  match kind {
+    Function(parameters, ..) => {
+      for index in 0..parameters.length() {
+        let parameter = parameters[index]
+        match parameter.default_value, mir.find_local_name(parameter.local) {
+          Some(default_expr), Some(name) => mut defaults.push(
+            mir.FieldDefault(
+              variant: None,
+              name: own name,
+              value: build_code(build_expression_tree(default_expr)),
+            ),
+          )
+          Some(_), None => Panic.crash("compiler bug in MIR: a parameter with a default has no name")
+          None, _ => {}
+        }
+      }
+    }
+    Type(defaults: type_defaults, ..) => {
+      for index in 0..type_defaults.length() {
+        let field_default = type_defaults[index]
+        mut defaults.push(
+          mir.FieldDefault(
+            variant: field_default.variant.copy(),
+            name: field_default.field.copy(),
+            value: build_code(build_expression_tree(field_default.value)),
+          ),
+        )
+      }
+    }
+    Test(_) | LawProof(..) | Trait(_) | Constant(_) | Empty => {}
+  }
+  defaults
+}
+
+fn make_parameter(parameter: core.Parameter) -> mir.Parameter {
+  mir.Parameter(
+    local: parameter.local.copy(),
+    mode: parameter.mode,
+    parameter_type: parameter.parameter_type.copy(),
+  )
+}
+
+fn build_conditional_clause(
+  parameters: List[core.Parameter],
+  conditional: core.Conditional[core.Expression],
+) -> mir.Formula
+  uses Panic, RunForever
+{
+  with_holds_when(
+    build_clause_formula(parameters: parameters, written: conditional.clause),
+    holds_when: conditional.holds_when,
+  )
+}
+
+fn find_contract(kind: core.DefinitionKind) -> Option[mir.Contract]
+  uses Panic, RunForever
+{
+  match kind {
+    Function(parameters, contract, ..) => {
+      var mir_parameters: List[mir.Parameter] = []
+      for index in 0..parameters.length() {
+        mut mir_parameters.push(make_parameter(parameters[index]))
+      }
+      var conditional_uses: List[mir.ConditionalUse] = []
+      for index in 0..contract.conditional_uses.length() {
+        let conditional_use = contract.conditional_uses[index]
+        var unless_requirements: List[mir.Requirement] = []
+        for condition_index in 0..conditional_use.unless_conditions.length() {
+          mut unless_requirements.push(
+            mir.Requirement(
+              clause: build_clause_formula(
+                parameters: parameters,
+                written: conditional_use.unless_conditions[condition_index],
+              ),
+              is_executable: false,
+            ),
+          )
+        }
+        mut conditional_uses.push(
+          mir.ConditionalUse(
+            target_capability: conditional_use.target_capability.copy(),
+            unless_requirements: own unless_requirements,
+          ),
+        )
+      }
+      var preconditions: List[mir.Requirement] = []
+      for index in 0..contract.preconditions.length() {
+        let entry = contract.preconditions[index]
+        let formula = with_holds_when(
+          build_clause_formula(
+            parameters: parameters,
+            written: entry.clause.value,
+            is_executable: entry.clause.is_executable,
+          ),
+          holds_when: entry.holds_when,
+        )
+        mut preconditions.push(
+          mir.Requirement(clause: own formula, is_executable: entry.clause.is_executable),
+        )
+      }
+      var postconditions: List[mir.Formula] = []
+      for index in 0..contract.postconditions.length() {
+        mut postconditions.push(
+          build_conditional_clause(parameters: parameters, conditional: contract.postconditions[index]),
+        )
+      }
+      var decreases_clauses: List[mir.Formula] = []
+      for index in 0..contract.decreases_clauses.length() {
+        mut decreases_clauses.push(
+          build_conditional_clause(
+            parameters: parameters,
+            conditional: contract.decreases_clauses[index],
+          ),
+        )
+      }
+      var costs: List[mir.Cost] = []
+      for index in 0..contract.costs.length() {
+        let entry = contract.costs[index]
+        let bound = match entry.clause.bound {
+          OrderOf(amount) => mir.Bound.OrderOf(
+            formula: build_clause_formula(parameters: parameters, written: amount),
+          )
+          AtMost(amount) => mir.Bound.AtMost(
+            formula: build_clause_formula(parameters: parameters, written: amount),
+          )
+          Exactly(amount) => mir.Bound.Exactly(
+            formula: build_clause_formula(parameters: parameters, written: amount),
+          )
+        }
+        mut costs.push(
+          mir.Cost(
+            origin: entry.clause.origin,
+            is_amortized: entry.clause.is_amortized,
+            resource: entry.clause.resource.copy(),
+            bound: own bound,
+            holds_when: entry.holds_when.copy(),
+          ),
+        )
+      }
+      let entry_locals = collect_parameter_locals(parameters)
+      var callbacks: List[mir.CallbackEntry] = []
+      for position in 0..parameters.length() {
+        match parameters[position].callback_contract {
+          Some(callback_contract) => {
+            var cb_preconditions: List[mir.Formula] = []
+            for index in 0..callback_contract.preconditions.length() {
+              mut cb_preconditions.push(
+                build_specification_formula(
+                  entry_locals: entry_locals,
+                  written: callback_contract.preconditions[index],
+                ),
+              )
+            }
+            var ensures_locals = entry_locals.copy()
+            for index in 0..callback_contract.inputs.length() {
+              mut ensures_locals.push(callback_contract.inputs[index].copy())
+            }
+            var cb_postconditions: List[mir.Formula] = []
+            for index in 0..callback_contract.postconditions.length() {
+              mut cb_postconditions.push(
+                build_specification_formula(
+                  entry_locals: ensures_locals,
+                  written: callback_contract.postconditions[index],
+                ),
+              )
+            }
+            mut callbacks.push(
+              mir.CallbackEntry(
+                position: position,
+                callback: mir.Callback(
+                  inputs: callback_contract.inputs.copy(),
+                  preconditions: own cb_preconditions,
+                  postconditions: own cb_postconditions,
+                ),
+              ),
+            )
+          }
+          None => {}
+        }
+      }
+      Some(
+        mir.Contract(
+          parameters: own mir_parameters,
+          conditional_uses: own conditional_uses,
+          preconditions: own preconditions,
+          postconditions: own postconditions,
+          decreases_clauses: own decreases_clauses,
+          costs: own costs,
+          callbacks: own callbacks,
+        ),
+      )
+    }
+    Test(_) => Some(
+      mir.Contract(
+        parameters: [],
+        conditional_uses: [],
+        preconditions: [],
+        postconditions: [],
+        decreases_clauses: [],
+        costs: [],
+        callbacks: [],
+      ),
+    )
+    Type(..) | Trait(_) | Constant(_) | LawProof(..) | Empty => None
+  }
+}
+
+fn list_laws(kind: core.DefinitionKind) -> List[mir.Law]
+  uses Panic, RunForever
+{
+  var result: List[mir.Law] = []
+  match kind {
+    Trait(laws) => {
+      for index in 0..laws.length() {
+        let trait_law = laws[index]
+        let entry_locals = collect_parameter_locals(trait_law.parameters)
+        var law_parameters: List[mir.LawParameter] = []
+        for param_index in 0..trait_law.parameters.length() {
+          let parameter = trait_law.parameters[param_index]
+          mut law_parameters.push(
+            mir.LawParameter(
+              local: parameter.local.copy(),
+              parameter_type: parameter.parameter_type.copy(),
+            ),
+          )
+        }
+        var preconditions: List[mir.Formula] = []
+        for pre_index in 0..trait_law.preconditions.length() {
+          mut preconditions.push(
+            build_specification_formula(
+              entry_locals: entry_locals,
+              written: trait_law.preconditions[pre_index],
+            ),
+          )
+        }
+        let states = build_law_statement_formula(
+          entry_locals: entry_locals,
+          origin: trait_law.origin,
+          written: trait_law.body,
+        )
+        mut result.push(
+          mir.Law(
+            name: trait_law.name.copy(),
+            parameters: own law_parameters,
+            preconditions: own preconditions,
+            states: own states,
+          ),
+        )
+      }
+    }
+    Function(..) | Type(..) | Constant(_) | Test(_) | LawProof(..) | Empty => {}
+  }
+  result
+}
+
+fn find_type_clauses(
+  item_path: path.ItemPath,
+  kind: core.DefinitionKind,
+  type_interface: Option[types.TypeInterface],
+) -> Option[mir.TypeClauses]
+  uses Panic, RunForever
+{
+  match kind, type_interface {
+    Type(invariants, potential, ..), Some(resolved) => {
+      let self_parameter = core.Parameter(
+        local: core.Local.SelfLocal,
+        mode: language.Mode.Read,
+        parameter_type: types.Type.Named(
+          item_path: item_path.copy(),
+          arguments: types.list_generic_arguments(resolved.type_generics),
+        ),
+        default_value: None,
+        callback_contract: None,
+      )
+      var mir_invariants: List[mir.Requirement] = []
+      for index in 0..invariants.length() {
+        let type_invariant = invariants[index]
+        mut mir_invariants.push(
+          mir.Requirement(
+            clause: build_clause_formula(
+              parameters: [self_parameter.copy()],
+              written: type_invariant.value,
+              is_executable: type_invariant.is_executable,
+            ),
+            is_executable: type_invariant.is_executable,
+          ),
+        )
+      }
+      let mir_potential = match potential {
+        Some(potential_expr) => Some(
+          build_specification_formula(entry_locals: [], written: potential_expr),
+        )
+        None => None
+      }
+      Some(mir.TypeClauses(invariants: own mir_invariants, potential: own mir_potential))
+    }
+    _, _ => None
+  }
+}
+
+public fn make_contract_part(
+  item_path: path.ItemPath,
+  definition: core.Definition,
+  type_interface: Option[types.TypeInterface] = None,
+) -> mir.ContractPart
+  uses Panic, RunForever
+{
+  mir.ContractPart(
+    contract: find_contract(definition.kind),
+    defaults: list_defaults(definition.kind),
+    laws: list_laws(definition.kind),
+    type_clauses: find_type_clauses(
+      item_path: item_path,
+      kind: definition.kind,
+      type_interface: type_interface,
+    ),
+  )
+}
+
+public fn build_contract_part(
+  interfaces: interface.InterfaceTable,
+  item_path: path.ItemPath,
+  definition: core.Definition,
+) -> mir.ContractPart
+  uses Panic, RunForever
+{
+  let type_interface = interface.find_type_interface(interfaces, item_path: item_path)
+  make_contract_part(item_path: item_path, definition: definition, type_interface: type_interface)
+}
