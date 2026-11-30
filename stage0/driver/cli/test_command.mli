@@ -19,7 +19,8 @@ val run_tests :
   test list ->
   Backend.Test_report.record list
 
-val run : paths:string list -> match_:string option -> timings:bool -> rerun:bool -> int
+val run :
+  paths:string list -> match_:string option -> timings:bool -> rerun:bool -> skip_proofs:bool -> int
 
 module For_testing : sig
   val show_duration : int -> string

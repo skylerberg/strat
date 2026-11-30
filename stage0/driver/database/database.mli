@@ -141,5 +141,5 @@ module For_testing : sig
   val supply_lowered : t -> Lowered.Item.t -> Lowering.lowered -> unit
   val list_differences : t -> t -> (string * int) list
   val list_items : t -> Lowered.Item.t list
-  val extend_package : loaded:string -> (Path.file * string) list -> t
+  val extend_package : loaded:string -> Project.package list -> t
 end

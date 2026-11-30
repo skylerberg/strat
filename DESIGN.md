@@ -1115,8 +1115,6 @@ can call `main` with fake arguments and fake implementations.
 
 ### Grants
 
-Rules: [Grants](PACKAGES.md#grants).
-
 A signature does not limit a dependency whose caller already holds the
 capability. If a package uses `NetworkClient` and calls `json.parse`, a new
 release of `json` could start using the network, and the package would still
@@ -1679,8 +1677,6 @@ integers and calls `tiebreak` only where two full hashes are equal.
 
 ## Packages
 
-Rules: [PACKAGES.md](PACKAGES.md).
-
 A package is the unit of every boundary that Truss checks: paths, `internal`
 and `opaque`, the homes of methods and `impl`s, grants, and versions.
 
@@ -1689,13 +1685,12 @@ and `opaque`, the homes of methods and `impl`s, grants, and versions.
 | A package is not a unit of building. | Results are cached per definition, so splitting a package makes no build faster. A package is split only where a boundary should be checked. |
 | A project lists no members. | A member list is one more file every agent adding a package must edit, creating merge conflicts (*parallel agents*). |
 | A dependency names a package, never a path to it. | Moving a directory breaks no dependency. |
+| The project's manifest gives the directory of each package outside the project in `[paths]`, relative to the manifest. | A build holds one package of each name, so a package's directory is a fact about the build. Written once, it cannot differ between two packages that depend on it, and moving the package changes one line. |
+| A path package's dependencies are packages of the project or of its `[paths]`. | The build reads only the directories that the project's manifest names, so no package enters the build unnamed. |
 | A project's package replaces the registry's package of the same name. | Lets a project patch a dependency locally before an upstream fix ships, with the patch visible in review. |
 | A registry package is named `owner.name`. | Combats typosquatting and LLM-hallucinated package names by showing the publisher in every import path. |
 
 ### Versions
-
-Rules: [Choosing versions](PACKAGES.md#choosing-versions),
-[Versions](PACKAGES.md#versions).
 
 **A build holds one version of each package,** so every path names one
 unique type. Allowing multiple versions of a package causes Rust's "expected
@@ -1713,8 +1708,6 @@ it.
 | A release may change a function's result within its contract. | Fixes can ship without breaking compatibility; guarantees callers rely on belong in `ensures`. |
 
 ### The registry
-
-Rules: [The registry](PACKAGES.md#the-registry).
 
 | Rule | Reason |
 |---|---|
