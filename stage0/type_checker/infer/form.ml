@@ -23,7 +23,7 @@ let allocate_node_id form =
   form.counters.next_node_id <- id + 1;
   id
 
-let allocate_synthetic_local form : Core.local =
+let allocate_synthetic_local form : Shared_types.local =
   let number = form.counters.next_synthetic_local in
   form.counters.next_synthetic_local <- number + 1;
   Synthetic number
@@ -85,7 +85,7 @@ let find_evidence form type_ trait =
     (normalize form type_)
     (Types.map_trait (normalize form) trait)
 
-let make_callee form (target : Core.operand Core.target) =
+let make_callee form (target : Core.operand Shared_types.target) =
   Callee_uses.make_callee form.signatures form.lookups.interface ~list_bounds:(list_bounds form)
     target
 
@@ -177,7 +177,8 @@ let read_evidence form self_type trait : Types.evidence =
       raise_bug "`%s` does not implement `%s` by an impl or a bound" (Types.show self_type)
         (Types.show_trait trait)
 
-let make_method_target form (method_ : Well_known.method_) ~self_type : Core.operand Core.target =
+let make_method_target form (method_ : Well_known.method_) ~self_type :
+    Core.operand Shared_types.target =
   let { Well_known.owner; name } = Well_known.locate_method method_ in
   let trait = Types.make_trait_reference ~arguments:[] (Well_known.make_path owner) in
   Trait_method
@@ -189,7 +190,7 @@ let make_method_target form (method_ : Well_known.method_) ~self_type : Core.ope
       evidence = read_evidence form self_type trait;
     }
 
-let convert_callee form (callee : Tables.callee) : Core.operand Core.target =
+let convert_callee form (callee : Tables.callee) : Core.operand Shared_types.target =
   match callee with
   | Function { path; instantiation } -> Function { path; instantiation }
   | Trait_method { trait; name; self_type; instantiation } ->
@@ -402,7 +403,7 @@ let list_capability_impls (lookups : Lookups.t) ~list_bounds ~package (type_ : T
             | Some (Interface.Impls.Evidence (Impl { impl; substitution })) ->
                 Option.map
                   (fun interface ->
-                    ({ Core.capability = trait; impl; arguments = substitution }, interface))
+                    ({ Shared_types.capability = trait; impl; arguments = substitution }, interface))
                   (Interface.Definition.find_impl_interface lookups.interface impl)
             | _ -> None
           else None)
@@ -411,7 +412,7 @@ let list_capability_impls (lookups : Lookups.t) ~list_bounds ~package (type_ : T
            (List.sort_uniq compare [ Path.locate_package path; package; Path.standard_package ]))
   | _ -> []
 
-let push_target : Core.operand Core.target =
+let push_target : Core.operand Shared_types.target =
   Function
     { path = Well_known.make_method_path String_push; instantiation = Types.no_instantiation }
 
@@ -578,7 +579,7 @@ let find_measure_condition (clauses : Core.loop_clause Core.conditional list) =
       | Core.Invariant _ | Core.Cost _ -> None)
     clauses
 
-let convert_resource form (written : Syntax.resource) : Core.resource =
+let convert_resource form (written : Syntax.resource) : Shared_types.resource =
   let resolve_capability (path : Syntax.path_type) =
     match Places.find_target form.resolved path.path.last with
     | Some (Definition (Capability, capability)) -> capability
@@ -856,7 +857,7 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
           parameters;
           captures =
             List.filter_map
-              (fun (id, (local : Core.local)) : Core.capture option ->
+              (fun (id, (local : Shared_types.local)) : Core.capture option ->
                 match local with
                 | Self -> Some { local = Self; type_ = read_self_type env }
                 | _ when was_hole form (fun tables -> tables.local_types) id -> None
@@ -1031,7 +1032,7 @@ and build_specification_call form env (value : Syntax.expression) (arguments : S
       | _ -> raise_bug "`identical` does not have two arguments")
   | Final -> Final_result
 
-and build_default_argument form ~construct (callee : Core.operand Core.target) ~position :
+and build_default_argument form ~construct (callee : Core.operand Shared_types.target) ~position :
     Core.argument =
   match Signatures.find_declaration form.signatures form.lookups.interface callee with
   | Some { definition; signature; substitution } ->
@@ -1070,7 +1071,7 @@ and build_arguments form env ~construct ~callee (call : Tables.call) : Core.argu
 and build_call form env ~construct ~lends ?function_value (call : Tables.call) : Core.call =
   let callee =
     match (call.callee, function_value) with
-    | Indirect, Some function_value -> Core.Indirect (Operands.build Read function_value)
+    | Indirect, Some function_value -> Shared_types.Indirect (Operands.build Read function_value)
     | direct, _ -> convert_callee form direct
   in
   let core_call =
@@ -1958,7 +1959,7 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
                             List.filter_map
                               (fun (input : Syntax.function_input) ->
                                 Option.map
-                                  (fun (input_name : Syntax.name) : Core.local ->
+                                  (fun (input_name : Syntax.name) : Shared_types.local ->
                                     Declared { origin = input_name.id; name = input_name.text })
                                   input.name)
                               inputs;

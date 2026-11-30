@@ -54,7 +54,7 @@ and visit_operand visit : Tree.operand -> unit = function
       visit_place visit origin place
   | Immediate _ -> ()
 
-let visit_target visit : Tree.operand Core.target -> unit = function
+let visit_target visit : Tree.operand Shared_types.target -> unit = function
   | Indirect function_value -> visit_operand visit function_value
   | Function _ | Trait_method _ | Capability_method _ | Intrinsic _ -> ()
 
@@ -215,7 +215,7 @@ let list_mut_provided_places (provided : Tree.provided list) =
       | Mut, (Use _ | Take _ | Immediate _) | (Read | Own), _ -> None)
     provided
 
-type changed = { origin : Core.origin; place : Tree.place; is_elements : bool }
+type changed = { origin : Source.origin; place : Tree.place; is_elements : bool }
 
 let classify_changed_part (changed : changed) =
   let fields = list_leading_fields changed.place.projections in

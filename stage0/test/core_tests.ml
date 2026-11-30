@@ -15,7 +15,7 @@ let list_calls form =
     (fun (node : Core.expression) -> match node.kind with Call call -> Some call | _ -> None)
     (list_expressions form)
 
-let name (local : Core.local) =
+let name (local : Shared_types.local) =
   match local with
   | Self -> "self"
   | Declared { name; _ } | Trait_parameter { name; _ } -> name

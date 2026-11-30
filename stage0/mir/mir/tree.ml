@@ -1,14 +1,19 @@
 type local = int
 
 type local_kind =
-  | Source of { local : Core.local; mode : Language.Mode.t; is_var : bool; is_binding : bool }
+  | Source of {
+      local : Shared_types.local;
+      mode : Language.Mode.t;
+      is_var : bool;
+      is_binding : bool;
+    }
   | Temporary
   | Lent of Language.Mode.t
 
 type local_info = {
   kind : local_kind;
   type_ : Types.ty;
-  origin : Core.origin;
+  origin : Source.origin;
   has_several_bindings : bool;
 }
 
@@ -24,30 +29,42 @@ and root =
 and projection =
   | Field of string
   | Variant_field of { variant : string; field : string }
-  | Element of { node : Core.id; index : operand; sequence : Types.ty; origin : Core.origin }
+  | Element of {
+      node : Shared_types.id;
+      index : operand;
+      sequence : Types.ty;
+      origin : Source.origin;
+    }
   | Range of {
-      node : Core.id;
+      node : Shared_types.id;
       start : operand;
       stop : operand option;
       sequence : Types.ty;
-      origin : Core.origin;
+      origin : Source.origin;
     }
 
 and operand =
-  | Use of { place : place; type_ : Types.ty; origin : Core.origin }
-  | Borrow of { place : place; type_ : Types.ty; mode : Language.Mode.t; origin : Core.origin }
-  | Take of { place : place; type_ : Types.ty; origin : Core.origin }
+  | Use of { place : place; type_ : Types.ty; origin : Source.origin }
+  | Borrow of { place : place; type_ : Types.ty; mode : Language.Mode.t; origin : Source.origin }
+  | Take of { place : place; type_ : Types.ty; origin : Source.origin }
   | Immediate of { value : constant; type_ : Types.ty }
 
-type callee = { target : operand Core.target; uses : Types.capability_set }
+type callee = { target : operand Shared_types.target; uses : Types.capability_set }
 
 type function_argument =
-  | Function_reference of { path : Path.t; origin : Core.origin }
-  | Lambda_expression of { body : int; origin : Core.origin; type_ : Types.ty }
+  | Function_reference of { path : Path.t; origin : Source.origin }
+  | Lambda_expression of { body : int; origin : Source.origin; type_ : Types.ty }
 
 type argument = { mode : Language.Mode.t; value : operand; function_ : function_argument option }
-type call = { callee : callee; arguments : argument list; node : Core.id; origin : Core.origin }
-type capture = { local : Core.local; type_ : Types.ty; place : place }
+
+type call = {
+  callee : callee;
+  arguments : argument list;
+  node : Shared_types.id;
+  origin : Source.origin;
+}
+
+type capture = { local : Shared_types.local; type_ : Types.ty; place : place }
 
 type yielded =
   | Part of operand
@@ -57,8 +74,8 @@ type provided = {
   mode : Language.Mode.t;
   value : operand;
   type_ : Types.ty;
-  provides : Core.provided list;
-  origin : Core.origin;
+  provides : Shared_types.provided list;
+  origin : Source.origin;
 }
 
 type loan_duration =
@@ -66,13 +83,15 @@ type loan_duration =
   | Provide_body
   | Rest_of_statement
   | Operand_evaluation
-  | Alias_scope of Core.local
+  | Alias_scope of Shared_types.local
 
-type task = Branch of { fork : Core.id; index : int } | Iteration of { loop : Core.id }
+type task =
+  | Branch of { fork : Shared_types.id; index : int }
+  | Iteration of { loop : Shared_types.id }
 
 type iteration =
   | Range of { start : operand; stop : operand; inclusive : bool }
-  | Pull of { cursor : place; next : callee; next_origin : Core.origin }
+  | Pull of { cursor : place; next : callee; next_origin : Source.origin }
 
 type rvalue =
   | Operand of operand
@@ -87,7 +106,7 @@ type rvalue =
   | Array of operand list
   | Is_variant of { place : place; variant : string }
   | Convert of {
-      conversion : Core.conversion;
+      conversion : Shared_types.conversion;
       value : operand;
       converts_function_expression : bool;
     }
@@ -109,11 +128,11 @@ and specification =
   | Final_result
   | Identical of operand * operand
   | Applied of {
-      function_ : Core.specification_function;
+      function_ : Shared_types.specification_function;
       arguments : operand list;
       unconverted : Types.ty list;
     }
-  | Method_cost of { metric : Language.Metric.t; method_ : operand Core.target }
+  | Method_cost of { metric : Language.Metric.t; method_ : operand Shared_types.target }
   | Map of (operand * operand) list
   | Quantified of {
       quantifier : Language.Quantifier.t;
@@ -136,7 +155,7 @@ and formula = {
   locals : local_info array;
   value : block;
   type_ : Types.ty;
-  origin : Core.origin;
+  origin : Source.origin;
   lambdas : body array;
   holds_when : Types.condition;
 }
@@ -144,9 +163,9 @@ and formula = {
 and bound = Order_of of formula | At_most of formula | Exactly of formula
 
 and cost = {
-  origin : Core.origin;
+  origin : Source.origin;
   amortized : bool;
-  resource : Core.resource;
+  resource : Shared_types.resource;
   bound : bound;
   holds_when : Types.condition;
 }
@@ -155,10 +174,10 @@ and loop_clause = Invariant of formula | Decreases of formula list | Cost of cos
 and quantified = { quantifier : Language.Quantifier.t; decides : local }
 
 and loop = {
-  node : Core.id;
+  node : Shared_types.id;
   clauses : loop_clause list;
   schedule : Language.Loop_mode.t;
-  origin : Core.origin;
+  origin : Source.origin;
   quantified : quantified option;
 }
 
@@ -176,7 +195,7 @@ and compared = {
 }
 
 and early_exit = { resumed : block; returned : local option }
-and statement = { kind : statement_kind; origin : Core.origin }
+and statement = { kind : statement_kind; origin : Source.origin }
 
 and basic =
   | Assign of { target : place; value : rvalue }
@@ -216,7 +235,7 @@ and statement_kind =
       bindings : block;
       body : block;
     }
-  | Fork of { fork : Core.id; concurrent : bool; branches : block list }
+  | Fork of { fork : Shared_types.id; concurrent : bool; branches : block list }
   | Provide of { target : place; provided : provided list; can_use_tasks : bool; body : block }
   | Resume of { winner : local; exits : early_exit list }
   | Yield of { mode : Language.Mode.t; part : yielded }
@@ -246,8 +265,14 @@ and t = { body : body; lambdas : body array }
 type 'code default = { variant : string option; name : string; value : 'code }
 type requirement = { clause : formula; is_executable : bool }
 type conditional_use = { capability : Types.capability; unless : requirement list }
-type callback = { inputs : Core.local list; requires : formula list; ensures : formula list }
-type parameter = { local : Core.local; mode : Language.Mode.t; type_ : Types.ty }
+
+type callback = {
+  inputs : Shared_types.local list;
+  requires : formula list;
+  ensures : formula list;
+}
+
+type parameter = { local : Shared_types.local; mode : Language.Mode.t; type_ : Types.ty }
 
 type contract = {
   parameters : parameter list;
@@ -263,7 +288,7 @@ type type_clauses = { invariants : requirement list; potential : formula option 
 
 type law = {
   name : string;
-  parameters : (Core.local * Types.ty) list;
+  parameters : (Shared_types.local * Types.ty) list;
   requires : formula list;
   states : formula;
 }

@@ -11,8 +11,8 @@ val read_sequence_element :
   Types.ty ->
   Logic.term ->
   Logic.term ->
-  node:Core.id ->
-  origin:Core.origin ->
+  node:Shared_types.id ->
+  origin:Source.origin ->
   Logic.term
 
 val write_sequence_element :
@@ -30,7 +30,7 @@ val write_sequence_range :
 
 val apply_range :
   State.frame ->
-  node:Core.id ->
+  node:Shared_types.id ->
   Invocation.site ->
   base_type:Types.ty ->
   collection:Logic.term ->

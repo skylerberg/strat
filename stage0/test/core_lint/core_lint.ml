@@ -1,8 +1,8 @@
 module Local_table = Hashtbl.Make (Structural_key.Make (struct
-  type t = Core.local
+  type t = Shared_types.local
 end))
 
-let show_target : Core.operand Core.target -> string = function
+let show_target : Core.operand Shared_types.target -> string = function
   | Function { path; _ } -> Path.show path
   | Trait_method { trait; name; _ } -> Path.show trait.trait ^ "." ^ name
   | Capability_method { capability; name } -> Path.show capability ^ "." ^ name
@@ -80,7 +80,7 @@ let make_capability_substitution context (signature : Types.signature) arguments
       (String.concat ", " parameters);
   Types.make_capability_substitution signature.capability_parameters arguments
 
-let instantiate context (target : Core.operand Core.target) =
+let instantiate context (target : Core.operand Shared_types.target) =
   let subject = "a call of `" ^ show_target target ^ "`" in
   let of_signature ?(has_receiver = true) substitution (signature : Types.signature) =
     let signature = Types.substitute_signature substitution signature in
@@ -458,7 +458,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
       (fun (_, argument) -> check_capabilities (subject ^ "'s capability argument") argument)
       instantiation.capability_arguments
   in
-  let check_target (target : Core.operand Core.target) =
+  let check_target (target : Core.operand Shared_types.target) =
     match target with
     | Function { instantiation; _ } -> check_instantiation "a call" instantiation
     | Trait_method { trait = reference; self_type; instantiation; evidence; _ } -> (
@@ -475,7 +475,8 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
         List.iter (check_argument "an intrinsic's type argument") type_arguments
     | Capability_method _ | Indirect _ -> ()
   in
-  let find_parameters (target : Core.operand Core.target) : (Language.Mode.t * bool) list option =
+  let find_parameters (target : Core.operand Shared_types.target) :
+      (Language.Mode.t * bool) list option =
     let of_signature ~has_receiver (signature : Types.signature) =
       let receiver =
         match signature.receiver with
@@ -621,7 +622,8 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
              | _ -> ());
        })
     form.definition;
-  let rec list_bindings (pattern : Core.pattern) : (Core.local * Types.ty * Language.Mode.t) list =
+  let rec list_bindings (pattern : Core.pattern) :
+      (Shared_types.local * Types.ty * Language.Mode.t) list =
     match pattern.kind with
     | Bind { local; mode; _ } -> [ (local, pattern.type_, mode) ]
     | Variant { fields; _ } | Record fields ->

@@ -689,7 +689,8 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
       Some (value, function_)
   | _ -> raise_bug "a function expression that is no function and no lambda"
 
-and lower_target builder (target : Core.operand Core.target) : Mir.operand Core.target option =
+and lower_target builder (target : Core.operand Shared_types.target) :
+    Mir.operand Shared_types.target option =
   Core_walk.traverse_indirect (lower_operand builder Read) target
 
 and lower_callee builder (callee : Core.callee) : Mir.callee option =

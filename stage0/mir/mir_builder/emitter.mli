@@ -1,11 +1,15 @@
 type t
 
 val create :
-  ?is_specification:bool -> entry_locals:Core.local list -> ?takes_free_locals:bool -> unit -> t
+  ?is_specification:bool ->
+  entry_locals:Shared_types.local list ->
+  ?takes_free_locals:bool ->
+  unit ->
+  t
 
 val make_lambda_builder : t -> t
 val is_specification : t -> bool
-val entry_locals : t -> Core.local list
+val entry_locals : t -> Shared_types.local list
 val allocate_local : t -> Mir.local_kind -> Types.ty -> Core.origin -> Mir.local
 val lookup_local_info : t -> Mir.local -> Mir.local_info
 val allocate_temporary : t -> Types.ty -> Core.origin -> Mir.local
@@ -13,17 +17,22 @@ val add_temporary : t -> Mir.local -> unit
 val add_lent_part : t -> Mir.local -> unit
 val note_may_alias : t -> Mir.local -> unit
 val make_local_place : Mir.local -> Mir.place
-val find_source : t -> Core.local -> Mir.local option
-val add_source : t -> Core.local -> Mir.local -> unit
-val obtain_free_source : t -> Core.local -> type_:Types.ty -> origin:Core.origin -> Mir.local
+val find_source : t -> Shared_types.local -> Mir.local option
+val add_source : t -> Shared_types.local -> Mir.local -> unit
+
+val obtain_free_source :
+  t -> Shared_types.local -> type_:Types.ty -> origin:Core.origin -> Mir.local
 
 val bind_source :
-  ?is_var:bool -> t -> Core.local -> Language.Mode.t -> Types.ty -> Core.origin -> Mir.local
+  ?is_var:bool -> t -> Shared_types.local -> Language.Mode.t -> Types.ty -> Core.origin -> Mir.local
 
 val register_binding : t -> Mir.local -> unit
 val note_bound_to_place : t -> Mir.local -> unit
-val allocate_place_temporary : t -> node:Core.id -> Types.ty -> Core.origin -> Mir.local
-val extend_operand : t -> node:Core.id -> Mir.operand -> Types.ty -> Core.origin -> Mir.operand
+val allocate_place_temporary : t -> node:Shared_types.id -> Types.ty -> Core.origin -> Mir.local
+
+val extend_operand :
+  t -> node:Shared_types.id -> Mir.operand -> Types.ty -> Core.origin -> Mir.operand
+
 val free_locals : t -> Mir.local list
 val emit : t -> Mir.statement_kind -> Core.origin -> unit
 val assign : t -> Mir.place -> Mir.rvalue -> Core.origin -> unit
@@ -59,17 +68,17 @@ val end_scope : t -> scope -> Core.origin -> unit
 val list_scope_ends : scope -> Core.origin -> Mir.statement list
 val list_unmatched_ends : scope -> scrutinee:scope -> Core.origin -> Mir.statement list
 val run_in_old : t -> (unit -> 'a) -> 'a
-val reads_entry : t -> Core.local -> bool
+val reads_entry : t -> Shared_types.local -> bool
 val run_binding_to_statement : t -> (unit -> 'a) -> 'a
-val run_extending_to_binding_scope : t -> Core.id list -> (unit -> 'a) -> 'a
-val run_extending_to_current_scope : t -> Core.id list -> (unit -> 'a) -> 'a
+val run_extending_to_binding_scope : t -> Shared_types.id list -> (unit -> 'a) -> 'a
+val run_extending_to_current_scope : t -> Shared_types.id list -> (unit -> 'a) -> 'a
 val run_deferring : t -> (unit -> 'a) -> 'a * Mir.local list
 val with_compound_target : t -> Mir.place -> (unit -> 'a) -> 'a
 val compound_target : t -> Mir.place option
 val run_in_loop : t -> (unit -> unit) -> unit
 val run_in_task : t -> Mir.task -> (unit -> 'a) -> 'a
-val start_group : t -> Core.id -> Core.origin -> unit
-val resume_group : t -> Core.id -> Core.origin -> unit
+val start_group : t -> Shared_types.id -> Core.origin -> unit
+val resume_group : t -> Shared_types.id -> Core.origin -> unit
 val return_ : t -> Mir.operand option -> Core.origin -> unit
 val break_ : t -> Core.origin -> unit
 val continue_ : t -> Core.origin -> unit

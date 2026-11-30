@@ -3,7 +3,7 @@ type verdict = Moves | Reads | Refused of Catalog.Ownership.t
 val decide_move :
   Context.context ->
   Place.t ->
-  origin:Core.origin ->
+  origin:Source.origin ->
   type_:Types.ty ->
   is_returned:bool ->
   is_captured:bool ->

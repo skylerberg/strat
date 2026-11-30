@@ -1,6 +1,6 @@
 val bind_own :
   State.frame ->
-  (Core.local * string * Mir.callback * State.callback_context option) list ->
+  (Shared_types.local * string * Mir.callback * State.callback_context option) list ->
   State.frame
 
 val apply_function : Types.function_type -> Logic.term -> Logic.term list -> Logic.term
@@ -53,7 +53,7 @@ val check_read : State.frame -> Logic.term -> unit
 
 val check_passed :
   State.frame ->
-  at:Core.origin ->
+  at:Source.origin ->
   havoc_modified:(State.frame -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option) ->
   Callee.t ->
   State.passed ->

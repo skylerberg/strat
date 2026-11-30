@@ -1,15 +1,8 @@
-type id = int
 type desugaring = Source.desugaring = Rewrite | For_loop | Quantifier | Try
 
 type origin = Source.origin =
   | Written of Source.node_id
   | Desugared of { construct : Source.node_id; desugaring : desugaring }
-
-type local =
-  | Declared of { origin : Source.node_id; name : string }
-  | Trait_parameter of { index : int; name : string }
-  | Self
-  | Synthetic of int
 
 type pattern_constant =
   | Boolean_constant of bool
@@ -19,20 +12,7 @@ type pattern_constant =
 
 type range_bound = Integer_bound of Z.t | Constant_bound of Path.t
 
-type 'indirect target =
-  | Function of { path : Path.t; instantiation : Types.instantiation }
-  | Trait_method of {
-      trait : Types.trait_reference;
-      name : string;
-      self_type : Types.ty;
-      instantiation : Types.instantiation;
-      evidence : Types.evidence;
-    }
-  | Capability_method of { capability : Path.t; name : string }
-  | Intrinsic of { operation : Intrinsic.operation; type_arguments : Types.argument list }
-  | Indirect of 'indirect
-
-type callee = { target : operand target; uses : Types.capability_set }
+type callee = { target : operand Shared_types.target; uses : Types.capability_set }
 
 and call = {
   callee : callee;
@@ -47,7 +27,7 @@ and argument = { mode : Language.Mode.t; value : operand }
 and operand = Place of place | Value of expression
 
 and place =
-  | Local of { local : local; type_ : Types.ty; origin : origin }
+  | Local of { local : Shared_types.local; type_ : Types.ty; origin : origin }
   | Constant of {
       path : Path.t;
       substitution : Types.substitution;
@@ -55,9 +35,15 @@ and place =
       origin : origin;
     }
   | Field of { base : place; field : string; type_ : Types.ty; origin : origin }
-  | Element of { id : id; base : place; index : expression; type_ : Types.ty; origin : origin }
+  | Element of {
+      id : Shared_types.id;
+      base : place;
+      index : expression;
+      type_ : Types.ty;
+      origin : origin;
+    }
   | Range of {
-      id : id;
+      id : Shared_types.id;
       base : place;
       start : expression;
       stop : expression option;
@@ -67,7 +53,7 @@ and place =
   | Lent of expression
   | Temporary of expression
 
-and expression = { id : id; origin : origin; type_ : Types.ty; kind : kind }
+and expression = { id : Shared_types.id; origin : origin; type_ : Types.ty; kind : kind }
 
 and kind =
   | Integer of Z.t
@@ -94,7 +80,7 @@ and kind =
   | Not of expression
   | Connective of { connective : Language.Connective.t; left : expression; right : expression }
   | Matches of { value : operand; pattern : pattern }
-  | Convert of { conversion : conversion; value : expression }
+  | Convert of { conversion : Shared_types.conversion; value : expression }
   | If of { condition : expression; then_ : block; else_ : block option }
   | Match of { scrutinees : operand list; arms : arm list }
   | Block of block
@@ -112,23 +98,17 @@ and kind =
   | Visited
   | Final_result
   | Identical of expression * expression
-  | Specification_function of { function_ : specification_function; arguments : expression list }
-  | Method_cost of { metric : Language.Metric.t; method_ : operand target }
+  | Specification_function of {
+      function_ : Shared_types.specification_function;
+      arguments : expression list;
+    }
+  | Method_cost of { metric : Language.Metric.t; method_ : operand Shared_types.target }
 
-and capture = { local : local; type_ : Types.ty }
-
-and specification_function =
-  | Log
-  | Power
-  | Callback_cost of Language.Metric.t
-  | Callback_ensures
-  | Calls
-
+and capture = { local : Shared_types.local; type_ : Types.ty }
 and construction = Array | Specification_only
-and conversion = Widen | To_integer | From_integer | To_view
 
 and binder =
-  | Over_type of { local : local; type_ : Types.ty }
+  | Over_type of { local : Shared_types.local; type_ : Types.ty }
   | Over_range of { pattern : pattern; start : expression; stop : expression; inclusive : bool }
   | Over_elements of { pattern : pattern; elements : elements }
 
@@ -137,18 +117,22 @@ and implementation = {
   mode : Language.Mode.t;
   value : operand;
   type_ : Types.ty;
-  provides : provided list;
+  provides : Shared_types.provided list;
 }
 
-and provided = { capability : Path.t; impl : Path.t; arguments : Types.substitution }
 and block = { statements : statement list; value : expression option }
-and statement = { id : id; origin : origin; kind : statement_kind }
+and statement = { id : Shared_types.id; origin : origin; kind : statement_kind }
 
 and statement_kind =
   | Let of { pattern : pattern; value : operand; else_ : block option }
   | Evaluate of expression
   | Assign of { target : place; value : expression }
-  | Compound_assign of { target : place; operand : operand; bound : local; value : expression }
+  | Compound_assign of {
+      target : place;
+      operand : operand;
+      bound : Shared_types.local;
+      value : expression;
+    }
   | For of {
       pattern : pattern;
       iteration : iteration;
@@ -171,22 +155,15 @@ and iteration =
 and elements = { count : expression; position : pattern; element : place; lends : Language.Mode.t }
 and loop_clause = Invariant of expression | Decreases of expression list | Cost of cost
 and 'clause conditional = { holds_when : Types.condition; clause : 'clause }
-and cost = { origin : origin; amortized : bool; resource : resource; bound : bound }
-and resource = Metric of Language.Metric.t | Calls of calls_target
-
-and calls_target =
-  | Function_parameter of local
-  | Capability of Path.t
-  | Capability_method of Path.t * string
-
+and cost = { origin : origin; amortized : bool; resource : Shared_types.resource; bound : bound }
 and bound = Order_of of expression | At_most of expression | Exactly of expression
 and condition = { value : expression; executable : bool }
 and arm = { patterns : pattern list; guard : expression option; body : block; origin : origin }
-and pattern = { id : id; origin : origin; type_ : Types.ty; kind : pattern_kind }
+and pattern = { id : Shared_types.id; origin : origin; type_ : Types.ty; kind : pattern_kind }
 
 and pattern_kind =
   | Wildcard
-  | Bind of { local : local; is_var : bool; mode : Language.Mode.t; may_alias : bool }
+  | Bind of { local : Shared_types.local; is_var : bool; mode : Language.Mode.t; may_alias : bool }
   | Variant of { variant : string; fields : (string * pattern) list }
   | Record of (string * pattern) list
   | Literal of pattern_constant
@@ -195,7 +172,7 @@ and pattern_kind =
   | Alternatives of pattern list
 
 type parameter = {
-  local : local;
+  local : Shared_types.local;
   mode : Language.Mode.t;
   type_ : Types.ty;
   default : expression option;
@@ -203,7 +180,7 @@ type parameter = {
 }
 
 and callback_contract = {
-  inputs : local list;
+  inputs : Shared_types.local list;
   requires : expression list;
   ensures : expression list;
 }

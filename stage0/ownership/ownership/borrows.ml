@@ -21,12 +21,12 @@ let outlives_function context (place : Place.t) =
 type here = {
   views : Dataflow.held_views;
   loans : Actions.loan list;
-  is_live_after : Core.local -> bool;
+  is_live_after : Shared_types.local -> bool;
   is_temporary_live_after : Mir.local -> bool;
-  origin : Core.origin;
+  origin : Source.origin;
 }
 
-let find_loan context ~(at : Core.origin) (loan : Actions.loan) ~is_through_view (place : Place.t)
+let find_loan context ~(at : Source.origin) (loan : Actions.loan) ~is_through_view (place : Place.t)
     ~verb : Catalog.Ownership.loan =
   {
     at;

@@ -12,6 +12,6 @@ val translate_primitive_operation :
   Intrinsic.scalar ->
   Types.ty list ->
   Logic.term list ->
-  arguments:Core.origin option list ->
+  arguments:Source.origin option list ->
   fallback:(unit -> Logic.term) ->
   Logic.term

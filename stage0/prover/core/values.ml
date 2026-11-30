@@ -424,7 +424,7 @@ let make_log (frame : State.frame) log_argument =
   Logic.Apply (Logic.Symbol.Integer_log, [ log_argument ])
 
 let apply_specification_function (frame : State.frame) ~location
-    (measure : Core.specification_function) values ~unconverted ~types =
+    (measure : Shared_types.specification_function) values ~unconverted ~types =
   match (measure, values, unconverted, types) with
   | Log, [ log_argument ], [ unconverted ], _ ->
       let log = make_log frame log_argument in

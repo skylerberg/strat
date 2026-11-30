@@ -21,7 +21,7 @@ val reject_unreached_calls_without_decrease : State.frame -> unit
 val check_recursive_call :
   State.frame ->
   Obligation.location ->
-  origin:Core.origin ->
+  origin:Source.origin ->
   path:Path.t ->
   State.clauses ->
   is_self_call:bool ->

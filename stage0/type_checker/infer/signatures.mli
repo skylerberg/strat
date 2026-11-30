@@ -10,4 +10,5 @@ type declaration = {
   substitution : Types.substitution;
 }
 
-val find_declaration : t -> Interface.Lookups.t -> 'indirect Core.target -> declaration option
+val find_declaration :
+  t -> Interface.Lookups.t -> 'indirect Shared_types.target -> declaration option

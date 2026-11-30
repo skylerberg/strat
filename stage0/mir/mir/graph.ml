@@ -9,7 +9,7 @@ type statement_kind =
   | Provide_start of { provided : Tree.provided list; can_use_tasks : bool }
   | Provide_end
 
-type statement = { kind : statement_kind; origin : Core.origin }
+type statement = { kind : statement_kind; origin : Source.origin }
 
 type loop_head = {
   iteration : Tree.iteration;
@@ -25,8 +25,13 @@ type terminator =
   | Goto of block
   | Branch of { condition : Tree.operand; yes : block; no : block }
   | For of loop_head
-  | Fork of { fork : Core.id; concurrent : bool; branches : branch list; join : block option }
-  | Join of { fork : Core.id; next : block }
+  | Fork of {
+      fork : Shared_types.id;
+      concurrent : bool;
+      branches : branch list;
+      join : block option;
+    }
+  | Join of { fork : Shared_types.id; next : block }
   | Iteration_end of { loop : block }
   | Yield of { mode : Language.Mode.t; part : Tree.yielded; resume : block }
   | Return of Tree.operand option
@@ -45,7 +50,7 @@ type terminator =
 type basic_block = {
   statements : statement list;
   terminator : terminator;
-  terminator_origin : Core.origin;
+  terminator_origin : Source.origin;
 }
 
 type body = {

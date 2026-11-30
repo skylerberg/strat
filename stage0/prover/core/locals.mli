@@ -1,4 +1,4 @@
-type local = Core_local of Core.local | Mir_local of Mir.local
+type local = Core_local of Shared_types.local | Mir_local of Mir.local
 
 include Map.S with type key = local
 

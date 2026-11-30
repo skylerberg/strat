@@ -1,4 +1,4 @@
-val find_call_target : Query.t -> Logic.term -> Core.local option
+val find_call_target : Query.t -> Logic.term -> Shared_types.local option
 val is_bounded : Query.t -> Costs.counter -> bool
 
 type promise = {
@@ -22,7 +22,7 @@ val enter_definition : State.frame -> promise list -> body:Mir.body option -> St
 val check_promise_amounts : State.frame -> promise list -> output:Types.ty option -> unit
 
 val check_promise :
-  ?cited:Names.key * Core.origin ->
+  ?cited:Names.key * Source.origin ->
   State.frame ->
   promise ->
   at:State.frame ->

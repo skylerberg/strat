@@ -1,5 +1,5 @@
 module Local_table = Hashtbl.Make (Structural_key.Make (struct
-  type t = Core.local
+  type t = Shared_types.local
 end))
 
 let raise_bug format = Compiler_bug.raise_bug ~stage:"MIR" format
@@ -29,17 +29,17 @@ type t = {
   lambdas : Mir.body list ref;
   mutable loan_count : int;
   mutable deferred : Mir.local list option;
-  mutable extended : (Core.id * scope) list;
+  mutable extended : (Shared_types.id * scope) list;
   mutable binds_to_statement : bool;
   mutable tasks : (Mir.task * int) list;
-  groups : (Core.id, group) Hashtbl.t;
+  groups : (Shared_types.id, group) Hashtbl.t;
   held_places : (Mir.local, Mir.place) Hashtbl.t;
   bound_to_places : (Mir.local, unit) Hashtbl.t;
   lent_parts : (Mir.local, unit) Hashtbl.t;
   aliasing_names : (Mir.local, unit) Hashtbl.t;
   loan_starts : (int, Mir.operand * Language.Mode.t) Hashtbl.t;
   is_specification : bool;
-  entry_locals : Core.local list;
+  entry_locals : Shared_types.local list;
   mutable in_old : bool;
   takes_free_locals : bool;
   mutable free : Mir.local list;
@@ -137,7 +137,7 @@ let build_block builder (build : unit -> Mir.operand option) : Mir.block =
   builder.reaches <- true;
   block
 
-let obtain_free_source builder (local : Core.local) ~type_ ~origin =
+let obtain_free_source builder (local : Shared_types.local) ~type_ ~origin =
   match Local_table.find_opt builder.sources local with
   | Some local -> local
   | None when builder.takes_free_locals ->
@@ -163,7 +163,7 @@ let find_binding_scope builder =
 let register_binding builder local =
   Option.iter (fun scope -> scope.bound <- local :: scope.bound) (find_binding_scope builder)
 
-let bind_source ?(is_var = false) builder (local : Core.local) mode type_ origin =
+let bind_source ?(is_var = false) builder (local : Shared_types.local) mode type_ origin =
   match Local_table.find_opt builder.sources local with
   | Some bound -> bound
   | None ->
@@ -251,7 +251,7 @@ let return_from_scopes builder value origin =
 
 let unit_value = Mir.Immediate { value = Unit; type_ = Types.unit }
 
-let group_key : Mir.task -> Core.id = function
+let group_key : Mir.task -> Shared_types.id = function
   | Branch { fork; _ } -> fork
   | Iteration { loop } -> loop
 

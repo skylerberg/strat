@@ -4,8 +4,8 @@ let compute_operand_type : Core.operand -> Types.ty = function
   | Value value -> value.type_
   | Place place -> Core_walk.compute_place_type place
 
-let instantiate signatures (interface : Interface.Lookups.t) (target : Core.operand Core.target) :
-    Types.capability_set =
+let instantiate signatures (interface : Interface.Lookups.t)
+    (target : Core.operand Shared_types.target) : Types.capability_set =
   match (target, Signatures.find_declaration signatures interface target) with
   | (Function _ | Trait_method _), Some { signature; substitution; _ } ->
       Types.substitute_capabilities substitution signature.uses
@@ -23,7 +23,7 @@ let instantiate signatures (interface : Interface.Lookups.t) (target : Core.oper
       | other -> raise_bug "a call through a value of type `%s`" (Types.show other))
 
 let find_result_type signatures (interface : Interface.Lookups.t)
-    (target : Core.operand Core.target) : Types.ty option =
+    (target : Core.operand Shared_types.target) : Types.ty option =
   match (target, Signatures.find_declaration signatures interface target) with
   | ( (Function _ | Trait_method _ | Capability_method _),
       Some { signature = { output = Returns output | Lends (_, output); _ }; substitution; _ } ) ->
@@ -40,12 +40,12 @@ let find_result_type signatures (interface : Interface.Lookups.t)
       | _ -> None)
 
 let compute signatures (interface : Interface.Lookups.t) ~list_bounds
-    (target : Core.operand Core.target) : Types.capability_set =
+    (target : Core.operand Shared_types.target) : Types.capability_set =
   Interface.Impls.normalize_capabilities interface ~list_bounds
     (instantiate signatures interface target)
 
-let make_callee signatures interface ~list_bounds (target : Core.operand Core.target) : Core.callee
-    =
+let make_callee signatures interface ~list_bounds (target : Core.operand Shared_types.target) :
+    Core.callee =
   { target; uses = compute signatures interface ~list_bounds target }
 
 let compute_lending_arguments signatures interface ~list_bounds ~callee ~arguments ~lends =

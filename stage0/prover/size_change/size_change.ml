@@ -2,7 +2,7 @@ type arc = { source : int; target : int; is_strict : bool }
 type graph = arc list
 
 type site = {
-  origin : Core.origin;
+  origin : Source.origin;
   target : Path.t;
   graphs : graph list;
   passage : Catalog.Prover.passage;
@@ -15,7 +15,7 @@ type raw_arc = { from : source; into : int; is_strict_arc : bool }
 module Locals = Map.Make (Int)
 
 module Site_table = Hashtbl.Make (Structural_key.Make (struct
-  type t = Core.origin * Path.t
+  type t = Source.origin * Path.t
 end))
 
 module Lambda_table = Hashtbl.Make (Structural_key.Make (struct
@@ -607,7 +607,7 @@ let record_dictionary walk ~origin signature arguments (dictionary : Call_edges.
         dictionary.assumed_methods
         (List.map strengthen alternatives)
 
-let find_signature_callee interface instance (callee : _ Core.target)
+let find_signature_callee interface instance (callee : _ Shared_types.target)
     (resolution : Call_edges.resolution) =
   match callee with
   | Trait_method { trait; name; self_type; evidence; _ } -> (
@@ -623,8 +623,8 @@ let rec bind_generics substitution (generics : Types.generic list) arguments =
       bind_generics (Types.bind_argument generic.generic argument substitution) generics arguments
   | _ -> substitution
 
-let make_call_substitution interface instance (signature : Types.signature) (callee : _ Core.target)
-    =
+let make_call_substitution interface instance (signature : Types.signature)
+    (callee : _ Shared_types.target) =
   let substitute_arguments arguments = List.map (Types.substitute_argument instance) arguments in
   let bind_remaining bound_by_owner arguments =
     bind_generics bound_by_owner
@@ -1126,7 +1126,7 @@ let compose (first : graph) (second : graph) =
 
 type call = {
   caller : Path.t;
-  origin : Core.origin;
+  origin : Source.origin;
   callee : Path.t;
   passage : Catalog.Prover.passage;
 }

@@ -110,12 +110,18 @@ develop as well as make it easier to bootstrap the compiler in parts.
   prover, and code generation read no core expression.
 - **The MIR's types are a library of their own.** `mir` holds the tree, the
   control-flow graph, their traversals, and the parts that the database
-  stores, and it depends on no interface lookup. `mir_builder` lowers the
-  core form to the MIR, `call_edges` resolves callees and lists the edges of
-  the call graph and the proof graph, and `size_change` decides termination.
-  A library that only reads the MIR, such as `moves`, depends on `mir`
-  alone, so a change to lowering or to callee resolution rebuilds none of
-  it.
+  stores, and it depends on no interface lookup and not on `core`. The
+  types that the core form and the MIR both hold, such as a local, a call
+  target, and a provided capability, are in `shared_types`. `mir_builder`
+  lowers the core form to the MIR, `call_edges` resolves callees and lists
+  the edges of the call graph and the proof graph, and `size_change` decides
+  termination. A library that only reads the MIR, such as `moves`, depends
+  on `mir` alone, so a change to lowering or to callee resolution rebuilds
+  none of it.
+- **Only the type checker, `mir_builder`, the database, and tests depend on
+  `core`.** A stage after the type checker that depended on `core` could
+  read a core expression, and a fact that it derived from one could
+  disagree with the MIR that every other stage reads.
 - **No stage rebuilds what an earlier stage had,** since a rebuilt fact can
   disagree with the original. The builder lowers each expression once and
   records each fact where it has it, and no stage finds a loop in the

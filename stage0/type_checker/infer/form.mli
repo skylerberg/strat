@@ -20,7 +20,7 @@ val list_capability_impls :
   list_bounds:Interface.Properties.Bounds.t ->
   package:Path.package ->
   Types.ty ->
-  (Core.provided * Types.impl_interface) list
+  (Shared_types.provided * Types.impl_interface) list
 
 module For_testing : sig
   val is_written_expression : Syntax.expression -> Core.kind -> bool

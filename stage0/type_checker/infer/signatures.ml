@@ -25,7 +25,7 @@ type declaration = {
   substitution : Types.substitution;
 }
 
-let find_declaration signatures (interface : Interface.Lookups.t) (target : _ Core.target) :
+let find_declaration signatures (interface : Interface.Lookups.t) (target : _ Shared_types.target) :
     declaration option =
   let raise_bug format = Compiler_bug.raise_bug ~stage:"Infer" format in
   match target with

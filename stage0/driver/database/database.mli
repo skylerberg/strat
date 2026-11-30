@@ -111,7 +111,7 @@ module For_testing : sig
   val make_unchecked_interface_lookups : t -> Interface.Lookups.t
   val make_mir_lookups : t -> Mir.lookups
   val read_core : t -> Path.t -> (Core.t * Types.substitution) option
-  val read_ownership : t -> Names.key -> (Core.id list * Core.id list) list outcome
+  val read_ownership : t -> Names.key -> (Shared_types.id list * Shared_types.id list) list outcome
   val list_unread : t -> string list
   val make_proof_lookups : t -> Prover.Lookups.t
   val find_proof : proofs -> Names.key -> Prover.proof outcome option

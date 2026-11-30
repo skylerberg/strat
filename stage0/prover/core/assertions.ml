@@ -109,7 +109,7 @@ let assert_bit_vector (frame : State.frame) ~named ~origin ~(read : State.frame 
             let symbol = Facts.declare_fresh inside "asserted" (Encoding.sort_of ty) in
             Facts.assume inside (Encoding.make_in_range ty symbol);
             match local with
-            | Core.Self ->
+            | Shared_types.Self ->
                 { inside with self = Some symbol; old_self = Some symbol; self_type = Some ty }
             | _ ->
                 let bound = Facts.bind inside (Core_local local) ty symbol in

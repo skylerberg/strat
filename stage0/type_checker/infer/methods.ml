@@ -92,7 +92,7 @@ and check_named_method_call state env ?expected (value : Syntax.expression)
   | Binding | Module _ -> State.raise_bug "the name `%s` is not resolved" name.text
 
 and check_specification_function state env (value : Syntax.expression)
-    (function_ : Core.specification_function) (arguments : Syntax.argument list) =
+    (function_ : Shared_types.specification_function) (arguments : Syntax.argument list) =
   State.elaborate state value.id (Specification_call (Specification_function function_));
   List.iter
     (fun (argument : Syntax.argument) ->

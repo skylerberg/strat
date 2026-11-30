@@ -92,7 +92,7 @@ type specification_call =
   | Old
   | Identical
   | Final
-  | Specification_function of Core.specification_function
+  | Specification_function of Shared_types.specification_function
   | Method_cost of {
       metric : Language.Metric.t;
       trait : Types.trait_reference;
@@ -111,7 +111,7 @@ type elaboration =
   | Specification_call of specification_call
   | Converted_literal of { elements : literal_elements; call : call }
   | Record_update of { paths : (Syntax.id * string list) list }
-  | Lambda of { captures : (Syntax.id * Core.local) list }
+  | Lambda of { captures : (Syntax.id * Shared_types.local) list }
   | Loop of loop
   | Discarded
 

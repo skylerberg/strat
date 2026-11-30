@@ -214,7 +214,7 @@ let read_ensures (stated : parameter_contract) ~entries ~exits ~result =
 let find_named (frame : State.frame) path instantiation : State.known_function option =
   let callee =
     Callee.resolve frame
-      (Core.Function { path; instantiation })
+      (Shared_types.Function { path; instantiation })
       ~lends:None ~uses:Types.no_capabilities
   in
   match callee.target with

@@ -25,7 +25,8 @@ val list_dictionary_methods : dictionary -> Path.t list
 val list_impls_of_bounds :
   Interface.Lookups.t -> (Types.ty * Types.trait_reference) list -> Path.t list * assumption list
 
-val resolve_callee : Interface.Lookups.t -> Types.substitution -> 'operand Core.target -> resolution
+val resolve_callee :
+  Interface.Lookups.t -> Types.substitution -> 'operand Shared_types.target -> resolution
 
 val list_callee_modified_parts :
   read_signature:(Path.t -> Types.signature option) ->
@@ -55,12 +56,12 @@ val list_code_passed_to_generics :
 
 type dependency_kind = Read | Direct_call | Passed of higher_order_argument
 
-val locate_call : Mir.statement -> Core.origin
+val locate_call : Mir.statement -> Source.origin
 
 type dependency = {
   path : Path.t;
   kind : dependency_kind;
-  origin : Core.origin;
+  origin : Source.origin;
   default : Path.t option;
 }
 
@@ -70,7 +71,7 @@ val list_inherited_contract_dependencies : lookups -> Path.t -> dependency list
 val list_invariant_dependencies : lookups -> Path.t -> dependency list
 val list_potential_dependencies : lookups -> Path.t -> dependency list
 
-type type_use = { type_ : Types.ty; origin : Core.origin option }
+type type_use = { type_ : Types.ty; origin : Source.origin option }
 type instance_use = { used : type_use; dependencies : Path.t list }
 
 val list_instance_uses : lookups -> Path.t -> instance_use list
@@ -86,7 +87,7 @@ type assumed_laws = {
   impl : Path.t;
   trait : Types.trait_reference;
   type_ : Types.ty;
-  origin : Core.origin option;
+  origin : Source.origin option;
   is_assumed_by_the_callee : bool;
 }
 

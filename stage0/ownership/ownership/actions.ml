@@ -8,12 +8,12 @@ type borrowed_argument = {
   place : Place.t;
   modified : Place.t list;
   mode : Language.Mode.t;
-  origin : Core.origin;
+  origin : Source.origin;
   position : int;
 }
 
-type view_argument = { position : int; views : view list; origin : Core.origin }
-type dropped_owner = { owner : Place.root; origin : Core.origin }
+type view_argument = { position : int; views : view list; origin : Source.origin }
+type dropped_owner = { owner : Place.root; origin : Source.origin }
 
 type action =
   | Read of Place.t
@@ -21,9 +21,9 @@ type action =
   | Move_out_of_lent
   | Mutate of { place : Place.t; modified : Place.t list }
   | Assign of Place.t
-  | Bind of Core.local list
+  | Bind of Shared_types.local list
   | Yield_point of { views : view list; parts : Place.t list; forwarded : view list }
-  | Bind_views of { locals : Core.local list; views : view list }
+  | Bind_views of { locals : Shared_types.local list; views : view list }
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list
   | Drop of dropped_owner list
@@ -38,13 +38,13 @@ type action =
     }
 
 type position = { block : Mir.Graph.block; index : int }
-type step = { action : action; origin : Core.origin }
+type step = { action : action; origin : Source.origin }
 type fork_join_block = { schedule : Language.Loop_mode.t; branches : position list list }
 
 type fork_join_loop = {
   schedule : Language.Loop_mode.t;
   body : position list;
-  pattern_locals : Core.local list;
+  pattern_locals : Shared_types.local list;
   temporaries : Mir.local list;
 }
 
@@ -66,13 +66,13 @@ type reach = Place_of of view | Views of view list
 
 let list_reach_views = function Place_of view -> [ view ] | Views views -> views
 
-type lent_part_binding = { binding : Mir.local; part : Mir.local; origin : Core.origin }
+type lent_part_binding = { binding : Mir.local; part : Mir.local; origin : Source.origin }
 
 type builder = {
   context : Context.context;
   moves : Moves.t;
   body : Mir.Graph.body;
-  captured : Core.local list;
+  captured : Shared_types.local list;
   held : (Mir.local, held) Hashtbl.t;
   returned_temporaries : Mir.local list;
   loop_elements : Mir.local list;
@@ -250,7 +250,7 @@ let find_operand_place : Mir.operand -> Mir.place option = function
   | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> Some place
   | Immediate _ -> None
 
-let find_operand_origin : Mir.operand -> Core.origin option = function
+let find_operand_origin : Mir.operand -> Source.origin option = function
   | Use { origin; _ } | Borrow { origin; _ } | Take { origin; _ } -> Some origin
   | Immediate _ -> None
 
@@ -517,8 +517,8 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
              (fun (capture : Mir.capture) -> Borrow_of { root = Local capture.local; steps = [] })
              captures)
 
-let emit_bound_value builder (local : Mir.local) (core : Core.local) (value : Mir.rvalue) origin
-    ~is_var =
+let emit_bound_value builder (local : Mir.local) (core : Shared_types.local) (value : Mir.rvalue)
+    origin ~is_var =
   let type_ = (lookup_local_info builder local).type_ in
   let holds_views = Context.is_view builder.context type_ in
   let views =

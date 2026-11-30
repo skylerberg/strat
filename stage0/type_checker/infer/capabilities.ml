@@ -66,7 +66,8 @@ let check_grant checking (origin : Core.origin) granted package (uses : Types.ca
     (Interface.Grants.list_missing checking.state.lookups.interface ~package:checking.state.package
        ~of_:package uses)
 
-let check_callee_grants checking (origin : Core.origin) (callee : Core.operand Core.target) =
+let check_callee_grants checking (origin : Core.origin) (callee : Core.operand Shared_types.target)
+    =
   let state = checking.state in
   let needs_grant path =
     Interface.Grants.needs_grant ~package:state.package ~of_:(Path.locate_package path)
@@ -399,7 +400,7 @@ and check_provide checking scope implementations body =
              { implementation = implementation.origin; type_ = implementation.type_ });
       let mutates =
         List.exists
-          (fun ((provided : Core.provided), (interface : Types.impl_interface)) ->
+          (fun ((provided : Shared_types.provided), (interface : Types.impl_interface)) ->
             List.exists
               (fun name ->
                 match
@@ -418,7 +419,7 @@ and check_provide checking scope implementations body =
       else if provided_mut && not mutates then
         report checking (Provide_needless_mut { implementation = implementation.origin });
       List.iter
-        (fun ((provided : Core.provided), (interface : Types.impl_interface)) ->
+        (fun ((provided : Shared_types.provided), (interface : Types.impl_interface)) ->
           check_grant checking implementation.origin
             (Provided_implementation
                { capability = provided.capability; for_type = interface.for_type })
@@ -431,7 +432,8 @@ and check_provide checking scope implementations body =
         Types.union_capabilities !provided
           (Types.make_capability_set
              (List.map
-                (fun ((provided : Core.provided), _) -> Types.make_capability provided.capability)
+                (fun ((provided : Shared_types.provided), _) ->
+                  Types.make_capability provided.capability)
                 impls)))
     implementations;
   checking.provides <- (compute_available scope, implementations, body) :: checking.provides;
@@ -572,7 +574,7 @@ let check_monitor_lock checking ~(read_solved : int -> Types.capability_set) ava
   let state = checking.state in
   let provides_tasks (implementation : Core.implementation) =
     List.exists
-      (fun ((provided : Core.provided), (_ : Types.impl_interface)) ->
+      (fun ((provided : Shared_types.provided), (_ : Types.impl_interface)) ->
         Path.equal provided.capability (Well_known.make_path Tasks))
       (Form.list_capability_impls state.lookups ~list_bounds:(State.lookup_bounds state)
          ~package:state.package implementation.type_)
@@ -597,7 +599,7 @@ let check_monitor_callbacks checking implementations =
     (fun (implementation : Core.implementation) ->
       if implementation.mode = Mut then
         List.iter
-          (fun ((provided : Core.provided), (_ : Types.impl_interface)) ->
+          (fun ((provided : Shared_types.provided), (_ : Types.impl_interface)) ->
             match
               Interface.Definition.find_trait_interface state.lookups.interface provided.capability
             with

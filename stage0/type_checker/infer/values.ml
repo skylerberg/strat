@@ -431,7 +431,7 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
        {
          captures =
            List.map
-             (fun id : (Syntax.id * Core.local) ->
+             (fun id : (Syntax.id * Shared_types.local) ->
                if id = state.definition.id then (id, Self)
                else
                  match Hashtbl.find_opt state.locals id with
