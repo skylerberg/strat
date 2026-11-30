@@ -1651,10 +1651,11 @@ run to run, so tests stay deterministic and their results can be cached.
 **A `Map` resists hash flooding deterministically.** Randomized per-process
 hash seeds vary timing and allocation counts across runs, making tests near
 resource limits flaky. Instead, a key whose 16 probed slots are full moves
-into a fallback balanced tree sorted by the key's 64-bit hash and then by
-`Hash.tiebreak`, guaranteeing an `O(log n)` worst case that a `cost` clause
-can promise. Each tree node stores its entry's hash, so a search compares
-integers and calls `tiebreak` only where two full hashes are equal.
+into a balanced tree that belongs to its home slot, sorted by the key's
+64-bit hash and then by `Hash.tiebreak`, guaranteeing an `O(log n)` worst
+case that a `cost` clause can promise. Each tree node stores its entry's
+hash, so a search compares integers and calls `tiebreak` only where two full
+hashes are equal.
 
 | Rule | Reason |
 |---|---|
@@ -1662,6 +1663,7 @@ integers and calls `tiebreak` only where two full hashes are equal.
 | `Hash` requires `Encode`, whose `encoding` gives the words that `hash` writes, and whose laws require that the encoding of one key is never a prefix of the encoding of an unequal key. | A hash function, seeded or not, can separate two keys only if they write different words. Before this law, `String` wrote its length after its bytes and `List` before its elements, so the records `("\0", [])` and `("", [0])` of a `String` and a `List[UInt64]` wrote the same words, and a hand-written `hash` could skip a field: such keys collide under every hash function. Distinct encodings alone do not survive concatenation, but prefix-free ones do, so a derived record's encoding is prefix-free when its fields' encodings are. |
 | The laws of `Encode` state that `encoding` agrees with `==` and is injective, and that two encodings that are not identical diverge. They do not state that unequal values diverge. | The prover instantiates a law on each term that matches its trigger. A law whose premise is `!(first == second)` triggers on every `==` between keys, and a proof about a `Map` holds many: each instance unfolds `encodings_diverge` and `starts_with` over two encodings, and simple proofs about the map's index reached the solver's step limit. A law on identical encodings triggers only where a proof compares encodings. The two laws together still give the divergence of unequal values. Each states its condition in its body, not in a `requires`, because a proof of a law assumes its `requires` in every assertion: a disequality of two encodings there made the solver compare the encodings of every pair of variants of a large sum. |
 | `encoding` and its laws belong to `Encode`, a trait of their own. | A recursive type's `encoding` calls `encoding` on its parts, which assumes the laws of their impl. If those laws were `Hash`'s, they would depend on the contract of `hash`, and the contract of `hash` reads `encoding`: a circular proof. `Ordered` and `Equal` are separate traits for the same reason. |
+| Each home slot has its own overflow tree. | A search walks only the tree of its key's home, whose keys all collide with that key, so its cost depends on how many keys share the home and not on every key that overflowed. Under a seeded hash the expected number of keys that share a home is constant, which an expected cost needs. Growth splits each tree by the one hash bit that separates its two new homes and rebuilds balanced trees from the sorted halves, in time linear in the tree and with no call of `hash` or `tiebreak`, so insertion keeps its amortized cost. |
 | `tiebreak` is not `Ordered.compare`. | `Ordered` gives a type `<` and `sort`, an order that callers observe. A key needs only some order, so a type does not gain `<` to be a key. |
 | `Map` stores keys and values in separate lists. | Lending a value `mut` (such as from `get_or_insert`) leaves the key list untouched, preserving the hash index invariant automatically. |
 | `retain` on `Map` and `SortedMap` passes key and value as two parameters. | `Map` has no `Entry` struct to lend, avoiding copies and sharing one callback shape across both map types. |
