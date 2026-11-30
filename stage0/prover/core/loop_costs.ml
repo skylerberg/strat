@@ -105,7 +105,7 @@ let measure_held_gains (entry : State.t) (changed : changed_part list) =
 
 let read_amount ~emit_checks ?holds_when (at : State.t) (cost : Mir.cost) =
   let formula = match cost.bound with Order_of a | At_most a | Exactly a -> a in
-  let eval_state = State.in_spec ?holds_when at in
+  let eval_state = match holds_when with Some _ -> State.in_spec ?holds_when at | None -> at in
   State.eval_formula eval_state ~emit_checks formula
 
 let make_clause_bound (counter : Costs.counter) ~since ~amount =
@@ -152,38 +152,30 @@ let enter (tracker : State.cost_tracker) (state : State.t) ~(entry : State.t) cl
             (function
               | Mir.Cost cost
                 when Costs.is_same_resource cost ~locals:state.locals counter
-                     && Costs.classify_counting cost = counter.counting
-                     && Option.is_some
-                          (State.decide_clause_condition state ~substitution:state.substitution
-                             cost.holds_when) ->
-                  Some cost
+                     && Costs.classify_counting cost = counter.counting ->
+                  Option.map
+                    (fun cond -> (cost, cond))
+                    (State.decide_clause_condition state cost.holds_when)
               | Mir.Cost _ | Invariant _ | Decreases _ -> None)
             clauses
         in
-        let rule =
+        let rule, is_conditional =
           match written with
-          | Some written ->
+          | Some (written, cond) ->
               let gained_at_head =
                 if List.mem Whole_potential gains && counter.counting <> Exactly then
                   Some (Symbols.fresh symbols "gained" Logic.Int)
                 else None
               in
-              Clause_bound { written; gained_at_head }
+              (Clause_bound { written; gained_at_head }, cond <> [])
           | None ->
-              Per_iteration
-                (List.filter_map
-                   (fun gain ->
-                     if gain = Potential_without_elements && counter.counting = Exactly then None
-                     else Some (gain, Symbols.fresh symbols "per" Logic.Int))
-                   gains)
-        in
-        let is_conditional =
-          match written with
-          | Some written_cost ->
-              Conditions.find_obligation_condition
-                (Conditions.decide env ~substitution:state.substitution written_cost.holds_when)
-              <> Some []
-          | None -> false
+              ( Per_iteration
+                  (List.filter_map
+                     (fun gain ->
+                       if gain = Potential_without_elements && counter.counting = Exactly then None
+                       else Some (gain, Symbols.fresh symbols "per" Logic.Int))
+                     gains),
+                false )
         in
         let holds_when =
           if is_conditional || State.is_conditional_counter state counter then env.condition else []

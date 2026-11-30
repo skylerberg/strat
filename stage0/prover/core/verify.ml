@@ -15,7 +15,7 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
 let eval_initializer ~axioms (env : Env.t) (symbols : Symbols.t) ~source ~substitution
     (code : Mir.t) =
   try
-    let sink = Obligations.create_collector ~assume_asserts:false env symbols axioms in
+    let sink = Obligations.create_collector env symbols axioms in
     let state =
       State.create ~sink ~hooks:Lower.hooks ~lambda_costs:(State.create_lambda_costs ()) ~source
         ~substitution ~lambdas:code.lambdas ~is_ghost:false ()
@@ -62,7 +62,7 @@ let eval_body_cost ~axioms (env : Env.t) (symbols : Symbols.t) metric path
         let counter = Costs.make_operand_counter metric in
         let lambda_costs = State.create_lambda_costs () in
         let result_type = Encoding.substitute_type env substitution declared_output in
-        let sink = Obligations.create_collector ~assume_asserts:false env symbols axioms in
+        let sink = Obligations.create_collector env symbols axioms in
         let tracker =
           Charges.create_tracker env symbols ~substitution ~promises:[] ~body:(Some code.body)
         in
@@ -78,18 +78,13 @@ let eval_body_cost ~axioms (env : Env.t) (symbols : Symbols.t) metric path
               match code.body.locals.(param_id) with
               | { kind = Source { local; _ }; type_; _ } ->
                   let ty = Encoding.substitute_type env substitution type_ in
-                  let sym = Symbols.fresh_constant symbols "parameter" (Encoding.sort_of ty) in
-                  (State.bind current (Locals.Core_local local) ty (Logic.Symbol sym), sym :: syms)
+                  let current, term = State.fresh_valid ~raw:true current "parameter" ty in
+                  let sym = match term with Logic.Symbol sym -> [ sym ] | _ -> [] in
+                  (State.bind current (Locals.Core_local local) ty term, sym @ syms)
               | { kind = Temporary | Lent _; _ } -> (current, syms))
             (base_state, []) code.body.parameters
         in
         let state = State.snapshot_old bound_state in
-        Locals.iter
-          (fun key term ->
-            Option.iter
-              (fun ty -> State.assume_raw state (Validity_theory.make_valid_term env ty term))
-              (Locals.find_opt key state.types))
-          state.locals;
         let out = Lower.lower_body state code.body in
         let spents =
           List.map
@@ -151,7 +146,7 @@ let create_session ?symbols ?substitution ?only_conditional ?induction_bound (en
   (symbols, lambda_costs, axioms, sink, make_callbacks)
 
 let bind_parameters (base_state : State.t) (parameters : Mir.parameter list) =
-  let env = base_state.env and symbols = State.symbols base_state in
+  let env = base_state.env in
   let state =
     List.fold_left
       (fun current (parameter : Mir.parameter) ->
@@ -161,10 +156,8 @@ let bind_parameters (base_state : State.t) (parameters : Mir.parameter list) =
           | Self -> "self"
           | _ -> "parameter." ^ Env.read_parameter_name parameter
         in
-        let term = Symbols.fresh symbols label (Encoding.sort_of ty) in
-        State.assume_raw current (Encoding.make_in_range ty term);
-        State.assume_raw current (Validity_theory.make_valid_term env ty term);
-        State.note_valid (State.bind current (Locals.Core_local parameter.local) ty term) ty term)
+        let current, term = State.fresh_valid ~raw:true current label ty in
+        State.bind current (Locals.Core_local parameter.local) ty term)
       base_state parameters
   in
   State.snapshot_old state
@@ -224,42 +217,43 @@ let check_preconditions (entry_state : State.t) ~path ~parameters ~(own : Contra
       termination = entry_state.termination;
     }
   in
-  let assume_reqs target_state ~emit_checks clauses clause_sub =
+  let assume_requirements target_state ~emit_checks clauses clause_sub reqs =
+    let req_state = make_req_state target_state clauses clause_sub in
+    List.iter
+      (fun (req : Mir.requirement) ->
+        State.assume target_state (State.eval_formula req_state ~emit_checks req.clause))
+      reqs
+  in
+  let assert_requirements target_state ~emit_checks clauses clause_sub ~make_check reqs =
     let req_state = make_req_state target_state clauses clause_sub in
     List.iter
       (fun (req : Mir.requirement) ->
         let term = State.eval_formula req_state ~emit_checks req.clause in
-        State.assume target_state term)
-      clauses.requires
+        let location, obligation = make_check req in
+        State.assert_ target_state
+          (Check.make ~holds_when:req.clause.holds_when location obligation term))
+      reqs
   in
   (match (inherited, own.requires) with
   | Some (trait_clauses, trait_sub), [] when env.inherits_precondition ->
-      assume_reqs entry_state ~emit_checks:false trait_clauses trait_sub
+      assume_requirements entry_state ~emit_checks:false trait_clauses trait_sub
+        trait_clauses.requires
   | Some (trait_clauses, trait_sub), first_own :: _ when env.inherits_precondition ->
       State.scoped entry_state (fun impl_state ->
-          assume_reqs impl_state ~emit_checks:false trait_clauses trait_sub;
-          let own_state = make_req_state impl_state own substitution in
-          List.iter
-            (fun (req : Mir.requirement) ->
-              let term = State.eval_formula own_state ~emit_checks:true req.clause in
-              State.assert_ impl_state
-                (Check.make ~holds_when:req.clause.holds_when
-                   (Env.locate env source req.clause.origin)
-                   (Impl_precondition { clause = Env.quote source req.clause.origin })
-                   term))
+          assume_requirements impl_state ~emit_checks:false trait_clauses trait_sub
+            trait_clauses.requires;
+          assert_requirements impl_state ~emit_checks:true own substitution
+            ~make_check:(fun req ->
+              ( Env.locate env source req.clause.origin,
+                Impl_precondition { clause = Env.quote source req.clause.origin } ))
             own.requires);
-      assume_reqs entry_state ~emit_checks:true own substitution;
-      let trait_state = make_req_state entry_state trait_clauses trait_sub in
-      List.iter
-        (fun (req : Mir.requirement) ->
-          let term = State.eval_formula trait_state ~emit_checks:false req.clause in
-          State.assert_ entry_state
-            (Check.make
-               (Env.locate env source first_own.clause.origin)
-               (Trait_precondition { clause = Env.quote trait_clauses.callee req.clause.origin })
-               term))
+      assume_requirements entry_state ~emit_checks:true own substitution own.requires;
+      assert_requirements entry_state ~emit_checks:false trait_clauses trait_sub
+        ~make_check:(fun req ->
+          ( Env.locate env source first_own.clause.origin,
+            Trait_precondition { clause = Env.quote trait_clauses.callee req.clause.origin } ))
         trait_clauses.requires
-  | _ -> assume_reqs entry_state ~emit_checks:true own substitution);
+  | _ -> assume_requirements entry_state ~emit_checks:true own substitution own.requires);
   (match inherited with
   | Some (trait_clauses, trait_sub) when own.conditional_uses <> [] ->
       List.iter
@@ -271,26 +265,16 @@ let check_preconditions (entry_state : State.t) ~path ~parameters ~(own : Contra
           | [] -> ()
           | trait_conditions ->
               State.scoped entry_state (fun cap_state ->
-                  assume_reqs cap_state ~emit_checks:false trait_clauses trait_sub;
-                  let trait_state = make_req_state cap_state trait_clauses trait_sub
-                  and own_state = make_req_state cap_state own substitution in
-                  List.iter
-                    (fun (req : Mir.requirement) ->
-                      let term = State.eval_formula trait_state ~emit_checks:false req.clause in
-                      State.assume cap_state term)
-                    trait_conditions;
-                  List.iter
-                    (fun (req : Mir.requirement) ->
-                      let term = State.eval_formula own_state ~emit_checks:true req.clause in
-                      State.assert_ cap_state
-                        (Check.make
-                           (Env.locate env source req.clause.origin)
-                           (Impl_capability_condition
-                              {
-                                capability = conditional.capability;
-                                clause = Env.quote source req.clause.origin;
-                              })
-                           term))
+                  assume_requirements cap_state ~emit_checks:false trait_clauses trait_sub
+                    (trait_clauses.requires @ trait_conditions);
+                  assert_requirements cap_state ~emit_checks:true own substitution
+                    ~make_check:(fun req ->
+                      ( Env.locate env source req.clause.origin,
+                        Impl_capability_condition
+                          {
+                            capability = conditional.capability;
+                            clause = Env.quote source req.clause.origin;
+                          } ))
                     conditional.unless))
         own.conditional_uses
   | _ -> ());
@@ -302,12 +286,7 @@ let check_preconditions (entry_state : State.t) ~path ~parameters ~(own : Contra
         with
         | [] -> false
         | conditions ->
-            let req_state = make_req_state entry_state clauses clause_sub in
-            List.iter
-              (fun (req : Mir.requirement) ->
-                let term = State.eval_formula req_state ~emit_checks:false req.clause in
-                State.assume entry_state term)
-              conditions;
+            assume_requirements entry_state ~emit_checks:false clauses clause_sub conditions;
             true
       in
       if not (assume_from own substitution) then
@@ -437,8 +416,7 @@ let check_ensures ~parameters ~entry_state ~all_cases ~location ~moment ~result 
       List.iter
         (fun (ensured : Mir.formula) ->
           if predicate ensured then
-            let eval_state = State.in_spec ~holds_when:ensured.holds_when clause_state in
-            let term = State.eval_formula eval_state ~emit_checks:true ensured in
+            let term = State.eval_formula clause_state ~emit_checks:true ensured in
             State.assert_ exit_state
               (Check.make ~holds_when:ensured.holds_when
                  ~cited:(clauses.callee.key, ensured.origin)
@@ -527,25 +505,19 @@ let make_function_env (lookups : Lookups.t) ~(source : Env.source) ~path ~condit
   in
   (env, is_specification_only)
 
-let make_promise_cases env ~(parameters : Mir.parameter list) ~(entry_state : State.t)
+let make_promise_cases ~(parameters : Mir.parameter list) ~(entry_state : State.t)
     ~counts_provider_potential all_cases =
   List.map
     (fun ((clauses : Contracts.clauses), clause_sub) ->
+      let clause_state =
+        make_entry_clause_state clauses ~substitution:clause_sub ~parameters ~entry_state ()
+      in
       let locals =
-        List.fold_left
-          (fun map (index, (param : Mir.parameter)) ->
-            match
-              Option.bind (List.nth_opt parameters index) (fun entry_param ->
-                  Locals.find_opt (Locals.Core_local entry_param.local) entry_state.locals)
-            with
-            | Some term -> Locals.add (Locals.Core_local param.local) term map
-            | None -> map)
-          entry_state.locals
-          (List.mapi (fun index param -> (index, param)) clauses.parameters)
+        Locals.union (fun _ bound _ -> Some bound) clause_state.locals entry_state.locals
       in
       ( clause_sub,
         locals,
-        Charges.list_promises env clauses.callee locals clauses.costs ~inherited:clauses.inherited
+        Charges.list_promises clauses.callee locals clauses.costs ~inherited:clauses.inherited
           ~counts_provider_potential ))
     all_cases
 
@@ -613,7 +585,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
     in
     Axioms.set_callbacks axioms (make_callbacks ~find_induction_premise ());
     let raw_promise_cases =
-      make_promise_cases env ~parameters:contract.parameters ~entry_state
+      make_promise_cases ~parameters:contract.parameters ~entry_state
         ~counts_provider_potential:(is_capability_impl_method lookups path)
         all_cases
     in
@@ -688,8 +660,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
             yield_state;
           if mode = Language.Mode.Mut then (
             let final_ty = Option.value lend_ty ~default:Types.unit in
-            let final_term = Symbols.fresh symbols "final_result" (Encoding.sort_of final_ty) in
-            State.assume yield_state (Validity_theory.make_valid_term env final_ty final_term);
+            let yield_state, final_term = State.fresh_valid yield_state "final_result" final_ty in
             let final_state =
               Calls.write_yielded { yield_state with infos = mir.body.locals } yielded final_term
             in
@@ -872,15 +843,13 @@ let verify_type_clauses (root_state : State.t) ty ({ invariants; potential } : M
       in
       State.assumes state valid_assumptions;
       State.assume state valid_fields;
-      let spec_state = State.in_spec state in
       List.iter
         (fun (invariant : Mir.requirement) ->
-          let term = State.eval_formula spec_state ~emit_checks:true invariant.clause in
-          State.assume state term)
+          State.assume state (State.eval_formula state ~emit_checks:true invariant.clause))
         invariants;
       Option.iter
         (fun (written : Mir.formula) ->
-          let term = State.eval_formula spec_state ~emit_checks:true written in
+          let term = State.eval_formula state ~emit_checks:true written in
           State.assert_ state
             (Check.make
                (Env.locate env root_state.source written.origin)
@@ -968,8 +937,7 @@ let prove_trait_law env ~source ~trait_source ~implements ~for_type ~substitutio
   let state =
     List.fold_left
       (fun current (local, ty, term) ->
-        State.assume_raw current (Validity_theory.make_valid_term env ty term);
-        State.note_valid (State.bind current (Locals.Core_local local) ty term) ty term)
+        State.assume_valid ~raw:true (State.bind current (Locals.Core_local local) ty term) ty term)
       root_state param_terms
   in
   let law_state = State.snapshot_old state in

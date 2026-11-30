@@ -4895,4 +4895,90 @@ let () =
       in
       expect_not_proven base "prover.cost";
       expect_proven
-        (Support.apply_edit base ("fn caller[U: Worker](", "fn caller[U: Worker + Fast](")))
+        (Support.apply_edit base ("fn caller[U: Worker](", "fn caller[U: Worker + Fast](")));
+  Harness.test "well-definedness checks inside a conditional ensures clause are enforced" (fun () ->
+      let base =
+        "trait Marker {}\n\n\
+         fn f[T](x: T, n: Int64) -> Int64\n\
+        \  requires n >= 0\n\
+        \  ensures 1 / n >= 0 when T: Marker\n\
+         {\n\
+        \  let _ = x\n\
+        \  n\n\
+         }\n"
+      in
+      expect_not_proven base "prover.division";
+      expect_proven (Support.apply_edit base ("requires n >= 0", "requires n > 0")));
+  Harness.test "parallel inside an if branch preserves the branch condition and does not leak"
+    (fun () ->
+      let base =
+        "fn branch_parallel(flag: Bool, x: Int64) -> Int64 {\n\
+        \  var a: Int64 = 0\n\
+        \  var b: Int64 = 0\n\
+        \  if flag && x > 0 {\n\
+        \    parallel {\n\
+        \      a = 1\n\
+        \      b = 2\n\
+        \    }\n\
+        \    proof {\n\
+        \      assert x > 0\n\
+        \    }\n\
+        \  }\n\
+        \  a + b\n\
+         }\n"
+      in
+      expect_proven base;
+      expect_not_proven
+        (Support.apply_edit base ("  a + b", "  proof {\n    assert a == 1\n  }\n  a + b"))
+        "prover.assertion");
+  Harness.test "aliased mutable reads and writes guard bounds checks by the alias condition"
+    (fun () ->
+      expect_proven
+        "fn update_selected(use_a: Bool) -> Int64 {\n\
+        \  var a: List[Int64] = [10]\n\
+        \  var b: List[Int64] = []\n\
+        \  var chosen = if use_a { mut a } else { mut b }\n\
+        \  if use_a {\n\
+        \    let current = chosen[0]\n\
+        \    chosen[0] = current + 1\n\
+        \    chosen[0]\n\
+        \  } else {\n\
+        \    0\n\
+        \  }\n\
+         }\n");
+  Harness.test "mutated integer arguments and trait law parameters preserve type bounds" (fun () ->
+      expect_proven
+        "fn scramble(x: mut UInt8) {\n\
+        \  x = 7\n\
+         }\n\n\
+         fn caller(x: mut UInt8) -> UInt8\n\
+        \  ensures result >= 0 && result <= 255\n\
+         {\n\
+        \  scramble(mut x)\n\
+        \  x\n\
+         }\n\n\
+         trait ByteLaw {\n\
+        \  law byte_in_range(x: UInt8) {\n\
+        \    x >= 0 && x <= 255\n\
+        \  }\n\
+         }\n\n\
+         type UnitByte()\n\
+         impl ByteLaw for UnitByte {}\n");
+  Harness.test "a conditional impl precondition stronger than its trait precondition is rejected"
+    (fun () ->
+      expect_not_proven
+        "trait Marker {}\n\n\
+         trait Check {\n\
+        \  fn run(self, x: Int64)\n\
+        \    requires x > 0 when Self: Marker\n\
+         }\n\n\
+         type Boxed[T](value: T)\n\n\
+         impl Marker for Boxed[T: Marker] {}\n\n\
+         impl Check for Boxed[T] {\n\
+        \  fn run(self, x: Int64)\n\
+        \    requires x > 10 when T: Marker\n\
+        \  {\n\
+        \    let _ = x\n\
+        \  }\n\
+         }\n"
+        "prover.requires")

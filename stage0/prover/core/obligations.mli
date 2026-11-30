@@ -9,7 +9,7 @@ val create :
   Axioms.t ->
   sink
 
-val create_collector : ?assume_asserts:bool -> Env.t -> Symbols.t -> Axioms.t -> sink
+val create_collector : Env.t -> Symbols.t -> Axioms.t -> sink
 val env : sink -> Env.t
 val symbols : sink -> Symbols.t
 val axioms : sink -> Axioms.t

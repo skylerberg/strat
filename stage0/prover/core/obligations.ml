@@ -40,15 +40,14 @@ let create ?(substitution = Types.no_substitution) ?(only_conditional = false) (
     saw_hole = false;
   }
 
-let create_collector ?(assume_asserts = false) (env : Env.t) (symbols : Symbols.t)
-    (axioms : Axioms.t) : sink =
+let create_collector (env : Env.t) (symbols : Symbols.t) (axioms : Axioms.t) : sink =
   {
     env;
     symbols;
     axioms;
     facts = [];
     guard = Logic.Boolean true;
-    mode = Collect { assume_asserts; checks = []; assumptions = [] };
+    mode = Collect { assume_asserts = false; checks = []; assumptions = [] };
     cited_key = None;
     saw_hole = false;
   }

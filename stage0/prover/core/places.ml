@@ -16,6 +16,17 @@ let combine_pending_writes writes =
     valid_roots = List.concat_map (fun write -> write.valid_roots) writes;
   }
 
+let guard_pending_write cond pending =
+  {
+    inv_assumes = List.map (Check.imply cond) pending.inv_assumes;
+    inv_checks =
+      List.map
+        (fun (check : Check.t) -> { check with goal = Check.imply cond check.goal })
+        pending.inv_checks;
+    commit_assumes = List.map (Check.imply cond) pending.commit_assumes;
+    valid_roots = [];
+  }
+
 let finalize_write (state : State.t) pending =
   State.assumes state pending.inv_assumes;
   State.asserts state pending.inv_checks;
@@ -122,11 +133,7 @@ and walk_resolved (state : State.t) ~record_accesses ~guard ~emit_checks (place 
                State.assume current_state (Encoding.make_in_range field_type selected));
             (next_prefix, current_state, selected)
         | Element { node; index; origin; _ } ->
-            let idx_term =
-              snd
-                (read_operand_inner current_state ~record_accesses:false ~emit_checks
-                   ~allow_callback:false index)
-            in
+            let idx_term = read_index current_state ~emit_checks index in
             let ev =
               Sequences.read_element env ~source:state.source ~origin ~is_ghost:(not emit_checks)
                 base_type current idx_term
@@ -139,19 +146,8 @@ and walk_resolved (state : State.t) ~record_accesses ~guard ~emit_checks (place 
             in
             (next_prefix, current_state, ev.term)
         | Range { node; start; stop; origin; _ } ->
-            let start_term =
-              snd
-                (read_operand_inner current_state ~record_accesses:false ~emit_checks
-                   ~allow_callback:false start)
-            in
-            let stop_opt =
-              Option.map
-                (fun op ->
-                  snd
-                    (read_operand_inner current_state ~record_accesses:false ~emit_checks
-                       ~allow_callback:false op))
-                stop
-            in
+            let start_term = read_index current_state ~emit_checks start in
+            let stop_opt = Option.map (read_index current_state ~emit_checks) stop in
             let ev =
               Sequences.read_range env symbols ~source:state.source ~origin
                 ~is_ghost:(not emit_checks) base_type current start_term stop_opt
@@ -169,26 +165,30 @@ and walk_resolved (state : State.t) ~record_accesses ~guard ~emit_checks (place 
   in
   (state, term)
 
+and read_index current_state ~emit_checks op =
+  snd
+    (read_operand_inner current_state ~record_accesses:false ~emit_checks ~allow_callback:false op)
+
 and read_place_inner (state : State.t) ~record_accesses ~emit_checks ~allow_callback
     (place : Mir.place) =
   let track = record_accesses && should_track_accesses state in
+  let walk_guarded current_state guard resolved =
+    let guarded = if emit_checks then State.restrict current_state guard else current_state in
+    let next, term = walk_resolved guarded ~record_accesses:track ~guard ~emit_checks resolved in
+    ({ next with condition = current_state.condition }, term)
+  in
   let state, term =
     if State.is_spec state then
       walk_resolved state ~record_accesses:false ~guard:(Logic.Boolean true) ~emit_checks place
     else
       match List.rev (resolve_aliases state place) with
       | [] -> Env.raise_bug "a place with no alias resolution"
-      | [ (guard, resolved) ] ->
-          walk_resolved state ~record_accesses:track ~guard ~emit_checks resolved
+      | [ (guard, resolved) ] -> walk_guarded state guard resolved
       | (last_guard, last) :: earlier ->
-          let state, last_term =
-            walk_resolved state ~record_accesses:track ~guard:last_guard ~emit_checks last
-          in
+          let state, last_term = walk_guarded state last_guard last in
           List.fold_left
             (fun (current_state, acc) (cond, resolved) ->
-              let current_state, term =
-                walk_resolved current_state ~record_accesses:track ~guard:cond ~emit_checks resolved
-              in
+              let current_state, term = walk_guarded current_state cond resolved in
               (current_state, Logic.ite cond term acc))
             (state, last_term) earlier
   in
@@ -383,9 +383,11 @@ let write_place_staged (state : State.t) (place : Mir.place) (value : Logic.term
         let final_state, pendings =
           List.fold_left
             (fun (current, acc) (cond, resolved) ->
-              let next, pending = write_resolved_staged current resolved value in
+              let next, pending =
+                write_resolved_staged (State.restrict current cond) resolved value
+              in
               ( State.merge ~merged_condition:current.condition ~condition:cond next current,
-                pending :: acc ))
+                guard_pending_write cond pending :: acc ))
             (state, []) alternatives
         in
         (final_state, combine_pending_writes (List.rev pendings))

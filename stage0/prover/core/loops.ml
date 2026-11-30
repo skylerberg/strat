@@ -40,22 +40,22 @@ type visited_frame = {
 
 let allows_run_forever (state : State.t) = not state.env.terminates
 
-let is_active_formula (state : State.t) (formula : Mir.formula) =
-  Option.is_some
-    (State.decide_clause_condition state ~substitution:state.substitution formula.holds_when)
+let keep_active_formula (state : State.t) (formula : Mir.formula) =
+  Option.map
+    (fun holds_when -> { formula with holds_when })
+    (State.decide_clause_condition state formula.holds_when)
 
 let extract_clauses (state : State.t) (loop : Mir.loop) =
   let invariants =
     List.filter_map
-      (function
-        | Mir.Invariant formula when is_active_formula state formula -> Some formula | _ -> None)
+      (function Mir.Invariant formula -> keep_active_formula state formula | _ -> None)
       loop.clauses
   in
   let decreases =
     List.find_map
       (function
         | Mir.Decreases formulas -> (
-            match List.filter (is_active_formula state) formulas with
+            match List.filter_map (keep_active_formula state) formulas with
             | [] -> None
             | active -> Some active)
         | Mir.Invariant _ | Cost _ -> None)
@@ -66,8 +66,7 @@ let extract_clauses (state : State.t) (loop : Mir.loop) =
 let assert_invariants (state : State.t) moment invariants =
   List.iter
     (fun (inv : Mir.formula) ->
-      let eval_state = State.in_spec ~holds_when:inv.holds_when state in
-      let term = State.eval_formula eval_state ~emit_checks:true inv in
+      let term = State.eval_formula state ~emit_checks:true inv in
       State.assert_ state
         (Check.make ~holds_when:inv.holds_when
            (Env.locate state.env state.source inv.origin)
@@ -78,16 +77,13 @@ let assert_invariants (state : State.t) moment invariants =
 let assume_invariants (state : State.t) invariants =
   List.iter
     (fun (inv : Mir.formula) ->
-      let eval_state = State.in_spec ~holds_when:inv.holds_when state in
-      let term = State.eval_formula eval_state ~emit_checks:false inv in
-      State.assume state term)
+      State.assume state (State.eval_formula state ~emit_checks:false inv))
     invariants
 
 let eval_measures (state : State.t) formulas =
   List.map
     (fun (formula : Mir.formula) ->
-      let eval_state = State.in_spec ~holds_when:formula.holds_when state in
-      let term = State.eval_formula eval_state ~emit_checks:true formula in
+      let term = State.eval_formula state ~emit_checks:true formula in
       Encoding.make_rank_term
         (Encoding.substitute_type state.env state.substitution formula.type_)
         term)
@@ -174,6 +170,11 @@ let make_prefix_equal_axiom label ?(guard = Logic.Boolean true) ~trigger elem se
 let lift_bound_assumptions bound_var ~in_bounds ~nonempty assumptions =
   List.map
     (fun fact ->
+      let fact =
+        match fact with
+        | Logic.Operation (Implies, [ guard; inner ]) when guard = in_bounds -> inner
+        | _ -> fact
+      in
       if not (Logic.mentions [ bound_var ] fact) then Logic.(nonempty ==> fact)
       else
         let trigger =
@@ -316,40 +317,48 @@ let lower_while (state : State.t) ~(loop : Mir.loop) ~(condition : Mir.block) ~(
           () ))
   in
   let cond_out = State.lower_block started.head_state condition in
+  let make_head_measure guard =
+    match decreases with
+    | Some formulas ->
+        Explicit (formulas, eval_measures { started.head_state with condition = guard } formulas)
+    | None when allows_forever -> Unmeasured
+    | None -> (
+        match Option.bind compared (eval_compared started.head_state) with
+        | Some term -> Compared (Option.get compared, term)
+        | None -> Unmeasured)
+  in
+  let check_back_edge head_measure next_state =
+    assert_invariants next_state After_iteration invariants;
+    Places.assert_preserved_invariants next_state loop_location started.preserved;
+    check_termination_step ~loop_location ~allows_forever
+      ~advance_for_decreases:(fun target_state -> (Logic.Boolean true, target_state))
+      head_measure next_state
+  in
   match cond_out.value with
   | None ->
-      let cond_leaving = { cond_out.exits with breaks = []; continues = [] } in
-      { fallthrough = State.join cond_out.exits.breaks; exits = cond_leaving }
-  | Some (after_cond, cond_term) ->
-      let iter_state = State.restrict after_cond cond_term
-      and failed_state = State.restrict after_cond (Logic.not_ cond_term) in
-      let head_measure =
-        match decreases with
-        | Some formulas ->
-            Explicit
-              ( formulas,
-                eval_measures { started.head_state with condition = iter_state.condition } formulas
-              )
-        | None when allows_forever -> Unmeasured
-        | None -> (
-            match Option.bind compared (eval_compared started.head_state) with
-            | Some term -> Compared (Option.get compared, term)
-            | None -> Unmeasured)
-      in
+      let head_measure = make_head_measure started.head_state.condition in
       let iteration_bounds =
         compute_measure_bounds ~head_state:started.head_state ~entry_state:state
           ~iterations:started.iterations head_measure
       in
-      let check_back_edge next_state =
-        assert_invariants next_state After_iteration invariants;
-        Places.assert_preserved_invariants next_state loop_location started.preserved;
-        check_termination_step ~loop_location ~allows_forever
-          ~advance_for_decreases:(fun target_state -> (Logic.Boolean true, target_state))
-          head_measure next_state
+      List.iter
+        (fun next -> State.scoped next (check_back_edge head_measure))
+        cond_out.exits.continues;
+      finish_loop ~loop started ~iteration_bounds ~leave_mode:Uncounted
+        ~iter_condition:started.head_state.condition
+        ~body_out:{ State.fallthrough = None; exits = cond_out.exits }
+        ~normal_exit:None ~advance_for_cost:Fun.id ~restore_visited:Fun.id
+  | Some (after_cond, cond_term) ->
+      let iter_state = State.restrict after_cond cond_term
+      and failed_state = State.restrict after_cond (Logic.not_ cond_term) in
+      let head_measure = make_head_measure iter_state.condition in
+      let iteration_bounds =
+        compute_measure_bounds ~head_state:started.head_state ~entry_state:state
+          ~iterations:started.iterations head_measure
       in
       let body_out, _ =
         run_iteration_body (Charges.spend_step iter_state)
-          ~prepare:(fun _ -> ((), check_back_edge))
+          ~prepare:(fun _ -> ((), check_back_edge head_measure))
           body.statements
       in
       let failed_out = State.lower_statements failed_state failed in
@@ -433,10 +442,8 @@ let make_cursor_model_reader (state : State.t) ~cursor ~cursor_ty ~visited_ty ~n
             }
           in
           snd
-            (Calls.apply
-               { read_state with is_ghost = true; charges = None }
-               ~origin:next_origin ~result_type:visited_ty ~declared_result_type:visited_ty
-               model_callee [ arg ]))
+            (Calls.apply (State.as_ghost read_state) ~origin:next_origin ~result_type:visited_ty
+               ~declared_result_type:visited_ty model_callee [ arg ]))
       (Encoding.find_impl env model_trait cursor_ty)
 
 let states_only_amortized (callee : Callee.t) =
@@ -572,18 +579,10 @@ let lower_pull_for (state : State.t) frame ~(loop : Mir.loop) ~(bindings : Mir.b
            frame.visited_elem_ty frame.head_visited (seq_len init_model)
            (Sequences.make_at frame.visited_elem_ty init_model)))
     started.extra;
-  let iter_base = State.restrict after_next has_more
+  let iter_base = State.assume_valid (State.restrict after_next has_more) frame.part_ty pulled_part
   and normal_exit = State.restrict after_next (Logic.not_ has_more) in
-  State.assumes iter_base
-    [
-      Encoding.make_in_range frame.part_ty pulled_part;
-      Validity_theory.make_valid_term env frame.part_ty pulled_part;
-    ];
   let iter_state =
-    Charges.spend_step
-      (State.note_valid
-         (State.bind iter_base frame.part_key frame.part_ty pulled_part)
-         frame.part_ty pulled_part)
+    Charges.spend_step (State.bind iter_base frame.part_key frame.part_ty pulled_part)
   in
   let body_out, _ =
     run_iteration_body iter_state ~bindings:bindings.statements
@@ -745,10 +744,8 @@ let build_range_prefix_facts (frame : visited_frame) ~elements ~part_at ~element
                     State.note_valid
                       (State.bind
                          {
-                           head_state with
+                           (State.as_ghost head_state) with
                            condition = Logic.Boolean true;
-                           is_ghost = true;
-                           charges = None;
                            bound_vars = pos_var :: head_state.bound_vars;
                          }
                          frame.part_key frame.part_ty pos_part)
@@ -758,7 +755,7 @@ let build_range_prefix_facts (frame : visited_frame) ~elements ~part_at ~element
                     Symbols.with_binders symbols
                       [ (pos_var, Logic.Int) ]
                       (fun () ->
-                        State.collect pos_state ~assume_asserts:false (fun local_state ->
+                        State.collect pos_state (fun local_state ->
                             Option.bind
                               (State.lower_statements local_state element_prefix).fallthrough
                               (fun after ->
@@ -852,8 +849,7 @@ let lower_range_for (state : State.t) (frame : visited_frame) ~(loop : Mir.loop)
           match elements with
           | Some { count; _ } when collection_is_modified -> (
               let count_assumes, _, count_out =
-                State.collect head_state ~assume_asserts:false (fun count_state ->
-                    State.lower_block count_state count)
+                State.collect head_state (fun count_state -> State.lower_block count_state count)
               in
               match count_out.value with
               | Some (_, head_stop) -> count_assumes @ [ Logic.equal head_stop stop_term ]

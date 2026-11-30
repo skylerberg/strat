@@ -21,7 +21,6 @@ type call_kind =
   | Without_contract
 
 val list_promises :
-  Env.t ->
   Env.source ->
   Logic.term Locals.t ->
   Mir.cost list ->
@@ -44,7 +43,6 @@ val create_tracker :
 val check_promise_amounts : State.t -> promise list -> output:Types.ty option -> unit
 
 val check_promise :
-  ?cited:Resolve.Names.key * Core.origin ->
   substitution:Types.substitution ->
   State.t ->
   promise ->

@@ -222,10 +222,7 @@ val scoped : t -> (t -> 'a) -> 'a
 val scoped_under : t -> (t -> 'a) -> 'a
 val collect : t -> ?assume_asserts:bool -> (t -> 'a) -> Logic.term list * Check.t list * 'a
 val evaluate_silently : t -> (t -> 'a) -> 'a
-
-val decide_clause_condition :
-  t -> substitution:Types.substitution -> Types.condition -> Types.condition option
-
+val decide_clause_condition : t -> Types.condition -> Types.condition option
 val mark : t -> Obligations.mark
 val facts_since : t -> Obligations.mark -> Logic.term list
 val restrict : t -> Logic.term -> t
@@ -246,6 +243,8 @@ val in_spec :
   t
 
 val eval_theory_formula :
+  ?in_axiom:bool ->
+  ?limiting:Logic.symbol list ->
   t ->
   source:Env.source ->
   substitution:Types.substitution ->
@@ -257,15 +256,9 @@ val eval_theory_formula :
   Logic.term * Logic.term list
 
 val enter_isolated_body :
-  ?env:Env.t ->
-  ?source:Env.source ->
-  ?substitution:Types.substitution ->
-  ?lambdas:Mir.body array ->
   ?bound_vars:Logic.symbol list ->
   ?spec:spec_mode ->
-  ?charges:cost_tracker ->
   ?termination:termination_hooks ->
-  ?callables:(Logic.term * callable_knowledge) list ->
   infos:Mir.local_info array ->
   is_ghost:bool ->
   t ->
@@ -274,6 +267,9 @@ val enter_isolated_body :
 val enter_ghost_block :
   ?termination:termination_hooks -> infos:Mir.local_info array -> lambdas:Mir.body array -> t -> t
 
+val as_ghost : t -> t
+val assume_valid : ?raw:bool -> t -> Types.ty -> Logic.term -> t
+val fresh_valid : ?raw:bool -> t -> string -> Types.ty -> t * Logic.term
 val enter_pure : t -> t
 val enter_capabilities : t -> Types.capability_set -> t
 val with_spec_sort : t -> Logic.sort -> t

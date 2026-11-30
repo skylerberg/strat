@@ -28,9 +28,9 @@ let check_argument_invariants (state : State.t) ~location (values : State.passed
     state values
 
 let havoc_term (state : State.t) ~label modified ty before =
-  let env = state.env and symbols = State.symbols state in
+  let env = state.env in
   let fresh_part ~is_elements part_ty old_part =
-    let next = Symbols.fresh symbols label (Encoding.sort_of part_ty) in
+    let _, next = State.fresh_valid state label part_ty in
     (if is_elements then
        match (Sequences.model_of env part_ty old_part, Sequences.model_of env part_ty next) with
        | Some (elem, old_model), Some (_, new_model) ->
@@ -53,7 +53,6 @@ let havoc_term (state : State.t) ~label modified ty before =
   | None -> fresh_part ~is_elements:false ty before
 
 let havoc_mut (state : State.t) (values : State.passed_arg list) ~list_modified =
-  let env = state.env in
   let state, pendings, written =
     List.fold_left
       (fun (current, pendings, written) (arg : State.passed_arg) ->
@@ -64,8 +63,7 @@ let havoc_mut (state : State.t) (values : State.passed_arg list) ~list_modified 
               havoc_term current ~label:"mut" (list_modified arg.position) arg.type_ before
             in
             let current, pending = Places.write_place_staged current place next_term in
-            State.assume current (Validity_theory.make_valid_term env arg.type_ next_term);
-            ( State.note_valid current arg.type_ next_term,
+            ( State.assume_valid current arg.type_ next_term,
               pending :: pendings,
               (arg.position, next_term) :: written )
         | _ -> (current, pendings, written))
@@ -284,10 +282,9 @@ let apply_contract (state : State.t) ~is_recursive ~origin ~result_type ~declare
   Option.iter
     (fun elem -> State.note state (Check.Register_sequence_elements elem))
     sequence_at_element;
-  if is_spec && not is_logic then (
-    let term = Symbols.fresh symbols "spec_call" (Encoding.sort_of result_type) in
-    if not may_abort then State.assume state (Validity_theory.make_valid_term env result_type term);
-    (state, term))
+  if is_spec && not is_logic then
+    if may_abort then (state, Symbols.fresh symbols "spec_call" (Encoding.sort_of result_type))
+    else State.fresh_valid state "spec_call" result_type
   else
     let values =
       if is_spec then values
@@ -431,13 +428,12 @@ let apply (state : State.t) ?(is_recursive = false) ?(arg_origins = []) ~origin 
               ~list_modified:(Contracts.list_modified_parts env definition.path)
         in
         let state = Places.finalize_write state pending in
-        let result =
-          Symbols.fresh symbols
-            (if is_spec then "spec_call" else "result")
-            (Encoding.sort_of result_type)
+        let label = if is_spec then "spec_call" else "result" in
+        let state, result =
+          if is_spec && Callee.may_abort env definition then
+            (state, Symbols.fresh symbols label (Encoding.sort_of result_type))
+          else State.fresh_valid state label result_type
         in
-        if not (is_spec && Callee.may_abort env definition) then
-          State.assume state (Validity_theory.make_valid_term env result_type result);
         let state = Charges.spend_call state callee values Without_contract in
         (state, result)
   in
@@ -452,25 +448,6 @@ let apply (state : State.t) ?(is_recursive = false) ?(arg_origins = []) ~origin 
       | None -> apply_definition definition)
   | Definition definition -> apply_definition definition
   | Function_value -> Env.raise_unsupported location Unreadable_function_value
-  | Intrinsic { operation = Runtime (Libc function_); _ } ->
-      let state, pending, written =
-        if is_spec then (state, Places.combine_pending_writes [], [])
-        else havoc_mut state values ~list_modified:(fun _ -> None)
-      in
-      let arg_terms = List.map (fun (arg : State.passed_arg) -> arg.term) values in
-      let changed_terms = List.map snd (exits_of (entries_of values) written) in
-      let ev =
-        Intrinsics.eval_libc_call env symbols ~source:state.source ~origin
-          ~is_ghost:(is_spec || state.is_ghost) function_ result_type arg_terms
-          ~changed:changed_terms
-      in
-      State.emit_evaluated state ev;
-      let state = Places.finalize_write state pending in
-      let state =
-        Charges.spend_intrinsic state (Runtime (Libc function_)) values ~changed:written
-          ~result_type:declared_result_type ~result:ev.term
-      in
-      (state, ev.term)
   | Intrinsic { operation; type_arguments } ->
       let state, pending, written =
         if is_spec then (state, Places.combine_pending_writes [], [])
@@ -479,12 +456,18 @@ let apply (state : State.t) ?(is_recursive = false) ?(arg_origins = []) ~origin 
           | Runtime _ -> havoc_mut state values ~list_modified:(fun _ -> None)
           | Scalar _ | Buffer _ | Lend _ -> (state, Places.combine_pending_writes [], [])
       in
+      let arg_terms = List.map (fun (arg : State.passed_arg) -> arg.term) values in
       let ev =
-        Intrinsics.eval_call env symbols ~source:state.source ~is_spec ~origin ~result_type
-          operation ~type_arguments
-          ~arg_types:(List.map (fun (arg : State.passed_arg) -> arg.type_) values)
-          ~arg_origins
-          ~arg_terms:(List.map (fun (arg : State.passed_arg) -> arg.term) values)
+        match operation with
+        | Runtime (Libc function_) ->
+            Intrinsics.eval_libc_call env symbols ~source:state.source ~origin
+              ~is_ghost:(is_spec || state.is_ghost) function_ result_type arg_terms
+              ~changed:(List.map snd (exits_of (entries_of values) written))
+        | _ ->
+            Intrinsics.eval_call env symbols ~source:state.source ~is_spec ~origin ~result_type
+              operation ~type_arguments
+              ~arg_types:(List.map (fun (arg : State.passed_arg) -> arg.type_) values)
+              ~arg_origins ~arg_terms
       in
       State.emit_evaluated state ev;
       let state = Places.finalize_write state pending in
@@ -496,7 +479,7 @@ let apply (state : State.t) ?(is_recursive = false) ?(arg_origins = []) ~origin 
 
 let apply_lend (state : State.t) ?(is_recursive = false) ~origin ~part_key ~part_type
     ~declared_part_type ~mode (callee : Callee.t) (values : State.passed_arg list) =
-  let env = state.env and symbols = State.symbols state in
+  let env = state.env in
   let location = Env.locate env state.source origin in
   match (callee.target, values) with
   | Intrinsic { operation = Lend Storage_at; _ }, [ storage; index ] ->
@@ -539,8 +522,7 @@ let apply_lend (state : State.t) ?(is_recursive = false) ~origin ~part_key ~part
       let state, pending_lend, written =
         havoc_mut state values ~list_modified:(Contracts.list_modified_parts env definition.path)
       in
-      let lent_term = Symbols.fresh symbols "lent" (Encoding.sort_of part_type) in
-      State.assume state (Validity_theory.make_valid_term env part_type lent_term);
+      let state, lent_term = State.fresh_valid state "lent" part_type in
       ignore
         (assume_contract_ensures state definition contract ~spec_binders:[] ~entries
            ~exits:(exits_of entries written) ~result:(Some lent_term)
@@ -567,7 +549,7 @@ let apply_lend (state : State.t) ?(is_recursive = false) ~origin ~part_key ~part
                 };
           }
       in
-      (State.note_valid state part_type lent_term, lent_term)
+      (state, lent_term)
   | _ ->
       apply state ~is_recursive ~origin ~result_type:part_type
         ~declared_result_type:declared_part_type callee values

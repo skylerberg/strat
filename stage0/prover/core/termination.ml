@@ -242,7 +242,7 @@ let create (entry_state : State.t) ~parameters ~decreases =
     | [] -> ([], [], None)
     | formulas ->
         let assumes, checks, pairs =
-          State.collect entry_state ~assume_asserts:false (fun collected ->
+          State.collect entry_state (fun collected ->
               List.map
                 (fun (formula : Mir.formula) ->
                   let term = State.eval_formula collected ~emit_checks:true formula in

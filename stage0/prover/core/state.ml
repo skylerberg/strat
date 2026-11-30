@@ -229,11 +229,28 @@ let is_in_axiom state = match state.spec with Some spec -> spec.in_axiom | None 
 let assume state fact = Obligations.assume state.sink ~under:state.condition fact
 let assumes state facts = Obligations.assumes state.sink ~under:state.condition facts
 let assume_raw state fact = Obligations.assume_raw state.sink fact
-let assert_ state check = Obligations.assert_ state.sink ~under:state.condition check
-let asserts state checks = Obligations.asserts state.sink ~under:state.condition checks
+
+let with_spec_holds_when state (check : Check.t) =
+  if check.holds_when <> [] then check
+  else
+    match state.spec with
+    | Some { holds_when = _ :: _ as holds_when; _ } -> { check with holds_when }
+    | _ -> check
+
+let assert_ state check =
+  Obligations.assert_ state.sink ~under:state.condition (with_spec_holds_when state check)
+
+let asserts state checks =
+  Obligations.asserts state.sink ~under:state.condition
+    (List.map (with_spec_holds_when state) checks)
+
 let note state item = Obligations.note state.sink item
 let notes state items = Obligations.notes state.sink items
-let emit_evaluated state ev = Obligations.emit_evaluated state.sink ~under:state.condition ev
+
+let emit_evaluated state (ev : Check.evaluated) =
+  Obligations.emit_evaluated state.sink ~under:state.condition
+    { ev with checks = List.map (with_spec_holds_when state) ev.checks }
+
 let scoped state fn = Obligations.scoped state.sink (fun () -> fn state)
 
 let scoped_under state fn =
@@ -245,12 +262,13 @@ let collect state ?assume_asserts fn =
       fn { state with condition = Logic.Boolean true })
 
 let evaluate_silently state fn =
-  let _, _, value = collect state ~assume_asserts:false fn in
+  let _, _, value = collect state fn in
   value
 
-let decide_clause_condition state ~substitution holds_when =
-  match Conditions.decide state.env ~substitution holds_when with
-  | Always | In_run _ -> Some (Types.substitute_condition substitution holds_when)
+let decide_clause_condition state holds_when =
+  match Conditions.decide state.env ~substitution:state.substitution holds_when with
+  | Always -> Some []
+  | In_run condition -> Some condition
   | Elsewhere (Some undecided) ->
       if undecided <> [] then note state (Check.Undecided undecided);
       None
@@ -308,7 +326,7 @@ let in_spec ?source ?substitution ?result ?final_result ?holds_when state =
         };
   }
 
-let enter_isolated_body ?env ?source ?substitution ?lambdas ?(bound_vars = []) ?spec ?charges
+let enter_isolated_body_internal ?source ?substitution ?lambdas ?(bound_vars = []) ?spec
     ?termination ?(callables = []) ~infos ~is_ghost state =
   let base =
     create ~sink:state.sink ~hooks:state.hooks ~lambda_costs:state.lambda_costs
@@ -316,12 +334,15 @@ let enter_isolated_body ?env ?source ?substitution ?lambdas ?(bound_vars = []) ?
       ~substitution:(Option.value substitution ~default:state.substitution)
       ~infos
       ~lambdas:(Option.value lambdas ~default:state.lambdas)
-      ~is_ghost ?spec ?charges ?termination ()
+      ~is_ghost ?spec ?termination ()
   in
-  { base with env = Option.value env ~default:state.env; bound_vars; callables }
+  { base with env = state.env; bound_vars; callables }
 
-let eval_theory_formula (state : t) ~source ~substitution ~self ~locals ~result ~binders
-    (formula : Mir.formula) =
+let enter_isolated_body ?bound_vars ?spec ?termination ~infos ~is_ghost state =
+  enter_isolated_body_internal ?bound_vars ?spec ?termination ~infos ~is_ghost state
+
+let eval_theory_formula ?(in_axiom = false) ?(limiting = []) (state : t) ~source ~substitution ~self
+    ~locals ~result ~binders (formula : Mir.formula) =
   let all_locals =
     match self with
     | Some (ty, term) -> (Locals.Core_local Self, ty, term) :: locals
@@ -335,27 +356,29 @@ let eval_theory_formula (state : t) ~source ~substitution ~self ~locals ~result 
   in
   let spec =
     {
-      in_axiom = false;
+      in_axiom;
       result;
       final_result = None;
       binders;
       holds_when = formula.holds_when;
       evaluating_requires = [];
-      limiting = [];
+      limiting;
       expected_sort =
         Encoding.sort_of (Encoding.substitute_type state.env substitution formula.type_);
     }
   in
   let base =
-    enter_isolated_body state ~source ~substitution ~infos:formula.locals ~lambdas:formula.lambdas
-      ~is_ghost:true ~spec
+    enter_isolated_body_internal state ~source ~substitution ~infos:formula.locals
+      ~lambdas:formula.lambdas ~is_ghost:true ~spec
   in
   let child = { base with locals = local_map; types = type_map; old_locals = local_map } in
   let assumptions, _checks, term =
-    collect child ~assume_asserts:false (fun collected ->
-        eval_formula collected ~emit_checks:true ~in_axiom:false formula)
+    collect child (fun collected -> eval_formula collected ~emit_checks:true ~in_axiom formula)
   in
   (term, assumptions)
+
+let as_ghost state =
+  { state with is_ghost = true; charges = None; termination = None; provided_mut = [] }
 
 let enter_pure state = { state with env = Capabilities.enter_pure state.env }
 
@@ -452,6 +475,18 @@ let note_valid state ty term =
   else { state with valid_terms = (ty, term) :: state.valid_terms }
 
 let is_known_valid state ty term = List.mem (Types.erase_views ty, term) state.valid_terms
+
+let assume_valid ?(raw = false) state ty term =
+  let ty = Types.erase_views ty in
+  let emit = if raw then assume_raw else assume in
+  emit state (Encoding.make_in_range ty term);
+  emit state (Validity_theory.make_valid_term state.env ty term);
+  note_valid state ty term
+
+let fresh_valid ?(raw = false) state label ty =
+  let ty = Types.erase_views ty in
+  let term = Symbols.fresh (symbols state) label (Encoding.sort_of ty) in
+  (assume_valid ~raw state ty term, term)
 
 let remove_locals state keys =
   List.fold_left
@@ -799,8 +834,8 @@ let bind_clauses state (clauses : Contracts.clauses) ~substitution ~entries ~exi
   in
   List.iter (fun cond -> note state (Check.Undecided cond)) clauses.undecided;
   let base =
-    enter_isolated_body state ~source:clauses.callee ~substitution ~infos:[||] ~lambdas:[||]
-      ~bound_vars:state.bound_vars ~is_ghost:true ~spec ~callables:state.callables
+    enter_isolated_body_internal state ~source:clauses.callee ~substitution ~infos:[||]
+      ~lambdas:[||] ~bound_vars:state.bound_vars ~is_ghost:true ~spec ~callables:state.callables
   in
   { base with condition = state.condition; locals; types; old_locals }
 

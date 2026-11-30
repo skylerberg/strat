@@ -89,14 +89,22 @@ let make_callback_ensures_term (fn_type : Types.function_type) callee_term calle
     ( Logic.Symbol.Callback_ensures (callee_sort :: (interleaved_sorts @ out_sorts)),
       callee_term :: (interleaved_terms @ out_terms) )
 
+let make_relation_ensures (fn_type : Types.function_type) callee_term fn_ty (rb : relation_binders)
+    =
+  make_callback_ensures_term fn_type callee_term (Encoding.sort_of fn_ty)
+    (List.map
+       (fun (index, mode, ty, in_sym) ->
+         ( mode,
+           ty,
+           Logic.Symbol in_sym,
+           Option.map (fun (sym, _) -> Logic.Symbol sym) (List.assoc_opt index rb.muts) ))
+       rb.inputs)
+    rb.result_term
+
 let emit_logic_link (state : State.t) (fn_type : Types.function_type) fn_ty callee_term =
   if is_in_the_logic fn_type && returns_value fn_type then
     let rb = make_relation_binders (State.symbols state) "rel" fn_type in
-    let holds =
-      make_callback_ensures_term fn_type callee_term (Encoding.sort_of fn_ty)
-        (List.map (fun (_, mode, ty, sym) -> (mode, ty, Logic.Symbol sym, None)) rb.inputs)
-        rb.result_term
-    in
+    let holds = make_relation_ensures fn_type callee_term fn_ty rb in
     let applied = apply_function fn_type callee_term (List.map snd rb.entries) in
     State.assume state
       (Logic.forall ~trigger:[ holds ]
@@ -152,12 +160,7 @@ let assume_formulas (target_state : State.t) (formula_state : State.t) (formulas
   in
   List.iter
     (fun (formula : Mir.formula) ->
-      let term =
-        State.eval_formula
-          (State.in_spec ~holds_when:formula.holds_when eval_state)
-          ~emit_checks:false formula
-      in
-      State.assume target_state term)
+      State.assume target_state (State.eval_formula eval_state ~emit_checks:false formula))
     formulas
 
 let assert_formulas (target_state : State.t) (formula_state : State.t) ~make_check
@@ -167,20 +170,9 @@ let assert_formulas (target_state : State.t) (formula_state : State.t) ~make_che
   in
   List.iter
     (fun (formula : Mir.formula) ->
-      let term =
-        State.eval_formula
-          (State.in_spec ~holds_when:formula.holds_when eval_state)
-          ~emit_checks:true formula
-      in
+      let term = State.eval_formula eval_state ~emit_checks:true formula in
       State.assert_ target_state (make_check ~holds_when:formula.holds_when formula term))
     formulas
-
-let fresh_valid_term (state : State.t) label ty =
-  let ty = Types.erase_views ty in
-  let term = Symbols.fresh (State.symbols state) label (Encoding.sort_of ty) in
-  State.assume state (Encoding.make_in_range ty term);
-  State.assume state (Validity_theory.make_valid_term state.env ty term);
-  (ty, term)
 
 let havoc_mut_inputs (state : State.t) ~list_modified fresh_inputs =
   List.mapi
@@ -188,8 +180,7 @@ let havoc_mut_inputs (state : State.t) ~list_modified fresh_inputs =
       match mode with
       | Language.Mode.Mut ->
           let exit_term = Calls.havoc_term state ~label:"cb_out" (list_modified pos) ty entry in
-          State.assume state (Encoding.make_in_range ty exit_term);
-          State.assume state (Validity_theory.make_valid_term state.env ty exit_term);
+          ignore (State.assume_valid state ty exit_term);
           (mode, ty, entry, Some exit_term)
       | Read | Own -> (mode, ty, entry, None))
     fresh_inputs
@@ -310,7 +301,8 @@ let check_subtyping (state : State.t) ~prefix ~inputs ~output ~list_modified ~ex
       let fresh_inputs =
         List.mapi
           (fun index (mode, ty) ->
-            let ty, term = fresh_valid_term sub_state (prefix ^ string_of_int index) ty in
+            let ty = Types.erase_views ty in
+            let _, term = State.fresh_valid sub_state (prefix ^ string_of_int index) ty in
             (mode, ty, term))
           inputs
       in
@@ -323,7 +315,7 @@ let check_subtyping (state : State.t) ~prefix ~inputs ~output ~list_modified ~ex
             (fun (_, ty, entry, ex) -> (ty, entry, ex))
             (havoc_mut_inputs sub_state ~list_modified fresh_inputs)
         in
-        let _, res_term = fresh_valid_term sub_state (prefix ^ "res") output in
+        let _, res_term = State.fresh_valid sub_state (prefix ^ "res") output in
         actual.assume_ensures sub_state exit_params res_term;
         expected.assert_ensures sub_state exit_params res_term))
 
@@ -507,17 +499,7 @@ let emit_named_axioms (state : State.t) ~(definition : Callee.definition)
   if
     ens_terms <> [] && not (List.exists (Symbols.mentions_fresh_since mark) (req_terms @ ens_terms))
   then
-    let holds =
-      make_callback_ensures_term fn_type fn_val (Encoding.sort_of fn_ty)
-        (List.map
-           (fun (index, mode, ty, in_sym) ->
-             ( mode,
-               ty,
-               Logic.Symbol in_sym,
-               Option.map (fun (sym, _) -> Logic.Symbol sym) (List.assoc_opt index rb.muts) ))
-           rb.inputs)
-        rb.result_term
-    in
+    let holds = make_relation_ensures fn_type fn_val fn_ty rb in
     State.assume state
       (Logic.forall ~trigger:[ holds ]
          ( rb.all_binders,
@@ -700,17 +682,7 @@ let generalize_lambda (state : State.t) ~(fn_type : Types.function_type) ~lam_ty
         ~bound_params:rb.all_binders
     in
     let premise = lift (Logic.conjunction premises) in
-    let holds =
-      make_callback_ensures_term fn_type lam_term (Encoding.sort_of lam_ty)
-        (List.map
-           (fun (i, mode, ty, in_sym) ->
-             ( mode,
-               ty,
-               Logic.Symbol in_sym,
-               Option.map (fun (sym, _) -> Logic.Symbol sym) (List.assoc_opt i rb.muts) ))
-           rb.inputs)
-        rb.result_term
-    in
+    let holds = make_relation_ensures fn_type lam_term lam_ty rb in
     let emit_rel stmt =
       State.assume state
         (Logic.forall ~trigger:[ holds ]
@@ -765,12 +737,13 @@ let prepare_lambda_entry (base_state : State.t) (enclosing_state : State.t) (lam
     List.fold_left
       (fun (current, entries) param_local ->
         let info = lambda_body.locals.(param_local) in
-        let ty = Encoding.substitute_type env base_state.substitution info.type_ in
+        let ty =
+          Types.erase_views (Encoding.substitute_type env base_state.substitution info.type_)
+        in
         let key = Locals.make_key lambda_body.locals param_local in
         let mode = match info.kind with Source { mode; _ } -> mode | Temporary | Lent _ -> Read in
-        let ty, term = fresh_valid_term current "lam_param" ty in
-        ( State.note_valid (State.bind current key ty term) ty term,
-          entries @ [ (key, mode, ty, term) ] ))
+        let current, term = State.fresh_valid current "lam_param" ty in
+        (State.bind current key ty term, entries @ [ (key, mode, ty, term) ]))
       (cap_state, []) lambda_body.parameters
   in
   let lam_state = State.snapshot_old lam_state in
@@ -794,7 +767,7 @@ let generalize_spec_lambda (enclosing_state : State.t) ~body_index ~captures ~la
     | Types.Function fn_type ->
         let lambda_body = enclosing_state.lambdas.(body_index) in
         let pre_facts, _, (lam_mark, lam_decl_mark, lam_state, param_entries) =
-          State.collect enclosing_state ~assume_asserts:false (fun collected ->
+          State.collect enclosing_state (fun collected ->
               prepare_lambda_entry collected enclosing_state lambda_body ~captures ~cb_opt:None)
         in
         let param_syms =
@@ -804,16 +777,13 @@ let generalize_spec_lambda (enclosing_state : State.t) ~body_index ~captures ~la
         in
         let lam_state =
           {
-            lam_state with
-            is_ghost = true;
+            (State.as_ghost lam_state) with
             bound_vars = param_syms @ enclosing_state.bound_vars;
-            charges = None;
             infos = lambda_body.locals;
-            provided_mut = [];
           }
         in
         let body_facts, body_checks, (out : State.outcome) =
-          State.collect lam_state ~assume_asserts:false (fun body_state ->
+          State.collect lam_state (fun body_state ->
               State.lower_statements body_state lambda_body.code.statements)
         in
         let body_facts = if body_checks = [] then body_facts else [] in
@@ -1086,7 +1056,11 @@ let try_canonical_lambda (enclosing_state : State.t) ~(lambda_body : Mir.body) ~
       binders =
         List.map
           (fun (_, ty, sym, _, sort) ->
-            (sym, sort, Validity_theory.make_valid_term env ty (Logic.Symbol sym)))
+            let term = Logic.Symbol sym in
+            ( sym,
+              sort,
+              Logic.( &&& ) (Encoding.make_in_range ty term)
+                (Validity_theory.make_valid_term env ty term) ))
           param_binders;
       holds_when = [];
       evaluating_requires = [];
@@ -1275,10 +1249,7 @@ let apply_unknown_indirect (state : State.t) ~callee_term ~fn_ty ~(fn_type : Typ
     ||
     match knowledge with
     | Some (State.Lambda_body { body; _ }) when body < Array.length state.lambdas ->
-        Mir.Call_edges.body_may_abort
-          { interface = env.lookups.interface; mir = env.lookups.mir }
-          state.substitution ~lambdas:state.lambdas state.lambdas.(body)
-          ~may_abort:env.lookups.may_abort
+        body_may_abort state state.lambdas.(body)
     | _ -> not (Types.states_no_allocation fn_type.costs)
   in
   let is_unspecified_ghost = is_ghost && fn_may_abort in
@@ -1290,12 +1261,10 @@ let apply_unknown_indirect (state : State.t) ~callee_term ~fn_ty ~(fn_type : Typ
   in
   let after_state =
     if is_unspecified_ghost then after_state
-    else (
+    else if is_spec then (
       State.assume after_state (Encoding.make_in_range result_type result);
-      if is_spec then after_state
-      else (
-        State.assume after_state (Validity_theory.make_valid_term env result_type result);
-        State.note_valid after_state result_type result))
+      after_state)
+    else State.assume_valid after_state result_type result
   in
   (if not is_unspecified_ghost then
      match knowledge with
@@ -1336,6 +1305,10 @@ let apply_indirect (state : State.t) ~callee_term ~fn_ty ~(values : State.passed
     | _ -> Env.raise_unsupported location Unreadable_function_value
   in
   let knowledge = State.find_callable state callee_term in
+  let fallback () =
+    apply_unknown_indirect state ~callee_term ~fn_ty ~fn_type ~knowledge ~values ~location
+      ~result_type ~declared_result_type
+  in
   match knowledge with
   | Some (State.Named_function { path; instantiation; _ }) -> (
       let resolved =
@@ -1352,9 +1325,5 @@ let apply_indirect (state : State.t) ~callee_term ~fn_ty ~(values : State.passed
                 termination.check_call state ~origin resolved (Calls.entries_of values))
               state.termination;
           Calls.apply state ~is_recursive ~origin ~result_type ~declared_result_type resolved values
-      | Function_value | Intrinsic _ ->
-          apply_unknown_indirect state ~callee_term ~fn_ty ~fn_type ~knowledge ~values ~location
-            ~result_type ~declared_result_type)
-  | _ ->
-      apply_unknown_indirect state ~callee_term ~fn_ty ~fn_type ~knowledge ~values ~location
-        ~result_type ~declared_result_type
+      | Function_value | Intrinsic _ -> fallback ())
+  | _ -> fallback ()

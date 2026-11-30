@@ -23,7 +23,7 @@ type call_kind =
 let is_plain (env : Env.t) ty =
   Interface.Impls.is_plain env.lookups.interface ~list_bounds:env.bounds ty
 
-let list_promises (_env : Env.t) (source : Env.source) locals (costs : Mir.cost list) ~inherited
+let list_promises (source : Env.source) locals (costs : Mir.cost list) ~inherited
     ~counts_provider_potential =
   List.filter_map
     (fun (clause : Mir.cost) ->
@@ -282,46 +282,38 @@ let check_promise_amounts (start : State.t) (promises : promise list) ~output =
         ignore (State.eval_formula eval_state ~emit_checks:true amount_formula))
     promises
 
-let check_promise ?cited ~substitution (clause_entry_state : State.t) (promise : promise)
-    ~(at : State.t) ~result ~final_result ~location =
+let check_promise ~substitution (clause_entry_state : State.t) (promise : promise) ~(at : State.t)
+    ~result ~final_result ~location =
   let holds_when = promise.clause.holds_when in
-  match Conditions.decide at.env ~substitution holds_when with
-  | Elsewhere _ -> ()
-  | Always | In_run _ ->
-      let spent = State.lookup_spent at promise.counter in
-      let amount_formula =
-        match promise.clause.bound with Order_of f | At_most f | Exactly f -> f
-      in
-      let substituted_holds_when = Types.substitute_condition substitution holds_when in
-      let eval_state =
-        State.in_spec ~source:promise.written_in ~substitution ?result ?final_result
-          ~holds_when:substituted_holds_when
-          { clause_entry_state with sink = at.sink; condition = at.condition }
-      in
-      let amount = State.eval_formula eval_state ~emit_checks:true amount_formula in
-      let goal =
-        match promise.counter.counting with
-        | Units -> Logic.less_equal spent (Costs.bound amount)
-        | Exactly -> Logic.equal spent amount
-        | At_most -> Logic.less_equal spent amount
-      in
-      let counting : Catalog.Prover.counting =
-        match promise.counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
-      and clause = Env.quote promise.written_in promise.clause.origin in
-      let obligation : Catalog.Prover.obligation =
-        Cost_promise
-          {
-            unstated = [];
-            promise =
-              (if promise.inherited then
-                 Inherited_promise
-                   { counting; promiser = Contracts.find_promiser promise.written_in; clause }
-               else Own_promise { counting; clause });
-          }
-      in
-      State.assert_ at
-        (Check.make ?cited ~holds_when:substituted_holds_when ~cost_comparison:(spent, amount)
-           location obligation goal)
+  let spent = State.lookup_spent at promise.counter in
+  let amount_formula = match promise.clause.bound with Order_of f | At_most f | Exactly f -> f in
+  let eval_state =
+    State.in_spec ~source:promise.written_in ~substitution ?result ?final_result ~holds_when
+      { clause_entry_state with sink = at.sink; condition = at.condition }
+  in
+  let amount = State.eval_formula eval_state ~emit_checks:true amount_formula in
+  let goal =
+    match promise.counter.counting with
+    | Units -> Logic.less_equal spent (Costs.bound amount)
+    | Exactly -> Logic.equal spent amount
+    | At_most -> Logic.less_equal spent amount
+  in
+  let counting : Catalog.Prover.counting =
+    match promise.counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
+  and clause = Env.quote promise.written_in promise.clause.origin in
+  let obligation : Catalog.Prover.obligation =
+    Cost_promise
+      {
+        unstated = [];
+        promise =
+          (if promise.inherited then
+             Inherited_promise
+               { counting; promiser = Contracts.find_promiser promise.written_in; clause }
+           else Own_promise { counting; clause });
+      }
+  in
+  State.assert_ at
+    (Check.make ~holds_when ~cost_comparison:(spent, amount) location obligation goal)
 
 let with_tracker (state : State.t) f =
   if state.is_ghost || State.is_spec state || state.costs.spent = [] then state
@@ -379,7 +371,7 @@ let eval_declared_potential (state : State.t) ty term =
     Potentials.compute_declared_potential state.env ~eval_formula:(State.eval_theory_formula state)
       ty term
   in
-  List.iter (State.assume_raw state) assumptions;
+  State.assumes state assumptions;
   potential
 
 let spend_potential_delta (state : State.t) delta =
@@ -429,12 +421,11 @@ let spend_operation (tracker : State.cost_tracker) ~(after : State.t) ?(note = f
         amount)
 
 let spend_step (state : State.t) =
-  if state.is_ghost || State.is_spec state || state.costs.spent = [] then state
-  else
-    State.spend state (fun (counter : Costs.counter) ->
-        match (counter.resource, counter.counting) with
-        | Metric Time, Units -> Logic.int 1
-        | _ -> Costs.zero)
+  with_tracker state (fun _ ->
+      State.spend state (fun (counter : Costs.counter) ->
+          match (counter.resource, counter.counting) with
+          | Metric Time, Units -> Logic.int 1
+          | _ -> Costs.zero))
 
 let is_indirect (env : Env.t) (ty : Types.ty) variant =
   match (ty, variant) with
@@ -532,10 +523,10 @@ let spend_forgotten roots ~(before : State.t) ~(after : State.t) =
             if counter.amortized then counted else Costs.zero))
 
 let spend_provided (state : State.t) potential =
-  if state.is_ghost || State.is_spec state || state.costs.spent = [] then state
-  else
-    State.spend state (fun (counter : Costs.counter) ->
-        if counter.amortized || counter.counting <> Units then Costs.zero else Lazy.force potential)
+  with_tracker state (fun _ ->
+      State.spend state (fun (counter : Costs.counter) ->
+          if counter.amortized || counter.counting <> Units then Costs.zero
+          else Lazy.force potential))
 
 let spend_wait_for_tasks (state : State.t) =
   with_tracker state (fun _ ->

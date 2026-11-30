@@ -58,13 +58,16 @@ let list_integer_instances (lookups : Lookups.t) (path : Path.t) =
   |> List.filter (fun (shown, _) -> shown <> [])
 
 let prove_for_instances lookups path prove_with =
-  match list_integer_instances lookups path with
-  | [] -> prove_with Types.no_substitution
-  | instances ->
-      let outcomes =
-        List.map
-          (fun (builtins, substitution) ->
-            let outcome : Obligation.outcome = prove_with substitution in
+  let instances =
+    match list_integer_instances lookups path with
+    | [] -> [ ([], Types.no_substitution) ]
+    | instances -> instances
+  in
+  let outcomes =
+    List.filter_map
+      (fun (builtins, substitution) ->
+        Option.map
+          (fun (outcome : Obligation.outcome) ->
             {
               outcome with
               obligations =
@@ -73,9 +76,10 @@ let prove_for_instances lookups path prove_with =
                     { obligation with instance = { obligation.instance with builtins } })
                   outcome.obligations;
             })
-          instances
-      in
-      Verify.merge_outcomes outcomes
+          (prove_with substitution))
+      instances
+  in
+  match outcomes with [] -> Not_proven_here | _ -> Obligations (Verify.merge_outcomes outcomes)
 
 let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
   try
@@ -90,32 +94,12 @@ let prove (lookups : Lookups.t) (key : Resolve.Names.key) =
         match Verify.verify_law_proof lookups source ~path:key.path with
         | Some outcome -> Obligations outcome
         | None -> Not_proven_here)
-    | Impl_interface _ -> (
-        let outcomes =
-          List.filter_map
-            (fun (builtins, substitution) ->
-              Option.map
-                (fun (outcome : Obligation.outcome) ->
-                  {
-                    outcome with
-                    obligations =
-                      List.map
-                        (fun (obligation : Obligation.t) ->
-                          { obligation with instance = { obligation.instance with builtins } })
-                        outcome.obligations;
-                  })
-                (Verify.verify_impl ~substitution lookups source ~path:key.path))
-            (match list_integer_instances lookups key.path with
-            | [] -> [ ([], Types.no_substitution) ]
-            | instances -> instances)
-        in
-        match outcomes with
-        | [] -> Not_proven_here
-        | _ -> Obligations (Verify.merge_outcomes outcomes))
+    | Impl_interface _ ->
+        prove_for_instances lookups key.path (fun substitution ->
+            Verify.verify_impl ~substitution lookups source ~path:key.path)
     | Function_interface _ | Test_interface _ | Theorem_interface _ ->
-        Obligations
-          (prove_for_instances lookups key.path (fun substitution ->
-               Verify.verify_function ~substitution lookups source ~path:key.path))
+        prove_for_instances lookups key.path (fun substitution ->
+            Some (Verify.verify_function ~substitution lookups source ~path:key.path))
     | Constant_interface _ -> Obligations (Verify.verify_constant lookups source ~path:key.path)
     | Type_interface _ ->
         let has_clauses =

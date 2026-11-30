@@ -165,31 +165,20 @@ let axioms_for_contract (env : Env.t) (symbols : Symbols.t) ~eval_formula ~induc
     in
     (substitution, matched_args, self, List.rev locals)
   in
-  let eval_conditional ~source ~substitution ~self ~locals ~result (formula : Mir.formula) =
-    match Conditions.decide env ~substitution formula.holds_when with
-    | Elsewhere (Some undecided) ->
-        note_undecided undecided;
-        `Skipped
-    | Elsewhere None -> `Skipped
-    | Always | In_run _ -> (
-        try `Evaluated (eval_formula ~source ~substitution ~self ~locals ~result ~binders formula)
-        with Env.Unsupported _ -> `Unsupported)
+  let eval_clause ~source ~substitution ~self ~locals ~result (formula : Mir.formula) =
+    try Some (eval_formula ~source ~substitution ~self ~locals ~result ~binders formula)
+    with Env.Unsupported _ -> None
   in
   let eval_requirement_list (clauses : Contracts.clauses) requirements =
+    List.iter note_undecided clauses.undecided;
     let substitution, _, self, locals = bind_for_clauses clauses in
     List.fold_left
       (fun acc (requirement : Mir.requirement) ->
-        match acc with
-        | None -> None
-        | Some collected -> (
-            match
-              eval_conditional ~source:clauses.callee ~substitution ~self ~locals ~result:None
-                requirement.clause
-            with
-            | `Skipped -> acc
-            | `Unsupported -> None
-            | `Evaluated (term, assumptions) ->
-                Some (Logic.conjunction (term :: assumptions) :: collected)))
+        Option.bind acc (fun collected ->
+            Option.map
+              (fun (term, assumptions) -> Logic.conjunction (term :: assumptions) :: collected)
+              (eval_clause ~source:clauses.callee ~substitution ~self ~locals ~result:None
+                 requirement.clause)))
       (Some []) requirements
     |> Option.map List.rev
   in
@@ -210,6 +199,7 @@ let axioms_for_contract (env : Env.t) (symbols : Symbols.t) ~eval_formula ~induc
       let evaluated_ensures =
         List.concat_map
           (fun (clauses : Contracts.clauses) ->
+            List.iter note_undecided clauses.undecided;
             let substitution, matched_args, self, locals = bind_for_clauses clauses in
             let law_ind =
               find_law_induction_premise env ~induction_bound clauses ~substitution
@@ -226,12 +216,10 @@ let axioms_for_contract (env : Env.t) (symbols : Symbols.t) ~eval_formula ~induc
                 let ind_premise = Logic.( &&& ) law recursive in
                 List.filter_map
                   (fun ensured ->
-                    match
-                      eval_conditional ~source:clauses.callee ~substitution ~self ~locals
-                        ~result:(Some applied) ensured
-                    with
-                    | `Evaluated (term, assumptions) -> Some (ind_premise, term, assumptions)
-                    | `Skipped | `Unsupported -> None)
+                    Option.map
+                      (fun (term, assumptions) -> (ind_premise, term, assumptions))
+                      (eval_clause ~source:clauses.callee ~substitution ~self ~locals
+                         ~result:(Some applied) ensured))
                   clauses.ensures
             | _ -> [])
           (Contracts.list_clause_sets contract)
@@ -291,7 +279,12 @@ let axioms_for_contract (env : Env.t) (symbols : Symbols.t) ~eval_formula ~induc
           (can_call_intro @ assume_axioms, [ base_premise; body ])
       | None ->
           let result_valid_axioms =
-            match Option.map (fun ty -> make_validity ty applied) result_type with
+            match
+              Option.map
+                (fun ty ->
+                  Logic.( &&& ) (Encoding.make_in_range ty applied) (make_validity ty applied))
+                result_type
+            with
             | Some valid_result when valid_result <> Logic.Boolean true ->
                 [ Logic.forall ~trigger (binder_sorts, Logic.( ==> ) base_premise valid_result) ]
             | _ -> []
@@ -366,11 +359,13 @@ let axioms_for_trait_laws (env : Env.t) ~eval_formula ~with_limiting ?below
                 let ty = Encoding.substitute_type env substitution param_ty in
                 let label = Option.value ~default:"law" (Mir.find_local_name local) in
                 let symbol = Symbols.make_variable label ~numbers:[ index ] in
+                let term = Logic.Symbol symbol in
                 ( local,
                   symbol,
                   ty,
                   Encoding.sort_of ty,
-                  Validity_theory.make_valid_term env ty (Logic.Symbol symbol) ))
+                  Logic.( &&& ) (Encoding.make_in_range ty term)
+                    (Validity_theory.make_valid_term env ty term) ))
               law.parameters
           in
           match bound_law_parameters env bound_params ~below with

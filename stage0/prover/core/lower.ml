@@ -46,13 +46,12 @@ let lift_quantified_assumptions binder sort domain match_term match_assumes body
   List.filter_map (lift domain) match_assumes @ List.filter_map (lift guard) body_assumes
 
 let havoc_places (state : State.t) places =
-  let env = state.env and symbols = State.symbols state in
+  let env = state.env in
   List.fold_left
     (fun current place ->
       let ty = Encoding.compute_place_type env state.substitution state.infos place in
-      let fresh = Symbols.fresh symbols "provided.mut" (Encoding.sort_of ty) in
-      State.assume current (Validity_theory.make_valid_term env ty fresh);
-      State.note_valid (Places.write_place current place fresh) ty fresh)
+      let current, fresh = State.fresh_valid current "provided.mut" ty in
+      Places.write_place current place fresh)
     state places
 
 let havoc_provided_mut (state : State.t) = havoc_places state state.provided_mut
@@ -73,9 +72,7 @@ let emit_bit_vector_check (state : State.t) ~location ~origin ?(holds_when = [])
     ~named eval_isolated =
   let env = state.env and symbols = State.symbols state in
   if not (is_test env) then
-    let iso_sink =
-      Obligations.create_collector ~assume_asserts:false env symbols (Obligations.axioms state.sink)
-    in
+    let iso_sink = Obligations.create_collector env symbols (Obligations.axioms state.sink) in
     let iso_base =
       State.create ~sink:iso_sink ~hooks:state.hooks ~lambda_costs:state.lambda_costs
         ~source:state.source ~substitution:state.substitution ~infos:state.infos
@@ -249,7 +246,7 @@ and lower_choice (state : State.t) (choice : Mir.choice) : State.block_outcome =
 
 and eval_spec_block (state : State.t) ~expected_sort (block : Mir.block) =
   let assumes, checks, out =
-    State.collect state ~assume_asserts:false (fun local_state ->
+    State.collect state (fun local_state ->
         lower_block (State.with_spec_sort local_state expected_sort) block)
   in
   let after, term =
@@ -371,14 +368,13 @@ and lower_spec_for_quantifier (state : State.t) ~quantifier ~decides ~start ~sto
       ~prefix_assumes ~prefix_checks
       ~run_match:(fun inner_state ->
         let assumes, checks, bind_out =
-          State.collect inner_state ~assume_asserts:false (fun local_state ->
+          State.collect inner_state (fun local_state ->
               lower_statements local_state bindings.statements)
         in
         (Option.value bind_out.fallthrough ~default:inner_state, Logic.Boolean true, assumes, checks))
       ~run_body:(fun after_bind ->
         let assumes, checks, body_out =
-          State.collect after_bind ~assume_asserts:false (fun local_state ->
-              lower_statements local_state body.statements)
+          State.collect after_bind (fun local_state -> lower_statements local_state body.statements)
         in
         let holds =
           match body_out.fallthrough with
@@ -393,29 +389,30 @@ and lower_spec_for_quantifier (state : State.t) ~quantifier ~decides ~start ~sto
   State.continue_with (State.bind state decides_key Types.bool formula)
 
 and lower_ghost_assert (state : State.t) ~location ~(condition : Mir.formula) ~by_bit_vector =
-  let in_axiom = State.is_in_axiom state in
-  let eval_state = State.in_spec ~holds_when:condition.holds_when state in
-  let term = eval_formula eval_state ~emit_checks:(not in_axiom) ~in_axiom condition in
-  if not in_axiom then
-    if by_bit_vector then
-      let named =
-        List.filter_map
-          (fun parameter ->
-            match condition.locals.(parameter) with
-            | { kind = Source { local; _ }; type_; _ } -> Some (local, type_)
-            | { kind = Temporary | Lent _; _ } -> None)
-          condition.parameters
-      in
-      emit_bit_vector_check state ~location ~origin:condition.origin
-        ~holds_when:condition.holds_when ~assumed:[ term ] ~named (fun iso_state ->
-          eval_formula
-            (State.in_spec ~holds_when:condition.holds_when iso_state)
-            ~emit_checks:false condition)
-    else if not (is_test state.env) then
-      State.assert_ state
-        (Check.make ~holds_when:condition.holds_when location
-           (Assertion_may_fail { clause = Env.quote state.source condition.origin })
-           term);
+  (match State.decide_clause_condition state condition.holds_when with
+  | None -> ()
+  | Some holds_when ->
+      let condition = { condition with holds_when } in
+      let in_axiom = State.is_in_axiom state in
+      let term = eval_formula state ~emit_checks:(not in_axiom) ~in_axiom condition in
+      if not in_axiom then
+        if by_bit_vector then
+          let named =
+            List.filter_map
+              (fun parameter ->
+                match condition.locals.(parameter) with
+                | { kind = Source { local; _ }; type_; _ } -> Some (local, type_)
+                | { kind = Temporary | Lent _; _ } -> None)
+              condition.parameters
+          in
+          emit_bit_vector_check state ~location ~origin:condition.origin ~holds_when
+            ~assumed:[ term ] ~named (fun iso_state ->
+              eval_formula iso_state ~emit_checks:false condition)
+        else if not (is_test state.env) then
+          State.assert_ state
+            (Check.make ~holds_when location
+               (Assertion_may_fail { clause = Env.quote state.source condition.origin })
+               term));
   State.continue_with state
 
 and lower_assert_by_bit_vector (state : State.t) ~location ~origin ~names ~condition ~code =
@@ -432,16 +429,7 @@ and lower_assert_by_bit_vector (state : State.t) ~location ~origin ~names ~condi
     (fun (after_state, _) ->
       let cond = Places.read_operand after_state condition in
       emit_bit_vector_check after_state ~location ~origin ~assumed:[ cond ] ~named (fun iso_state ->
-          let iso_state =
-            State.enter_pure
-              {
-                iso_state with
-                is_ghost = true;
-                charges = None;
-                termination = None;
-                provided_mut = [];
-              }
-          in
+          let iso_state = State.enter_pure (State.as_ghost iso_state) in
           match (lower_block iso_state code).value with
           | Some (iso_after, _) -> Places.read_operand iso_after condition
           | None -> Symbols.fresh (State.symbols state) "diverged" Logic.Bool))
@@ -544,7 +532,7 @@ and lower_provide (state : State.t) ~target ~provided ~body : State.outcome =
       { fallthrough = Some next_state; exits }
 
 and lower_resume (state : State.t) ~winner ~exits : State.outcome =
-  let env = state.env and symbols = State.symbols state in
+  let env = state.env in
   let winner_term = Places.read_place state { root = Local winner; projections = [] } in
   let arm_outcomes =
     List.mapi
@@ -559,10 +547,8 @@ and lower_resume (state : State.t) ~winner ~exits : State.outcome =
                 let ty =
                   Encoding.substitute_type env state.substitution state.infos.(ret_local).type_
                 in
-                let fresh = Symbols.fresh symbols "resume.ret" (Encoding.sort_of ty) in
-                State.assume arm_state (Encoding.make_in_range ty fresh);
-                State.assume arm_state (Validity_theory.make_valid_term env ty fresh);
-                State.note_valid (State.bind arm_state key ty fresh) ty fresh
+                let arm_state, fresh = State.fresh_valid arm_state "resume.ret" ty in
+                State.bind arm_state key ty fresh
           | None -> arm_state
         in
         lower_statements arm_state exit.resumed.statements)
@@ -736,7 +722,12 @@ and lower_fork (state : State.t) ~concurrent ~branches ~exits : State.outcome =
       in
       Option.map
         (fun (seq_state : State.t) ->
-          ({ seq_state with termination = state.termination }, seq_assumes))
+          ( {
+              seq_state with
+              condition = Check.conjoin state.condition seq_state.condition;
+              termination = state.termination;
+            },
+            seq_assumes ))
         seq_opt
   in
   let outcome_state_opt =
@@ -744,7 +735,7 @@ and lower_fork (state : State.t) ~concurrent ~branches ~exits : State.outcome =
     | [] ->
         Option.map
           (fun (normal_state, seq_assumes) ->
-            List.iter (State.assume_raw state) seq_assumes;
+            State.assumes state seq_assumes;
             normal_state)
           normal_result_opt
     | (_, ({ winner = winner_local; _ } : State.cancel_exit)) :: _ ->
@@ -789,7 +780,7 @@ and lower_fork (state : State.t) ~concurrent ~branches ~exits : State.outcome =
           | Some (normal_state, seq_assumes) ->
               let is_winner_zero = Logic.equal winner_sym (Logic.int 0) in
               let normal_cond = Check.conjoin is_winner_zero normal_state.condition in
-              State.assumes { state with condition = is_winner_zero } seq_assumes;
+              State.assumes (State.restrict state is_winner_zero) seq_assumes;
               {
                 (State.bind normal_state winner_key winner_ty winner_sym) with
                 condition = normal_cond;
@@ -1096,7 +1087,15 @@ and run_formula_block (state : State.t) ~in_axiom (formula : Mir.formula) =
         charges = None;
         termination = (if in_axiom then None else state.termination);
         provided_mut = [];
-        spec = Some { base_spec with in_axiom; expected_sort };
+        spec =
+          Some
+            {
+              base_spec with
+              in_axiom;
+              holds_when =
+                (if base_spec.holds_when <> [] then base_spec.holds_when else formula.holds_when);
+              expected_sort;
+            };
       }
   in
   let binder_sorts = List.map (fun (sym, sort, _) -> (sym, sort)) base_spec.binders in
@@ -1116,8 +1115,8 @@ and eval_formula (state : State.t) ~emit_checks ?(in_axiom = false) (formula : M
   if emit_checks && not in_axiom then run_formula_block state ~in_axiom formula
   else
     let assumptions, _, term =
-      State.collect { state with condition = Logic.Boolean true } ~assume_asserts:false
-        (fun collected -> run_formula_block collected ~in_axiom formula)
+      State.collect { state with condition = Logic.Boolean true } (fun collected ->
+          run_formula_block collected ~in_axiom formula)
     in
     State.assumes state assumptions;
     term
@@ -1136,39 +1135,7 @@ let lower_body (state : State.t) (body : Mir.body) : State.outcome =
 let eval_formula_for_axiom ~axioms ~lambda_costs (env : Env.t) (symbols : Symbols.t)
     ?(in_axiom = true) ?(limiting = []) ~source ~substitution ~self ~locals ~result ~binders
     (formula : Mir.formula) =
-  let sink = Obligations.create_collector ~assume_asserts:false env symbols axioms in
-  let all_locals =
-    match self with
-    | Some (ty, term) -> (Locals.Core_local Self, ty, term) :: locals
-    | None -> locals
-  in
-  let local_map =
-    List.fold_left (fun map (key, _, term) -> Locals.add key term map) Locals.empty all_locals
-  and type_map =
-    List.fold_left (fun map (key, ty, _) -> Locals.add key ty map) Locals.empty all_locals
-  in
-  let expected_sort = Encoding.sort_of (Encoding.substitute_type env substitution formula.type_) in
-  let state =
-    {
-      (State.create ~sink ~hooks ~lambda_costs ~source ~substitution ~infos:formula.locals
-         ~lambdas:formula.lambdas ~is_ghost:true
-         ~spec:
-           {
-             in_axiom;
-             result;
-             final_result = None;
-             binders;
-             holds_when = formula.holds_when;
-             evaluating_requires = [];
-             limiting;
-             expected_sort;
-           }
-         ())
-      with
-      locals = local_map;
-      types = type_map;
-      old_locals = local_map;
-    }
-  in
-  let term = run_formula_block state ~in_axiom formula in
-  (term, Obligations.collected_assumptions sink)
+  let sink = Obligations.create_collector env symbols axioms in
+  let base = State.create ~sink ~hooks ~lambda_costs ~source ~substitution () in
+  State.eval_theory_formula ~in_axiom ~limiting base ~source ~substitution ~self ~locals ~result
+    ~binders formula
