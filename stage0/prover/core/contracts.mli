@@ -1,4 +1,5 @@
 val read_source_at_key : Lookups.t -> Names.key -> State.source
+val names_hidden_definition : State.environment -> Mir.formula -> bool
 
 val find_source :
   Lookups.t -> Path.t -> (State.source * Types.substitution * Interface.form_origin) option
