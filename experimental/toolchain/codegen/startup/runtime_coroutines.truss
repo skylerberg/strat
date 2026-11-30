@@ -1,0 +1,364 @@
+fn runtime_coroutines() -> String {
+  """
+
+  static size_t truss_stack_size(void) {
+    struct rlimit limit;
+    size_t stack = (size_t)8 << 20;
+    if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+        limit.rlim_cur >= ((rlim_t)1 << 16) && limit.rlim_cur <= ((rlim_t)1 << 30))
+      stack = (size_t)limit.rlim_cur;
+    return stack;
+  }
+
+  static void truss_thread_signal_stack_install(void) {
+    stack_t stack;
+    memset(&stack, 0, sizeof stack);
+    stack.ss_sp = malloc(65536);
+    if (stack.ss_sp == NULL) return;
+    stack.ss_size = 65536;
+    if (sigaltstack(&stack, NULL) != 0) free(stack.ss_sp);
+  }
+
+  static void truss_thread_attributes(pthread_attr_t *attributes) {
+    pthread_attr_init(attributes);
+    pthread_attr_setstacksize(attributes, truss_stack_size());
+  }
+
+  #if defined(__has_feature)
+  #if __has_feature(address_sanitizer)
+  #define TRUSS_ADDRESS_SANITIZER 1
+  #endif
+  #if __has_feature(thread_sanitizer)
+  #define TRUSS_THREAD_SANITIZER 1
+  #endif
+  #endif
+  #if defined(__SANITIZE_ADDRESS__) && !defined(TRUSS_ADDRESS_SANITIZER)
+  #define TRUSS_ADDRESS_SANITIZER 1
+  #endif
+  #if defined(__SANITIZE_THREAD__) && !defined(TRUSS_THREAD_SANITIZER)
+  #define TRUSS_THREAD_SANITIZER 1
+  #endif
+
+  #ifdef TRUSS_ADDRESS_SANITIZER
+  void __sanitizer_start_switch_fiber(void **fake_stack_save, const void *bottom, size_t size);
+  void __sanitizer_finish_switch_fiber(void *fake_stack_save, const void **bottom_old,
+                                       size_t *size_old);
+  void __asan_unpoison_memory_region(void const volatile *address, size_t size);
+  #endif
+  #ifdef TRUSS_THREAD_SANITIZER
+  void *__tsan_get_current_fiber(void);
+  void *__tsan_create_fiber(unsigned flags);
+  void __tsan_destroy_fiber(void *fiber);
+  void __tsan_switch_to_fiber(void *fiber, unsigned flags);
+  const char *__tsan_default_options(void);
+  __attribute__((visibility("default"), used)) const char *__tsan_default_options(void) {
+    return "halt_on_error=1";
+  }
+  #endif
+
+  #define TRUSS_STACK_CACHE 64
+
+  static pthread_mutex_t truss_stack_lock = PTHREAD_MUTEX_INITIALIZER;
+  static void *truss_stack_cache[TRUSS_STACK_CACHE];
+  static size_t truss_stack_cached;
+  static size_t truss_stack_bytes;
+  static size_t truss_stack_guard;
+
+  static void *truss_stack_acquire(void) {
+    pthread_mutex_lock(&truss_stack_lock);
+    if (truss_stack_bytes == 0) {
+      size_t page = (size_t)sysconf(_SC_PAGESIZE);
+      truss_stack_guard = page;
+      truss_stack_bytes = (truss_stack_size() + page - 1) / page * page;
+    }
+    void *low = truss_stack_cached > 0 ? truss_stack_cache[--truss_stack_cached] : NULL;
+    pthread_mutex_unlock(&truss_stack_lock);
+    if (low != NULL) return low;
+    int flags = MAP_PRIVATE | MAP_ANON;
+  #ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+  #endif
+  #ifdef MAP_STACK
+    flags |= MAP_STACK;
+  #endif
+    char *mapping = mmap(NULL, truss_stack_guard + truss_stack_bytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (mapping == MAP_FAILED) truss_out_of_memory();
+    if (mprotect(mapping, truss_stack_guard, PROT_NONE) != 0) truss_out_of_memory();
+    return mapping + truss_stack_guard;
+  }
+
+  static void truss_stack_release(void *low) {
+  #ifdef TRUSS_ADDRESS_SANITIZER
+    __asan_unpoison_memory_region(low, truss_stack_bytes);
+  #endif
+    pthread_mutex_lock(&truss_stack_lock);
+    if (truss_stack_cached < TRUSS_STACK_CACHE) {
+      truss_stack_cache[truss_stack_cached++] = low;
+      low = NULL;
+    }
+    pthread_mutex_unlock(&truss_stack_lock);
+    if (low != NULL) munmap((char *)low - truss_stack_guard, truss_stack_guard + truss_stack_bytes);
+  }
+
+  struct truss_context {
+    void *stack_pointer;
+  };
+
+  void truss_context_switch(struct truss_context *from, const struct truss_context *to);
+
+  #ifdef __APPLE__
+  #define TRUSS_ASSEMBLY_NAME(name) "_" name
+  #else
+  #define TRUSS_ASSEMBLY_NAME(name) name
+  #endif
+
+  #if defined(__x86_64__)
+  __asm__(".text\n"
+          ".globl " TRUSS_ASSEMBLY_NAME("truss_context_switch") "\n"
+          ".p2align 4\n"
+          TRUSS_ASSEMBLY_NAME("truss_context_switch") ":\n"
+          "  pushq %rbp\n"
+          "  pushq %rbx\n"
+          "  pushq %r12\n"
+          "  pushq %r13\n"
+          "  pushq %r14\n"
+          "  pushq %r15\n"
+          "  movq %rsp, (%rdi)\n"
+          "  movq (%rsi), %rsp\n"
+          "  popq %r15\n"
+          "  popq %r14\n"
+          "  popq %r13\n"
+          "  popq %r12\n"
+          "  popq %rbx\n"
+          "  popq %rbp\n"
+          "  retq\n");
+
+  static void truss_context_start(struct truss_context *context, void *low, size_t size, void (*entry)(void)) {
+    uint64_t *top = (uint64_t *)(((uintptr_t)low + size) & ~(uintptr_t)15);
+    *--top = 0;
+    *--top = (uint64_t)(uintptr_t)entry;
+    for (int saved = 0; saved < 6; saved++) *--top = 0;
+    context->stack_pointer = top;
+  }
+  #elif defined(__aarch64__)
+  __asm__(".text\n"
+          ".globl " TRUSS_ASSEMBLY_NAME("truss_context_switch") "\n"
+          ".p2align 2\n"
+          TRUSS_ASSEMBLY_NAME("truss_context_switch") ":\n"
+          "  sub sp, sp, #160\n"
+          "  stp x19, x20, [sp, #0]\n"
+          "  stp x21, x22, [sp, #16]\n"
+          "  stp x23, x24, [sp, #32]\n"
+          "  stp x25, x26, [sp, #48]\n"
+          "  stp x27, x28, [sp, #64]\n"
+          "  stp x29, x30, [sp, #80]\n"
+          "  stp d8, d9, [sp, #96]\n"
+          "  stp d10, d11, [sp, #112]\n"
+          "  stp d12, d13, [sp, #128]\n"
+          "  stp d14, d15, [sp, #144]\n"
+          "  mov x9, sp\n"
+          "  str x9, [x0]\n"
+          "  ldr x9, [x1]\n"
+          "  mov sp, x9\n"
+          "  ldp x19, x20, [sp, #0]\n"
+          "  ldp x21, x22, [sp, #16]\n"
+          "  ldp x23, x24, [sp, #32]\n"
+          "  ldp x25, x26, [sp, #48]\n"
+          "  ldp x27, x28, [sp, #64]\n"
+          "  ldp x29, x30, [sp, #80]\n"
+          "  ldp d8, d9, [sp, #96]\n"
+          "  ldp d10, d11, [sp, #112]\n"
+          "  ldp d12, d13, [sp, #128]\n"
+          "  ldp d14, d15, [sp, #144]\n"
+          "  add sp, sp, #160\n"
+          "  ret\n");
+
+  static void truss_context_start(struct truss_context *context, void *low, size_t size, void (*entry)(void)) {
+    uint64_t *top = (uint64_t *)(((uintptr_t)low + size) & ~(uintptr_t)15);
+    uint64_t *saved = top - 20;
+    memset(saved, 0, 160);
+    saved[11] = (uint64_t)(uintptr_t)entry;
+    context->stack_pointer = saved;
+  }
+  #else
+  #error "the runtime has no context switch for this processor"
+  #endif
+
+  struct truss_coroutine {
+    struct truss_context context;
+    struct truss_context resumer;
+    void *stack;
+    int finished;
+    void (*code)(void *environment, uint64_t item, void *capabilities);
+    void *environment;
+    uint64_t item;
+  #ifdef TRUSS_ADDRESS_SANITIZER
+    const void *resumer_stack;
+    size_t resumer_stack_size;
+  #endif
+  #ifdef TRUSS_THREAD_SANITIZER
+    void *fiber;
+    void *resumer_fiber;
+  #endif
+  };
+
+  static _Thread_local struct truss_coroutine *truss_coroutine_self;
+
+  __attribute__((noinline)) static struct truss_coroutine *truss_coroutine_current(void) {
+    __asm__ __volatile__("");
+    return truss_coroutine_self;
+  }
+
+  __attribute__((noinline)) static void truss_coroutine_current_set(struct truss_coroutine *coroutine) {
+    __asm__ __volatile__("");
+    truss_coroutine_self = coroutine;
+  }
+
+  static void truss_coroutine_leave(struct truss_coroutine *coroutine) {
+  #ifdef TRUSS_ADDRESS_SANITIZER
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(coroutine->finished ? NULL : &fake, coroutine->resumer_stack,
+                                   coroutine->resumer_stack_size);
+  #endif
+  #ifdef TRUSS_THREAD_SANITIZER
+    __tsan_switch_to_fiber(coroutine->resumer_fiber, 0);
+  #endif
+    truss_context_switch(&coroutine->context, &coroutine->resumer);
+  #ifdef TRUSS_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(fake, &coroutine->resumer_stack,
+                                    &coroutine->resumer_stack_size);
+  #endif
+  }
+
+  static void truss_coroutine_entry(void) {
+    struct truss_coroutine *coroutine = truss_coroutine_current();
+  #ifdef TRUSS_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(NULL, &coroutine->resumer_stack,
+                                    &coroutine->resumer_stack_size);
+  #endif
+    coroutine->code(coroutine->environment, coroutine->item, 0);
+    coroutine->finished = 1;
+    truss_coroutine_leave(coroutine);
+    truss_runtime_compiler_bug();
+  }
+
+  uint64_t truss_runtime_coroutine_start(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment,
+                                    uint64_t item) {
+    struct truss_coroutine *coroutine = malloc(sizeof *coroutine);
+    if (coroutine == NULL) truss_out_of_memory();
+    coroutine->stack = truss_stack_acquire();
+    coroutine->finished = 0;
+    coroutine->code = code;
+    coroutine->environment = environment;
+    coroutine->item = item;
+    truss_context_start(&coroutine->context, coroutine->stack, truss_stack_bytes, truss_coroutine_entry);
+  #ifdef TRUSS_THREAD_SANITIZER
+    coroutine->fiber = __tsan_create_fiber(0);
+  #endif
+    return (uint64_t)coroutine;
+  }
+
+  uint8_t truss_runtime_coroutine_resume(uint64_t handle) {
+    struct truss_coroutine *coroutine = (struct truss_coroutine *)handle;
+    struct truss_coroutine *resumer = truss_coroutine_current();
+    truss_coroutine_current_set(coroutine);
+  #ifdef TRUSS_ADDRESS_SANITIZER
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, coroutine->stack, truss_stack_bytes);
+  #endif
+  #ifdef TRUSS_THREAD_SANITIZER
+    coroutine->resumer_fiber = __tsan_get_current_fiber();
+    __tsan_switch_to_fiber(coroutine->fiber, 0);
+  #endif
+    truss_context_switch(&coroutine->resumer, &coroutine->context);
+  #ifdef TRUSS_ADDRESS_SANITIZER
+    __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+  #endif
+    truss_coroutine_current_set(resumer);
+    if (!coroutine->finished) return 1;
+  #ifdef TRUSS_THREAD_SANITIZER
+    __tsan_destroy_fiber(coroutine->fiber);
+  #endif
+    truss_stack_release(coroutine->stack);
+    free(coroutine);
+    return 0;
+  }
+
+  void truss_runtime_coroutine_suspend(void) {
+    struct truss_coroutine *coroutine = truss_coroutine_current();
+    if (coroutine == NULL) truss_runtime_compiler_bug();
+    truss_coroutine_leave(coroutine);
+  }
+
+  struct truss_shared {
+    void *block;
+    atomic_size_t count;
+    pthread_mutex_t mutex;
+  };
+
+  static struct truss_shared *truss_shared_header(void *value) { return (struct truss_shared *)value - 1; }
+
+  void *truss_runtime_shared_allocate(uint64_t size, uint64_t alignment) {
+    if (alignment < _Alignof(struct truss_shared)) alignment = _Alignof(struct truss_shared);
+    uint64_t offset = (sizeof(struct truss_shared) + alignment - 1) / alignment * alignment;
+    char *block = truss_runtime_allocate(offset + size, alignment);
+    struct truss_shared *shared = truss_shared_header(block + offset);
+    shared->block = block;
+    atomic_init(&shared->count, 1);
+    pthread_mutex_init(&shared->mutex, NULL);
+    return block + offset;
+  }
+
+  void truss_runtime_shared_retain(void *value) {
+    atomic_fetch_add_explicit(&truss_shared_header(value)->count, 1, memory_order_relaxed);
+  }
+
+  uint8_t truss_runtime_shared_release(void *value) {
+    if (atomic_fetch_sub_explicit(&truss_shared_header(value)->count, 1, memory_order_release) != 1)
+      return 0;
+    atomic_thread_fence(memory_order_acquire);
+    return 1;
+  }
+
+  void truss_runtime_shared_free(void *value) {
+    struct truss_shared *shared = truss_shared_header(value);
+    pthread_mutex_destroy(&shared->mutex);
+    truss_runtime_free(shared->block);
+  }
+
+  void truss_runtime_shared_lock(void *value) { pthread_mutex_lock(&truss_shared_header(value)->mutex); }
+
+  void truss_runtime_shared_unlock(void *value) { pthread_mutex_unlock(&truss_shared_header(value)->mutex); }
+
+  static uint64_t truss_descriptor_limit(int32_t descriptor, int32_t writing) {
+    struct timeval limit;
+    socklen_t size = sizeof limit;
+    if (getsockopt(descriptor, SOL_SOCKET, writing ? SO_SNDTIMEO : SO_RCVTIMEO, &limit, &size) != 0)
+      return 0;
+    return (uint64_t)limit.tv_sec * 1000000000u + (uint64_t)limit.tv_usec * 1000u;
+  }
+
+  static int32_t truss_descriptor_poll(int32_t descriptor, int32_t writing) {
+    uint64_t limit = truss_descriptor_limit(descriptor, writing);
+    uint64_t milliseconds = (limit + 999999u) / 1000000u;
+    struct pollfd one = {descriptor, writing ? POLLOUT : POLLIN, 0};
+    int timeout = limit == 0 ? -1 : milliseconds > INT32_MAX ? INT32_MAX : (int)milliseconds;
+    return poll(&one, 1, timeout) != 0;
+  }
+
+  static void truss_descriptors_poll(const int32_t *descriptors, size_t count) {
+    if (count == 0) return;
+    struct pollfd *waited = malloc(count * sizeof *waited);
+    if (waited == NULL) truss_out_of_memory();
+    for (size_t index = 0; index < count; index++) {
+      waited[index].fd = descriptors[index];
+      waited[index].events = POLLIN;
+      waited[index].revents = 0;
+    }
+    poll(waited, (nfds_t)count, -1);
+    free(waited);
+  }
+
+
+  """
+}
