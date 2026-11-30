@@ -330,42 +330,41 @@ let find_promiser (source : State.source) =
   | Method { owner; _ } -> owner
   | path -> Facts.raise_bug "`%s` promises a clause to an `impl` and is no method" (Path.show path)
 
+let bind_clause_arguments (clauses : State.clauses) ~arguments =
+  List.fold_left
+    (fun (locals, types) (position, (parameter : Mir.parameter)) ->
+      match List.assoc_opt position arguments with
+      | Some term ->
+          let key = Locals.Core_local parameter.local in
+          (Locals.add key term locals, Locals.add key parameter.type_ types)
+      | None -> (locals, types))
+    (Locals.empty, Locals.empty)
+    (List.mapi (fun position parameter -> (position, parameter)) clauses.parameters)
+
+let list_clause_callbacks (clauses : State.clauses) ~arguments ~substitution =
+  List.filter_map
+    (fun (position, callback) ->
+      match (List.nth_opt clauses.parameters position, List.assoc_opt position arguments) with
+      | Some (parameter : Mir.parameter), Some term -> (
+          match Types.substitute_erased substitution parameter.type_ with
+          | Types.Function function_type ->
+              Some
+                ( term,
+                  ( function_type,
+                    State.Own
+                      { name = Facts.read_parameter_name parameter; callback; inherited = None } )
+                )
+          | _ -> None)
+      | _ -> None)
+    clauses.callbacks
+
 let make_entry_frame frame (clauses : State.clauses) ~arguments ~substitution =
-  let locals, types, self =
-    List.fold_left
-      (fun (locals, types, self) (position, (parameter : Mir.parameter)) ->
-        match (parameter.local, List.assoc_opt position arguments) with
-        | Self, Some term -> (locals, types, Some (term, parameter.type_))
-        | local, Some term ->
-            ( Locals.add (Core_local local) term locals,
-              Locals.add (Core_local local) parameter.type_ types,
-              self )
-        | _, None -> (locals, types, self))
-      (Locals.empty, Locals.empty, None)
-      (List.mapi (fun position parameter -> (position, parameter)) clauses.parameters)
-  in
-  let callbacks =
-    List.filter_map
-      (fun (position, callback) ->
-        match (List.nth_opt clauses.parameters position, List.assoc_opt position arguments) with
-        | Some (parameter : Mir.parameter), Some term -> (
-            match Types.substitute_erased substitution parameter.type_ with
-            | Types.Function function_type ->
-                Some
-                  ( term,
-                    ( function_type,
-                      State.Own
-                        { name = Facts.read_parameter_name parameter; callback; inherited = None }
-                    ) )
-            | _ -> None)
-        | _ -> None)
-      clauses.callbacks
-  in
-  Facts.make_clause_frame frame clauses.callee ~locals ~types ~self:(Option.map fst self)
-    ~self_type:(Option.map (fun (_, ty) -> Types.substitute_erased substitution ty) self)
-    ~substitution ~callbacks
+  let locals, types = bind_clause_arguments clauses ~arguments in
+  State.make_clause_frame frame clauses.callee ~locals ~types ~substitution
+    ~callbacks:(list_clause_callbacks clauses ~arguments ~substitution)
 
 let make_exit_frame frame (clauses : State.clauses) ~entries ~exits ~result ~substitution =
-  let entry = make_entry_frame frame clauses ~arguments:entries ~substitution in
-  let exit_ = make_entry_frame frame clauses ~arguments:exits ~substitution in
-  { exit_ with old_locals = entry.locals; old_self = entry.self; result }
+  let old_locals, _ = bind_clause_arguments clauses ~arguments:entries in
+  let locals, types = bind_clause_arguments clauses ~arguments:exits in
+  State.make_clause_frame frame clauses.callee ~locals ~types ~old_locals ~result ~substitution
+    ~callbacks:(list_clause_callbacks clauses ~arguments:exits ~substitution)

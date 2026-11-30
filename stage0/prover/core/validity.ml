@@ -133,7 +133,7 @@ let note_place (frame : State.frame) ~node ~origin value =
                 (fun right ->
                   Option.iter
                     (fun condition ->
-                      Obligations.oblige { frame with condition } (Facts.locate frame origin)
+                      Obligations.oblige ~under:condition frame (Facts.locate frame origin)
                         (May_alias
                            {
                              first = Facts.quote frame.source left.origin;
@@ -147,38 +147,22 @@ let note_place (frame : State.frame) ~node ~origin value =
     end
   end
 
-let run_as_specification (frame : State.frame) read =
-  let (after : State.frame), value =
-    read { frame with costs = Facts.empty_costs; capabilities = Facts.empty_capabilities }
-  in
-  ({ after with costs = frame.costs; capabilities = frame.capabilities }, value)
-
 let read_specification ?holds_when (frame : State.frame) (formula : Mir.formula) =
-  let after, term =
-    run_as_specification
-      {
-        frame with
-        reading =
-          {
-            frame.reading with
-            obligation_condition =
-              Option.value holds_when ~default:frame.reading.obligation_condition;
-          };
-      }
-      (fun specification -> frame.environment.read_formula specification formula ~arguments:[])
-  in
-  ({ after with reading = frame.reading }, term)
+  State.run_as_specification ?holds_when frame (fun specification ->
+      frame.environment.read_formula specification formula ~arguments:[])
 
 let check_defined (frame : State.frame) ~holds_when (formula : Mir.formula) =
   ignore (read_specification ~holds_when frame formula)
 
-let make_type_frame (frame : State.frame) source (ty : Types.ty) ~self =
+let make_type_frame (frame : State.frame) source (ty : Types.ty) self =
   let substitution =
     match Encoding.find_visible_type frame.environment ty with
     | Some (_, substitution) -> substitution
     | None -> Types.no_substitution
   in
-  Facts.make_clause_frame frame source ~self ~self_type:(Some ty) ~substitution
+  let key = Locals.Core_local Self in
+  State.make_clause_frame frame source ~locals:(Locals.singleton key self)
+    ~types:(Locals.singleton key ty) ~substitution
 
 let find_type_declaration (environment : State.environment) (ty : Types.ty) =
   let type_declarations = Private_state.read environment.memos type_declarations in
@@ -304,11 +288,7 @@ let read_invariants (frame : State.frame) ty term =
       let hidden, shown =
         List.partition (names_private_definition frame.environment ~current) written
       in
-      let inner =
-        make_type_frame
-          { frame with guards = { frame.guards with validating = ty :: frame.guards.validating } }
-          source ty ~self:(Some term)
-      in
+      let inner = make_type_frame (State.guard_validating frame ty) source ty term in
       Logic.conjunction
         ((if hidden = [] then [] else [ Logic.Apply (Logic.Symbol.Hidden_invariants ty, [ term ]) ])
         @ List.map (fun invariant -> snd (read_specification inner invariant)) shown)
@@ -348,7 +328,7 @@ let rec is_built_in_place ty = function
 let rec make_typed_validity (frame : State.frame) ~includes_ranges ty term =
   match (Encoding.find_constructors frame.environment ty, term) with
   | None, _ -> if includes_ranges then Encoding.make_in_range ty term else Logic.Boolean true
-  | Some _, _ when is_among ty frame.guards.validating -> Logic.Boolean true
+  | Some _, _ when is_among ty frame.validating -> Logic.Boolean true
   | Some _, Logic.Operation (Ite, [ condition; chosen; other ]) when is_built_in_place ty term -> (
       match
         ( make_typed_validity frame ~includes_ranges ty chosen,
@@ -386,17 +366,14 @@ and state_predicate (frame : State.frame) ty =
   let value = Logic.Symbol symbol in
   let sort = Encoding.sort_of ty in
   let holds term = Logic.Apply (Logic.Symbol.Valid ty, [ term ]) in
-  let outside =
-    let top_level = Facts.enter_top_level ~bound:[ symbol ] frame in
-    { top_level with guards = { top_level.guards with validating = ty :: frame.guards.validating } }
-  in
+  let outside = State.guard_validating (State.enter_top_level ~bound:[ symbol ] frame) ty in
   let is_recursive_predicate field_type =
     is_recursive_part environment ~whole:ty field_type && has_predicate outside field_type
   in
   let mark = Query.mark query in
   let invariants, facts =
     Facts.run_in_axiom_scope frame [ symbol ] (fun scope ->
-        match read_invariants { scope with guards = outside.guards } ty value with
+        match read_invariants (State.guard_validating scope ty) ty value with
         | invariants when not (Query.mentions_fresh_since query mark invariants) -> Some invariants
         | _ -> None
         | exception Facts.Unsupported _ -> None)
@@ -474,7 +451,7 @@ and state_predicate (frame : State.frame) ty =
 let rec make_checked_validity (frame : State.frame) ~deep ty term =
   match (Encoding.find_constructors frame.environment ty, term) with
   | None, _ -> Logic.Boolean true
-  | Some _, _ when is_among ty frame.guards.validating -> Logic.Boolean true
+  | Some _, _ when is_among ty frame.validating -> Logic.Boolean true
   | Some _, Logic.Operation (Ite, [ condition; chosen; other ]) ->
       Logic.ite condition
         (make_checked_validity frame ~deep ty chosen)

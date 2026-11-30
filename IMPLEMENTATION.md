@@ -222,7 +222,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
   reads the term, and an obligation that is made is assumed, so the term's
   facts are stated in that frame as they are. A frame that makes none reads
   a clause of another definition and proves nothing, so it takes the
-  condition as a premise: `Facts.restrict_unless_proven` gives the frame.
+  condition as a premise: `State.restrict_unless_proven` gives the frame.
   That premise is all that keeps the claim "this term is a value of its
   type" from holding of arguments that the clause's own definition never
   showed well defined. A callee whose `ensures` names `read(0)` under a
@@ -256,7 +256,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
   Panic condition and the measure of a recursion.
   `Specification.oblige_requires` returns the conjunction that it obliged,
   which is the condition under which the call is defined, so its caller
-  states the facts of the call in `Facts.restrict_unless_proven` of that
+  states the facts of the call in `State.restrict_unless_proven` of that
   condition and reads the `requires` once.
 
   `Calls.call_contract` is the second row of the first table, one step to
@@ -622,10 +622,13 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | `Query.t` | The query under construction, the holes of the proof, and the private state of each module | Declares a symbol or states a fact where no frame is at hand, such as `Contract_axioms.declare_function` |
 
   A function that reads the environment and writes the query, and reads no
-  path, takes the two: `Conditions.decide`, `Models.rank`. One function,
-  `Facts.make_empty_frame`, gives a frame its environment and its query,
-  and every other frame is derived from it (`Facts.make_clause_frame`,
-  `Facts.enter_top_level`, or a copy of a frame).
+  path, takes the two: `Conditions.decide`, `Models.rank`. `State.frame`
+  is a `private` record, so no module outside `State` constructs or updates
+  one directly. `State.make_empty_frame` gives a frame its environment and
+  its query, and every other frame is derived through `State`'s
+  transitions (`State.make_clause_frame`, `State.enter_top_level`,
+  `State.enter_body`, `State.under_binder`, `State.restrict`,
+  `State.run_as_specification`, `State.join_frame`).
 
 - **A formula enters a query in one of three ways.** A fact that is true
   on one path and stated for every path makes the query prove false
@@ -713,12 +716,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | `is_reading_callback` | An operand is read as a function to call or to pass, where a function parameter does not escape |
   | `validating` | The invariant of a type is read, so that a value of the same type inside it is not unfolded again |
   | `callbacks` | The parameters of a definition or of a clause are bound |
-  | `spent`, `conditional_counters` | A body is read: the counters being counted are the keys of `spent`, so a frame says what it counts. `Counters.count` starts them for a definition and for a lambda, and `Counters.stop_counting` gives a specification a frame that counts nothing |
+  | `spent`, `conditional_counters` | A body is read: the counters being counted are the keys of `spent`, so a frame says what it counts. `Counters.count` starts them for a definition and for a lambda, and `State.stop_counting` gives a specification a frame that counts nothing |
 
-  A read that returns a frame to its caller restores what it changed in one
-  place: `Validity.run_as_specification` gives the frame that it returns
-  the amounts and the panic flags of the frame that it was given, so a
-  frame that counts nothing cannot go on to run code.
+  A nested read that returns a frame to its caller brackets its state in
+  `State`: `State.run_as_specification` restores the counters, capabilities,
+  ghost flag, and reading state of the enclosing frame, so a frame that
+  counts nothing cannot go on to execute code. `State.run_providing`,
+  `State.run_reading_callback`, and `State.run_without_obligations` restore
+  their respective fields the same way.
 
 - **`Query` holds the query under construction.** Its declarations, facts,
   fresh names, scopes and posed obligations are fields of an abstract type,

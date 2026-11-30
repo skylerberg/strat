@@ -1,7 +1,5 @@
 val bind_own :
-  State.frame ->
-  (Mir.source_local * string * Mir.callback * State.callback_context option) list ->
-  State.frame
+  State.frame -> (Mir.source_local * string * Mir.callback * State.frame option) list -> State.frame
 
 val apply_function : Types.function_type -> Logic.term -> Logic.term list -> Logic.term
 val returns_value : Types.function_type -> bool

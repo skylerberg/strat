@@ -5,21 +5,10 @@ let list_entry_values (entry : State.frame) (parameters : Mir.parameter list) =
   List.concat
     (List.mapi
        (fun position (parameter : Mir.parameter) ->
-         let found =
-           match parameter.local with
-           | Self -> (
-               match (entry.old_self, entry.self_type) with
-               | Some value, Some type_ -> Some (value, type_)
-               | _ -> None)
-           | local -> (
-               match
-                 ( Locals.find_opt (Core_local local) entry.old_locals,
-                   Encoding.find_local_type entry (Core_local local) )
-               with
-               | Some value, Some type_ -> Some (value, type_)
-               | _ -> None)
-         in
-         match found with Some (value, type_) -> [ { State.position; type_; value } ] | None -> [])
+         let key = Locals.Core_local parameter.local in
+         match (Locals.find_opt key entry.old_locals, Encoding.find_local_type entry key) with
+         | Some value, Some type_ -> [ { State.position; type_; value } ]
+         | _ -> [])
        parameters)
 
 let holds_inductive_type (environment : State.environment) ty =
@@ -123,22 +112,17 @@ let find_law_induction_premise (frame : State.frame) (clauses : State.clauses) ~
           else Some (Logic.conjunction (List.filter_map Fun.id compared)))
 
 let enter_definition (start : State.frame) ~parameters =
-  let at_entry = { start with makes_obligations = false } in
+  let at_entry = State.without_obligations start in
   let values = list_entry_values start parameters in
-  {
-    start with
-    definition_entry =
-      Some
-        {
-          entry_measures =
-            List.map
-              (fun measure -> snd (Validity.read_specification at_entry measure))
-              start.environment.measures;
-          entry_ranks =
-            List.filter (fun (value : State.ranked_value) -> is_datatype value.type_) values;
-          induction_bound = find_induction_bound start values;
-        };
-  }
+  State.with_definition_entry start
+    {
+      entry_measures =
+        List.map
+          (fun measure -> snd (Validity.read_specification at_entry measure))
+          start.environment.measures;
+      entry_ranks = List.filter (fun (value : State.ranked_value) -> is_datatype value.type_) values;
+      induction_bound = find_induction_bound start values;
+    }
 
 let read_entry (frame : State.frame) =
   match frame.definition_entry with
@@ -376,7 +360,7 @@ let find_written_measures (clauses : Mir.loop_clause list) =
 
 let read_measures (at : State.frame) measures =
   List.map
-    (fun measure -> snd (Validity.read_specification { at with makes_obligations = false } measure))
+    (fun measure -> snd (Validity.read_specification (State.without_obligations at) measure))
     measures
 
 let make_comparison_measure (head : State.frame) measure_operands =
@@ -384,9 +368,7 @@ let make_comparison_measure (head : State.frame) measure_operands =
   | Some (comparison, read_operands) when head.terminates ->
       Some
         (fun (at : State.frame) ->
-          let left, right =
-            read_operands { (Counters.stop_counting at) with makes_obligations = false }
-          in
+          let left, right = read_operands (State.without_obligations (State.stop_counting at)) in
           let distance from into = Logic.subtract into from in
           let through distance = Logic.add distance (Logic.int 1) in
           match (comparison : Language.Comparison.t) with

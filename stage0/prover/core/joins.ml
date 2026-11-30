@@ -46,7 +46,6 @@ let merge ?value_type ~condition (paths : (Logic.term * State.frame * Logic.term
   in
   let is_expression = not first.makes_obligations in
   let aliases, lends = merge_known_on_paths (List.map (fun (on, frame, _) -> (on, frame)) paths) in
-  let merged = { first with condition; aliases; lends } in
   let choose values =
     match List.rev values with
     | (_, _, last) :: earlier ->
@@ -130,30 +129,20 @@ let merge ?value_type ~condition (paths : (Logic.term * State.frame * Logic.term
         Locals.union (fun _ ty _ -> Some ty) types frame.types)
       Locals.empty paths
   in
-  let self =
-    match (first.self_type, find_held (fun frame -> frame.self)) with
-    | Some ty, Some values -> Some (define "self" (Encoding.sort_of ty) values)
-    | _ -> first.self
-  in
   let list_renamings (frame : State.frame) =
-    let renamings =
-      Locals.fold
-        (fun id joined renamings ->
-          match Locals.find_opt id frame.locals with
-          | Some incoming when incoming != joined && incoming <> joined ->
-              (incoming, joined) :: renamings
-          | _ -> renamings)
-        locals []
-    in
-    match (frame.self, self) with
-    | Some incoming, Some joined when incoming <> joined -> (incoming, joined) :: renamings
-    | _ -> renamings
+    Locals.fold
+      (fun id joined renamings ->
+        match Locals.find_opt id frame.locals with
+        | Some incoming when incoming != joined && incoming <> joined ->
+            (incoming, joined) :: renamings
+        | _ -> renamings)
+      locals []
   in
   let spent =
-    Costs.join_spent first.costs.spent
+    Costs.join_spent first.spent
       ~paths:
         (List.map
-           (fun (on, (frame : State.frame), _) -> (on, list_renamings frame, frame.costs.spent))
+           (fun (on, (frame : State.frame), _) -> (on, list_renamings frame, frame.spent))
            paths)
       ~name:(fun amount ->
         if Logic.mentions first.bound amount then amount
@@ -179,15 +168,9 @@ let merge ?value_type ~condition (paths : (Logic.term * State.frame * Logic.term
     | Some sort, Some values -> Some (define "part" sort values)
     | _ -> pick first
   in
-  ( {
-      merged with
-      locals;
-      types;
-      costs = { first.costs with spent };
-      self;
-      result = merge_part (fun frame -> frame.result);
-      final_result = merge_part (fun frame -> frame.final_result);
-    },
+  ( State.join_frame first ~condition ~locals ~types ~aliases ~lends ~spent
+      ~result:(merge_part (fun frame -> frame.result))
+      ~final_result:(merge_part (fun frame -> frame.final_result)),
     value )
 
 let join ?value_type frames =

@@ -1,19 +1,16 @@
-let is_available (frame : State.frame) capability =
-  Types.may_use capability frame.capabilities.available
+let is_available (frame : State.frame) capability = Types.may_use capability frame.available
 
 let find_ruled_out (frame : State.frame) =
   match frame.environment.policy.ruled_out with
   | Some ruled_out when not (is_available frame ruled_out.capability) -> Some ruled_out
   | Some _ | None -> None
 
-let set_available (frame : State.frame) available =
-  { frame with capabilities = { frame.capabilities with available } }
-
-let make_obligation (frame : State.frame) location obligation goal =
+let make_obligation ?condition (frame : State.frame) location obligation goal =
   Query.make_obligation frame.query ~find_signature:Signatures.find_signature
     ~list_axioms:Signatures.list_axioms
     ~list_constructors:(Encoding.list_constructors frame.environment)
-    ~condition:frame.condition location obligation goal
+    ~condition:(Option.value condition ~default:frame.condition)
+    location obligation goal
 
 let is_failing_operation : Diagnostic.Code.prover -> bool = function
   | Overflow | Division | Shift -> true
@@ -29,7 +26,7 @@ let find_guarded_capability (obligation : Catalog.Prover.obligation) code =
 
 let is_skipped_by_policy ?holds_when (frame : State.frame) obligation =
   let code = Catalog.Prover_description.find_code obligation in
-  let holds_when = Option.value holds_when ~default:frame.reading.obligation_condition in
+  let holds_when = Option.value holds_when ~default:frame.obligation_condition in
   let guarded = find_guarded_capability obligation code in
   let policy = frame.environment.policy in
   let is_kept =
@@ -46,10 +43,10 @@ let is_skipped_by_policy ?holds_when (frame : State.frame) obligation =
 
 type deferred = Obligation.t
 
-let make_deferred ?holds_when (frame : State.frame) location obligation goal =
+let make_deferred_under ~condition ?holds_when (frame : State.frame) location obligation goal =
   if (not frame.makes_obligations) || is_skipped_by_policy ?holds_when frame obligation then None
-  else if not (Logic.mentions frame.bound goal || Logic.mentions frame.bound frame.condition) then
-    Some (make_obligation frame location obligation goal)
+  else if not (Logic.mentions frame.bound goal || Logic.mentions frame.bound condition) then
+    Some (make_obligation ~condition frame location obligation goal)
   else
     let names = List.map (fun (name, _, _) -> name) frame.binders in
     let goal =
@@ -57,11 +54,13 @@ let make_deferred ?holds_when (frame : State.frame) location obligation goal =
       | [] -> goal
       | facts -> Logic.( ==> ) (Logic.conjunction facts) goal
     in
-    match Facts.close_over_binders frame (Logic.( ==> ) frame.condition goal) with
+    match Facts.close_over_binders frame (Logic.( ==> ) condition goal) with
     | Some closed ->
-        Some
-          (make_obligation { frame with condition = Logic.Boolean true } location obligation closed)
+        Some (make_obligation ~condition:(Logic.Boolean true) frame location obligation closed)
     | None -> None
+
+let make_deferred ?holds_when (frame : State.frame) location obligation goal =
+  make_deferred_under ~condition:frame.condition ?holds_when frame location obligation goal
 
 let emit_deferred query obligation = Query.add_obligation query obligation
 
@@ -73,12 +72,9 @@ let oblige_isolated ?cited ?(transform = Fun.id) (frame : State.frame) location 
   then begin
     let isolated_query = Query.create () in
     let isolated_base =
-      {
-        (Facts.make_empty_frame frame.environment isolated_query frame.source) with
-        substitution = frame.substitution;
-        makes_obligations = false;
-        is_ghost = true;
-      }
+      State.without_obligations
+        (State.make_empty_frame ~substitution:frame.substitution ~is_ghost:true frame.environment
+           isolated_query frame.source)
     in
     let isolated, goal = read isolated_base in
     let built = make_obligation isolated location obligation goal in
@@ -87,27 +83,28 @@ let oblige_isolated ?cited ?(transform = Fun.id) (frame : State.frame) location 
     Query.add_obligation frame.query { built with query = transform built.query; cited }
   end
 
-let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when (frame : State.frame) location
-    obligation goal =
-  if is_skipped_by_policy ?holds_when frame obligation then Facts.assume frame goal
+let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when ?under (frame : State.frame)
+    location obligation goal =
+  let condition = Option.value under ~default:frame.condition in
+  if is_skipped_by_policy ?holds_when frame obligation then Facts.assume ~under:condition frame goal
   else
     let is_held =
       match goal with
       | Logic.Boolean _ -> false
       | _ ->
           (not is_proven_by_evaluation) && frame.makes_obligations
-          && (not (Logic.mentions frame.bound goal || Logic.mentions frame.bound frame.condition))
-          && Query.holds frame.query ~under:frame.condition goal
+          && (not (Logic.mentions frame.bound goal || Logic.mentions frame.bound condition))
+          && Query.holds frame.query ~under:condition goal
     in
-    if is_held then Facts.assume frame goal
+    if is_held then Facts.assume ~under:condition frame goal
     else
       match
-        make_deferred ?holds_when frame location obligation
+        make_deferred_under ~condition ?holds_when frame location obligation
           (Query.add_quantifier_facts frame.query
              ~binders:(List.map (fun (name, _, _) -> name) frame.binders)
              goal)
       with
       | Some obligation ->
           Query.add_obligation frame.query { obligation with cited };
-          Facts.assume frame goal
+          Facts.assume ~under:condition frame goal
       | None -> ()

@@ -1,11 +1,11 @@
 val is_available : State.frame -> Types.capability -> bool
 val find_ruled_out : State.frame -> State.ruled_out option
-val set_available : State.frame -> Types.capability_set -> State.frame
 
 val oblige :
   ?cited:Names.key * Source.origin ->
   ?is_proven_by_evaluation:bool ->
   ?holds_when:Types.condition ->
+  ?under:Logic.term ->
   State.frame ->
   Obligation.location ->
   Catalog.Prover.obligation ->

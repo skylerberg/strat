@@ -129,10 +129,10 @@ let assume_can_call (frame : State.frame) (application : application) ~arguments
     | [] -> assume_can_call_fact frame can_call
     | _ ->
         let binder_names = List.map (fun (name, _, _) -> name) frame.binders in
-        let inner_conditions, outer_conditions =
-          List.partition (Logic.mentions binder_names) (Logic.list_conjuncts frame.condition)
+        let inner_conditions =
+          List.filter (Logic.mentions binder_names) (Logic.list_conjuncts frame.condition)
         in
-        let outside = { frame with condition = Logic.conjunction outer_conditions } in
+        let outside = State.outside_binders frame in
         let required_binders =
           List.filter
             (fun (name, _, _) ->
@@ -274,9 +274,7 @@ let state_with_trigger (outer : State.frame) (application : application) (contra
             let readable_clauses =
               List.filter_map
                 (fun (clauses : State.clauses) ->
-                  let inside =
-                    { (bind clauses) with result = Some applied; makes_obligations = false }
-                  in
+                  let inside = State.with_result (bind clauses) (Some applied) in
                   let read_required (stated_by : State.clauses) requirements =
                     List.map
                       (fun requirement ->

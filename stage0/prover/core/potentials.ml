@@ -98,10 +98,7 @@ let find_potential_clause (environment : State.environment) (ty : Types.ty) =
 let compute_declared_potential (frame : State.frame) (ty : Types.ty) term =
   match find_potential_clause frame.environment ty with
   | Some (source, written) ->
-      snd
-        (Validity.read_specification
-           (Validity.make_type_frame frame source ty ~self:(Some term))
-           written)
+      snd (Validity.read_specification (Validity.make_type_frame frame source ty term) written)
   | None -> Costs.zero
 
 let rec has_potential (environment : State.environment) (query : Query.t) ?(seen = [])
@@ -323,7 +320,7 @@ let compute_enclosing_change ~(before : State.frame) ~(after : State.frame) (pla
   let measure_declared (at : State.frame) prefix =
     let ty = place_type at prefix in
     if has_declared_potential before.environment ty then
-      compute_declared_potential at ty (read { at with makes_obligations = false } prefix)
+      compute_declared_potential at ty (read (State.without_obligations at) prefix)
     else Costs.zero
   in
   snd
@@ -349,7 +346,7 @@ let spend_enclosing_change ~before ~(after : State.frame) alternatives ~place_ty
   in
   if
     parts = []
-    || not (List.exists (fun ((counter : Costs.counter), _) -> counter.amortized) after.costs.spent)
+    || not (List.exists (fun ((counter : Costs.counter), _) -> counter.amortized) after.spent)
   then after
   else
     let change =
@@ -368,11 +365,7 @@ let spend_forgotten roots ~(before : State.frame) ~(after : State.frame) =
   let measure (at : State.frame) =
     List.fold_left
       (fun total (root, ty) ->
-        match
-          match root with
-          | Locals.Core_local Self -> at.self
-          | root -> Locals.find_opt root at.locals
-        with
+        match Locals.find_opt root at.locals with
         | Some term -> Logic.add total (compute_potential at ty term)
         | None -> total)
       Costs.zero roots

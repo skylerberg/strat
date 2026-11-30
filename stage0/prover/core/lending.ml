@@ -7,18 +7,16 @@ let lend_part (frame : State.frame) origin (mode : Language.Mode.t) ~handed ~len
   match frame.lent_part_type with
   | None -> Facts.raise_unsupported location Lent_part_outside_lending_method
   | Some part_type ->
-      let lent = { frame with result = Some handed } in
+      let lent = State.with_result frame (Some handed) in
       Validity.check_valid lent location part_type handed ~deep:true ~moment:Part_lent;
       ( { State.lent_frame = lent; lent_origin = origin },
         if mode = Language.Mode.Mut && lends_places then begin
           let final = Encoding.arrive lent "lent" part_type in
           Validity.assume_valid lent part_type final;
           let written : State.frame = write_back lent final in
-          { written with final_result = Some final }
+          State.with_final_result written final
         end
-        else { lent with final_result = Some handed } )
-
-let bind_final (frame : State.frame) final = { frame with final_result = Some final }
+        else State.with_final_result lent handed )
 
 let read_final_result (frame : State.frame) =
   match frame.final_result with
