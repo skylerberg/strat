@@ -606,10 +606,10 @@ fn Backend.find_unfinished(
   None
 }
 
-fn Backend.render_unit_source(
+fn Backend.render_units_source(
   mut self,
   build_profile: profile.Profile,
-  fragment: emit_c.Fragment,
+  fragments: List[emit_c.Fragment],
 ) -> String
   uses Panic, RunForever
 {
@@ -633,7 +633,7 @@ fn Backend.render_unit_source(
     let show_file = self.show_file
     let is_worked_on = self.is_worked_on
     let lowered_items = self.lowered_items
-    let text = emit_c.render_unit(
+    let text = emit_c.render_units(
       mut local_layout_env,
       build_profile: build_profile,
       resolve_position: fn(site) {
@@ -655,7 +655,7 @@ fn Backend.render_unit_source(
           _ => None
         }
       },
-      fragment: fragment,
+      fragments: fragments,
     )
     layout_cache = own local_layout_env.into_cache()
     own text
@@ -921,6 +921,36 @@ fn Backend.resolve_linked_units(
   }
 }
 
+let unit_batch_size: UInt64 = 64
+
+type SortedUnitIndex(symbol: String, index: UInt64)
+
+fn compile_unit_object(
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  object_name: String,
+  source_name: String,
+  text: own String,
+  object_paths: mut List[files.Path],
+) -> Result[Unit, catalog.Failure]
+  uses Environment, FileWrite, Processes
+{
+  let object_path = compiler.objects_directory.join(object_name)
+  let source = c_compiler.Source(name: source_name.copy(), text: own text)
+  match c_compiler.compile_source(
+    compiler,
+    build_profile: build_profile,
+    source: source,
+    object_path: object_path,
+  ) {
+    Ok(_) => {
+      mut object_paths.push(own object_path)
+      Ok(Unit)
+    }
+    Err(message) => Err(catalog.Failure.CCompilerFailed(message: own message))
+  }
+}
+
 fn Backend.build_executable_from_roots(
   mut self,
   build_profile: profile.Profile,
@@ -933,25 +963,91 @@ fn Backend.build_executable_from_roots(
   uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
 {
   let units = mut self.resolve_linked_units(roots)?
-  var all_sites: List[lowered.Site] = []
-  var sources: List[c_compiler.Source] = List.with_capacity(units.length() + 3)
-  mut sources.push(
-    c_compiler.Source(name: "the runtime", text: startup.render_runtime(tests: tests)),
-  )
-  for unit in units {
-    let unit_sites = unit.fragment.sites()
-    mut self.positions.warm_sites(
-      self.lowering_context.mir_context.names_table,
-      source_table: self.lowering_context.source_table,
-      sites: unit_sites,
-    )
-    for site in unit_sites {
-      mut all_sites.push(site.copy())
+  match files.create_directories(self.compiler.objects_directory) {
+    Ok(_) => {}
+    Err(error) => {
+      return Err(
+        catalog.Failure.CCompilerFailed(
+          message: "cannot create objects directory: ${error}",
+        ),
+      )
     }
-    let rendered = mut self.render_unit_source(build_profile: build_profile, fragment: unit.fragment)
-    mut sources.push(c_compiler.Source(name: lowered.show_item(unit.item), text: own rendered))
   }
-  mut sources.push(c_compiler.Source(name: "startup", text: startup_source.copy()))
+  var sorted_indices: List[SortedUnitIndex] = List.with_capacity(units.length())
+  for index in 0..units.length() {
+    mut sorted_indices.push(
+      SortedUnitIndex(symbol: emit_c.make_symbol(units[index].item), index: index),
+    )
+  }
+  mut sorted_indices.sort_by_stable(fn(left, right) { left.symbol.compare(right.symbol) })
+
+  var all_sites: List[lowered.Site] = []
+  var object_paths: List[files.Path] = List.with_capacity((units.length() / unit_batch_size) + 4)
+  compile_unit_object(
+    self.compiler,
+    build_profile: build_profile,
+    object_name: "the_runtime.o",
+    source_name: "the runtime",
+    text: startup.render_runtime(tests: tests),
+    object_paths: mut object_paths,
+  )?
+
+  var offset: UInt64 = 0
+  var batch_index: UInt64 = 0
+  while offset < sorted_indices.length() {
+    let remaining = sorted_indices.length() - offset
+    let count = if remaining < unit_batch_size { remaining } else { unit_batch_size }
+    var batch_fragments: List[emit_c.Fragment] = List.with_capacity(count)
+    var single_item_name = ""
+    for position in offset..(offset + count) {
+      let unit_index = sorted_indices[position].index
+      if unit_index < units.length() {
+        let unit = units[unit_index]
+        if count == 1 {
+          single_item_name = lowered.show_item(unit.item)
+        }
+        let unit_sites = unit.fragment.sites()
+        mut self.positions.warm_sites(
+          self.lowering_context.mir_context.names_table,
+          source_table: self.lowering_context.source_table,
+          sites: unit_sites,
+        )
+        for site in unit_sites {
+          mut all_sites.push(site.copy())
+        }
+        mut batch_fragments.push(unit.fragment.copy())
+      }
+    }
+    let rendered = mut self.render_units_source(
+      build_profile: build_profile,
+      fragments: batch_fragments,
+    )
+    let source_name = if count == 1 {
+      own single_item_name
+    } else {
+      "batch ${batch_index} (${count} items)"
+    }
+    compile_unit_object(
+      self.compiler,
+      build_profile: build_profile,
+      object_name: "batch_${batch_index}.o",
+      source_name: source_name,
+      text: own rendered,
+      object_paths: mut object_paths,
+    )?
+    offset += count
+    batch_index += 1
+  }
+
+  compile_unit_object(
+    self.compiler,
+    build_profile: build_profile,
+    object_name: "startup.o",
+    source_name: "startup",
+    text: startup_source.copy(),
+    object_paths: mut object_paths,
+  )?
+
   let names_table = self.lowering_context.mir_context.names_table
   let source_table = self.lowering_context.source_table
   let resolver = self.positions
@@ -971,14 +1067,31 @@ fn Backend.build_executable_from_roots(
       )
     },
   )
-  mut sources.push(c_compiler.Source(name: "sites", text: own sites_source))
-  match c_compiler.build_executable(
+  compile_unit_object(
     self.compiler,
     build_profile: build_profile,
-    sources: sources,
-    output: output,
-    dsym_bundle: dsym_bundle,
-  ) {
+    object_name: "sites.o",
+    source_name: "sites",
+    text: own sites_source,
+    object_paths: mut object_paths,
+  )?
+
+  let link_result = match dsym_bundle {
+    None => c_compiler.link_objects(
+      self.compiler,
+      build_profile: build_profile,
+      objects: object_paths,
+      output: output,
+    )
+    Some(bundle) => c_compiler.link_with_dsym_bundle(
+      self.compiler,
+      build_profile: build_profile,
+      objects: object_paths,
+      output: output,
+      bundle: bundle,
+    )
+  }
+  match own link_result {
     Ok(_) => Ok(Unit)
     Err(message) => Err(catalog.Failure.CCompilerFailed(message: own message))
   }
