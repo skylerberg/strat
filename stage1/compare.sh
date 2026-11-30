@@ -8,11 +8,11 @@ output="${2:-$(mktemp -d)}"
 mkdir -p "$output"
 
 dune build stage1/compare/compare.exe stage0/driver/truss/truss.exe
-(cd stage1/toolchain/port && "$root/_build/default/stage0/driver/truss/truss.exe" build)
+(cd stage1/compare && "$root/_build/default/stage0/driver/truss/truss.exe" build)
 
 git ls-files '*.truss' > "$output/corpus.txt"
 xargs ./_build/default/stage1/compare/compare.exe "$mode" < "$output/corpus.txt" > "$output/ocaml.txt"
-xargs ./stage1/toolchain/port/port "$mode" < "$output/corpus.txt" > "$output/truss.txt"
+xargs ./stage1/compare/compare "$mode" < "$output/corpus.txt" > "$output/truss.txt"
 
 if cmp -s "$output/ocaml.txt" "$output/truss.txt"; then
   echo "The two $mode outputs are identical: $(wc -l < "$output/ocaml.txt") lines over $(wc -l < "$output/corpus.txt") files."

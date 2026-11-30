@@ -39,6 +39,16 @@ let () =
             \  table.length()\n\
              }\n" );
         ]);
+  Harness.test "a derived method's type parameter cannot shadow a type of its module" (fun () ->
+      Support.expect_no_diagnostics ~check:check_bodies
+        [
+          ( "app.main",
+            "use standard.serialization\n\n\
+             type Sink(name: String)\n\n\
+             type Source(name: String)\n\n\
+             type Point(x: Int64, y: Int64)\n\
+            \  derives serialization.Serialize, serialization.Deserialize\n" );
+        ]);
   Harness.test "a type derives each trait once" (fun () ->
       expect_one_diagnostic "type Point(x: Int64) derives Equal, Equal\n" "types.repeated_derive"
         ~says:"The type already derives `Equal`.");
