@@ -1,9 +1,5 @@
 module Manifest = Manifest
 
-let read_manifest_block () =
-  let text = File_system.read (Harness.make_workspace_path "PACKAGES.md") in
-  String.concat "\n" (Documents.list_block_after text "## Package manifest")
-
 let expect_malformed_at line text =
   match Manifest.parse text with
   | exception Manifest.Malformed { line = actual; _ } when actual = line -> ()
@@ -12,9 +8,25 @@ let expect_malformed_at line text =
       Harness.fail "at line %d: %s" actual message
   | _ -> Harness.fail "accepted"
 
+let expect_malformed_with line affix text =
+  match Manifest.parse text with
+  | exception Manifest.Malformed { line = actual; problem } ->
+      let message = Project_catalog.describe_manifest_problem problem in
+      if actual <> line || not (String.includes ~affix message) then
+        Harness.fail "at line %d: %s" actual message
+  | _ -> Harness.fail "accepted"
+
 let () =
-  Harness.test "PACKAGES.md's manifest gives the name and each dependency's capabilities" (fun () ->
-      match Manifest.parse (read_manifest_block ()) with
+  Harness.test "a package's manifest gives its name and each dependency's capabilities" (fun () ->
+      match
+        Manifest.parse
+          "[package]\n\
+           name = \"weather\"\n\
+           truss = \"0.1\"\n\n\
+           [dependencies]\n\
+           forecast = []\n\
+           \"truss.postgres\" = [\"NetworkClient\", \"Handles\", \"Clock\"]\n"
+      with
       | {
        package =
          Some
@@ -33,20 +45,51 @@ let () =
                  };
                ];
            };
+       paths = [];
        time_limit_seconds = None;
        x86_64_level = None;
       } ->
           ()
       | _ -> Harness.fail "read differently");
-  Harness.test
-    "PACKAGES.md's project manifest is a project with a time limit and an x86-64 level, and no \
-     package" (fun () ->
-      let text = File_system.read (Harness.make_workspace_path "PACKAGES.md") in
-      let manifest = String.concat "\n" (Documents.list_block_after text "## Projects") in
+  Harness.test "a project's manifest sets the time limit and the x86-64 level, with no package"
+    (fun () ->
+      let manifest = "[project]\n\n[test]\ntime_limit = 10\n\n[build]\nx86_64_level = \"v2\"\n" in
       if not (Manifest.has_project_table manifest) then Harness.fail "not a project";
       match Manifest.parse manifest with
-      | { package = None; time_limit_seconds = Some 10; x86_64_level = Some V2 } -> ()
+      | { package = None; paths = []; time_limit_seconds = Some 10; x86_64_level = Some V2 } -> ()
       | _ -> Harness.fail "read differently");
+  Harness.test "[paths] gives each path package's directory, an owned name in quotes" (fun () ->
+      match
+        Manifest.parse
+          "[project]\n\n\
+           [paths]\n\
+           lexer = \"../toolchain/lexer\"\n\
+           \"acme.geometry\" = \"vendor/geometry\"\n"
+      with
+      | {
+       package = None;
+       paths =
+         [
+           { package = { Path.owner = None; name = "lexer" }; directory = "../toolchain/lexer" };
+           {
+             package = { Path.owner = Some "acme"; name = "geometry" };
+             directory = "vendor/geometry";
+           };
+         ];
+       _;
+      } ->
+          ()
+      | _ -> Harness.fail "read differently");
+  Harness.test "a path in [paths] is a relative directory in quotes, under a package's name"
+    (fun () ->
+      expect_malformed_with 3 "relative to the manifest's directory"
+        "[project]\n[paths]\nlexer = \"/home/lexer\"\n";
+      expect_malformed_with 3 "`lexer` is a string in quotes" "[project]\n[paths]\nlexer = 1\n";
+      expect_malformed_with 3 "is written in quotes"
+        "[project]\n[paths]\nacme.lexer = \"../lexer\"\n";
+      expect_malformed_with 3 "is not a package's name" "[project]\n[paths]\nLexer = \"../lexer\"\n";
+      expect_malformed_with 4 "already written above"
+        "[project]\n[paths]\nlexer = \"../a\"\nlexer = \"../b\"\n");
   Harness.test "a manifest has a package, a project, or both" (fun () ->
       let both = "[project]\n[package]\nname = \"a\"\n" in
       if not (Manifest.has_project_table both) then Harness.fail "not a project";

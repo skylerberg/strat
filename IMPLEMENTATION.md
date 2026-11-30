@@ -863,10 +863,9 @@ develop as well as make it easier to bootstrap the compiler in parts.
 
 Each document has one job, and a fact is stated in one of them:
 
-- **[SPECIFICATION.md](SPECIFICATION.md) and [PACKAGES.md](PACKAGES.md)
-  define Truss,** its grammar and the rules of the language and of
-  packages, **and [DESIGN.md](DESIGN.md) says why.** They describe the
-  language, whether or not stage0 builds all of it yet.
+- **[SPECIFICATION.md](SPECIFICATION.md) defines Truss,** its grammar and
+  the rules of the language, **and [DESIGN.md](DESIGN.md) says why.** They
+  describe the language, whether or not stage0 builds all of it yet.
 - **This document holds the rules for working on stage0.**
 
 Stage0 and the standard library have no documents of their own. Stage0's

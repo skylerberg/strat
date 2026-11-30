@@ -194,7 +194,16 @@ let list_package_databases () =
        loaded_package_databases [])
 
 type kind = Worktree of string | Overlay of string
-type snapshot = { kind : kind; files : (string * string) list; project : Project.t }
+type directory_files = (string * string) list option
+
+type snapshot = {
+  kind : kind;
+  files : (string * string) list;
+  directories : (string * directory_files) list;
+  project : Project.t;
+}
+
+let locate_root snapshot = match snapshot.kind with Worktree root | Overlay root -> root
 
 let fetch name version ~hash =
   let packages = Cache.make_packages_directory (open_cache ()) in
@@ -217,12 +226,30 @@ let index_files (files : (string * string) list) =
   List.iter (fun (path, text) -> Hashtbl.replace table path text) files;
   (List.sort compare (List.map fst files), table)
 
-let load_project files =
+let read_directory ~root directory =
+  let absolute = File_system.join_path root directory in
+  match (Unix.stat absolute).st_kind with
+  | S_DIR -> Some (Registry.Content.list_package_inputs absolute)
+  | _ -> None
+  | exception Unix.Unix_error _ -> None
+
+let load_project ~read_directory files =
   let project_files = index_files files in
   let registry = Hashtbl.create 4 and unavailable = Hashtbl.create 4 in
+  let directories = Hashtbl.create 4 in
+  let find_directory_files directory =
+    match Hashtbl.find_opt directories directory with
+    | Some (_, indexed) -> indexed
+    | None ->
+        let files = read_directory directory in
+        let indexed = Option.map index_files files in
+        Hashtbl.replace directories directory (files, indexed);
+        indexed
+  in
   let find_indexed_files = function
     | Project.Project -> Some project_files
     | Registry hash -> Hashtbl.find_opt registry hash
+    | Directory directory -> find_directory_files directory
   in
   let rec settle () =
     let project =
@@ -248,12 +275,29 @@ let load_project files =
           missing;
         settle ()
   in
-  settle ()
+  let project = settle () in
+  ( project,
+    List.sort compare
+      (Hashtbl.fold (fun directory (files, _) read -> (directory, files) :: read) directories []) )
 
-let make_snapshot kind files = { kind; files; project = load_project files }
+let make_snapshot kind ?(directories = []) files =
+  let root = match kind with Worktree root | Overlay root -> root in
+  let project, directories =
+    load_project
+      ~read_directory:(fun directory ->
+        match List.assoc_opt directory directories with
+        | Some files -> files
+        | None -> read_directory ~root directory)
+      files
+  in
+  { kind; files; directories; project }
 
-let replace_files (snapshot : snapshot) files =
-  { snapshot with files; project = load_project files }
+let replace_files ?directories (snapshot : snapshot) files =
+  make_snapshot snapshot.kind ?directories files
+
+let reread_directories snapshot =
+  let root = locate_root snapshot in
+  List.map (fun (directory, _) -> (directory, read_directory ~root directory)) snapshot.directories
 
 let find_project_root directory =
   let directory = try Unix.realpath directory with Unix.Unix_error _ -> directory in
@@ -272,13 +316,14 @@ let find_project_root directory =
   in
   find_upward directory None
 
+let list_names packages =
+  List.map (fun (directory, (package : Manifest.package)) -> (directory, package.name)) packages
+
 let list_packages snapshot =
-  List.map
-    (fun (directory, (package : Manifest.package)) -> (directory, package.name))
-    snapshot.project.project_layout.packages
+  list_names (snapshot.project.project_layout.packages @ snapshot.project.path_packages)
 
 let list_target_packages snapshot requested =
-  let packages = list_packages snapshot in
+  let packages = list_names snapshot.project.project_layout.packages in
   match
     List.filter
       (fun (directory, _) -> File_system.is_inside ~directory:requested directory)
@@ -306,8 +351,6 @@ let list_dependency_names snapshot name =
       List.map (fun (dependency : Manifest.dependency) -> dependency.package) package.dependencies
   | None -> []
 
-let locate_root snapshot = match snapshot.kind with Worktree root | Overlay root -> root
-
 let list_registry_packages snapshot =
   List.map
     (fun (selected : Registry.Selection.package) ->
@@ -319,7 +362,7 @@ let load_package_databases snapshot =
   let hashes =
     List.filter_map
       (fun (name, (place : Project.place)) ->
-        match place.root with Registry hash -> Some (name, hash) | Project -> None)
+        match place.root with Registry hash -> Some (name, hash) | Project | Directory _ -> None)
       snapshot.project.places
   in
   let loaded_by_name = Package_table.create 8 in
@@ -462,7 +505,13 @@ let is_layout path =
   || Filename.basename path = Filename.basename (Project.make_manifest_path "")
 
 let find_file_changes (before : snapshot) (after : snapshot) =
-  let list_layout_files snapshot = List.filter (fun (path, _) -> is_layout path) snapshot.files in
+  let list_layout_files snapshot =
+    let select_layout = List.filter (fun (path, _) -> is_layout path) in
+    ( select_layout snapshot.files,
+      List.map
+        (fun (directory, files) -> (directory, Option.map select_layout files))
+        snapshot.directories )
+  in
   if list_layout_files before <> list_layout_files after then None
   else
     let index_texts (snapshot : snapshot) =
@@ -503,17 +552,43 @@ let follow ?on_bug ?changes worktree (snapshot : snapshot) =
     if changes <> Some [] then apply_changes ?on_bug worktree.database snapshot changes
   end
 
+let is_outside_root path = path = ".." || String.starts_with ~prefix:"../" path
+
+let apply_changes_to_files files changes =
+  List.filter (fun (path, _) -> not (List.mem_assoc path changes)) files
+  @ List.filter_map (fun (path, text) -> Option.map (fun text -> (path, text)) text) changes
+
 let make_overlay snapshot changes =
+  let path_package_changes, project_changes =
+    List.partition (fun (path, _) -> is_outside_root path) changes
+  in
+  let overlay_directory (directory, files) =
+    match files with
+    | None -> (directory, files)
+    | Some files -> (
+        let differs relative text =
+          List.mem_assoc relative files && List.assoc_opt relative files <> text
+        in
+        let changes =
+          List.filter_map
+            (fun (path, text) ->
+              match File_system.find_relative_path ~root:directory path with
+              | Some relative when differs relative text -> Some (relative, text)
+              | Some _ | None -> None)
+            path_package_changes
+        in
+        match changes with
+        | [] -> (directory, Some files)
+        | changes -> (directory, Some (apply_changes_to_files files changes)))
+  in
+  let directories = List.map overlay_directory snapshot.directories in
   let differs (path, text) = List.assoc_opt path snapshot.files <> text in
-  match List.filter differs changes with
-  | [] -> snapshot
-  | changes ->
+  match List.filter differs project_changes with
+  | [] when directories = snapshot.directories -> snapshot
+  | project_changes ->
       {
-        (replace_files snapshot
-           (List.filter (fun (path, _) -> not (List.mem_assoc path changes)) snapshot.files
-           @ List.filter_map
-               (fun (path, text) -> Option.map (fun text -> (path, text)) text)
-               changes))
+        (replace_files ~directories snapshot
+           (apply_changes_to_files snapshot.files project_changes))
         with
         kind = Overlay (locate_root snapshot);
       }
@@ -555,9 +630,10 @@ let list_changed_files root files paths =
 
 let refresh ?on_bug ~(read : Watcher.t -> Watcher.changes) worktree =
   let root = worktree.root in
+  let directories = reread_directories worktree.snapshot in
   let update files =
     let before = worktree.snapshot in
-    let after = replace_files before files in
+    let after = replace_files ~directories before files in
     worktree.snapshot <- after;
     let changes = find_file_changes before after in
     if worktree.followed == before then follow ?on_bug ~changes worktree after
@@ -568,7 +644,7 @@ let refresh ?on_bug ~(read : Watcher.t -> Watcher.changes) worktree =
   match Option.map read worktree.watcher with
   | Some Removed -> `Removed
   | Some Rescan | None -> update (Registry.Content.list_input_files root)
-  | Some (Changed []) -> `Unchanged
+  | Some (Changed []) when directories = worktree.snapshot.directories -> `Unchanged
   | Some (Changed paths) -> update (list_changed_files root worktree.snapshot.files paths)
 
 let lock_database directory ~stop_holder =
@@ -668,7 +744,9 @@ let problems snapshot = snapshot.project.problems
 let locate_file snapshot (file : Path.file) =
   match List.assoc_opt file.module_.package snapshot.project.places with
   | Some { root = Project.Project; directory; _ } -> Project.make_file_path ~directory file
-  | _ -> Path.show_file file
+  | Some { root = Directory root; directory; _ } ->
+      Project.make_file_path ~directory:(File_system.join_path root directory) file
+  | Some { root = Registry _; _ } | None -> Path.show_file file
 
 let time_limit_ms snapshot = snapshot.project.project_layout.time_limit_ms
 let x86_64_level snapshot = snapshot.project.project_layout.x86_64_level
@@ -721,7 +799,9 @@ let plan_lock snapshot ~set ~all =
                   not (List.exists (fun (name, _, _) -> name = entry.name) wanted))
                 before
           in
-          let manifests = List.map snd snapshot.project.project_layout.packages in
+          let manifests =
+            List.map snd (snapshot.project.project_layout.packages @ snapshot.project.path_packages)
+          in
           let is_local name =
             List.exists (fun (package : Manifest.package) -> package.name = name) manifests
           in
