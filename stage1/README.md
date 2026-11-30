@@ -20,7 +20,8 @@ directories of the front end's packages in `toolchain/`:
 |---|---|---|
 | `source` | Source text, spans, and diagnostics | None |
 | `token` | Tokens, and the tables of names, numbers, and string literals that they index | `source` |
-| `syntax` | The syntax tree | `source`, `token` |
+| `support` | Item paths, and utilities that the rest of the toolchain shares | `source` |
+| `syntax` | The syntax tree | `source`, `support`, `token` |
 | `lexer` | The lexer, with its insertion of line breaks and closing brackets | `source`, `token` |
 | `parser` | The parser, with its precedence and context checks | `source`, `syntax`, `token` |
 
