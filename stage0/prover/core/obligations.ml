@@ -65,7 +65,7 @@ let find_guarded_capability (check : Check.t) code =
   match check.guarded_by with
   | Some _ as capability -> capability
   | None -> (
-      match (check.obligation, code) with
+      match (Check.obligation check, code) with
       | (Precondition_may_use { capability; _ } | Uses_where_ruled_out { capability; _ }), _ ->
           Some capability
       | _, (Diagnostic.Code.Overflow | Division | Shift) -> Some (Types.Built_in Panic)
@@ -122,7 +122,7 @@ let is_trivially_valid = function
 let build_obligation (sink : sink) ~substitution ~only_conditional ~path_condition (check : Check.t)
     : check_outcome =
   let env = sink.env and symbols = sink.symbols and axioms = sink.axioms in
-  let code = Catalog.Prover_description.find_code check.obligation in
+  let code = Catalog.Prover_description.find_code (Check.obligation check) in
   let guarded = find_guarded_capability check code in
   let is_skipped_by_ruled_out =
     match env.ruled_out with
@@ -150,9 +150,9 @@ let build_obligation (sink : sink) ~substitution ~only_conditional ~path_conditi
   | `Skipped -> Skipped
   | `Active instance_condition ->
       let condition, local_facts =
-        match check.isolated with
-        | Some iso_facts -> (Logic.Boolean true, iso_facts)
-        | None -> (path_condition, List.rev sink.facts)
+        match check.kind with
+        | By_bit_vector { isolated_facts; _ } -> (Logic.Boolean true, isolated_facts)
+        | In_context _ | By_evaluation _ | Cost_promise _ -> (path_condition, List.rev sink.facts)
       in
       let has_evaluated_assertion =
         List.exists
@@ -161,33 +161,35 @@ let build_obligation (sink : sink) ~substitution ~only_conditional ~path_conditi
       in
       let can_skip_trivial =
         code <> Diagnostic.Code.Ensures
-        && (not check.is_proven_by_evaluation)
+        && (match check.kind with
+          | In_context _ | By_bit_vector _ | Cost_promise _ -> true
+          | By_evaluation _ -> false)
         && not has_evaluated_assertion
       in
       let enriched_goal = Axioms.add_quantifier_facts axioms check.goal in
       let initial_goal = Logic.( ==> ) condition enriched_goal in
-      if can_skip_trivial && Option.is_none check.cost_comparison && is_trivially_valid initial_goal
-      then Skipped
+      let may_report_unstated_costs =
+        match check.kind with
+        | Cost_promise _ -> true
+        | In_context _ | By_evaluation _ | By_bit_vector _ -> false
+      in
+      if can_skip_trivial && (not may_report_unstated_costs) && is_trivially_valid initial_goal then
+        Skipped
       else
         let closed_axioms = Axioms.close axioms ~facts:local_facts ~goal:initial_goal in
         let obligation, effective_check_goal =
-          match check.cost_comparison with
-          | None -> (check.obligation, enriched_goal)
-          | Some (spent, amount) ->
+          match check.kind with
+          | In_context _ | By_evaluation _ | By_bit_vector _ ->
+              (Check.obligation check, enriched_goal)
+          | Cost_promise { promise; spent; amount } -> (
               let amount_unbounded = Axioms.list_unbounded_method_costs axioms amount in
-              let unstated =
+              match
                 List.filter
                   (fun unbounded -> not (List.mem unbounded amount_unbounded))
                   (Axioms.list_unbounded_method_costs axioms spent)
-              in
-              if unstated = [] then (check.obligation, enriched_goal)
-              else
-                let updated : Catalog.Prover.obligation =
-                  match check.obligation with
-                  | Cost_promise { promise; _ } -> Cost_promise { unstated; promise }
-                  | other -> other
-                in
-                (updated, Logic.Boolean false)
+              with
+              | [] -> (Check.obligation check, enriched_goal)
+              | unstated -> (Cost_promise { promise; unstated }, Logic.Boolean false))
         in
         let goal = Logic.( ==> ) condition effective_check_goal in
         if can_skip_trivial && is_trivially_valid goal then Skipped
@@ -208,7 +210,7 @@ let build_obligation (sink : sink) ~substitution ~only_conditional ~path_conditi
             }
           in
           let prepared =
-            if check.is_bit_vector then Bit_vector.expand_query raw_query else raw_query
+            if Check.is_by_bit_vector check then Bit_vector.expand_query raw_query else raw_query
           in
           let pruned =
             Logic.declare_derived ~find_signature:Signatures.find_signature
@@ -239,7 +241,9 @@ let build_obligation (sink : sink) ~substitution ~only_conditional ~path_conditi
                       sanitize ~drop_untriggered:false
                         (Logic.( ==> ) condition (Logic.not_ effective_check_goal))
                     in
-                    Some (if check.is_bit_vector then Bit_vector.expand_term refuted else refuted));
+                    Some
+                      (if Check.is_by_bit_vector check then Bit_vector.expand_term refuted
+                       else refuted));
             }
 
 let assume_raw sink = function
@@ -263,8 +267,8 @@ let rewrite_cited sink (check : Check.t) =
   match sink.cited_key with
   | None -> Some check
   | Some cited_key -> (
-      match check with
-      | { obligation = Assertion_may_fail _; is_bit_vector = false; _ } -> None
+      match Check.obligation check with
+      | Assertion_may_fail _ -> None
       | _ ->
           let cited =
             match (check.cited, check.location) with
@@ -277,8 +281,8 @@ let rewrite_cited sink (check : Check.t) =
 let assumed_after_check (check : Check.t) =
   let goal_part =
     if
-      Option.is_none check.isolated && check.goal <> Logic.Boolean true
-      && check.goal <> Logic.Boolean false
+      (not (Check.is_by_bit_vector check))
+      && check.goal <> Logic.Boolean true && check.goal <> Logic.Boolean false
     then [ check.goal ]
     else []
   in
@@ -305,7 +309,7 @@ let assert_ sink ~under check =
           | Skipped | Inapplicable -> ())
       | Collect collector ->
           let closed =
-            if Option.is_some check.isolated then check
+            if Check.is_by_bit_vector check then check
             else
               let premise =
                 Logic.conjunction

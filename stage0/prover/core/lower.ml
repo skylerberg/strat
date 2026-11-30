@@ -96,8 +96,8 @@ let emit_bit_vector_check (state : State.t) ~location ~origin ?(holds_when = [])
       if not (Env.is_home env state.source) then Some (state.source.key, origin) else None
     in
     State.assert_ state
-      (Check.make ?cited ~assumed ~is_bit_vector:true ~isolated:iso_facts ~holds_when location
-         (Bit_vector_assertion_may_fail { clause = Env.quote state.source origin })
+      (Check.make_of_kind ?cited ~assumed ~holds_when location
+         (By_bit_vector { clause = Env.quote state.source origin; isolated_facts = iso_facts })
          iso_goal)
 
 let rec lower_statements (state : State.t) (stmts : Mir.statement list) : State.outcome =
@@ -498,7 +498,7 @@ and lower_evaluated_assert (state : State.t) ~location ~origin (code : Mir.t) =
               };
           }
   in
-  State.assert_ state (Check.make ~is_proven_by_evaluation:true location obligation holds);
+  State.assert_ state (Check.make_of_kind location (By_evaluation obligation) holds);
   State.continue_with state
 
 and lower_provide (state : State.t) ~target ~provided ~body : State.outcome =

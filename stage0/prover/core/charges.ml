@@ -308,20 +308,16 @@ let check_promise ?cited ~substitution (clause_entry_state : State.t) (promise :
       let counting : Catalog.Prover.counting =
         match promise.counter.counting with Units | At_most -> Upper_bound | Exactly -> Exact
       and clause = Env.quote promise.written_in promise.clause.origin in
-      let obligation : Catalog.Prover.obligation =
-        Cost_promise
-          {
-            unstated = [];
-            promise =
-              (if promise.inherited then
-                 Inherited_promise
-                   { counting; promiser = Contracts.find_promiser promise.written_in; clause }
-               else Own_promise { counting; clause });
-          }
+      let promise : Catalog.Prover.promise =
+        if promise.inherited then
+          Inherited_promise
+            { counting; promiser = Contracts.find_promiser promise.written_in; clause }
+        else Own_promise { counting; clause }
       in
       State.assert_ at
-        (Check.make ?cited ~holds_when:substituted_holds_when ~cost_comparison:(spent, amount)
-           location obligation goal)
+        (Check.make_of_kind ?cited ~holds_when:substituted_holds_when location
+           (Cost_promise { promise; spent; amount })
+           goal)
 
 let with_tracker (state : State.t) f =
   if state.is_ghost || State.is_spec state || state.costs.spent = [] then state

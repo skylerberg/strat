@@ -1,15 +1,17 @@
+type kind =
+  | In_context of Catalog.Prover.obligation
+  | By_evaluation of Catalog.Prover.obligation
+  | By_bit_vector of { clause : Catalog.Prover.quoted; isolated_facts : Logic.term list }
+  | Cost_promise of { promise : Catalog.Prover.promise; spent : Logic.term; amount : Logic.term }
+
 type t = {
-  obligation : Catalog.Prover.obligation;
+  kind : kind;
   location : Obligation.location;
   cited : (Resolve.Names.key * Core.origin) option;
   holds_when : Types.condition;
   guarded_by : Types.capability option;
   goal : Logic.term;
   assumed : Logic.term list;
-  is_proven_by_evaluation : bool;
-  is_bit_vector : bool;
-  isolated : Logic.term list option;
-  cost_comparison : (Logic.term * Logic.term) option;
 }
 
 type note =
@@ -44,21 +46,22 @@ let pure term = { term; assumptions = []; checks = []; notes = [] }
 let make_evaluated ?(assumptions = []) ?(checks = []) ?(notes = []) term =
   { term; assumptions; checks; notes }
 
-let make ?cited ?(holds_when = []) ?guarded_by ?(assumed = []) ?(is_proven_by_evaluation = false)
-    ?(is_bit_vector = false) ?isolated ?cost_comparison location obligation goal =
-  {
-    obligation;
-    location;
-    cited;
-    holds_when;
-    guarded_by;
-    goal;
-    assumed;
-    is_proven_by_evaluation;
-    is_bit_vector;
-    isolated;
-    cost_comparison;
-  }
+let make_of_kind ?cited ?(holds_when = []) ?guarded_by ?(assumed = []) location kind goal =
+  { kind; location; cited; holds_when; guarded_by; goal; assumed }
+
+let make ?cited ?holds_when ?guarded_by ?assumed location obligation goal =
+  make_of_kind ?cited ?holds_when ?guarded_by ?assumed location (In_context obligation) goal
+
+let obligation check : Catalog.Prover.obligation =
+  match check.kind with
+  | In_context obligation | By_evaluation obligation -> obligation
+  | By_bit_vector { clause; _ } -> Bit_vector_assertion_may_fail { clause }
+  | Cost_promise { promise; _ } -> Cost_promise { promise; unstated = [] }
+
+let is_by_bit_vector check =
+  match check.kind with
+  | By_bit_vector _ -> true
+  | In_context _ | By_evaluation _ | Cost_promise _ -> false
 
 let conjoin left right =
   if left = right then left
