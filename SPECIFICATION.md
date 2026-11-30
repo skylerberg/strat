@@ -2039,6 +2039,7 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
 | `for score in scores { ... }` | Read each element. |
 | `for score in mut scores { ... }` | Mutate elements in place. |
 | `for item in own items { ... }` | Move each element out. |
+| `for item in make_items() { ... }` | Move each element out of a temporary. |
 | `while low < high { ... }` | Loop while a condition holds. |
 
 - **`for` loops dispatch through traits of `standard.core`:**
@@ -2048,10 +2049,19 @@ fn load_config(file: files.Path) -> Result[Config, ConfigError]
   | `for item in items` | `core.Iterable` | Lent `items.element(position)` |
   | `for item in mut items` | `core.IterableMut` | Lent `mut items.element_mut(position)` |
   | `for item in own items` | `core.IntoCursor` | Owns the next value from `items.cursor()` |
+  | `for item in make_items()` | `core.IntoCursor`, else `core.Iterable` | Owns the next value from the temporary's `cursor()`, else lent |
   | `for item in cursor` | `core.Cursor` | Owns the next value from `cursor.next()` |
 
   If an iterable does not implement the loop's trait, it falls back to
   `core.Cursor`; implementing neither is an error.
+- **A loop owns a temporary iterable.** A temporary, such as the result of
+  a call, is iterated as `own items` is: each element is moved out, and the
+  body may keep it. Moving the temporary invalidates no name, so the loop
+  takes no keyword, and `own` before a temporary is an error. A temporary
+  whose type does not implement `core.IntoCursor`, such as `map.keys()` or
+  a view, lends its elements. A borrowed iterable is lent: a place, a
+  string literal, a part lent by a lending method, or an element of a
+  sequence.
 - **Positional `for` loops** evaluate `items.count()` once and lend
   `items.element(position)` (or `mut items.element_mut(position)`) for each
   `position` in `0..count` (`List` and `Array` lend element places
