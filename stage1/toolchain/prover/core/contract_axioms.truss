@@ -75,6 +75,50 @@ fn assume_ground_facts(
   }
 }
 
+type AxiomatizedOutcome[Value](
+  outcome: Result[Value, ProverAbort],
+  newest_facts: List[logic.Term],
+  typing_facts: List[logic.Term],
+  can_call_facts: List[logic.Term],
+)
+
+fn axiomatize[Value](
+  query: mut Query,
+  symbol: logic.Symbol,
+  parameters: List[logic.Symbol],
+  read: (fn(mut Query, UInt64) -> Result[Value, ProverAbort] uses generic Granted),
+) -> AxiomatizedOutcome[Value]
+  uses generic Granted
+{
+  let enclosing_axiomatizing = query.axiomatizing.copy()
+  mut query.axiomatizing.push(symbol.copy())
+  let axiom_index = query.open_axioms.length()
+  mut query.open_axioms.push(
+    OpenAxiom(parameters: parameters.copy(), typing_facts: [], can_call_facts: [], is_read_at_calls: false),
+  )
+  let scoped = query_run_in_scope(
+    mut query,
+    symbols: parameters,
+    run: fn(axiom_query: mut Query) { read(mut axiom_query, axiom_index) },
+  )
+  query.axiomatizing = own enclosing_axiomatizing
+  let finished_axiom = mut query.open_axioms.pop()
+  let typing_facts = match finished_axiom {
+    Some(axiom) => axiom.typing_facts.copy()
+    None => []
+  }
+  let can_call_facts = match own finished_axiom {
+    Some(axiom) => own axiom.can_call_facts
+    None => []
+  }
+  AxiomatizedOutcome(
+    outcome: own scoped.outcome,
+    newest_facts: own scoped.newest_facts,
+    typing_facts: own typing_facts,
+    can_call_facts: own can_call_facts,
+  )
+}
+
 fn equal_sort_list(left: List[logic.Sort], right: List[logic.Sort]) -> Bool {
   if left.length() != right.length() {
     return false
@@ -499,6 +543,145 @@ fn find_smaller_than_entry(
   }
 }
 
+fn read_stated_axiom(
+  query: mut Query,
+  context: ProverContext,
+  outside: Frame,
+  contract: Contract,
+  substitutions: ClauseSubstitutions,
+  precondition: Clauses,
+  group_member: Option[path.ItemPath],
+  inputs: List[logic.Term],
+  arguments: List[PositionTerm],
+  applied: logic.Term,
+  mark: QueryMark,
+  axiom_index: UInt64,
+) -> Result[Option[StatedAxiomData], ProverAbort]
+  uses Panic, RunForever
+{
+  let callee_clauses = contract.callee_clauses
+  var valid_conjuncts: List[logic.Term] = []
+  let callee_sub = apply_clause_substitution(substitutions, clauses: callee_clauses)
+  for index in 0..callee_clauses.parameters.length() {
+    if index < inputs.length() {
+      let param_type = types.substitute_erased(
+        callee_sub,
+        type_value: callee_clauses.parameters[index].parameter_type,
+      )
+      let valid_arg = make_validity(
+        mut query,
+        context,
+        frame: outside,
+        assuming: true,
+        includes_ranges: true,
+        value_type: param_type,
+        term: inputs[index],
+      )?
+      mut valid_conjuncts.push(own valid_arg)
+    }
+  }
+  let valid_arguments = logic.conjunction(own valid_conjuncts)
+  let callee_entry = make_entry_frame(outside, clauses: callee_clauses, arguments: arguments, substitution: callee_sub)
+  let smaller_opt = find_smaller_than_entry(
+    mut query,
+    context,
+    frame: outside,
+    callee_clauses: callee_clauses,
+    group_member: group_member,
+    callee_entry: callee_entry,
+    inputs: inputs,
+    substitution: callee_sub,
+  )?
+  var readable_clauses: List[ReadableClauseSet] = []
+  for clauses in list_clause_sets(contract) {
+    let clauses_sub = apply_clause_substitution(substitutions, clauses)
+    let inside = with_result(
+      make_entry_frame(outside, clauses, arguments, substitution: clauses_sub),
+      result_term: Some(applied.copy()),
+    )
+    var all_required_readable = true
+    var required_terms: List[logic.Term] = []
+    let pre_entry = make_entry_frame(
+      outside,
+      clauses: precondition,
+      arguments: arguments,
+      substitution: apply_clause_substitution(substitutions, clauses: precondition),
+    )
+    for req_clause in list_requirement_clauses(precondition.preconditions) {
+      match find_readable_clause(mut query, context, mark, clause: req_clause, inside: pre_entry)? {
+        Some(term) => mut required_terms.push(own term)
+        None => {
+          all_required_readable = false
+        }
+      }
+    }
+    for conditional in callee_clauses.conditional_uses {
+      for req_clause in list_requirement_clauses(conditional.unless_requirements) {
+        match find_readable_clause(mut query, context, mark, clause: req_clause, inside: callee_entry)? {
+          Some(term) => mut required_terms.push(own term)
+          None => {
+            all_required_readable = false
+          }
+        }
+      }
+    }
+    if all_required_readable {
+      var ensures_list: List[ReadableEnsures] = []
+      for clause in clauses.postconditions {
+        if axiom_index < query.open_axioms.length() {
+          query.open_axioms[axiom_index].is_read_at_calls = false
+        }
+        if find_readable_clause(mut query, context, mark, clause, inside)? is Some(term) {
+          let read_at_calls = if axiom_index < query.open_axioms.length() {
+            query.open_axioms[axiom_index].is_read_at_calls
+          } else {
+            false
+          }
+          mut ensures_list.push(
+            ReadableEnsures(
+              clause: clause.copy(),
+              term: own term,
+              is_read_at_calls: read_at_calls,
+            ),
+          )
+        }
+      }
+      if !ensures_list.is_empty() {
+        mut readable_clauses.push(
+          ReadableClauseSet(
+            clauses: clauses.copy(),
+            required: own required_terms,
+            postconditions: own ensures_list,
+          ),
+        )
+      }
+    }
+  }
+  match own smaller_opt {
+    Some(smaller) =>
+      if !readable_clauses.is_empty()
+        && !query_mentions_fresh_since(
+          query,
+          since: mark,
+          term: logic.and(valid_arguments.copy(), right: smaller.copy()),
+        )
+      {
+        Ok(
+          Some(
+            StatedAxiomData(
+              valid_arguments: own valid_arguments,
+              own smaller,
+              readable_clauses: own readable_clauses,
+            ),
+          ),
+        )
+      } else {
+        Ok(None)
+      }
+    None => Ok(None)
+  }
+}
+
 fn state_contract_with_trigger(
   query: mut Query,
   context: ProverContext,
@@ -533,153 +716,31 @@ fn state_contract_with_trigger(
   }
   let applied = logic.Term.Apply(symbol: symbol.copy(), arguments: inputs.copy())
   let mark = query_mark(query)
-  let saved_axiomatizing = query.axiomatizing.copy()
-  mut query.axiomatizing.push(symbol.copy())
-  mut query.open_axioms.push(
-    OpenAxiom(
-      parameters: param_symbols.copy(),
-      typing_facts: [],
-      can_call_facts: [],
-      is_read_at_calls: false,
-    ),
-  )
-  let axiom_index = query.open_axioms.length() - 1
-  query_push_scope(mut query, symbols: param_symbols)
-  let outside = enter_top_level(own top_level, bound: own param_symbols)
-  let body_result: Result[Option[StatedAxiomData], ProverAbort] = {
-    var valid_conjuncts: List[logic.Term] = []
-    let callee_sub = apply_clause_substitution(substitutions, clauses: callee_clauses)
-    for index in 0..callee_clauses.parameters.length() {
-      if index < inputs.length() {
-        let param_type = types.substitute_erased(
-          callee_sub,
-          type_value: callee_clauses.parameters[index].parameter_type,
-        )
-        let valid_arg = make_validity(
-          mut query,
-          context,
-          frame: outside,
-          assuming: true,
-          includes_ranges: true,
-          value_type: param_type,
-          term: inputs[index],
-        )?
-        mut valid_conjuncts.push(own valid_arg)
-      }
-    }
-    let valid_arguments = logic.conjunction(own valid_conjuncts)
-    let callee_entry = make_entry_frame(outside, clauses: callee_clauses, arguments: arguments, substitution: callee_sub)
-    let smaller_opt = find_smaller_than_entry(
-      mut query,
-      context,
-      frame: outside,
-      callee_clauses: callee_clauses,
-      group_member: group_member,
-      callee_entry: callee_entry,
-      inputs: inputs,
-      substitution: callee_sub,
-    )?
-    var readable_clauses: List[ReadableClauseSet] = []
-    for clauses in list_clause_sets(contract) {
-      let clauses_sub = apply_clause_substitution(substitutions, clauses)
-      let inside = with_result(
-        make_entry_frame(outside, clauses, arguments, substitution: clauses_sub),
-        result_term: Some(applied.copy()),
-      )
-      var all_required_readable = true
-      var required_terms: List[logic.Term] = []
-      let pre_entry = make_entry_frame(
+  let outside = enter_top_level(own top_level, bound: param_symbols.copy())
+  let axiomatized = axiomatize(
+    mut query,
+    symbol,
+    parameters: param_symbols,
+    read: fn(axiom_query: mut Query, axiom_index: UInt64) {
+      read_stated_axiom(
+        mut axiom_query,
+        context,
         outside,
-        clauses: precondition,
-        arguments: arguments,
-        substitution: apply_clause_substitution(substitutions, clauses: precondition),
+        contract,
+        substitutions,
+        precondition,
+        group_member,
+        inputs,
+        arguments,
+        applied,
+        mark,
+        axiom_index,
       )
-      for req_clause in list_requirement_clauses(precondition.preconditions) {
-        match find_readable_clause(mut query, context, mark, clause: req_clause, inside: pre_entry)? {
-          Some(term) => mut required_terms.push(own term)
-          None => {
-            all_required_readable = false
-          }
-        }
-      }
-      for conditional in callee_clauses.conditional_uses {
-        for req_clause in list_requirement_clauses(conditional.unless_requirements) {
-          match find_readable_clause(mut query, context, mark, clause: req_clause, inside: callee_entry)? {
-            Some(term) => mut required_terms.push(own term)
-            None => {
-              all_required_readable = false
-            }
-          }
-        }
-      }
-      if all_required_readable {
-        var ensures_list: List[ReadableEnsures] = []
-        for clause in clauses.postconditions {
-          if axiom_index < query.open_axioms.length() {
-            query.open_axioms[axiom_index].is_read_at_calls = false
-          }
-          if find_readable_clause(mut query, context, mark, clause, inside)? is Some(term) {
-            let read_at_calls = if axiom_index < query.open_axioms.length() {
-              query.open_axioms[axiom_index].is_read_at_calls
-            } else {
-              false
-            }
-            mut ensures_list.push(
-              ReadableEnsures(
-                clause: clause.copy(),
-                term: own term,
-                is_read_at_calls: read_at_calls,
-              ),
-            )
-          }
-        }
-        if !ensures_list.is_empty() {
-          mut readable_clauses.push(
-            ReadableClauseSet(
-              clauses: clauses.copy(),
-              required: own required_terms,
-              postconditions: own ensures_list,
-            ),
-          )
-        }
-      }
-    }
-    match own smaller_opt {
-      Some(smaller) =>
-        if !readable_clauses.is_empty()
-          && !query_mentions_fresh_since(
-            query,
-            since: mark,
-            term: logic.and(valid_arguments.copy(), right: smaller.copy()),
-          )
-        {
-          Ok(
-            Some(
-              StatedAxiomData(
-                valid_arguments: own valid_arguments,
-                own smaller,
-                readable_clauses: own readable_clauses,
-              ),
-            ),
-          )
-        } else {
-          Ok(None)
-        }
-      None => Ok(None)
-    }
-  }
-  let newest_facts = query_pop_scope(mut query)
-  let finished_axiom = mut query.open_axioms.pop()
-  query.axiomatizing = own saved_axiomatizing
-  let stated_opt = body_result?
-  let raw_typing = match finished_axiom {
-    Some(axiom) => axiom.typing_facts.copy()
-    None => []
-  }
-  let raw_can_call = match own finished_axiom {
-    Some(axiom) => own axiom.can_call_facts
-    None => []
-  }
+    },
+  )
+  let outcome = own axiomatized.outcome
+  let stated_opt = outcome?
+  let newest_facts = own axiomatized.newest_facts
   var oldest_scope_facts: List[logic.Term] = []
   var scope_idx = newest_facts.length()
   while scope_idx > 0
@@ -689,8 +750,8 @@ fn state_contract_with_trigger(
     mut oldest_scope_facts.push(newest_facts[scope_idx].copy())
   }
   let facts = list_stated_once(query, mark, terms: oldest_scope_facts)
-  let typing_facts = list_stated_once(query, mark, terms: raw_typing)
-  let can_call_facts = list_stated_once(query, mark, terms: raw_can_call)
+  let typing_facts = list_stated_once(query, mark, terms: axiomatized.typing_facts)
+  let can_call_facts = list_stated_once(query, mark, terms: axiomatized.can_call_facts)
   let stated = match own stated_opt {
     Some(data) => own data
     None => return Ok(Unit)
