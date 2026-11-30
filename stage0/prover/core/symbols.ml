@@ -19,7 +19,7 @@ let make_variable ?(numbers = []) label = Logic.Symbol.Variable { label; numbers
 
 let fresh_name arena label =
   arena.fresh_counter <- arena.fresh_counter + 1;
-  make_variable label ~numbers:[ arena.fresh_counter ]
+  Logic.Symbol.Fresh { label; id = arena.fresh_counter }
 
 let declare arena (declaration : Logic.declaration) =
   let declare_symbol name arguments =
@@ -74,7 +74,7 @@ let rec symbol_mentions_fresh ~except ~start_mark ~end_mark bound symbol =
     id > start_mark && match end_mark with Some stop -> id <= stop | None -> true
   in
   match symbol with
-  | Logic.Symbol.Variable { numbers = [ id ]; _ } ->
+  | Logic.Symbol.Fresh { id; _ } ->
       is_fresh_id id && (not (List.mem symbol except)) && not (List.mem_assoc symbol bound)
   | Named_term inner | Lambda { definition = inner; _ } ->
       term_mentions_fresh ~except ~start_mark ~end_mark bound inner

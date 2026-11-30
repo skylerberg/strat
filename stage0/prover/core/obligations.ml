@@ -58,7 +58,7 @@ let symbols sink = sink.symbols
 let axioms sink = sink.axioms
 
 let is_written_quantifier = function
-  | Logic.Forall ((Logic.Symbol.Variable { label = "written.quant"; _ }, _) :: _, _, _) -> true
+  | Logic.Forall ((Logic.Symbol.Fresh { label = "written.quant"; _ }, _) :: _, _, _) -> true
   | _ -> false
 
 let find_guarded_capability (check : Check.t) code =

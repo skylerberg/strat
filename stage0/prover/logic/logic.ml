@@ -4,6 +4,7 @@ type evaluation = Constant_value of Path.t | Assertion of { definition : Path.t;
 module Symbol = struct
   type 'term t =
     | Variable of { label : string; numbers : int list }
+    | Fresh of { label : string; id : int }
     | Function of { callee : Path.t; type_arguments : Types.argument list }
     | Limited of { callee : Path.t; type_arguments : Types.argument list }
     | Can_call of { callee : Path.t; type_arguments : Types.argument list }
@@ -358,6 +359,7 @@ let show_variant = Option.value ~default:"record"
 
 let rec show_symbol : symbol -> string = function
   | Variable { label; numbers } -> String.concat "." (label :: List.map string_of_int numbers)
+  | Fresh { label; id } -> label ^ "." ^ string_of_int id
   | Function { callee; type_arguments } ->
       "function." ^ Path.show callee ^ show_type_arguments type_arguments
   | Limited { callee; type_arguments } ->

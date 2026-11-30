@@ -4,6 +4,7 @@ type evaluation = Constant_value of Path.t | Assertion of { definition : Path.t;
 module Symbol : sig
   type 'term t =
     | Variable of { label : string; numbers : int list }
+    | Fresh of { label : string; id : int }
     | Function of { callee : Path.t; type_arguments : Types.argument list }
     | Limited of { callee : Path.t; type_arguments : Types.argument list }
     | Can_call of { callee : Path.t; type_arguments : Types.argument list }
