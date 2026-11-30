@@ -324,13 +324,21 @@ let find_refutation (posed : posed_obligation) : Solver.answer -> Logic.term opt
   | Proven -> None
   | Falsifiable | Unknown _ -> posed.obligation.refutation
 
+let list_answered posed answers =
+  let obligations = list_posed posed in
+  if List.length obligations <> List.length answers then
+    Env.raise_bug "%d answers for %d obligations" (List.length answers) (List.length obligations);
+  List.map2
+    (fun (posed : posed_obligation) answer -> (posed, answer, find_refutation posed answer))
+    obligations answers
+
 let list_refutation_requests posed answers =
   List.filter_map
-    (fun ((posed : posed_obligation), answer) ->
+    (fun ((posed : posed_obligation), _, refutation) ->
       Option.map
         (fun refutation -> Solver.make_refutation_request { posed.query with goal = refutation })
-        (find_refutation posed answer))
-    (List.combine (list_posed posed) answers)
+        refutation)
+    (list_answered posed answers)
 
 let explain_failure (posed : posed_obligation) answer ~is_refuted : Catalog.Prover.failure option =
   match answer with
@@ -355,39 +363,46 @@ let fail_site failure =
 let list_states posed ~answers ~refutations =
   match posed with
   | Unreadable failure -> [ fail_site failure ]
-  | Posed { obligations; failed_evaluations } ->
-      let refutations = Queue.of_seq (List.to_seq refutations) in
-      List.map2
-        (fun (posed : posed_obligation) answer ->
-          let { site; obligation; _ } = posed in
-          let is_refuted =
-            Option.is_some (find_refutation posed answer) && Queue.pop refutations = Solver.Proven
-          in
-          let explained = explain_failure posed answer ~is_refuted in
-          {
-            site;
-            is_proven = explained = None;
-            trusts_compiled_code = answer = Solver.Proven && posed.has_run_result;
-            failure =
-              Option.map
-                (fun failure ->
-                  Catalog.Prover.Unproven
-                    {
-                      location = obligation.location;
-                      instance = obligation.instance;
-                      obligation = obligation.obligation;
-                      failure;
-                      withheld = obligation.withheld;
-                      cited =
-                        Option.map
-                          (fun ((key : Resolve.Names.key), origin) : Catalog.Prover.quoted ->
-                            { key; origin })
-                          obligation.cited;
-                    })
-                explained;
-          })
-        obligations answers
-      @ List.map fail_site failed_evaluations
+  | Posed { failed_evaluations; _ } ->
+      let decide (posed : posed_obligation) answer ~is_refuted =
+        let { site; obligation; _ } = posed in
+        let explained = explain_failure posed answer ~is_refuted in
+        {
+          site;
+          is_proven = explained = None;
+          trusts_compiled_code = answer = Solver.Proven && posed.has_run_result;
+          failure =
+            Option.map
+              (fun failure ->
+                Catalog.Prover.Unproven
+                  {
+                    location = obligation.location;
+                    instance = obligation.instance;
+                    obligation = obligation.obligation;
+                    failure;
+                    withheld = obligation.withheld;
+                    cited =
+                      Option.map
+                        (fun ((key : Resolve.Names.key), origin) : Catalog.Prover.quoted ->
+                          { key; origin })
+                        obligation.cited;
+                  })
+              explained;
+        }
+      in
+      let unused_refutations, states =
+        List.fold_left_map
+          (fun refutations (posed, answer, refutation) ->
+            match (refutation, refutations) with
+            | None, _ -> (refutations, decide posed answer ~is_refuted:false)
+            | Some _, refuted :: rest ->
+                (rest, decide posed answer ~is_refuted:(refuted = Solver.Proven))
+            | Some _, [] -> Env.raise_bug "an obligation whose refutation has no answer")
+          refutations (list_answered posed answers)
+      in
+      if unused_refutations <> [] then
+        Env.raise_bug "%d refutation answers for no obligation" (List.length unused_refutations);
+      states @ List.map fail_site failed_evaluations
 
 module For_testing = struct
   let list_queries posed =
