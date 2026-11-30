@@ -206,7 +206,8 @@ let is_abstracted_trait_call (frame : State.frame) (definition : Callee.definiti
         | _ -> false
       in
       let is_supertrait_equal =
-        Well_known.is Equal trait_method.trait.trait
+        Laws.is_assuming_law frame.query
+        && Well_known.is Equal trait_method.trait.trait
         && (not is_ordering)
         && (not (Well_known.is Equal proven_trait.trait))
         && List.exists

@@ -47,6 +47,15 @@ let bound_law_parameters (frame : State.frame) symbols types ~below =
       if List.mem None compared then None
       else Some (Logic.conjunction (List.filter_map Fun.id compared))
 
+let assuming_law_state = Private_state.make_key (fun () -> ref false)
+let is_assuming_law query = !(Query.read_state query assuming_law_state)
+
+let run_assuming_law query run =
+  let flag = Query.read_state query assuming_law_state in
+  let previous = !flag in
+  flag := true;
+  Fun.protect ~finally:(fun () -> flag := previous) run
+
 let make_law_fact ?below (frame : State.frame) source ~substitution (law : Mir.law) =
   let types = list_law_parameter_types ~substitution law in
   if List.exists (fun ty -> Types.is_error ty) types then None
@@ -57,36 +66,38 @@ let make_law_fact ?below (frame : State.frame) source ~substitution (law : Mir.l
         (fun index _ -> Logic.Symbol.Variable { label = "law"; numbers = [ number; index ] })
         types
     in
-    fst
-      (Facts.run_in_axiom_scope frame symbols (fun outside ->
-           let inside =
-             bind_law_parameters outside source ~substitution law
-               (List.map (fun symbol -> Logic.Symbol symbol) symbols)
-           in
-           try
-             Option.map
-               (fun smaller ->
-                 let premise =
-                   Logic.conjunction
-                     (List.map
-                        (fun clause -> snd (Validity.read_specification inside clause))
-                        law.requires)
-                 in
-                 let valid =
-                   Logic.conjunction
-                     (List.map2
-                        (fun symbol ty ->
-                          Logic.( &&& )
-                            (Encoding.make_in_range ty (Logic.Symbol symbol))
-                            (Validity.make_validity inside ~assuming:true ty (Logic.Symbol symbol)))
-                        symbols types)
-                 in
-                 let _, holds = Validity.read_specification inside law.states in
-                 Logic.forall
-                   ( List.map2 (fun symbol ty -> (symbol, Encoding.sort_of ty)) symbols types,
-                     Logic.( ==> ) (Logic.conjunction [ valid; smaller; premise ]) holds ))
-               (bound_law_parameters outside symbols types ~below)
-           with Facts.Unsupported _ -> None))
+    run_assuming_law frame.query (fun () ->
+        fst
+          (Facts.run_in_axiom_scope frame symbols (fun outside ->
+               let inside =
+                 bind_law_parameters outside source ~substitution law
+                   (List.map (fun symbol -> Logic.Symbol symbol) symbols)
+               in
+               try
+                 Option.map
+                   (fun smaller ->
+                     let premise =
+                       Logic.conjunction
+                         (List.map
+                            (fun clause -> snd (Validity.read_specification inside clause))
+                            law.requires)
+                     in
+                     let valid =
+                       Logic.conjunction
+                         (List.map2
+                            (fun symbol ty ->
+                              Logic.( &&& )
+                                (Encoding.make_in_range ty (Logic.Symbol symbol))
+                                (Validity.make_validity inside ~assuming:true ty
+                                   (Logic.Symbol symbol)))
+                            symbols types)
+                     in
+                     let _, holds = Validity.read_specification inside law.states in
+                     Logic.forall
+                       ( List.map2 (fun symbol ty -> (symbol, Encoding.sort_of ty)) symbols types,
+                         Logic.( ==> ) (Logic.conjunction [ valid; smaller; premise ]) holds ))
+                   (bound_law_parameters outside symbols types ~below)
+               with Facts.Unsupported _ -> None)))
   end
 
 let list_applied_functions term =
