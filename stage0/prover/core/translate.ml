@@ -713,18 +713,13 @@ let translate_laws (lookups : Lookups.t) (source : State.source) ~impl ~trait ~f
   let substitution = Contracts.make_trait_substitution lookups trait for_type in
   let laws = Laws.list_laws start.environment trait.trait in
   let prove start law = prove_law start ~substitution ~trait ~for_type ~proofs ~at law in
-  if start.environment.inductive_heads = [] then begin
-    List.iter (prove start) laws;
-    make_outcome start.query
-  end
-  else
-    merge_outcomes
-      (List.mapi
-         (fun index law ->
-           let start = if index = 0 then start else start_laws () in
-           prove start law;
-           make_outcome start.query)
-         laws)
+  merge_outcomes
+    (List.mapi
+       (fun index law ->
+         let start = if index = 0 then start else start_laws () in
+         prove start law;
+         make_outcome start.query)
+       laws)
 
 let is_generic_owner (lookups : Lookups.t) (owner : Path.t) =
   match Interface.Definition.find_interface lookups.interface owner with

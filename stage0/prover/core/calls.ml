@@ -196,26 +196,53 @@ let assume_changed_validity (after : State.frame) (values : State.passed list) ~
         | None -> ())
     values
 
+let is_abstracted_trait_call (frame : State.frame) (definition : Callee.definition) =
+  match (frame.environment.proven_laws, definition.trait_method) with
+  | Some (proven_trait, proven_type), Some trait_method when frame.bound <> [] ->
+      let is_same_type = Types.equal trait_method.self_type proven_type in
+      let is_ordering =
+        match trait_method.self_type with
+        | Types.Named { path; _ } -> Well_known.is Ordering path
+        | _ -> false
+      in
+      let is_supertrait_equal =
+        Laws.is_assuming_law frame.query
+        && Well_known.is Equal trait_method.trait.trait
+        && (not is_ordering)
+        && (not (Well_known.is Equal proven_trait.trait))
+        && List.exists
+             (fun (required : Types.trait_reference) -> Well_known.is Equal required.trait)
+             (Interface.Properties.list_bound_closure frame.environment.lookups.interface
+                ~self:proven_type proven_trait)
+      in
+      ((Path.equal trait_method.trait.trait proven_trait.trait && not is_same_type)
+      || is_supertrait_equal)
+      && Laws.can_assume_laws frame trait_method.trait trait_method.self_type
+  | _ -> false
+
 let enter_instantiation (frame : State.frame) (definition : Callee.definition) =
-  let size = ref 0 in
-  List.iter
-    (function
-      | Types.Type argument ->
-          ignore
-            (Types.exists
-               (fun _ ->
-                 incr size;
-                 false)
-               argument)
-      | Types.Value _ -> ())
-    definition.type_arguments;
-  let size = !size in
-  if
-    List.for_all
-      (fun (outer, outer_size) -> (not (Path.equal definition.path outer)) || size < outer_size)
-      frame.instantiating
-  then Some (fun (entered : State.frame) -> State.guard_instantiation entered definition.path size)
-  else None
+  if is_abstracted_trait_call frame definition then None
+  else
+    let size = ref 0 in
+    List.iter
+      (function
+        | Types.Type argument ->
+            ignore
+              (Types.exists
+                 (fun _ ->
+                   incr size;
+                   false)
+                 argument)
+        | Types.Value _ -> ())
+      definition.type_arguments;
+    let size = !size in
+    if
+      List.for_all
+        (fun (outer, outer_size) -> (not (Path.equal definition.path outer)) || size < outer_size)
+        frame.instantiating
+    then
+      Some (fun (entered : State.frame) -> State.guard_instantiation entered definition.path size)
+    else None
 
 let state_axiom (after : State.frame) (call : call) applied =
   let environment = call.at_call.environment in
@@ -561,11 +588,15 @@ let apply_lend (frame : State.frame) (site : Invocation.site) (callee : Callee.t
   in
   let modelled =
     match callee.target with
-    | Definition ({ trait_method = Some trait_method; _ } as definition) -> (
-        Laws.assume_laws frame trait_method.trait trait_method.self_type;
-        match find_compiler_given_result frame trait_method values with
-        | Some given -> given
-        | None -> call_definition definition)
+    | Definition ({ trait_method = Some trait_method; _ } as definition) ->
+        let result =
+          match find_compiler_given_result frame trait_method values with
+          | Some given -> given
+          | None -> call_definition definition
+        in
+        Laws.assume_laws frame trait_method.trait trait_method.self_type
+          ~method_name:trait_method.name;
+        result
     | Definition definition -> call_definition definition
     | Function_value ->
         Without_contract
