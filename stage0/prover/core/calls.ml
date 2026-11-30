@@ -99,7 +99,6 @@ let find_defining_term (fn_symbol : Logic.symbol) (applied : Logic.term) (term :
 let assume_contract_ensures_with (state : State.t) (definition : Callee.definition)
     (contract : Contracts.contract) ~in_axiom ~spec_binders ~entries ~exits ~result ?final_result
     ?logic_applied ?(predicate = fun _ -> true) () =
-  let env = state.env in
   let defining = ref None in
   List.iter
     (fun (clauses : Contracts.clauses) ->
@@ -111,18 +110,14 @@ let assume_contract_ensures_with (state : State.t) (definition : Callee.definiti
       List.iter
         (fun (ensured : Mir.formula) ->
           if predicate ensured then
-            match Conditions.decide env ~substitution:sub ensured.holds_when with
-            | Elsewhere (Some undecided) -> State.note state (Check.Undecided undecided)
-            | Elsewhere None -> ()
-            | Always | In_run _ -> (
-                try
-                  let term = State.eval_formula clause_state ~emit_checks:false ~in_axiom ensured in
-                  State.assume state term;
-                  if Option.is_none !defining then
-                    Option.iter
-                      (fun (fn_sym, applied) -> defining := find_defining_term fn_sym applied term)
-                      logic_applied
-                with Env.Unsupported _ -> ()))
+            try
+              let term = State.eval_formula clause_state ~emit_checks:false ~in_axiom ensured in
+              State.assume state term;
+              if Option.is_none !defining then
+                Option.iter
+                  (fun (fn_sym, applied) -> defining := find_defining_term fn_sym applied term)
+                  logic_applied
+            with Env.Unsupported _ -> ())
         clauses.ensures)
     (Contracts.list_clause_sets contract);
   !defining
@@ -135,7 +130,6 @@ let assume_contract_ensures state definition contract ~spec_binders ~entries ~ex
 let eval_contract_requirements (state : State.t) ~location ~callee_path ~evaluating_requires
     ~spec_binders ~filter_capability (definition : Callee.definition)
     (contract : Contracts.contract) entries =
-  let env = state.env in
   let evaluating_requires = callee_path :: evaluating_requires in
   let bind clauses =
     let sub = definition.substitution_of clauses in
@@ -144,24 +138,17 @@ let eval_contract_requirements (state : State.t) ~location ~callee_path ~evaluat
         ~binders:spec_binders ~evaluating_requires () )
   in
   let entry_clauses = Contracts.select_precondition_clauses contract in
-  let entry_sub, req_state = bind entry_clauses in
+  let _, req_state = bind entry_clauses in
   let callee_sub, callee_state = bind contract.callee_clauses in
-  let emit_one (clauses : Contracts.clauses) sub clause_state make_obligation
-      (req : Mir.requirement) =
-    match Conditions.decide env ~substitution:sub req.clause.holds_when with
-    | Elsewhere (Some undecided) ->
-        if undecided <> [] then State.note state (Check.Undecided undecided)
-    | Elsewhere None -> ()
-    | Always | In_run _ ->
-        let term = State.eval_formula clause_state ~emit_checks:false req.clause in
-        State.assert_ state
-          (Check.make
-             ~cited:(clauses.callee.key, req.clause.origin)
-             ~holds_when:(Types.substitute_condition sub req.clause.holds_when)
-             location (make_obligation req) term)
+  let emit_one (clauses : Contracts.clauses) clause_state make_obligation (req : Mir.requirement) =
+    let term = State.eval_formula clause_state ~emit_checks:false req.clause in
+    State.assert_ state
+      (Check.make
+         ~cited:(clauses.callee.key, req.clause.origin)
+         ~holds_when:req.clause.holds_when location (make_obligation req) term)
   in
   List.iter
-    (emit_one entry_clauses entry_sub req_state (fun req ->
+    (emit_one entry_clauses req_state (fun req ->
          Catalog.Prover.Precondition_may_fail
            {
              clause = Env.quote entry_clauses.callee req.clause.origin;
@@ -180,7 +167,7 @@ let eval_contract_requirements (state : State.t) ~location ~callee_path ~evaluat
       | [] -> ()
       | capability :: _ ->
           List.iter
-            (emit_one contract.callee_clauses callee_sub callee_state (fun req ->
+            (emit_one contract.callee_clauses callee_state (fun req ->
                  Catalog.Prover.Precondition_may_use
                    {
                      capability = Types.find_base capability;

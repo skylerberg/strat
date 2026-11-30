@@ -23,25 +23,22 @@ type call_kind =
 let is_plain (env : Env.t) ty =
   Interface.Impls.is_plain env.lookups.interface ~list_bounds:env.bounds ty
 
-let list_promises (env : Env.t) (source : Env.source) locals (costs : Mir.cost list) ~inherited
+let list_promises (_env : Env.t) (source : Env.source) locals (costs : Mir.cost list) ~inherited
     ~counts_provider_potential =
   List.filter_map
     (fun (clause : Mir.cost) ->
-      match Conditions.decide env ~substitution:Types.no_substitution clause.holds_when with
-      | Elsewhere _ -> None
-      | Always | In_run _ ->
-          Option.map
-            (fun resource ->
-              let amortized =
-                clause.amortized
-                || counts_provider_potential
-                   && match clause.bound with Order_of _ -> true | _ -> false
-              in
-              let counter : Costs.counter =
-                { resource; counting = Costs.classify_counting clause; amortized }
-              in
-              { counter; clause; written_in = source; inherited })
-            (Costs.find_resource clause ~locals))
+      Option.map
+        (fun resource ->
+          let amortized =
+            clause.amortized
+            || counts_provider_potential
+               && match clause.bound with Order_of _ -> true | _ -> false
+          in
+          let counter : Costs.counter =
+            { resource; counting = Costs.classify_counting clause; amortized }
+          in
+          { counter; clause; written_in = source; inherited })
+        (Costs.find_resource clause ~locals))
     costs
 
 let list_loop_counters (env : Env.t) locals (body : Mir.body) =
@@ -833,20 +830,12 @@ let spend_call (state : State.t) (callee : Callee.t) (values : State.passed_arg 
             is_recursive;
             eval_clause;
           } ->
-          let clauses =
-            List.map
-              (fun (clause_set : Contracts.clauses) ->
-                let substitution = definition.substitution_of clause_set in
-                let costs =
-                  List.filter
-                    (fun (cost : Mir.cost) ->
-                      Option.is_some
-                        (State.decide_clause_condition state ~substitution cost.holds_when))
-                    clause_set.costs
-                in
-                { clause_set with costs })
-              (Contracts.list_clause_sets contract)
+          let clauses = Contracts.list_clause_sets contract
           and counts_provider_potential = Option.is_some definition.capability_method in
+          List.iter
+            (fun (clause_set : Contracts.clauses) ->
+              List.iter (fun cond -> State.note state (Check.Undecided cond)) clause_set.undecided)
+            clauses;
           let potential_change () =
             let args_change =
               Potentials.compute_arguments_potential_change env symbols (to_pot_args values)

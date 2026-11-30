@@ -7,6 +7,7 @@ type clauses = {
   decreases : Mir.formula list;
   costs : Mir.cost list;
   callbacks : (int * Mir.callback) list;
+  undecided : Types.condition list;
   inherited : bool;
   bindings : Types.substitution;
 }

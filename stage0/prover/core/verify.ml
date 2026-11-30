@@ -596,8 +596,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
     let all_cases = ((own, substitution) :: Option.to_list inherited) @ added in
     let active_decreases =
       if own.decreases <> [] then own.decreases
-      else
-        match inherited with Some (clauses, _) -> clauses.decreases | None -> contract.decreases
+      else match inherited with Some (clauses, _) -> clauses.decreases | None -> []
     in
     let root_state = State.create ~sink ~hooks:Lower.hooks ~lambda_costs ~source ~substitution () in
     if (not only_conditional) && Option.is_none ruled_out then

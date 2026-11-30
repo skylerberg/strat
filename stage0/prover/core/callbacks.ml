@@ -152,14 +152,12 @@ let assume_formulas (target_state : State.t) (formula_state : State.t) (formulas
   in
   List.iter
     (fun (formula : Mir.formula) ->
-      Option.iter
-        (fun holds_when ->
-          let term =
-            State.eval_formula (State.in_spec ~holds_when eval_state) ~emit_checks:false formula
-          in
-          State.assume target_state term)
-        (State.decide_clause_condition target_state ~substitution:formula_state.substitution
-           formula.holds_when))
+      let term =
+        State.eval_formula
+          (State.in_spec ~holds_when:formula.holds_when eval_state)
+          ~emit_checks:false formula
+      in
+      State.assume target_state term)
     formulas
 
 let assert_formulas (target_state : State.t) (formula_state : State.t) ~make_check
@@ -169,14 +167,12 @@ let assert_formulas (target_state : State.t) (formula_state : State.t) ~make_che
   in
   List.iter
     (fun (formula : Mir.formula) ->
-      Option.iter
-        (fun holds_when ->
-          let term =
-            State.eval_formula (State.in_spec ~holds_when eval_state) ~emit_checks:true formula
-          in
-          State.assert_ target_state (make_check ~holds_when formula term))
-        (State.decide_clause_condition target_state ~substitution:formula_state.substitution
-           formula.holds_when))
+      let term =
+        State.eval_formula
+          (State.in_spec ~holds_when:formula.holds_when eval_state)
+          ~emit_checks:true formula
+      in
+      State.assert_ target_state (make_check ~holds_when:formula.holds_when formula term))
     formulas
 
 let fresh_valid_term (state : State.t) label ty =
@@ -440,13 +436,9 @@ let emit_named_axioms (state : State.t) ~(definition : Callee.definition)
   let entry_clauses = Contracts.select_precondition_clauses contract in
   let entry_sub = definition.substitution_of entry_clauses in
   let mark = Symbols.mark symbols in
-  let eval_if_holding sub clause_state (formula : Mir.formula) =
-    match Conditions.decide env ~substitution:sub formula.holds_when with
-    | Always | In_run _ ->
-        Some
-          (State.evaluate_silently clause_state (fun collected ->
-               State.eval_formula collected ~emit_checks:true ~in_axiom:true formula))
-    | Elsewhere _ -> None
+  let eval_axiom_formula clause_state (formula : Mir.formula) =
+    State.evaluate_silently clause_state (fun collected ->
+        State.eval_formula collected ~emit_checks:true ~in_axiom:true formula)
   in
   let req_binders =
     List.map (fun (_, _, ty, sym) -> (sym, Encoding.sort_of ty, Logic.Boolean true)) rb.inputs
@@ -456,8 +448,8 @@ let emit_named_axioms (state : State.t) ~(definition : Callee.definition)
       ~exits:rb.entries ~result:None ~binders:req_binders ()
   in
   let req_terms =
-    List.filter_map
-      (fun (req : Mir.requirement) -> eval_if_holding entry_sub req_state req.clause)
+    List.map
+      (fun (req : Mir.requirement) -> eval_axiom_formula req_state req.clause)
       entry_clauses.requires
   and valid_terms =
     List.map
@@ -509,7 +501,7 @@ let emit_named_axioms (state : State.t) ~(definition : Callee.definition)
             State.bind_clauses state clauses ~substitution:cs_sub ~entries:rb.entries
               ~exits:rb.exits ~result:(Some rb.result_term) ~binders:all_spec_binders ()
           in
-          List.filter_map (eval_if_holding cs_sub ens_state) clauses.ensures)
+          List.map (eval_axiom_formula ens_state) clauses.ensures)
         (Contracts.list_clause_sets contract)
   in
   if
@@ -583,7 +575,7 @@ let verify_function_ref (state : State.t) ~path ~instantiation ~fn_ty ~fn_val ~c
 
 let verify_callable_argument (state : State.t) ~(arg : State.passed_arg) ~cb_opt ~origin =
   let location = Env.locate state.env state.source origin in
-  match State.find_callable_for_place state arg.place arg.term with
+  match State.find_callable state arg.term with
   | Some (Named_function { path; instantiation; type_ }) ->
       verify_function_ref state ~path ~instantiation ~fn_ty:type_ ~fn_val:arg.term ~cb_opt
         ~check_escaping:true ~origin
@@ -594,7 +586,7 @@ let verify_callable_argument (state : State.t) ~(arg : State.passed_arg) ~cb_opt
           check_callback_param_subtyping state ~location ~fn_type ~arg_name ~arg_cb ~inherited
             ~expected_cb:cb_opt ~use:Passed_for_parameter
       | _ -> ())
-  | Some (Callback_parameter _ | Unknown_callable) | None -> (
+  | Some (Callback_parameter _) | None -> (
       match (cb_opt, arg.type_) with
       | Some (_, _, _, cb), Types.Function fn_type when cb.ensures <> [] ->
           check_expected_subtyping state ~location ~inputs:fn_type.inputs ~output:fn_type.output
@@ -603,16 +595,6 @@ let verify_callable_argument (state : State.t) ~(arg : State.passed_arg) ~cb_opt
       | _ -> ())
   | Some (Lambda_body _) -> ()
 
-let record_target_callable (state : State.t) (target : Mir.place) term knowledge =
-  let state =
-    match target with
-    | { root = Local local; projections = [] } ->
-        State.record_local_callable state (Locals.make_key state.infos local) knowledge
-    | _ -> state
-  in
-  if Option.is_none (State.find_callable state term) then State.record_callable state term knowledge
-  else state
-
 let lower_function_value_assign (state : State.t) ~target ~path ~instantiation ~is_argument ~rvalue
     ~origin =
   let env = state.env in
@@ -620,8 +602,7 @@ let lower_function_value_assign (state : State.t) ~target ~path ~instantiation ~
   let state, fn_val = Places.lower_rvalue state rvalue ~origin ~result_type in
   let state = Places.write_place state target fn_val in
   let state =
-    record_target_callable state target fn_val
-      (Named_function { path; instantiation; type_ = result_type })
+    State.record_callable state fn_val (Named_function { path; instantiation; type_ = result_type })
   in
   if State.is_spec state then
     match (resolve_named_definition env state.substitution path instantiation, result_type) with
@@ -629,7 +610,7 @@ let lower_function_value_assign (state : State.t) ~target ~path ~instantiation ~
         Option.iter
           (fun contract ->
             emit_named_axioms state ~definition ~contract ~fn_type ~fn_ty:result_type ~fn_val)
-          (Contracts.find_function_contract env definition.path)
+          definition.contract
     | _ -> ()
   else if not is_argument then
     verify_function_ref state ~path ~instantiation ~fn_ty:result_type ~fn_val ~cb_opt:None
@@ -770,20 +751,10 @@ let prepare_lambda_entry (base_state : State.t) (enclosing_state : State.t) (lam
   let cap_state =
     List.fold_left
       (fun acc (cap_local, cap_ty, cap_term, is_valid) ->
-        let key = Locals.Core_local cap_local in
-        let acc = State.bind acc key cap_ty cap_term in
-        let knowledge =
-          match State.find_local_callable enclosing_state key with
-          | Some _ as hit -> hit
-          | None -> State.find_callable enclosing_state cap_term
-        in
+        let acc = State.bind acc (Locals.Core_local cap_local) cap_ty cap_term in
         let acc =
-          match knowledge with
-          | Some knowledge ->
-              let acc = State.record_local_callable acc key knowledge in
-              if Option.is_none (State.find_callable acc cap_term) then
-                State.record_callable acc cap_term knowledge
-              else acc
+          match State.find_callable enclosing_state cap_term with
+          | Some knowledge -> State.record_callable acc cap_term knowledge
           | None -> acc
         in
         if is_valid then State.note_valid acc cap_ty cap_term else acc)
@@ -1224,10 +1195,19 @@ let lower_lambda_assign (state : State.t) ~target ~body_index ~captures ~is_argu
   let lam_term =
     Option.value canonical ~default:(Symbols.fresh symbols "lambda" (Encoding.sort_of result_type))
   in
+  let lambda_info : State.lambda_body =
+    { body = body_index; captures = eval_captures; type_ = result_type }
+  in
   let state = Places.write_place state target lam_term in
+  let state = State.record_callable state lam_term (Lambda_body lambda_info) in
   let state =
-    record_target_callable state target lam_term
-      (Lambda_body { body = body_index; captures = eval_captures; type_ = result_type })
+    match target with
+    | { root = Local local; projections = [] } when (not is_spec) && is_argument ->
+        {
+          state with
+          pending_lambdas = (local, lambda_info) :: List.remove_assoc local state.pending_lambdas;
+        }
+    | _ -> state
   in
   if is_spec && Option.is_none canonical then
     generalize_spec_lambda state ~body_index ~captures:eval_captures ~lam_ty:result_type ~lam_term
@@ -1244,11 +1224,17 @@ let verify_callback_arguments (state : State.t) (callee : Callee.t) (values : St
       let origin =
         Option.value (Option.join (List.nth_opt arg_origins arg.position)) ~default:call_origin
       in
-      match State.find_callable_for_place state arg.place arg.term with
-      | Some (Lambda_body { body; captures; type_ }) ->
+      let pending =
+        match arg.place with
+        | Some { root = Local local; projections = [] } ->
+            List.assoc_opt local state.pending_lambdas
+        | _ -> None
+      in
+      match (pending, State.find_callable state arg.term) with
+      | Some { body; captures; type_ }, _ | None, Some (Lambda_body { body; captures; type_ }) ->
           verify_lambda state ~body_index:body ~captures ~lam_ty:type_ ~lam_term:arg.term ~cb_opt
             ~lam_origin:origin
-      | _ -> verify_callable_argument state ~arg ~cb_opt ~origin)
+      | None, _ -> verify_callable_argument state ~arg ~cb_opt ~origin)
     values
 
 let apply_unknown_indirect (state : State.t) ~callee_term ~fn_ty ~(fn_type : Types.function_type)
@@ -1340,8 +1326,8 @@ let apply_unknown_indirect (state : State.t) ~callee_term ~fn_ty ~(fn_type : Typ
   in
   (after_state, result)
 
-let apply_indirect (state : State.t) ~callee_place ~callee_term ~fn_ty
-    ~(values : State.passed_arg list) ~origin ~result_type ~declared_result_type =
+let apply_indirect (state : State.t) ~callee_term ~fn_ty ~(values : State.passed_arg list) ~origin
+    ~result_type ~declared_result_type =
   let env = state.env in
   let location = Env.locate env state.source origin in
   let fn_type =
@@ -1349,7 +1335,7 @@ let apply_indirect (state : State.t) ~callee_place ~callee_term ~fn_ty
     | Types.Function fn_type -> fn_type
     | _ -> Env.raise_unsupported location Unreadable_function_value
   in
-  let knowledge = State.find_callable_for_place state callee_place callee_term in
+  let knowledge = State.find_callable state callee_term in
   match knowledge with
   | Some (State.Named_function { path; instantiation; _ }) -> (
       let resolved =

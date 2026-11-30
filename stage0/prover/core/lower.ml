@@ -915,29 +915,7 @@ and lower_statement (state : State.t) (statement : Mir.statement) : State.outcom
         Places.lower_rvalue ~allow_callback:is_temp_target state value ~origin:statement.origin
           ~result_type
       in
-      let copied_callable =
-        match (target, value) with
-        | ( { root = Local dst; projections = [] },
-            ( Operand (Use { place = src; _ } | Borrow { place = src; _ } | Take { place = src; _ })
-            | Convert
-                {
-                  conversion = Widen;
-                  value =
-                    Use { place = src; _ } | Borrow { place = src; _ } | Take { place = src; _ };
-                  _;
-                } ) ) ->
-            Option.map
-              (fun knowledge -> (Locals.make_key state.infos dst, knowledge))
-              (State.find_callable_for_place state (Some src) term)
-        | _ -> None
-      in
-      let state = bind_or_write state target result_type term in
-      let state =
-        match copied_callable with
-        | Some (key, knowledge) -> State.record_local_callable state key knowledge
-        | None -> state
-      in
-      State.continue_with state
+      State.continue_with (bind_or_write state target result_type term)
   | Basic (Call { destination; call }) ->
       let state, callee, is_recursive, passed_args, arg_origins =
         prepare_call state ~lends:None call
@@ -953,16 +931,11 @@ and lower_statement (state : State.t) (statement : Mir.statement) : State.outcom
       let state, result =
         match call.callee.target with
         | Indirect callee_op ->
-            let callee_place =
-              match callee_op with
-              | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> Some place
-              | Immediate _ -> None
-            in
             let callee_term = Places.read_operand ~allow_callback:true state callee_op in
             let fn_ty =
               Encoding.substitute_type env state.substitution (Mir.extract_operand_type callee_op)
             in
-            Callbacks.apply_indirect state ~callee_place ~callee_term ~fn_ty ~values:passed_args
+            Callbacks.apply_indirect state ~callee_term ~fn_ty ~values:passed_args
               ~origin:statement.origin ~result_type ~declared_result_type
         | _ ->
             Calls.apply state ~is_recursive ~arg_origins ~origin:statement.origin ~result_type

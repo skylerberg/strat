@@ -37,7 +37,6 @@ val verify_callback_arguments :
 
 val apply_indirect :
   State.t ->
-  callee_place:Mir.place option ->
   callee_term:Logic.term ->
   fn_ty:Types.ty ->
   values:State.passed_arg list ->

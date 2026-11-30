@@ -41,12 +41,14 @@ type callback_context = {
   cb_types : Types.ty Locals.t;
 }
 
+type lambda_body = {
+  body : int;
+  captures : (Core.local * Types.ty * Logic.term * bool) list;
+  type_ : Types.ty;
+}
+
 type callable_knowledge =
-  | Lambda_body of {
-      body : int;
-      captures : (Core.local * Types.ty * Logic.term * bool) list;
-      type_ : Types.ty;
-    }
+  | Lambda_body of lambda_body
   | Named_function of { path : Path.t; instantiation : Types.instantiation; type_ : Types.ty }
   | Callback_parameter of {
       name : string;
@@ -54,7 +56,6 @@ type callable_knowledge =
       contract : Mir.callback;
       inherited : callback_context option;
     }
-  | Unknown_callable
 
 type passed_arg = {
   position : int;
@@ -183,7 +184,7 @@ and t = {
   active_lends : active_lend list;
   element_accesses : element_access list;
   callables : (Logic.term * callable_knowledge) list;
-  local_callables : callable_knowledge Locals.t;
+  pending_lambdas : (Mir.local * lambda_body) list;
   costs : cost_state;
   provided_blocks : Mir.provided list list;
 }
@@ -216,7 +217,7 @@ let create ~sink ~hooks ~lambda_costs ~source ~substitution ?(infos = [||]) ?(la
     active_lends = [];
     element_accesses = [];
     callables = [];
-    local_callables = Locals.empty;
+    pending_lambdas = [];
     costs = { spent = []; conditional_counters = [] };
     provided_blocks = [];
   }
@@ -309,36 +310,15 @@ let in_spec ?source ?substitution ?result ?final_result ?holds_when state =
 
 let enter_isolated_body ?env ?source ?substitution ?lambdas ?(bound_vars = []) ?spec ?charges
     ?termination ?(callables = []) ~infos ~is_ghost state =
-  {
-    sink = state.sink;
-    env = Option.value env ~default:state.env;
-    hooks = state.hooks;
-    lambda_costs = state.lambda_costs;
-    source = Option.value source ~default:state.source;
-    substitution = Option.value substitution ~default:state.substitution;
-    infos;
-    lambdas = Option.value lambdas ~default:state.lambdas;
-    is_ghost;
-    spec;
-    bound_vars;
-    charges;
-    termination;
-    provided_mut = [];
-    condition = Logic.Boolean true;
-    locals = Locals.empty;
-    types = Locals.empty;
-    old_locals = Locals.empty;
-    aliases = Locals.empty;
-    changed_in_place = [];
-    valid_terms = [];
-    visited = None;
-    active_lends = [];
-    element_accesses = [];
-    callables;
-    local_callables = Locals.empty;
-    costs = { spent = []; conditional_counters = [] };
-    provided_blocks = [];
-  }
+  let base =
+    create ~sink:state.sink ~hooks:state.hooks ~lambda_costs:state.lambda_costs
+      ~source:(Option.value source ~default:state.source)
+      ~substitution:(Option.value substitution ~default:state.substitution)
+      ~infos
+      ~lambdas:(Option.value lambdas ~default:state.lambdas)
+      ~is_ghost ?spec ?charges ?termination ()
+  in
+  { base with env = Option.value env ~default:state.env; bound_vars; callables }
 
 let eval_theory_formula (state : t) ~source ~substitution ~self ~locals ~result ~binders
     (formula : Mir.formula) =
@@ -441,12 +421,7 @@ let push_provided state provided =
   { state with provided_blocks = provided :: state.provided_blocks }
 
 let bind state key ty term =
-  {
-    state with
-    locals = Locals.add key term state.locals;
-    types = Locals.add key ty state.types;
-    local_callables = Locals.remove key state.local_callables;
-  }
+  { state with locals = Locals.add key term state.locals; types = Locals.add key ty state.types }
 
 let add_lend state lend = { state with active_lends = lend :: state.active_lends }
 
@@ -463,20 +438,6 @@ let record_callable state term knowledge =
   { state with callables = (term, knowledge) :: List.remove_assoc term state.callables }
 
 let find_callable state term = List.assoc_opt term state.callables
-
-let record_local_callable state key knowledge =
-  { state with local_callables = Locals.add key knowledge state.local_callables }
-
-let find_local_callable state key = Locals.find_opt key state.local_callables
-
-let find_callable_for_place state place term =
-  match place with
-  | Some { Mir.root = Local local; projections = [] } -> (
-      match find_local_callable state (Locals.make_key state.infos local) with
-      | Some _ as hit -> hit
-      | None -> find_callable state term)
-  | _ -> find_callable state term
-
 let snapshot_old state = { state with old_locals = state.locals }
 
 let mark_changed state local =
@@ -495,12 +456,7 @@ let is_known_valid state ty term = List.mem (Types.erase_views ty, term) state.v
 let remove_locals state keys =
   List.fold_left
     (fun acc key ->
-      {
-        acc with
-        locals = Locals.remove key acc.locals;
-        aliases = Locals.remove key acc.aliases;
-        local_callables = Locals.remove key acc.local_callables;
-      })
+      { acc with locals = Locals.remove key acc.locals; aliases = Locals.remove key acc.aliases })
     state keys
 
 let keep_core_locals map =
@@ -515,7 +471,6 @@ let strip_mir_locals state =
     types = keep_core_locals state.types;
     old_locals = keep_core_locals state.old_locals;
     aliases = keep_core_locals state.aliases;
-    local_callables = keep_core_locals state.local_callables;
   }
 
 let enter_ghost_block ?termination ~infos ~lambdas state =
@@ -601,14 +556,6 @@ let merge ?merged_condition ~condition left right =
         if List.mem_assoc term acc then acc else (term, knowledge) :: acc)
       left.callables right.callables
   in
-  let local_callables =
-    Locals.merge
-      (fun _ left_entry right_entry ->
-        match (left_entry, right_entry) with
-        | Some first, Some second when first = second -> Some first
-        | _ -> None)
-      left.local_callables right.local_callables
-  in
   let list_renamings incoming_locals =
     Locals.fold
       (fun id joined acc ->
@@ -653,7 +600,6 @@ let merge ?merged_condition ~condition left right =
     valid_terms;
     element_accesses;
     callables;
-    local_callables;
     costs = { spent; conditional_counters };
   }
 
@@ -851,6 +797,7 @@ let bind_clauses state (clauses : Contracts.clauses) ~substitution ~entries ~exi
       limiting;
     }
   in
+  List.iter (fun cond -> note state (Check.Undecided cond)) clauses.undecided;
   let base =
     enter_isolated_body state ~source:clauses.callee ~substitution ~infos:[||] ~lambdas:[||]
       ~bound_vars:state.bound_vars ~is_ghost:true ~spec ~callables:state.callables

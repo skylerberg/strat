@@ -7,6 +7,7 @@ type clauses = {
   decreases : Mir.formula list;
   costs : Mir.cost list;
   callbacks : (int * Mir.callback) list;
+  undecided : Types.condition list;
   inherited : bool;
   bindings : Types.substitution;
 }
@@ -25,40 +26,57 @@ let make_trait_substitution (lookups : Lookups.t) (trait : Types.trait_reference
     ~self:ty trait
 
 let keep_holding (env : Env.t) ~substitution (clauses : clauses) =
+  let undecided = ref clauses.undecided in
   let decide holds_when =
     match Conditions.decide env ~substitution holds_when with
     | Always -> Some []
     | In_run condition -> Some condition
-    | Elsewhere (Some _) -> Some holds_when
+    | Elsewhere (Some condition) ->
+        if condition <> [] && not (List.mem condition !undecided) then
+          undecided := condition :: !undecided;
+        None
     | Elsewhere None -> None
   in
   let keep (clause : Mir.formula) =
     Option.map (fun holds_when -> { clause with holds_when }) (decide clause.holds_when)
   in
+  let keep_requirements =
+    List.filter_map (fun (requirement : Mir.requirement) ->
+        Option.map (fun clause -> { requirement with clause }) (keep requirement.clause))
+  in
+  let requires = keep_requirements clauses.requires
+  and conditional_uses =
+    List.map
+      (fun (conditional : Mir.conditional_use) ->
+        { conditional with unless = keep_requirements conditional.unless })
+      clauses.conditional_uses
+  and ensures = List.filter_map keep clauses.ensures
+  and decreases = List.filter_map keep clauses.decreases
+  and costs =
+    List.filter_map
+      (fun (cost : Mir.cost) ->
+        Option.map (fun holds_when -> { cost with holds_when }) (decide cost.holds_when))
+      clauses.costs
+  and callbacks =
+    List.map
+      (fun (position, (cb : Mir.callback)) ->
+        ( position,
+          {
+            cb with
+            requires = List.filter_map keep cb.requires;
+            ensures = List.filter_map keep cb.ensures;
+          } ))
+      clauses.callbacks
+  in
   {
     clauses with
-    requires =
-      List.filter_map
-        (fun (requirement : Mir.requirement) ->
-          Option.map (fun clause -> { requirement with clause }) (keep requirement.clause))
-        clauses.requires;
-    ensures = List.filter_map keep clauses.ensures;
-    decreases = List.filter_map keep clauses.decreases;
-    costs =
-      List.filter_map
-        (fun (cost : Mir.cost) ->
-          Option.map (fun holds_when -> { cost with holds_when }) (decide cost.holds_when))
-        clauses.costs;
-    callbacks =
-      List.map
-        (fun (position, (cb : Mir.callback)) ->
-          ( position,
-            {
-              cb with
-              requires = List.filter_map keep cb.requires;
-              ensures = List.filter_map keep cb.ensures;
-            } ))
-        clauses.callbacks;
+    conditional_uses;
+    requires;
+    ensures;
+    decreases;
+    costs;
+    callbacks;
+    undecided = List.rev !undecided;
   }
 
 let find_clauses (lookups : Lookups.t) path callee =
@@ -73,6 +91,7 @@ let find_clauses (lookups : Lookups.t) path callee =
         decreases = contract.decreases;
         costs = contract.costs;
         callbacks = contract.callbacks;
+        undecided = [];
         inherited = false;
         bindings = Types.no_substitution;
       })

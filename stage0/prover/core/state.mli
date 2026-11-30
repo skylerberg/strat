@@ -44,12 +44,14 @@ type callback_context = {
   cb_types : Types.ty Locals.t;
 }
 
+type lambda_body = {
+  body : int;
+  captures : (Core.local * Types.ty * Logic.term * bool) list;
+  type_ : Types.ty;
+}
+
 type callable_knowledge =
-  | Lambda_body of {
-      body : int;
-      captures : (Core.local * Types.ty * Logic.term * bool) list;
-      type_ : Types.ty;
-    }
+  | Lambda_body of lambda_body
   | Named_function of { path : Path.t; instantiation : Types.instantiation; type_ : Types.ty }
   | Callback_parameter of {
       name : string;
@@ -57,7 +59,6 @@ type callable_knowledge =
       contract : Mir.callback;
       inherited : callback_context option;
     }
-  | Unknown_callable
 
 type passed_arg = {
   position : int;
@@ -186,7 +187,7 @@ and t = {
   active_lends : active_lend list;
   element_accesses : element_access list;
   callables : (Logic.term * callable_knowledge) list;
-  local_callables : callable_knowledge Locals.t;
+  pending_lambdas : (Mir.local * lambda_body) list;
   costs : cost_state;
   provided_blocks : Mir.provided list list;
 }
@@ -289,9 +290,6 @@ val pop_lends_for_locals : t -> Locals.local list -> active_lend list * t
 val pop_all_lends : t -> active_lend list * t
 val record_callable : t -> Logic.term -> callable_knowledge -> t
 val find_callable : t -> Logic.term -> callable_knowledge option
-val record_local_callable : t -> Locals.local -> callable_knowledge -> t
-val find_local_callable : t -> Locals.local -> callable_knowledge option
-val find_callable_for_place : t -> Mir.place option -> Logic.term -> callable_knowledge option
 val snapshot_old : t -> t
 val mark_changed : t -> Mir.local -> t
 val is_changed : t -> Mir.local -> bool

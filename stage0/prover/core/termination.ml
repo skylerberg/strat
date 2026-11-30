@@ -26,23 +26,13 @@ let rec pair_measures before after =
       (entry :: rest_before, called :: rest_after)
   | _ -> ([], [])
 
-let find_decreases_clauses (env : Env.t) (definition : Callee.definition)
-    (contract : Contracts.contract) =
-  let filter_active (clauses : Contracts.clauses) =
-    let sub = definition.substitution_of clauses in
-    let active =
-      List.filter_map
-        (fun (formula : Mir.formula) ->
-          match Conditions.decide env ~substitution:sub formula.holds_when with
-          | Always | In_run _ -> Some formula
-          | Elsewhere _ -> None)
-        clauses.decreases
-    in
-    if active = [] then None else Some ({ clauses with decreases = active }, sub)
+let find_decreases_clauses (definition : Callee.definition) (contract : Contracts.contract) =
+  let find_active (clauses : Contracts.clauses) =
+    if clauses.decreases = [] then None else Some (clauses, definition.substitution_of clauses)
   in
-  match filter_active contract.callee_clauses with
+  match find_active contract.callee_clauses with
   | Some result -> Some result
-  | None -> Option.bind contract.trait_clauses filter_active
+  | None -> Option.bind contract.trait_clauses find_active
 
 let compute_rank (ranks : ranked_value list) (component : Mir.Size_change.component) =
   match component with
@@ -103,15 +93,7 @@ let find_ranked_premise termination (clauses : Contracts.clauses) ~callee ~subst
 let find_induction_premise_for termination ~callee (clauses : Contracts.clauses) ~substitution
     ~inputs =
   let env = termination.env in
-  let callee_decreases =
-    List.filter
-      (fun (formula : Mir.formula) ->
-        match Conditions.decide env ~substitution formula.holds_when with
-        | Always | In_run _ -> true
-        | Elsewhere _ -> false)
-      clauses.decreases
-  in
-  match (termination.entry_measures, callee_decreases) with
+  match (termination.entry_measures, clauses.decreases) with
   | None, [] when env.terminates ->
       find_ranked_premise termination clauses ~callee ~substitution ~inputs
   | Some (before_terms, _), (_ :: _ as after_formulas) -> (
@@ -211,7 +193,7 @@ let check_call termination (state : State.t) ~origin ?fallback_origin (callee : 
                (Logic.Boolean false))
       | None -> (
           let callee_decreases =
-            Option.bind definition.contract (find_decreases_clauses env definition)
+            Option.bind definition.contract (find_decreases_clauses definition)
           in
           let is_self_call = Path.equal env.node definition.path in
           match (termination.entry_measures, callee_decreases) with
@@ -255,19 +237,8 @@ let check_call termination (state : State.t) ~origin ?fallback_origin (callee : 
 
 let create (entry_state : State.t) ~parameters ~decreases =
   let env = entry_state.env in
-  let active_decreases =
-    List.filter_map
-      (fun (formula : Mir.formula) ->
-        match Conditions.decide env ~substitution:entry_state.substitution formula.holds_when with
-        | Always | In_run _ -> Some formula
-        | Elsewhere (Some undecided) ->
-            State.note entry_state (Check.Undecided undecided);
-            None
-        | Elsewhere None -> None)
-      decreases
-  in
   let entry_assumes, entry_checks, entry_measures =
-    match active_decreases with
+    match decreases with
     | [] -> ([], [], None)
     | formulas ->
         let assumes, checks, pairs =
