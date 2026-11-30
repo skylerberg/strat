@@ -43,7 +43,11 @@ let () =
   Harness.test "a parameter whose bound is an error is an error, not an unbounded parameter"
     (fun () ->
       expect_one_diagnostic
-        "fn sum[Item: Add](left: Item, right: Item) -> Item.Output {\n  todo\n}\n" "types.arity");
+        "use standard.core\n\n\
+         fn sum[Item: core.Add](left: Item, right: Item) -> Item.Output {\n\
+        \  todo\n\
+         }\n"
+        "types.arity");
   Harness.test "a trait in a type position is an error" (fun () ->
       expect_one_diagnostic "fn f(value: Equal) {}\n" "types.not_a_type");
   Harness.test "a type argument must meet the type's bounds" (fun () ->
@@ -91,14 +95,16 @@ let () =
   Harness.test "a default may build a record from constants" (fun () ->
       expect_no_diagnostics [ ("app.main", Fixtures.Interface.record_default_argument) ]);
   Harness.test "an associated type no bound declares is an error" (fun () ->
-      expect_one_diagnostic "fn f[Items: Iterable](items: Items) -> Items.Key { todo }\n"
+      expect_one_diagnostic
+        "use standard.core\n\nfn f[Items: core.Iterable](items: Items) -> Items.Key { todo }\n"
         "types.unknown_associated_type");
   Harness.test "an associated type of a bound is a projection" (fun () ->
       let packages =
         Support.setup
           [
             ( "app.main",
-              "fn first[Items: Iterable](items: Items) -> Option[Items.Element] { todo }\n" );
+              "use standard.core\n\n\
+               fn first[Items: core.Iterable](items: Items) -> Option[Items.Element] { todo }\n" );
           ]
       in
       match
@@ -1084,7 +1090,9 @@ let () =
       expect_codes Fixtures.Interface.parts_of_two_traits
         [ "types.ambiguous_associated"; "types.ambiguous_associated" ]);
   Harness.test "an associated type of two instances of one trait is ambiguous" (fun () ->
-      expect_one_diagnostic "fn take[Value: Add[Int64] + Add[UInt64]](output: Value.Output) {}\n"
+      expect_one_diagnostic
+        "use standard.core\n\n\
+         fn take[Value: core.Add[Int64] + core.Add[UInt64]](output: Value.Output) {}\n"
         "types.ambiguous_associated" ~says:"`Add[Int64]`, `Add[UInt64]`");
   Harness.test "an associated type of `Self` that two required traits declare is ambiguous"
     (fun () ->
@@ -1093,10 +1101,11 @@ let () =
         ~says:"More than one trait gives `Self` an associated type `Part`: `First`, `Second`.");
   Harness.test "an associated capability set that two bounds declare is ambiguous" (fun () ->
       expect_one_diagnostic
-        "trait Logged {\n\
+        "use standard.core\n\n\
+         trait Logged {\n\
         \  capability Uses\n\
          }\n\n\
-         fn drain[Source: Cursor + Logged](source: mut Source)\n\
+         fn drain[Source: core.Cursor + Logged](source: mut Source)\n\
         \  uses Source.Uses\n\
          {}\n"
         "types.ambiguous_associated" ~says:"an associated capability set `Uses`");

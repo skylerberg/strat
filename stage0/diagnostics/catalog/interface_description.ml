@@ -191,8 +191,8 @@ let describe : Interface.t -> Nodes.description = function
   | Constraint_in_type_arguments { at = origin } ->
       make Arity (Build.at origin)
         (say
-           "An associated type is fixed in a bound, as in `Source: Cursor[Element = Int64]`, not \
-            among type arguments.")
+           "An associated type is fixed in a bound, as in `Source: core.Cursor[Element = Int64]`, \
+            not among type arguments.")
   | Arguments_to_parameter { at = origin; written } ->
       make Arity (Build.at origin)
         (tick written @ say " is a generic parameter, which takes no arguments.")

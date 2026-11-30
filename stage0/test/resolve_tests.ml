@@ -231,6 +231,16 @@ let () =
       expect_one_diagnostic "fn f[Option](value: Option) {}\n" "resolve.shadowed_name");
   Harness.test "a trait cannot take the name of a prelude trait" (fun () ->
       expect_one_diagnostic "trait Equal {}\n" "resolve.shadowed_name");
+  Harness.test "a module defines the names of the syntax traits, `Range`, and `Path`" (fun () ->
+      expect_no_diagnostics
+        [
+          ( "app.main",
+            "trait Index {}\n\n\
+             trait Cursor {}\n\n\
+             trait Template {}\n\n\
+             type Range(low: Int64, high: Int64)\n\n\
+             type Path(steps: List[UInt64])\n" );
+        ]);
   Harness.test "a trait declares each method once in each mode" (fun () ->
       expect_one_diagnostic
         "trait Measure {\n  fn size(self) -> Int64\n  fn size(self) -> Int64\n}\n"

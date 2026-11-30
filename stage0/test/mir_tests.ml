@@ -1478,8 +1478,8 @@ let () =
           }\n")
         [ "show_viewed_lambda"; "show_viewed_lambda_list" ];
       expect_terminates
-        (expr_type
-       ^ "fn map_each[Items: Iterable, Output](items: Items, transform: fn(Items.Element) -> \
+        ("use standard.core\n\n" ^ expr_type
+       ^ "fn map_each[Items: core.Iterable, Output](items: Items, transform: fn(Items.Element) -> \
           Output) -> List[Output] {\n\
          \  items.map(transform)\n\
           }\n\
@@ -1515,14 +1515,15 @@ let () =
   Harness.test "size-change rejects Iterable.map on an impl whose element bound makes values"
     (fun () ->
       let text =
-        "type Node(children: MakingBox[Node])\n\
+        "use standard.core\n\n\
+         type Node(children: MakingBox[Node])\n\
          impl Default for Node {\n\
         \  fn default() -> Node {\n\
         \    Node(children: MakingBox(items: []))\n\
         \  }\n\
          }\n\
          type MakingBox[Element: Default](items: List[Element])\n\
-         impl Iterable for MakingBox[Element: Default] {\n\
+         impl core.Iterable for MakingBox[Element: Default] {\n\
         \  type Element = Element\n\
         \  fn count(self) -> UInt64 { self.items.length() }\n\
         \  fn element(self, position: UInt64) lends Element {\n\
