@@ -22,6 +22,8 @@ module Symbol : sig
     | Apply of sort list
     | Callback_ensures of sort list
     | Equal of Types.ty
+    | Discriminant of Types.ty
+    | From_discriminant of Types.ty
     | Valid of Types.ty
     | Hidden_invariants of Types.ty
     | Rank of Types.ty
