@@ -831,6 +831,12 @@ Without `invariant power >= 1`, `while power <= limit` fails with
 - `test "name" { ... }` defines a test in any file of a module. `truss check`
   type-checks and proves tests like ordinary functions; tests calling panicking
   or diverging code declare `uses Panic` / `uses RunForever`.
+- **Test files:** put a module's tests in files of its directory whose names
+  end in `.tests.truss`: `json/json.tests.truss` beside `json/json.truss`, and
+  a file per topic where one file grows long, such as `http/csrf.tests.truss`.
+  A test file is a file of its module, so its tests can call private
+  definitions, and the modules that only tests import stay out of the source
+  files' `use` lines.
 - `assert condition` fails the test when false (only valid in tests and proofs);
   subsequent lines in the test may rely on the asserted fact.
 - **Deterministic caching:** A test whose `uses` names at most `Panic` and
@@ -1187,6 +1193,12 @@ geometry = ["Console"]
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
   package is its own single-package project.
+- **Path packages:** the project's manifest gives the directory of a package
+  outside the project in `[paths]`, relative to the manifest, such as
+  `lexer = "../toolchain/lexer"`. Packages depend on a path package by name,
+  as on a package of the project. `[paths]` lists every package outside the
+  project that the build reaches, a path package's own dependencies included.
+  A path package named `owner.name` replaces the registry's package.
 - **Registry:** `truss add acme.geometry` adds a dependency with `[]` grants
   and writes `truss.lock`; `truss upgrade` updates versions; `truss publish
   1.4.2` publishes once all proofs and deterministic tests pass with no `todo`

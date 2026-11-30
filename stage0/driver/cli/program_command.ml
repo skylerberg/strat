@@ -27,14 +27,18 @@ let refuse_unshippable snapshot lookups main proofs =
     (fun (file, line, column, _, _) -> Hashtbl.replace refused_positions (file, line, column) ())
     in_code;
   let in_proofs =
-    List.filter_map
-      (fun (file, line, column, way) ->
-        if Hashtbl.mem refused_positions (file, line, column) then None
-        else begin
-          Hashtbl.replace refused_positions (file, line, column) ();
-          Some (file, line, column, Project_catalog.Problem.Unfinished_proof, way)
-        end)
-      (Proofs.list_holes snapshot proofs ~reached:(Backend.list_reached_definitions lookups main))
+    match proofs with
+    | None -> []
+    | Some proofs ->
+        List.filter_map
+          (fun (file, line, column, way) ->
+            if Hashtbl.mem refused_positions (file, line, column) then None
+            else begin
+              Hashtbl.replace refused_positions (file, line, column) ();
+              Some (file, line, column, Project_catalog.Problem.Unfinished_proof, way)
+            end)
+          (Proofs.list_holes snapshot proofs
+             ~reached:(Backend.list_reached_definitions lookups main))
   in
   match List.sort compare (in_code @ in_proofs) with
   | [] -> ()
@@ -72,14 +76,14 @@ let refuse_unshippable snapshot lookups main proofs =
           refusals;
       raise (Outcome.Stop 1)
 
-let build_program ?output snapshot packages (profile : Backend.profile) ~is_kept =
+let build_program ?output snapshot packages (profile : Backend.profile) ~skip_proofs ~is_kept =
   let database = Workspace.open_database snapshot in
-  let report = Report.gather ~proofs:true database snapshot packages in
+  let report = Report.gather ~proofs:(not skip_proofs) database snapshot packages in
   Report.require_no_errors report;
   let main = require_main database packages in
   let lookups = Workspace_backend.require_lowered_lookups database packages in
   (match profile with
-  | Release -> Option.iter (refuse_unshippable snapshot lookups main) (Report.force_proofs report)
+  | Release -> refuse_unshippable snapshot lookups main (Report.force_proofs report)
   | Development -> ());
   let backend = Workspace_backend.create snapshot lookups profile in
   let output = Option.value output ~default:(Backend.make_program_path backend) in
@@ -87,18 +91,21 @@ let build_program ?output snapshot packages (profile : Backend.profile) ~is_kept
   | Error failure -> Outcome.raise_cannot_run "%s" (Backend.describe_failure backend failure)
   | Ok () -> (output, report)
 
-let run ~release ~arguments =
+let run ~release ~skip_proofs ~arguments =
   let snapshot, packages = Command_packages.load_current () in
   let program, _ =
-    build_program snapshot packages (if release then Release else Development) ~is_kept:false
+    build_program snapshot packages
+      (if release then Release else Development)
+      ~skip_proofs ~is_kept:false
   in
   Outcome.Run_program { program; arguments }
 
-let build ~output =
+let build ~dev ~skip_proofs ~output =
   let snapshot, packages = Command_packages.load_current () in
   let package = Command_packages.require_one packages in
   let output = Shown_path.normalize (Option.value output ~default:(Path.show_package package)) in
-  let _, report = build_program snapshot packages Release ~output ~is_kept:true in
+  let profile : Backend.profile = if dev then Development else Release in
+  let _, report = build_program snapshot packages profile ~skip_proofs ~output ~is_kept:true in
   if Output.json () then
     Json.print
       (Report.make_document report [ ("output", Json.String (Shown_path.show_path output)) ])
@@ -157,7 +164,9 @@ let install ~path ~root ~name =
     Fun.protect
       ~finally:(fun () -> File_system.remove staging)
       (fun () ->
-        let _, report = build_program snapshot packages Release ~output:staging ~is_kept:false in
+        let _, report =
+          build_program snapshot packages Release ~skip_proofs:false ~output:staging ~is_kept:false
+        in
         Sys.rename staging destination;
         report)
   in

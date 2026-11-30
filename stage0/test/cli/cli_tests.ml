@@ -637,6 +637,185 @@ let () =
       | 0, output when String.includes ~affix:"1 warning" output -> ()
       | status, output -> fail "status %d: %s" status output)
 
+let same_through_two_numbers =
+  "use two.numbers\n\npublic fn same() -> Int64 {\n  numbers.two()\n}\n"
+
+let make_path_project ?(paths = "two = \"../library/two\"\n") files =
+  let root =
+    make_directory
+      ([
+         ( "app/truss.toml",
+           "[project]\n\n[paths]\n" ^ paths ^ "\n" ^ make_manifest "one"
+           ^ "[dependencies]\ntwo = []\n" );
+         ("app/main.truss", same_through_two_numbers);
+         ("library/truss.toml", "[project]\n");
+       ]
+      @ files)
+  in
+  (root, Filename.concat root "app")
+
+let two_package =
+  [
+    ("library/two/truss.toml", make_manifest "two");
+    ("library/two/numbers/numbers.truss", Fixtures.Cli.public_two);
+  ]
+
+let wrong_two = "public fn two() -> Int64 {\n  true\n}\n"
+
+let expect_problems_in ?file directory affixes =
+  let problems = Workspace.problems (fst (Cli.Command_packages.load directory)) in
+  let shown = List.map Project.show_problem problems in
+  List.iter
+    (fun affix ->
+      let is_expected (problem : Project.problem) =
+        String.includes ~affix (Project.show_problem problem)
+        && match file with Some file -> problem.file = file | None -> true
+      in
+      if not (List.exists is_expected problems) then
+        fail "no %S in [%s]" affix (String.concat "; " shown))
+    affixes;
+  if affixes = [] && problems <> [] then fail "problems: [%s]" (String.concat "; " shown)
+
+let () =
+  test "a package outside the project is built from the directory that [paths] gives it" (fun () ->
+      let _, app = make_path_project two_package in
+      let project = Cli.Command_packages.load app in
+      expect_strings ~expected:[ "one" ] (list_names project);
+      expect_problems_in app [];
+      if Cli.Report.has_errors (gather ~proofs:true project) then fail "has errors");
+  test "a project's own package may have [paths] in its manifest, as a project by itself" (fun () ->
+      let root =
+        make_directory
+          ([
+             ( "app/truss.toml",
+               make_manifest "one"
+               ^ "[dependencies]\ntwo = []\n\n[paths]\ntwo = \"../library/two\"\n" );
+             ("app/main.truss", same_through_two_numbers);
+           ]
+          @ two_package)
+      in
+      expect_problems_in (Filename.concat root "app") []);
+  test "a path package's error names its file from the project's root, and fails the check"
+    (fun () ->
+      let _, app =
+        make_path_project
+          [
+            ("library/two/truss.toml", make_manifest "two");
+            ("library/two/numbers/numbers.truss", wrong_two);
+          ]
+      in
+      let status, output = run_truss [ "check"; "-C"; app ] in
+      if
+        status <> 1 || not (String.includes ~affix:"../library/two/numbers/numbers.truss:2:" output)
+      then fail "exited with %d: %s" status output);
+  test "a path package's dependencies are packages of the project or of its [paths]" (fun () ->
+      let library =
+        [
+          ("library/two/truss.toml", make_manifest "two" ^ "[dependencies]\nthree = []\n");
+          ("library/two/numbers/numbers.truss", Fixtures.Cli.public_two);
+          ("library/three/truss.toml", make_manifest "three");
+        ]
+      in
+      let _, app = make_path_project library in
+      expect_problems_in ~file:"../library/two/truss.toml" app
+        [ "`three` is not a package of this project, and `[paths]` gives no directory for it" ];
+      let _, app =
+        make_path_project ~paths:"two = \"../library/two\"\nthree = \"../library/three\"\n" library
+      in
+      expect_problems_in app []);
+  test "a path to no package's manifest is a problem of the project's manifest" (fun () ->
+      let _, app = make_path_project ~paths:"two = \"../nowhere\"\n" [] in
+      expect_problems_in ~file:"truss.toml" app
+        [ "No package's manifest is in ../nowhere, the directory that `[paths]` gives `two`" ]);
+  test "a path package's manifest names the package [paths] gives it" (fun () ->
+      let _, app =
+        make_path_project ~paths:"two = \"../library/three\"\n"
+          [ ("library/three/truss.toml", make_manifest "three") ]
+      in
+      expect_problems_in ~file:"truss.toml" app
+        [
+          "The manifest in ../library/three names the package `three`, and `[paths]` gives that \
+           directory to `two`";
+        ]);
+  test "a path package's malformed manifest is reported at its line" (fun () ->
+      let _, app = make_path_project [ ("library/two/truss.toml", "[package]\nname = Two\n") ] in
+      let problems = Workspace.problems (fst (Cli.Command_packages.load app)) in
+      if
+        not
+          (List.exists
+             (fun (problem : Project.problem) ->
+               problem.file = "../library/two/truss.toml" && problem.line = Some 2)
+             problems)
+      then fail "problems: [%s]" (String.concat "; " (List.map Project.show_problem problems)));
+  test "a path package cannot have the name of a package of the project" (fun () ->
+      let root =
+        make_directory
+          ([
+             ("app/truss.toml", "[project]\n\n[paths]\ntwo = \"../library/two\"\n");
+             ("app/two/truss.toml", make_manifest "two");
+           ]
+          @ two_package)
+      in
+      expect_problems_in ~file:"truss.toml" (Filename.concat root "app")
+        [ "The package name `two` is already used by two/truss.toml" ]);
+  test "[paths] is the project's, not one of its packages'" (fun () ->
+      let root =
+        make_directory
+          ([
+             ("app/truss.toml", "[project]\n");
+             ( "app/one/truss.toml",
+               make_manifest "one"
+               ^ "[dependencies]\ntwo = []\n\n[paths]\ntwo = \"../../library/two\"\n" );
+           ]
+          @ two_package)
+      in
+      expect_problems_in ~file:"one/truss.toml" (Filename.concat root "app")
+        [ "The directory of a path package is its project's. Write `[paths]`" ]);
+  test "an edit to a path package is seen by the next command" (fun () ->
+      let root, app = make_path_project two_package in
+      if Cli.Report.has_errors (gather (Cli.Command_packages.load app)) then fail "has errors";
+      Harness.write_files root [ ("library/two/numbers/numbers.truss", wrong_two) ];
+      if not (Cli.Report.has_errors (gather (Cli.Command_packages.load app))) then
+        fail "the edit is not seen");
+  test "a background process sees an edit to a path package, outside the directory it watches"
+    (fun () ->
+      let root, app = make_path_project two_package in
+      Unix.putenv "TRUSS_NO_SERVER" "";
+      let check () = Process.run (Lazy.force other_build) [ "check"; "-C"; app ] in
+      Fun.protect
+        ~finally:(fun () ->
+          ignore (capture (fun () -> Cli.Main.run_client [ "truss"; "stop"; "-C"; app ])))
+        (fun () ->
+          (match check () with
+          | 0, _, _ -> ()
+          | status, out, err -> fail "the first check exited with %d: %s%s" status out err);
+          if not (is_database_open_elsewhere app) then fail "no background process runs";
+          Harness.write_files root [ ("library/two/numbers/numbers.truss", wrong_two) ];
+          match check () with
+          | 1, out, err
+            when String.includes ~affix:"../library/two/numbers/numbers.truss" (out ^ err) ->
+              ()
+          | status, out, err -> fail "the second check exited with %d: %s%s" status out err));
+  test "an open file of a path package is checked in place of the file on disk" (fun () ->
+      let root, app = make_path_project two_package in
+      let uri = "file://" ^ Filename.concat root "library/two/numbers/numbers.truss" in
+      let elsewhere = "file://" ^ Filename.concat root "elsewhere/stray.truss" in
+      let answer =
+        fst
+          (capture (fun () ->
+               Cli.Lsp_command.check ~root:app Utf_16
+                 [ (uri, wrong_two); (elsewhere, "fn stray() {}\n") ]))
+      in
+      match Cli.Json.lookup_field "files" answer with
+      | Cli.Json.List [ file; stray ] -> (
+          (match Cli.Json.lookup_field "diagnostics" stray with
+          | Cli.Json.List [] -> ()
+          | diagnostics -> fail "the stray file has %s" (Cli.Json.to_string diagnostics));
+          match Cli.Json.lookup_field "diagnostics" file with
+          | Cli.Json.List (_ :: _) -> ()
+          | _ -> fail "%s" (Cli.Json.to_string file))
+      | _ -> fail "%s" (Cli.Json.to_string answer))
+
 let owned =
   [
     ("truss.toml", "[project]\n");
@@ -776,6 +955,30 @@ let () =
       let status, output = run_truss [ "check"; "-C"; root ] in
       if status <> 1 then fail "status %d" status;
       if not (String.includes ~affix:"prover.overflow" output) then fail "%s" output);
+  test "check --skip-proofs skips proving" (fun () ->
+      let root = make_package [ ("main.truss", Fixtures.Cli.next_count) ] in
+      let status, output = run_truss [ "check"; "--skip-proofs"; "-C"; root ] in
+      if status <> 0 then fail "status %d: %s" status output);
+  test "test --skip-proofs skips proving and runs tests" (fun () ->
+      let root = make_package [ ("main.truss", Fixtures.Cli.next_count_with_a_test) ] in
+      let status, output = run_truss [ "test"; "--skip-proofs"; "-C"; root ] in
+      if status <> 0 then fail "status %d: %s" status output;
+      if not (String.includes ~affix:"1 passed" output) then fail "%s" output);
+  test "build --dev builds with the development profile without a dSYM bundle" (fun () ->
+      let root = make_package [ ("main.truss", Fixtures.Cli.main_with_a_todo_proof) ] in
+      let output_path = Filename.concat root "demo-dev" in
+      let status, output = run_truss [ "build"; "--dev"; "-o"; output_path; "-C"; root ] in
+      if status <> 0 then fail "status %d: %s" status output;
+      if not (Sys.file_exists output_path) then fail "missing executable %s" output_path;
+      if Sys.file_exists (output_path ^ ".dSYM") then fail "dev build created %s.dSYM" output_path);
+  test "build --dev --skip-proofs skips proving and builds" (fun () ->
+      let root = make_package [ ("main.truss", Fixtures.Cli.main_with_an_unproven_addition) ] in
+      let output_path = Filename.concat root "demo-dev" in
+      let status, output =
+        run_truss [ "build"; "--dev"; "--skip-proofs"; "-o"; output_path; "-C"; root ]
+      in
+      if status <> 0 then fail "status %d: %s" status output;
+      if not (Sys.file_exists output_path) then fail "missing executable %s" output_path);
   test "test runs no test while a proof fails" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.next_count_with_a_test) ] in
       let status, output = run_truss [ "test"; "-C"; root ] in
