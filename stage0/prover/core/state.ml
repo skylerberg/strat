@@ -258,6 +258,7 @@ let decide_clause_condition state ~substitution holds_when =
 
 let mark state = Obligations.mark state.sink
 let facts_since state start = Obligations.facts_since state.sink start
+let with_new_facts state fn = Obligations.with_new_facts state.sink fn
 
 let name_condition state term =
   match term with

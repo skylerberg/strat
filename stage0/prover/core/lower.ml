@@ -617,11 +617,8 @@ and lower_fork (state : State.t) ~concurrent ~branches ~exits : State.outcome =
       (fun index (branch : Mir.block) ->
         let out, branch_facts =
           State.scoped_under state (fun scoped_state ->
-              let branch_mark = State.mark scoped_state in
-              let out =
-                lower_statements { scoped_state with element_accesses = [] } branch.statements
-              in
-              (out, State.facts_since scoped_state branch_mark))
+              State.with_new_facts scoped_state (fun () ->
+                  lower_statements { scoped_state with element_accesses = [] } branch.statements))
         in
         let modified_parts = Places.collect_modified_parts state [ branch ] in
         (index, branch_facts, out, modified_parts))

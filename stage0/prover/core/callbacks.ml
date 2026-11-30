@@ -880,11 +880,10 @@ let verify_lambda (enclosing_state : State.t) ~body_index ~captures ~lam_ty ~lam
       State.scoped_under enclosing_state (fun scoped_state ->
           let lam_base = State.enter_capabilities scoped_state lam_uses in
           let lam_env = lam_base.env in
-          let pre_mark = State.mark lam_base in
-          let lam_mark, lam_decl_mark, lam_state, param_entries =
-            prepare_lambda_entry lam_base enclosing_state lambda_body ~captures ~cb_opt
+          let (lam_mark, lam_decl_mark, lam_state, param_entries), pre_facts =
+            State.with_new_facts lam_base (fun () ->
+                prepare_lambda_entry lam_base enclosing_state lambda_body ~captures ~cb_opt)
           in
-          let pre_facts = State.facts_since lam_state pre_mark in
           let loop_counters = Charges.list_loop_counters lam_env lam_state.locals lambda_body in
           let lam_state =
             State.init_costs lam_state
@@ -913,9 +912,10 @@ let verify_lambda (enclosing_state : State.t) ~body_index ~captures ~lam_ty ~lam
               provided_mut = [];
             }
           in
-          let body_mark = State.mark lam_state in
-          let out = State.lower_statements lam_state lambda_body.code.statements in
-          let body_facts = State.facts_since lam_state body_mark in
+          let out, body_facts =
+            State.with_new_facts lam_state (fun () ->
+                State.lower_statements lam_state lambda_body.code.statements)
+          in
           let lam_end_mark = Symbols.mark symbols in
           let return_list =
             List.map (fun (ret : State.return_exit) -> (ret.state, ret.value)) out.exits.returns

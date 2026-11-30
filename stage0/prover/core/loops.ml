@@ -648,23 +648,23 @@ let lower_quantified_range (state : State.t) ~quantifier ~decides ~part_key ~par
                    part_key part_ty idx)
                 part_ty idx
             in
-            let iter_mark = State.mark q_state in
-            let holds, q_after =
-              Symbols.with_binders symbols
-                [ (idx_var, Logic.Int) ]
-                (fun () ->
-                  match (State.lower_statements q_state bindings.statements).fallthrough with
-                  | Some after_bind -> (
-                      match (State.lower_statements after_bind body.statements).fallthrough with
-                      | Some after_body ->
-                          ( Option.value
-                              (Locals.find_opt decides_key after_body.locals)
-                              ~default:(Logic.Boolean (quantifier = Language.Quantifier.Forall)),
-                            after_body )
-                      | None -> (Symbols.fresh symbols "diverged" Logic.Bool, after_bind))
-                  | None -> (Symbols.fresh symbols "diverged" Logic.Bool, q_state))
+            let (holds, q_after), iter_facts =
+              State.with_new_facts q_state (fun () ->
+                  Symbols.with_binders symbols
+                    [ (idx_var, Logic.Int) ]
+                    (fun () ->
+                      match (State.lower_statements q_state bindings.statements).fallthrough with
+                      | Some after_bind -> (
+                          match (State.lower_statements after_bind body.statements).fallthrough with
+                          | Some after_body ->
+                              ( Option.value
+                                  (Locals.find_opt decides_key after_body.locals)
+                                  ~default:(Logic.Boolean (quantifier = Language.Quantifier.Forall)),
+                                after_body )
+                          | None -> (Symbols.fresh symbols "diverged" Logic.Bool, after_bind))
+                      | None -> (Symbols.fresh symbols "diverged" Logic.Bool, q_state)))
             in
-            (holds, q_after, State.facts_since q_state iter_mark)))
+            (holds, q_after, iter_facts)))
   in
   let after_count =
     if after_count.costs.spent = [] || after_count.is_ghost then after_count

@@ -25,7 +25,7 @@ type sink = {
   mutable saw_hole : bool;
 }
 
-type mark = int
+type mark = Logic.term list
 
 let create ?(substitution = Types.no_substitution) ?(only_conditional = false) (env : Env.t)
     (symbols : Symbols.t) (axioms : Axioms.t) : sink =
@@ -376,16 +376,20 @@ let with_hole_check sink fn =
   in
   result
 
-let mark sink = List.length sink.facts
+let mark sink = sink.facts
 
 let facts_since sink start =
-  let count = List.length sink.facts - start in
-  let rec take acc remaining = function
-    | _ when remaining <= 0 -> acc
-    | [] -> acc
-    | fact :: rest -> take (fact :: acc) (remaining - 1) rest
+  let rec take newer = function
+    | facts when facts == start -> newer
+    | fact :: older -> take (fact :: newer) older
+    | [] -> Env.raise_bug "facts read after the scope that held their mark ended"
   in
-  take [] count sink.facts
+  take [] sink.facts
+
+let with_new_facts sink fn =
+  let start = mark sink in
+  let value = fn () in
+  (value, facts_since sink start)
 
 let collected_assumptions sink =
   match sink.mode with Collect collector -> List.rev collector.assumptions | Emit _ -> []

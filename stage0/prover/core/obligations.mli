@@ -28,5 +28,6 @@ val with_cited_key : sink -> Resolve.Names.key -> (unit -> 'a) -> 'a
 val with_hole_check : sink -> (unit -> 'a) -> bool * 'a
 val mark : sink -> mark
 val facts_since : sink -> mark -> Logic.term list
+val with_new_facts : sink -> (unit -> 'a) -> 'a * Logic.term list
 val collected_assumptions : sink -> Logic.term list
 val finish : sink -> Obligation.outcome * Types.condition list

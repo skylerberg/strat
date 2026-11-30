@@ -228,6 +228,7 @@ val decide_clause_condition :
 
 val mark : t -> Obligations.mark
 val facts_since : t -> Obligations.mark -> Logic.term list
+val with_new_facts : t -> (unit -> 'a) -> 'a * Logic.term list
 val restrict : t -> Logic.term -> t
 val merge : ?merged_condition:Logic.term -> condition:Logic.term -> t -> t -> t
 val join : t list -> t option
