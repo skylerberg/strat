@@ -2334,7 +2334,51 @@ let () =
   Harness.test "a potential below zero" (fun () ->
       expect_not_proven "type Debt(owed: Int64)\n  cost potential owed\n" "prover.cost");
   Harness.test "a potential its invariant keeps at or above zero" (fun () ->
-      expect_proven Fixtures.Prover.debt_potential)
+      expect_proven Fixtures.Prover.debt_potential);
+  Harness.test "potential axioms stay linear in the number of types across a composite type DAG"
+    (fun () ->
+      let depth = 12 in
+      let types =
+        "type Level0(items: List[UInt8])\n"
+        ^ String.concat ""
+            (List.init depth (fun index ->
+                 Printf.sprintf "type Level%d = | First(left: Level%d, right: Level%d) | Empty\n"
+                   (index + 1) index index))
+      in
+      let top = Printf.sprintf "Level%d" depth in
+      let program =
+        Printf.sprintf
+          "%s\n\
+           fn keep(value: own %s) -> %s\n\
+          \  cost amortized time O(1)\n\
+           {\n\
+          \  value\n\
+           }\n\n\
+           fn replace(items: mut List[%s], index: UInt64, replacement: own %s)\n\
+          \  requires index < items.length()\n\
+           {\n\
+          \  items[index] = own replacement\n\
+           }\n"
+          types top top top top
+      in
+      expect_proven program;
+      let packages = Support.setup [ ("app.main", program) ] in
+      let prove_key =
+        Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main")
+      in
+      List.iter
+        (fun (declaration : Names.declaration) ->
+          match prove_key declaration.key with
+          | Obligations outcome ->
+              List.iter
+                (fun (obligation : Prover.Obligation.t) ->
+                  let fact_count = List.length obligation.query.facts in
+                  if fact_count > 200 then
+                    Harness.fail "%s produced %d facts in one obligation"
+                      (Names.show_key declaration.key) fact_count)
+                outcome.obligations
+          | Unsupported _ | Not_proven_here -> ())
+        (Support.list_declarations packages (Support.parse_module "app.main")))
 
 let count_holes ?(in_ = fun (_ : Path.t) -> true) text =
   let packages = Support.setup [ ("app.main", text) ] in
