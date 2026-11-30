@@ -5,6 +5,8 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Equal ty ->
       let sort = Encoding.sort_of ty in
       Some ([ sort; sort ], Bool)
+  | Discriminant ty -> Some ([ Encoding.sort_of ty ], Int)
+  | From_discriminant ty -> Some ([ Int ], Encoding.sort_of ty)
   | Valid ty | Hidden_invariants ty -> Some ([ Encoding.sort_of ty ], Bool)
   | Rank ty | Capacity ty | Slack ty | Potential ty -> Some ([ Encoding.sort_of ty ], Int)
   | Model (Named { arguments = [ Type element ]; _ } as ty) ->
@@ -33,7 +35,54 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Unit | Range_of _ | Opaque_operation _ | Cost_most ->
       None
 
-let list_axioms : Logic.symbol -> Logic.term list = function
+let list_discriminant_axioms (environment : State.environment) ty =
+  match Encoding.find_visible_type environment ty with
+  | Some ({ shape = Sum variants; _ }, _) ->
+      let sort = Encoding.sort_of ty in
+      let count = List.length variants in
+      let value = Logic.Symbol.Variable { label = "discriminant.value"; numbers = [] } in
+      let discriminant term = Logic.Apply (Logic.Symbol.Discriminant ty, [ term ]) in
+      let discriminant_of_value = discriminant (Logic.Symbol value) in
+      let range_axiom =
+        Logic.forall ~trigger:[ discriminant_of_value ]
+          ( [ (value, sort) ],
+            Logic.(
+              less_equal (int 0) discriminant_of_value &&& less discriminant_of_value (int count))
+          )
+      in
+      let is_fieldless (variant : Types.variant) =
+        match variant.fields with None | Some [] -> true | Some (_ :: _) -> false
+      in
+      let variant_axioms =
+        List.mapi
+          (fun index (variant : Types.variant) ->
+            let constructor = Encoding.make_constructor_symbol ty (Some variant.variant_name) in
+            if is_fieldless variant then
+              Logic.equal (discriminant (Logic.Apply (constructor, []))) (Logic.int index)
+            else
+              Logic.forall ~trigger:[ discriminant_of_value ]
+                ( [ (value, sort) ],
+                  Logic.equal
+                    (Logic.Is (constructor, Logic.Symbol value))
+                    (Logic.equal discriminant_of_value (Logic.int index)) ))
+          variants
+      in
+      let inverse_axioms =
+        if List.for_all is_fieldless variants then
+          [
+            Logic.forall ~trigger:[ discriminant_of_value ]
+              ( [ (value, sort) ],
+                Logic.equal
+                  (Logic.Apply (Logic.Symbol.From_discriminant ty, [ discriminant_of_value ]))
+                  (Logic.Symbol value) );
+          ]
+        else []
+      in
+      (range_axiom :: variant_axioms) @ inverse_axioms
+  | Some _ | None -> []
+
+let list_axioms (environment : State.environment) : Logic.symbol -> Logic.term list = function
+  | Discriminant ty -> list_discriminant_axioms environment ty
   | Rank ty as symbol ->
       let each = Logic.Symbol.Variable { label = "ranked.value"; numbers = [] } in
       [

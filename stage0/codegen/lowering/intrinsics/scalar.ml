@@ -125,6 +125,28 @@ let lower (context : Context.t) (scalar : Intrinsic.scalar) =
             Test (Ieee_less, read_operand 0, make_constant (Z.succ high)) )
     | _ -> Context.raise_bug "fits between these types"
   in
+  let lower_discriminant () =
+    match Memory_layout.compute_shape env (read_type_argument 0) with
+    | Sum variants ->
+        let after = Emit_c.Ir_builder.allocate_block builder in
+        let cases =
+          List.map
+            (fun (variant : Memory_layout.variant_shape) ->
+              (variant.name, Emit_c.Ir_builder.allocate_block builder))
+            variants
+        in
+        Emit_c.Ir_builder.finish builder
+          (Switch_variant
+             { place = Context.read (Context.read_argument context 0); cases; default = None });
+        List.iteri
+          (fun index (_, block) ->
+            Emit_c.Ir_builder.start builder block;
+            set (Use (Lowered.make_uint64_constant index));
+            Emit_c.Ir_builder.finish builder (Goto after))
+          cases;
+        Emit_c.Ir_builder.start builder after
+    | Scalar _ | Record _ | Array _ -> Context.raise_bug "the discriminant of a type that is no sum"
+  in
   match scalar with
   | Add -> lower_checked_arithmetic Add ~without_overflow:Add_without_overflow Add_overflow
   | Subtract ->
@@ -190,3 +212,4 @@ let lower (context : Context.t) (scalar : Intrinsic.scalar) =
       set
         (Emit_c.Ir_builder.evaluate builder
            (Negation (Test (Ieee_equal, read_operand 0, read_operand 0))))
+  | Discriminant -> lower_discriminant ()

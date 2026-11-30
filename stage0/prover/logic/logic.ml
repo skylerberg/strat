@@ -22,6 +22,8 @@ module Symbol = struct
     | Apply of sort list
     | Callback_ensures of sort list
     | Equal of Types.ty
+    | Discriminant of Types.ty
+    | From_discriminant of Types.ty
     | Valid of Types.ty
     | Hidden_invariants of Types.ty
     | Rank of Types.ty
@@ -393,6 +395,8 @@ let rec show_symbol : symbol -> string = function
   | Apply sorts -> String.concat "." ("apply" :: List.map show_sort sorts)
   | Callback_ensures sorts -> String.concat "." ("ensures" :: List.map show_sort sorts)
   | Equal ty -> "equal." ^ Types.show ty
+  | Discriminant ty -> "discriminant." ^ Types.show ty
+  | From_discriminant ty -> "from_discriminant." ^ Types.show ty
   | Valid ty -> "valid." ^ Types.show ty
   | Hidden_invariants ty -> "hidden_invariants." ^ Types.show ty
   | Rank ty -> "rank." ^ Types.show ty

@@ -4823,6 +4823,21 @@ let () =
         "type Token =\n" ^ String.concat "\n" variants ^ "\n  derives Equal, Hash, Ordered\n"
       in
       expect_proven source);
+  Harness.test "a 100-variant fieldless enum deriving Equal, Hash, and Ordered proves" (fun () ->
+      let variants = List.init 100 (fun index -> Printf.sprintf "  | Code%d" index) in
+      let source =
+        "type DiagnosticCode =\n" ^ String.concat "\n" variants
+        ^ "\n\
+          \  derives Equal, Hash, Ordered\n\n\
+           fn distinct_and_ordered(first: DiagnosticCode, second: DiagnosticCode)\n\
+          \  requires first == second\n\
+          \  ensures identical(first, second)\n\
+          \  ensures DiagnosticCode.Code0 != DiagnosticCode.Code99\n\
+          \  ensures DiagnosticCode.Code0 < DiagnosticCode.Code99\n\
+           {\n\
+           }\n"
+      in
+      expect_proven source);
   Harness.test "recursive functions over a recursive type without bounded scalars prove" (fun () ->
       expect_proven
         "type Tree =\n\

@@ -110,7 +110,8 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
     ->
       make_unary_signature value
   | Scalar Is_nan -> make_unary_signature bool
-  | Scalar (Leading_zeros | Trailing_zeros | Count_ones) -> make_unary_signature uint64
+  | Scalar (Leading_zeros | Trailing_zeros | Count_ones | Discriminant) ->
+      make_unary_signature uint64
   | Scalar (Shift_left | Shift_right) ->
       make ~generics:[ "Value"; "Amount" ] ~output:(Returns value)
         [ input "value" value; input "amount" (make_parameter_type "Amount") ]

@@ -7,7 +7,7 @@ let find_ruled_out (frame : State.frame) =
 
 let make_obligation ?condition (frame : State.frame) location obligation goal =
   Query.make_obligation frame.query ~find_signature:Signatures.find_signature
-    ~list_axioms:Signatures.list_axioms
+    ~list_axioms:(Signatures.list_axioms frame.environment)
     ~list_constructors:(Encoding.list_constructors frame.environment)
     ~condition:(Option.value condition ~default:frame.condition)
     location obligation goal
