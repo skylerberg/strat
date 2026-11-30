@@ -74,12 +74,20 @@ let exits =
 let make_command name ~doc ?(man = []) term =
   Cmdliner.Cmd.v (Cmdliner.Cmd.info name ~doc ~man ~exits) term
 
+let skip_proofs_flag =
+  Cmdliner.Arg.(
+    value & flag
+    & info [ "skip-proofs" ] ~doc:"Skip the prover pass instead of proving the packages.")
+
 let check =
   make_command "check"
     ~doc:
       "Report every diagnostic of the packages and of the project's packages they depend on. Once \
        they have no error, prove them and report the prover's diagnostics."
-    (make_project_term Cmdliner.Term.(const (fun () -> Outcome.Exit (Check_command.run ()))))
+    (make_project_term
+       Cmdliner.Term.(
+         const (fun skip_proofs () -> Outcome.Exit (Check_command.run ~skip_proofs))
+         $ skip_proofs_flag))
 
 let test =
   let match_ =
@@ -105,9 +113,9 @@ let test =
   make_command "test" ~doc:"Check the packages, then run the tests without a cached result."
     (make_project_term
        Cmdliner.Term.(
-         const (fun paths match_ timings rerun () ->
-             Outcome.Exit (Test_command.run ~paths ~match_ ~timings ~rerun))
-         $ make_paths_argument "tests" $ match_ $ timings $ rerun))
+         const (fun paths match_ timings rerun skip_proofs () ->
+             Outcome.Exit (Test_command.run ~paths ~match_ ~timings ~rerun ~skip_proofs))
+         $ make_paths_argument "tests" $ match_ $ timings $ rerun $ skip_proofs_flag))
 
 let make_release_flag doc = Cmdliner.Arg.(value & flag & info [ "release" ] ~doc)
 
@@ -127,11 +135,20 @@ let run =
       ]
     (make_project_term
        Cmdliner.Term.(
-         const (fun release arguments () -> Program_command.run ~release ~arguments)
+         const (fun release skip_proofs arguments () ->
+             Program_command.run ~release ~skip_proofs ~arguments)
          $ make_release_flag "Build as $(b,truss build) does, then run the program."
-         $ arguments))
+         $ skip_proofs_flag $ arguments))
 
 let build =
+  let dev =
+    Cmdliner.Arg.(
+      value & flag
+      & info [ "dev" ]
+          ~doc:
+            "Build with the development profile (-O1, no link-time optimization or debug bundle) \
+             instead of the release profile.")
+  in
   let output =
     Cmdliner.Arg.(
       value
@@ -146,7 +163,9 @@ let build =
       "Check the package and build its program for release, rejecting a program whose $(b,main) \
        reaches a $(b,todo) or an $(b,echo)."
     (make_project_term
-       Cmdliner.Term.(const (fun output () -> Program_command.build ~output) $ output))
+       Cmdliner.Term.(
+         const (fun dev skip_proofs output () -> Program_command.build ~dev ~skip_proofs ~output)
+         $ dev $ skip_proofs_flag $ output))
 
 let install =
   let path =
