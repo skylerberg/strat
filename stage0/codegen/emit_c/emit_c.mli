@@ -31,6 +31,15 @@ val render_file :
   (fragment * linkage) list ->
   string
 
+val render_units :
+  Memory_layout.env ->
+  Profile.t ->
+  resolve_position:(Lowered.site -> position) ->
+  is_worked_on:(Path.package -> bool) ->
+  find_fragment:(Lowered.Item.t -> fragment option) ->
+  fragment list ->
+  string
+
 val render_unit :
   Memory_layout.env ->
   Profile.t ->

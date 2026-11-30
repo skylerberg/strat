@@ -1,21 +1,19 @@
-# Experiments
+# Stage 1
 
-This directory is an experiment: it evaluates Truss by reimplementing parts
-of the compiler in Truss and comparing the result with stage0. Nothing here
-is part of the compiler, and nothing depends on it.
-
-The first part reimplemented is the front end: stage0's lexer and parser,
-with their diagnostics.
+This directory holds stage1, the Truss toolchain written in Truss, and the
+programs that compare it with stage0. The comparison covers the front end:
+the lexer and the parser, with their diagnostics.
 
 | Path | Contents |
 |---|---|
-| `toolchain/` | A Truss project: the port of the toolchain, in the packages below |
-| `compare/` | An OCaml executable that prints stage0's syntax tree, tokens, and timings in the same formats as `port` |
-| `compare.sh` | Builds both and compares their output on every `.truss` file in the repository |
+| `toolchain/` | A Truss project: the toolchain, one package per directory |
+| `compare/` | The comparison program in two implementations: `compare.ml` prints stage0's results, and the Truss package `compare` prints stage1's, in the same formats |
+| `compare.sh` | Builds both implementations and compares their output on every `.truss` file in the repository |
 | `tools/benchmark.py` | The standard benchmark of the two implementations |
 | `tools/` | Generators for the Unicode tables of `lexer` and for mutated copies of the corpus |
 
-Each package of `toolchain/` is the directory of its name:
+The Truss package `compare` is a project of its own. Its `[paths]` gives the
+directories of the front end's packages in `toolchain/`:
 
 | Package | Contents | Dependencies |
 |---|---|---|
@@ -24,8 +22,10 @@ Each package of `toolchain/` is the directory of its name:
 | `syntax` | The syntax tree | `source`, `token` |
 | `lexer` | The lexer, with its insertion of line breaks and closing brackets | `source`, `token` |
 | `parser` | The parser, with its precedence and context checks | `source`, `syntax`, `token` |
-| `show` | A printer of the syntax tree in the format of `stage0/test/syntax_print` | `syntax` |
-| `port` | The executable, which `truss build` in `toolchain/port/` writes to `toolchain/port/port` | `lexer`, `parser`, `show`, `source`, `token` |
+
+`compare.syntax_print` prints the syntax tree in the format of
+`stage0/test/syntax_print`. `truss build` in `compare/` writes the program to
+`compare/compare`.
 
 The lexer and the parser are independent: `lexer.lex` returns a
 `token.Lexed`, and `parser.parse` takes one.
@@ -54,8 +54,8 @@ measuring takes about a minute:
 |---|---|
 | The corpus, five rounds of both programs, each file at its best of three, split into files under 2 KB and the rest | Throughput, and the overhead of each call to `lex` and `parse` |
 | The worst-case inputs of `stage0/tools/benchmark`, at 20,000 repetitions, and 200,000 for the three about numbers | The error paths, and whether one of them became quadratic |
-| The deepest chain of `else if` the port parses before its stack overflows | The size of the port's stack frames |
-| The syntax trees and diagnostics of the corpus, compared | Whether the port still agrees with stage0 |
+| The deepest chain of `else if` stage1 parses before its stack overflows | The size of stage1's stack frames |
+| The syntax trees and diagnostics of the corpus, compared | Whether stage1 still agrees with stage0 |
 
 Each run is saved under `~/.cache/truss-frontend-benchmark/LABEL/`, and the
 report compares it with the label's previous run, or with the result that
