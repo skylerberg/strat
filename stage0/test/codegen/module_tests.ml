@@ -1,29 +1,33 @@
 let root = Harness.make_workspace_path "stage0/test/codegen/modules"
 let list_entries directory = List.sort compare (Array.to_list (Sys.readdir directory))
+let is_in_share ((file : Path.file), _) = Harness.is_in_share (Path.show_module file.module_)
 
-let files =
+let example_files =
   List.concat_map
     (fun topic ->
       List.filter_map
         (fun entry ->
           if Filename.check_suffix entry ".truss" then
-            Some (topic, Filename.chop_suffix entry ".truss")
+            let name = Filename.chop_suffix entry ".truss" in
+            let file : Path.file =
+              { module_ = { Codegen_support.example with modules = [ topic; name ] }; name }
+            in
+            Some (file, Filename.concat (Filename.concat root topic) entry)
           else None)
         (list_entries (Filename.concat root topic)))
     (list_entries root)
-  |> List.filter (fun (topic, name) -> Harness.is_in_share (topic ^ "." ^ name))
-  |> List.map (fun (topic, name) ->
-      let file_path : Path.file =
-        { module_ = { Codegen_support.example with modules = [ topic; name ] }; name }
-      in
-      ( file_path,
-        In_channel.with_open_bin
-          (Filename.concat (Filename.concat root topic) (name ^ ".truss"))
-          In_channel.input_all ))
+  |> List.filter is_in_share
+  |> List.map (fun (file, path) -> (file, In_channel.with_open_bin path In_channel.input_all))
+
+let standard_files = List.filter is_in_share Standard_tests.files
+
+let modules =
+  List.sort_uniq compare
+    (List.map (fun ((file : Path.file), _) -> file.module_) (standard_files @ example_files))
 
 let name_of (path : Path.t) =
   match path with
-  | Test { module_; name } -> Printf.sprintf "%s: %s" (String.concat "." module_.modules) name
+  | Test { module_; name } -> Printf.sprintf "%s: %s" (Path.show_module module_) name
   | _ -> Path.show path
 
 let fail_unbuilt message =
@@ -36,16 +40,16 @@ let find_expected_panic (path : Path.t) =
 
 let () =
   let loaded = ref None in
-  let load () = loaded := Some (Codegen_support.load_files files) in
+  let load () =
+    loaded := Some (Codegen_support.load_files ~standard:standard_files example_files)
+  in
   let checking = "the modules check cleanly" in
   if Harness.is_wanted checking then Harness.test_always checking load else load ();
   match !loaded with
   | None -> ()
   | Some (database, backend) -> (
       let tests =
-        List.concat_map
-          (fun ((file : Path.file), _) -> Codegen_support.list_tests_in database file.module_)
-          files
+        List.concat_map (Codegen_support.list_tests_in database) modules
         |> List.filter (fun path -> Harness.is_wanted (name_of path))
       in
       match Backend.run_tests backend ~time_limit_ms:10000 tests with

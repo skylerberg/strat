@@ -75,7 +75,10 @@ let encode_state encoding source (state : Database.proof_state) =
 let check ~root encoding (buffers : (string * string) list) =
   let buffers =
     List.filter_map
-      (fun (uri, text) -> Option.map (fun path -> (uri, path, text)) (decode_file_uri uri))
+      (fun (uri, text) ->
+        Option.map
+          (fun path -> (uri, Shown_path.resolve_real_path path, text))
+          (decode_file_uri uri))
       buffers
   in
   let snapshot, _ = Command_packages.load root in
