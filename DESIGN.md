@@ -416,8 +416,8 @@ which rejects `own` or `mut` parameters that would write or drop borrowed
 elements. Inherited methods instantiate with `Self = view T`, copying and
 dropping only views. Checking the derived `impl` under the ordinary `impl`
 rules enforces every required trait uniformly. Views can therefore implement
-`Ordered` (inheriting `max`, `min`, and `clamp`), so views work as `Map` keys
-and in `sort`.
+`Hash`, so views work as `Map` keys, and `Ordered` (inheriting `max`, `min`,
+and `clamp`), so views work in `sort`.
 
 | Rule | Reason |
 |---|---|
@@ -1652,12 +1652,15 @@ run to run, so tests stay deterministic and their results can be cached.
 **A `Map` resists hash flooding deterministically.** Randomized per-process
 hash seeds vary timing and allocation counts across runs, making tests near
 resource limits flaky. Instead, a key whose 16 probed slots are full moves
-into a fallback balanced tree ordered by key, guaranteeing `O(log n)` worst
-case that a `cost` clause can promise. This is why map keys require both
-`Hash` and `Ordered`.
+into a fallback balanced tree sorted by the key's 64-bit hash and then by
+`Hash.tiebreak`, guaranteeing an `O(log n)` worst case that a `cost` clause
+can promise. Each tree node stores its entry's hash, so a search compares
+integers and calls `tiebreak` only where two full hashes are equal.
 
 | Rule | Reason |
 |---|---|
+| `Hash` declares `tiebreak`, a total order that agrees with `Equal`. | With only `==` and a hash, n keys that share one hash value take n comparisons to search, so no deterministic map proves a worst case below O(n). An order breaks the tie. In the standard library only `Map` hashes values, so the order belongs to `Hash`, and `derives Hash` writes both methods. |
+| `tiebreak` is not `Ordered.compare`. | `Ordered` gives a type `<` and `sort`, an order that callers observe. A key needs only some order, so a type does not gain `<` to be a key. |
 | `Map` stores keys and values in separate lists. | Lending a value `mut` (such as from `get_or_insert`) leaves the key list untouched, preserving the hash index invariant automatically. |
 | `retain` on `Map` and `SortedMap` passes key and value as two parameters. | `Map` has no `Entry` struct to lend, avoiding copies and sharing one callback shape across both map types. |
 

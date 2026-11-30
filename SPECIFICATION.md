@@ -2868,7 +2868,7 @@ type Priority =
 | Trait | Derived implementation |
 |---|---|
 | `Equal` | Equal variants with equal fields |
-| `Hash` | Combines the hashes of the fields |
+| `Hash` | `hash` combines the hashes of the fields. `tiebreak` orders variants in declaration order, then fields in declaration order, each by its own `tiebreak` |
 | `Ordered` | Variants in declaration order, then fields in declaration order |
 | `Default` | For a record, each field's written default, or its type's `default()` for a field without one. The value must meet the type's invariant |
 | `serialization.Serialize` | A record as its fields by name, in declaration order. A variant with no fields as its name, and a variant with fields as a record of them under its name |

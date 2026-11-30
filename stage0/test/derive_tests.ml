@@ -24,6 +24,21 @@ let () =
   Harness.test "deriving Ordered needs Equal derived too" (fun () ->
       expect_one_diagnostic "type Point(x: Int64)\n  derives Ordered\n" "types.cannot_derive"
         ~says:"needs `Equal` to be derived too");
+  Harness.test "a derived Hash writes tiebreak, so a map key needs no Ordered" (fun () ->
+      Support.expect_no_diagnostics ~check:check_bodies
+        [
+          ( "app.main",
+            "type Suit =\n\
+            \  | Clubs\n\
+            \  | Hearts(rank: Int64)\n\
+            \  derives Equal, Hash\n\n\
+             fn order(first: Suit, second: Suit) -> Ordering {\n\
+            \  first.tiebreak(second)\n\
+             }\n\n\
+             fn count(table: Map[Suit, Int64]) -> UInt64 {\n\
+            \  table.length()\n\
+             }\n" );
+        ]);
   Harness.test "a type derives each trait once" (fun () ->
       expect_one_diagnostic "type Point(x: Int64) derives Equal, Equal\n" "types.repeated_derive"
         ~says:"The type already derives `Equal`.");
