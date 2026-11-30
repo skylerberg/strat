@@ -34,6 +34,8 @@ let node writer kind : _ Syntax.node = { kind; id = id writer }
 let make_name writer ~case text : Syntax.name = { text; case; id = id writer }
 let lower_name writer text = make_name writer ~case:Lower text
 let upper_name writer text = make_name writer ~case:Upper text
+let unwritable_sink_parameter = "Derived_Sink"
+let unwritable_source_parameter = "Derived_Source"
 
 let resolved_path writer (path : Path.t) : Syntax.path =
   { modules = []; last = upper_name writer (Path.show_name path); resolved = Some path }
@@ -49,6 +51,11 @@ let well_known_type writer ?(arguments = []) known =
 
 let builtin_type writer builtin = resolved_type writer (Well_known.make_builtin_type_path builtin)
 let self_type writer : Syntax.type_expression = node writer (Syntax.Self_type None)
+
+let parameter_type writer (name : Syntax.name) : Syntax.type_expression =
+  node writer
+    (Syntax.Path_type
+       { path = { modules = []; last = name; resolved = None }; arguments = []; id = id writer })
 
 let rec clone_name writer (written : Syntax.name) : Syntax.name = { written with id = id writer }
 
@@ -456,15 +463,7 @@ let make_type_constructor writer ~type_path ~(generics : Syntax.generic_paramete
       (fun (parameter : Syntax.generic_parameter) ->
         match parameter.kind with
         | Type_parameter (name, _) ->
-            Some
-              (Syntax.Item_type
-                 (node writer
-                    (Syntax.Path_type
-                       {
-                         path = { modules = []; last = clone_name writer name; resolved = None };
-                         arguments = [];
-                         id = id writer;
-                       })))
+            Some (Syntax.Item_type (parameter_type writer (clone_name writer name)))
         | Value_parameter (name, _) -> Some (Syntax.Item (local writer name.text))
         | Generic_error -> None)
       generics
@@ -555,17 +554,9 @@ let build_serialize_body writer shape =
                      variants)));
         ]
 
-let build_deserialize_body writer ~type_path ~generics ~source_generic shape =
+let build_deserialize_body writer ~type_path ~generics shape =
   let source_mut () = mut_expression writer (local writer "source") in
-  let source_type () =
-    node writer
-      (Syntax.Path_type
-         {
-           path = { modules = []; last = upper_name writer source_generic; resolved = None };
-           arguments = [];
-           id = id writer;
-         })
-  in
+  let source_type () = parameter_type writer (upper_name writer unwritable_source_parameter) in
   let try_expression inner = expression writer (Try inner) in
   let call_source method_ arguments =
     mut_expression writer (call writer (member writer (local writer "source") method_) arguments)
@@ -808,17 +799,6 @@ let build_deserialize_body writer ~type_path ~generics ~source_generic shape =
           statement writer (Expression (match_on writer (local writer variant_binding) arms));
         ]
 
-let pick_generic_name (generics : Syntax.generic_parameter list) preferred =
-  let used =
-    List.filter_map
-      (fun (parameter : Syntax.generic_parameter) ->
-        match parameter.kind with
-        | Type_parameter (name, _) | Value_parameter (name, _) -> Some name.text
-        | Generic_error -> None)
-      generics
-  in
-  if List.mem preferred used then "Derived" ^ preferred else preferred
-
 type derived_method =
   | Equal_equal
   | Hash_hash
@@ -946,22 +926,13 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         in
         (signature, body)
     | Serialize_serialize ->
-        let sink_generic = pick_generic_name generics "Sink" in
         let sink_parameter =
           node writer
             (Syntax.Type_parameter
-               ( upper_name writer sink_generic,
+               ( upper_name writer unwritable_sink_parameter,
                  [ resolved_path_type writer (Well_known.make_path Serializer) ] ))
         in
-        let sink_type =
-          node writer
-            (Syntax.Path_type
-               {
-                 path = { modules = []; last = upper_name writer sink_generic; resolved = None };
-                 arguments = [];
-                 id = id writer;
-               })
-        in
+        let sink_type = parameter_type writer (upper_name writer unwritable_sink_parameter) in
         let signature : Syntax.signature =
           {
             name = Plain_name (lower_name writer "serialize");
@@ -974,22 +945,13 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         let body = if shape = No_body then None else Some (build_serialize_body writer shape) in
         (signature, body)
     | Deserialize_deserialize ->
-        let source_generic = pick_generic_name generics "Source" in
         let source_parameter =
           node writer
             (Syntax.Type_parameter
-               ( upper_name writer source_generic,
+               ( upper_name writer unwritable_source_parameter,
                  [ resolved_path_type writer (Well_known.make_path Deserializer) ] ))
         in
-        let source_type =
-          node writer
-            (Syntax.Path_type
-               {
-                 path = { modules = []; last = upper_name writer source_generic; resolved = None };
-                 arguments = [];
-                 id = id writer;
-               })
-        in
+        let source_type = parameter_type writer (upper_name writer unwritable_source_parameter) in
         let return_type =
           well_known_type writer Result
             ~arguments:
@@ -1009,7 +971,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
         in
         let body =
           if shape = No_body then None
-          else Some (build_deserialize_body writer ~type_path ~generics ~source_generic shape)
+          else Some (build_deserialize_body writer ~type_path ~generics shape)
         in
         (signature, body)
   in
