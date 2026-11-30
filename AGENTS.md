@@ -143,6 +143,9 @@ Before you push, run only:
    such as `stage0/test/parser_tests.exe`.
 3. For a change under `standard/`, the check and the proofs of the modules
    that the change edits, and their tests.
+4. For a change under `stage1/toolchain`, `truss check` of each package
+   that the change edits, run by the stage0 compiler:
+   `truss check -C stage1/toolchain/prover` for a change in the prover.
 
 Then push. If CI reports a failure, fix it and push again.
 
@@ -151,6 +154,9 @@ Then push. If CI reports a failure, fix it and push again.
 - A change that only alters what compiles, such as a moved module or an
   edited `dune` file, needs the build and nothing else.
 - A change to documents alone needs no local check.
+- Do not build or run the stage1 toolchain. At its present maturity a
+  build takes too long for routine testing, so the check of the edited
+  packages is the whole test of a stage1 change.
 - CI runs on Linux only. Run a changed sequence of system calls in a loop
   on the development machine as well.
 
