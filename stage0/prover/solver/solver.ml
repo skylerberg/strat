@@ -165,10 +165,10 @@ let find () =
 
 let stop solver = solver.stop ()
 
-type request = { query : Logic.query; text : string; is_refutation : bool }
+type request = { query : Logic.query; is_refutation : bool }
 
-let make_request query = { query; text = Logic.show_query query; is_refutation = false }
-let make_refutation_request query = { query; text = Logic.show_query query; is_refutation = true }
+let make_request query = { query; is_refutation = false }
+let make_refutation_request query = { query; is_refutation = true }
 let count_steps request = if request.is_refutation then refutation_steps else steps
 let make_input ~steps text = make_header ~steps ^ text ^ info_request
 
@@ -176,7 +176,8 @@ let make_e_matching_input ~steps text =
   "(set-option :auto_config false)\n(set-option :smt.mbqi false)\n" ^ make_input ~steps text
   ^ "(set-option :auto_config true)\n(set-option :smt.mbqi true)\n"
 
-let show_input request = make_input ~steps:(count_steps request) request.text
+let show_input request = make_input ~steps:(count_steps request) (Logic.show_query request.query)
+let hash_input = Blake3.derive_key ~context:"truss 2026-11-25 solver input"
 
 let read_unknown ~steps answers =
   let find_info keyword =
@@ -202,20 +203,22 @@ let read_answer ~steps output =
   | Atom "unknown" :: answers -> Unknown (read_unknown ~steps answers)
   | _ -> raise_bug "Z3's output `%s` is no answer" (String.trim output)
 
-type run = { input : string; output : string }
+type run = { input_hash : string; output : string }
 type solved = { answer : answer; runs : run list }
 
 let solve solver ~find_output request =
+  let text = Logic.show_query request.query in
   let runs = ref [] and steps = count_steps request in
   let check input =
+    let input_hash = hash_input input in
     let output =
-      match find_output input with
+      match find_output input_hash with
       | Some output -> output
       | None ->
           Atomic.incr solver.queries_run;
           solver.answer_query input
     in
-    runs := { input; output } :: !runs;
+    runs := { input_hash; output } :: !runs;
     read_answer ~steps output
   in
   let check_query query = check (make_input ~steps (Logic.show_query query)) in
@@ -224,7 +227,7 @@ let solve solver ~find_output request =
     has_quantified_facts && check_query (Logic.remove_quantified_facts request.query) = Proven
   in
   let is_proven_by_e_matching () =
-    has_quantified_facts && check (make_e_matching_input ~steps request.text) = Proven
+    has_quantified_facts && check (make_e_matching_input ~steps text) = Proven
   in
   let is_proven_one_conjunct_at_a_time () =
     match Logic.list_conjunct_queries request.query with
@@ -232,7 +235,7 @@ let solve solver ~find_output request =
     | conjuncts -> List.for_all (fun conjunct -> check_query conjunct = Proven) conjuncts
   in
   let answer =
-    match check (make_input ~steps request.text) with
+    match check (make_input ~steps text) with
     | Unknown _ as undecided when request.is_refutation -> undecided
     | Unknown _ when is_proven_from_ground_facts () -> Proven
     | Unknown Out_of_steps when is_proven_by_e_matching () -> Proven
@@ -255,25 +258,57 @@ let run_workers count work =
   run_worker ();
   List.iter Domain.join domains
 
+let find_cached_solved ~find_output request input_hash =
+  match find_output input_hash with
+  | None -> None
+  | Some output -> (
+      match read_answer ~steps:(count_steps request) output with
+      | (Proven | Falsifiable) as answer -> Some { answer; runs = [ { input_hash; output } ] }
+      | Unknown _ as answer when request.is_refutation ->
+          Some { answer; runs = [ { input_hash; output } ] }
+      | Unknown _ -> None)
+
 let solve_all ?(find_output = fun _ -> None) solver requests =
-  let asked = List.map (fun request -> (show_input request, request)) requests in
-  let distinct = Hashtbl.create 64 in
-  List.iter
-    (fun (input, request) ->
-      if not (Hashtbl.mem distinct input) then Hashtbl.replace distinct input request)
-    asked;
-  let distinct = Array.of_seq (Hashtbl.to_seq distinct) in
-  let outcomes = Array.make (Array.length distinct) None in
-  run_workers (Array.length distinct) (fun index ->
-      outcomes.(index) <- Some (solve solver ~find_output (snd distinct.(index))));
-  let by_input = Hashtbl.create (Array.length distinct) in
-  Array.iteri
-    (fun index (input, _) ->
-      match outcomes.(index) with
-      | Some outcome -> Hashtbl.replace by_input input outcome
+  let by_hash = Hashtbl.create 64 in
+  let pending = Dynarray.create () in
+  let hashes =
+    List.map
+      (fun request ->
+        let input_hash = hash_input (show_input request) in
+        if not (Hashtbl.mem by_hash input_hash) then
+          begin match find_cached_solved ~find_output request input_hash with
+          | Some solved -> Hashtbl.replace by_hash input_hash (Some solved)
+          | None ->
+              Hashtbl.replace by_hash input_hash None;
+              Dynarray.add_last pending (input_hash, ref (Some request))
+          end;
+        input_hash)
+      requests
+  in
+  let work_count = Dynarray.length pending in
+  if work_count > 0 then begin
+    let work_items = Dynarray.to_array pending in
+    let outcomes = Array.make work_count None in
+    run_workers work_count (fun index ->
+        let _, slot = work_items.(index) in
+        match !slot with
+        | Some request ->
+            slot := None;
+            outcomes.(index) <- Some (solve solver ~find_output request)
+        | None -> raise_bug "a distinct request was solved twice");
+    Array.iteri
+      (fun index (input_hash, _) ->
+        match outcomes.(index) with
+        | Some outcome -> Hashtbl.replace by_hash input_hash (Some outcome)
+        | None -> raise_bug "a distinct request was not solved")
+      work_items
+  end;
+  List.map
+    (fun input_hash ->
+      match Hashtbl.find by_hash input_hash with
+      | Some outcome -> outcome
       | None -> raise_bug "a distinct request was not solved")
-    distinct;
-  List.map (fun (input, _) -> Hashtbl.find by_input input) asked
+    hashes
 
 module For_testing = struct
   let count_queries_run solver = Atomic.get solver.queries_run

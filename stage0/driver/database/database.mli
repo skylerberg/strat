@@ -2,7 +2,9 @@ type t
 type 'value outcome = Value of 'value | Failed | Blocked
 
 exception Unusable of string
+exception Cancelled
 
+val with_cancellation : (unit -> bool) -> (unit -> 'result) -> 'result
 val create : ?on_bug:(Compiler_bug.t -> unit) -> ?loaded:string list -> Project.package list -> t
 
 val build_package :

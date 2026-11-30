@@ -10,8 +10,9 @@ type request
 val make_request : Logic.query -> request
 val make_refutation_request : Logic.query -> request
 val show_input : request -> string
+val hash_input : string -> string
 
-type run = { input : string; output : string }
+type run = { input_hash : string; output : string }
 type solved = { answer : answer; runs : run list }
 
 val solve_all : ?find_output:(string -> string option) -> t -> request list -> solved list

@@ -473,6 +473,7 @@ let execute ~doing run =
           | exception (Outcome.Cannot_run message | Workspace.Unusable_cache message) ->
               Output.eprint_line message;
               Outcome.Exit 2
+          | exception Database.Cancelled -> raise Database.Cancelled
           | exception Database.Unusable message ->
               Output.eprint_line ("The code database cannot be used: " ^ message ^ ".");
               Outcome.Exit 2

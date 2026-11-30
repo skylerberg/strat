@@ -3709,24 +3709,26 @@ let () =
   let solve_one ?find_output solver request =
     List.hd (Solver.solve_all ?find_output solver [ request ])
   in
-  let find_stored_output (solved : Solver.solved) input =
+  let find_stored_output (solved : Solver.solved) input_hash =
     List.find_map
-      (fun (run : Solver.run) -> if run.input = input then Some run.output else None)
+      (fun (run : Solver.run) -> if run.input_hash = input_hash then Some run.output else None)
       solved.runs
   in
-  test "a stored run is read by its input, and Z3 is not run" (fun () ->
+  test "a stored run is read by its input hash, and Z3 is not run" (fun () ->
       let request = Solver.make_request (make_self_comparison Logic.Greater_equal) in
       let solver = find_solver () in
-      let find_output input = if input = Solver.show_input request then Some "unsat\n" else None in
+      let expected_hash = Solver.hash_input (Solver.show_input request) in
+      let find_output input_hash = if input_hash = expected_hash then Some "unsat\n" else None in
       if (solve_one ~find_output solver request).answer <> Solver.Proven then
         Harness.fail "expected the stored answer";
       if Solver.For_testing.count_queries_run solver <> 0 then Harness.fail "ran Z3");
-  test "each run that answers a request is reported with its input and Z3's output" (fun () ->
+  test "each run that answers a request is reported with its input hash and Z3's output" (fun () ->
       let request = Solver.make_request (make_self_comparison Logic.Less_equal) in
       let solver = find_solver () in
       match (solve_one solver request).runs with
-      | [ { input; output } ] ->
-          if input <> Solver.show_input request then Harness.fail "reported the input %S" input;
+      | [ { input_hash; output } ] ->
+          if input_hash <> Solver.hash_input (Solver.show_input request) then
+            Harness.fail "reported an unexpected input hash";
           if not (String.starts_with ~prefix:"unsat" output) then
             Harness.fail "reported the output %S" output
       | runs -> Harness.fail "reported %d runs" (List.length runs));

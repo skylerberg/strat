@@ -6,6 +6,11 @@ type t = {
 }
 
 val create : Store.t -> records_reads:bool -> t
+
+exception Cancelled
+
+val with_cancellation : (unit -> bool) -> (unit -> 'result) -> 'result
+val check_cancelled : unit -> unit
 val with_failing_unit : ?raising:exn -> Kind.stage -> int -> (unit -> 'result) -> 'result
 val fail_for_test : Kind.stage -> int list -> unit
 val reset_broken : t -> unit
