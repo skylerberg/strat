@@ -1,0 +1,447 @@
+use mir.call_edges
+use mir.mir_builder
+use standard_library.well_known
+use support.language
+use support.path
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+fn unwrap_default_owner(item_path: path.ItemPath) -> path.ItemPath {
+  match item_path {
+    Default(owner, ..) => owner.copy()
+    _ => item_path.copy()
+  }
+}
+
+fn find_origin_key(
+  call_context: call_edges.Context,
+  item_path: path.ItemPath,
+) -> Option[path.Key]
+  uses Panic
+{
+  let target_path = unwrap_default_owner(item_path)
+  match
+    interface.find_form_origin(
+      call_context.interface_table,
+      call_context.names_table,
+      item_path: target_path,
+    )
+  {
+    Some(origin_match) => match origin_match.origin {
+      Written(key) | Inherited(key) => Some(key.copy())
+    }
+    None => match call_context.names_table.find_key(target_path) {
+      Some(key) => Some(key.copy())
+      None => None
+    }
+  }
+}
+
+fn ensure_contract_mir(
+  call_context: mut call_edges.Context,
+  resolutions: resolve.ResolutionTable,
+  key: path.Key,
+)
+  uses Panic, RunForever
+{
+  if call_context.mir_table.find_contract_part(key) is Some(_) {
+    return
+  }
+  if
+    infer.check_contract(
+      call_context.names_table,
+      resolutions,
+      call_context.interface_table,
+      key: key,
+    ) is Ok(outcome)
+  {
+    let contract_part = mir_builder.build_contract_part(
+      interfaces: call_context.interface_table,
+      item_path: key.path,
+      definition: outcome.checked.form,
+    )
+    mut call_context.mir_table.insert_contract_part(key, part: own contract_part)
+    if names.is_constant(call_context.names_table.read_declaration(key).kind) {
+      if call_context.mir_table.find_body_part(key) is None {
+        let body_part = mir_builder.build_body_part(
+          interfaces: call_context.interface_table,
+          item_path: key.path,
+          definition: outcome.checked.form,
+        )
+        mut call_context.mir_table.insert_body_part(key, part: own body_part)
+      }
+    }
+  }
+}
+
+fn ensure_body_mir(
+  call_context: mut call_edges.Context,
+  resolutions: resolve.ResolutionTable,
+  key: path.Key,
+)
+  uses Panic, RunForever
+{
+  if call_context.mir_table.find_body_part(key) is Some(_) {
+    if call_context.mir_table.find_contract_part(key) is Some(_) {
+      return
+    }
+  }
+  if
+    infer.check_body(
+      call_context.names_table,
+      resolutions,
+      call_context.interface_table,
+      key: key,
+    ) is Ok(outcome)
+  {
+    if call_context.mir_table.find_body_part(key) is None {
+      let body_part = mir_builder.build_body_part(
+        interfaces: call_context.interface_table,
+        item_path: key.path,
+        definition: outcome.checked.form,
+      )
+      mut call_context.mir_table.insert_body_part(key, part: own body_part)
+    }
+    if call_context.mir_table.find_contract_part(key) is None {
+      let contract_part = mir_builder.build_contract_part(
+        interfaces: call_context.interface_table,
+        item_path: key.path,
+        definition: outcome.checked.form,
+      )
+      mut call_context.mir_table.insert_contract_part(key, part: own contract_part)
+    }
+  }
+}
+
+fn needs_prover_body(call_context: call_edges.Context, key: path.Key) -> Bool
+  uses Panic
+{
+  let declaration_kind = call_context.names_table.read_declaration(key).kind
+  if names.is_constant(declaration_kind) || declaration_kind == language.DefinitionKind.LawProof {
+    return true
+  }
+  match interface.find_interface(call_context.interface_table, key.path) {
+    Some(item_interface) => interface.is_specification(item_interface)
+    None => false
+  }
+}
+
+fn enqueue_path(
+  visited: Set[path.ItemPath],
+  queue: mut List[path.ItemPath],
+  item_path: path.ItemPath,
+) {
+  if !visited.contains(item_path) {
+    mut queue.push(item_path.copy())
+  }
+}
+
+fn collect_named_types_in_argument(
+  visited: Set[path.ItemPath],
+  queue: mut List[path.ItemPath],
+  argument: types.Argument,
+)
+  uses RunForever
+{
+  match argument {
+    Type(value) => collect_named_types_in_type(visited, mut queue, type_value: value)
+    Value(_) => {}
+  }
+}
+
+fn collect_named_types_in_type(
+  visited: Set[path.ItemPath],
+  queue: mut List[path.ItemPath],
+  type_value: types.Type,
+)
+  uses RunForever
+{
+  match type_value {
+    Named(item_path, arguments) => {
+      enqueue_path(visited, mut queue, item_path)
+      for argument in arguments {
+        collect_named_types_in_argument(visited, mut queue, argument)
+      }
+    }
+    Function(function_type) => {
+      for input in function_type.inputs {
+        collect_named_types_in_type(visited, mut queue, type_value: input.value)
+      }
+      collect_named_types_in_type(visited, mut queue, type_value: function_type.output)
+    }
+    Projection(base, trait_reference, ..) => {
+      collect_named_types_in_type(visited, mut queue, type_value: base)
+      enqueue_path(visited, mut queue, item_path: trait_reference.trait_path)
+      for argument in trait_reference.trait_arguments {
+        collect_named_types_in_argument(visited, mut queue, argument)
+      }
+    }
+    _ => {}
+  }
+}
+
+fn enqueue_type_field_heads(
+  interface_table: interface.InterfaceTable,
+  visited: Set[path.ItemPath],
+  queue: mut List[path.ItemPath],
+  type_path: path.ItemPath,
+)
+  uses RunForever
+{
+  if interface.find_type_interface(interface_table, type_path) is Some(type_interface) {
+    match type_interface.shape {
+      Record(fields) => {
+        for field in fields {
+          collect_named_types_in_type(visited, mut queue, type_value: field.field_type)
+        }
+      }
+      Sum(variants) => {
+        for variant in variants {
+          if variant.fields is Some(fields) {
+            for field in fields {
+              collect_named_types_in_type(visited, mut queue, type_value: field.field_type)
+            }
+          }
+        }
+      }
+      TodoType | BuiltinType(_) => {}
+    }
+  }
+}
+
+fn enqueue_default_dependencies(
+  call_context: call_edges.Context,
+  visited: Set[path.ItemPath],
+  queue: mut List[path.ItemPath],
+  owner: path.ItemPath,
+  variant: Option[String],
+  name: String,
+)
+  uses Panic, RunForever
+{
+  if find_origin_key(call_context, item_path: owner) is Some(owner_key) {
+    if call_context.mir_table.find_contract_part(owner_key) is Some(contract_part) {
+      let instance = call_edges.find_instance(call_context, item_path: owner)
+      for field_default in contract_part.defaults {
+        if field_default.variant == variant && field_default.name == name {
+          for dependency in call_edges.list_dependencies(
+            call_context,
+            instance,
+            code: field_default.value.tree,
+          ) {
+            enqueue_path(visited, mut queue, item_path: dependency.item_path)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn expand_prover_mir(
+  call_context: mut call_edges.Context,
+  resolutions: resolve.ResolutionTable,
+  checked_keys: List[path.Key],
+)
+  uses Panic, RunForever
+{
+  var visited: Set[path.ItemPath] = Set.with_capacity(checked_keys.length())
+  var queue: List[path.ItemPath] = List.with_capacity(checked_keys.length())
+  for key in checked_keys {
+    mut queue.push(key.path.copy())
+  }
+  var head: UInt64 = 0
+  while head < queue.length() {
+    let item_path = queue[head].copy()
+    head += 1
+    if !mut visited.insert_new(item_path.copy()) {
+      continue
+    }
+    if find_origin_key(call_context, item_path) is Some(origin_key) {
+      if needs_prover_body(call_context, key: origin_key) {
+        ensure_body_mir(mut call_context, resolutions, key: origin_key)
+      } else {
+        ensure_contract_mir(mut call_context, resolutions, key: origin_key)
+      }
+    }
+    match item_path {
+      Default(owner, variant, name) => {
+        enqueue_default_dependencies(call_context, visited, mut queue, owner, variant, name)
+      }
+      Method(owner, ..) => {
+        if owner is Impl(..) {
+          if interface.find_implemented_method(call_context.interface_table, item_path) is Some(implemented) {
+            enqueue_path(visited, mut queue, item_path: implemented.declaration)
+          }
+          if interface.find_impl_interface(call_context.interface_table, item_path: owner) is Some(impl_interface) {
+            enqueue_path(visited, mut queue, item_path: impl_interface.implements.trait_path)
+          }
+        }
+      }
+      Impl(..) => {
+        if interface.find_impl_interface(call_context.interface_table, item_path) is Some(impl_interface) {
+          enqueue_path(visited, mut queue, item_path: impl_interface.implements.trait_path)
+        }
+      }
+      _ => {}
+    }
+    enqueue_type_field_heads(call_context.interface_table, visited, mut queue, type_path: item_path)
+    for edge_path in call_edges.list_path_edges(call_context, item_path) {
+      enqueue_path(visited, mut queue, item_path: edge_path)
+    }
+    for assumed_path in call_edges.list_assumed_paths(call_context, item_path) {
+      enqueue_path(visited, mut queue, item_path: assumed_path)
+    }
+    for assumed_law in call_edges.list_assumed_laws(call_context, item_path) {
+      enqueue_path(visited, mut queue, item_path: assumed_law.impl_path)
+      enqueue_path(visited, mut queue, item_path: assumed_law.trait_reference.trait_path)
+    }
+    for instance_use in call_edges.list_instance_uses(call_context, item_path) {
+      collect_named_types_in_type(visited, mut queue, type_value: instance_use.used.type_value)
+    }
+  }
+}
+
+fn extract_concrete_capability(cap_entry: types.Capability) -> Option[path.ItemPath]
+  uses RunForever
+{
+  match cap_entry {
+    Capability(item_path) => Some(item_path.copy())
+    CapabilityUnless(target, ..) | CapabilityUnlessValues(target) =>
+      extract_concrete_capability(target)
+    BuiltIn(_) | CapabilityParameter(_) | CapabilityProjection(..) | CapabilityVariable(_) | CapabilityError(_) =>
+      None
+  }
+}
+
+fn enqueue_capability_implementation(
+  call_context: call_edges.Context,
+  capability_path: path.ItemPath,
+  expanded_capabilities: mut Set[path.ItemPath],
+  visited: Set[path.ItemPath],
+  queue: mut List[path.ItemPath],
+)
+  uses Panic, RunForever
+{
+  if capability_path == well_known.make_builtin_capability_path(language.BuiltinCapability.Panic) {
+    return
+  }
+  if !mut expanded_capabilities.insert_new(capability_path.copy()) {
+    return
+  }
+  if
+    interface.find_real_implementation(
+      call_context.names_table,
+      capability_path: capability_path,
+    ) is Some(impl_path)
+  {
+    if interface.find_impl_interface(call_context.interface_table, impl_path) is Some(impl_interface) {
+      for method_name in impl_interface.impl_methods {
+        enqueue_path(
+          visited,
+          mut queue,
+          item_path: path.ItemPath.Method(owner: impl_path.copy(), name: method_name.copy()),
+        )
+      }
+      match
+        interface.resolve_evidence(
+          call_context.interface_table,
+          names_table: call_context.names_table,
+          substitution: types.no_substitution(),
+          self_type: impl_interface.for_type,
+          trait_reference: types.TraitReference(
+            trait_path: well_known.make_path(well_known.Item.Default),
+            trait_arguments: [],
+            associated: [],
+          ),
+          evidence: types.Evidence.Bound,
+        )
+      {
+        Ok(Impl(impl_path: default_impl, ..)) => enqueue_path(
+          visited,
+          mut queue,
+          item_path: well_known.make_impl_method_path(
+            well_known.Method.DefaultDefault,
+            impl_path: own default_impl,
+          ),
+        )
+        _ => {}
+      }
+    }
+  }
+}
+
+fn enqueue_codegen_helpers(queue: mut List[path.ItemPath], is_test_command: Bool) {
+  mut queue.push(well_known.make_path(well_known.Item.RunTests))
+  if !is_test_command {
+    mut queue.push(well_known.make_path(well_known.Item.TextCopiedFrom))
+  }
+  mut queue.push(well_known.make_path(well_known.Item.WriteFully))
+  mut queue.push(well_known.make_path(well_known.Item.WritingAppend))
+  mut queue.push(well_known.make_path(well_known.Item.WritingSigned))
+  mut queue.push(well_known.make_path(well_known.Item.WritingUnsigned))
+  mut queue.push(well_known.make_path(well_known.Item.FloatTextWriteShortestFloat32))
+  mut queue.push(well_known.make_path(well_known.Item.FloatTextWriteShortestFloat64))
+  mut queue.push(well_known.make_path(well_known.Item.WritingBoolean))
+  mut queue.push(well_known.make_path(well_known.Item.WritingQuotedCharacter))
+  mut queue.push(well_known.make_path(well_known.Item.WritingQuotedText))
+}
+
+fn expand_codegen_mir(
+  call_context: mut call_edges.Context,
+  resolutions: resolve.ResolutionTable,
+  roots: List[path.ItemPath],
+  is_test_command: Bool,
+)
+  uses Panic, RunForever
+{
+  var visited: Set[path.ItemPath] = Set.with_capacity(roots.length() + 64)
+  var expanded_capabilities: Set[path.ItemPath] = Set.with_capacity(16)
+  var queue: List[path.ItemPath] = List.with_capacity(roots.length() + 16)
+  for root in roots {
+    mut queue.push(root.copy())
+  }
+  enqueue_codegen_helpers(mut queue, is_test_command)
+  var head: UInt64 = 0
+  while head < queue.length() {
+    let item_path = queue[head].copy()
+    head += 1
+    if !mut visited.insert_new(item_path.copy()) {
+      continue
+    }
+    if item_path is Default(owner, variant, name) {
+      if find_origin_key(call_context, item_path: owner) is Some(owner_key) {
+        ensure_contract_mir(mut call_context, resolutions, key: owner_key)
+      }
+      enqueue_default_dependencies(call_context, visited, mut queue, owner, variant, name)
+      continue
+    }
+    if find_origin_key(call_context, item_path) is Some(origin_key) {
+      ensure_body_mir(mut call_context, resolutions, key: origin_key)
+    }
+    for edge_path in call_edges.list_path_edges(call_context, item_path) {
+      enqueue_path(visited, mut queue, item_path: edge_path)
+    }
+    if
+      interface.read_signature(
+        call_context.interface_table,
+        call_context.names_table,
+        item_path,
+      ) is Ok(Some(signature))
+    {
+      for cap_entry in types.list_capabilities(signature.used_capabilities) {
+        if extract_concrete_capability(cap_entry) is Some(capability_path) {
+          enqueue_capability_implementation(
+            call_context,
+            capability_path,
+            mut expanded_capabilities,
+            visited,
+            mut queue,
+          )
+        }
+      }
+    }
+  }
+}
