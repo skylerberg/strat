@@ -117,38 +117,34 @@ let eval_body_cost ~axioms (env : Env.t) (symbols : Symbols.t) metric path
       with Env.Unsupported _ -> None)
   | _ -> None
 
+type session = {
+  symbols : Symbols.t;
+  lambda_costs : State.lambda_costs;
+  axioms : Axioms.t;
+  sink : Obligations.sink;
+}
+
 let create_session ?symbols ?substitution ?only_conditional ?induction_bound (env : Env.t) =
   let symbols = match symbols with Some existing -> existing | None -> Symbols.create () in
   let lambda_costs = State.create_lambda_costs () in
-  let empty_callbacks : Axioms.callbacks =
+  let callbacks : Axioms.callbacks =
     {
       eval_formula =
-        (fun ~limiting:_ ~source:_ ~substitution:_ ~self:_ ~locals:_ ~result:_ ~binders:_ _ ->
-          Env.raise_bug "axiom callbacks used before initialization");
-      eval_initializer = (fun ~source:_ ~substitution:_ _ -> None);
-      eval_body_cost = (fun _ _ _ ~substitution:_ ~self_type:_ -> None);
-      find_lambda_cost = (fun _ _ -> None);
-      induction_bound;
-      find_induction_premise = None;
-    }
-  in
-  let axioms = Axioms.create env symbols empty_callbacks in
-  let make_callbacks ?find_induction_premise () : Axioms.callbacks =
-    {
-      eval_formula =
-        (fun ~limiting ~source ~substitution ~self ~locals ~result ~binders formula ->
+        (fun axioms ~limiting ~source ~substitution ~self ~locals ~result ~binders formula ->
           Lower.eval_formula_for_axiom ~axioms ~lambda_costs env symbols ~in_axiom:true ~limiting
             ~source ~substitution ~self ~locals ~result ~binders formula);
-      eval_initializer = eval_initializer ~axioms env symbols;
-      eval_body_cost = eval_body_cost ~axioms env symbols;
+      eval_initializer = (fun axioms -> eval_initializer ~axioms env symbols);
+      eval_body_cost = (fun axioms -> eval_body_cost ~axioms env symbols);
       find_lambda_cost = State.find_lambda_cost lambda_costs;
-      induction_bound;
-      find_induction_premise;
     }
   in
-  Axioms.set_callbacks axioms (make_callbacks ());
-  let sink = Obligations.create ?substitution ?only_conditional env symbols axioms in
-  (symbols, lambda_costs, axioms, sink, make_callbacks)
+  let axioms = Axioms.create ?induction_bound env symbols callbacks in
+  {
+    symbols;
+    lambda_costs;
+    axioms;
+    sink = Obligations.create ?substitution ?only_conditional env symbols axioms;
+  }
 
 let bind_parameters (base_state : State.t) (parameters : Mir.parameter list) =
   let env = base_state.env and symbols = State.symbols base_state in
@@ -555,7 +551,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
   let env, is_specification_only =
     make_function_env lookups ~source ~path ~condition ~ruled_out ~substitution contract signature
   in
-  let symbols, lambda_costs, axioms, sink, make_callbacks =
+  let { symbols; lambda_costs; axioms; sink } =
     create_session ~substitution ~only_conditional env
   in
   let cycle_checks =
@@ -608,10 +604,10 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
               else None)
             contract.parameters);
     let entry_state = bind_parameters root_state contract.parameters in
-    let termination, termination_hooks, find_induction_premise, emit_decreases_checks =
+    let termination =
       Termination.create entry_state ~parameters:contract.parameters ~decreases:active_decreases
     in
-    Axioms.set_callbacks axioms (make_callbacks ~find_induction_premise ());
+    Axioms.set_induction_premise axioms (Termination.find_induction_premise termination);
     let raw_promise_cases =
       make_promise_cases env ~parameters:contract.parameters ~entry_state
         ~counts_provider_potential:(is_capability_impl_method lookups path)
@@ -624,7 +620,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
     let entry_state =
       {
         entry_state with
-        termination = Some termination_hooks;
+        termination = Some (Termination.hooks termination);
         charges = Some cost_tracker;
         lambdas = mir.lambdas;
         is_ghost = is_specification_only;
@@ -645,7 +641,7 @@ let verify_function_under ~condition ~only_conditional ?ruled_out ~substitution
     check_preconditions entry_state ~path ~parameters:contract.parameters ~own ~inherited ~ruled_out;
     check_trait_no_allocation_abort entry_state ~condition ~path;
     if not is_specification_only then Charges.check_promise_amounts entry_state promises ~output;
-    emit_decreases_checks entry_state;
+    Termination.emit_entry_checks termination entry_state;
     let check_costs ~location ~result ?final_result state =
       if not is_specification_only then
         List.iter
@@ -837,7 +833,7 @@ let make_item_env lookups ?proven_laws (source : Env.source) ~path =
     ~inherits_precondition:false
 
 let run_item_check env ~source ~cycle_checks run_body =
-  let _, lambda_costs, _, sink, _ = create_session env in
+  let { lambda_costs; sink; _ } = create_session env in
   (if cycle_checks <> [] then Obligations.asserts sink ~under:(Logic.Boolean true) cycle_checks
    else
      let root_state =
@@ -962,7 +958,7 @@ let prove_trait_law env ~source ~trait_source ~implements ~for_type ~substitutio
   in
   let bound_values = List.map (fun (_, ty, term) -> (ty, term)) param_terms in
   let induction_bound = Termination.find_induction_bound env bound_values in
-  let _, lambda_costs, _, sink, _ = create_session ~symbols ?induction_bound env in
+  let { lambda_costs; sink; _ } = create_session ~symbols ?induction_bound env in
   let root_state = State.create ~sink ~hooks:Lower.hooks ~lambda_costs ~source ~substitution () in
   if is_first then State.asserts root_state cycle_checks;
   let state =

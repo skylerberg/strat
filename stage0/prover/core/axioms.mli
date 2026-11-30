@@ -1,5 +1,15 @@
+type t
+
+type induction_premise =
+  callee:Path.t ->
+  Contracts.clauses ->
+  substitution:Types.substitution ->
+  inputs:Logic.term list ->
+  Logic.term option
+
 type callbacks = {
   eval_formula :
+    t ->
     limiting:Logic.symbol list ->
     source:Env.source ->
     substitution:Types.substitution ->
@@ -10,11 +20,13 @@ type callbacks = {
     Mir.formula ->
     Logic.term * Logic.term list;
   eval_initializer :
+    t ->
     source:Env.source ->
     substitution:Types.substitution ->
     Mir.t ->
     (Logic.term * Logic.term list) option;
   eval_body_cost :
+    t ->
     Language.Metric.t ->
     Path.t ->
     Types.signature ->
@@ -22,20 +34,10 @@ type callbacks = {
     self_type:Types.ty ->
     (Logic.term * Logic.term list) option;
   find_lambda_cost : Logic.term -> Language.Metric.t -> Logic.term option;
-  induction_bound : Logic.term option;
-  find_induction_premise :
-    (callee:Path.t ->
-    Contracts.clauses ->
-    substitution:Types.substitution ->
-    inputs:Logic.term list ->
-    Logic.term option)
-    option;
 }
 
-type t
-
-val create : Env.t -> Symbols.t -> callbacks -> t
-val set_callbacks : t -> callbacks -> unit
+val create : ?induction_bound:Logic.term -> Env.t -> Symbols.t -> callbacks -> t
+val set_induction_premise : t -> induction_premise -> unit
 val register_note : t -> Check.note -> unit
 val close : t -> facts:Logic.term list -> goal:Logic.term -> Logic.term list
 val add_quantifier_facts : t -> Logic.term -> Logic.term

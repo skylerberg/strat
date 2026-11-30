@@ -9,6 +9,8 @@ type t = {
   source : Env.source;
   substitution : Types.substitution;
   entry_measures : (Logic.term list * Catalog.Prover.quoted list) option;
+  entry_assumes : Logic.term list;
+  entry_checks : Check.t list;
   entry_ranks : ranked_value list;
   verdict : Mir.Size_change.verdict Lazy.t;
   reached_calls : (Core.origin * Path.t) list ref;
@@ -90,8 +92,7 @@ let find_ranked_premise termination (clauses : Contracts.clauses) ~callee ~subst
       | Some before, Some after -> compare_ranks before after
       | _ -> None)
 
-let find_induction_premise_for termination ~callee (clauses : Contracts.clauses) ~substitution
-    ~inputs =
+let find_induction_premise termination ~callee (clauses : Contracts.clauses) ~substitution ~inputs =
   let env = termination.env in
   match (termination.entry_measures, clauses.decreases) with
   | None, [] when env.terminates ->
@@ -253,10 +254,6 @@ let create (entry_state : State.t) ~parameters ~decreases =
         in
         (assumes, checks, Some (List.map fst pairs, List.map snd pairs))
   in
-  let emit_entry_checks (target_state : State.t) =
-    State.assumes target_state entry_assumes;
-    State.asserts target_state entry_checks
-  in
   let entry_ranks =
     List.concat
       (List.mapi
@@ -280,14 +277,20 @@ let create (entry_state : State.t) ~parameters ~decreases =
       source = entry_state.source;
       substitution = entry_state.substitution;
       entry_measures;
+      entry_assumes;
+      entry_checks;
       entry_ranks;
       verdict;
       reached_calls = ref [];
     }
   in
-  let termination_hooks : State.termination_hooks = { check_call = check_call termination } in
-  let find_induction_premise = find_induction_premise_for termination in
-  (termination, termination_hooks, find_induction_premise, emit_entry_checks)
+  termination
+
+let hooks termination : State.termination_hooks = { check_call = check_call termination }
+
+let emit_entry_checks termination (target_state : State.t) =
+  State.assumes target_state termination.entry_assumes;
+  State.asserts target_state termination.entry_checks
 
 let check_body termination (state : State.t) (code : Mir.t) =
   let env = termination.env in

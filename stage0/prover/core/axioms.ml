@@ -11,8 +11,16 @@ module Law_request_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Types.trait_reference * Types.ty * Logic.term option
 end))
 
+type induction_premise =
+  callee:Path.t ->
+  Contracts.clauses ->
+  substitution:Types.substitution ->
+  inputs:Logic.term list ->
+  Logic.term option
+
 type callbacks = {
   eval_formula :
+    t ->
     limiting:Logic.symbol list ->
     source:Env.source ->
     substitution:Types.substitution ->
@@ -23,11 +31,13 @@ type callbacks = {
     Mir.formula ->
     Logic.term * Logic.term list;
   eval_initializer :
+    t ->
     source:Env.source ->
     substitution:Types.substitution ->
     Mir.t ->
     (Logic.term * Logic.term list) option;
   eval_body_cost :
+    t ->
     Language.Metric.t ->
     Path.t ->
     Types.signature ->
@@ -35,20 +45,14 @@ type callbacks = {
     self_type:Types.ty ->
     (Logic.term * Logic.term list) option;
   find_lambda_cost : Logic.term -> Language.Metric.t -> Logic.term option;
-  induction_bound : Logic.term option;
-  find_induction_premise :
-    (callee:Path.t ->
-    Contracts.clauses ->
-    substitution:Types.substitution ->
-    inputs:Logic.term list ->
-    Logic.term option)
-    option;
 }
 
-type t = {
+and t = {
   env : Env.t;
   symbols : Symbols.t;
-  mutable callbacks : callbacks;
+  callbacks : callbacks;
+  induction_bound : Logic.term option;
+  mutable find_induction_premise : induction_premise option;
   contracts : contract_entry Tables.Symbol_table.t;
   constants : constant_entry Tables.Symbol_table.t;
   withheld : Path.t Tables.Symbol_table.t;
@@ -164,15 +168,17 @@ and add_law_bound cache ~trait ~for_type =
             (fun hole -> cache.holes <- add_unique cache.holes hole)
             (Contract_theory.list_law_holes_for_bound cache.env ~trait:req_trait ~for_type:req_type);
         cache.law_requests <- add_unique cache.law_requests (req_trait, req_type, below))
-      (Contract_theory.list_bound_law_requests cache.env
-         ~induction_bound:cache.callbacks.induction_bound ~trait ~for_type))
+      (Contract_theory.list_bound_law_requests cache.env ~induction_bound:cache.induction_bound
+         ~trait ~for_type))
 
-let create (env : Env.t) (symbols : Symbols.t) (callbacks : callbacks) =
+let create ?induction_bound (env : Env.t) (symbols : Symbols.t) (callbacks : callbacks) =
   let cache =
     {
       env;
       symbols;
       callbacks;
+      induction_bound;
+      find_induction_premise = None;
       contracts = Tables.Symbol_table.create 16;
       constants = Tables.Symbol_table.create 16;
       withheld = Tables.Symbol_table.create 4;
@@ -194,11 +200,16 @@ let create (env : Env.t) (symbols : Symbols.t) (callbacks : callbacks) =
     (Contract_theory.list_assumed_bounds env);
   cache
 
-let set_callbacks cache callbacks = cache.callbacks <- callbacks
+let set_induction_premise cache premise =
+  match cache.find_induction_premise with
+  | Some _ -> Env.raise_bug "an induction premise set twice for one definition"
+  | None ->
+      cache.find_induction_premise <- Some premise;
+      Tables.Symbol_table.reset cache.symbol_cache
 
 let make_formula_evaluator cache ~get_limiting : Validity_theory.formula_evaluator =
  fun ~source ~substitution ~self ~locals ~result ~binders formula ->
-  cache.callbacks.eval_formula ~limiting:(get_limiting ()) ~source ~substitution ~self ~locals
+  cache.callbacks.eval_formula cache ~limiting:(get_limiting ()) ~source ~substitution ~self ~locals
     ~result ~binders formula
 
 let sequence_axioms cache element =
@@ -285,7 +296,7 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
                   | Some cached when symbol <> function_symbol -> cached
                   | _ ->
                       let find_induction_premise =
-                        Option.value cache.callbacks.find_induction_premise
+                        Option.value cache.find_induction_premise
                           ~default:(fun ~callee:_ _ ~substitution:_ ~inputs:_ ->
                             Some (Logic.Boolean true))
                       in
@@ -294,7 +305,7 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
                           ~eval_formula:
                             (make_formula_evaluator cache ~get_limiting:(fun () ->
                                  [ function_symbol ]))
-                          ~induction_bound:cache.callbacks.induction_bound ~find_induction_premise
+                          ~induction_bound:cache.induction_bound ~find_induction_premise
                           ~note_undecided:(fun condition ->
                             cache.undecided <- add_unique cache.undecided condition)
                           definition contract function_symbol can_call_symbol
@@ -368,8 +379,8 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
               | Constant _ | Evaluated (Constant_value _) -> (
                   let eval_const { path; substitution; try_inline } =
                     Arithmetic_theory.axioms_for_constant env symbols
-                      ~eval_initializer:cache.callbacks.eval_initializer ~path ~substitution
-                      ~try_inline symbol
+                      ~eval_initializer:(cache.callbacks.eval_initializer cache)
+                      ~path ~substitution ~try_inline symbol
                   in
                   match (Tables.Symbol_table.find_opt cache.constants symbol, symbol) with
                   | Some entry, _ -> eval_const entry
@@ -389,8 +400,8 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
               | Method_cost { metric; method_; trait_arguments; self_type } ->
                   let cost_axioms, is_unbounded =
                     Method_costs.axioms_for_method_cost env symbols ~eval_formula
-                      ~eval_body_cost:cache.callbacks.eval_body_cost metric method_ ~trait_arguments
-                      self_type
+                      ~eval_body_cost:(cache.callbacks.eval_body_cost cache)
+                      metric method_ ~trait_arguments self_type
                   in
                   if is_unbounded then
                     Tables.Symbol_table.replace cache.unbounded_method_costs symbol
