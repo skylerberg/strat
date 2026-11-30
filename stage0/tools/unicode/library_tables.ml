@@ -291,6 +291,7 @@ let print_table name numbers =
 
 let () =
   let core = read_records "DerivedCoreProperties.txt" in
+  let property_list = read_records "PropList.txt" in
   let width = read_records "EastAsianWidth.txt" in
   let normalization = read_records "DerivedNormalizationProps.txt" in
   let breaks = read_records "GraphemeBreakProperty.txt" in
@@ -307,6 +308,9 @@ let () =
       ("case_ignorable_ranges", flatten (select_property core "Case_Ignorable"));
       ("wide_ranges", flatten (Ucd.merge (select_property width "W" @ select_property width "F")));
       ("zero_width_ranges", flatten (list_in_categories [ "Mn"; "Me"; "Cf"; "Cc" ]));
+      ("xid_start_ranges", flatten (select_property core "XID_Start"));
+      ("xid_continue_ranges", flatten (select_property core "XID_Continue"));
+      ("bidi_control_ranges", flatten (select_property property_list "Bidi_Control"));
       ("uppercase_mappings", list_simple_mappings (fun character -> character.upper));
       ("lowercase_mappings", list_simple_mappings (fun character -> character.lower));
       ("fold_mappings", fold_mappings);
