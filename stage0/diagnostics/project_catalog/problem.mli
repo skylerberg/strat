@@ -19,6 +19,7 @@ type manifest =
   | Inline_table_dependency of string
   | Text_dependency of string
   | Number_dependency
+  | Absolute_path of string
   | Repeated_table of string
   | Repeated_key of string
   | Unknown_table of string
@@ -75,7 +76,7 @@ type difference =
     }
   | Unused of Path.package
 
-type project_setting = Time_limit | X86_64_level
+type project_setting = Time_limit | X86_64_level | Paths
 type unfinished = Todo | Echo
 type unshippable = Reached of unfinished | Unfinished_proof
 type located = { path : string; line : int; column : int }
@@ -98,6 +99,8 @@ type t =
   | Name_in_use of { name : Path.package; manifest : string }
   | Owner_named_like of { name : string; other : Path.package }
   | Not_a_project_package of Path.package
+  | No_path_package of { name : Path.package; directory : string }
+  | Misnamed_path_package of { name : Path.package; directory : string; found : Path.package }
   | Self_dependency of Path.package
   | Dependency_cycle of Path.package list
   | Ungranted_capability of { dependency : Path.package; capability : Grant.capability }

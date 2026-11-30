@@ -68,6 +68,21 @@ let find_relative_path ~root path =
 
 let is_inside ~directory path = Option.is_some (find_relative_path ~root:directory path)
 
+let normalize path =
+  let is_absolute = String.starts_with ~prefix:"/" path in
+  let segments =
+    List.fold_left
+      (fun segments part ->
+        match (part, segments) with
+        | ("" | "."), _ -> segments
+        | "..", ([] | ".." :: _) when not is_absolute -> ".." :: segments
+        | "..", [] -> segments
+        | "..", _ :: parents -> parents
+        | part, _ -> part :: segments)
+      [] (String.split_on_char '/' path)
+  in
+  (if is_absolute then "/" else "") ^ String.concat "/" (List.rev segments)
+
 let find_parent path =
   match remove_trailing_separators path with
   | "" | "/" -> None
