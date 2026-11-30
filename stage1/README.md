@@ -10,7 +10,7 @@ the lexer and the parser, with their diagnostics.
 | `compare/` | The comparison program in two implementations: `compare.ml` prints stage0's results, and the Truss package `compare` prints stage1's, in the same formats |
 | `compare.sh` | Builds both implementations and compares their output on every `.truss` file in the repository |
 | `tools/benchmark.py` | The standard benchmark of the two implementations |
-| `tools/find_unused_functions_and_constants.py` | The functions and constants of `toolchain/` that nothing in `toolchain/` or `compare/` uses, public ones included |
+| `tools/find_unused_definitions.py` | The definitions of `toolchain/` that the `main` functions of `toolchain/` and `compare/` cannot reach |
 | `tools/` | Generators for the Unicode tables of `lexer` and for mutated copies of the corpus |
 
 The Truss package `compare` is a project of its own. Its `[paths]` gives the
@@ -86,31 +86,36 @@ change edits stage0's lexer or parser, its change says how much the machine
 moved, and the ratio of the two cancels that drift. `local` measures this
 machine instead, whose load varies too much for a small change to show.
 
-## Unused functions and constants
+## Unused definitions
 
 stage0 reports a private or internal function or constant that no
 definition uses, as `usage.unused_function` or `usage.unused_constant`. It
 counts every public one as used, because a package outside the project may
-use it. Only `toolchain/` and `compare/` use stage1's packages, so
-`tools/find_unused_functions_and_constants.py` treats those two projects as
-the whole program:
+use it, and it reports no unused type. Only `toolchain/` and `compare/` use
+stage1's packages, so `tools/find_unused_definitions.py` treats those two
+projects as the whole program and reports each definition of `toolchain/`
+that the program cannot reach:
 
 ```sh
-python3 -I stage1/tools/find_unused_functions_and_constants.py
+python3 -I stage1/tools/find_unused_definitions.py
 ```
 
 The script runs `truss check` on both projects and reads the references
-that the check recorded in their databases. A reference is an edge from a
-checked body, contract and invariants included, to a definition that the
-body names. stage0's unused check reads the same edges. The roots are the
-definitions that stage0's check never reports: types, traits, impls and
-their methods, and each project's `main`. A function or constant is unused
-when no chain of references from a root reaches it.
+that the check recorded in their databases: each resolved name, and each
+callee, function value, and constant in a checked body, including its
+contract and invariants. From the references it decides which definitions
+are live:
 
-The report lists the unused public functions and constants, then the
-unused private and internal ones. stage0 already reports a private or
-internal definition that nothing references, so the second list holds the
-ones that only unused public definitions reach.
+| Definition | Live when |
+|---|---|
+| Each project's `main`, a test, a theorem, or a law proof | Always, since the toolchain runs or proves it |
+| A method or constant written in a trait or an impl | Its trait or impl is live |
+| An impl | Its implementing type is live or is defined outside the two projects, since a trait method call records no reference to the impl it dispatches to |
+| Any other definition | A live definition references it |
+
+The report lists each definition that is not live, with its visibility and
+kind. An impl that a `derives` clause writes shares its type's position, so
+the report lists the type alone.
 
 The script checks with the main checkout's compiler, as "Checking stage1 in
 a worktree" in [AGENTS.md](../AGENTS.md) describes; seed a worktree's
