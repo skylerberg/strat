@@ -30,7 +30,7 @@ type t = {
 
 val resolve :
   State.frame ->
-  'operand Core.target ->
+  'operand Mir.target ->
   lends:Language.Mode.t option ->
   uses:Types.capability_set ->
   t

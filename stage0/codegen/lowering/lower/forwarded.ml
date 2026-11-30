@@ -69,8 +69,8 @@ let find_forwarding (body : Mir.Graph.body) : forwarding option =
       | Some _, _ -> None)
   | _ -> None
 
-let substitute_target substitution (target : Mir.operand Core.target) :
-    Mir.operand Core.target option =
+let substitute_target substitution (target : Mir.operand Mir.target) : Mir.operand Mir.target option
+    =
   let substitute_instantiation = Types.substitute_instantiation substitution in
   match target with
   | Function { path; instantiation } ->

@@ -1,14 +1,19 @@
+type node = Core.id
+type source_local = Core.local
+type 'operand target = 'operand Core.target
+type provided_capability = Core.provided
+type specification_function = Core.specification_function
 type local = int
 
 type local_kind =
-  | Source of { local : Core.local; mode : Language.Mode.t; is_var : bool; is_binding : bool }
+  | Source of { local : source_local; mode : Language.Mode.t; is_var : bool; is_binding : bool }
   | Temporary
   | Lent of Language.Mode.t
 
 type local_info = {
   kind : local_kind;
   type_ : Types.ty;
-  origin : Core.origin;
+  origin : Source.origin;
   has_several_bindings : bool;
 }
 
@@ -24,30 +29,30 @@ and root =
 and projection =
   | Field of string
   | Variant_field of { variant : string; field : string }
-  | Element of { node : Core.id; index : operand; sequence : Types.ty; origin : Core.origin }
+  | Element of { node : node; index : operand; sequence : Types.ty; origin : Source.origin }
   | Range of {
-      node : Core.id;
+      node : node;
       start : operand;
       stop : operand option;
       sequence : Types.ty;
-      origin : Core.origin;
+      origin : Source.origin;
     }
 
 and operand =
-  | Use of { place : place; type_ : Types.ty; origin : Core.origin }
-  | Borrow of { place : place; type_ : Types.ty; mode : Language.Mode.t; origin : Core.origin }
-  | Take of { place : place; type_ : Types.ty; origin : Core.origin }
+  | Use of { place : place; type_ : Types.ty; origin : Source.origin }
+  | Borrow of { place : place; type_ : Types.ty; mode : Language.Mode.t; origin : Source.origin }
+  | Take of { place : place; type_ : Types.ty; origin : Source.origin }
   | Immediate of { value : constant; type_ : Types.ty }
 
-type callee = { target : operand Core.target; uses : Types.capability_set }
+type callee = { target : operand target; uses : Types.capability_set }
 
 type function_argument =
-  | Function_reference of { path : Path.t; origin : Core.origin }
-  | Lambda_expression of { body : int; origin : Core.origin; type_ : Types.ty }
+  | Function_reference of { path : Path.t; origin : Source.origin }
+  | Lambda_expression of { body : int; origin : Source.origin; type_ : Types.ty }
 
 type argument = { mode : Language.Mode.t; value : operand; function_ : function_argument option }
-type call = { callee : callee; arguments : argument list; node : Core.id; origin : Core.origin }
-type capture = { local : Core.local; type_ : Types.ty; place : place }
+type call = { callee : callee; arguments : argument list; node : node; origin : Source.origin }
+type capture = { local : source_local; type_ : Types.ty; place : place }
 
 type yielded =
   | Part of operand
@@ -57,8 +62,8 @@ type provided = {
   mode : Language.Mode.t;
   value : operand;
   type_ : Types.ty;
-  provides : Core.provided list;
-  origin : Core.origin;
+  provides : provided_capability list;
+  origin : Source.origin;
 }
 
 type loan_duration =
@@ -66,13 +71,13 @@ type loan_duration =
   | Provide_body
   | Rest_of_statement
   | Operand_evaluation
-  | Alias_scope of Core.local
+  | Alias_scope of source_local
 
-type task = Branch of { fork : Core.id; index : int } | Iteration of { loop : Core.id }
+type task = Branch of { fork : node; index : int } | Iteration of { loop : node }
 
 type iteration =
   | Range of { start : operand; stop : operand; inclusive : bool }
-  | Pull of { cursor : place; next : callee; next_origin : Core.origin }
+  | Pull of { cursor : place; next : callee; next_origin : Source.origin }
 
 type rvalue =
   | Operand of operand
@@ -109,11 +114,11 @@ and specification =
   | Final_result
   | Identical of operand * operand
   | Applied of {
-      function_ : Core.specification_function;
+      function_ : specification_function;
       arguments : operand list;
       unconverted : Types.ty list;
     }
-  | Method_cost of { metric : Language.Metric.t; method_ : operand Core.target }
+  | Method_cost of { metric : Language.Metric.t; method_ : operand target }
   | Map of (operand * operand) list
   | Quantified of {
       quantifier : Language.Quantifier.t;
@@ -136,7 +141,7 @@ and formula = {
   locals : local_info array;
   value : block;
   type_ : Types.ty;
-  origin : Core.origin;
+  origin : Source.origin;
   lambdas : body array;
   holds_when : Types.condition;
 }
@@ -144,7 +149,7 @@ and formula = {
 and bound = Order_of of formula | At_most of formula | Exactly of formula
 
 and cost = {
-  origin : Core.origin;
+  origin : Source.origin;
   amortized : bool;
   resource : Core.resource;
   bound : bound;
@@ -155,10 +160,10 @@ and loop_clause = Invariant of formula | Decreases of formula list | Cost of cos
 and quantified = { quantifier : Language.Quantifier.t; decides : local }
 
 and loop = {
-  node : Core.id;
+  node : node;
   clauses : loop_clause list;
   schedule : Language.Loop_mode.t;
-  origin : Core.origin;
+  origin : Source.origin;
   quantified : quantified option;
 }
 
@@ -176,7 +181,7 @@ and compared = {
 }
 
 and early_exit = { resumed : block; returned : local option }
-and statement = { kind : statement_kind; origin : Core.origin }
+and statement = { kind : statement_kind; origin : Source.origin }
 
 and basic =
   | Assign of { target : place; value : rvalue }
@@ -216,7 +221,7 @@ and statement_kind =
       bindings : block;
       body : block;
     }
-  | Fork of { fork : Core.id; concurrent : bool; branches : block list }
+  | Fork of { fork : node; concurrent : bool; branches : block list }
   | Provide of { target : place; provided : provided list; can_use_tasks : bool; body : block }
   | Resume of { winner : local; exits : early_exit list }
   | Yield of { mode : Language.Mode.t; part : yielded }
@@ -246,8 +251,8 @@ and t = { body : body; lambdas : body array }
 type 'code default = { variant : string option; name : string; value : 'code }
 type requirement = { clause : formula; is_executable : bool }
 type conditional_use = { capability : Types.capability; unless : requirement list }
-type callback = { inputs : Core.local list; requires : formula list; ensures : formula list }
-type parameter = { local : Core.local; mode : Language.Mode.t; type_ : Types.ty }
+type callback = { inputs : source_local list; requires : formula list; ensures : formula list }
+type parameter = { local : source_local; mode : Language.Mode.t; type_ : Types.ty }
 
 type contract = {
   parameters : parameter list;
@@ -263,7 +268,7 @@ type type_clauses = { invariants : requirement list; potential : formula option 
 
 type law = {
   name : string;
-  parameters : (Core.local * Types.ty) list;
+  parameters : (source_local * Types.ty) list;
   requires : formula list;
   states : formula;
 }

@@ -1,12 +1,12 @@
 module Local_table = Hashtbl.Make (Structural_key.Make (struct
-  type t = Core.local
+  type t = Mir.source_local
 end))
 
 module Type_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Types.ty
 end))
 
-type owned_scrutinee = { scrutinee : Core.local; written : Core.origin; is_part : bool }
+type owned_scrutinee = { scrutinee : Mir.source_local; written : Source.origin; is_part : bool }
 
 type decided_type = {
   plain : bool Lazy.t;
@@ -20,21 +20,21 @@ type context = {
   package : Path.package;
   list_bounds : Interface.Impls.bounds;
   mode_keywords : (Source.node_id, Source.node_id) Hashtbl.t;
-  bare_names : (Core.id, string) Hashtbl.t Lazy.t;
-  places_without_keyword : (Core.id, Language.Mode.t) Hashtbl.t;
+  bare_names : (Mir.node, string) Hashtbl.t Lazy.t;
+  places_without_keyword : (Mir.node, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
-  origins : Core.origin Local_table.t;
+  origins : Source.origin Local_table.t;
   binding_modes : Language.Mode.t Local_table.t;
   literal_views : unit Local_table.t;
   owned_scrutinees : owned_scrutinee Local_table.t;
   types : Types.ty Local_table.t;
   decided_types : decided_type Type_table.t;
-  mutable parameters : Core.local list;
+  mutable parameters : Mir.source_local list;
   implements_capability : bool;
   is_constant : bool;
-  mutable mutable_locals : Core.local list;
+  mutable mutable_locals : Mir.source_local list;
   mutable diagnostics : Catalog.diagnostic list;
-  mutable must_be_disjoint : (Core.id list * Core.id list) list;
+  mutable must_be_disjoint : (Mir.node list * Mir.node list) list;
 }
 
 let decide context (type_ : Types.ty) =
@@ -118,10 +118,10 @@ let list_modified_parts context (callee : Mir.callee) position (argument_type : 
         in
         resolve_parts [] parts
 
-let find_mode_keyword context (place : Core.origin) =
+let find_mode_keyword context (place : Source.origin) =
   Hashtbl.find_opt context.mode_keywords (Source.locate_origin place)
 
-let find_place_without_keyword context (place : Core.origin) =
+let find_place_without_keyword context (place : Source.origin) =
   Hashtbl.find_opt context.places_without_keyword (Source.locate_origin place)
 
 let report context diagnostic =
@@ -186,7 +186,7 @@ let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.p
       | Source _ | Temporary | Lent _ -> ())
   | _ -> ()
 
-let is_written_as context (written : Core.origin) (root : Catalog.Ownership.root) =
+let is_written_as context (written : Source.origin) (root : Catalog.Ownership.root) =
   let written = Source.locate_origin written in
   match root with
   | Self -> Hashtbl.find_opt (Lazy.force context.bare_names) written = Some "self"
@@ -263,7 +263,7 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
            | Temporary | Lent _ -> None)
          mir.body.parameters)
 
-let cover_with_mode_keyword context (place : Core.origin) : Core.origin Catalog.range =
+let cover_with_mode_keyword context (place : Source.origin) : Source.origin Catalog.range =
   match find_mode_keyword context place with
   | Some written -> { covering = [ Written written; place ] }
   | None -> { covering = [ place ] }

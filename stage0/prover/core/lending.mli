@@ -2,7 +2,7 @@ val holds_where_lent : Mir.formula -> bool
 
 val lend_part :
   State.frame ->
-  Core.origin ->
+  Source.origin ->
   Language.Mode.t ->
   handed:Logic.term ->
   lends_places:bool ->

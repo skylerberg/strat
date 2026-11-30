@@ -9,7 +9,7 @@ val apply_map_literal :
   State.frame ->
   ty:Types.ty ->
   location:Obligation.location ->
-  (Core.origin option * Logic.term * Logic.term) list ->
+  (Source.origin option * Logic.term * Logic.term) list ->
   State.frame * Logic.term
 
 val make_literal_value : State.frame -> Types.ty -> Language.Literal.t -> Logic.term
@@ -38,7 +38,7 @@ val make_text_match :
 val apply_specification_function :
   State.frame ->
   location:Obligation.location ->
-  Core.specification_function ->
+  Mir.specification_function ->
   Logic.term list ->
   unconverted:Types.ty list ->
   types:Types.ty list ->

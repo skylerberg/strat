@@ -1,4 +1,4 @@
-type local = Core_local of Core.local | Mir_local of Mir.local
+type local = Core_local of Mir.source_local | Mir_local of Mir.local
 
 include Map.Make (struct
   type t = local

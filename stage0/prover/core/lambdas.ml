@@ -467,7 +467,7 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
 
 let translate_lambda (frame : State.frame) ~(site : Invocation.site) (written : State.lambda_code)
     ~stated =
-  let find_captured (local : Core.local) =
+  let find_captured (local : Mir.source_local) =
     match local with Self -> frame.self | local -> Locals.find_opt (Core_local local) frame.locals
   in
   if

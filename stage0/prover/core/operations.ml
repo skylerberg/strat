@@ -439,7 +439,8 @@ let translate_float_or_bit_operation (frame : State.frame) ~(site : Invocation.s
   | _ -> translate_conversion frame ~site operation types operands ~fallback
 
 let translate_primitive_operation (frame : State.frame) ~(site : Invocation.site)
-    (operation : Intrinsic.scalar) types operands ~(arguments : Core.origin option list) ~fallback =
+    (operation : Intrinsic.scalar) types operands ~(arguments : Source.origin option list) ~fallback
+    =
   let source = frame.source in
   let location = Facts.locate frame site.origin in
   (match List.find_opt (function Types.Parameter _ | Projection _ -> true | _ -> false) types with

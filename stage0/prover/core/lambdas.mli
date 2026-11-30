@@ -18,4 +18,4 @@ val translate_lambda :
   State.frame * Logic.term
 
 val make_passed_values :
-  State.frame -> at:Core.origin -> Callee.t -> State.call_argument list -> State.passed list
+  State.frame -> at:Source.origin -> Callee.t -> State.call_argument list -> State.passed list

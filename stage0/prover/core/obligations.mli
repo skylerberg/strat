@@ -3,7 +3,7 @@ val find_ruled_out : State.frame -> State.ruled_out option
 val set_available : State.frame -> Types.capability_set -> State.frame
 
 val oblige :
-  ?cited:Names.key * Core.origin ->
+  ?cited:Names.key * Source.origin ->
   ?is_proven_by_evaluation:bool ->
   ?holds_when:Types.condition ->
   State.frame ->
@@ -25,7 +25,7 @@ val make_deferred :
 val emit_deferred : Query.t -> deferred -> unit
 
 val oblige_isolated :
-  ?cited:Names.key * Core.origin ->
+  ?cited:Names.key * Source.origin ->
   ?transform:(Logic.query -> Logic.query) ->
   State.frame ->
   Obligation.location ->

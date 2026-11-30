@@ -14,13 +14,13 @@ type run =
   | Unfinished of Catalog.Codegen.stop
   | Failed of Catalog.Codegen.stop
 
-type location = Catalog.Prover.location = Node of Core.origin | Whole_definition
+type location = Catalog.Prover.location = Node of Source.origin | Whole_definition
 
 type t = {
   obligation : Catalog.Prover.obligation;
   instance : Catalog.Prover.instance;
   location : location;
-  cited : (Names.key * Core.origin) option;
+  cited : (Names.key * Source.origin) option;
   query : Logic.query;
   has_untriggered_written_fact : bool;
   withheld : Path.t list;

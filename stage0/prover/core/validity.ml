@@ -1,9 +1,9 @@
 type place_value = One of Logic.term | Run of Logic.term * Logic.term
-type noted_place = { origin : Core.origin; condition : Logic.term; value : place_value }
+type noted_place = { origin : Source.origin; condition : Logic.term; value : place_value }
 
 type state = {
   valid_values : (Types.ty * Logic.term) list Tables.Term_table.t;
-  mutable noted_places : (Core.id * noted_place) list;
+  mutable noted_places : (Mir.node * noted_place) list;
   has_predicate : bool Tables.Type_table.t;
 }
 

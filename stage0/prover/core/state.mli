@@ -52,7 +52,7 @@ type environment = {
   home : Names.key;
   condition : Types.condition;
   bounds : Interface.Impls.bounds;
-  disjoint : (Core.id list * Core.id list) list;
+  disjoint : (Mir.node list * Mir.node list) list;
   inherits_precondition : bool;
   ranking : bool;
   terminates : bool;
@@ -120,8 +120,8 @@ and definition_entry = {
 }
 
 and ranked_value = { position : int; type_ : Types.ty; value : Logic.term }
-and function_exit = { frame : frame; returned : Logic.term option; return_origin : Core.origin }
-and lent_part = { lent_frame : frame; lent_origin : Core.origin }
+and function_exit = { frame : frame; returned : Logic.term option; return_origin : Source.origin }
+and lent_part = { lent_frame : frame; lent_origin : Source.origin }
 and body_exits = { returns : function_exit list; lends : lent_part list }
 
 type changed_part = {
@@ -139,7 +139,7 @@ type passed_place = {
 type passed = {
   position : int;
   mode : Language.Mode.t;
-  origin : Core.origin option;
+  origin : Source.origin option;
   passed_place : passed_place option;
   type_ : Types.ty;
   declared_type : Types.ty;

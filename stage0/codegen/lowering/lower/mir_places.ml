@@ -15,7 +15,7 @@ let extract_parameter (body : Mir.Graph.body) local =
 
 let read_spans state = (Lowering.require_written state).spans
 
-let locate_site state (origin : Core.origin) =
+let locate_site state (origin : Source.origin) =
   Lowering.make_site state
     (Source.Definition_span.locate (read_spans state) (Source.locate_origin origin))
 
