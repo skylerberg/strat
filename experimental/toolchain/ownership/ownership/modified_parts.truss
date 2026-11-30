@@ -1,0 +1,417 @@
+use mir.call_edges
+use mir.mir
+use ownership.catalog
+use support.language
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type ParameterChange(origin: core.Origin, part: types.Modified)
+
+fn has_todo_statement(tree: mir.Tree) -> Bool {
+  var result = false
+  mir.iter_code(
+    mut result,
+    code: tree,
+    visit: fn(flag: mut Bool, statement) {
+      match statement.kind {
+        Jump(Todo) => flag = true
+        _ => {}
+      }
+    },
+  )
+  result
+}
+
+fn is_trait_method(context: CheckContext, key: path.Key) -> Bool {
+  match context.names_table.find_container(key) {
+    Some(container) => interface.find_trait_interface(context.interface_table, container.path) is Some(_)
+    None => false
+  }
+}
+
+fn find_parameter_index(parameters: List[UInt64], local: UInt64) -> Option[UInt64] {
+  for index in 0..parameters.length() {
+    if parameters[index] == local {
+      return Some(index)
+    }
+  }
+  None
+}
+
+fn contains_modified(parts: List[types.Modified], target: types.Modified) -> Bool {
+  for part in parts {
+    if part == target {
+      return true
+    }
+  }
+  false
+}
+
+fn find_storage_field(
+  context: CheckContext,
+  package: path.Package,
+  parameter_type: types.Type,
+  container: types.Modified,
+) -> Option[String]
+  uses Panic
+{
+  match
+    interface.find_field_path_type(
+      context.interface_table,
+      package: package,
+      parameter_type: parameter_type,
+      field_path: container.field_path,
+    )
+  {
+    Ok(Named(item_path, arguments)) => match interface.find_type_interface(context.interface_table, item_path) {
+      Some(type_interface) => match types.instantiate_fields(type_interface, arguments) {
+        Some(fields) if fields.length() == 1 && types.is_builtin(language.BuiltinType.Storage, fields[0].field_type) =>
+          Some(fields[0].field_name.copy())
+        _ => None
+      }
+      None => None
+    }
+    Ok(_) | Err(_) => None
+  }
+}
+
+fn is_named_by(
+  context: CheckContext,
+  package: path.Package,
+  parameter_type: types.Type,
+  container: types.Modified,
+  part: types.Modified,
+) -> Bool
+  uses Panic
+{
+  if types.is_part_within(container: container, part: part) {
+    return true
+  }
+  if container.is_elements && part.is_elements {
+    match find_storage_field(context, package: package, parameter_type: parameter_type, container: container) {
+      Some(storage) => {
+        var expected = container.field_path.copy()
+        mut expected.push(own storage)
+        part.field_path == expected
+      }
+      None => false
+    }
+  } else {
+    false
+  }
+}
+
+fn check_modified_body(
+  context: mut CheckContext,
+  package: path.Package,
+  callee: Option[path.ItemPath],
+  modified_parts: List[types.Modified],
+  parameter_types: List[types.Type],
+  parameter_names: List[String],
+  modifies_entries: List[interface.ModifiesEntry],
+  body: mir.Body,
+)
+  uses Panic, RunForever
+{
+  var candidate_positions: List[UInt64] = []
+  for part in modified_parts {
+    if !contains_uint64(candidate_positions, target: part.position) {
+      mut candidate_positions.push(part.position)
+    }
+  }
+  var framed: List[UInt64] = []
+  for position in candidate_positions {
+    var all_valid = true
+    for part in modified_parts {
+      if part.position == position {
+        if position >= parameter_types.length() {
+          all_valid = false
+        } else {
+          match
+            interface.find_field_path_type(
+              context.interface_table,
+              package: package,
+              parameter_type: parameter_types[position],
+              field_path: part.field_path,
+            )
+          {
+            Ok(_) | Err(HiddenFields(..)) => {}
+            Err(BrokenType | NoFields(..) | VariantFields(..) | UnknownField(..)) =>
+              all_valid = false
+          }
+        }
+      }
+    }
+    if all_valid {
+      mut framed.push(position)
+    }
+  }
+  if framed.is_empty() {
+    return
+  }
+  let interface_table = context.interface_table.copy()
+  let names_table = context.names_table.copy()
+  let changed_places = mir.list_changed_places(
+    blocks: [body.code.copy()],
+    list_modified: fn(target_callee, position) {
+      call_edges.list_callee_modified_parts(
+        interface_table,
+        names_table,
+        instance: types.no_substitution(),
+        callee: target_callee,
+        position: position,
+      )
+    },
+  )
+  var changes: List[ParameterChange] = []
+  for changed in changed_places {
+    match changed.place.root {
+      Local(local) => match find_parameter_index(body.parameters, local: local) {
+        Some(position) => {
+          let part_info = mir.classify_changed_part(changed)
+          mut changes.push(
+            ParameterChange(
+              origin: changed.origin,
+              part: types.Modified(
+                position: position,
+                field_path: own part_info.fields,
+                is_elements: part_info.is_elements,
+              ),
+            ),
+          )
+        }
+        None => {}
+      }
+      Constant(..) | Literal(..) => {}
+    }
+  }
+  var reported: List[types.Modified] = []
+  for change in changes {
+    if contains_uint64(framed, target: change.part.position) && !contains_modified(reported, target: change.part) {
+      var is_allowed = false
+      for allowed in modified_parts {
+        if allowed.position == change.part.position
+          && allowed.position < parameter_types.length()
+          && is_named_by(
+            context,
+            package: package,
+            parameter_type: parameter_types[allowed.position],
+            container: allowed,
+            part: change.part,
+          )
+        {
+          is_allowed = true
+        }
+      }
+      if !is_allowed {
+        mut reported.push(change.part.copy())
+        let parameter_name = if change.part.position < parameter_names.length() {
+          parameter_names[change.part.position].copy()
+        } else {
+          "input${change.part.position}"
+        }
+        report(
+          mut context,
+          diagnostic_item: catalog.OwnershipDiagnostic.UndeclaredChange(
+            origin: locate_origin(change.origin),
+            callee: callee.copy(),
+            parameter: own parameter_name,
+            part: change.part.copy(),
+          ),
+        )
+      }
+    }
+  }
+  match callee {
+    Some(callee_path) => {
+      for entry in modifies_entries {
+        if contains_uint64(framed, target: entry.part.position) {
+          var is_changed = false
+          var is_parameter_changed = false
+          for change in changes {
+            if change.part.position == entry.part.position {
+              is_parameter_changed = true
+              if types.is_field_path_prefix(prefix: entry.part.field_path, fields: change.part.field_path)
+                || types.is_field_path_prefix(prefix: change.part.field_path, fields: entry.part.field_path)
+              {
+                is_changed = true
+              }
+            }
+          }
+          if !is_changed {
+            let parameter_name = if entry.part.position < parameter_names.length() {
+              parameter_names[entry.part.position].copy()
+            } else {
+              "input${entry.part.position}"
+            }
+            mut context.diagnostics.push(
+              catalog.OwnershipDiagnostic.UnmodifiedPart(
+                entry: entry.origin,
+                callee: callee_path.copy(),
+                parameter: own parameter_name,
+                part: entry.part.copy(),
+                is_parameter_changed: is_parameter_changed,
+              ),
+            )
+          }
+        }
+      }
+    }
+    None => {}
+  }
+}
+
+fn name_lambda_parameter(body: mir.Body, position: UInt64) -> String {
+  if position < body.parameters.length() {
+    let local = body.parameters[position]
+    if local < body.locals.length() {
+      match body.locals[local].kind {
+        Source(local: core_local, ..) => match mir.find_local_name(core_local) {
+          Some(name) => return name
+          None => {}
+        }
+        Temporary | Lent(_) => {}
+      }
+    }
+  }
+  "input${position}"
+}
+
+fn check_modified_parts(
+  context: mut CheckContext,
+  key: path.Key,
+  modifies_entries: List[interface.ModifiesEntry],
+  tree: mir.Tree,
+)
+  uses Panic, RunForever
+{
+  let package = path.locate_package(key.path)
+  match read_callee_signature(mut context, item_path: key.path) {
+    Some(signature) => {
+      let parameter_count = signature.parameters.length()
+        + match signature.receiver {
+          Some(_) => 1
+          None => 0
+        }
+      var parameter_types: List[types.Type] = []
+      var parameter_names: List[String] = []
+      for position in 0..parameter_count {
+        let info = types.read_parameter_at(signature, position: position)
+        mut parameter_types.push(info.parameter_type.copy())
+        mut parameter_names.push(info.name.copy())
+      }
+      let effective_entries = if is_trait_method(context, key: key) || has_todo_statement(tree) {
+        []
+      } else {
+        modifies_entries.copy()
+      }
+      check_modified_body(
+        mut context,
+        package: package,
+        callee: Some(key.path.copy()),
+        modified_parts: signature.modified_parts,
+        parameter_types: parameter_types,
+        parameter_names: parameter_names,
+        modifies_entries: effective_entries,
+        body: tree.body,
+      )
+    }
+    None => {}
+  }
+  for lambda in tree.lambdas {
+    if !lambda.modified_parts.is_empty() {
+      var parameter_types: List[types.Type] = []
+      var parameter_names: List[String] = []
+      for position in 0..lambda.parameters.length() {
+        let local = lambda.parameters[position]
+        if local < lambda.locals.length() {
+          mut parameter_types.push(lambda.locals[local].local_type.copy())
+        } else {
+          mut parameter_types.push(types.Type.Hole)
+        }
+        mut parameter_names.push(name_lambda_parameter(lambda, position: position))
+      }
+      check_modified_body(
+        mut context,
+        package: package,
+        callee: None,
+        modified_parts: lambda.modified_parts,
+        parameter_types: parameter_types,
+        parameter_names: parameter_names,
+        modifies_entries: [],
+        body: lambda,
+      )
+    }
+  }
+}
+
+fn keeps_range_length(
+  context: CheckContext,
+  callee: mir.Callee,
+  position: UInt64,
+) -> Bool
+  uses Panic, RunForever
+{
+  match
+    call_edges.list_callee_modified_parts(
+      context.interface_table,
+      context.names_table,
+      instance: types.no_substitution(),
+      callee: callee,
+      position: position,
+    )
+  {
+    Some(parts) => {
+      for part in parts {
+        if !part.field_path.is_empty() || !part.is_elements {
+          return false
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+fn check_call_ranges(context: mut CheckContext, call: mir.Call)
+  uses Panic, RunForever
+{
+  for position in 0..call.arguments.length() {
+    let argument = call.arguments[position]
+    if argument.mode == language.Mode.Mut {
+      match argument.value {
+        Borrow(place, origin, ..) | Use(place, origin, ..) if !place.projections.is_empty() => {
+          match place.projections[place.projections.length() - 1] {
+            Range(..) if !keeps_range_length(context, callee: call.callee, position: position) =>
+              report(
+                mut context,
+                diagnostic_item: catalog.OwnershipDiagnostic.ResizedRange(
+                  origin: locate_origin(origin),
+                  call: locate_origin(call.origin),
+                ),
+              )
+            _ => {}
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+fn check_ranges(context: mut CheckContext, tree: mir.Tree)
+  uses Panic, RunForever
+{
+  mir.iter_code(
+    mut context,
+    code: tree,
+    visit: fn(current: mut CheckContext, statement) {
+      match statement.kind {
+        Basic(Call(call, ..) | Lend(call, ..)) => check_call_ranges(mut current, call: call)
+        _ => {}
+      }
+    },
+  )
+}

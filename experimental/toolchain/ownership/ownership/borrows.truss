@@ -1,0 +1,1009 @@
+use mir.mir
+use mir.moves
+use ownership.catalog
+use support.language
+use type_checker.core
+use type_checker.types
+
+type CoveringLoan(loan: ActiveLoan, is_through_view: Bool)
+
+type MutationLoan(place: TrackedPlace, loan: ActiveLoan, is_through_view: Bool)
+
+type MutationEffect(place: TrackedPlace, origin: core.Origin)
+
+type BranchEffects(mutations: List[MutationEffect], reads: List[TrackedPlace])
+
+fn is_borrow_of_root(root: PlaceRoot, view_value: View) -> Bool {
+  match view_value {
+    BorrowOf(place) => place.root == root
+    CopyOfViewIn(_) => false
+  }
+}
+
+fn lifetime_ends_at_return(context: CheckContext, view_value: View) -> Bool {
+  let place = extract_viewed_place(view_value)
+  match place.root {
+    Constant(_) => false
+    Temporary(_) | Environment => true
+    Local(local) => {
+      if local == core.Local.SelfLocal || contains_core_local(context.parameters, target: local) {
+        classify_binding_mode(context, root: place.root) == language.Mode.Own
+          && is_borrow_of_root(place.root, view_value: view_value)
+      } else {
+        true
+      }
+    }
+  }
+}
+
+fn outlives_function(context: CheckContext, place: TrackedPlace) -> Bool {
+  classify_binding_mode(context, root: place.root) == language.Mode.Mut
+    && match place.root {
+      Local(local) => contains_core_local(context.parameters, target: local)
+      Temporary(_) | Constant(_) | Environment => false
+    }
+}
+
+fn build_catalog_loan(
+  context: CheckContext,
+  origin: core.Origin,
+  loan: ActiveLoan,
+  is_through_view: Bool,
+  place: TrackedPlace,
+  verb: catalog.Verb,
+) -> catalog.Loan
+  uses Panic
+{
+  let lender = match loan.duration {
+    LoopBody => catalog.Lender.Loop
+    ProvideBody => catalog.Lender.ProvideBlock
+    RestOfStatement => catalog.Lender.RestOfStatement
+    OperandEvaluation => catalog.Lender.EarlierOperand
+    AliasScope(local) => catalog.Lender.Alias(
+      root: find_root(context, root: PlaceRoot.Local(local: local.copy())),
+    )
+  }
+  let through = if is_through_view {
+    Some(find_place(context, place: loan.borrowed))
+  } else {
+    None
+  }
+  catalog.Loan(
+    origin: locate_origin(origin),
+    place: find_place(context, place: place),
+    is_mut: loan.mode == language.Mode.Mut,
+    lender: own lender,
+    through: own through,
+    verb: verb,
+  )
+}
+
+fn report_dangling_view(
+  context: mut CheckContext,
+  origin: core.Origin,
+  views: List[View],
+  act: catalog.DanglingAct,
+) -> Bool
+  uses Panic
+{
+  for view_value in views {
+    if lifetime_ends_at_return(context, view_value: view_value) {
+      let place = extract_viewed_place(view_value)
+      let viewed = match place.root {
+        Environment => catalog.DanglingView.CapturedVariables
+        Temporary(_) => catalog.DanglingView.TemporaryView
+        Local(_) | Constant(_) => catalog.DanglingView.ViewOf(
+          root: find_root(context, root: place.root),
+        )
+      }
+      report(
+        mut context,
+        diagnostic_item: catalog.OwnershipDiagnostic.DanglingView(
+          origin: locate_origin(origin),
+          act: act.copy(),
+          viewed: own viewed,
+          is_constant: context.is_constant,
+        ),
+      )
+      return true
+    }
+  }
+  false
+}
+
+fn compare_uint64_lists(left: List[UInt64], right: List[UInt64]) -> Ordering {
+  let limit = if left.length() < right.length() { left.length() } else { right.length() }
+  for index in 0..limit {
+    if left[index] < right[index] {
+      return Ordering.Less
+    }
+    if left[index] > right[index] {
+      return Ordering.Greater
+    }
+  }
+  if left.length() < right.length() {
+    Ordering.Less
+  } else if left.length() > right.length() {
+    Ordering.Greater
+  } else {
+    Ordering.Equal
+  }
+}
+
+fn check_disjoint_overlap(
+  context: mut CheckContext,
+  first: TrackedPlace,
+  second: TrackedPlace,
+) -> Bool
+  uses RunForever
+{
+  match classify_overlap(first, right: second) {
+    Overlapping => true
+    MaybeDisjoint(left, right) => {
+      let requirement = match compare_uint64_lists(left, right: right) {
+        Greater => DisjointRequirement(left: own right, right: own left)
+        Less | Equal => DisjointRequirement(left: own left, right: own right)
+      }
+      mut context.must_be_disjoint.push(own requirement)
+      false
+    }
+    Disjoint => false
+  }
+}
+
+fn flatten_loans(entries: List[LoanEntry]) -> List[ActiveLoan] {
+  var result: List[ActiveLoan] = []
+  for entry in entries {
+    var cursor = entry.loans.length()
+    while cursor > 0
+      invariant cursor <= entry.loans.length()
+      decreases cursor
+    {
+      cursor = cursor - 1
+      mut result.push(entry.loans[cursor].copy())
+    }
+  }
+  result
+}
+
+fn list_viewed_places(
+  context: CheckContext,
+  held_views: List[HeldViewsEntry],
+  views: List[View],
+) -> List[TrackedPlace] {
+  var places: List[TrackedPlace] = []
+  for view_value in resolve_views(context, held_views: held_views, views: views) {
+    mut places.push(extract_viewed_place(view_value))
+  }
+  places
+}
+
+fn list_covering_loans(
+  context: CheckContext,
+  held_views: List[HeldViewsEntry],
+  loans: List[ActiveLoan],
+  place: TrackedPlace,
+) -> List[CoveringLoan]
+  uses RunForever
+{
+  var covering: List[CoveringLoan] = []
+  for loan in loans {
+    if classify_overlap(loan.borrowed, right: place) != Overlap.Disjoint {
+      mut covering.push(CoveringLoan(loan: loan.copy(), is_through_view: false))
+    } else {
+      let viewed_places = list_viewed_places(
+        context,
+        held_views: held_views,
+        views: [View.BorrowOf(place: loan.borrowed.copy())],
+      )
+      for viewed in viewed_places {
+        if classify_overlap(viewed, right: place) != Overlap.Disjoint {
+          mut covering.push(CoveringLoan(loan: loan.copy(), is_through_view: true))
+          break
+        }
+      }
+    }
+  }
+  covering
+}
+
+fn is_source_live_after(
+  liveness: moves.Liveness,
+  mir_local: Map[core.Local, UInt64],
+  position: Position,
+  local: core.Local,
+) -> Bool {
+  match mir_local.get(local) {
+    Some(local_index) => liveness.is_live_after(block: position.block, step: position.index, local: local_index)
+    None => false
+  }
+}
+
+fn check_use_against_loans(
+  context: mut CheckContext,
+  held_views: List[HeldViewsEntry],
+  loans: List[ActiveLoan],
+  origin: core.Origin,
+  place: TrackedPlace,
+) -> Bool
+  uses Panic, RunForever
+{
+  for entry in list_covering_loans(context, held_views: held_views, loans: loans, place: place) {
+    if entry.loan.mode == language.Mode.Mut {
+      report(
+        mut context,
+        diagnostic_item: catalog.OwnershipDiagnostic.ConflictingLoan(
+          loan: build_catalog_loan(
+            context,
+            origin: origin,
+            loan: entry.loan,
+            is_through_view: entry.is_through_view,
+            place: place,
+            verb: catalog.Verb.BeUsed,
+          ),
+        ),
+      )
+      return true
+    }
+  }
+  false
+}
+
+fn check_mutations_against_state(
+  context: mut CheckContext,
+  liveness: moves.Liveness,
+  mir_local: Map[core.Local, UInt64],
+  position: Position,
+  held_views: List[HeldViewsEntry],
+  loans: List[ActiveLoan],
+  origin: core.Origin,
+  places: List[TrackedPlace],
+  verb: catalog.Verb,
+)
+  uses Panic, RunForever
+{
+  var covering: List[MutationLoan] = []
+  for place in places {
+    for entry in list_covering_loans(context, held_views: held_views, loans: loans, place: place) {
+      mut covering.push(
+        MutationLoan(
+          place: place.copy(),
+          loan: entry.loan.copy(),
+          is_through_view: entry.is_through_view,
+        ),
+      )
+    }
+  }
+  for entry in covering {
+    if entry.loan.mode == language.Mode.Mut {
+      report(
+        mut context,
+        diagnostic_item: catalog.OwnershipDiagnostic.ConflictingLoan(
+          loan: build_catalog_loan(
+            context,
+            origin: origin,
+            loan: entry.loan,
+            is_through_view: entry.is_through_view,
+            place: entry.place,
+            verb: verb,
+          ),
+        ),
+      )
+      return
+    }
+  }
+  if !covering.is_empty() {
+    let first = covering[0]
+    report(
+      mut context,
+      diagnostic_item: catalog.OwnershipDiagnostic.MutatedWhileLent(
+        loan: build_catalog_loan(
+          context,
+          origin: origin,
+          loan: first.loan,
+          is_through_view: first.is_through_view,
+          place: first.place,
+          verb: verb,
+        ),
+      ),
+    )
+    return
+  }
+  for held in held_views {
+    let in_use = match held.holder {
+      Local(local) if !outlives_function(context, place: TrackedPlace(root: held.holder.copy(), steps: [])) =>
+        is_source_live_after(liveness, mir_local: mir_local, position: position, local: local)
+      Temporary(_) => false
+      Local(_) | Constant(_) | Environment => true
+    }
+    if in_use {
+      for place in places {
+        var overlaps_view = false
+        for view_value in held.views {
+          if classify_overlap(extract_viewed_place(view_value), right: place) != Overlap.Disjoint {
+            overlaps_view = true
+            break
+          }
+        }
+        if overlaps_view {
+          report(
+            mut context,
+            diagnostic_item: catalog.OwnershipDiagnostic.MutatedWhileViewed(
+              origin: locate_origin(origin),
+              place: find_place(context, place: place),
+              verb: verb,
+              holder: find_root(context, root: held.holder),
+            ),
+          )
+          break
+        }
+      }
+    }
+  }
+}
+
+fn check_single_step(
+  context: mut CheckContext,
+  liveness: moves.Liveness,
+  mir_local: Map[core.Local, UInt64],
+  reported_owners: mut Set[core.Origin],
+  position: Position,
+  state: DataflowState,
+  step: ActionStep,
+)
+  uses Panic, RunForever
+{
+  let origin = step.origin
+  let located = locate_origin(origin)
+  let loans = flatten_loans(state.loans)
+  match step.action {
+    Read(place) => {
+      let _ = check_use_against_loans(
+        mut context,
+        held_views: state.views,
+        loans: loans,
+        origin: origin,
+        place: place,
+      )
+    }
+    Mutate(place, modified) => {
+      if !check_use_against_loans(
+        mut context,
+        held_views: state.views,
+        loans: loans,
+        origin: origin,
+        place: place,
+      ) {
+        check_mutations_against_state(
+          mut context,
+          liveness: liveness,
+          mir_local: mir_local,
+          position: position,
+          held_views: state.views,
+          loans: loans,
+          origin: origin,
+          places: modified,
+          verb: catalog.Verb.BePassedMut,
+        )
+      }
+    }
+    Assign(place) => check_mutations_against_state(
+      mut context,
+      liveness: liveness,
+      mir_local: mir_local,
+      position: position,
+      held_views: state.views,
+      loans: loans,
+      origin: origin,
+      places: [place.copy()],
+      verb: catalog.Verb.BeAssigned,
+    )
+    Move(place, move_type, is_returned, is_captured) => {
+      let _ = check_use_against_loans(
+        mut context,
+        held_views: state.views,
+        loans: loans,
+        origin: origin,
+        place: place,
+      )
+      match
+        decide_move(
+          mut context,
+          place: place,
+          origin: origin,
+          move_type: move_type,
+          is_returned: is_returned,
+          is_captured: is_captured,
+        )
+      {
+        Moves => check_mutations_against_state(
+          mut context,
+          liveness: liveness,
+          mir_local: mir_local,
+          position: position,
+          held_views: state.views,
+          loans: loans,
+          origin: origin,
+          places: [place.copy()],
+          verb: catalog.Verb.BeMoved,
+        )
+        Reads => {}
+        Refused(diagnostic_item) => report(mut context, diagnostic_item: own diagnostic_item)
+      }
+    }
+    MoveOutOfLent => report(
+      mut context,
+      diagnostic_item: catalog.OwnershipDiagnostic.MovedOutOfLent(origin: located),
+    )
+    Arguments(borrowed_arguments, view_arguments, is_yielded) => {
+      for first_index in 0..borrowed_arguments.length() {
+        let first = borrowed_arguments[first_index]
+        for second_index in (first_index + 1)..borrowed_arguments.length() {
+          let second = borrowed_arguments[second_index]
+          var reported_pair = false
+          for exclusive in first.modified {
+            if !reported_pair && check_disjoint_overlap(mut context, first: exclusive, second: second.place) {
+              reported_pair = true
+              report(
+                mut context,
+                diagnostic_item: catalog.OwnershipDiagnostic.ArgumentsOverlap(
+                  range: cover_with_mode_keyword(context, origin: second.origin),
+                  exclusive: find_place(context, place: exclusive),
+                  also: find_place(context, place: second.place),
+                  call: located,
+                  is_yielded: is_yielded,
+                ),
+              )
+            }
+          }
+          for exclusive in second.modified {
+            if !reported_pair && check_disjoint_overlap(mut context, first: exclusive, second: first.place) {
+              reported_pair = true
+              report(
+                mut context,
+                diagnostic_item: catalog.OwnershipDiagnostic.ArgumentsOverlap(
+                  range: cover_with_mode_keyword(context, origin: second.origin),
+                  exclusive: find_place(context, place: exclusive),
+                  also: find_place(context, place: first.place),
+                  call: located,
+                  is_yielded: is_yielded,
+                ),
+              )
+            }
+          }
+        }
+      }
+      for argument in view_arguments {
+        let viewed = list_viewed_places(context, held_views: state.views, views: argument.views)
+        for passed in borrowed_arguments {
+          if passed.position != argument.position && !passed.modified.is_empty() {
+            var reported_argument = false
+            for modified in passed.modified {
+              for viewed_place in viewed {
+                if !reported_argument
+                  && check_disjoint_overlap(mut context, first: viewed_place, second: modified)
+                {
+                  reported_argument = true
+                  report(
+                    mut context,
+                    diagnostic_item: catalog.OwnershipDiagnostic.ViewArgumentOverlap(
+                      range: cover_with_mode_keyword(context, origin: argument.origin),
+                      passed: find_place(context, place: modified),
+                      call: located,
+                    ),
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    Drop(dropped_list) => {
+      for dropped in dropped_list {
+        var viewing_holder: Option[PlaceRoot] = None
+        for held in state.views {
+          let is_holder_live = match held.holder {
+            Local(local) =>
+              is_source_live_after(liveness, mir_local: mir_local, position: position, local: local)
+                && !outlives_function(context, place: TrackedPlace(root: held.holder.copy(), steps: []))
+            Temporary(local) =>
+              liveness.is_live_after(block: position.block, step: position.index, local: local)
+            Constant(_) | Environment => false
+          }
+          if is_holder_live {
+            var borrows_owner = false
+            for view_value in held.views {
+              if is_borrow_of_root(dropped.owner, view_value: view_value) {
+                borrows_owner = true
+                break
+              }
+            }
+            if borrows_owner {
+              viewing_holder = Some(held.holder.copy())
+              break
+            }
+          }
+        }
+        match viewing_holder {
+          Some(holder) if !reported_owners.contains(dropped.origin) => {
+            mut reported_owners.insert(dropped.origin)
+            let holder_name = match holder {
+              Local(local) => match context.names.get(local) {
+                Some(name) => Some(name.copy())
+                None => None
+              }
+              _ => None
+            }
+            match dropped.owner {
+              Temporary(_) => report(
+                mut context,
+                diagnostic_item: catalog.OwnershipDiagnostic.TemporaryDroppedWhileViewed(
+                  origin: locate_origin(dropped.origin),
+                  holder: own holder_name,
+                ),
+              )
+              Local(_) | Constant(_) | Environment => report(
+                mut context,
+                diagnostic_item: catalog.OwnershipDiagnostic.DroppedWhileViewed(
+                  origin: locate_origin(dropped.origin),
+                  owner: find_root(context, root: dropped.owner),
+                  holder: own holder_name,
+                ),
+              )
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    BindLentPart => report(
+      mut context,
+      diagnostic_item: catalog.OwnershipDiagnostic.LentPartBound(origin: located),
+    )
+    PassOwnedFunction(views) => {
+      for viewed in list_viewed_places(context, held_views: state.views, views: views) {
+        match viewed.root {
+          Environment => {
+            report(
+              mut context,
+              diagnostic_item: catalog.OwnershipDiagnostic.CapturingLambdaStored(origin: located),
+            )
+            return
+          }
+          Local(_) if classify_binding_mode(context, root: viewed.root) != language.Mode.Own => {
+            report(
+              mut context,
+              diagnostic_item: catalog.OwnershipDiagnostic.UnownedFunctionStored(
+                origin: located,
+                viewed: find_place(context, place: viewed),
+              ),
+            )
+            return
+          }
+          Local(_) | Temporary(_) | Constant(_) => {}
+        }
+      }
+    }
+    ReturnView(views) => {
+      let resolved = resolve_views(context, held_views: state.views, views: views)
+      let act = if context.is_constant {
+        catalog.DanglingAct.Is
+      } else {
+        catalog.DanglingAct.Returns
+      }
+      if !report_dangling_view(mut context, origin: origin, views: resolved, act: act)
+        && context.implements_capability
+      {
+        for view_value in resolved {
+          if is_borrow_of_root(PlaceRoot.Local(local: core.Local.SelfLocal), view_value: view_value) {
+            report(
+              mut context,
+              diagnostic_item: catalog.OwnershipDiagnostic.ReturnedViewOfImplementation(
+                origin: located,
+              ),
+            )
+            break
+          }
+        }
+      }
+    }
+    Store(place, views, ..) => {
+      if outlives_function(context, place: place) {
+        let resolved = resolve_views(context, held_views: state.views, views: views)
+        let is_dangling = report_dangling_view(
+          mut context,
+          origin: origin,
+          views: resolved,
+          act: catalog.DanglingAct.StoresIn(root: find_root(context, root: place.root)),
+        )
+        if !is_dangling {
+          var stored_argument_view: Option[View] = None
+          var is_self_referential = false
+          var borrowed_parameter_view: Option[View] = None
+          for view_value in resolved {
+            let viewed_root = extract_viewed_place(view_value).root
+            if stored_argument_view is None
+              && context.implements_capability
+              && place.root == PlaceRoot.Local(local: core.Local.SelfLocal)
+            {
+              match viewed_root {
+                Local(local) if local != core.Local.SelfLocal && contains_core_local(context.parameters, target: local) => {
+                  stored_argument_view = Some(view_value.copy())
+                }
+                _ => {}
+              }
+            }
+            if is_borrow_of_root(place.root, view_value: view_value) {
+              is_self_referential = true
+            }
+            if borrowed_parameter_view is None {
+              match viewed_root {
+                Local(local) if local == core.Local.SelfLocal || contains_core_local(context.parameters, target: local) => {
+                  let copied_type_option: Option[types.Type] = match context.types.get(local) {
+                    Some(type_value) => Some(type_value.copy())
+                    None => None
+                  }
+                  match copied_type_option {
+                    Some(copied_type) => {
+                      if !is_view(mut context, type_value: copied_type) {
+                        borrowed_parameter_view = Some(view_value.copy())
+                      }
+                    }
+                    None => {}
+                  }
+                }
+                _ => {}
+              }
+            }
+          }
+          match stored_argument_view {
+            Some(stored_view) => report(
+              mut context,
+              diagnostic_item: catalog.OwnershipDiagnostic.StoredViewInImplementation(
+                origin: located,
+                viewed: find_root(context, root: extract_viewed_place(stored_view).root),
+              ),
+            )
+            None => {
+              if is_self_referential {
+                report(
+                  mut context,
+                  diagnostic_item: catalog.OwnershipDiagnostic.SelfReferentialStore(
+                    origin: located,
+                    root: find_root(context, root: place.root),
+                  ),
+                )
+              } else {
+                match borrowed_parameter_view {
+                  Some(parameter_view) => {
+                    let parameter = extract_viewed_place(parameter_view).root
+                    let view_type: Option[types.Type] = match parameter {
+                      Local(local) if local != core.Local.SelfLocal && classify_binding_mode(context, root: parameter) == language.Mode.Read =>
+                        match context.types.get(local) {
+                          Some(type_value) if types.is_viewable(type_value) =>
+                            Some(types.make_view(type_value))
+                          _ => None
+                        }
+                      _ => None
+                    }
+                    report(
+                      mut context,
+                      diagnostic_item: catalog.OwnershipDiagnostic.StoredViewOfBorrowed(
+                        origin: located,
+                        parameter: find_root(context, root: parameter),
+                        holder: find_root(context, root: place.root),
+                        view_type: own view_type,
+                      ),
+                    )
+                  }
+                  None => {}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    YieldPoint(views, parts, forwarded) => {
+      let resolved_forwarded = resolve_views(context, held_views: state.views, views: forwarded)
+      var combined_views = resolve_views(context, held_views: state.views, views: views)
+      for view_value in resolved_forwarded {
+        mut combined_views.push(view_value.copy())
+      }
+      let is_dangling = report_dangling_view(
+        mut context,
+        origin: origin,
+        views: combined_views,
+        act: catalog.DanglingAct.Lends,
+      )
+      if !is_dangling {
+        var owned_part: Option[TrackedPlace] = None
+        for part in parts {
+          if !part.steps.is_empty()
+            && classify_binding_mode(context, root: part.root) == language.Mode.Own
+          {
+            owned_part = Some(part.copy())
+            break
+          }
+        }
+        match owned_part {
+          Some(part) => report(
+            mut context,
+            diagnostic_item: catalog.OwnershipDiagnostic.LentOwnedPart(
+              origin: located,
+              part: find_root(context, root: part.root),
+            ),
+          )
+          None => {
+            let receiver: Option[core.Local] = if context.parameters.is_empty() {
+              None
+            } else {
+              Some(context.parameters[0].copy())
+            }
+            var candidate_parts = parts.copy()
+            for view_value in resolved_forwarded {
+              mut candidate_parts.push(extract_viewed_place(view_value))
+            }
+            for part in candidate_parts {
+              match part.root {
+                Local(local) if (local == core.Local.SelfLocal || contains_core_local(context.parameters, target: local)) && Some(local.copy()) != receiver && classify_binding_mode(context, root: part.root) != language.Mode.Own => {
+                  report(
+                    mut context,
+                    diagnostic_item: catalog.OwnershipDiagnostic.LentOtherParameter(
+                      origin: located,
+                      root: find_root(context, root: part.root),
+                    ),
+                  )
+                  break
+                }
+                _ => {}
+              }
+            }
+          }
+        }
+      }
+    }
+    Bind(_) | BindViews(..) | StartLoan(..) | EndLoans(_) => {}
+  }
+}
+
+fn collect_effects(
+  context: mut CheckContext,
+  actions: BodyActions,
+  states: List[Option[List[List[DataflowState]]]],
+  positions: List[Position],
+) -> BranchEffects
+  uses Panic, RunForever
+{
+  var mutations: List[MutationEffect] = []
+  var reads: List[TrackedPlace] = []
+  for position in positions {
+    if position.block < states.length() {
+      match states[position.block] {
+        Some(before) if position.index < before.length() && position.block < actions.steps.length() && position.index < actions.steps[position.block].length() => {
+          let step_list = actions.steps[position.block][position.index]
+          let step_states = before[position.index]
+          for step_index in 0..step_list.length() {
+            let step = step_list[step_index]
+            let state = step_states[step_index]
+            match step.action {
+              Read(place) => {
+                mut reads.push(place.copy())
+                for viewed in list_viewed_places(
+                  context,
+                  held_views: state.views,
+                  views: [View.CopyOfViewIn(place: place.copy())],
+                ) {
+                  mut reads.push(viewed.copy())
+                }
+              }
+              Mutate(place, modified) => {
+                mut reads.push(place.copy())
+                for viewed in list_viewed_places(
+                  context,
+                  held_views: state.views,
+                  views: [View.CopyOfViewIn(place: place.copy())],
+                ) {
+                  mut reads.push(viewed.copy())
+                }
+                for part in modified {
+                  mut reads.push(part.copy())
+                  for viewed in list_viewed_places(
+                    context,
+                    held_views: state.views,
+                    views: [View.CopyOfViewIn(place: part.copy())],
+                  ) {
+                    mut reads.push(viewed.copy())
+                  }
+                  mut mutations.push(MutationEffect(place: part.copy(), origin: step.origin))
+                }
+              }
+              Assign(place) =>
+                mut mutations.push(MutationEffect(place: place.copy(), origin: step.origin))
+              Move(place, move_type, is_returned, is_captured) => {
+                mut reads.push(place.copy())
+                match
+                  decide_move(
+                    mut context,
+                    place: place,
+                    origin: step.origin,
+                    move_type: move_type,
+                    is_returned: is_returned,
+                    is_captured: is_captured,
+                  )
+                {
+                  Moves =>
+                    mut mutations.push(MutationEffect(place: place.copy(), origin: step.origin))
+                  Reads | Refused(_) => {}
+                }
+              }
+              MoveOutOfLent
+              | Bind(_)
+              | YieldPoint(..)
+              | BindViews(..)
+              | Store(..)
+              | ReturnView(_)
+              | Drop(_)
+              | BindLentPart
+              | PassOwnedFunction(_)
+              | StartLoan(..)
+              | EndLoans(_)
+              | Arguments(..) => {}
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+  BranchEffects(mutations: own mutations, reads: own reads)
+}
+
+fn check_borrows_body(
+  context: mut CheckContext,
+  actions: BodyActions,
+  moves_analysis: moves.Analysis,
+)
+  uses Panic, RunForever
+{
+  let states = run_forward_dataflow(context, actions: actions)
+  let liveness = moves.compute_live_after(moves_analysis, body: actions.body)
+  var mir_local: Map[core.Local, UInt64] = Map.with_capacity(16)
+  for local in 0..actions.body.locals.length() {
+    match actions.body.locals[local].kind {
+      Source(local: core_local, ..) => mut mir_local.insert(core_local.copy(), value: local)
+      Temporary | Lent(_) => {}
+    }
+  }
+  var reported_owners: Set[core.Origin] = Set.with_capacity(4)
+  for block in 0..actions.steps.length() {
+    match states[block] {
+      Some(before) => {
+        for index in 0..actions.steps[block].length() {
+          let position = Position(block: block, index: index)
+          let step_list = actions.steps[block][index]
+          let step_states = before[index]
+          for step_index in 0..step_list.length() {
+            check_single_step(
+              mut context,
+              liveness: liveness,
+              mir_local: mir_local,
+              reported_owners: mut reported_owners,
+              position: position,
+              state: step_states[step_index],
+              step: step_list[step_index],
+            )
+          }
+        }
+      }
+      None => {}
+    }
+  }
+  for fork_block in actions.fork_join_blocks {
+    var branch_effects: List[BranchEffects] = []
+    for branch in fork_block.branches {
+      mut branch_effects.push(
+        collect_effects(mut context, actions: actions, states: states, positions: branch),
+      )
+    }
+    for index in 0..branch_effects.length() {
+      var reported_origins: Set[core.Origin] = Set.with_capacity(4)
+      for other in 0..branch_effects.length() {
+        if other != index {
+          var used = branch_effects[other].reads.copy()
+          for mutation in branch_effects[other].mutations {
+            mut used.push(mutation.place.copy())
+          }
+          for mutation in branch_effects[index].mutations {
+            for used_place in used {
+              if !reported_origins.contains(mutation.origin)
+                && check_disjoint_overlap(mut context, first: mutation.place, second: used_place)
+              {
+                mut reported_origins.insert(mutation.origin)
+                report(
+                  mut context,
+                  diagnostic_item: catalog.OwnershipDiagnostic.BranchDataRace(
+                    origin: locate_origin(mutation.origin),
+                    schedule: fork_block.schedule,
+                    place: find_place(context, place: mutation.place),
+                  ),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for fork_loop in actions.fork_join_loops {
+    var iteration_locals = fork_loop.pattern_locals.copy()
+    for position in fork_loop.body {
+      if position.block < states.length() && states[position.block] is Some(_) {
+        if position.block < actions.steps.length()
+          && position.index < actions.steps[position.block].length()
+        {
+          for step in actions.steps[position.block][position.index] {
+            match step.action {
+              Bind(locals) => {
+                for local in locals {
+                  mut iteration_locals.push(local.copy())
+                }
+              }
+              _ => {}
+            }
+          }
+        }
+      }
+    }
+    let effects = collect_effects(
+      mut context,
+      actions: actions,
+      states: states,
+      positions: fork_loop.body,
+    )
+    for mutation in effects.mutations {
+      let is_outside_iteration = match mutation.place.root {
+        Constant(_) | Environment | Local(SelfLocal) => true
+        Local(local) => !contains_core_local(iteration_locals, target: local)
+        Temporary(local) => !contains_uint64(fork_loop.temporaries, target: local)
+      }
+      if is_outside_iteration {
+        report(
+          mut context,
+          diagnostic_item: catalog.OwnershipDiagnostic.IterationDataRace(
+            origin: locate_origin(mutation.origin),
+            schedule: fork_loop.schedule,
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn check_borrows(
+  context: mut CheckContext,
+  graph: mir.Graph,
+  body_moves: moves.Analysis,
+  lambda_moves: List[moves.Analysis],
+  returns_to_caller: Bool,
+)
+  uses Panic, RunForever
+{
+  let body_actions = build_body_actions(
+    mut context,
+    moves_analysis: body_moves,
+    body: graph.body,
+    returns_to_caller: returns_to_caller,
+  )
+  check_borrows_body(mut context, actions: body_actions, moves_analysis: body_moves)
+  for index in 0..graph.lambdas.length() {
+    let lambda_actions = build_body_actions(
+      mut context,
+      moves_analysis: lambda_moves[index],
+      body: graph.lambdas[index],
+      returns_to_caller: false,
+    )
+    check_borrows_body(mut context, actions: lambda_actions, moves_analysis: lambda_moves[index])
+  }
+}

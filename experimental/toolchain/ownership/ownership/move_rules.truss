@@ -1,0 +1,465 @@
+use mir.mir
+use mir.moves
+use ownership.catalog
+use support.language
+use type_checker.core
+use type_checker.types
+
+type MoveVerdict =
+  | Moves
+  | Reads
+  | Refused(diagnostic_item: catalog.OwnershipDiagnostic)
+
+type ConcurrentBranch(blocks: List[UInt64], entry: UInt64)
+
+fn has_sequence_step(steps: List[PlaceStep]) -> Bool {
+  for step in steps {
+    match step {
+      Element(_) | Range(_) => return true
+      Field(_) => {}
+    }
+  }
+  false
+}
+
+fn decide_move(
+  context: mut CheckContext,
+  place: TrackedPlace,
+  origin: core.Origin,
+  move_type: types.Type,
+  is_returned: Bool,
+  is_captured: Bool,
+) -> MoveVerdict
+  uses Panic, RunForever
+{
+  let shown = find_place(context, place: place)
+  let located = locate_origin(origin)
+  let root_mode = if is_captured {
+    language.Mode.Read
+  } else {
+    classify_binding_mode(context, root: place.root)
+  }
+  let views_literal_value = !is_captured && views_literal(context, root: place.root)
+  let missing_keyword = find_place_without_keyword(context, origin: origin)
+  if missing_keyword == Some(language.Mode.Mut) {
+    return MoveVerdict.Refused(
+      diagnostic_item: catalog.OwnershipDiagnostic.NeedsLentMut(origin: located, place: own shown),
+    )
+  }
+  if is_returned && root_mode != language.Mode.Own {
+    if is_view(mut context, type_value: move_type) {
+      return MoveVerdict.Reads
+    }
+    return match find_owned_scrutinee(context, root: place.root) {
+      Some(scrutinee) => MoveVerdict.Refused(
+        diagnostic_item: catalog.OwnershipDiagnostic.ReturnedViewOfScrutinee(
+          origin: located,
+          place: own shown,
+          scrutinee: own scrutinee,
+        ),
+      )
+      None => MoveVerdict.Refused(
+        diagnostic_item: catalog.OwnershipDiagnostic.ReturnedUnowned(
+          origin: located,
+          place: own shown,
+          views_literal: views_literal_value,
+        ),
+      )
+    }
+  }
+  if has_sequence_step(place.steps) {
+    let last_is_range = match place.steps[place.steps.length() - 1] {
+      Range(_) => true
+      Element(_) | Field(_) => false
+    }
+    if last_is_range {
+      return MoveVerdict.Refused(
+        diagnostic_item: catalog.OwnershipDiagnostic.MovedRange(
+          origin: located,
+          place: own shown,
+          view_type: types.make_view(move_type),
+        ),
+      )
+    }
+    return MoveVerdict.Refused(
+      diagnostic_item: catalog.OwnershipDiagnostic.MovedElement(origin: located, place: own shown),
+    )
+  }
+  match root_mode, place.root {
+    Read, Constant(_) => MoveVerdict.Refused(
+      diagnostic_item: catalog.OwnershipDiagnostic.MovedConstant(origin: located, place: own shown),
+    )
+    Read, _ if views_literal_value => MoveVerdict.Refused(
+      diagnostic_item: catalog.OwnershipDiagnostic.MovedLiteralView(
+        origin: located,
+        place: own shown,
+      ),
+    )
+    Read, _ => match find_owned_scrutinee(context, root: place.root) {
+      Some(scrutinee) => MoveVerdict.Refused(
+        diagnostic_item: catalog.OwnershipDiagnostic.MovedViewOfScrutinee(
+          origin: located,
+          place: own shown,
+          scrutinee: own scrutinee,
+        ),
+      )
+      None => MoveVerdict.Refused(
+        diagnostic_item: catalog.OwnershipDiagnostic.MovedView(origin: located, place: own shown),
+      )
+    }
+    Own | Mut, _ if missing_keyword == Some(language.Mode.Own) => MoveVerdict.Refused(
+      diagnostic_item: catalog.OwnershipDiagnostic.NeedsOwnKeyword(
+        origin: located,
+        place: own shown,
+      ),
+    )
+    Own | Mut, _ => MoveVerdict.Moves
+  }
+}
+
+fn find_moved_tracked_place(body: mir.GraphBody, path: moves.PlacePath) -> Option[TrackedPlace] {
+  if path.local >= body.locals.length() {
+    return None
+  }
+  match body.locals[path.local].kind {
+    Source(local, is_binding: true, ..) => {
+      var steps: List[PlaceStep] = []
+      for projection in path.projections {
+        match projection {
+          Field(name) | VariantField(field: name, ..) =>
+            mut steps.push(PlaceStep.Field(name: name.copy()))
+        }
+      }
+      Some(TrackedPlace(root: PlaceRoot.Local(local: local.copy()), steps: own steps))
+    }
+    Source(is_binding: false, ..) | Temporary | Lent(_) => None
+  }
+}
+
+fn find_first_move(
+  analysis: moves.Analysis,
+  state: moves.State,
+  path: moves.PlacePath,
+) -> Option[core.Origin] {
+  let origins = moves.list_moved_at(analysis, state: state, path: path)
+  if origins.is_empty() {
+    return None
+  }
+  var earliest = origins[0]
+  for index in 1..origins.length() {
+    if origins[index] < earliest {
+      earliest = origins[index]
+    }
+  }
+  Some(earliest)
+}
+
+fn check_use_after_move(
+  context: mut CheckContext,
+  body: mir.GraphBody,
+  analysis: moves.Analysis,
+  reported_use_after_move: mut Set[moves.PlacePath],
+  state: moves.State,
+  place: mir.Place,
+  origin: core.Origin,
+)
+  uses Panic
+{
+  match moves.find_place_path(place) {
+    None => {}
+    Some(path) => match moves.find_possibly_empty(analysis, state: state, path: path) {
+      Some(moved) if !reported_use_after_move.contains(moved) => {
+        match find_moved_tracked_place(body, path: moved), find_first_move(analysis, state: state, path: moved) {
+          Some(shown), Some(moved_origin) => {
+            mut reported_use_after_move.insert(moved.copy())
+            report(
+              mut context,
+              diagnostic_item: catalog.OwnershipDiagnostic.UseAfterMove(
+                origin: locate_origin(origin),
+                place: find_place(context, place: shown),
+                moved: locate_origin(moved_origin),
+              ),
+            )
+          }
+          _, _ => {}
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+fn check_reinitialized(
+  context: mut CheckContext,
+  body: mir.GraphBody,
+  analysis: moves.Analysis,
+  reported_not_reinitialized: mut Set[moves.PlacePath],
+  state: moves.State,
+  locals: List[UInt64],
+  branch_entry: Option[moves.State],
+  return_origin: Option[core.Origin],
+  is_branch: Bool,
+)
+  uses Panic
+{
+  for local in locals {
+    if moves.is_lent_mut(analysis, local: local) {
+      let root_path = moves.PlacePath(local: local, projections: [])
+      match moves.find_possibly_empty(analysis, state: state, path: root_path) {
+        Some(moved) if !reported_not_reinitialized.contains(moved) => {
+          let is_moved_in_scope = match branch_entry {
+            Some(entry_state) =>
+              moves.find_possibly_empty(analysis, state: entry_state, path: moved) is None
+            None => true
+          }
+          if is_moved_in_scope {
+            match
+              find_moved_tracked_place(body, path: moved),
+              find_first_move(analysis, state: state, path: moved)
+            {
+              Some(shown), Some(moved_origin) => {
+                mut reported_not_reinitialized.insert(moved.copy())
+                let diagnostic_place = find_place(context, place: shown)
+                let diagnostic_item = if is_branch {
+                  catalog.OwnershipDiagnostic.NotReinitializedInBranch(
+                    moved: locate_origin(moved_origin),
+                    place: own diagnostic_place,
+                  )
+                } else {
+                  match return_origin {
+                    Some(origin) => catalog.OwnershipDiagnostic.NotReinitializedAtReturn(
+                      origin: locate_origin(origin),
+                      moved: locate_origin(moved_origin),
+                      place: own diagnostic_place,
+                    )
+                    None => catalog.OwnershipDiagnostic.NotReinitializedAtScopeEnd(
+                      moved: locate_origin(moved_origin),
+                      place: own diagnostic_place,
+                    )
+                  }
+                }
+                report(mut context, diagnostic_item: own diagnostic_item)
+              }
+              _, _ => {}
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+}
+
+fn check_move_uses(
+  context: mut CheckContext,
+  body: mir.GraphBody,
+  analysis: moves.Analysis,
+  reported_use_after_move: mut Set[moves.PlacePath],
+  state: moves.State,
+  place_uses: List[moves.Use],
+)
+  uses Panic
+{
+  var statement_state = moves.copy_state(state)
+  for use_entry in place_uses {
+    check_use_after_move(
+      mut context,
+      body: body,
+      analysis: analysis,
+      reported_use_after_move: mut reported_use_after_move,
+      state: statement_state,
+      place: use_entry.place,
+      origin: use_entry.origin,
+    )
+    if use_entry.moves {
+      moves.move_out(analysis, mut statement_state, place: use_entry.place, origin: use_entry.origin)
+    }
+  }
+}
+
+fn check_moves_body(
+  context: mut CheckContext,
+  body: mir.GraphBody,
+  analysis: moves.Analysis,
+  returns_to_caller: Bool,
+)
+  uses Panic, RunForever
+{
+  var reported_use_after_move: Set[moves.PlacePath] = Set.with_capacity(8)
+  var reported_not_reinitialized: Set[moves.PlacePath] = Set.with_capacity(8)
+  var all_locals: List[UInt64] = []
+  for local in 0..body.locals.length() {
+    mut all_locals.push(local)
+  }
+  var concurrent_branches: List[ConcurrentBranch] = []
+  for basic in body.blocks {
+    match basic.terminator {
+      Fork(is_concurrent: true, branches, ..) => {
+        for branch in branches {
+          mut concurrent_branches.push(
+            ConcurrentBranch(blocks: branch.blocks.copy(), entry: branch.entry),
+          )
+        }
+      }
+      _ => {}
+    }
+  }
+  for block in 0..body.blocks.length() {
+    let basic = body.blocks[block]
+    var state = moves.copy_entry_state(analysis, block: block)
+    for statement in basic.statements {
+      check_move_uses(
+        mut context,
+        body: body,
+        analysis: analysis,
+        reported_use_after_move: mut reported_use_after_move,
+        state: state,
+        place_uses: moves.list_statement_uses(analysis, statement: statement),
+      )
+      for initialized in moves.list_initialized_by(statement) {
+        match moves.find_possibly_empty(analysis, state: state, path: initialized) {
+          Some(moved) if moved != initialized && moves.is_inside(outer: moved, inner: initialized) =>
+            check_use_after_move(
+              mut context,
+              body: body,
+              analysis: analysis,
+              reported_use_after_move: mut reported_use_after_move,
+              state: state,
+              place: mir.Place(root: mir.Root.Local(local: moved.local), projections: []),
+              origin: statement.origin,
+            )
+          _ => {}
+        }
+      }
+      for local in moves.list_ended(statement) {
+        check_reinitialized(
+          mut context,
+          body: body,
+          analysis: analysis,
+          reported_not_reinitialized: mut reported_not_reinitialized,
+          state: state,
+          locals: [local],
+          branch_entry: None,
+          return_origin: None,
+          is_branch: false,
+        )
+      }
+      moves.apply(analysis, mut state, statement: statement)
+    }
+    check_move_uses(
+      mut context,
+      body: body,
+      analysis: analysis,
+      reported_use_after_move: mut reported_use_after_move,
+      state: state,
+      place_uses: moves.list_terminator_uses(analysis, basic: basic),
+    )
+    match basic.terminator {
+      Return(_) => {
+        if returns_to_caller {
+          check_reinitialized(
+            mut context,
+            body: body,
+            analysis: analysis,
+            reported_not_reinitialized: mut reported_not_reinitialized,
+            state: state,
+            locals: all_locals,
+            branch_entry: None,
+            return_origin: Some(basic.terminator_origin),
+            is_branch: false,
+          )
+        } else {
+          check_reinitialized(
+            mut context,
+            body: body,
+            analysis: analysis,
+            reported_not_reinitialized: mut reported_not_reinitialized,
+            state: state,
+            locals: body.parameters,
+            branch_entry: None,
+            return_origin: None,
+            is_branch: false,
+          )
+        }
+      }
+      IterationEnd(loop_block) => {
+        let loop_head = mir.read_loop_head(body, loop_block: loop_block)
+        check_reinitialized(
+          mut context,
+          body: body,
+          analysis: analysis,
+          reported_not_reinitialized: mut reported_not_reinitialized,
+          state: state,
+          locals: [loop_head.part],
+          branch_entry: None,
+          return_origin: None,
+          is_branch: false,
+        )
+      }
+      Join(..) => {
+        for branch in concurrent_branches {
+          if contains_uint64(branch.blocks, target: block) {
+            let branch_entry = moves.copy_entry_state(analysis, block: branch.entry)
+            check_reinitialized(
+              mut context,
+              body: body,
+              analysis: analysis,
+              reported_not_reinitialized: mut reported_not_reinitialized,
+              state: state,
+              locals: all_locals,
+              branch_entry: Some(own branch_entry),
+              return_origin: None,
+              is_branch: true,
+            )
+          }
+        }
+      }
+      Goto(_)
+      | Branch(..)
+      | For(_)
+      | Fork(..)
+      | Yield(..)
+      | Cancel(..)
+      | Resume(..)
+      | Unreachable
+      | WrittenUnreachable
+      | Todo => {}
+    }
+  }
+}
+
+fn analyse_moves(context: CheckContext, body: mir.GraphBody) -> moves.Analysis
+  uses Panic, RunForever
+{
+  moves.analyse_with(
+    body,
+    tracks: fn(_) { true },
+    find_passed: fn(_) { None },
+    is_moving: fn(operand_type) { !is_plain_pure(context, type_value: operand_type) },
+  )
+}
+
+fn check_moves(
+  context: mut CheckContext,
+  graph: mir.Graph,
+  body_moves: moves.Analysis,
+  lambda_moves: List[moves.Analysis],
+  returns_to_caller: Bool,
+)
+  uses Panic, RunForever
+{
+  check_moves_body(
+    mut context,
+    body: graph.body,
+    analysis: body_moves,
+    returns_to_caller: returns_to_caller,
+  )
+  for index in 0..graph.lambdas.length() {
+    check_moves_body(
+      mut context,
+      body: graph.lambdas[index],
+      analysis: lambda_moves[index],
+      returns_to_caller: false,
+    )
+  }
+}

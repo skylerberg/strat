@@ -1,0 +1,649 @@
+use mir.call_edges
+use mir.mir
+use ownership.catalog
+use support.diagnostic
+use support.language
+use support.path
+use type_checker.catalog_front
+use type_checker.catalog_interface
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type OwnedScrutinee(scrutinee: core.Local, is_part: Bool)
+  derives Equal
+
+type DecidedType(
+  plain: Option[Bool],
+  is_view_type: Option[Bool],
+  holds_function: Option[Bool],
+  holds_array: Option[Bool],
+)
+
+type DecidedTypeEntry(type_value: types.Type, decided: DecidedType)
+
+type ModifiedPart(place: TrackedPlace, part_type: types.Type)
+
+type CheckContext(
+  interface_table: interface.InterfaceTable,
+  names_table: names.NamesTable,
+  package: path.Package,
+  list_bounds: interface.Bounds,
+  mode_keywords: Map[UInt64, UInt64],
+  places_without_keyword: Map[UInt64, language.Mode],
+  names: Map[core.Local, String],
+  origins: Map[core.Local, core.Origin],
+  binding_modes: Map[core.Local, language.Mode],
+  literal_views: Set[core.Local],
+  owned_scrutinees: Map[core.Local, OwnedScrutinee],
+  types: Map[core.Local, types.Type],
+  decided_types: List[DecidedTypeEntry],
+  parameters: List[core.Local],
+  implements_capability: Bool,
+  is_constant: Bool,
+  mutable_locals: List[core.Local],
+  diagnostics: List[catalog.OwnershipDiagnostic],
+  reported_descriptions: List[diagnostic.Description[catalog_front.Node]],
+  must_be_disjoint: List[DisjointRequirement],
+  recursion_error: Option[catalog_interface.InterfaceDiagnostic],
+)
+
+fn locate_origin(origin: core.Origin) -> UInt64 {
+  match origin {
+    Written(node_id) => node_id
+    Desugared(construct, ..) => construct
+  }
+}
+
+fn contains_core_local(locals: List[core.Local], target: core.Local) -> Bool {
+  for local in locals {
+    if local == target {
+      return true
+    }
+  }
+  false
+}
+
+fn contains_uint64(values: List[UInt64], target: UInt64) -> Bool {
+  for value in values {
+    if value == target {
+      return true
+    }
+  }
+  false
+}
+
+fn contains_string(values: List[String], target: String) -> Bool {
+  for value in values {
+    if value == target {
+      return true
+    }
+  }
+  false
+}
+
+fn note_recursion_error(
+  context: mut CheckContext,
+  diagnostic_item: catalog_interface.InterfaceDiagnostic,
+) {
+  if context.recursion_error is None {
+    context.recursion_error = Some(diagnostic_item.copy())
+  }
+}
+
+fn find_decided_type_index(entries: List[DecidedTypeEntry], type_value: types.Type) -> Option[UInt64] {
+  var low: UInt64 = 0
+  var high = entries.length()
+  while low < high
+    invariant low <= high && high <= entries.length()
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    match types.compare_type(entries[middle].type_value, right: type_value) {
+      Less => low = middle + 1
+      Greater => high = middle
+      Equal => return Some(middle)
+    }
+  }
+  None
+}
+
+fn ensure_decided_type_index(context: mut CheckContext, type_value: types.Type) -> UInt64 {
+  var low: UInt64 = 0
+  var high = context.decided_types.length()
+  while low < high
+    invariant low <= high && high <= context.decided_types.length()
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    match types.compare_type(context.decided_types[middle].type_value, right: type_value) {
+      Less => low = middle + 1
+      Greater => high = middle
+      Equal => return middle
+    }
+  }
+  var updated: List[DecidedTypeEntry] = []
+  for index in 0..low {
+    mut updated.push(context.decided_types[index].copy())
+  }
+  mut updated.push(
+    DecidedTypeEntry(
+      type_value: type_value.copy(),
+      decided: DecidedType(plain: None, is_view_type: None, holds_function: None, holds_array: None),
+    ),
+  )
+  for index in low..context.decided_types.length() {
+    mut updated.push(context.decided_types[index].copy())
+  }
+  context.decided_types = own updated
+  low
+}
+
+fn is_plain_pure(context: CheckContext, type_value: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  match find_decided_type_index(context.decided_types, type_value: type_value) {
+    Some(index) => match context.decided_types[index].decided.plain {
+      Some(result) => return result
+      None => {}
+    }
+    None => {}
+  }
+  match
+    interface.is_plain(
+      context.interface_table,
+      context.names_table,
+      bounds: context.list_bounds,
+      type_value: type_value,
+    )
+  {
+    Ok(result) => result
+    Err(_) => false
+  }
+}
+
+fn is_plain(context: mut CheckContext, type_value: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  let index = ensure_decided_type_index(mut context, type_value: type_value)
+  match context.decided_types[index].decided.plain {
+    Some(result) => result
+    None => {
+      let result = match
+        interface.is_plain(
+          context.interface_table,
+          context.names_table,
+          bounds: context.list_bounds,
+          type_value: type_value,
+        )
+      {
+        Ok(value) => value
+        Err(diagnostic_item) => {
+          note_recursion_error(mut context, diagnostic_item: diagnostic_item)
+          false
+        }
+      }
+      let existing = context.decided_types[index].decided.copy()
+      context.decided_types[index] = DecidedTypeEntry(
+        type_value: type_value.copy(),
+        decided: DecidedType(
+          plain: Some(result),
+          is_view_type: existing.is_view_type,
+          holds_function: existing.holds_function,
+          holds_array: existing.holds_array,
+        ),
+      )
+      result
+    }
+  }
+}
+
+fn is_view(context: mut CheckContext, type_value: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  let index = ensure_decided_type_index(mut context, type_value: type_value)
+  match context.decided_types[index].decided.is_view_type {
+    Some(result) => result
+    None => {
+      let result = match
+        interface.is_view(
+          context.interface_table,
+          context.names_table,
+          bounds: context.list_bounds,
+          type_value: type_value,
+        )
+      {
+        Ok(value) => value
+        Err(diagnostic_item) => {
+          note_recursion_error(mut context, diagnostic_item: diagnostic_item)
+          false
+        }
+      }
+      let existing = context.decided_types[index].decided.copy()
+      context.decided_types[index] = DecidedTypeEntry(
+        type_value: type_value.copy(),
+        decided: DecidedType(
+          plain: existing.plain,
+          is_view_type: Some(result),
+          holds_function: existing.holds_function,
+          holds_array: existing.holds_array,
+        ),
+      )
+      result
+    }
+  }
+}
+
+fn holds_function(context: mut CheckContext, type_value: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  let index = ensure_decided_type_index(mut context, type_value: type_value)
+  match context.decided_types[index].decided.holds_function {
+    Some(result) => result
+    None => {
+      let result = match
+        interface.holds_function(
+          context.interface_table,
+          context.names_table,
+          bounds: context.list_bounds,
+          type_value: type_value,
+        )
+      {
+        Ok(value) => value
+        Err(diagnostic_item) => {
+          note_recursion_error(mut context, diagnostic_item: diagnostic_item)
+          false
+        }
+      }
+      let existing = context.decided_types[index].decided.copy()
+      context.decided_types[index] = DecidedTypeEntry(
+        type_value: type_value.copy(),
+        decided: DecidedType(
+          plain: existing.plain,
+          is_view_type: existing.is_view_type,
+          holds_function: Some(result),
+          holds_array: existing.holds_array,
+        ),
+      )
+      result
+    }
+  }
+}
+
+fn holds_array(context: mut CheckContext, type_value: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  let index = ensure_decided_type_index(mut context, type_value: type_value)
+  match context.decided_types[index].decided.holds_array {
+    Some(result) => result
+    None => {
+      let result = interface.holds_array(context.interface_table, type_value: type_value)
+      let existing = context.decided_types[index].decided.copy()
+      context.decided_types[index] = DecidedTypeEntry(
+        type_value: type_value.copy(),
+        decided: DecidedType(
+          plain: existing.plain,
+          is_view_type: existing.is_view_type,
+          holds_function: existing.holds_function,
+          holds_array: Some(result),
+        ),
+      )
+      result
+    }
+  }
+}
+
+fn lends_nothing(context: mut CheckContext, type_value: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  is_plain(mut context, type_value: type_value) && !holds_array(mut context, type_value: type_value)
+}
+
+fn read_callee_signature(
+  context: mut CheckContext,
+  item_path: path.ItemPath,
+) -> Option[types.Signature]
+  uses Panic, RunForever
+{
+  match interface.read_signature(context.interface_table, context.names_table, item_path) {
+    Ok(signature) => signature
+    Err(diagnostic_item) => {
+      note_recursion_error(mut context, diagnostic_item: diagnostic_item)
+      None
+    }
+  }
+}
+
+fn find_callee_signature(context: mut CheckContext, callee: mir.Callee) -> Option[types.Signature]
+  uses Panic, RunForever
+{
+  match callee.target {
+    Function(item_path, ..) => read_callee_signature(mut context, item_path: item_path)
+    TraitMethod(trait_reference, name, ..) => read_callee_signature(
+      mut context,
+      item_path: path.ItemPath.Method(owner: trait_reference.trait_path.copy(), name: name.copy()),
+    )
+    CapabilityMethod(capability_path, name) => read_callee_signature(
+      mut context,
+      item_path: path.ItemPath.Method(owner: capability_path.copy(), name: name.copy()),
+    )
+    Intrinsic(..) | Indirect(..) => None
+  }
+}
+
+fn stores_function(context: mut CheckContext, callee: mir.Callee, position: UInt64) -> Bool
+  uses Panic, RunForever
+{
+  match callee.target {
+    Indirect(..) => true
+    _ => match find_callee_signature(mut context, callee: callee) {
+      None => false
+      Some(signature) => {
+        let parameter: Option[types.ParameterInfo] = match signature.receiver {
+          None => {
+            if position < signature.parameters.length() {
+              Some(signature.parameters[position].copy())
+            } else {
+              None
+            }
+          }
+          Some(_) => {
+            if position == 0 {
+              None
+            } else {
+              let shifted = position - 1
+              if shifted < signature.parameters.length() {
+                Some(signature.parameters[shifted].copy())
+              } else {
+                None
+              }
+            }
+          }
+        }
+        match parameter {
+          Some(parameter_info) =>
+            contains_string(signature.capture_free_parameters, target: parameter_info.name)
+          None => false
+        }
+      }
+    }
+  }
+}
+
+fn list_modified_parts(
+  context: mut CheckContext,
+  callee: mir.Callee,
+  position: UInt64,
+  argument_type: types.Type,
+  place: TrackedPlace,
+) -> Option[List[ModifiedPart]]
+  uses Panic, RunForever
+{
+  match
+    call_edges.list_callee_modified_parts(
+      context.interface_table,
+      context.names_table,
+      instance: types.no_substitution(),
+      callee: callee,
+      position: position,
+    )
+  {
+    None => None
+    Some(parts) => {
+      for part in parts {
+        if part.field_path.is_empty() {
+          return None
+        }
+      }
+      let normalized_type = match
+        interface.normalize(
+          context.interface_table,
+          context.names_table,
+          bounds: context.list_bounds,
+          type_value: argument_type,
+        )
+      {
+        Ok(normalized) => normalized
+        Err(diagnostic_item) => {
+          note_recursion_error(mut context, diagnostic_item: diagnostic_item)
+          argument_type.copy()
+        }
+      }
+      var resolved: List[ModifiedPart] = []
+      for part in parts {
+        match
+          interface.find_field_path_type(
+            context.interface_table,
+            package: context.package,
+            parameter_type: normalized_type,
+            field_path: part.field_path,
+          )
+        {
+          Ok(part_type) => {
+            var steps = place.steps.copy()
+            for field in part.field_path {
+              mut steps.push(PlaceStep.Field(name: field.copy()))
+            }
+            mut resolved.push(
+              ModifiedPart(
+                place: TrackedPlace(root: place.root.copy(), steps: own steps),
+                part_type: own part_type,
+              ),
+            )
+          }
+          Err(_) => return None
+        }
+      }
+      Some(own resolved)
+    }
+  }
+}
+
+fn find_place_without_keyword(
+  context: CheckContext,
+  origin: core.Origin,
+) -> Option[language.Mode] {
+  context.places_without_keyword.get(locate_origin(origin))
+}
+
+fn report(context: mut CheckContext, diagnostic_item: own catalog.OwnershipDiagnostic)
+  uses Panic
+{
+  let description = catalog.describe(diagnostic_item)
+  for reported in context.reported_descriptions {
+    if reported.location == description.location && reported.message == description.message {
+      return
+    }
+  }
+  mut context.reported_descriptions.push(own description)
+  mut context.diagnostics.push(own diagnostic_item)
+}
+
+fn classify_binding_mode(context: CheckContext, root: PlaceRoot) -> language.Mode {
+  match root {
+    Constant(_) => language.Mode.Read
+    Environment | Temporary(_) => language.Mode.Own
+    Local(local) => match context.binding_modes.get(local) {
+      Some(mode) => mode
+      None => language.Mode.Own
+    }
+  }
+}
+
+fn views_literal(context: CheckContext, root: PlaceRoot) -> Bool {
+  match root {
+    Local(local) => context.literal_views.contains(local)
+    Temporary(_) | Constant(_) | Environment => false
+  }
+}
+
+fn find_root(context: CheckContext, root: PlaceRoot) -> catalog.Root
+  uses Panic
+{
+  match root {
+    Local(SelfLocal) => catalog.Root.SelfValue
+    Local(local) => match context.names.get(local) {
+      Some(name) => catalog.Root.Named(name: name.copy())
+      None => match context.origins.get(local) {
+        Some(origin) => catalog.Root.Unnamed(origin: locate_origin(origin))
+        None => Panic.crash("compiler bug in Ownership: a local that no body holds")
+      }
+    }
+    Temporary(_) => catalog.Root.Temporary
+    Constant(item_path) => catalog.Root.Constant(item_path: item_path.copy())
+    Environment => catalog.Root.Environment
+  }
+}
+
+fn find_owned_scrutinee(context: CheckContext, root: PlaceRoot) -> Option[catalog.Scrutinee]
+  uses Panic
+{
+  match root {
+    Local(local) => match context.owned_scrutinees.get(local) {
+      Some(owned) => Some(
+        catalog.Scrutinee(
+          scrutinee: find_root(context, root: PlaceRoot.Local(local: owned.scrutinee.copy())),
+          is_part: owned.is_part,
+        ),
+      )
+      None => None
+    }
+    Temporary(_) | Constant(_) | Environment => None
+  }
+}
+
+fn find_place(context: CheckContext, place: TrackedPlace) -> catalog.Place
+  uses Panic
+{
+  var steps: List[catalog.Step] = []
+  for step in place.steps {
+    match step {
+      Field(name) => mut steps.push(catalog.Step.Field(name: name.copy()))
+      Element(_) | Range(_) => mut steps.push(catalog.Step.Indexed)
+    }
+  }
+  catalog.Place(root: find_root(context, root: place.root), steps: own steps)
+}
+
+fn all_projections_are_fields(projections: List[mir.Projection]) -> Bool {
+  for projection in projections {
+    match projection {
+      Field(_) | VariantField(..) => {}
+      Element(..) | Range(..) => return false
+    }
+  }
+  true
+}
+
+fn note_owned_scrutinee(
+  context: mut CheckContext,
+  body: mir.GraphBody,
+  bound: UInt64,
+  viewed: mir.Place,
+) {
+  if bound >= body.locals.length() {
+    return
+  }
+  let bound_info = body.locals[bound]
+  match bound_info.kind, viewed.root {
+    Source(local: binding, mode: Read, is_binding: true, ..), Local(scrutinee_local) if bound_info.is_bound_from_a_local && !contains_uint64(body.captures, target: scrutinee_local) && scrutinee_local < body.locals.length() => {
+      match body.locals[scrutinee_local].kind {
+        Source(local: scrutinee, ..) if classify_binding_mode(context, root: PlaceRoot.Local(local: scrutinee.copy())) == language.Mode.Own && all_projections_are_fields(viewed.projections) => {
+          mut context.owned_scrutinees.insert(
+            binding.copy(),
+            value: OwnedScrutinee(
+              scrutinee: scrutinee.copy(),
+              is_part: !viewed.projections.is_empty(),
+            ),
+          )
+        }
+        Source(..) | Temporary | Lent(_) => {}
+      }
+    }
+    _, _ => {}
+  }
+}
+
+fn collect_body(context: mut CheckContext, body: mir.GraphBody) {
+  for local in 0..body.locals.length() {
+    let info = body.locals[local]
+    match info.kind {
+      Source(local: core_local, ..) => {
+        mut context.origins.insert(core_local.copy(), value: info.origin)
+        match mir.find_local_name(core_local) {
+          Some(name) => mut context.names.insert(core_local.copy(), value: own name)
+          None => {}
+        }
+      }
+      Temporary | Lent(_) => {}
+    }
+    match info.kind {
+      Source(local: core_local, mode, is_var, is_binding: true) if !contains_uint64(body.captures, target: local) => {
+        mut context.binding_modes.insert(core_local.copy(), value: mode)
+        mut context.types.insert(core_local.copy(), value: info.local_type.copy())
+        if is_var {
+          mut context.mutable_locals.push(core_local.copy())
+        }
+      }
+      Source(..) | Temporary | Lent(_) => {}
+    }
+  }
+  for basic in body.blocks {
+    for statement in basic.statements {
+      match statement.kind {
+        Basic(Assign(target, value: Operand(Borrow(place, mode, ..)))) if target.projections.is_empty() => {
+          match target.root {
+            Local(local) => match place.root {
+              Literal(..) if local < body.locals.length() => match body.locals[local].kind {
+                Source(local: core_local, is_binding: true, ..) =>
+                  mut context.literal_views.insert(core_local.copy())
+                Source(is_binding: false, ..) | Temporary | Lent(_) => {}
+              }
+              _ if mode == language.Mode.Read =>
+                note_owned_scrutinee(mut context, body: body, bound: local, viewed: place)
+              _ => {}
+            }
+            Constant(..) | Literal(..) => {}
+          }
+        }
+        Basic(_) | ProvideStart(..) | ProvideEnd => {}
+      }
+    }
+  }
+}
+
+fn collect(
+  context: mut CheckContext,
+  graph: mir.Graph,
+  mode_keywords: List[ModeKeyword],
+) {
+  for entry in mode_keywords {
+    mut context.mode_keywords.insert(entry.expression_id, value: entry.keyword_id)
+  }
+  collect_body(mut context, body: graph.body)
+  for lambda in graph.lambdas {
+    collect_body(mut context, body: lambda)
+  }
+  var parameters: List[core.Local] = []
+  for local in graph.body.parameters {
+    if local < graph.body.locals.length() {
+      match graph.body.locals[local].kind {
+        Source(local: core_local, ..) => mut parameters.push(core_local.copy())
+        Temporary | Lent(_) => {}
+      }
+    }
+  }
+  context.parameters = own parameters
+}
+
+fn cover_with_mode_keyword(
+  context: CheckContext,
+  origin: core.Origin,
+) -> diagnostic.NodeRange[UInt64] {
+  let node_id = locate_origin(origin)
+  match context.mode_keywords.get(node_id) {
+    Some(written) => diagnostic.make_node_range([written, node_id])
+    None => diagnostic.make_node_range([node_id])
+  }
+}

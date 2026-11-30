@@ -1,0 +1,309 @@
+use mir.mir
+use support.language
+use type_checker.core
+
+type HeldViewsEntry(holder: PlaceRoot, views: List[View])
+  derives Equal
+
+type LoanEntry(loan_id: UInt64, loans: List[ActiveLoan])
+  derives Equal
+
+type DataflowState(views: List[HeldViewsEntry], loans: List[LoanEntry])
+
+fn find_views_held_by(held_views: List[HeldViewsEntry], holder: PlaceRoot) -> Option[List[View]] {
+  for entry in held_views {
+    if entry.holder == holder {
+      return Some(entry.views.copy())
+    }
+  }
+  None
+}
+
+fn replace_held_views(
+  held_views: List[HeldViewsEntry],
+  holder: PlaceRoot,
+  views: own List[View],
+) -> List[HeldViewsEntry] {
+  var result: List[HeldViewsEntry] = [HeldViewsEntry(holder: holder.copy(), views: own views)]
+  for entry in held_views {
+    if entry.holder != holder {
+      mut result.push(entry.copy())
+    }
+  }
+  result
+}
+
+fn add_held_views(
+  held_views: List[HeldViewsEntry],
+  holder: PlaceRoot,
+  views: List[View],
+) -> List[HeldViewsEntry] {
+  let known = match find_views_held_by(held_views, holder: holder) {
+    Some(existing) => existing
+    None => []
+  }
+  let merged = union_views(known, added: views)
+  replace_held_views(held_views, holder: holder, views: own merged)
+}
+
+fn aliases_place(context: CheckContext, root: PlaceRoot) -> Bool {
+  match root {
+    Local(local) =>
+      local != core.Local.SelfLocal
+        && !contains_core_local(context.parameters, target: local)
+        && classify_binding_mode(context, root: root) != language.Mode.Own
+    Temporary(_) | Constant(_) | Environment => false
+  }
+}
+
+fn resolve_views(
+  context: CheckContext,
+  held_views: List[HeldViewsEntry],
+  views: List[View],
+) -> List[View] {
+  var resolved: List[View] = []
+  for view_value in views {
+    let place = extract_viewed_place(view_value)
+    match find_views_held_by(held_views, holder: place.root), view_value {
+      Some(known), CopyOfViewIn(_) => {
+        for item in known {
+          mut resolved.push(item.copy())
+        }
+      }
+      Some(known), BorrowOf(_) if aliases_place(context, root: place.root) => {
+        for item in known {
+          mut resolved.push(item.copy())
+        }
+      }
+      Some(known), BorrowOf(_) => {
+        for item in known {
+          mut resolved.push(item.copy())
+        }
+        mut resolved.push(view_value.copy())
+      }
+      None, _ => mut resolved.push(view_value.copy())
+    }
+  }
+  resolved
+}
+
+fn has_loan_id(loans: List[LoanEntry], loan_id: UInt64) -> Bool {
+  for entry in loans {
+    if entry.loan_id == loan_id {
+      return true
+    }
+  }
+  false
+}
+
+fn contains_loan_entry(loans: List[LoanEntry], target: LoanEntry) -> Bool {
+  for entry in loans {
+    if entry == target {
+      return true
+    }
+  }
+  false
+}
+
+fn transfer_step(
+  context: CheckContext,
+  step: ActionStep,
+  before: DataflowState,
+) -> DataflowState {
+  match step.action {
+    Bind(locals) => {
+      var remaining: List[HeldViewsEntry] = []
+      for entry in before.views {
+        var matches_bound = false
+        for local in locals {
+          if entry.holder == PlaceRoot.Local(local: local.copy()) {
+            matches_bound = true
+            break
+          }
+        }
+        if !matches_bound {
+          mut remaining.push(entry.copy())
+        }
+      }
+      DataflowState(views: own remaining, loans: before.loans.copy())
+    }
+    BindViews(locals, views) => {
+      let viewed = resolve_views(context, held_views: before.views, views: views)
+      var updated = before.views.copy()
+      for holder in locals {
+        updated = replace_held_views(
+          updated,
+          holder: PlaceRoot.Local(local: holder.copy()),
+          views: viewed.copy(),
+        )
+      }
+      DataflowState(views: own updated, loans: before.loans.copy())
+    }
+    Store(place, views, replaces_root) => {
+      let viewed = resolve_views(context, held_views: before.views, views: views)
+      if replaces_root {
+        DataflowState(
+          views: replace_held_views(before.views, holder: place.root, views: own viewed),
+          loans: before.loans.copy(),
+        )
+      } else if viewed.is_empty() {
+        before.copy()
+      } else {
+        DataflowState(
+          views: add_held_views(before.views, holder: place.root, views: viewed),
+          loans: before.loans.copy(),
+        )
+      }
+    }
+    StartLoan(loan, loans) => {
+      if has_loan_id(before.loans, loan_id: loan) {
+        before.copy()
+      } else {
+        var updated: List[LoanEntry] = [LoanEntry(loan_id: loan, loans: loans.copy())]
+        for entry in before.loans {
+          mut updated.push(entry.copy())
+        }
+        DataflowState(views: before.views.copy(), loans: own updated)
+      }
+    }
+    EndLoans(ended) => {
+      var remaining: List[LoanEntry] = []
+      for entry in before.loans {
+        if !contains_uint64(ended, target: entry.loan_id) {
+          mut remaining.push(entry.copy())
+        }
+      }
+      DataflowState(views: before.views.copy(), loans: own remaining)
+    }
+    Read(_)
+    | Move(..)
+    | MoveOutOfLent
+    | Mutate(..)
+    | Assign(_)
+    | YieldPoint(..)
+    | ReturnView(_)
+    | Drop(_)
+    | BindLentPart
+    | PassOwnedFunction(_)
+    | Arguments(..) => before.copy()
+  }
+}
+
+fn contains_view(views: List[View], target: View) -> Bool {
+  for view_value in views {
+    if view_value == target {
+      return true
+    }
+  }
+  false
+}
+
+fn join_state(after: DataflowState, into: DataflowState) -> Option[DataflowState] {
+  var added_views: List[HeldViewsEntry] = []
+  for entry in after.views {
+    let has_new = match find_views_held_by(into.views, holder: entry.holder) {
+      Some(known) => {
+        var has_unseen_view = false
+        for view_value in entry.views {
+          if !contains_view(known, target: view_value) {
+            has_unseen_view = true
+            break
+          }
+        }
+        has_unseen_view
+      }
+      None => true
+    }
+    if has_new {
+      mut added_views.push(entry.copy())
+    }
+  }
+  var added_loans: List[LoanEntry] = []
+  for entry in after.loans {
+    if !contains_loan_entry(into.loans, target: entry) {
+      mut added_loans.push(entry.copy())
+    }
+  }
+  if added_views.is_empty() && added_loans.is_empty() {
+    None
+  } else {
+    var merged_views = into.views.copy()
+    for entry in added_views {
+      merged_views = add_held_views(merged_views, holder: entry.holder, views: entry.views)
+    }
+    var merged_loans = into.loans.copy()
+    for entry in added_loans {
+      mut merged_loans.push(entry.copy())
+    }
+    Some(DataflowState(views: own merged_views, loans: own merged_loans))
+  }
+}
+
+fn run_forward_dataflow(
+  context: CheckContext,
+  actions: BodyActions,
+) -> List[Option[List[List[DataflowState]]]]
+  uses Panic, RunForever
+{
+  let block_count = actions.steps.length()
+  var entries: List[Option[DataflowState]] = []
+  for _ in 0..block_count {
+    mut entries.push(None)
+  }
+  var pending: List[UInt64] = []
+  if block_count > 0 {
+    entries[0] = Some(DataflowState(views: [], loans: []))
+    mut pending.push(0)
+  }
+  var head: UInt64 = 0
+  while head < pending.length() {
+    let block = pending[head]
+    head = head + 1
+    var after = match entries[block] {
+      Some(entry) => entry.copy()
+      None => Panic.crash("compiler bug in Ownership: queued block has no entry state")
+    }
+    for step_list in actions.steps[block] {
+      for step in step_list {
+        after = transfer_step(context, step: step, before: after)
+      }
+    }
+    for successor in mir.list_block_successors(actions.body, block: block) {
+      if successor < entries.length() {
+        match entries[successor] {
+          None => {
+            entries[successor] = Some(after.copy())
+            mut pending.push(successor)
+          }
+          Some(known) => match join_state(after, into: known) {
+            Some(merged) => {
+              entries[successor] = Some(own merged)
+              mut pending.push(successor)
+            }
+            None => {}
+          }
+        }
+      }
+    }
+  }
+  var result: List[Option[List[List[DataflowState]]]] = []
+  for block in 0..block_count {
+    match entries[block] {
+      None => mut result.push(None)
+      Some(entry) => {
+        var current = entry.copy()
+        var block_states: List[List[DataflowState]] = []
+        for step_list in actions.steps[block] {
+          var step_states: List[DataflowState] = []
+          for step in step_list {
+            mut step_states.push(current.copy())
+            current = transfer_step(context, step: step, before: current)
+          }
+          mut block_states.push(own step_states)
+        }
+        mut result.push(Some(own block_states))
+      }
+    }
+  }
+  result
+}
