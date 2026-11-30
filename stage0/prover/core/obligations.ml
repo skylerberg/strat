@@ -108,3 +108,15 @@ let oblige ?cited ?(is_proven_by_evaluation = false) ?holds_when ?under (frame :
           Query.add_obligation frame.query { obligation with cited };
           Facts.assume ~under:condition frame goal
       | None -> ()
+
+let check_ruled_out_uses (frame : State.frame) origin uses =
+  match find_ruled_out frame with
+  | Some { capability; condition }
+    when Conditions.may_use_for_every_value frame.environment.lookups
+           ~current:frame.environment.current ~condition:frame.environment.condition capability uses
+    ->
+      let location = Facts.locate frame origin in
+      oblige frame location
+        (Uses_where_ruled_out { capability; call = { at = location; callee = None }; condition })
+        (Logic.Boolean false)
+  | Some _ | None -> ()

@@ -4,16 +4,6 @@ type applied = {
   end_lend : (State.frame -> Logic.term -> State.frame) option;
 }
 
-val call_contract :
-  State.frame ->
-  Invocation.site ->
-  Callee.t ->
-  Callee.definition ->
-  State.contract ->
-  State.passed list ->
-  recursive_callee:Path.t option ->
-  applied
-
 val apply_call :
   State.frame ->
   Invocation.site ->

@@ -30,16 +30,29 @@ let collect_exits run read =
   in
   (reached, !exits)
 
-let read_iteration run ~loop read =
+let map_exit update = function
+  | Returns exit_ -> Returns { exit_ with frame = update exit_.frame }
+  | Breaks frame -> Breaks (update frame)
+  | Continues frame -> Continues (update frame)
+  | Leaves_iteration { loop; frame } -> Leaves_iteration { loop; frame = update frame }
+  | Leaves_branch { task; exit } ->
+      Leaves_branch { task; exit = { exit with exited = update exit.exited } }
+  | Lends lent -> Lends { lent with lent_frame = update lent.lent_frame }
+
+let read_iteration run ~loop ~havoc_other_iterations read =
   let ended, exits = collect_exits run read in
   let ends, breaks =
     List.fold_left
       (fun (ends, breaks) exit ->
         match exit with
         | Continues frame -> (frame :: ends, breaks)
-        | Breaks frame -> (ends, frame :: breaks)
-        | Leaves_iteration { loop = left; frame } when left = loop -> (ends, frame :: breaks)
-        | Returns _ | Leaves_iteration _ | Leaves_branch _ | Lends _ ->
+        | Breaks frame -> (ends, havoc_other_iterations frame :: breaks)
+        | Leaves_iteration { loop = left; frame } when left = loop ->
+            (ends, havoc_other_iterations frame :: breaks)
+        | Lends lent ->
+            leave run (Lends { lent with lent_frame = havoc_other_iterations lent.lent_frame });
+            (ends, breaks)
+        | Returns _ | Leaves_iteration _ | Leaves_branch _ ->
             leave run exit;
             (ends, breaks))
       ([], []) exits
@@ -180,11 +193,14 @@ let read_place (frame : State.frame) run (place : Mir.place) =
   | [ (_, place) ] -> read_resolved frame run place
   | alternatives -> (
       match List.rev alternatives with
-      | (_, first) :: later ->
+      | (first_condition, first) :: later ->
           List.fold_left
             (fun otherwise (condition, place) ->
-              Logic.ite condition (read_resolved frame run place) otherwise)
-            (read_resolved frame run first) later
+              Logic.ite condition
+                (read_resolved (State.restrict frame condition) run place)
+                otherwise)
+            (read_resolved (State.restrict frame first_condition) run first)
+            later
       | [] -> Facts.raise_bug "a place that is no place")
 
 let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element new_value =
@@ -208,7 +224,7 @@ let write_resolved (frame : State.frame) run (place : Mir.place) ~check_element 
               Intrinsics.read_sequence_element frame base_type whole index ~node ~origin
             in
             let element = rebuilt replaced in
-            if rest <> [] then check_element ~origin part_type element;
+            if rest <> [] then check_element frame ~origin part_type element;
             let after = Intrinsics.write_sequence_element frame base_type whole index element in
             Potentials.assume_element_potential_change frame base_type ~before:whole ~after
               ~replaced ~written:element;
@@ -241,9 +257,9 @@ let write_alternatives (frame : State.frame) run alternatives ~check_element new
   | alternatives ->
       List.fold_left
         (fun frame (condition, (place : Mir.place)) ->
-          let written = write_resolved frame place in
+          let written = write_resolved (State.restrict frame condition) place in
           match place.Mir.root with
-          | Constant _ | Literal _ -> written
+          | Constant _ | Literal _ -> frame
           | Local local -> (
               let key = Locals.make_key run.infos local in
               match (Locals.find_opt key written.locals, Locals.find_opt key frame.locals) with
@@ -251,7 +267,7 @@ let write_alternatives (frame : State.frame) run alternatives ~check_element new
                   State.bind frame key
                     (Encoding.substitute_type frame run.infos.(local).type_)
                     (Logic.ite condition after before)
-              | _ -> written))
+              | _ -> frame))
         frame alternatives
 
 let write_through (frame : State.frame) run (place : Mir.place) ~check_element new_value =
@@ -267,19 +283,23 @@ let check_changed_element (frame : State.frame) ~origin element_type element =
     ~moment:Element_changed
 
 let write_place (frame : State.frame) run place new_value =
-  write_through frame run place ~check_element:(check_changed_element frame) new_value
+  write_through frame run place ~check_element:check_changed_element new_value
 
 let write_place_until_its_write_ends (frame : State.frame) run place new_value =
   let changed_elements = ref [] in
   let written =
-    write_through frame run place new_value ~check_element:(fun ~origin element_type element ->
-        changed_elements := (origin, element_type, element) :: !changed_elements)
+    write_through frame run place new_value
+      ~check_element:(fun element_frame ~origin element_type element ->
+        changed_elements :=
+          (element_frame.condition, origin, element_type, element) :: !changed_elements)
   in
   ( written,
     fun (after : State.frame) ->
       List.iter
-        (fun (origin, element_type, element) ->
-          check_changed_element after ~origin element_type element)
+        (fun (element_condition, origin, element_type, element) ->
+          check_changed_element
+            (State.restrict after element_condition)
+            ~origin element_type element)
         (List.rev !changed_elements) )
 
 let describe_root (frame : State.frame) (info : Mir.local_info) : Catalog.Prover.value =
@@ -490,13 +510,16 @@ let bind_parts (frame : State.frame) run =
     (fun key parts (frame : State.frame) ->
       match (key, Locals.find_opt key frame.types, List.rev parts) with
       | Locals.Mir_local _, _, _ -> frame
-      | _, Some ty, (_, first) :: later -> (
-          let read = read_place (State.without_obligations frame) run in
+      | _, Some ty, (first_condition, first) :: later -> (
+          let read condition =
+            read_place (State.without_obligations (State.restrict frame condition)) run
+          in
           try
             State.bind frame key ty
               (List.fold_left
-                 (fun otherwise (condition, part) -> Logic.ite condition (read part) otherwise)
-                 (read first) later)
+                 (fun otherwise (condition, part) ->
+                   Logic.ite condition (read condition part) otherwise)
+                 (read first_condition first) later)
           with Facts.Unsupported _ -> frame)
       | _ -> frame)
     frame.aliases frame
@@ -662,104 +685,59 @@ and read_value (frame : State.frame) run (block : Mir.block) =
   | Some read -> read
   | None -> Facts.raise_unsupported Whole_definition Nonreturning_specification_call
 
-and join_after_either ~(outer : State.frame) ~condition
-    ((entered : State.frame), (after : State.frame))
-    ((entered_otherwise : State.frame), (after_otherwise : State.frame)) =
-  fst
-    (Joins.merge
-       ~condition:
-         (if
-            after.condition == entered.condition
-            && after_otherwise.condition == entered_otherwise.condition
-          then outer.condition
-          else
-            Joins.name_path_condition outer
-              (Logic.( ||| ) after.condition after_otherwise.condition))
-       [ (condition, after, None); (Logic.not_ condition, after_otherwise, None) ])
-
-and merge_alternatives ~outer ~condition (entered, read) (entered_otherwise, otherwise) =
-  match (read, otherwise) with
-  | None, None -> None
-  | Some after, None | None, Some after -> Some after
-  | Some (after, value), Some (after_otherwise, value_otherwise) ->
-      Some
-        ( join_after_either ~outer ~condition (entered, after) (entered_otherwise, after_otherwise),
-          Logic.ite condition value value_otherwise )
-
 and read_choice (frame : State.frame) run (choice : Mir.choice) =
   match choice with
-  | Conditional { condition; then_; else_ } -> (
-      match read_block frame run condition with
-      | None -> None
-      | Some (frame, test) ->
-          let entered_then = State.restrict frame test
-          and entered_else = State.restrict frame (Logic.not_ test) in
-          merge_alternatives ~outer:frame ~condition:test
-            (entered_then, read_block entered_then run then_)
-            (entered_else, read_block entered_else run else_))
+  | Conditional { condition; then_; else_ } ->
+      let* frame, test = read_block frame run condition in
+      Kernel.branch frame test
+        ~then_:(fun entered -> read_block entered run then_)
+        ~else_:(fun entered -> read_block entered run else_)
+        ~choose:Logic.ite
   | Cases cases ->
       let rec find_first_taken (current : State.frame) = function
         | [] -> Facts.raise_bug "a `match` with no case"
         | (case : Mir.case) :: later ->
             let bound, matches = read_value current run case.tests in
-            let entered, is_taken, after_tests =
+            let after_tests, is_taken =
               match case.guard with
               | Some guard ->
-                  let guarded = State.restrict bound matches
-                  and unmatched = State.restrict bound (Logic.not_ matches) in
-                  let after, holds = read_value guarded run guard in
-                  ( State.restrict after holds,
-                    Logic.( &&& ) matches holds,
-                    join_after_either ~outer:current ~condition:matches (guarded, after)
-                      (unmatched, unmatched) )
-              | None -> (State.restrict bound matches, matches, bound)
+                  Option.value ~default:(bound, Logic.Boolean false)
+                    (Kernel.branch bound matches
+                       ~then_:(fun guarded -> Some (read_value guarded run guard))
+                       ~else_:(fun unmatched -> Some (unmatched, Logic.Boolean false))
+                       ~choose:(fun matched holds _ -> Logic.( &&& ) matched holds))
+              | None -> (bound, matches)
             in
-            let read = read_block entered run case.value in
             if later = [] then
+              let entered = State.restrict after_tests is_taken in
               Option.map
                 (fun (after, value) ->
                   (State.collapse_unchanged_condition ~outer:current ~entered after, value))
-                read
+                (read_block entered run case.value)
             else
-              let not_taken = State.restrict after_tests (Logic.not_ is_taken) in
-              merge_alternatives ~outer:current ~condition:is_taken (entered, read)
-                (not_taken, find_first_taken not_taken later)
+              Kernel.branch after_tests is_taken
+                ~then_:(fun entered -> read_block entered run case.value)
+                ~else_:(fun not_taken -> find_first_taken not_taken later)
+                ~choose:Logic.ite
       in
       find_first_taken frame cases
-  | Connective { connective; left; right } -> (
-      match read_block frame run left with
-      | None -> None
-      | Some (frame, left) -> (
-          let reads_right = match connective with And | Implies -> left | Or -> Logic.not_ left in
-          let entered = State.restrict frame reads_right in
-          match read_block entered run right with
-          | Some (after, right) ->
-              let skipped = State.restrict frame (Logic.not_ reads_right) in
-              Some
-                ( join_after_either ~outer:frame ~condition:reads_right (entered, after)
-                    (skipped, skipped),
-                  match connective with
-                  | And -> Logic.( &&& ) left right
-                  | Or -> Logic.( ||| ) left right
-                  | Implies -> Logic.( ==> ) left right )
-          | None ->
-              Some (State.restrict frame (Logic.not_ reads_right), Logic.Boolean (connective <> And))
-          ))
+  | Connective { connective; left; right } ->
+      let* frame, left = read_block frame run left in
+      let reads_right = match connective with And | Implies -> left | Or -> Logic.not_ left in
+      let combine right =
+        match connective with
+        | And -> Logic.( &&& ) left right
+        | Or -> Logic.( ||| ) left right
+        | Implies -> Logic.( ==> ) left right
+      in
+      Kernel.branch frame reads_right
+        ~then_:(fun entered -> read_block entered run right)
+        ~else_:(fun skipped -> Some (skipped, Logic.Boolean (connective <> And)))
+        ~choose:(fun _ right _ -> combine right)
 
 and read_providing run ~refresh read =
   let reached, exits = collect_exits run read in
-  List.iter
-    (fun exit ->
-      leave run
-        (match exit with
-        | Returns exit_ -> Returns { exit_ with frame = refresh exit_.frame }
-        | Breaks frame -> Breaks (refresh frame)
-        | Continues frame -> Continues (refresh frame)
-        | Leaves_iteration { loop; frame } -> Leaves_iteration { loop; frame = refresh frame }
-        | Leaves_branch { task; exit } ->
-            Leaves_branch { task; exit = { exit with exited = refresh exit.exited } }
-        | Lends _ -> exit))
-    exits;
+  List.iter (fun exit -> leave run (map_exit refresh exit)) exits;
   reached
 
 and read_statement (frame : State.frame) run (statement : Mir.statement) =
@@ -769,11 +747,13 @@ and read_statement (frame : State.frame) run (statement : Mir.statement) =
   | Basic basic -> read_basic frame run statement basic
   | Assert_by_bit_vector { names; code; _ } ->
       read_bit_vector_assertion frame run statement names code
-  | Provide { target; provided; body; _ } -> read_provide frame run target provided body
+  | Provide { target; provided; body; _ } ->
+      read_provide frame run statement.origin target provided body
   | Choose { target; choice } -> write_assignment run target (read_choice frame run choice)
   | Yield { mode; part } -> read_yield frame run statement mode part
   | Jump jump -> read_jump frame run statement jump
-  | Fork { fork; concurrent; branches } -> read_fork frame run fork ~concurrent branches
+  | Fork { fork; concurrent; branches } ->
+      read_fork frame run statement.origin fork ~concurrent branches
   | Resume { winner; exits } -> read_resume frame run statement winner exits
   | While { loop; condition; body; failed; compared } ->
       read_while frame run statement loop condition body failed compared
@@ -806,7 +786,18 @@ and read_bit_vector_assertion (frame : State.frame) run (statement : Mir.stateme
     term;
   Some frame
 
-and read_provide (frame : State.frame) run target provided (body : Mir.block) =
+and read_provide (frame : State.frame) run origin target provided (body : Mir.block) =
+  let location = Facts.locate frame origin in
+  List.iter
+    (fun (implementation : Mir.provided) ->
+      let origin = Option.value (find_operand_origin implementation.value) ~default:origin in
+      let argument_location = Facts.locate frame origin in
+      Validity.check_valid frame argument_location
+        (Encoding.substitute_type frame implementation.type_)
+        (read_operand frame run implementation.value)
+        ~deep:true
+        ~moment:(When_passed { at = location; callee = None }))
+    provided;
   let provider_potential =
     lazy
       (List.fold_left
@@ -892,27 +883,47 @@ and read_jump (frame : State.frame) run (statement : Mir.statement) (jump : Mir.
   | Todo -> record_todo frame statement.origin);
   None
 
-and read_fork (frame : State.frame) run fork ~concurrent (branches : Mir.block list) =
+and read_fork (frame : State.frame) run origin fork ~concurrent (branches : Mir.block list) =
+  let list_branch_changes (branch : Mir.block) at =
+    compute_changes frame.environment run at [ branch ]
+  in
   let read_branch index (branch : Mir.block) ~passes_other_exits_on start =
+    let other_changes =
+      lazy
+        (List.concat
+           (List.mapi
+              (fun other other_branch ->
+                if other = index then [] else list_branch_changes other_branch start)
+              branches))
+    in
     let ended, exits = collect_exits run (fun () -> read_statements start run branch.statements) in
     ( ended,
       List.filter_map
         (fun exit ->
           match exit with
           | Leaves_branch { task; exit } when task = Mir.Branch { fork; index } -> Some exit
-          | Returns _ | Breaks _ | Continues _ | Leaves_iteration _ | Leaves_branch _ | Lends _ ->
+          | Lends lent ->
+              if passes_other_exits_on then
+                leave run
+                  (Lends
+                     {
+                       lent with
+                       lent_frame = Kernel.forget_changes lent.lent_frame (Lazy.force other_changes);
+                     });
+              None
+          | Returns _ | Breaks _ | Continues _ | Leaves_iteration _ | Leaves_branch _ ->
               if passes_other_exits_on then leave run exit;
               None)
         exits )
   in
-  Forks.read frame ~concurrent
+  Forks.read frame origin ~concurrent
     (List.mapi
        (fun index (branch : Mir.block) : Forks.branch ->
          {
            read = read_branch index branch ~passes_other_exits_on:true;
            read_end =
              (fun start -> fst (read_branch index branch ~passes_other_exits_on:false start));
-           list_changed_parts = (fun at -> compute_changes frame.environment run at [ branch ]);
+           list_changed_parts = list_branch_changes branch;
          })
        branches)
 
@@ -937,7 +948,7 @@ and read_resume (frame : State.frame) run (statement : Mir.statement) winner exi
       (frame, [])
       (List.mapi (fun index exit -> (index + 1, exit)) exits)
   in
-  Joins.join_frames (others :: resumed)
+  Kernel.join_frames (others :: resumed)
 
 and read_while (frame : State.frame) run (statement : Mir.statement) (loop : Mir.loop) condition
     (body : Mir.block) failed compared =
@@ -950,7 +961,8 @@ and read_while (frame : State.frame) run (statement : Mir.statement) (loop : Mir
       test = (fun head -> read_block head run condition);
       run_body =
         (fun entered ->
-          read_iteration run ~loop:loop.node (fun () -> read_statements entered run body.statements));
+          read_iteration run ~loop:loop.node ~havoc_other_iterations:Fun.id (fun () ->
+              read_statements entered run body.statements));
       on_failure = (fun frame -> read_statements frame run failed);
       measure_operands =
         Option.map
@@ -1002,6 +1014,9 @@ and read_quantifier_loop (frame : State.frame) run (statement : Mir.statement) q
 
 and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
     (loop_bindings : Mir.block) (body : Mir.block) =
+  if loop.schedule = Concurrent then
+    Obligations.check_ruled_out_uses frame loop.origin
+      (Types.make_capability_set [ Capability (Well_known.make_path Tasks) ]);
   let frame =
     match elements with Some elements -> fst (read_value frame run elements.count) | None -> frame
   in
@@ -1025,26 +1040,23 @@ and read_for (frame : State.frame) run (loop : Mir.loop) iteration part elements
         (Encoding.substitute_type inside run.infos.(part).type_)
         element
     in
-    let ends, breaks =
-      read_iteration run ~loop:loop.node (fun () ->
-          read_statements inside run (loop_bindings.statements @ body.statements))
-    in
-    let breaks =
+    let havoc_other_iterations =
       match loop.schedule with
       | Concurrent ->
-          let changed = compute_changes frame.environment run inside [ loop_bindings; body ] in
-          List.map
-            (fun exited ->
-              let forgotten = Loops.havoc exited changed in
-              Option.iter
-                (fun count_of ->
-                  Facts.assume forgotten (Logic.equal (count_of forgotten) (count_of exited)))
-                count_kept_by_iterations;
-              forgotten)
-            breaks
-      | Sequential | Parallel -> breaks
+          let changed =
+            lazy (compute_changes frame.environment run inside [ loop_bindings; body ])
+          in
+          fun exited ->
+            let forgotten = Kernel.forget_changes exited (Lazy.force changed) in
+            Option.iter
+              (fun count_of ->
+                Facts.assume forgotten (Logic.equal (count_of forgotten) (count_of exited)))
+              count_kept_by_iterations;
+            forgotten
+      | Sequential | Parallel -> Fun.id
     in
-    (ends, breaks)
+    read_iteration run ~loop:loop.node ~havoc_other_iterations (fun () ->
+        read_statements inside run (loop_bindings.statements @ body.statements))
   in
   let bindings = loop_bindings.statements and after_bindings = body.statements in
   let bind_element frame element =
@@ -1191,17 +1203,7 @@ and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mi
                 in
                 List.fold_left
                   (fun frame (lent_on, write_back) ->
-                    match lent_on with
-                    | Logic.Boolean true -> write_back frame final
-                    | _ ->
-                        let lent = State.restrict frame lent_on
-                        and not_lent = State.restrict frame (Logic.not_ lent_on) in
-                        fst
-                          (Joins.merge ~condition:frame.condition
-                             [
-                               (lent_on, write_back lent final, None);
-                               (Logic.not_ lent_on, not_lent, None);
-                             ]))
+                    Kernel.when_ frame lent_on (fun lent -> write_back lent final))
                   frame lent
             | None -> frame)
           frame (List.rev locals)

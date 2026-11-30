@@ -288,13 +288,6 @@ let with_result (frame : frame) result = { frame with result }
 let with_final_result (frame : frame) final = { frame with final_result = Some final }
 let with_visited (frame : frame) visited = { frame with visited }
 
-let leave_loop_scope ~(outer : frame) exits join =
-  Option.map
-    (fun (joined : frame) ->
-      { joined with locals = Locals.filter (fun id _ -> Locals.mem id outer.locals) joined.locals })
-    (join
-       (List.map (fun (exit_frame : frame) -> { exit_frame with visited = outer.visited }) exits))
-
 let bind_alias (frame : frame) key ty place =
   {
     frame with

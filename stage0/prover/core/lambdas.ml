@@ -154,7 +154,7 @@ let run_lambda_body ?(enter = Fun.id) ?is_ghost (frame : State.frame) ~(lambdas 
     Facts.run_in_source frame (fun () -> frame.environment.run_body inside ~lambdas body)
   in
   match
-    Joins.join ~value_type:type_
+    Kernel.join ~value_type:type_
       (List.rev_map
          (fun (exit_ : State.function_exit) -> (exit_.frame, exit_.returned))
          exits.returns)

@@ -1,5 +1,6 @@
 val is_available : State.frame -> Types.capability -> bool
 val find_ruled_out : State.frame -> State.ruled_out option
+val check_ruled_out_uses : State.frame -> Source.origin -> Types.capability_set -> unit
 
 val oblige :
   ?cited:Names.key * Source.origin ->

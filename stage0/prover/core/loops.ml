@@ -1,8 +1,4 @@
-type loop_start = {
-  costs : Loop_costs.t;
-  preserved :
-    (Catalog.Prover.value * Types.ty * Logic.term * (State.frame -> Logic.term option)) list;
-}
+type loop_start = { costs : Loop_costs.t; preserved : Kernel.preserved_validity }
 
 type while_loop = {
   while_at : Source.origin;
@@ -54,59 +50,6 @@ let keep_holding_clauses (environment : State.environment) (query : Query.t)
     (fun clause -> Conditions.holds_here environment query (find_clause_condition clause))
     clauses
 
-let havoc (frame : State.frame) (changed : State.changed_part list) =
-  List.fold_left
-    (fun (frame : State.frame) (part : State.changed_part) ->
-      match Encoding.find_root frame part.root with
-      | None -> frame
-      | Some (ty, whole) -> (
-          match
-            Encoding.replace_part frame.environment ty whole part.fields (fun part_type _ ->
-                Encoding.arrive frame "loop" part_type)
-          with
-          | None ->
-              Facts.raise_bug "a loop changes a field of `%s`, whose fields the prover cannot see"
-                (Types.show ty)
-          | Some term -> State.update_local frame part.root term))
-    frame changed
-
-let list_validity_obligations (entry : State.frame) (changed : State.changed_part list) =
-  List.filter_map
-    (fun (root, root_description) ->
-      match Encoding.find_root entry root with
-      | Some (ty, before) when Validity.has_invariants entry.environment ty ->
-          Some
-            ( root_description,
-              ty,
-              Validity.make_validity entry ~assuming:true ty before,
-              fun (at : State.frame) -> Option.map snd (Encoding.find_root at root) )
-      | Some _ | None -> None)
-    (List.sort_uniq compare
-       (List.map (fun (part : State.changed_part) -> (part.root, part.root_description)) changed))
-
-let assume_preserved_validity (head : State.frame) preserved =
-  List.iter
-    (fun (_, ty, valid_on_entry, read) ->
-      match read head with
-      | Some term ->
-          Facts.assume head
-            (Logic.( ==> ) valid_on_entry
-               (Validity.make_validity head ~assuming:true ~deep:true ty term))
-      | None -> ())
-    preserved
-
-let check_preserved_validity end_ location preserved =
-  List.iter
-    (fun (described, ty, valid_on_entry, read) ->
-      match read end_ with
-      | Some term ->
-          Obligations.oblige end_ location
-            (Preserved_invariant { type_ = ty; value = described })
-            (Logic.( ==> ) valid_on_entry
-               (Validity.make_validity end_ ~assuming:false ~deep:true ty term))
-      | None -> ())
-    preserved
-
 let check_loop_clauses (frame : State.frame) clauses ~moment =
   List.iter
     (fun (clause : Mir.loop_clause) ->
@@ -138,9 +81,7 @@ let start_loop ?holds (frame : State.frame) ~entry clauses ~changed ~bind_parts 
   check_loop_clauses entry clauses ~moment:On_entry;
   let holds = Option.value holds ~default:changed in
   let costs = Loop_costs.enter frame ~entry clauses ~holds ~changed in
-  let preserved = list_validity_obligations frame changed in
-  let havocked = havoc frame changed in
-  assume_preserved_validity havocked preserved;
+  let havocked, preserved = Kernel.havoc frame changed in
   let head, iterations, head_state = prepare_head (bind_parts havocked) costs in
   let head = Loop_costs.enter_head head costs ~iterations in
   assume_invariants head clauses;
@@ -157,7 +98,7 @@ let finish_loop ?(with_through = Fun.id) ?(check_end = ignore) ?(finish_normal =
     (fun (end_ : State.frame) ->
       let through = with_through end_ in
       check_loop_clauses through clauses ~moment:After_iteration;
-      check_preserved_validity end_ location start.preserved;
+      Kernel.check_preserved_validity end_ location start.preserved;
       Termination.check_loop_measure through location measure;
       check_end end_)
     ends;
@@ -183,8 +124,18 @@ let finish_loop ?(with_through = Fun.id) ?(check_end = ignore) ?(finish_normal =
       breaks
   in
   let exits = Option.to_list normal @ left in
-  if restore_for_scope then State.leave_loop_scope ~outer:frame exits Joins.join_frames
-  else Joins.join_frames exits
+  if restore_for_scope then Kernel.leave_loop_scope ~outer:frame exits else Kernel.join_frames exits
+
+let assume_measure_progress (head : State.frame) ~iterations ~on_entry ~at_head =
+  let last = Facts.declare_fresh head "last" Logic.Int in
+  Facts.assume head
+    Logic.(
+      equal iterations (int 0)
+      ==> less_equal at_head on_entry
+      &&& (greater_equal iterations (int 1)
+          ==> (less_equal (int 0) last
+              &&& less_equal (add (subtract iterations (int 1)) last) on_entry
+              &&& less at_head last)))
 
 let declare_visited (frame : State.frame) element =
   let visited =
@@ -292,10 +243,9 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
     else None
   in
   let entry_model = find_model frame in
-  let definition, contract =
+  let contract =
     match next.target with
-    | Definition ({ trait_method = Some _; contract = Some contract; _ } as definition) ->
-        (definition, contract)
+    | Definition { trait_method = Some _; contract = Some contract; _ } -> contract
     | Definition { trait_method = Some _; contract = None; _ } ->
         Facts.raise_unsupported location (Unreadable_cursor cursor_type)
     | Definition _ | Function_value | Intrinsic _ ->
@@ -308,9 +258,17 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
   let measures = Termination.find_written_measures clauses in
   Termination.require_measure frame location ~loop:"a loop over a cursor"
     ~is_measured:(Option.is_some measures);
+  let entry = State.with_visited frame (Some (Intrinsics.make_empty_sequence frame element_type)) in
   let find_measured (at : State.frame) = Option.map (Termination.read_measures at) measures in
-  let entry_measure = match find_measured frame with Some [ entry ] -> Some entry | _ -> None in
-  let most = Option.to_list entry_measure in
+  let entry_measure =
+    match find_measured entry with Some [ measured ] -> Some measured | _ -> None
+  in
+  let most =
+    Option.map
+      (fun measured -> Logic.at_least_zero (Logic.add measured (Logic.int 1)))
+      entry_measure
+    |> Option.to_list
+  in
   let next_costs =
     List.concat_map
       (fun (clauses : State.clauses) -> clauses.costs)
@@ -330,39 +288,42 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
     if states_only_amortized_cost then for_loop.compute_changed_in frame
     else for_loop.compute_changed_by_body frame
   in
-  let entry = State.with_visited frame (Some (Intrinsics.make_empty_sequence frame element_type)) in
   let start, head, iterations, (before, count) =
     start_loop ~holds frame ~entry clauses ~changed:(for_loop.compute_changed_in frame)
       ~bind_parts:for_loop.bind_parts ~prepare_head:(fun head _ ->
         let before = declare_visited head element_type in
         let count = Models.make_sequence_length element_type before in
-        (match (entry_measure, find_measured head) with
-        | Some entry, Some [ now ] ->
-            Facts.assume head Logic.(less_equal (add count now) entry &&& less_equal count entry)
+        let with_visited_head = State.with_visited head (Some before) in
+        (match (entry_measure, find_measured with_visited_head) with
+        | Some on_entry, Some [ at_head ] ->
+            assume_measure_progress head ~iterations:count ~on_entry ~at_head
         | _ -> ());
         (match (entry_model, find_model head) with
         | Some entry_model, Some model ->
             assume_visited_is_a_prefix head ~element:element_type ~visited:before ~entry_model
               ~model
         | _ -> ());
-        (State.with_visited head (Some before), Some count, (before, count)))
+        (with_visited_head, Some count, (before, count)))
   in
   let ended_mark = Query.mark frame.query in
   let cursor = cursor_access.read head in
-  let recursive_callee = Termination.find_recursive_callee head location next.group_member in
-  let ({ frame = after; result = pulled; _ } : Calls.applied) =
-    Calls.call_contract ~recursive_callee head pulling next definition contract
-      [
-        {
-          position = 0;
-          mode = Language.Mode.Mut;
-          origin = None;
-          passed_place = Some cursor_access;
-          type_ = cursor_type;
-          declared_type = cursor_type;
-          term = cursor;
-        };
-      ]
+  let after, pulled =
+    match
+      Calls.apply_call head pulling next ~through:None
+        [
+          {
+            position = 0;
+            mode = Language.Mode.Mut;
+            origin = Some next_origin;
+            passed_place = Some cursor_access;
+            type_ = cursor_type;
+            declared_type = cursor_type;
+            term = cursor;
+          };
+        ]
+    with
+    | Some applied -> applied
+    | None -> Facts.raise_bug "`Cursor.next` did not return"
   in
   let some_variant = Some (Well_known.show_variant Option_some) in
   let has_another = Logic.Is (Encoding.make_constructor_symbol option_type some_variant, pulled) in
@@ -519,15 +480,7 @@ let run_while_loop (frame : State.frame) (loop : while_loop) =
         iterations )
     with
     | Some ([ at_head ], [ on_entry ]), Some iterations ->
-        let last = Facts.declare_fresh head "last" Logic.Int in
-        Facts.assume head
-          Logic.(
-            equal iterations (int 0)
-            ==> less_equal at_head on_entry
-            &&& (greater_equal iterations (int 1)
-                ==> (less_equal (int 0) last
-                    &&& less_equal (add (subtract iterations (int 1)) last) on_entry
-                    &&& less at_head last)));
+        assume_measure_progress head ~iterations ~on_entry ~at_head;
         [ Logic.add on_entry (Logic.int 1) ]
     | _ -> []
   in

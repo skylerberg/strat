@@ -688,8 +688,8 @@ develop as well as make it easier to bootstrap the compiler in parts.
   | `Facts` | The facts of a frame, the source of a clause, and the constructs that the prover cannot read |
   | `Encoding` | A type in the logic: its sort, its range, its constructors and fields, and the types of a frame's locals |
   | `Obligations` | The obligations of a run, and which of them it makes |
-  | `Joins` | The join of the paths that meet |
-  | `Forks` | The branches of a `concurrent` or `parallel` block: each alone, the end of the block, and what an early exit knows of the other branches |
+  | `Kernel` | Conditional branching, path joins, havoc of modified parts, and preserved type invariants |
+  | `Forks` | Execution of `concurrent` and `parallel` blocks, and sibling outcomes on early exit |
   | `Cycles` | The recursion group and the proof group |
   | `Termination` | Size-change termination of a recursion group, measures, and the comparison of a recursive call with a measure |
   | `Contract_axioms` | The contract of a logic function as an axiom |

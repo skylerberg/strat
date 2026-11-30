@@ -355,7 +355,8 @@ let spend_enclosing_change ~before ~(after : State.frame) alternatives ~place_ty
            (fun total (condition, place) ->
              Logic.add total
                (Costs.make_conditional_amount condition
-                  (compute_enclosing_change ~before ~after place ~place_type ~read)))
+                  (compute_enclosing_change ~before:(State.restrict before condition)
+                     ~after:(State.restrict after condition) place ~place_type ~read)))
            Costs.zero parts)
     in
     Counters.spend after (fun (counter : Costs.counter) ->
