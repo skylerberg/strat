@@ -228,57 +228,73 @@ let is_among (ty : Types.ty) types = List.exists (Types.equal ty) types
 let list_parts (environment : State.environment) ty =
   Option.value (Encoding.find_constructors environment ty) ~default:[]
 
-let rec reaches (environment : State.environment) ~target ~seen (ty : Types.ty) =
-  Types.equal ty target
-  || (not (is_among ty seen))
-     && List.exists
-          (fun (_, fields) ->
-            List.exists
-              (fun (_, field_type) -> reaches environment ~target ~seen:(ty :: seen) field_type)
-              fields)
-          (list_parts environment ty)
+type reach = {
+  component : int;
+  is_recursive : bool;
+  has_invariants : bool;
+  has_bounded_scalar : bool;
+}
+
+type components = { reaches : reach Tables.Type_table.t; mutable count : int }
+
+let components =
+  Private_state.make_key (fun () -> { reaches = Tables.Type_table.create 16; count = 0 })
+
+let is_unplaced components ty = not (Tables.Type_table.mem components.reaches ty)
+
+let list_part_types (environment : State.environment) ty =
+  List.concat_map (fun (_, fields) -> List.map snd fields) (list_parts environment ty)
+
+let add_component (environment : State.environment) components members =
+  let is_in_component = is_unplaced components in
+  let part_types = List.concat_map (list_part_types environment) members in
+  let reached_outside =
+    List.filter_map (Tables.Type_table.find_opt components.reaches) part_types
+  in
+  let reach =
+    {
+      component = components.count;
+      is_recursive = List.exists is_in_component part_types;
+      has_invariants =
+        List.exists (fun (reached : reach) -> reached.has_invariants) reached_outside
+        || List.exists
+             (fun member ->
+               Option.is_some (Encoding.find_constructors environment member)
+               && Option.is_some (find_invariants environment member))
+             members;
+      has_bounded_scalar =
+        List.exists (fun (reached : reach) -> reached.has_bounded_scalar) reached_outside
+        || List.exists (fun part -> Option.is_some (Encoding.find_bounds part)) part_types;
+    }
+  in
+  components.count <- components.count + 1;
+  List.iter (fun member -> Tables.Type_table.replace components.reaches member reach) members
+
+let find_reach (environment : State.environment) ty =
+  let components = Private_state.read environment.memos components in
+  match Tables.Type_table.find_opt components.reaches ty with
+  | Some reach -> reach
+  | None ->
+      List.iter
+        (add_component environment components)
+        (Strongly_connected.list_components
+           (module Tables.Type_key)
+           ~list_successors:(fun ty ->
+             List.filter (is_unplaced components) (list_part_types environment ty))
+           [ ty ]);
+      Tables.Type_table.find components.reaches ty
 
 let is_recursive_part (environment : State.environment) ~whole field_type =
-  reaches environment ~target:whole ~seen:[] field_type
+  (find_reach environment field_type).component = (find_reach environment whole).component
 
-let rec exists_in_parts (environment : State.environment) ~seen holds (ty : Types.ty) =
-  match Encoding.find_constructors environment ty with
-  | None -> false
-  | Some shape ->
-      holds ty
-      || List.exists
-           (fun (_, fields) ->
-             List.exists
-               (fun (_, field_type) ->
-                 (not (is_among field_type (ty :: seen)))
-                 && exists_in_parts environment ~seen:(ty :: seen) holds field_type)
-               fields)
-           shape
-
-let has_invariants (environment : State.environment) ty =
-  exists_in_parts environment ~seen:[]
-    (fun part -> Option.is_some (find_invariants environment part))
-    ty
+let has_invariants (environment : State.environment) ty = (find_reach environment ty).has_invariants
 
 let has_bounded_scalar (environment : State.environment) ty =
-  exists_in_parts environment ~seen:[]
-    (fun part ->
-      List.exists
-        (fun (_, fields) ->
-          List.exists
-            (fun (_, field_type) -> Option.is_some (Encoding.find_bounds field_type))
-            fields)
-        (list_parts environment part))
-    ty
-
-let is_recursive (environment : State.environment) ty =
-  List.exists
-    (fun (_, fields) ->
-      List.exists (fun (_, field_type) -> is_recursive_part environment ~whole:ty field_type) fields)
-    (list_parts environment ty)
+  (find_reach environment ty).has_bounded_scalar
 
 let needs_predicate (environment : State.environment) ty =
-  has_invariants environment ty || (is_recursive environment ty && has_bounded_scalar environment ty)
+  let reach = find_reach environment ty in
+  reach.has_invariants || (reach.is_recursive && reach.has_bounded_scalar)
 
 let read_invariants (frame : State.frame) ty term =
   match find_invariants frame.environment ty with

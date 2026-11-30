@@ -4681,6 +4681,8 @@ let () =
       expect_codes Fixtures.Prover.recursive_child_mutated_violates_invariant [ "prover.invariant" ]);
   Harness.test "mutually recursive types keep selector axioms for each type's invariant" (fun () ->
       expect_proven Fixtures.Prover.mutually_recursive_types_keep_their_invariants);
+  Harness.test "a type's validity is decided once per type its parts reach, not once per path"
+    (fun () -> expect_proven Fixtures.Prover.type_reaching_one_part_along_many_paths);
   Harness.test "a call inside a match arm under a quantifier keeps its branch guard" (fun () ->
       expect_not_proven Fixtures.Prover.can_call_respects_branch_guard_under_quantifier
         "prover.ensures");
