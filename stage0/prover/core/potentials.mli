@@ -1,5 +1,5 @@
-val has_potential : State.environment -> Query.t -> ?seen:Types.ty list -> Types.ty -> bool
-val compute_potential : State.frame -> ?seen:Types.ty list -> Types.ty -> Logic.term -> Logic.term
+val has_potential : State.environment -> Query.t -> Types.ty -> bool
+val compute_potential : State.frame -> Types.ty -> Logic.term -> Logic.term
 
 val compute_arguments_potential_change :
   before:State.frame ->
