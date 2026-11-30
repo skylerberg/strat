@@ -9,7 +9,6 @@ val list_diagnostics : t -> Catalog.Interface.t list
 val list_applications : t -> (Syntax.id * Types.application) list
 val record_diagnostic : Catalog.Interface.t list ref -> Catalog.Interface.t -> Catalog.reported
 val list_trait_closure : Lookups.elaboration -> Path.t -> Path.t list
-val split_part : Syntax.expression -> (string * Syntax.name list * bool) option
 val find_bounded_type : t -> Syntax.expression -> Types.ty option
 val elaborate_associated_expression : t -> Syntax.expression -> Types.ty option
 

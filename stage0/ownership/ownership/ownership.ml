@@ -15,11 +15,6 @@ let implements_capability (lookups : Lookups.t) key =
       | None -> false)
   | None -> false
 
-let make_table entries =
-  let table = Hashtbl.create (List.length entries) in
-  List.iter (fun (key, value) -> Hashtbl.replace table key value) entries;
-  table
-
 let check_definition (lookups : Lookups.t) (key : Path.key) : result =
   let interface = lookups.interface.read_interface key in
   let scope = Interface.Impls.read_scope lookups.interface key in
@@ -29,7 +24,6 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
       package = Path.locate_package key.path;
       list_bounds = Interface.Properties.Bounds.of_known scope.bounds;
       mode_keywords = Hashtbl.create 8;
-      bare_names = lazy (make_table (lookups.list_bare_names key));
       places_without_keyword = Hashtbl.create 8;
       names = Context.Local_table.create 32;
       origins = Context.Local_table.create 32;

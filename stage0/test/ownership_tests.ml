@@ -82,7 +82,15 @@ let () =
       expect_one_diagnostic
         (changing ~parts:"scanner.count" ~body:"  let _ = scanner.position")
         "usage.unmodified_part" ~says:"`scanner` need not be `mut`";
-      expect_fine (changing ~parts:"scanner.count" ~body:"  todo"));
+      expect_fine (changing ~parts:"scanner.count" ~body:"  todo");
+      expect_one_diagnostic
+        (scanner
+       ^ "public fn Scanner.step(mut self)\n\
+         \  modifies self.position, self.count\n\
+          {\n\
+         \  self.position = 0\n\
+          }\n")
+        "usage.unmodified_part" ~says:"never changes `self.count`");
   Harness.test "an impl's method without a modifies clause changes only its trait's parts"
     (fun () ->
       expect_one_diagnostic
@@ -653,6 +661,25 @@ let () =
         "ownership.needs_owned");
   Harness.test "a constant can be read, viewed, copied, and returned as a view" (fun () ->
       expect_fine (keep ^ names ^ Fixtures.Ownership.constant_read_viewed_copied_and_returned));
+  List.iter
+    (fun (construct, text, code) ->
+      Harness.test (construct ^ " is moved with `own` on the scrutinee") (fun () ->
+          expect_one_diagnostic text code ~says:"Move `pair` with `own` where `items` is bound"))
+    [
+      ( "a view that a match binds from an owned scrutinee",
+        keep ^ Fixtures.Ownership.view_bound_from_an_owned_scrutinee_moved,
+        "ownership.not_owned" );
+      ( "a view that `is` binds from an owned scrutinee",
+        keep ^ Fixtures.Ownership.view_bound_by_is_from_an_owned_scrutinee_moved,
+        "ownership.not_owned" );
+      ( "a returned view that a match binds from an owned scrutinee",
+        Fixtures.Ownership.view_bound_from_an_owned_scrutinee_returned,
+        "ownership.needs_owned" );
+    ];
+  Harness.test "a view bound from a field of an owned scrutinee is copied, not moved" (fun () ->
+      expect_one_diagnostic
+        (keep ^ Fixtures.Ownership.view_bound_from_a_field_of_an_owned_scrutinee_moved)
+        "ownership.not_owned" ~says:"Copy it instead");
   let bag = Fixtures.Ownership.bag in
   Harness.test "a compound assignment's operand may mutate the target, because it runs first"
     (fun () ->

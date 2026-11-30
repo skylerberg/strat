@@ -6,7 +6,7 @@ module Type_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Types.ty
 end))
 
-type owned_scrutinee = { scrutinee : Mir.source_local; written : Source.origin; is_part : bool }
+type owned_scrutinee = { scrutinee : Mir.source_local; is_part : bool }
 
 type decided_type = {
   plain : bool Lazy.t;
@@ -20,7 +20,6 @@ type context = {
   package : Path.package;
   list_bounds : Interface.Impls.bounds;
   mode_keywords : (Source.node_id, Source.node_id) Hashtbl.t;
-  bare_names : (Mir.node, string) Hashtbl.t Lazy.t;
   places_without_keyword : (Mir.node, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
   origins : Source.origin Local_table.t;
@@ -171,9 +170,14 @@ let find_place context (place : Place.t) : Catalog.Ownership.place =
         place.steps;
   }
 
-let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.place) ~written =
-  match (body.locals.(bound).kind, viewed.root) with
-  | Source { local = binding; mode = Read; is_binding = true; _ }, Local scrutinee_local
+let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.place) =
+  match (body.locals.(bound), viewed.root) with
+  | ( {
+        kind = Source { local = binding; mode = Read; is_binding = true; _ };
+        is_bound_from_a_local = true;
+        _;
+      },
+      Local scrutinee_local )
     when not (List.mem scrutinee_local body.captures) -> (
       match body.locals.(scrutinee_local).kind with
       | Source { local = scrutinee; _ }
@@ -182,27 +186,16 @@ let note_owned_scrutinee context (body : Mir.Graph.body) ~bound ~(viewed : Mir.p
                   (function Mir.Field _ | Variant_field _ -> true | Element _ | Range _ -> false)
                   viewed.projections ->
           Local_table.replace context.owned_scrutinees binding
-            { scrutinee; written; is_part = viewed.projections <> [] }
+            { scrutinee; is_part = viewed.projections <> [] }
       | Source _ | Temporary | Lent _ -> ())
   | _ -> ()
-
-let is_written_as context (written : Source.origin) (root : Catalog.Ownership.root) =
-  let written = Source.locate_origin written in
-  match root with
-  | Self -> Hashtbl.find_opt (Lazy.force context.bare_names) written = Some "self"
-  | Named name -> Hashtbl.find_opt (Lazy.force context.bare_names) written = Some name
-  | Unnamed origin -> Source.locate_origin origin = written
-  | Temporary | Constant _ | Environment -> false
 
 let find_owned_scrutinee context (root : Place.root) : Catalog.Ownership.scrutinee option =
   match root with
   | Local local -> (
       match Local_table.find_opt context.owned_scrutinees local with
       | Some owned ->
-          let scrutinee = find_root context (Local owned.scrutinee) in
-          if is_written_as context owned.written scrutinee then
-            Some { scrutinee; is_part = owned.is_part }
-          else None
+          Some { scrutinee = find_root context (Local owned.scrutinee); is_part = owned.is_part }
       | None -> None)
   | Temporary _ | Constant _ | Environment -> None
 
@@ -245,9 +238,9 @@ let collect context (mir : Mir.Graph.t) ~mode_keywords =
                 (Assign
                    {
                      target = { root = Local bound; projections = [] };
-                     value = Operand (Borrow { place = viewed; mode = Read; origin; _ });
+                     value = Operand (Borrow { place = viewed; mode = Read; _ });
                    }) ->
-                note_owned_scrutinee context body ~bound ~viewed ~written:origin
+                note_owned_scrutinee context body ~bound ~viewed
             | Basic _ | Provide_start _ | Provide_end -> ())
           basic.statements)
       body.blocks

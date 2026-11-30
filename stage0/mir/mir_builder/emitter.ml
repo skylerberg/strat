@@ -76,7 +76,8 @@ let create ?(is_specification = false) ~entry_locals ?(takes_free_locals = false
 
 let allocate_local builder kind type_ origin =
   let local = builder.local_count in
-  Hashtbl.replace builder.infos local { kind; type_; origin; has_several_bindings = false };
+  Hashtbl.replace builder.infos local
+    { kind; type_; origin; has_several_bindings = false; is_bound_from_a_local = false };
   builder.local_count <- local + 1;
   local
 
@@ -571,6 +572,10 @@ let extend_operand builder ~node (operand : Mir.operand) type_ origin =
           assign builder (make_local_place local) (Operand operand) origin;
           Use { place = make_local_place local; type_; origin }
       | Immediate _ | Borrow _ | Take _ -> operand)
+
+let note_bound_from_a_local builder local =
+  Hashtbl.replace builder.infos local
+    { (Hashtbl.find builder.infos local) with is_bound_from_a_local = true }
 
 let note_bound_to_place builder local =
   if Hashtbl.mem builder.bound_to_places local then

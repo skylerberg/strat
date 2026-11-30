@@ -12,6 +12,7 @@ val allocate_temporary : t -> Types.ty -> Core.origin -> Mir.local
 val add_temporary : t -> Mir.local -> unit
 val add_lent_part : t -> Mir.local -> unit
 val note_may_alias : t -> Mir.local -> unit
+val note_bound_from_a_local : t -> Mir.local -> unit
 val make_local_place : Mir.local -> Mir.place
 val find_source : t -> Core.local -> Mir.local option
 val add_source : t -> Core.local -> Mir.local -> unit
