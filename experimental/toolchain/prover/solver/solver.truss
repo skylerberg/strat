@@ -1,0 +1,666 @@
+use prover.logic
+use standard.processes
+use standard.streams
+
+fn version() -> view String {
+  "5.3.3"
+}
+
+fn step_limit_default() -> UInt64 {
+  1000000
+}
+
+fn step_limit_refutation() -> UInt64 {
+  step_limit_default() / 10
+}
+
+fn info_request() -> view String {
+  "(get-info :reason-unknown)\n(get-info :rlimit)\n"
+}
+
+fn end_of_answer() -> view String {
+  "truss.end-of-answer"
+}
+
+fn echo_end_of_answer() -> String {
+  "(echo \"${end_of_answer()}\")\n"
+}
+
+type Sexp =
+  | Atom(text: String)
+  | Group(items: List[Sexp])
+
+public type Unknown =
+  | OutOfSteps
+  | Incomplete(reason: String)
+  derives Equal
+
+public type Answer =
+  | Proven
+  | Falsifiable
+  | Unknown(reason: Unknown)
+  derives Equal
+
+public opaque type Request(query: logic.Query, text: String, is_refutation: Bool)
+
+public type Run(input: String, output: String)
+  derives Equal
+
+public type Solved(answer: Answer, runs: List[Run])
+  derives Equal
+
+type Coprocess(
+  child: processes.Child,
+  input: processes.ChildInput,
+  output: streams.BufferedReader[processes.ChildOutput],
+)
+
+public opaque type Solver(
+  program: String,
+  coprocess: Option[Coprocess],
+  queries_run: UInt64,
+)
+
+fn is_whitespace(byte: UInt8) -> Bool {
+  byte == 32 || byte == 10 || byte == 9 || byte == 13
+}
+
+fn is_delimiter(byte: UInt8) -> Bool {
+  is_whitespace(byte) || byte == 40 || byte == 41
+}
+
+fn slice_bytes(text: String, start: UInt64, stop: UInt64) -> String
+  requires start <= stop && stop <= text.length()
+{
+  String.from_utf8_lossy(text.bytes()[start..stop])
+}
+
+fn find_string_literal_end(text: String, position: UInt64) -> UInt64
+  requires position < text.length()
+  ensures result >= position && result <= text.length()
+{
+  let length = text.length()
+  var index = position + 1
+  while index < length
+    invariant index >= position && index <= length
+  {
+    if text.byte(index) != 34 {
+      index += 1
+    } else if index + 1 < length && text.byte(index + 1) == 34 {
+      index += 2
+    } else {
+      return index + 1
+    }
+  }
+  length
+}
+
+fn read_string_literal(literal: String) -> String
+  uses Panic
+{
+  let length = literal.length()
+  if length < 2 || literal.byte(0) != 34 || literal.byte(length - 1) != 34 {
+    Panic.crash("Solver: Z3 wrote `${literal}` where a string literal belongs")
+  }
+  var bytes: List[UInt8] = List.with_capacity(length)
+  var index: UInt64 = 1
+  while index < length - 1 {
+    let byte = literal.byte(index)
+    mut bytes.push(byte)
+    if byte == 34 {
+      index += 2
+    } else {
+      index += 1
+    }
+  }
+  String.from_utf8_lossy(bytes)
+}
+
+fn skip_whitespace(text: String, position: mut UInt64)
+  requires position <= text.length()
+  ensures position >= old(position) && position <= text.length()
+{
+  let length = text.length()
+  while position < length && is_whitespace(text.byte(position))
+    invariant position >= old(position) && position <= length
+  {
+    position += 1
+  }
+}
+
+fn parse_one_sexp(text: String, position: mut UInt64) -> Option[Sexp]
+  requires position <= text.length()
+  ensures position <= text.length()
+  uses RunForever
+{
+  let length = text.length()
+  skip_whitespace(text, position: mut position)
+  if position >= length {
+    return None
+  }
+  let byte = text.byte(position)
+  if byte == 40 {
+    position += 1
+    var items: List[Sexp] = []
+    while true
+      invariant position <= length
+    {
+      skip_whitespace(text, position: mut position)
+      if position >= length {
+        return Some(Sexp.Group(items: own items))
+      }
+      if text.byte(position) == 41 {
+        position += 1
+        return Some(Sexp.Group(items: own items))
+      }
+      match parse_one_sexp(text, position: mut position) {
+        Some(item) => mut items.push(own item)
+        None => return Some(Sexp.Group(items: own items))
+      }
+    }
+  } else if byte == 34 {
+    let start = position
+    let stop = find_string_literal_end(text, position: start)
+    position = stop
+    Some(Sexp.Atom(text: slice_bytes(text, start: start, stop: stop)))
+  } else {
+    let start = position
+    while position < length && !is_delimiter(text.byte(position))
+      invariant start <= position && position <= length
+    {
+      position += 1
+    }
+    Some(Sexp.Atom(text: slice_bytes(text, start: start, stop: position)))
+  }
+}
+
+fn parse_sexps(text: String) -> List[Sexp]
+  uses RunForever
+{
+  var position: UInt64 = 0
+  var sexps: List[Sexp] = []
+  while true
+    invariant position <= text.length()
+  {
+    match parse_one_sexp(text, position: mut position) {
+      Some(item) => mut sexps.push(own item)
+      None => return sexps
+    }
+  }
+}
+
+fn make_header(step_limit: UInt64) -> String {
+  "(set-option :smt.random_seed 0)\n(set-option :sat.random_seed 0)\n(set-option :rlimit ${step_limit})\n"
+}
+
+fn start_z3(program: String) -> Result[Coprocess, SystemError]
+  uses Processes
+{
+  let command = processes.Command.new(program)
+    .argument("-in")
+    .argument("-smt2")
+    .input(processes.Redirect.Pipe)
+    .output(processes.Redirect.Pipe)
+    .error_output(processes.Redirect.Inherit)
+  var child = Processes.spawn(command)?
+  let input = match mut child.take_input() {
+    Some(input) => own input
+    None => return Err(SystemError.Closed)
+  }
+  let output = match mut child.take_output() {
+    Some(output) => own output
+    None => return Err(SystemError.Closed)
+  }
+  Ok(Coprocess(
+    child: own child,
+    input: own input,
+    output: streams.BufferedReader.new(own output),
+  ))
+}
+
+fn stop_coprocess(coprocess: own Coprocess)
+  uses Handles
+{
+  var process = own coprocess
+  let _ = own process.input.close()
+  let _ = mut process.child.signal(processes.Signal.Kill)
+  let _ = mut process.child.wait()
+}
+
+fn converse(coprocess: mut Coprocess, text: String, until: String) -> Result[String, String]
+  uses Handles, RunForever
+{
+  match mut coprocess.input.write_text(text) {
+    Ok(_) => {}
+    Err(_) => return Err("")
+  }
+  var collected = ""
+  while true {
+    match mut coprocess.output.read_line() {
+      Ok(Some(line)) => {
+        if line == until {
+          return Ok(own collected)
+        }
+        mut collected.push(line)
+        mut collected.push("\n")
+      }
+      Ok(None) => return Err(own collected)
+      Err(_) => return Err(own collected)
+    }
+  }
+}
+
+fn read_version(output: String) -> Option[String]
+  uses Panic, RunForever
+{
+  let sexps = parse_sexps(output)
+  if sexps.length() != 1 {
+    return None
+  }
+  match sexps[0] {
+    Group(items) => {
+      if items.length() != 2 {
+        return None
+      }
+      match items[0] {
+        Atom(name) => {
+          if name != ":version" {
+            return None
+          }
+        }
+        Group(_) => return None
+      }
+      match items[1] {
+        Atom(literal) => {
+          if !literal.starts_with("\"") {
+            return None
+          }
+          let decoded = read_string_literal(literal)
+          let parts = decoded.split(" ")
+          if parts.is_empty() {
+            None
+          } else {
+            Some(parts[0].copy())
+          }
+        }
+        Group(_) => None
+      }
+    }
+    Atom(_) => None
+  }
+}
+
+fn format_not_run_error(program: String) -> String {
+  "The prover needs Z3 ${version()}, and `${program}` could not be run. Install it, or set TRUSS_Z3 to its path."
+}
+
+public fn find() -> Result[Solver, String]
+  uses Environment, Processes, Handles, Panic, RunForever
+{
+  let program = match Environment.variable("TRUSS_Z3") {
+    Some(value) => if value.is_empty() { "z3" } else { own value }
+    None => "z3"
+  }
+  var coprocess = match start_z3(program) {
+    Ok(started) => own started
+    Err(_) => return Err(format_not_run_error(program))
+  }
+  let probe = "(get-info :version)\n${echo_end_of_answer()}"
+  match converse(mut coprocess, text: probe, until: end_of_answer().copy()) {
+    Ok(output) => {
+      match read_version(output) {
+        Some(actual) => {
+          if actual == version() {
+            Ok(Solver(program: own program, coprocess: Some(own coprocess), queries_run: 0))
+          } else {
+            stop_coprocess(own coprocess)
+            Err(
+              "The prover is pinned to Z3 ${version()}, since another version can answer differently, but `${program}` answers `(get-info :version)` with `${output.trim()}`.",
+            )
+          }
+        }
+        None => {
+          stop_coprocess(own coprocess)
+          Err(
+            "The prover is pinned to Z3 ${version()}, since another version can answer differently, but `${program}` answers `(get-info :version)` with `${output.trim()}`.",
+          )
+        }
+      }
+    }
+    Err(_) => {
+      stop_coprocess(own coprocess)
+      Err(format_not_run_error(program))
+    }
+  }
+}
+
+public fn stop(solver: mut Solver)
+  uses Handles
+{
+  match mut solver.coprocess.take() {
+    Some(coprocess) => stop_coprocess(own coprocess)
+    None => {}
+  }
+}
+
+public fn count_queries_run(solver: Solver) -> UInt64 {
+  solver.queries_run
+}
+
+fn answer_from(solver: mut Solver, input: String) -> String
+  uses Processes, Handles, Panic, RunForever
+{
+  var coprocess = match mut solver.coprocess.take() {
+    Some(existing) => own existing
+    None => match start_z3(solver.program) {
+      Ok(started) => own started
+      Err(_) => Panic.crash("Solver: `${solver.program}` could not be started")
+    }
+  }
+  let message = "${input}${echo_end_of_answer()}(reset)\n"
+  match converse(mut coprocess, text: message, until: end_of_answer().copy()) {
+    Ok(output) => {
+      solver.coprocess = Some(own coprocess)
+      output
+    }
+    Err(output) => {
+      stop_coprocess(own coprocess)
+      Panic.crash("Solver: Z3 stopped without answering a query, after writing `${output.trim()}`")
+    }
+  }
+}
+
+public fn make_request(query: logic.Query) -> Request
+  uses Panic, RunForever
+{
+  Request(query: query.copy(), text: logic.show_query(query), is_refutation: false)
+}
+
+public fn make_refutation_request(query: logic.Query) -> Request
+  uses Panic, RunForever
+{
+  Request(query: query.copy(), text: logic.show_query(query), is_refutation: true)
+}
+
+fn count_steps(request: Request) -> UInt64 {
+  if request.is_refutation {
+    step_limit_refutation()
+  } else {
+    step_limit_default()
+  }
+}
+
+fn make_input(step_limit: UInt64, text: String) -> String {
+  "${make_header(step_limit)}${text}${info_request()}"
+}
+
+fn make_e_matching_input(step_limit: UInt64, text: String) -> String {
+  "(set-option :auto_config false)\n(set-option :smt.mbqi false)\n${make_input(step_limit, text: text)}(set-option :auto_config true)\n(set-option :smt.mbqi true)\n"
+}
+
+public fn show_input(request: Request) -> String {
+  make_input(count_steps(request), text: request.text)
+}
+
+fn find_info(answers: List[Sexp], keyword: String) -> Option[String] {
+  for index in 0..answers.length() {
+    match answers[index] {
+      Group(items) => {
+        if items.length() == 2 {
+          match items[0] {
+            Atom(name) => {
+              if name == keyword {
+                match items[1] {
+                  Atom(value) => return Some(value.copy())
+                  Group(_) => {}
+                }
+              }
+            }
+            Group(_) => {}
+          }
+        }
+      }
+      Atom(_) => {}
+    }
+  }
+  None
+}
+
+fn read_unknown(step_limit: UInt64, answers: List[Sexp]) -> Unknown
+  uses Panic
+{
+  match find_info(answers, keyword: ":rlimit") {
+    Some(steps_used_text) => {
+      match find_info(answers, keyword: ":reason-unknown") {
+        Some(reason) => {
+          match UInt64.parse(steps_used_text) {
+            Ok(steps_used) => {
+              if steps_used >= step_limit {
+                Unknown.OutOfSteps
+              } else {
+                Unknown.Incomplete(reason: read_string_literal(reason))
+              }
+            }
+            Err(_) => Panic.crash("Solver: Z3 counted `${steps_used_text}` steps")
+          }
+        }
+        None => Panic.crash("Solver: Z3 answered unknown without its reason and its count of steps")
+      }
+    }
+    None => Panic.crash("Solver: Z3 answered unknown without its reason and its count of steps")
+  }
+}
+
+fn is_error_sexp(sexp: Sexp) -> Bool {
+  match sexp {
+    Group(items) => {
+      if items.is_empty() {
+        false
+      } else {
+        match items[0] {
+          Atom(name) => name == "error"
+          Group(_) => false
+        }
+      }
+    }
+    Atom(_) => false
+  }
+}
+
+fn read_answer(step_limit: UInt64, output: String) -> Answer
+  uses Panic, RunForever
+{
+  let answers = parse_sexps(output)
+  for index in 0..answers.length() {
+    if is_error_sexp(answers[index]) {
+      Panic.crash("Solver: Z3 answered a query with `${output.trim()}`")
+    }
+  }
+  if answers.is_empty() {
+    Panic.crash("Solver: Z3's output `${output.trim()}` is no answer")
+  }
+  match answers[0] {
+    Atom(status) => {
+      if status == "unsat" {
+        Answer.Proven
+      } else if status == "sat" {
+        Answer.Falsifiable
+      } else if status == "unknown" {
+        Answer.Unknown(reason: read_unknown(step_limit, answers: answers[1..]))
+      } else {
+        Panic.crash("Solver: Z3's output `${output.trim()}` is no answer")
+      }
+    }
+    Group(_) => Panic.crash("Solver: Z3's output `${output.trim()}` is no answer")
+  }
+}
+
+fn query_has_quantified_facts(query: logic.Query) -> Bool
+  uses RunForever
+{
+  for index in 0..query.facts.length() {
+    if logic.has_quantifier(query.facts[index]) {
+      return true
+    }
+  }
+  false
+}
+
+fn run_check[State](
+  state: mut State,
+  step_limit: UInt64,
+  input: String,
+  runs: mut List[Run],
+  answer_query: (fn(mut State, String) -> String uses generic Granted),
+) -> Answer
+  uses Panic, RunForever, generic Granted
+{
+  let output = answer_query(mut state, input)
+  mut runs.push(Run(input: input.copy(), output: output.copy()))
+  read_answer(step_limit, output: output)
+}
+
+fn solve_one[State](
+  state: mut State,
+  request: Request,
+  answer_query: (fn(mut State, String) -> String uses generic Granted),
+) -> Solved
+  uses Panic, RunForever, generic Granted
+{
+  var runs: List[Run] = []
+  let step_limit = count_steps(request)
+  let has_quantified_facts = query_has_quantified_facts(request.query)
+  let initial = run_check(
+    mut state,
+    step_limit: step_limit,
+    input: make_input(step_limit, text: request.text),
+    runs: mut runs,
+    answer_query: answer_query,
+  )
+  let answer = match initial {
+    Unknown(reason) => {
+      if request.is_refutation {
+        Answer.Unknown(reason: reason.copy())
+      } else {
+        let proven_from_ground = if has_quantified_facts {
+          let ground_query = logic.remove_quantified_facts(request.query)
+          let ground_input = make_input(step_limit, text: logic.show_query(ground_query))
+          run_check(
+            mut state,
+            step_limit: step_limit,
+            input: ground_input,
+            runs: mut runs,
+            answer_query: answer_query,
+          ) == Answer.Proven
+        } else {
+          false
+        }
+        if proven_from_ground {
+          Answer.Proven
+        } else {
+          match reason {
+            OutOfSteps => {
+              let proven_by_e_matching = if has_quantified_facts {
+                let e_matching_input = make_e_matching_input(step_limit, text: request.text)
+                run_check(
+                  mut state,
+                  step_limit: step_limit,
+                  input: e_matching_input,
+                  runs: mut runs,
+                  answer_query: answer_query,
+                ) == Answer.Proven
+              } else {
+                false
+              }
+              if proven_by_e_matching {
+                Answer.Proven
+              } else {
+                let conjuncts = logic.list_conjunct_queries(request.query)
+                if conjuncts.is_empty() {
+                  Answer.Unknown(reason: Unknown.OutOfSteps)
+                } else {
+                  var all_proven = true
+                  var index: UInt64 = 0
+                  while all_proven && index < conjuncts.length() {
+                    let conjunct_input =
+                      make_input(step_limit, text: logic.show_query(conjuncts[index]))
+                    if run_check(
+                      mut state,
+                      step_limit: step_limit,
+                      input: conjunct_input,
+                      runs: mut runs,
+                      answer_query: answer_query,
+                    ) != Answer.Proven {
+                      all_proven = false
+                    }
+                    index += 1
+                  }
+                  if all_proven {
+                    Answer.Proven
+                  } else {
+                    Answer.Unknown(reason: Unknown.OutOfSteps)
+                  }
+                }
+              }
+            }
+            Incomplete(_) => Answer.Unknown(reason: reason.copy())
+          }
+        }
+      }
+    }
+    _ => initial.copy()
+  }
+  Solved(answer: own answer, runs: own runs)
+}
+
+fn solve_all_with_state[State](
+  state: mut State,
+  requests: List[Request],
+  answer_query: (fn(mut State, String) -> String uses generic Granted),
+) -> List[Solved]
+  uses Panic, RunForever, generic Granted
+{
+  var by_input: Map[String, Solved] = [:]
+  var outcomes: List[Solved] = List.with_capacity(requests.length())
+  for index in 0..requests.length() {
+    let request = requests[index]
+    let input = show_input(request)
+    match by_input.get(input) {
+      Some(outcome) => mut outcomes.push(outcome.copy())
+      None => {
+        let outcome = solve_one(mut state, request: request, answer_query: answer_query)
+        mut by_input.insert(own input, value: outcome.copy())
+        mut outcomes.push(own outcome)
+      }
+    }
+  }
+  outcomes
+}
+
+public fn solve_all_with(
+  requests: List[Request],
+  answer_query: (fn(String) -> String uses generic Granted),
+) -> List[Solved]
+  uses Panic, RunForever, generic Granted
+{
+  var unused = Unit
+  solve_all_with_state(mut unused, requests: requests, answer_query: fn(
+    unused_state: mut Unit,
+    input: String,
+  ) {
+    let _ = unused_state
+    answer_query(input)
+  })
+}
+
+public fn solve_all(solver: mut Solver, requests: List[Request]) -> List[Solved]
+  uses Processes, Handles, Panic, RunForever
+{
+  solve_all_with_state(mut solver, requests: requests, answer_query: fn(
+    current: mut Solver,
+    input: String,
+  ) {
+    current.queries_run = current.queries_run.saturating_add(1)
+    answer_from(mut current, input: input)
+  })
+}
