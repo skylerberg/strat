@@ -279,76 +279,74 @@ type term_printer = {
   list_triggers : (symbol * sort) list -> term list -> term -> term list list;
 }
 
-let rec print_term printer bound buffer term =
-  let add = Buffer.add_string buffer in
+let rec print_term printer bound write term =
   match term with
   | Symbol name -> (
       match List.assoc_opt name bound with
-      | Some canonical -> add canonical
-      | None -> add (printer.render_symbol name))
-  | Integer value -> add (show_integer value)
-  | Boolean value -> add (if value then "true" else "false")
-  | Bits (width, value) -> add (show_bits width value)
+      | Some canonical -> write canonical
+      | None -> write (printer.render_symbol name))
+  | Integer value -> write (show_integer value)
+  | Boolean value -> write (if value then "true" else "false")
+  | Bits (width, value) -> write (show_bits width value)
   | Apply (name, arguments) ->
-      print_application printer bound buffer (printer.render_symbol name) arguments
+      print_application printer bound write (printer.render_symbol name) arguments
   | Operation (operator, arguments) ->
-      print_application printer bound buffer (render_operator operator) arguments
+      print_application printer bound write (render_operator operator) arguments
   | Is (constructor, argument) ->
-      print_application printer bound buffer
+      print_application printer bound write
         (Printf.sprintf "(_ is %s)" (printer.render_symbol constructor))
         [ argument ]
   | Forall (variables, trigger, body) ->
-      print_quantifier printer bound buffer "forall" variables trigger body
-  | Exists (variables, body) -> print_quantifier printer bound buffer "exists" variables [] body
+      print_quantifier printer bound write "forall" variables trigger body
+  | Exists (variables, body) -> print_quantifier printer bound write "exists" variables [] body
 
-and print_application printer bound buffer head = function
-  | [] -> Buffer.add_string buffer head
+and print_application printer bound write head = function
+  | [] -> write head
   | arguments ->
-      Buffer.add_string buffer "(";
-      Buffer.add_string buffer head;
+      write "(";
+      write head;
       List.iter
         (fun argument ->
-          Buffer.add_string buffer " ";
-          print_term printer bound buffer argument)
+          write " ";
+          print_term printer bound write argument)
         arguments;
-      Buffer.add_string buffer ")"
+      write ")"
 
-and print_quantifier printer bound buffer word variables trigger body =
-  let add = Buffer.add_string buffer in
+and print_quantifier printer bound write word variables trigger body =
   let depth = List.length bound in
   let named =
     List.mapi
       (fun index (name, sort) -> (name, printer.name_binder (depth + index) name, sort))
       variables
   in
-  add "(";
-  add word;
-  add " (";
+  write "(";
+  write word;
+  write " (";
   List.iteri
     (fun index (_, canonical, sort) ->
-      if index > 0 then add " ";
-      add (Printf.sprintf "(%s %s)" canonical (printer.render_sort sort)))
+      if index > 0 then write " ";
+      write (Printf.sprintf "(%s %s)" canonical (printer.render_sort sort)))
     named;
-  add ") ";
+  write ") ";
   let bound = List.map (fun (name, canonical, _) -> (name, canonical)) named @ bound in
   match printer.list_triggers variables trigger body with
   | [] ->
-      print_term printer bound buffer body;
-      add ")"
+      print_term printer bound write body;
+      write ")"
   | triggers ->
-      add "(! ";
-      print_term printer bound buffer body;
+      write "(! ";
+      print_term printer bound write body;
       List.iter
         (fun trigger ->
-          add " :pattern (";
+          write " :pattern (";
           List.iteri
             (fun index term ->
-              if index > 0 then add " ";
-              print_term printer bound buffer term)
+              if index > 0 then write " ";
+              print_term printer bound write term)
             trigger;
-          add ")")
+          write ")")
         triggers;
-      add "))"
+      write "))"
 
 let render_smt_sort ~render_named = function
   | Int -> "Int"
@@ -435,7 +433,7 @@ and show_term term =
       name_binder = (fun _ name -> show_symbol name);
       list_triggers = (fun _ _ _ -> []);
     }
-    [] buffer term;
+    [] (Buffer.add_string buffer) term;
   Buffer.contents buffer
 
 let int value = Integer (Z.of_int value)
@@ -1097,6 +1095,8 @@ let declare_derived ~find_signature ~list_constructors query =
   reach_term query.goal;
   { query with declarations = query.declarations @ List.rev !derived }
 
+let max_query_bytes = 2 * 1024 * 1024
+
 type numbering = {
   declared : declaration Symbol_table.t;
   datatypes : (symbol * (symbol * sort) list) list Sort_table.t;
@@ -1107,7 +1107,18 @@ type numbering = {
   definition_bodies : string Symbol_table.t;
   sort_names : string Sort_table.t;
   sort_order : sort Dynarray.t;
+  mutable rendered_bytes : int;
 }
+
+let charge_bytes numbering count =
+  numbering.rendered_bytes <- numbering.rendered_bytes + count;
+  if numbering.rendered_bytes > max_query_bytes then
+    Compiler_bug.raise_bug ~stage:"Prover" "the rendered SMT-LIB2 query exceeds the %d-byte limit"
+      max_query_bytes
+
+let write_to_buffer numbering buffer text =
+  charge_bytes numbering (String.length text);
+  Buffer.add_string buffer text
 
 let list_conjunct_queries query =
   let rec list_conjuncts = function
@@ -1190,7 +1201,9 @@ and print numbering bound buffer term =
       name_binder = (fun index _ -> Printf.sprintf "b%d" index);
       list_triggers = choose_triggers ~is_triggering:numbering.is_triggering;
     }
-    bound buffer term
+    bound
+    (write_to_buffer numbering buffer)
+    term
 
 let number_symbols query =
   let declared = Symbol_table.create 64 in
@@ -1225,82 +1238,108 @@ let number_symbols query =
     definition_bodies = Symbol_table.create 8;
     sort_names = Sort_table.create 8;
     sort_order = Dynarray.create ();
+    rendered_bytes = 0;
   }
 
 let show_query query =
   let numbering = number_symbols query in
   let render_assertion term =
     let buffer = Buffer.create 128 in
-    Buffer.add_string buffer "(assert ";
+    let write = write_to_buffer numbering buffer in
+    write "(assert ";
     print numbering [] buffer term;
-    Buffer.add_string buffer ")\n";
+    write ")\n";
     Buffer.contents buffer
   in
   let negated_goal = render_assertion (not_ query.goal) in
-  let assertions = List.map render_assertion query.facts @ [ negated_goal ] in
-  let declarations =
-    List.map
-      (fun name ->
-        let canonical = Symbol_table.find numbering.symbol_names name in
-        match Symbol_table.find numbering.declared name with
-        | Constant (_, sort) ->
-            Printf.sprintf "(declare-fun %s () %s)\n" canonical (render_sort_name numbering sort)
-        | Function (_, inputs, output) ->
-            Printf.sprintf "(declare-fun %s (%s) %s)\n" canonical
-              (String.concat " " (List.map (render_sort_name numbering) inputs))
-              (render_sort_name numbering output)
-        | Definition { parameters; result; _ } ->
-            Printf.sprintf "(define-fun %s (%s) %s %s)\n" canonical
-              (String.concat " "
-                 (List.mapi
-                    (fun index (_, sort) ->
-                      Printf.sprintf "(b%d %s)" index (render_sort_name numbering sort))
-                    parameters))
-              (render_sort_name numbering result)
-              (Symbol_table.find numbering.definition_bodies name)
-        | Datatype _ -> "")
-      (Dynarray.to_list numbering.symbol_order)
-  in
+  let fact_assertions = List.map render_assertion query.facts in
+  let output = Buffer.create (min (numbering.rendered_bytes + 128) max_query_bytes) in
+  let write = write_to_buffer numbering output in
   let sort_order = Dynarray.to_list numbering.sort_order in
-  let uninterpreted_sorts =
-    List.filter_map
-      (fun name ->
-        if Sort_table.mem numbering.datatypes name then None
-        else Some (Sort_table.find numbering.sort_names name))
-      sort_order
-  in
-  let sorts = List.map (Printf.sprintf "(declare-sort %s 0)\n") uninterpreted_sorts in
+  List.iter
+    (fun name ->
+      if not (Sort_table.mem numbering.datatypes name) then begin
+        write "(declare-sort ";
+        write (Sort_table.find numbering.sort_names name);
+        write " 0)\n"
+      end)
+    sort_order;
   let datatypes = List.filter (Sort_table.mem numbering.datatypes) sort_order in
-  let datatype_block =
-    match datatypes with
-    | [] -> []
-    | _ ->
-        let heads =
-          List.map
-            (fun name -> Printf.sprintf "(%s 0)" (Sort_table.find numbering.sort_names name))
-            datatypes
-        in
-        let render_body name =
+  (match datatypes with
+  | [] -> ()
+  | _ ->
+      write "(declare-datatypes (";
+      List.iteri
+        (fun index name ->
+          if index > 0 then write " ";
+          write "(";
+          write (Sort_table.find numbering.sort_names name);
+          write " 0)")
+        datatypes;
+      write ") (";
+      List.iteri
+        (fun index name ->
+          if index > 0 then write " ";
           let sort = Sort_table.find numbering.sort_names name in
-          let constructors =
-            List.mapi
-              (fun index (_, fields) ->
-                let constructor = Printf.sprintf "%s_c%d" sort index in
-                let fields =
-                  List.mapi
-                    (fun field (_, field_sort) ->
-                      Printf.sprintf " (%s_f%d %s)" constructor field
-                        (render_sort_name numbering field_sort))
-                    fields
-                in
-                "(" ^ constructor ^ String.concat "" fields ^ ")")
-              (Sort_table.find numbering.datatypes name)
-          in
-          "(" ^ String.concat " " constructors ^ ")"
-        in
-        [
-          Printf.sprintf "(declare-datatypes (%s) (%s))\n" (String.concat " " heads)
-            (String.concat " " (List.map render_body datatypes));
-        ]
-  in
-  String.concat "" (sorts @ datatype_block @ declarations @ assertions) ^ "(check-sat)\n"
+          write "(";
+          List.iteri
+            (fun constructor_index (_, fields) ->
+              if constructor_index > 0 then write " ";
+              let constructor = Printf.sprintf "%s_c%d" sort constructor_index in
+              write "(";
+              write constructor;
+              List.iteri
+                (fun field_index (_, field_sort) ->
+                  write (Printf.sprintf " (%s_f%d " constructor field_index);
+                  write (render_sort_name numbering field_sort);
+                  write ")")
+                fields;
+              write ")")
+            (Sort_table.find numbering.datatypes name);
+          write ")")
+        datatypes;
+      write "))\n");
+  Dynarray.iter
+    (fun name ->
+      let canonical = Symbol_table.find numbering.symbol_names name in
+      match Symbol_table.find numbering.declared name with
+      | Constant (_, sort) ->
+          write "(declare-fun ";
+          write canonical;
+          write " () ";
+          write (render_sort_name numbering sort);
+          write ")\n"
+      | Function (_, inputs, output_sort) ->
+          write "(declare-fun ";
+          write canonical;
+          write " (";
+          List.iteri
+            (fun index sort ->
+              if index > 0 then write " ";
+              write (render_sort_name numbering sort))
+            inputs;
+          write ") ";
+          write (render_sort_name numbering output_sort);
+          write ")\n"
+      | Definition { parameters; result; _ } ->
+          write "(define-fun ";
+          write canonical;
+          write " (";
+          List.iteri
+            (fun index (_, sort) ->
+              if index > 0 then write " ";
+              write (Printf.sprintf "(b%d " index);
+              write (render_sort_name numbering sort);
+              write ")")
+            parameters;
+          write ") ";
+          write (render_sort_name numbering result);
+          write " ";
+          Buffer.add_string output (Symbol_table.find numbering.definition_bodies name);
+          write ")\n"
+      | Datatype _ -> ())
+    numbering.symbol_order;
+  List.iter (Buffer.add_string output) fact_assertions;
+  Buffer.add_string output negated_goal;
+  write "(check-sat)\n";
+  Buffer.contents output
