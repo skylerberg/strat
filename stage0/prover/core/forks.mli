@@ -6,4 +6,4 @@ type branch = {
   list_changed_parts : State.frame -> State.changed_part list;
 }
 
-val read : State.frame -> concurrent:bool -> branch list -> State.frame option
+val read : State.frame -> Source.origin -> concurrent:bool -> branch list -> State.frame option

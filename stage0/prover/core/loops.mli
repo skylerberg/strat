@@ -34,8 +34,6 @@ type for_loop = {
   bind_parts : State.frame -> State.frame;
 }
 
-val havoc : State.frame -> State.changed_part list -> State.frame
-
 val keep_holding_clauses :
   State.environment -> Query.t -> Mir.loop_clause list -> Mir.loop_clause list
 

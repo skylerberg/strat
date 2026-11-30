@@ -4854,3 +4854,265 @@ let () =
          fn check_tagged(tagged: Tagged) -> Bool {\n\
         \  tagged.tag >= 0 && holds(tagged.tree)\n\
          }\n")
+
+let () =
+  Harness.test
+    "concurrent early exits preserve invariants of disjoint fields and allow sibling races"
+    (fun () ->
+      expect_proven
+        "type Positive(value: Int64)\n\
+        \  invariant value > 0\n\n\
+         type Triple(a: Int64, b: Positive, c: Positive)\n\n\
+         fn update_disjoint_fields(triple: mut Triple) -> Int64\n\
+        \  uses Tasks\n\
+         {\n\
+        \  concurrent {\n\
+        \    {\n\
+        \      triple.a = 1\n\
+        \      return 0\n\
+        \    }\n\
+        \    triple.b = Positive(value: 2)\n\
+        \    triple.c = Positive(value: 3)\n\
+        \  }\n\
+         }\n";
+      expect_not_proven
+        "fn race_both(first: mut Int64, second: mut Int64) -> Int64\n\
+        \  requires first == 0 && second == 0\n\
+        \  ensures first == 0 || second == 0\n\
+        \  uses Tasks\n\
+         {\n\
+        \  concurrent {\n\
+        \    {\n\
+        \      first = 1\n\
+        \      return 1\n\
+        \    }\n\
+        \    {\n\
+        \      second = 1\n\
+        \      return 2\n\
+        \    }\n\
+        \  }\n\
+         }\n"
+        "prover.ensures");
+  Harness.test
+    "lending from inside `concurrent` or `provide mut` forgets concurrent and provided mutations"
+    (fun () ->
+      expect_not_proven
+        "type Box(value: UInt64)\n\n\
+         fn Box.slot(mut self, count: mut Int64) lends mut UInt64\n\
+        \  uses Tasks\n\
+        \  requires count < 100\n\
+        \  ensures result == old(self.value) && count == old(count)\n\
+         {\n\
+        \  concurrent {\n\
+        \    count += 1\n\
+        \    return mut self.value\n\
+        \  }\n\
+         }\n"
+        "prover.ensures";
+      expect_not_proven
+        "capability Fetch {\n\
+        \  fn get() -> UInt64\n\
+         }\n\n\
+         type Counted(calls: UInt64)\n\n\
+         impl Fetch for Counted {\n\
+        \  fn get(mut self) -> UInt64 {\n\
+        \    self.calls = self.calls.saturating_add(1)\n\
+        \    7\n\
+        \  }\n\
+         }\n\n\
+         type Box(value: UInt64)\n\n\
+         fn Box.slot(mut self, counted: mut Counted) lends mut UInt64\n\
+        \  ensures result == old(self.value) && counted.calls == old(counted.calls)\n\
+         {\n\
+        \  provide mut counted {\n\
+        \    let _ = Fetch.get()\n\
+        \    return mut self.value\n\
+        \  }\n\
+         }\n"
+        "prover.ensures");
+  Harness.test "providing a value checks its type invariant on entry" (fun () ->
+      expect_not_proven
+        "capability Check {\n\
+        \  fn ok() -> Bool\n\
+        \    ensures result == true\n\
+         }\n\n\
+         type Pair(a: Int64, b: Int64)\n\
+        \  invariant a == b\n\n\
+         impl Check for Pair {\n\
+        \  fn ok(mut self) -> Bool {\n\
+        \    self.a == self.b\n\
+        \  }\n\
+         }\n\n\
+         fn broken_provider() -> Bool\n\
+        \  ensures result == true\n\
+         {\n\
+        \  var pair = Pair(a: 1, b: 1)\n\
+        \  pair.a = 2\n\
+        \  provide mut pair {\n\
+        \    Check.ok()\n\
+        \  }\n\
+         }\n"
+        "prover.invariant");
+  Harness.test "concurrent constructs check `uses Tasks unless` conditions" (fun () ->
+      expect_proven
+        "fn run_when_allowed(flag: Int64)\n\
+        \  uses Tasks unless flag > 0\n\
+         {\n\
+        \  if flag <= 0 {\n\
+        \    concurrent {\n\
+        \      let _ = 1\n\
+        \      let _ = 2\n\
+        \    }\n\
+        \  }\n\
+         }\n";
+      expect_not_proven
+        "fn run_where_ruled_out(flag: Int64)\n\
+        \  uses Tasks unless flag > 0\n\
+         {\n\
+        \  concurrent {\n\
+        \    let _ = 1\n\
+        \    let _ = 2\n\
+        \  }\n\
+         }\n"
+        "prover.capability_condition");
+  Harness.test "cursor loops check cursor invariants, capability conditions, and `visited` measures"
+    (fun () ->
+      expect_proven
+        "type Countdown(remaining: Int64)\n\
+        \  invariant self.remaining >= 0\n\n\
+         impl Cursor for Countdown {\n\
+        \  type Element = Int64\n\n\
+        \  fn next(mut self) -> Option[Int64]\n\
+        \    ensures result is Some(_) ==> self.remaining == old(self.remaining) - 1 && \
+         old(self.remaining) > 0\n\
+        \    ensures result is None ==> self.remaining == 0 && old(self.remaining) == 0\n\
+        \  {\n\
+        \    if self.remaining > 0 {\n\
+        \      self.remaining -= 1\n\
+        \      Some(self.remaining)\n\
+        \    } else {\n\
+        \      None\n\
+        \    }\n\
+        \  }\n\
+         }\n\n\
+         fn drain(limit: Int64)\n\
+        \  requires limit >= 0\n\
+         {\n\
+        \  var cursor = Countdown(remaining: limit)\n\
+        \  for _ in mut cursor\n\
+        \    invariant cursor.remaining + visited.length() == limit\n\
+        \    decreases limit - visited.length()\n\
+        \  {\n\
+        \  }\n\
+         }\n";
+      expect_not_proven
+        "type PositiveCursor(value: Int64)\n\
+        \  invariant self.value > 0\n\n\
+         impl Cursor for PositiveCursor {\n\
+        \  type Element = Int64\n\n\
+        \  fn next(mut self) -> Option[Int64]\n\
+        \    ensures old(self.value) > 0\n\
+        \  {\n\
+        \    None\n\
+        \  }\n\
+         }\n\n\
+         fn broken_cursor(fallback: Int64) -> Int64\n\
+        \  ensures result == 999\n\
+         {\n\
+        \  var cursor = PositiveCursor(value: 1)\n\
+        \  cursor.value = -1\n\
+        \  for _ in cursor\n\
+        \    invariant cursor.value == -1\n\
+        \    decreases 1\n\
+        \  {\n\
+        \  }\n\
+        \  if cursor.value > 0 { 999 } else { fallback }\n\
+         }\n"
+        "prover.invariant";
+      expect_not_proven
+        "type EmptyCursor()\n\n\
+         impl Cursor for EmptyCursor {\n\
+        \  type Element = Int64\n\n\
+        \  fn next(mut self) -> Option[Int64] {\n\
+        \    None\n\
+        \  }\n\
+         }\n\n\
+         fn negative_measure_break(input: Int64) -> Int64\n\
+        \  ensures result == 999\n\
+         {\n\
+        \  var cursor = EmptyCursor()\n\
+        \  for _ in mut cursor\n\
+        \    decreases -1\n\
+        \  {\n\
+        \    break\n\
+        \  }\n\
+        \  input\n\
+         }\n"
+        "prover.ensures";
+      expect_not_proven
+        "capability Ping {\n\
+        \  fn ping()\n\
+         }\n\n\
+         type PingCursor(remaining: Int64)\n\
+        \  invariant self.remaining >= 0\n\n\
+         impl Cursor for PingCursor {\n\
+        \  type Element = Int64\n\
+        \  capability Uses = Ping\n\
+        \  fn next(mut self) -> Option[Int64]\n\
+        \    uses Ping\n\
+        \    ensures self.remaining <= old(self.remaining)\n\
+        \    ensures result is Some(..) ==> self.remaining < old(self.remaining)\n\
+        \  {\n\
+        \    Ping.ping()\n\
+        \    if self.remaining <= 0 {\n\
+        \      None\n\
+        \    } else {\n\
+        \      self.remaining -= 1\n\
+        \      Some(0)\n\
+        \    }\n\
+        \  }\n\
+         }\n\n\
+         fn pull_where_ruled_out(flag: Int64)\n\
+        \  uses Ping unless flag > 0\n\
+         {\n\
+        \  var cursor = PingCursor(remaining: 1)\n\
+        \  for _ in cursor\n\
+        \    decreases cursor.remaining\n\
+        \  {\n\
+        \  }\n\
+         }\n"
+        "prover.capability_condition");
+  Harness.test "or-pattern `mut` aliases keep arm guards and early returns prove loop time bounds"
+    (fun () ->
+      expect_proven
+        "fn find_zero(items: List[Int64]) -> UInt64\n\
+        \  cost time O(items.length())\n\
+         {\n\
+        \  var index: UInt64 = 0\n\
+        \  while index < items.length()\n\
+        \    invariant index <= items.length()\n\
+        \    decreases items.length() - index\n\
+        \    cost time O(index)\n\
+        \  {\n\
+        \    if items[index] == 0 {\n\
+        \      return index\n\
+        \    }\n\
+        \    index += 1\n\
+        \  }\n\
+        \  items.length()\n\
+         }\n";
+      expect_proven
+        "type Side =\n\
+        \  | Left(items: List[Int64])\n\
+        \  | Right(items: List[Int64])\n\n\
+         fn set_first(side: mut Side)\n\
+        \  requires match side {\n\
+        \    Left(items) | Right(items) => items.length() > 0\n\
+        \  }\n\
+         {\n\
+        \  match mut side {\n\
+        \    Left(items) | Right(items) => {\n\
+        \      items[0] = 1\n\
+        \    }\n\
+        \  }\n\
+         }\n")

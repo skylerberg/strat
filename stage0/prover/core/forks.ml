@@ -21,12 +21,10 @@ let read_end_of_every_branch (frame : State.frame) branches alone =
           (Some (snd (Facts.suppose without "ended")))
           branches)
 
-let forget_changes (frame : State.frame) (changed : State.changed_part list) =
-  let roots =
-    List.sort_uniq compare
-      (List.map (fun (part : State.changed_part) -> (part.root, part.declared_root_type)) changed)
-  in
-  Potentials.spend_forgotten roots ~before:frame ~after:(Loops.havoc frame changed)
+let parts_overlap (first : State.changed_part) (second : State.changed_part) =
+  first.root = second.root
+  && (Types.is_field_path_prefix first.fields second.fields
+     || Types.is_field_path_prefix second.fields first.fields)
 
 let assume_an_outcome (frame : State.frame) (left : State.frame) parts outcomes =
   let amounts =
@@ -56,42 +54,39 @@ let assume_an_outcome (frame : State.frame) (left : State.frame) parts outcomes 
       Option.value (List.assoc_opt counter amounts) ~default:Costs.zero)
 
 let leave_other_branches (frame : State.frame) others exit =
+  let _, left_early = Facts.suppose exit.exited "cancel" in
   let others =
     List.map
       (fun (branch, outcomes) ->
         ( List.filter
             (fun (part : State.changed_part) -> not (List.mem part.root exit.exit_locals))
-            (branch.list_changed_parts exit.exited),
+            (branch.list_changed_parts left_early),
           Option.to_list outcomes.ended @ List.map (fun exit -> exit.exited) outcomes.exits ))
       others
   in
   let is_changed_by_one_branch (part : State.changed_part) =
-    List.length
-      (List.filter
-         (fun (parts, _) ->
-           List.exists (fun (other : State.changed_part) -> other.root = part.root) parts)
-         others)
-    = 1
+    List.length (List.filter (fun (parts, _) -> List.exists (parts_overlap part) parts) others) = 1
   in
   List.fold_left
     (fun left (parts, outcomes) ->
       assume_an_outcome frame left (List.filter is_changed_by_one_branch parts) outcomes)
-    (forget_changes exit.exited (List.concat_map fst others))
+    (Kernel.forget_changes left_early (List.concat_map fst others))
     others
 
-let read (frame : State.frame) ~concurrent branches =
+let read (frame : State.frame) origin ~concurrent branches =
+  if concurrent then
+    Obligations.check_ruled_out_uses frame origin
+      (Types.make_capability_set [ Capability (Well_known.make_path Tasks) ]);
   let alone = List.map (read_alone frame) branches in
   let ended = read_end_of_every_branch frame branches alone in
   let with_outcomes = List.combine branches alone in
+  let other_branches index = List.filteri (fun other _ -> other <> index) with_outcomes in
   let left =
     List.concat
       (List.mapi
          (fun index outcomes ->
-           List.map
-             (leave_other_branches frame
-                (List.filteri (fun other _ -> other <> index) with_outcomes))
-             outcomes.exits)
+           List.map (leave_other_branches frame (other_branches index)) outcomes.exits)
          alone)
   in
-  let joined = Joins.join_frames (Option.to_list ended @ left) in
+  let joined = Kernel.join_frames (Option.to_list ended @ left) in
   if concurrent then Option.map Amounts.spend_wait_for_tasks joined else joined

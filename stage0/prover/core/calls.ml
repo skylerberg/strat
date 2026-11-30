@@ -408,18 +408,6 @@ type modelled =
   | Without_contract of (State.frame * Logic.term) option
   | Lent_without_contract of applied
 
-let check_ruled_out_use (frame : State.frame) location (callee : Callee.t) =
-  match Obligations.find_ruled_out frame with
-  | Some { capability; condition = ruled_out_condition }
-    when Conditions.may_use_for_every_value frame.environment.lookups
-           ~current:frame.environment.current ~condition:frame.environment.condition capability
-           callee.uses ->
-      Obligations.oblige frame location
-        (Uses_where_ruled_out
-           { capability; call = { at = location; callee = None }; condition = ruled_out_condition })
-        (Logic.Boolean false)
-  | Some _ | None -> ()
-
 let havoc_whole_arguments frame values = havoc_mut frame values ~list_modified:(fun _ -> None)
 
 let call_definition_without_a_contract (frame : State.frame) location (callee : Callee.t)
@@ -552,7 +540,7 @@ let call_intrinsic (frame : State.frame) ~(site : Invocation.site) operation typ
 let apply_lend (frame : State.frame) (site : Invocation.site) (callee : Callee.t) ~through
     (values : State.passed list) =
   let location = Facts.locate frame site.origin in
-  check_ruled_out_use frame location callee;
+  Obligations.check_ruled_out_uses frame site.origin callee.uses;
   let declared_result_type = Encoding.substitute_declared_type frame site.type_ in
   let result_type = Types.erase_views declared_result_type in
   (match callee.target with

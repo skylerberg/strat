@@ -183,7 +183,6 @@ val at_entry : frame -> frame
 val with_result : frame -> Logic.term option -> frame
 val with_final_result : frame -> Logic.term -> frame
 val with_visited : frame -> Logic.term option -> frame
-val leave_loop_scope : outer:frame -> frame list -> (frame list -> frame option) -> frame option
 val bind_alias : frame -> Locals.key -> Types.ty -> Mir.place -> frame
 val bind_lend : frame -> Locals.key -> (frame -> Logic.term -> frame) -> frame
 val drop_locals : frame -> Locals.key list -> frame

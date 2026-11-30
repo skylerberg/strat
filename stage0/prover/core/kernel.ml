@@ -173,6 +173,40 @@ let merge ?value_type ~condition (paths : (Logic.term * State.frame * Logic.term
       ~final_result:(merge_part (fun frame -> frame.final_result)),
     value )
 
+let join_either ~(outer : State.frame) ~condition ((entered : State.frame), (after : State.frame))
+    ((entered_otherwise : State.frame), (after_otherwise : State.frame)) =
+  fst
+    (merge
+       ~condition:
+         (if
+            after.condition == entered.condition
+            && after_otherwise.condition == entered_otherwise.condition
+          then outer.condition
+          else name_path_condition outer (Logic.( ||| ) after.condition after_otherwise.condition))
+       [ (condition, after, None); (Logic.not_ condition, after_otherwise, None) ])
+
+let branch (frame : State.frame) condition ~then_ ~else_ ~choose =
+  let entered_then = State.restrict frame condition
+  and entered_else = State.restrict frame (Logic.not_ condition) in
+  match (then_ entered_then, else_ entered_else) with
+  | None, None -> None
+  | Some after, None | None, Some after -> Some after
+  | Some (after_then, value_then), Some (after_else, value_else) ->
+      Some
+        ( join_either ~outer:frame ~condition (entered_then, after_then) (entered_else, after_else),
+          choose condition value_then value_else )
+
+let when_ (frame : State.frame) condition update =
+  match condition with
+  | Logic.Boolean true -> update frame
+  | Logic.Boolean false -> frame
+  | _ ->
+      let entered_then = State.restrict frame condition
+      and entered_else = State.restrict frame (Logic.not_ condition) in
+      join_either ~outer:frame ~condition
+        (entered_then, update entered_then)
+        (entered_else, entered_else)
+
 let join ?value_type frames =
   match frames with
   | [] -> None
@@ -187,3 +221,84 @@ let join ?value_type frames =
            (List.map (fun ((frame : State.frame), value) -> (frame.condition, frame, value)) frames))
 
 let join_frames frames = Option.map fst (join (List.map (fun frame -> (frame, None)) frames))
+
+let leave_loop_scope ~(outer : State.frame) exits =
+  join_frames
+    (List.map
+       (fun (exit_frame : State.frame) ->
+         let dropped =
+           Locals.fold
+             (fun key _ keys -> if Locals.mem key outer.locals then keys else key :: keys)
+             exit_frame.locals []
+         in
+         State.drop_locals (State.with_visited exit_frame outer.visited) dropped)
+       exits)
+
+type preserved_validity =
+  (Catalog.Prover.value * Types.ty * Logic.term * (State.frame -> Logic.term option)) list
+
+let list_preserved_validity (entry : State.frame) (changed : State.changed_part list) =
+  List.filter_map
+    (fun (root, root_description) ->
+      match Encoding.find_root entry root with
+      | Some (ty, before) when Validity.has_invariants entry.environment ty ->
+          Some
+            ( root_description,
+              ty,
+              Validity.make_validity entry ~assuming:true ty before,
+              fun (at : State.frame) -> Option.map snd (Encoding.find_root at root) )
+      | Some _ | None -> None)
+    (List.sort_uniq compare
+       (List.map (fun (part : State.changed_part) -> (part.root, part.root_description)) changed))
+
+let assume_preserved_validity (after : State.frame) (preserved : preserved_validity) =
+  List.iter
+    (fun (_, ty, valid_on_entry, read) ->
+      match read after with
+      | Some term ->
+          Facts.assume after
+            (Logic.( ==> ) valid_on_entry
+               (Validity.make_validity after ~assuming:true ~deep:true ty term))
+      | None -> ())
+    preserved
+
+let check_preserved_validity (end_ : State.frame) location (preserved : preserved_validity) =
+  List.iter
+    (fun (described, ty, valid_on_entry, read) ->
+      match read end_ with
+      | Some term ->
+          Obligations.oblige end_ location
+            (Preserved_invariant { type_ = ty; value = described })
+            (Logic.( ==> ) valid_on_entry
+               (Validity.make_validity end_ ~assuming:false ~deep:true ty term))
+      | None -> ())
+    preserved
+
+let havoc (frame : State.frame) (changed : State.changed_part list) =
+  let preserved = list_preserved_validity frame changed in
+  let after =
+    List.fold_left
+      (fun (current : State.frame) (part : State.changed_part) ->
+        match Encoding.find_root current part.root with
+        | None -> current
+        | Some (ty, whole) -> (
+            match
+              Encoding.replace_part current.environment ty whole part.fields (fun part_type _ ->
+                  Encoding.arrive current "havoc" part_type)
+            with
+            | None ->
+                Facts.raise_bug "code changes a field of `%s`, whose fields the prover cannot see"
+                  (Types.show ty)
+            | Some term -> State.update_local current part.root term))
+      frame changed
+  in
+  assume_preserved_validity after preserved;
+  (after, preserved)
+
+let forget_changes (frame : State.frame) (changed : State.changed_part list) =
+  let after, _ = havoc frame changed in
+  let roots =
+    List.sort_uniq compare
+      (List.map (fun (part : State.changed_part) -> (part.root, part.declared_root_type)) changed)
+  in
+  Potentials.spend_forgotten roots ~before:frame ~after
