@@ -58,10 +58,6 @@ let sequence_path : Path.t = Well_known.make_path Sequence
 let make_sequence_type element =
   Types.Named { path = sequence_path; arguments = [ Types.Type element ] }
 
-let visible_types :
-    (Types.type_interface * Types.substitution) option Tables.Type_table.t Private_state.key =
-  Private_state.make_key (fun () -> Tables.Type_table.create 16)
-
 let find_type_interface (environment : State.environment) (ty : Types.ty) =
   match ty with
   | Named { path; arguments } when Types.find_builtin ty = None -> (
@@ -69,25 +65,6 @@ let find_type_interface (environment : State.environment) (ty : Types.ty) =
       | Some (Interface.Environment.Type_interface interface) ->
           Some (interface, Types.make_substitution interface.type_generics arguments)
       | _ -> None)
-  | _ -> None
-
-let find_visible_type (environment : State.environment) (ty : Types.ty) =
-  let visible_types = Private_state.read environment.memos visible_types in
-  match ty with
-  | Named { path; _ } when Types.find_builtin ty = None -> (
-      match Tables.Type_table.find_opt visible_types ty with
-      | Some visible -> visible
-      | None ->
-          let visible =
-            Option.bind (find_type_interface environment ty) (fun ((interface, _) as definition) ->
-                if
-                  (not interface.opaque)
-                  || Path.locate_package path = Path.locate_package environment.current
-                then Some definition
-                else None)
-          in
-          Tables.Type_table.replace visible_types ty visible;
-          visible)
   | _ -> None
 
 let unpack_constructors ?(erase_views = true) (interface : Types.type_interface) substitution =
@@ -110,9 +87,48 @@ let unpack_constructors ?(erase_views = true) (interface : Types.type_interface)
               variants))
   | Todo_type | Builtin_type _ -> None
 
+type visible_type = {
+  interface : Types.type_interface;
+  substitution : Types.substitution;
+  constructors : (string option * (string * Types.ty) list) list option Lazy.t;
+}
+
+let visible_types : visible_type option Tables.Type_table.t Private_state.key =
+  Private_state.make_key (fun () -> Tables.Type_table.create 16)
+
+let find_visible_type_entry (environment : State.environment) (ty : Types.ty) =
+  let visible_types = Private_state.read environment.memos visible_types in
+  match ty with
+  | Named { path; _ } when Types.find_builtin ty = None -> (
+      match Tables.Type_table.find_opt visible_types ty with
+      | Some visible -> visible
+      | None ->
+          let visible =
+            Option.bind (find_type_interface environment ty) (fun (interface, substitution) ->
+                if
+                  (not interface.opaque)
+                  || Path.locate_package path = Path.locate_package environment.current
+                then
+                  Some
+                    {
+                      interface;
+                      substitution;
+                      constructors = lazy (unpack_constructors interface substitution);
+                    }
+                else None)
+          in
+          Tables.Type_table.replace visible_types ty visible;
+          visible)
+  | _ -> None
+
+let find_visible_type (environment : State.environment) ty =
+  Option.map
+    (fun visible -> (visible.interface, visible.substitution))
+    (find_visible_type_entry environment ty)
+
 let find_constructors (environment : State.environment) ty =
-  Option.bind (find_visible_type environment ty) (fun (interface, substitution) ->
-      unpack_constructors interface substitution)
+  Option.bind (find_visible_type_entry environment ty) (fun visible ->
+      Lazy.force visible.constructors)
 
 let find_field_type (environment : State.environment) ty variant field =
   Option.bind (find_constructors environment ty) (fun shape ->
