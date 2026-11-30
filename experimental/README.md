@@ -9,13 +9,13 @@ with their diagnostics.
 
 | Path | Contents |
 |---|---|
-| `frontend/` | A Truss project: the port of the front end, in the packages below |
+| `toolchain/` | A Truss project: the port of the toolchain, in the packages below |
 | `compare/` | An OCaml executable that prints stage0's syntax tree, tokens, and timings in the same formats as `port` |
 | `compare.sh` | Builds both and compares their output on every `.truss` file in the repository |
 | `tools/benchmark.py` | The standard benchmark of the two implementations |
 | `tools/` | Generators for the Unicode tables of `lexer` and for mutated copies of the corpus |
 
-Each package of `frontend/` is the directory of its name:
+Each package of `toolchain/` is the directory of its name:
 
 | Package | Contents | Dependencies |
 |---|---|---|
@@ -25,7 +25,7 @@ Each package of `frontend/` is the directory of its name:
 | `lexer` | The lexer, with its insertion of line breaks and closing brackets | `source`, `token` |
 | `parser` | The parser, with its precedence and context checks | `source`, `syntax`, `token` |
 | `show` | A printer of the syntax tree in the format of `stage0/test/syntax_print` | `syntax` |
-| `port` | The executable, which `truss build` in `frontend/port/` writes to `frontend/port/port` | `lexer`, `parser`, `show`, `source`, `token` |
+| `port` | The executable, which `truss build` in `toolchain/port/` writes to `toolchain/port/port` | `lexer`, `parser`, `show`, `source`, `token` |
 
 The lexer and the parser are independent: `lexer.lex` returns a
 `token.Lexed`, and `parser.parse` takes one.

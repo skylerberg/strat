@@ -74,7 +74,7 @@ class Executables:
     def __init__(self, root):
         self.truss = os.path.join(root, "_build/default/stage0/driver/truss/truss.exe")
         self.ocaml = os.path.join(root, "_build/default/experimental/compare/compare.exe")
-        self.port = os.path.join(root, "experimental/frontend/port/port")
+        self.port = os.path.join(root, "experimental/toolchain/port/port")
 
     def program(self, language):
         return self.ocaml if language == "ocaml" else self.port
@@ -86,7 +86,7 @@ def build(root, executables):
     dune_seconds = time.monotonic() - started
     started = time.monotonic()
     environment = dict(os.environ, TRUSS_NO_SERVER="1")
-    built = run_command([executables.truss, "build"], os.path.join(root, "experimental/frontend/port"), environment, check=False)
+    built = run_command([executables.truss, "build"], os.path.join(root, "experimental/toolchain/port"), environment, check=False)
     if built.returncode != 0:
         sys.exit("truss build failed:\n" + built.stdout + built.stderr)
     return {"dune_seconds": dune_seconds, "port_seconds": time.monotonic() - started}
@@ -371,7 +371,7 @@ def run_remotely(arguments):
         try:
             run_command(
                 ["rsync", "-a", "--exclude", "_build", "--exclude", ".git", "--exclude", ".truss",
-                 "--exclude", "/experimental/frontend/port/port", "--exclude", "*.dSYM", root + "/", "%s:%s/" % (arguments.host, remote_directory)],
+                 "--exclude", "/experimental/toolchain/port/port", "--exclude", "*.dSYM", root + "/", "%s:%s/" % (arguments.host, remote_directory)],
                 root,
             )
             run_command(["scp", "-q", corpus_path, "%s:%s/corpus.txt" % (arguments.host, remote_directory)], root)
