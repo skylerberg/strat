@@ -1,0 +1,1433 @@
+use codegen.c_compiler
+use codegen.catalog
+use codegen.emit_c
+use codegen.lowered
+use codegen.lowering
+use codegen.memory_layout
+use codegen.profile
+use codegen.startup
+use mir.call_edges
+use source
+use standard.files
+use standard.processes
+use standard_library.libc
+use support.path
+use type_checker.names
+
+public type Ran[Value] =
+  | Ran(value: Value)
+  | Unfinished(stop: catalog.Stop)
+  | Stopped(stop: catalog.Stop)
+
+public type Progress =
+  | Lowering
+  | Compiling(compiled: UInt64, total: UInt64)
+  | Running(tests: UInt64)
+  | Started(test_index: UInt64)
+  | Ended(test_index: UInt64, record: TestRecord)
+
+public type UnshippableFailure =
+  | Todo
+  | Echo
+  derives Equal, Hash, Ordered
+
+public type Unshippable(
+  failure: UnshippableFailure,
+  location: catalog.Location,
+  way: List[path.ItemPath],
+)
+  derives Equal
+
+let wall_clock_factor: UInt64 = 30
+
+type LinkedItem =
+  | Unit(item: lowered.Item, fragment: emit_c.Fragment)
+  | Evaluated(item: lowered.Item, evaluator: lowered.Item)
+
+type CompiledUnit(item: lowered.Item, fragment: emit_c.Fragment)
+
+type ScheduledTest(
+  index: UInt64,
+  root: lowered.Item,
+  known_record: Option[TestRecord],
+)
+
+type PendingTest(index: UInt64, root: lowered.Item)
+
+type UnfinishedEvaluation(evaluated: lowered.Item, stop: catalog.Stop)
+
+fn default_show_file(file: path.FilePath) -> String {
+  path.show_file(file)
+}
+
+fn default_is_worked_on(package: path.Package) -> Bool {
+  let _ = package
+  false
+}
+
+public type Backend(
+  mir_context: call_edges.Context,
+  source_table: names.SourceTable,
+  read_source: (fn(path.FilePath) -> source.Source uses Panic),
+  show_file: fn(path.FilePath) -> String,
+  is_worked_on: fn(path.Package) -> Bool,
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  evaluation_cpu_time_limit_ms: UInt64,
+  programs_directory: files.Path,
+  next_program_id: UInt64,
+  positions: lowering.PositionResolver,
+  lowering_context: lowering.LoweringContext,
+  drop_and_copy_cache: lowering.DropAndCopyCache,
+  lowered_items: Map[String, Result[lowering.LoweredItem, lowering.Unbuildable]],
+  evaluations: Map[String, Ran[String]],
+  attempted: Set[String],
+)
+
+public fn Backend.create(
+  mir_context: call_edges.Context,
+  source_table: names.SourceTable,
+  read_source: (fn(path.FilePath) -> source.Source uses Panic),
+  compiler: c_compiler.Compiler,
+  build_profile: profile.Profile,
+  programs_directory: files.Path,
+  show_file: Option[fn(path.FilePath) -> String] = None,
+  is_worked_on: Option[fn(path.Package) -> Bool] = None,
+  evaluation_cpu_time_limit_ms: UInt64 = 10000,
+) -> Backend {
+  let resolved_show_file = match show_file {
+    Some(formatter) => formatter
+    None => default_show_file
+  }
+  let resolved_is_worked_on = match is_worked_on {
+    Some(predicate) => predicate
+    None => default_is_worked_on
+  }
+  let positions = lowering.PositionResolver.create(
+    mir_context.names_table,
+    source_table: source_table,
+    read_source: read_source,
+  )
+  let lowering_context = lowering.make_lowering_context(mir_context, source_table: source_table)
+  Backend(
+    mir_context: mir_context.copy(),
+    source_table: source_table.copy(),
+    read_source: read_source,
+    show_file: resolved_show_file,
+    is_worked_on: resolved_is_worked_on,
+    compiler: compiler.copy(),
+    build_profile: build_profile,
+    evaluation_cpu_time_limit_ms: evaluation_cpu_time_limit_ms,
+    programs_directory: programs_directory.copy(),
+    next_program_id: 0,
+    positions: own positions,
+    lowering_context: own lowering_context,
+    drop_and_copy_cache: lowering.DropAndCopyCache.create(),
+    lowered_items: Map.with_capacity(64),
+    evaluations: Map.with_capacity(16),
+    attempted: Set.with_capacity(16),
+  )
+}
+
+fn path_string(file_path: files.Path) -> String {
+  match file_path.text() {
+    Some(text) => text.copy()
+    None => ""
+  }
+}
+
+fn make_evaluated(item: lowered.Item) -> catalog.Evaluated
+  uses Panic
+{
+  match item {
+    Constant(item_path, ..) => catalog.Evaluated.Constant(item_path: item_path.copy())
+    Assertion(definition, condition) =>
+      catalog.Evaluated.Assertion(definition: definition.copy(), condition: condition)
+    _ => Panic.crash("Backend: ${lowered.show_item(item)} is not evaluated")
+  }
+}
+
+fn stop_evaluation(evaluated: lowered.Item, stop: catalog.Stop) -> catalog.Failure
+  uses Panic
+{
+  catalog.Failure.EvaluationStopped(
+    evaluated: make_evaluated(evaluated),
+    stop: stop.copy(),
+  )
+}
+
+fn read_evaluated(item: lowered.Item) -> lowered.Item
+  uses Panic
+{
+  match item {
+    Evaluator(evaluated) => evaluated.copy()
+    _ => Panic.crash("Backend: ${lowered.show_item(item)} is no evaluator")
+  }
+}
+
+fn exit_status_code(status: processes.ExitStatus) -> Int64 {
+  match status {
+    Exited(code) => Int64.from(code)
+    Signaled(signal) => match signal {
+      HangUp => -1
+      Interrupt => -2
+      Quit => -3
+      Kill => -9
+      User1 => -10
+      User2 => -12
+      Terminate => -15
+      Other(number) => -Int64.from(number)
+    }
+  }
+}
+
+fn contains_item(items: List[lowered.Item], target: lowered.Item) -> Bool {
+  for item in items {
+    if item == target {
+      return true
+    }
+  }
+  false
+}
+
+fn sort_unique_paths(paths: own List[path.ItemPath]) -> List[path.ItemPath] {
+  var sorted = own paths
+  mut sorted.sort_by_stable(fn(left, right) { path.compare(left, right: right) })
+  var unique: List[path.ItemPath] = []
+  for item_path in sorted {
+    if unique.is_empty() || unique[unique.length() - 1] != item_path {
+      mut unique.push(item_path.copy())
+    }
+  }
+  unique
+}
+
+fn compare_location(left: catalog.Location, right: catalog.Location) -> Ordering {
+  let file_order = path.show_file(left.file).compare(path.show_file(right.file))
+  if file_order != Ordering.Equal {
+    return file_order
+  }
+  let line_order = left.line.compare(right.line)
+  if line_order != Ordering.Equal {
+    return line_order
+  }
+  left.column.compare(right.column)
+}
+
+fn compare_unshippable(left: Unshippable, right: Unshippable) -> Ordering {
+  let location_order = compare_location(left.location, right: right.location)
+  if location_order != Ordering.Equal {
+    return location_order
+  }
+  left.failure.compare(right.failure)
+}
+
+fn make_run(record: TestRecord) -> Ran[String] {
+  let message = match record.message {
+    Some(text) => text.copy()
+    None => ""
+  }
+  match record.outcome {
+    Passed => Ran.Ran(
+      value: match record.output {
+        Some(text) => text.copy()
+        None => ""
+      },
+    )
+    Incomplete => Ran.Unfinished(
+      stop: catalog.Stop.Ended(ending: catalog.Ending.Incomplete, message: own message),
+    )
+    Panicked => Ran.Stopped(
+      stop: catalog.Stop.Ended(ending: catalog.Ending.Panicked, message: own message),
+    )
+    Failed => Ran.Stopped(
+      stop: catalog.Stop.Ended(ending: catalog.Ending.AssertionFailed, message: own message),
+    )
+    TimedOut => Ran.Stopped(
+      stop: catalog.Stop.Ended(ending: catalog.Ending.TimedOut, message: own message),
+    )
+    Crashed => Ran.Stopped(
+      stop: catalog.Stop.Ended(ending: catalog.Ending.Crashed, message: own message),
+    )
+  }
+}
+
+public fn Backend.describe_failure(self, failure: catalog.Failure) -> String {
+  let show_file = self.show_file
+  catalog.describe_failure(failure, show_file: fn(file) { show_file(file) })
+}
+
+public fn Backend.make_program_path(mut self) -> files.Path
+  uses Environment
+{
+  let sequence = self.next_program_id
+  self.next_program_id = self.next_program_id.saturating_add(1)
+  let process_identifier = Environment.platform().process_identifier
+  self.programs_directory.join("program-${process_identifier}-${sequence}")
+}
+
+fn Backend.find_type_name_offset(self, item_path: path.ItemPath) -> Option[UInt64]
+  uses Panic
+{
+  match self.mir_context.names_table.find_key(item_path) {
+    None => None
+    Some(key) => match self.mir_context.names_table.read_definition(key).kind {
+      TypeDefinition(name, ..) => {
+        let spans = self.source_table.read_spans(key).copy()
+        if name.id < spans.length() {
+          Some(spans[name.id].start)
+        } else {
+          None
+        }
+      }
+      _ => None
+    }
+  }
+}
+
+fn Backend.locate_todo_type(mut self, item_path: path.ItemPath) -> catalog.Location
+  uses Panic
+{
+  match self.find_type_name_offset(item_path) {
+    Some(offset) => mut self.positions.locate(item_path, offset: offset)
+    None => Panic.crash(
+      "Backend: ${path.show(item_path)} is reached as a type defined as todo, and has no definition",
+    )
+  }
+}
+
+fn Backend.locate_todo_types(
+  mut self,
+  todo_types: List[path.ItemPath],
+) -> List[catalog.TodoType]
+  uses Panic
+{
+  var located: List[catalog.TodoType] = List.with_capacity(todo_types.length())
+  for type_path in todo_types {
+    let location = mut self.locate_todo_type(type_path)
+    mut located.push(catalog.TodoType(type_path: type_path.copy(), location: own location))
+  }
+  located
+}
+
+fn Backend.convert_unbuildable(mut self, unbuildable: lowering.Unbuildable) -> catalog.Failure
+  uses Panic
+{
+  match unbuildable {
+    Unsupported(unsupported) => {
+      let location = match unsupported.at {
+        Some(site) => Some(mut self.positions.locate_site(site))
+        None => None
+      }
+      catalog.Failure.Unsupported(
+        construct: unsupported.construct.copy(),
+        location: own location,
+      )
+    }
+    TodoTypes(todo_types) =>
+      catalog.Failure.TodoTypes(todo_types: mut self.locate_todo_types(todo_types))
+  }
+}
+
+fn Backend.lower_item(
+  mut self,
+  item: lowered.Item,
+) -> Result[lowering.LoweredItem, lowering.Unbuildable]
+  uses Panic, RunForever
+{
+  let key = emit_c.make_symbol(item)
+  match self.lowered_items.get(key) {
+    Some(cached) => cached.copy()
+    None => {
+      let interface_table = self.mir_context.interface_table.copy()
+      let names_table = self.mir_context.names_table.copy()
+      var layout_env = memory_layout.LayoutEnvironment.create(
+        self.compiler.system,
+        compute_shape: fn(shape_type) {
+          lowering.compute_lowering_shape(
+            interface_table,
+            names_table: names_table,
+            type_value: shape_type,
+          )
+        },
+      )
+      let lowered_result = lowering.lower_with_context(
+        self.lowering_context,
+        cache: mut self.drop_and_copy_cache,
+        layout_env: mut layout_env,
+        item: item,
+      )
+      mut self.lowered_items.insert(own key, value: lowered_result.copy())
+      lowered_result
+    }
+  }
+}
+
+fn Backend.read_lowered(
+  mut self,
+  item: lowered.Item,
+) -> Result[lowering.LoweredItem, catalog.Failure]
+  uses Panic, RunForever
+{
+  match mut self.lower_item(item) {
+    Ok(lowered_item) => Ok(own lowered_item)
+    Err(unbuildable) => Err(mut self.convert_unbuildable(unbuildable))
+  }
+}
+
+fn Backend.find_run(self, evaluator: lowered.Item) -> Option[Ran[String]]
+  uses Panic
+{
+  let evaluated = read_evaluated(evaluator)
+  let key = emit_c.make_symbol(evaluated)
+  match self.evaluations.get(key) {
+    Some(Ran(value)) => Some(Ran.Ran(value: value.copy()))
+    Some(Unfinished(stop)) => {
+      if self.attempted.contains(key) {
+        Some(Ran.Unfinished(stop: stop.copy()))
+      } else {
+        None
+      }
+    }
+    Some(Stopped(stop)) => {
+      if self.attempted.contains(key) {
+        Some(Ran.Stopped(stop: stop.copy()))
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+fn Backend.has_run(self, evaluator: lowered.Item) -> Bool
+  uses Panic
+{
+  self.find_run(evaluator) is Some(_)
+}
+
+fn Backend.record_run(mut self, evaluator: lowered.Item, run: own Ran[String])
+  uses Panic
+{
+  let evaluated = read_evaluated(evaluator)
+  let key = emit_c.make_symbol(evaluated)
+  mut self.attempted.insert(key.copy())
+  mut self.evaluations.insert(own key, value: own run)
+}
+
+fn Backend.compile_fragment_unchecked(
+  mut self,
+  item: lowered.Item,
+) -> Result[emit_c.Fragment, catalog.Failure]
+  uses Panic, RunForever
+{
+  let fragment = match mut self.read_lowered(item)? {
+    Compiled(fragment) | Folded(fragment, ..) => own fragment
+    Evaluate(evaluator, value_type) => match self.find_run(evaluator) {
+      Some(Ran(encoded)) => {
+        let interface_table = self.mir_context.interface_table.copy()
+        let names_table = self.mir_context.names_table.copy()
+        var layout_env = memory_layout.LayoutEnvironment.create(
+          self.compiler.system,
+          compute_shape: fn(shape_type) {
+            lowering.compute_lowering_shape(
+              interface_table,
+              names_table: names_table,
+              type_value: shape_type,
+            )
+          },
+        )
+        lowering.make_data_fragment(
+          mut layout_env,
+          item: item,
+          type_value: value_type,
+          encoded: encoded,
+        )
+      }
+      Some(Unfinished(stop) | Stopped(stop)) => return Err(stop_evaluation(item, stop: stop))
+      None => Panic.crash("Backend: ${lowered.show_item(item)} is compiled before it is evaluated")
+    }
+  }
+  if fragment.item() != item {
+    Panic.crash(
+      "Backend: ${lowered.show_item(item)} compiled to ${lowered.show_item(fragment.item())}",
+    )
+  }
+  Ok(own fragment)
+}
+
+fn Backend.collect_linked(
+  mut self,
+  roots: List[lowered.Item],
+) -> Result[List[LinkedItem], catalog.Failure]
+  uses Panic, RunForever
+{
+  let interface_table = self.mir_context.interface_table.copy()
+  let names_table = self.mir_context.names_table.copy()
+  var layout_env = memory_layout.LayoutEnvironment.create(
+    self.compiler.system,
+    compute_shape: fn(shape_type) {
+      lowering.compute_lowering_shape(
+        interface_table,
+        names_table: names_table,
+        type_value: shape_type,
+      )
+    },
+  )
+  var visited: Set[String] = Set.with_capacity(256)
+  var queue: List[lowered.Item] = List.with_capacity(roots.length())
+  for root in roots {
+    mut queue.push(root.copy())
+  }
+  var linked: List[LinkedItem] = []
+  var head: UInt64 = 0
+  while head < queue.length() {
+    let item = queue[head].copy()
+    head += 1
+    let key = emit_c.make_symbol(item)
+    if !visited.contains(key) {
+      mut visited.insert(own key)
+      match mut self.read_lowered(item)? {
+        Compiled(fragment) | Folded(fragment, ..) => {
+          for reference in fragment.references() {
+            mut queue.push(reference.copy())
+          }
+          mut linked.push(LinkedItem.Unit(item: own item, fragment: own fragment))
+        }
+        Evaluate(evaluator, value_type) => match self.find_run(evaluator) {
+          Some(Ran(encoded)) => {
+            let data_fragment = lowering.make_data_fragment(
+              mut layout_env,
+              item: item,
+              type_value: value_type,
+              encoded: encoded,
+            )
+            for reference in data_fragment.references() {
+              mut queue.push(reference.copy())
+            }
+            mut linked.push(LinkedItem.Unit(item: own item, fragment: own data_fragment))
+          }
+          Some(Unfinished(_) | Stopped(_)) | None => {
+            mut linked.push(LinkedItem.Evaluated(item: own item, evaluator: own evaluator))
+          }
+        }
+      }
+    }
+  }
+  Ok(own linked)
+}
+
+fn Backend.list_needed_evaluators(
+  mut self,
+  roots: List[lowered.Item],
+) -> Result[List[lowered.Item], catalog.Failure]
+  uses Panic, RunForever
+{
+  let linked = mut self.collect_linked(roots)?
+  var evaluators: List[lowered.Item] = []
+  for entry in own linked {
+    match own entry {
+      Evaluated(evaluator, ..) => mut evaluators.push(own evaluator)
+      Unit(..) => {}
+    }
+  }
+  Ok(own evaluators)
+}
+
+fn Backend.find_unfinished(
+  self,
+  evaluators: List[lowered.Item],
+) -> Option[UnfinishedEvaluation]
+  uses Panic
+{
+  for evaluator in evaluators {
+    match self.find_run(evaluator) {
+      Some(Unfinished(stop)) => return Some(
+        UnfinishedEvaluation(evaluated: read_evaluated(evaluator), stop: own stop),
+      )
+      _ => {}
+    }
+  }
+  None
+}
+
+fn Backend.render_unit_source(
+  self,
+  build_profile: profile.Profile,
+  fragment: emit_c.Fragment,
+) -> String
+  uses Panic, RunForever
+{
+  let interface_table = self.mir_context.interface_table.copy()
+  let names_table = self.mir_context.names_table.copy()
+  var local_layout_env = memory_layout.LayoutEnvironment.create(
+    self.compiler.system,
+    compute_shape: fn(shape_type) {
+      lowering.compute_lowering_shape(
+        interface_table,
+        names_table: names_table,
+        type_value: shape_type,
+      )
+    },
+  )
+  let resolver = self.positions.copy()
+  let show_file = self.show_file
+  let is_worked_on = self.is_worked_on
+  let lowered_snapshot = self.lowered_items.copy()
+  emit_c.render_unit(
+    mut local_layout_env,
+    build_profile: build_profile,
+    resolve_position: fn(site) {
+      var local_resolver = resolver.copy()
+      let location = mut local_resolver.locate_site(site)
+      emit_c.Position(
+        file: show_file(location.file),
+        line: location.line,
+        column: location.column,
+      )
+    },
+    is_worked_on: fn(package) { is_worked_on(package) },
+    find_fragment: fn(called) {
+      match lowered_snapshot.get(emit_c.make_symbol(called)) {
+        Some(Ok(Compiled(copy) | Folded(fragment: copy, ..))) => Some(copy.copy())
+        _ => None
+      }
+    },
+    fragment: fragment,
+  )
+}
+
+fn run_test_program(
+  program: files.Path,
+  test_count: UInt64,
+) -> Result[List[ReportEvent], catalog.Failure]
+  uses FileWrite, Panic, Processes, RunForever
+{
+  let command = processes.Command.new(path_string(program))
+    .input(processes.Redirect.Discard)
+    .output(processes.Redirect.Capture)
+    .error_output(processes.Redirect.Capture)
+  let run_result = Processes.run(command)
+  let _ = FileWrite.remove(program)
+  let process_output = match own run_result {
+    Ok(output) => own output
+    Err(error) => return Err(
+      catalog.Failure.TestProgramEnded(status: -1, errors: "${error}"),
+    )
+  }
+  var reader = ReportReader.create(test_count)
+  let events = match mut reader.feed_bytes(process_output.output) {
+    Ok(parsed) => own parsed
+    Err(message) => return Err(catalog.Failure.UnreadableTestReport(message: own message))
+  }
+  if reader.has_pending_bytes() {
+    return Err(catalog.Failure.UnreadableTestReport(message: "it ends partway through a record"))
+  }
+  var reported: List[Bool] = List.with_capacity(test_count)
+  for _ in 0..test_count {
+    mut reported.push(false)
+  }
+  for event in events {
+    match event {
+      TestStarted(..) => {}
+      TestEnded(number, ..) => {
+        if number < reported.length() {
+          reported[number] = true
+        }
+      }
+    }
+  }
+  for was_reported in reported {
+    if !was_reported {
+      return Err(
+        catalog.Failure.TestProgramEnded(
+          status: exit_status_code(process_output.status),
+          errors: String.from_utf8_lossy(process_output.error_output),
+        ),
+      )
+    }
+  }
+  Ok(own events)
+}
+
+fn Backend.note_evaluator_dependencies(
+  mut self,
+  dependents: List[lowered.Item],
+  evaluator: lowered.Item,
+  dependencies: mut Map[String, List[lowered.Item]],
+  evaluator_by_key: mut Map[String, lowered.Item],
+  order: mut List[String],
+)
+  uses Panic, RunForever
+{
+  if contains_item(dependents, target: evaluator) {
+    match evaluator {
+      Evaluator(Constant(item_path, ..)) => mut self.record_run(
+        evaluator,
+        run: Ran.Unfinished(stop: catalog.Stop.DependsOnItself(item_path: item_path.copy())),
+      )
+      _ => Panic.crash(
+        "Backend: ${lowered.show_item(evaluator)} is evaluated by code that reads its result",
+      )
+    }
+    return
+  }
+  let eval_key = emit_c.make_symbol(evaluator)
+  if self.has_run(evaluator) || dependencies.contains(eval_key) {
+    return
+  }
+  match mut self.list_needed_evaluators([evaluator.copy(), lowering.test_runner_item()]) {
+    Ok(needed) => {
+      mut dependencies.insert(eval_key.copy(), value: needed.copy())
+      mut evaluator_by_key.insert(eval_key.copy(), value: evaluator.copy())
+      mut order.push(own eval_key)
+      var next_dependents = dependents.copy()
+      mut next_dependents.push(evaluator.copy())
+      for needed_evaluator in needed {
+        mut self.note_evaluator_dependencies(
+          next_dependents,
+          evaluator: needed_evaluator,
+          dependencies: mut dependencies,
+          evaluator_by_key: mut evaluator_by_key,
+          order: mut order,
+        )
+      }
+    }
+    Err(failure) => mut self.record_run(
+      evaluator,
+      run: Ran.Stopped(stop: catalog.Stop.Unbuildable(failure: own failure)),
+    )
+  }
+}
+
+fn Backend.find_run_without_program(
+  self,
+  needed: List[lowered.Item],
+) -> Option[Ran[String]]
+  uses Panic
+{
+  for needed_evaluator in needed {
+    match self.find_run(needed_evaluator) {
+      Some(Ran(_)) => {}
+      Some(Unfinished(stop)) => return Some(Ran.Unfinished(stop: own stop))
+      Some(Stopped(stop)) => return Some(
+        Ran.Stopped(
+          stop: catalog.Stop.Unbuildable(
+            failure: stop_evaluation(read_evaluated(needed_evaluator), stop: stop),
+          ),
+        ),
+      )
+      None => Panic.crash(
+        "Backend: ${lowered.show_item(needed_evaluator)} is needed before it is evaluated",
+      )
+    }
+  }
+  None
+}
+
+fn Backend.run_evaluators(
+  mut self,
+  evaluators: List[lowered.Item],
+) -> Result[Unit, catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  var dependencies: Map[String, List[lowered.Item]] = Map.with_capacity(16)
+  var evaluator_by_key: Map[String, lowered.Item] = Map.with_capacity(16)
+  var order: List[String] = []
+  for evaluator in evaluators {
+    mut self.note_evaluator_dependencies(
+      [],
+      evaluator: evaluator,
+      dependencies: mut dependencies,
+      evaluator_by_key: mut evaluator_by_key,
+      order: mut order,
+    )
+  }
+  while true {
+    var pending_count: UInt64 = 0
+    var ready: List[lowered.Item] = []
+    for key in order {
+      match evaluator_by_key.get(key) {
+        Some(evaluator) => {
+          if !self.has_run(evaluator) {
+            pending_count += 1
+            let needed = match dependencies.get(key) {
+              Some(list) => list.copy()
+              None => []
+            }
+            var all_ready = true
+            for dependency in needed {
+              if !self.has_run(dependency) {
+                all_ready = false
+                break
+              }
+            }
+            if all_ready {
+              mut ready.push(evaluator.copy())
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    if pending_count == 0 {
+      return Ok(Unit)
+    }
+    if ready.is_empty() {
+      Panic.crash("Backend: evaluations wait for each other's results")
+    }
+    mut ready.sort_by_stable(fn(left, right) { lowered.compare_item(left, right: right) })
+    var runnable: List[lowered.Item] = []
+    for evaluator in own ready {
+      let needed = match dependencies.get(emit_c.make_symbol(evaluator)) {
+        Some(list) => list.copy()
+        None => []
+      }
+      match self.find_run_without_program(needed) {
+        Some(run) => mut self.record_run(evaluator, run: own run)
+        None => mut runnable.push(own evaluator)
+      }
+    }
+    if !runnable.is_empty() {
+      let cpu_time_limit_ms = self.evaluation_cpu_time_limit_ms.max(1)
+      let program = mut self.make_program_path()
+      mut self.build_test_program_with_profile(
+        build_profile: profile.Profile.Development,
+        time_limit_ms: wall_clock_factor * cpu_time_limit_ms,
+        cpu_time_limit_ms: cpu_time_limit_ms,
+        roots: runnable,
+        output: program,
+      )?
+      let events = run_test_program(program, test_count: runnable.length())?
+      for event in own events {
+        match own event {
+          TestStarted(..) => {}
+          TestEnded(number, record) => {
+            if number < runnable.length() {
+              mut self.record_run(runnable[number], run: make_run(record))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn Backend.resolve_linked_units(
+  mut self,
+  roots: List[lowered.Item],
+) -> Result[List[CompiledUnit], catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  while true {
+    let linked = mut self.collect_linked(roots)?
+    var pending_evaluators: List[lowered.Item] = []
+    for entry in linked {
+      match entry {
+        Evaluated(evaluator, ..) => {
+          if !self.has_run(evaluator) {
+            mut pending_evaluators.push(evaluator.copy())
+          }
+        }
+        Unit(..) => {}
+      }
+    }
+    if !pending_evaluators.is_empty() {
+      mut self.run_evaluators(pending_evaluators)?
+    } else {
+      var units: List[CompiledUnit] = List.with_capacity(linked.length())
+      for entry in own linked {
+        match own entry {
+          Unit(item, fragment) =>
+            mut units.push(CompiledUnit(item: own item, fragment: own fragment))
+          Evaluated(item, evaluator) => match self.find_run(evaluator) {
+            Some(Unfinished(stop) | Stopped(stop)) =>
+              return Err(stop_evaluation(item, stop: stop))
+            Some(Ran(_)) | None => Panic.crash(
+              "Backend: ${lowered.show_item(item)} is evaluated, and has no unit",
+            )
+          }
+        }
+      }
+      return Ok(own units)
+    }
+  }
+}
+
+fn Backend.build_executable_from_roots(
+  mut self,
+  build_profile: profile.Profile,
+  roots: List[lowered.Item],
+  startup_source: String,
+  output: files.Path,
+  tests: Bool,
+  dsym_bundle: Option[files.Path],
+) -> Result[Unit, catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  let units = mut self.resolve_linked_units(roots)?
+  var all_sites: List[lowered.Site] = []
+  var sources: List[c_compiler.Source] = List.with_capacity(units.length() + 3)
+  mut sources.push(
+    c_compiler.Source(name: "the runtime", text: startup.render_runtime(tests: tests)),
+  )
+  for unit in units {
+    for site in unit.fragment.sites() {
+      mut all_sites.push(site.copy())
+    }
+    let rendered = self.render_unit_source(build_profile: build_profile, fragment: unit.fragment)
+    mut sources.push(c_compiler.Source(name: lowered.show_item(unit.item), text: own rendered))
+  }
+  mut sources.push(c_compiler.Source(name: "startup", text: startup_source.copy()))
+  let resolver = self.positions.copy()
+  let show_file = self.show_file
+  let sites_source = emit_c.render_sites_file(
+    all_sites,
+    resolve_position: fn(site) {
+      var local_resolver = resolver.copy()
+      let location = mut local_resolver.locate_site(site)
+      emit_c.Position(
+        file: show_file(location.file),
+        line: location.line,
+        column: location.column,
+      )
+    },
+  )
+  mut sources.push(c_compiler.Source(name: "sites", text: own sites_source))
+  match c_compiler.build_executable(
+    self.compiler,
+    build_profile: build_profile,
+    sources: sources,
+    output: output,
+    dsym_bundle: dsym_bundle,
+  ) {
+    Ok(_) => Ok(Unit)
+    Err(message) => Err(catalog.Failure.CCompilerFailed(message: own message))
+  }
+}
+
+fn Backend.build_test_program_with_profile(
+  mut self,
+  build_profile: profile.Profile,
+  time_limit_ms: UInt64,
+  cpu_time_limit_ms: UInt64,
+  roots: List[lowered.Item],
+  output: files.Path,
+) -> Result[Unit, catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  let runner_item = lowering.test_runner_item()
+  var all_roots: List[lowered.Item] = List.with_capacity(roots.length() + 1)
+  mut all_roots.push(runner_item.copy())
+  var test_symbols: List[String] = List.with_capacity(roots.length())
+  for root in roots {
+    mut all_roots.push(root.copy())
+    mut test_symbols.push(emit_c.make_symbol(root))
+  }
+  let startup_source = startup.render_tests_start(
+    time_limit_ms: time_limit_ms,
+    cpu_time_limit_ms: cpu_time_limit_ms,
+    runner: emit_c.make_symbol(runner_item),
+    tests: test_symbols,
+  )
+  mut self.build_executable_from_roots(
+    build_profile: build_profile,
+    roots: all_roots,
+    startup_source: startup_source,
+    output: output,
+    tests: true,
+    dsym_bundle: None,
+  )
+}
+
+public fn Backend.build_test_program(
+  mut self,
+  time_limit_ms: UInt64,
+  roots: List[lowered.Item],
+  output: files.Path,
+  cpu_time_limit_ms: UInt64 = 0,
+) -> Result[Unit, catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  let build_profile = self.build_profile
+  mut self.build_test_program_with_profile(
+    build_profile: build_profile,
+    time_limit_ms: time_limit_ms,
+    cpu_time_limit_ms: cpu_time_limit_ms,
+    roots: roots,
+    output: output,
+  )
+}
+
+fn Backend.collect_todo_types(mut self, root: lowered.Item) -> List[path.ItemPath]
+  uses Panic, RunForever
+{
+  var visited: Set[String] = Set.with_capacity(256)
+  var queue: List[lowered.Item] = [root.copy()]
+  var todo_types: List[path.ItemPath] = []
+  var head: UInt64 = 0
+  while head < queue.length() {
+    let item = queue[head].copy()
+    head += 1
+    let key = emit_c.make_symbol(item)
+    if !visited.contains(key) {
+      mut visited.insert(own key)
+      match mut self.lower_item(item) {
+        Ok(lowered_item) => {
+          for reference in lowering.list_references(lowered_item) {
+            mut queue.push(reference.copy())
+          }
+        }
+        Err(TodoTypes(types)) => {
+          for type_path in types {
+            mut todo_types.push(type_path.copy())
+          }
+        }
+        Err(Unsupported(_)) => {}
+      }
+    }
+  }
+  sort_unique_paths(own todo_types)
+}
+
+public fn Backend.list_reached_todo_types(
+  mut self,
+  root: path.ItemPath,
+) -> List[path.ItemPath]
+  uses Panic, RunForever
+{
+  mut self.collect_todo_types(lowering.make_root(root))
+}
+
+public fn Backend.build_program(
+  mut self,
+  main: path.ItemPath,
+  output: files.Path,
+  is_kept: Bool,
+) -> Result[Unit, catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  let root = lowering.make_root(main)
+  let todo_types = mut self.collect_todo_types(root)
+  if !todo_types.is_empty() {
+    return Err(
+      catalog.Failure.TodoTypesReachedByMain(
+        todo_types: mut self.locate_todo_types(todo_types),
+      ),
+    )
+  }
+  let build_profile = self.build_profile
+  let dsym_bundle = if build_profile == profile.Profile.Release
+    && self.compiler.system.os == libc.Os.Macos
+    && is_kept
+  {
+    Some(files.Path.new("${path_string(output)}.dSYM"))
+  } else {
+    None
+  }
+  let startup_source = startup.render_program_start(emit_c.make_symbol(root))
+  mut self.build_executable_from_roots(
+    build_profile: build_profile,
+    roots: [own root],
+    startup_source: startup_source,
+    output: output,
+    tests: false,
+    dsym_bundle: dsym_bundle,
+  )
+}
+
+fn Backend.make_incomplete_record(self, failure: catalog.Failure) -> TestRecord {
+  TestRecord(
+    outcome: TestOutcome.Incomplete,
+    message: Some(self.describe_failure(failure)),
+    echoed: None,
+    output: None,
+    microseconds: 0,
+    cached: false,
+  )
+}
+
+public fn Backend.run_tests_with_progress(
+  mut self,
+  time_limit_ms: UInt64,
+  tests: List[path.ItemPath],
+  report_progress: (fn(Progress) -> Unit uses generic Granted),
+) -> Result[List[TestRecord], catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever, generic Granted
+{
+  report_progress(Progress.Lowering)
+  var scheduled: List[ScheduledTest] = List.with_capacity(tests.length())
+  var missing: List[PendingTest] = []
+  for index in 0..tests.length() {
+    let root = lowering.make_root(tests[index])
+    let todo_types = mut self.collect_todo_types(root)
+    if !todo_types.is_empty() {
+      let located = mut self.locate_todo_types(todo_types)
+      let record = self.make_incomplete_record(catalog.Failure.TodoTypes(todo_types: own located))
+      report_progress(Progress.Ended(test_index: index, record: record.copy()))
+      mut scheduled.push(
+        ScheduledTest(index: index, root: own root, known_record: Some(own record)),
+      )
+    } else {
+      mut missing.push(PendingTest(index: index, root: root.copy()))
+      mut scheduled.push(ScheduledTest(index: index, root: own root, known_record: None))
+    }
+  }
+  var missing_roots: List[lowered.Item] = List.with_capacity(missing.length())
+  for entry in missing {
+    mut missing_roots.push(entry.root.copy())
+  }
+  let needed = mut self.list_needed_evaluators(missing_roots)?
+  mut self.run_evaluators(needed)?
+  var fresh: Map[UInt64, TestRecord] = Map.with_capacity(missing.length())
+  var runnable: List[PendingTest] = []
+  if self.find_unfinished(needed) is Some(_) {
+    for entry in own missing {
+      let test_needed = mut self.list_needed_evaluators([entry.root.copy()])?
+      match self.find_unfinished(test_needed) {
+        Some(unfinished) => {
+          let record = self.make_incomplete_record(
+            stop_evaluation(unfinished.evaluated, stop: unfinished.stop),
+          )
+          report_progress(Progress.Ended(test_index: entry.index, record: record.copy()))
+          mut fresh.insert(entry.index, value: own record)
+        }
+        None => mut runnable.push(own entry)
+      }
+    }
+  } else {
+    runnable = own missing
+  }
+  if !runnable.is_empty() {
+    var runnable_roots: List[lowered.Item] = List.with_capacity(runnable.length())
+    for entry in runnable {
+      mut runnable_roots.push(entry.root.copy())
+    }
+    let program = mut self.make_program_path()
+    report_progress(Progress.Compiling(compiled: 0, total: runnable.length()))
+    mut self.build_test_program(
+      time_limit_ms: time_limit_ms,
+      roots: runnable_roots,
+      output: program,
+    )?
+    report_progress(Progress.Compiling(compiled: runnable.length(), total: runnable.length()))
+    report_progress(Progress.Running(tests: runnable.length()))
+    let events = run_test_program(program, test_count: runnable.length())?
+    for event in own events {
+      match own event {
+        TestStarted(number) => {
+          if number < runnable.length() {
+            report_progress(Progress.Started(test_index: runnable[number].index))
+          }
+        }
+        TestEnded(number, record) => {
+          if number < runnable.length() {
+            let test_index = runnable[number].index
+            mut fresh.insert(test_index, value: record.copy())
+            report_progress(Progress.Ended(test_index: test_index, record: own record))
+          }
+        }
+      }
+    }
+  }
+  var results: List[TestRecord] = List.with_capacity(scheduled.length())
+  for entry in own scheduled {
+    match own entry.known_record {
+      Some(record) => mut results.push(own record)
+      None => match fresh.get(entry.index) {
+        Some(record) => mut results.push(record.copy())
+        None => Panic.crash("Backend: the test ${entry.index} has no result")
+      }
+    }
+  }
+  Ok(own results)
+}
+
+public fn Backend.run_tests(
+  mut self,
+  time_limit_ms: UInt64,
+  tests: List[path.ItemPath],
+) -> Result[List[TestRecord], catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  mut self.run_tests_with_progress(
+    time_limit_ms: time_limit_ms,
+    tests: tests,
+    report_progress: fn(_) {},
+  )
+}
+
+fn Backend.read_executed_fragment(mut self, item: lowered.Item) -> Option[emit_c.Fragment]
+  uses Panic, RunForever
+{
+  var current = item.copy()
+  while true {
+    match mut self.lower_item(current) {
+      Ok(Compiled(fragment) | Folded(fragment, ..)) => return Some(own fragment)
+      Ok(Evaluate(evaluator, ..)) => current = own evaluator
+      Err(_) => return None
+    }
+  }
+}
+
+fn Backend.trace_root(mut self, root: path.ItemPath) -> List[emit_c.ReachableFragment]
+  uses Panic, RunForever
+{
+  let root_item = lowering.make_root(root)
+  var visited: Set[String] = Set.with_capacity(256)
+  var queue: List[lowered.Item] = [root_item.copy()]
+  var head: UInt64 = 0
+  while head < queue.length() {
+    let item = queue[head].copy()
+    head += 1
+    let key = emit_c.make_symbol(item)
+    if !visited.contains(key) {
+      mut visited.insert(own key)
+      match mut self.read_executed_fragment(item) {
+        Some(fragment) => {
+          for reference in fragment.references() {
+            mut queue.push(reference.copy())
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  let lowered_snapshot = self.lowered_items.copy()
+  emit_c.trace_reachable(
+    [own root_item],
+    lookup: fn(item) {
+      var current = item.copy()
+      while true {
+        match lowered_snapshot.get(emit_c.make_symbol(current)) {
+          Some(Ok(Compiled(fragment) | Folded(fragment, ..))) => return Some(fragment.copy())
+          Some(Ok(Evaluate(evaluator, ..))) => current = evaluator.copy()
+          _ => return None
+        }
+      }
+    },
+  )
+}
+
+public fn Backend.list_reached_definitions(
+  mut self,
+  root: path.ItemPath,
+) -> List[path.ItemPath]
+  uses Panic, RunForever
+{
+  let reached = mut self.trace_root(root)
+  var definitions: List[path.ItemPath] = []
+  for entry in reached {
+    let item = entry.fragment.item()
+    match item {
+      Code(..) | Constant(..) | Generated(ProgramMain(..) | TestMain(..)) => {
+        match lowered.find_definition(item) {
+          Some(definition) => mut definitions.push(own definition)
+          None => {}
+        }
+      }
+      _ => {}
+    }
+  }
+  sort_unique_paths(own definitions)
+}
+
+fn collect_definition_way(main: path.ItemPath, chain: List[lowered.Item]) -> List[path.ItemPath] {
+  var way: List[path.ItemPath] = [main.copy()]
+  for item in chain {
+    match item {
+      Code(..) | Constant(..) => match lowered.find_definition(item) {
+        Some(definition) => {
+          if way.is_empty() || way[way.length() - 1] != definition {
+            mut way.push(own definition)
+          }
+        }
+        None => {}
+      }
+      _ => {}
+    }
+  }
+  way
+}
+
+public fn Backend.list_unshippable(
+  mut self,
+  main: path.ItemPath,
+) -> List[Unshippable]
+  uses Panic, RunForever
+{
+  let reached = mut self.trace_root(main)
+  var reports: List[Unshippable] = []
+  for todo_type in mut self.list_reached_todo_types(main) {
+    let location = mut self.locate_todo_type(todo_type)
+    mut reports.push(
+      Unshippable(
+        failure: UnshippableFailure.Todo,
+        location: own location,
+        way: [main.copy(), todo_type.copy()],
+      ),
+    )
+  }
+  for entry in reached {
+    let way = collect_definition_way(main, chain: entry.chain)
+    for failure_site in entry.fragment.failures() {
+      let failure = match failure_site.failure {
+        Echo => UnshippableFailure.Echo
+        Todo => UnshippableFailure.Todo
+      }
+      let location = mut self.positions.locate_site(failure_site.site)
+      mut reports.push(
+        Unshippable(
+          failure: failure,
+          location: own location,
+          way: way.copy(),
+        ),
+      )
+    }
+  }
+  mut reports.sort_by_stable(fn(left, right) { compare_unshippable(left, right: right) })
+  var deduplicated: List[Unshippable] = []
+  for report in own reports {
+    if deduplicated.is_empty() || deduplicated[deduplicated.length() - 1].location != report.location {
+      mut deduplicated.push(own report)
+    }
+  }
+  deduplicated
+}
+
+public fn Backend.evaluate(
+  mut self,
+  items: List[lowered.Item],
+) -> List[Ran[lowered.StaticValue]]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  var lowered_results: List[Result[lowering.LoweredItem, catalog.Failure]] = List.with_capacity(
+    items.length(),
+  )
+  var evaluators: List[lowered.Item] = []
+  for item in items {
+    let result = mut self.read_lowered(item)
+    match result {
+      Ok(Evaluate(evaluator, ..)) => mut evaluators.push(evaluator.copy())
+      _ => {}
+    }
+    mut lowered_results.push(own result)
+  }
+  let interface_table = self.mir_context.interface_table.copy()
+  let names_table = self.mir_context.names_table.copy()
+  var layout_env = memory_layout.LayoutEnvironment.create(
+    self.compiler.system,
+    compute_shape: fn(shape_type) {
+      lowering.compute_lowering_shape(
+        interface_table,
+        names_table: names_table,
+        type_value: shape_type,
+      )
+    },
+  )
+  let ran_result = mut self.run_evaluators(evaluators)
+  var outputs: List[Ran[lowered.StaticValue]] = List.with_capacity(items.length())
+  for index in 0..items.length() {
+    let item = items[index]
+    if index >= lowered_results.length() {
+      Panic.crash("Backend: missing lowered result for ${lowered.show_item(item)}")
+    }
+    match lowered_results[index] {
+      Err(failure) => {
+        let stop = catalog.Stop.Unbuildable(failure: failure.copy())
+        let key = emit_c.make_symbol(item)
+        mut self.attempted.insert(key.copy())
+        mut self.evaluations.insert(own key, value: Ran.Stopped(stop: stop.copy()))
+        mut outputs.push(Ran.Stopped(stop: own stop))
+      }
+      Ok(Folded(data, ..)) => mut outputs.push(Ran.Ran(value: data.value.copy()))
+      Ok(Evaluate(evaluator, value_type)) => match ran_result {
+        Err(failure) => {
+          let stop = catalog.Stop.Unbuildable(failure: failure.copy())
+          let key = emit_c.make_symbol(item)
+          mut self.attempted.insert(key.copy())
+          mut self.evaluations.insert(own key, value: Ran.Stopped(stop: stop.copy()))
+          mut outputs.push(Ran.Stopped(stop: own stop))
+        }
+        Ok(_) => match self.find_run(evaluator) {
+          Some(Ran(encoded)) => mut outputs.push(
+            Ran.Ran(
+              value: lowering.decode_static_value(
+                mut layout_env,
+                type_value: value_type,
+                encoded: encoded,
+              ),
+            ),
+          )
+          Some(Unfinished(stop)) => mut outputs.push(Ran.Unfinished(stop: own stop))
+          Some(Stopped(stop)) => mut outputs.push(Ran.Stopped(stop: own stop))
+          None => Panic.crash("Backend: ${lowered.show_item(item)} is not evaluated")
+        }
+      }
+      Ok(Compiled(_)) => Panic.crash("Backend: ${lowered.show_item(item)} is lowered to code")
+    }
+  }
+  outputs
+}
+
+public fn Backend.is_folded(mut self, item_path: path.ItemPath) -> Result[Bool, catalog.Failure]
+  uses Panic, RunForever
+{
+  match mut self.read_lowered(lowered.make_constant(item_path))? {
+    Folded(..) => Ok(true)
+    Evaluate(..) => Ok(false)
+    Compiled(_) => Panic.crash("Backend: ${path.show(item_path)} is not a constant")
+  }
+}
+
+public fn Backend.compile_fragment(
+  mut self,
+  item: lowered.Item,
+) -> Result[emit_c.Fragment, catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  let needed = mut self.list_needed_evaluators([item.copy()])?
+  mut self.run_evaluators(needed)?
+  mut self.compile_fragment_unchecked(item)
+}
+
+public fn Backend.render_unit(
+  mut self,
+  item: lowered.Item,
+) -> Result[String, catalog.Failure]
+  uses Environment, FileRead, FileWrite, Panic, Processes, RunForever
+{
+  let fragment = mut self.compile_fragment(item)?
+  let interface_table = self.mir_context.interface_table.copy()
+  let names_table = self.mir_context.names_table.copy()
+  var local_layout_env = memory_layout.LayoutEnvironment.create(
+    self.compiler.system,
+    compute_shape: fn(shape_type) {
+      lowering.compute_lowering_shape(
+        interface_table,
+        names_table: names_table,
+        type_value: shape_type,
+      )
+    },
+  )
+  let resolver = self.positions.copy()
+  let show_file = self.show_file
+  Ok(
+    emit_c.render_file(
+      mut local_layout_env,
+      build_profile: self.build_profile,
+      resolve_position: fn(site) {
+        var local_resolver = resolver.copy()
+        let location = mut local_resolver.locate_site(site)
+        emit_c.Position(
+          file: show_file(location.file),
+          line: location.line,
+          column: location.column,
+        )
+      },
+      fragments: [
+        emit_c.FragmentWithLinkage(fragment: own fragment, linkage: emit_c.Linkage.External),
+      ],
+    ),
+  )
+}
