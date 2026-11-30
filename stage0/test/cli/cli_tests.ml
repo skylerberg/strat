@@ -776,6 +776,30 @@ let () =
       let status, output = run_truss [ "check"; "-C"; root ] in
       if status <> 1 then fail "status %d" status;
       if not (String.includes ~affix:"prover.overflow" output) then fail "%s" output);
+  test "check --skip-proofs skips proving" (fun () ->
+      let root = make_package [ ("main.truss", Fixtures.Cli.next_count) ] in
+      let status, output = run_truss [ "check"; "--skip-proofs"; "-C"; root ] in
+      if status <> 0 then fail "status %d: %s" status output);
+  test "test --skip-proofs skips proving and runs tests" (fun () ->
+      let root = make_package [ ("main.truss", Fixtures.Cli.next_count_with_a_test) ] in
+      let status, output = run_truss [ "test"; "--skip-proofs"; "-C"; root ] in
+      if status <> 0 then fail "status %d: %s" status output;
+      if not (String.includes ~affix:"1 passed" output) then fail "%s" output);
+  test "build --dev builds with the development profile without a dSYM bundle" (fun () ->
+      let root = make_package [ ("main.truss", Fixtures.Cli.main_with_a_todo_proof) ] in
+      let output_path = Filename.concat root "demo-dev" in
+      let status, output = run_truss [ "build"; "--dev"; "-o"; output_path; "-C"; root ] in
+      if status <> 0 then fail "status %d: %s" status output;
+      if not (Sys.file_exists output_path) then fail "missing executable %s" output_path;
+      if Sys.file_exists (output_path ^ ".dSYM") then fail "dev build created %s.dSYM" output_path);
+  test "build --dev --skip-proofs skips proving and builds" (fun () ->
+      let root = make_package [ ("main.truss", Fixtures.Cli.main_with_an_unproven_addition) ] in
+      let output_path = Filename.concat root "demo-dev" in
+      let status, output =
+        run_truss [ "build"; "--dev"; "--skip-proofs"; "-o"; output_path; "-C"; root ]
+      in
+      if status <> 0 then fail "status %d: %s" status output;
+      if not (Sys.file_exists output_path) then fail "missing executable %s" output_path);
   test "test runs no test while a proof fails" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.next_count_with_a_test) ] in
       let status, output = run_truss [ "test"; "-C"; root ] in

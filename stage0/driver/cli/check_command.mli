@@ -1,1 +1,1 @@
-val run : unit -> int
+val run : skip_proofs:bool -> int
