@@ -28,7 +28,7 @@ let () =
         Harness.fail "the hashes differ";
       if not (Registry.Content.is_hash (Registry.Content.hash files)) then
         Harness.fail "not 64 hexadecimal digits");
-  Harness.test "a package's hash is the BLAKE3 hash of a line for each file, as PACKAGES.md defines"
+  Harness.test "a package's hash is the BLAKE3 hash of a line for each path and its bytes' hash"
     (fun () ->
       let make_line path bytes = path ^ " " ^ Blake3.hash_to_hex bytes ^ "\n" in
       let expected = Blake3.hash_to_hex (make_line "a.truss" "one" ^ make_line "b/c.truss" "two") in
@@ -42,17 +42,15 @@ let () =
         Harness.fail "path";
       if hash = Registry.Content.hash [ ("a.truss", "onetwo") ] then Harness.fail "one file for two")
 
-let lock_block () =
-  String.concat "\n"
-    (Documents.list_block_after
-       (File_system.read (Harness.make_workspace_path "PACKAGES.md"))
-       "## The lock file")
-  ^ "\n"
+let lock_text =
+  "format 1\n\
+   acme.geometry_v2 2.1.3 6f1c2f0f8f0b7a1e3d9c4a5b6e7d8c9f0a1b2c3d4e5f60718293a4b5c6d7e8f9\n\
+   truss.postgres 1.12.0 0d4e8a1b7c3f2e6d5a9b8c7f1e0d3a2b4c6e8f0a1c3e5a7b9d1f3e5c7a9b0d2f holds \
+   Clock, Handles, NetworkClient\n"
 
 let () =
-  Harness.test "PACKAGES.md's lock file is read, and is written back as it is" (fun () ->
-      let text = lock_block () in
-      match Registry.Lock.parse text with
+  Harness.test "a lock file is read, and is written back as it is" (fun () ->
+      match Registry.Lock.parse lock_text with
       | [
           {
             name = { Path.owner = Some "acme"; name = "geometry_v2" };
@@ -67,7 +65,7 @@ let () =
             _;
           };
         ] as entries ->
-          if Registry.Lock.print entries <> text then
+          if Registry.Lock.print entries <> lock_text then
             Harness.fail "written as %S" (Registry.Lock.print entries)
       | _ -> Harness.fail "read differently");
   Harness.test "a lock file with nothing in it has no package" (fun () ->

@@ -1,4 +1,4 @@
-type root = Project | Registry of string
+type root = Project | Registry of string | Directory of string
 
 module Root_table = Hashtbl.Make (Structural_key.Make (struct
   type t = root
@@ -62,6 +62,7 @@ let show_problem { file; line; problem } =
 
 type layout = {
   packages : (string * Manifest.package) list;
+  paths : Manifest.path_package list;
   files : source_file list;
   problems : problem list;
   time_limit_ms : int;
@@ -136,6 +137,13 @@ let lay_out (files_in : files) root =
     read_project_setting ~default:X86_64_level.default ~setting:X86_64_level (fun manifest ->
         manifest.x86_64_level)
   in
+  let paths =
+    List.map
+      (fun (path_package : Manifest.path_package) ->
+        { path_package with directory = File_system.normalize path_package.directory })
+      (read_project_setting ~default:[] ~setting:Paths (fun manifest ->
+           match manifest.paths with [] -> None | paths -> Some paths))
+  in
   let seen = Package_table.create 8 in
   let packages =
     List.filter_map
@@ -172,6 +180,7 @@ let lay_out (files_in : files) root =
   in
   {
     packages;
+    paths;
     files;
     problems = List.rev !problems;
     time_limit_ms = time_limit_seconds * 1000;
@@ -185,8 +194,7 @@ type selection = {
   lock_problems : problem list;
 }
 
-let select_packages (files : files) (project_layout : layout) =
-  let packages = List.map snd project_layout.packages in
+let select_packages (files : files) (packages : Manifest.package list) =
   let is_named name =
     List.exists (fun (package : Manifest.package) -> package.name = name) packages
   in
@@ -265,18 +273,18 @@ let select_packages (files : files) (project_layout : layout) =
 
 type place = { root : root; directory : string; manifest : Manifest.package }
 
-let place_packages ~lay_out_root ~(selection : selection) =
+let place_packages ~lay_out_root ~path_packages ~(selection : selection) =
   let by_name = Package_table.create 16 in
-  let add root =
-    List.iter
-      (fun (directory, (manifest : Manifest.package)) ->
-        if not (Package_table.mem by_name manifest.name) then
-          Package_table.replace by_name manifest.name { root; directory; manifest })
-      (lay_out_root root).packages
+  let place root (directory, (manifest : Manifest.package)) =
+    if not (Package_table.mem by_name manifest.name) then
+      Package_table.replace by_name manifest.name { root; directory; manifest }
   in
-  add Project;
+  List.iter (place Project) (lay_out_root Project).packages;
+  List.iter (fun (directory, manifest) -> place (Directory directory) ("", manifest)) path_packages;
   List.iter
-    (fun (package : Registry.Selection.package) -> add (Registry package.hash))
+    (fun (package : Registry.Selection.package) ->
+      let root = Registry package.hash in
+      List.iter (place root) (lay_out_root root).packages)
     selection.selected;
   List.sort
     (fun (left, _) (right, _) -> Path.compare_package left right)
@@ -328,6 +336,7 @@ let make_cycle_problem ((place : place), cycle) =
     file =
       (match place.root with
       | Project -> make_manifest_path place.directory
+      | Directory directory -> make_manifest_path (File_system.join_path directory place.directory)
       | Registry _ -> lock_file);
     line = None;
     problem =
@@ -336,8 +345,8 @@ let make_cycle_problem ((place : place), cycle) =
       | cycle -> Dependency_cycle cycle);
   }
 
-let list_problems (project_layout : layout) (chosen : selection) =
-  let packages = project_layout.packages in
+let list_problems (project_layout : layout) ~path_packages (chosen : selection) =
+  let packages = project_layout.packages @ path_packages in
   let problems = ref [] in
   let report_problem directory = report_manifest_problem problems directory in
   let find_named name =
@@ -376,8 +385,51 @@ let list_problems (project_layout : layout) (chosen : selection) =
     packages;
   project_layout.problems @ chosen.lock_problems @ List.rev !problems
 
+let resolve_path_packages ~lay_out_root (project_layout : layout) =
+  let problems = ref [] in
+  let report_problem problem =
+    problems := { file = make_manifest_path ""; line = None; problem } :: !problems
+  in
+  let resolve ({ package = name; directory } : Manifest.path_package) =
+    let project_package =
+      List.find_opt
+        (fun (_, (package : Manifest.package)) -> package.name = name)
+        project_layout.packages
+    in
+    if name = Path.standard_package then begin
+      report_problem Standard_name;
+      None
+    end
+    else
+      match project_package with
+      | Some (other, _) ->
+          report_problem (Name_in_use { name; manifest = make_manifest_path other });
+          None
+      | None -> (
+          let path_layout = lay_out_root (Directory directory) in
+          match List.assoc_opt "" path_layout.packages with
+          | Some (package : Manifest.package) when package.name = name -> Some (directory, package)
+          | Some package ->
+              report_problem (Misnamed_path_package { name; directory; found = package.name });
+              None
+          | None ->
+              (match path_layout.problems with
+              | [] -> report_problem (No_path_package { name; directory })
+              | manifest_problems ->
+                  List.iter
+                    (fun (problem : problem) ->
+                      problems :=
+                        { problem with file = File_system.join_path directory problem.file }
+                        :: !problems)
+                    manifest_problems);
+              None)
+  in
+  let resolved = List.filter_map resolve project_layout.paths in
+  (resolved, List.rev !problems)
+
 type t = {
   project_layout : layout;
+  path_packages : (string * Manifest.package) list;
   selection : selection;
   places : (Path.package * place) list;
   packages : package list;
@@ -395,14 +447,17 @@ let lay_out_project files =
         computed
   in
   let project_layout = lay_out_root Project in
-  let selection = select_packages files project_layout in
-  let places = place_packages ~lay_out_root ~selection in
+  let path_packages, path_problems = resolve_path_packages ~lay_out_root project_layout in
+  let selection = select_packages files (List.map snd (project_layout.packages @ path_packages)) in
+  let places = place_packages ~lay_out_root ~path_packages ~selection in
   let cycle = Option.map make_cycle_problem (find_dependency_cycle places) in
   let places = if Option.is_some cycle then [] else places in
   {
     project_layout;
+    path_packages;
     selection;
     places;
     packages = List.map (fun (_, place) -> make_package files ~lay_out_root place) places;
-    problems = list_problems project_layout selection @ Option.to_list cycle;
+    problems =
+      list_problems project_layout ~path_packages selection @ path_problems @ Option.to_list cycle;
   }
