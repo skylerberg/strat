@@ -938,19 +938,33 @@ Every stage of stage0 is tested the same way:
   test gets slower each time the library grows. A test whose probe module
   must be in the standard package, such as one that calls an intrinsic,
   extends a copy of that package database with
-  `Database.For_testing.extend_package`, which checks only the probe. Only
-  `standard_library_tests` walks the whole library: for each module, one
-  test checks and proves it, and one checks the invariants of its core
-  forms and its MIR.
-- **A test whose only claim is that it passes is written in Truss.** Each
-  file under `stage0/test/codegen/modules/` is a module of tests. A file of
-  `modules/library/` tests one module of the standard library and is named
-  after it. The other directories, such as `modules/feature/` and
-  `modules/owning/`, test the code generated for a construct. `module_tests`
-  divides the modules by name into the shares that `TRUSS_TEST_SHARE` names, builds
-  the tests of every module in its share into one program, and runs it. The
-  `runtest` alias runs two shares in parallel. A new test therefore adds
-  its code to one build and starts no build of its own. A test of a panic
+  `Database.For_testing.extend_package`, which checks only the files that
+  it adds. Only `standard_library_tests` walks the whole library: for each
+  module, one test checks and proves it, and one checks the invariants of
+  its core forms and its MIR.
+- **A test of the standard library is in the module it tests.** It goes in
+  a file of the module's directory whose name ends in `.tests.truss`, such
+  as `standard/http/hpack/hpack.tests.truss`. A test file is a file of its
+  module, so its tests can call the module's private definitions, and the
+  module need not export a definition only for its tests. The
+  `standard_library` library embeds only the source files in `truss`, so a
+  user's first check of the library checks no test. The `standard_tests`
+  library embeds the test files for `module_tests`. `standard_library_tests`
+  fails when a source file declares a test, because that test would ship in
+  `truss` and never run. `stage0/test/codegen/modules/library/` holds the
+  tests of the standard library that have not moved into their modules.
+- **A test whose only claim is that it passes is written in Truss.** It is
+  in a test file of the standard library, or in a module of tests under
+  `stage0/test/codegen/modules/`, which `module_tests` loads as the package
+  `example`. A file of `modules/library/` tests one module of the standard
+  library and is named after it. The other directories, such as
+  `modules/feature/` and `modules/owning/`, test the code generated for a
+  construct. `module_tests` divides the modules by name into the shares
+  that `TRUSS_TEST_SHARE` names. It adds the test files and the modules of
+  its share to a copy of the standard package's database, builds their
+  tests into one program, and runs it. The `runtest` alias runs two shares
+  in parallel. A new test therefore adds its code to one build and starts
+  no build of its own. A test of a panic
   goes in the module `library.panics`: each of its tests must panic with a
   message that contains the test's name. A test written in OCaml that
   compiles a program of its own is for what a passing test cannot show: a

@@ -95,10 +95,7 @@ val load_standard_probe :
   ?roots:Lowered.Item.t list -> Path.file -> string -> Database.t * Backend.t
 
 val load_files :
-  ?roots:Lowered.Item.t list ->
-  ?profile:Backend.profile ->
-  (Path.file * string) list ->
-  Database.t * Backend.t
+  standard:(Path.file * string) list -> (Path.file * string) list -> Database.t * Backend.t
 
 val load :
   ?roots:Lowered.Item.t list -> ?profile:Backend.profile -> string -> Database.t * Backend.t
