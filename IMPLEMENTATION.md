@@ -128,6 +128,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
   records each fact where it has it, and no stage finds a loop in the
   control-flow graph. A stage that needs a value in another state runs the
   MIR's statements in that state.
+- **An error in a synthesized definition is a compiler bug.** The interface
+  check reports each derive that cannot be built, such as one over a field
+  that lacks the trait, on the type that derives it. A derived method's
+  type parameter has a name that a program cannot write, such as
+  `Derived_Source`, so it shadows no name of the module. A diagnostic in a
+  derived definition therefore means that the derive built wrong code. The
+  database raises it as a compiler bug, because dropping it would leave the
+  definition failed with no error to report.
 - **The values of a type have one definition.** `Types.list_value_ranges`
   gives the ranges of an integer type and of `Character`, whose two ranges
   leave out the surrogates. The pattern checker splits them, the prover
@@ -950,25 +958,28 @@ Every stage of stage0 is tested the same way:
   user's first check of the library checks no test. The `standard_tests`
   library embeds the test files for `module_tests`. `standard_library_tests`
   fails when a source file declares a test, because that test would ship in
-  `truss` and never run. `stage0/test/codegen/modules/library/` holds the
-  tests of the standard library that have not moved into their modules.
+  `truss` and never run. The test files of a module share its namespace, so
+  a helper that several of them call is defined once, in the test file
+  named after the module, such as `exchange` in
+  `standard/http/http.tests.truss`.
 - **A test whose only claim is that it passes is written in Truss.** It is
   in a test file of the standard library, or in a module of tests under
   `stage0/test/codegen/modules/`, which `module_tests` loads as the package
-  `example`. A file of `modules/library/` tests one module of the standard
-  library and is named after it. The other directories, such as
-  `modules/feature/` and `modules/owning/`, test the code generated for a
-  construct. `module_tests` divides the modules by name into the shares
-  that `TRUSS_TEST_SHARE` names. It adds the test files and the modules of
-  its share to a copy of the standard package's database, builds their
-  tests into one program, and runs it. The `runtest` alias runs two shares
-  in parallel. A new test therefore adds its code to one build and starts
-  no build of its own. A test of a panic
-  goes in the module `library.panics`: each of its tests must panic with a
-  message that contains the test's name. A test written in OCaml that
-  compiles a program of its own is for what a passing test cannot show: a
-  diagnostic, the generated code, a reported source location, or a whole
-  program's output.
+  `example`. The directories there, such as `modules/feature/` and
+  `modules/owning/`, test the code generated for a construct.
+  `module_tests` divides the modules by name into the shares that
+  `TRUSS_TEST_SHARE` names, so the test files of one module are in one
+  share. It adds the test files and the modules of its share to a copy of
+  the standard package's database, builds their tests into one program,
+  and runs it. The `runtest` alias runs two shares in parallel. A new test
+  therefore adds its code to one build and starts no build of its own. A
+  test of a panic goes in the module `library.panics`, which is
+  `modules/library/panics.truss`: each of its tests must panic with a
+  message that contains the test's name. A Truss test cannot expect a
+  panic, so these tests stay out of the standard library. A test written
+  in OCaml that compiles a program of its own is for what a passing test
+  cannot show: a diagnostic, the generated code, a reported source
+  location, or a whole program's output.
 - **A test's Truss source is a fixture file, not an OCaml string.** The
   text a test checks lives in `fixtures/<suite>/<name>.truss` beside the
   suite, where it can be read, edited, and renamed as Truss.
