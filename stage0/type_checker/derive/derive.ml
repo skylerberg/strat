@@ -243,14 +243,6 @@ let variant_pattern writer ~prefix (variant : variant_info) : Syntax.pattern =
              variant.fields;
        })
 
-let any_variant_pattern writer (variant : variant_info) : Syntax.pattern =
-  pattern writer
-    (Variant
-       {
-         name = upper_name writer variant.variant_name;
-         fields = Option.map (fun _ -> [ node writer Syntax.Rest ]) variant.fields;
-       })
-
 let record_field_place writer base (field : field_info) = member writer base field.name
 
 let bound_variant_places writer ~prefix (variant : variant_info) =
@@ -263,14 +255,10 @@ let is_fieldless (variant : variant_info) =
 
 let is_fieldless_sum (variants : variant_info list) = List.for_all is_fieldless variants
 
-let build_tag_expression writer scrutinee (variants : variant_info list) =
-  match_on writer scrutinee
-    (List.mapi
-       (fun index variant ->
-         arm writer
-           [ any_variant_pattern writer variant ]
-           (expression writer (Integer (Z.of_int index))))
-       variants)
+let build_discriminant writer value =
+  call writer
+    (resolved_function_expression writer (Intrinsic.make_operation_path (Scalar Discriminant)))
+    [ argument value ]
 
 let build_pair_variant_arm writer ~combine ~mismatch (variant : variant_info) =
   let mine = bound_variant_places writer ~prefix:"__derived_mine_" variant in
@@ -285,7 +273,7 @@ let build_pair_variant_arm writer ~combine ~mismatch (variant : variant_info) =
        | Some make_fallback -> [ arm writer [ pattern writer Wildcard ] (make_fallback ()) ]
        | None -> [])))
 
-let build_same_tag_match writer variants ~combine ~make_fieldless ~make_mismatch =
+let build_same_variant_match writer variants ~combine ~make_fieldless ~make_mismatch =
   let payload_arms =
     List.filter_map
       (fun variant ->
@@ -300,17 +288,18 @@ let build_same_tag_match writer variants ~combine ~make_fieldless ~make_mismatch
   in
   match_on writer (expression writer Self_value) (payload_arms @ wildcard)
 
-let with_tag_bindings writer variants ~body =
-  let mine_tag = "__derived_mine_tag" and theirs_tag = "__derived_theirs_tag" in
+let with_discriminant_bindings writer ~body =
+  let mine = "__derived_mine_discriminant" and theirs = "__derived_theirs_discriminant" in
+  let compare_discriminants comparison =
+    binary writer (Comparison comparison) (local writer mine) (local writer theirs)
+  in
   expression writer
     (Block
        (block writer
           [
-            let_statement writer ~annotation:(builtin_type writer UInt32) mine_tag
-              (build_tag_expression writer (expression writer Self_value) variants);
-            let_statement writer ~annotation:(builtin_type writer UInt32) theirs_tag
-              (build_tag_expression writer (local writer "other") variants);
-            statement writer (Expression (body (local writer mine_tag) (local writer theirs_tag)));
+            let_statement writer mine (build_discriminant writer (expression writer Self_value));
+            let_statement writer theirs (build_discriminant writer (local writer "other"));
+            statement writer (Expression (body compare_discriminants));
           ]))
 
 let record_field_pairs writer fields =
@@ -339,20 +328,20 @@ let build_equal_body writer shape =
       match_on writer (expression writer Self_value)
         [ build_pair_variant_arm writer ~combine:compare_pairs ~mismatch:None variant ]
   | Sum variants ->
-      with_tag_bindings writer variants ~body:(fun mine_tag theirs_tag ->
-          if is_fieldless_sum variants then binary writer (Comparison Equal) mine_tag theirs_tag
+      with_discriminant_bindings writer ~body:(fun compare_discriminants ->
+          if is_fieldless_sum variants then compare_discriminants Equal
           else
-            let same_tag =
-              build_same_tag_match writer variants ~combine:compare_pairs
+            let same_variant =
+              build_same_variant_match writer variants ~combine:compare_pairs
                 ~make_fieldless:(fun () -> expression writer True)
                 ~make_mismatch:(fun () -> expression writer False)
             in
             expression writer
               (If
                  {
-                   condition = binary writer (Comparison Not_equal) mine_tag theirs_tag;
+                   condition = compare_discriminants Not_equal;
                    then_ = expression_block writer (expression writer False);
-                   else_ = Some (Else (expression_block writer same_tag));
+                   else_ = Some (Else (expression_block writer same_variant));
                  }))
 
 let build_hash_body writer shape =
@@ -372,19 +361,13 @@ let build_hash_body writer shape =
       in
       fold_fields (local writer "hasher") places
   | Sum variants ->
-      let tag_name = "__derived_mine_tag" and state_name = "__derived_hasher" in
-      let write_tag =
+      let state_name = "__derived_hasher" in
+      let write_discriminant =
         call writer
           (member writer (local writer "hasher") "write")
-          [ argument (local writer tag_name) ]
+          [ argument (build_discriminant writer (expression writer Self_value)) ]
       in
-      let tag_statement =
-        let_statement writer ~annotation:(builtin_type writer UInt64) tag_name
-          (build_tag_expression writer (expression writer Self_value) variants)
-      in
-      if is_fieldless_sum variants then
-        expression writer
-          (Block (block writer [ tag_statement; statement writer (Expression write_tag) ]))
+      if is_fieldless_sum variants then write_discriminant
       else
         let payload_arms =
           List.filter_map
@@ -410,8 +393,7 @@ let build_hash_body writer shape =
           (Block
              (block writer
                 [
-                  tag_statement;
-                  let_statement writer state_name write_tag;
+                  let_statement writer state_name write_discriminant;
                   statement writer (Expression match_payload);
                 ]))
 
@@ -442,18 +424,18 @@ let build_compare_body ?(uses_then = false) writer shape =
       match_on writer (expression writer Self_value)
         [ build_pair_variant_arm writer ~combine:compare_pairs ~mismatch:None variant ]
   | Sum variants ->
-      with_tag_bindings writer variants ~body:(fun mine_tag theirs_tag ->
-          let same_tag =
+      with_discriminant_bindings writer ~body:(fun compare_discriminants ->
+          let same_variant =
             if is_fieldless_sum variants then ordering Ordering_equal
             else
-              build_same_tag_match writer variants ~combine:compare_pairs
+              build_same_variant_match writer variants ~combine:compare_pairs
                 ~make_fieldless:(fun () -> ordering Ordering_equal)
                 ~make_mismatch:(fun () -> ordering Ordering_equal)
           in
           expression writer
             (If
                {
-                 condition = binary writer (Comparison Less) mine_tag theirs_tag;
+                 condition = compare_discriminants Less;
                  then_ = expression_block writer (ordering Ordering_less);
                  else_ =
                    Some
@@ -461,12 +443,9 @@ let build_compare_body ?(uses_then = false) writer shape =
                         (expression writer
                            (If
                               {
-                                condition =
-                                  binary writer (Comparison Greater)
-                                    (local writer "__derived_mine_tag")
-                                    (local writer "__derived_theirs_tag");
+                                condition = compare_discriminants Greater;
                                 then_ = expression_block writer (ordering Ordering_greater);
-                                else_ = Some (Else (expression_block writer same_tag));
+                                else_ = Some (Else (expression_block writer same_variant));
                               })));
                }))
 

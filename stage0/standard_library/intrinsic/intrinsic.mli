@@ -41,6 +41,7 @@ type scalar =
   | Rotate_left
   | Rotate_right
   | Multiply_high
+  | Discriminant
 
 type buffer =
   | Compare_bytes

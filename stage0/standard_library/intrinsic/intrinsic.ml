@@ -48,6 +48,7 @@ type scalar =
   | Rotate_left
   | Rotate_right
   | Multiply_high
+  | Discriminant
 
 type buffer =
   | Compare_bytes
@@ -139,6 +140,7 @@ let list_scalar_operations =
     Rotate_left;
     Rotate_right;
     Multiply_high;
+    Discriminant;
   ]
 
 let list_buffer_operations =
@@ -238,6 +240,7 @@ let show_scalar : scalar -> string = function
   | Rotate_left -> "rotate_left"
   | Rotate_right -> "rotate_right"
   | Multiply_high -> "multiply_high"
+  | Discriminant -> "discriminant"
 
 let show_buffer : buffer -> string = function
   | Compare_bytes -> "compare_bytes"
@@ -352,7 +355,7 @@ let classify_cost = function
       | Ieee_equal | Ieee_less | Bit_and | Bit_or | Bit_xor | Complement | Shift_left | Shift_right
       | Convert | Fits | Square_root | Fused_multiply_add | Floor | Ceiling | Truncate
       | Round_to_even | To_bits | From_bits | Is_nan | Leading_zeros | Trailing_zeros | Count_ones
-      | Swap_bytes | Rotate_left | Rotate_right | Multiply_high )
+      | Swap_bytes | Rotate_left | Rotate_right | Multiply_high | Discriminant )
   | Buffer
       ( Storage_empty | Storage_length | Storage_capacity | Storage_pop | Storage_swap
       | Storage_range | Storage_as | Storage_address | Array_from_storage | Storage_model

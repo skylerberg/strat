@@ -515,43 +515,6 @@ let record_todo (frame : State.frame) origin =
 let oblige_unreachable frame location =
   Obligations.oblige frame location Unreachable_reached (Logic.Boolean false)
 
-let find_held_rvalue (block : Mir.block) =
-  match
-    ( List.filter
-        (fun (statement : Mir.statement) ->
-          match statement.kind with Basic (Dead _) -> false | _ -> true)
-        block.statements,
-      block.value )
-  with
-  | ( [ { kind = Basic (Assign { target = { root = Local target; projections = [] }; value }); _ } ],
-      Some (Use { place = { root = Local used; projections = [] }; _ }) )
-    when target = used ->
-      Some value
-  | _ -> None
-
-let find_discriminant_scrutinee (frame : State.frame) run (cases : Mir.case list) =
-  let find_tested_variant index (case : Mir.case) =
-    match (case.guard, find_held_rvalue case.tests, find_held_rvalue case.value) with
-    | ( None,
-        Some (Is_variant { place; variant }),
-        Some (Operand (Immediate { value = Integer number; _ })) )
-      when Z.equal number (Z.of_int index) ->
-        Some (place, variant)
-    | _ -> None
-  in
-  match List.mapi find_tested_variant cases with
-  | Some (scrutinee, _) :: _ as tested_variants -> (
-      let ty = compute_place_type frame run scrutinee in
-      match Encoding.find_visible_type frame.environment ty with
-      | Some ({ shape = Sum variants; _ }, _)
-        when tested_variants
-             = List.map
-                 (fun (variant : Types.variant) -> Some (scrutinee, variant.variant_name))
-                 variants ->
-          Some (scrutinee, ty)
-      | Some _ | None -> None)
-  | _ -> None
-
 let rec read_rvalue (frame : State.frame) run (value : Mir.rvalue) ~(site : Invocation.site) =
   let location = Facts.locate frame site.origin in
   let ty = Encoding.substitute_type frame site.type_ in
@@ -734,7 +697,7 @@ and read_choice (frame : State.frame) run (choice : Mir.choice) =
           merge_alternatives ~outer:frame ~condition:test
             (entered_then, read_block entered_then run then_)
             (entered_else, read_block entered_else run else_))
-  | Cases cases -> (
+  | Cases cases ->
       let rec find_first_taken (current : State.frame) = function
         | [] -> Facts.raise_bug "a `match` with no case"
         | (case : Mir.case) :: later ->
@@ -762,11 +725,7 @@ and read_choice (frame : State.frame) run (choice : Mir.choice) =
               merge_alternatives ~outer:current ~condition:is_taken (entered, read)
                 (not_taken, find_first_taken not_taken later)
       in
-      match find_discriminant_scrutinee frame run cases with
-      | Some (scrutinee, ty) ->
-          Some
-            (frame, Logic.Apply (Logic.Symbol.Discriminant ty, [ read_place frame run scrutinee ]))
-      | None -> find_first_taken frame cases)
+      find_first_taken frame cases
   | Connective { connective; left; right } -> (
       match read_block frame run left with
       | None -> None

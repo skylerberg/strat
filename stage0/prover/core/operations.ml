@@ -514,4 +514,8 @@ let translate_primitive_operation (frame : State.frame) ~(site : Invocation.site
   | (Leading_zeros | Trailing_zeros | Count_ones), ty :: _, [ value ]
     when Encoding.find_bounds ty <> None ->
       translate_bit_count frame operation ty value ~fallback
+  | Discriminant, ty :: _, [ value ] ->
+      if Encoding.find_constructors frame.environment ty = None then
+        Facts.raise_unsupported location (Hidden_variant_of ty);
+      Logic.Apply (Logic.Symbol.Discriminant ty, [ value ])
   | _ -> translate_float_or_bit_operation frame ~site operation types operands ~fallback
