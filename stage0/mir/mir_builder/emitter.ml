@@ -8,46 +8,41 @@ type frame = Bindings | Statement
 
 type scope = {
   frame : frame;
-  mutable bound : Tree.local list;
+  mutable bound : Mir.local list;
   mutable loans : int list;
-  mutable temporaries : Tree.local list;
+  mutable temporaries : Mir.local list;
 }
 
-type task_exit = Exit_return of Tree.operand option | Exit_break | Exit_continue
-
-type group = {
-  winner : Tree.local;
-  mutable exits : (Tree.local option * (unit -> Tree.block)) list;
-}
-
+type task_exit = Exit_return of Mir.operand option | Exit_break | Exit_continue
+type group = { winner : Mir.local; mutable exits : (Mir.local option * (unit -> Mir.block)) list }
 type enclosing_loop = { depth : int; tasks_around : int }
 
 type t = {
-  infos : (Tree.local, Tree.local_info) Hashtbl.t;
+  infos : (Mir.local, Mir.local_info) Hashtbl.t;
   mutable local_count : int;
-  mutable statements : Tree.statement list;
+  mutable statements : Mir.statement list;
   mutable reaches : bool;
-  sources : Tree.local Local_table.t;
+  sources : Mir.local Local_table.t;
   mutable scopes : scope list;
   mutable loops : enclosing_loop list;
-  mutable compound_target : Tree.place option;
-  lambdas : Tree.body list ref;
+  mutable compound_target : Mir.place option;
+  lambdas : Mir.body list ref;
   mutable loan_count : int;
-  mutable deferred : Tree.local list option;
+  mutable deferred : Mir.local list option;
   mutable extended : (Core.id * scope) list;
   mutable binds_to_statement : bool;
-  mutable tasks : (Tree.task * int) list;
+  mutable tasks : (Mir.task * int) list;
   groups : (Core.id, group) Hashtbl.t;
-  held_places : (Tree.local, Tree.place) Hashtbl.t;
-  bound_to_places : (Tree.local, unit) Hashtbl.t;
-  lent_parts : (Tree.local, unit) Hashtbl.t;
-  aliasing_names : (Tree.local, unit) Hashtbl.t;
-  loan_starts : (int, Tree.operand * Language.Mode.t) Hashtbl.t;
+  held_places : (Mir.local, Mir.place) Hashtbl.t;
+  bound_to_places : (Mir.local, unit) Hashtbl.t;
+  lent_parts : (Mir.local, unit) Hashtbl.t;
+  aliasing_names : (Mir.local, unit) Hashtbl.t;
+  loan_starts : (int, Mir.operand * Language.Mode.t) Hashtbl.t;
   is_specification : bool;
   entry_locals : Core.local list;
   mutable in_old : bool;
   takes_free_locals : bool;
-  mutable free : Tree.local list;
+  mutable free : Mir.local list;
 }
 
 let create ?(is_specification = false) ~entry_locals ?(takes_free_locals = false) () =
@@ -101,7 +96,7 @@ let allocate_temporary builder type_ origin =
   add_temporary builder local;
   local
 
-let make_local_place local = { Tree.root = Local local; projections = [] }
+let make_local_place local = { Mir.root = Local local; projections = [] }
 
 let emit builder kind origin =
   if builder.reaches then builder.statements <- { kind; origin } :: builder.statements
@@ -117,7 +112,7 @@ let hold_in_temporary builder type_ origin write =
   else
     let local = allocate_temporary builder type_ origin in
     write (make_local_place local);
-    Some (Tree.Use { place = make_local_place local; type_; origin })
+    Some (Mir.Use { place = make_local_place local; type_; origin })
 
 let hold builder type_ origin value =
   hold_in_temporary builder type_ origin (fun target -> assign builder target value origin)
@@ -126,7 +121,7 @@ let hold_choice builder type_ origin choice =
   hold_in_temporary builder type_ origin (fun target ->
       emit builder (Choose { target; choice }) origin)
 
-let build_block builder (build : unit -> Tree.operand option) : Tree.block =
+let build_block builder (build : unit -> Mir.operand option) : Mir.block =
   let enclosing = builder.statements in
   builder.statements <- [];
   builder.reaches <- true;
@@ -134,7 +129,7 @@ let build_block builder (build : unit -> Tree.operand option) : Tree.block =
   let block =
     {
       statements = List.rev builder.statements;
-      Tree.value = (if builder.reaches then value else None);
+      Mir.value = (if builder.reaches then value else None);
     }
   in
   if builder.reaches && value = None then raise_bug "a block that control leaves by no jump";
@@ -201,14 +196,14 @@ let end_loans builder loans origin =
 
 let list_scope_ends scope origin =
   List.map
-    (fun basic -> { Tree.kind = Basic basic; origin })
-    ((if scope.loans <> [] then [ Tree.Loan_end (List.rev scope.loans) ] else [])
-    @ (if scope.bound <> [] then [ Tree.Dead (List.rev scope.bound) ] else [])
-    @ if scope.temporaries <> [] then [ Tree.Dead (List.rev scope.temporaries) ] else [])
+    (fun basic -> { Mir.kind = Basic basic; origin })
+    ((if scope.loans <> [] then [ Mir.Loan_end (List.rev scope.loans) ] else [])
+    @ (if scope.bound <> [] then [ Mir.Dead (List.rev scope.bound) ] else [])
+    @ if scope.temporaries <> [] then [ Mir.Dead (List.rev scope.temporaries) ] else [])
 
 let end_scope builder scope origin =
   List.iter
-    (fun (ended : Tree.statement) -> emit builder ended.kind ended.origin)
+    (fun (ended : Mir.statement) -> emit builder ended.kind ended.origin)
     (list_scope_ends scope origin)
 
 let make_block_scope () = { frame = Bindings; bound = []; loans = []; temporaries = [] }
@@ -241,12 +236,12 @@ let run_in_statement builder origin f =
   end_scope builder scope origin;
   result
 
-let hold_past_scopes builder origin (value : Tree.operand) =
+let hold_past_scopes builder origin (value : Mir.operand) =
   match value with
   | Use { type_; _ } ->
       let local = allocate_local builder Temporary type_ origin in
       assign builder (make_local_place local) (Operand value) origin;
-      Tree.Use { place = make_local_place local; type_; origin }
+      Mir.Use { place = make_local_place local; type_; origin }
   | Immediate _ | Borrow _ | Take _ -> value
 
 let return_from_scopes builder value origin =
@@ -254,13 +249,13 @@ let return_from_scopes builder value origin =
   leave_scopes builder ~depth:0 origin;
   jump builder (Return value) origin
 
-let unit_value = Tree.Immediate { value = Unit; type_ = Types.unit }
+let unit_value = Mir.Immediate { value = Unit; type_ = Types.unit }
 
-let group_key : Tree.task -> Core.id = function
+let group_key : Mir.task -> Core.id = function
   | Branch { fork; _ } -> fork
   | Iteration { loop } -> loop
 
-let hold_operand builder (value : Tree.operand) type_ origin =
+let hold_operand builder (value : Mir.operand) type_ origin =
   match value with
   | Immediate _ | Borrow { mode = Mut; _ } | Take _ -> value
   | Use { place = { root = Local local; projections = [] }; _ }
@@ -277,13 +272,13 @@ let hold_operand builder (value : Tree.operand) type_ origin =
       assign builder (make_local_place local) (Operand value) origin;
       Borrow { place = make_local_place local; type_; mode; origin }
 
-let rec borrow_place builder (place : Tree.place) =
+let rec borrow_place builder (place : Mir.place) =
   match place.root with
   | Local local -> (
       match Hashtbl.find_opt builder.held_places local with
       | Some held ->
           let held = borrow_place builder held in
-          { held with Tree.projections = held.Tree.projections @ place.projections }
+          { held with Mir.projections = held.Mir.projections @ place.projections }
       | None -> place)
   | Constant _ | Literal _ -> place
 
@@ -338,7 +333,7 @@ let run_in_guarded_block builder scope origin build =
       end_scope builder { scope with bound = [] } origin;
       run_in_block_scope builder { scope with loans = []; temporaries = [] } origin build
 
-let run_in_value_scope builder origin (build : unit -> Tree.operand option) =
+let run_in_value_scope builder origin (build : unit -> Mir.operand option) =
   run_in_scope builder origin (fun () ->
       let value = build () in
       match (value, builder.scopes) with
@@ -365,7 +360,7 @@ let run_in_loop builder build =
   build ();
   builder.loops <- List.tl builder.loops
 
-let obtain_group builder (task : Tree.task) origin =
+let obtain_group builder (task : Mir.task) origin =
   let key = group_key task in
   match Hashtbl.find_opt builder.groups key with
   | Some group -> group
@@ -383,7 +378,7 @@ let list_tasks_left builder exit =
       | loop :: _ ->
           List.take (List.length builder.tasks - loop.tasks_around) builder.tasks
           |> List.filter_map (fun (task, _) ->
-              match (task, exit) with Tree.Iteration _, `Continue -> None | _ -> Some task)
+              match (task, exit) with Mir.Iteration _, `Continue -> None | _ -> Some task)
       | [] -> raise_bug "a loop exit outside a loop")
 
 let leave_tasks builder tasks exit origin =
@@ -416,7 +411,7 @@ let leave_tasks builder tasks exit origin =
         let group = obtain_group builder task origin in
         let slot =
           Option.map
-            (fun value -> allocate_local builder Temporary (Walk.extract_operand_type value) origin)
+            (fun value -> allocate_local builder Temporary (Mir.extract_operand_type value) origin)
             returned
         in
         let moved =
@@ -427,10 +422,10 @@ let leave_tasks builder tasks exit origin =
               leave
                 (Option.map
                    (fun (value, slot) ->
-                     Tree.Use
+                     Mir.Use
                        {
                          place = make_local_place slot;
-                         type_ = Walk.extract_operand_type value;
+                         type_ = Mir.extract_operand_type value;
                          origin;
                        })
                    moved)
@@ -459,7 +454,7 @@ let resume_group builder key origin =
   | Some { winner; exits = _ :: _ as exits } ->
       let exits =
         List.map
-          (fun (returned, build_resumed) -> { Tree.resumed = build_resumed (); returned })
+          (fun (returned, build_resumed) -> { Mir.resumed = build_resumed (); returned })
           exits
       in
       emit builder (Resume { winner; exits }) origin
@@ -553,7 +548,7 @@ let allocate_place_temporary builder ~node type_ origin =
   | None -> add_temporary builder local);
   local
 
-let extend_operand builder ~node (operand : Tree.operand) type_ origin =
+let extend_operand builder ~node (operand : Mir.operand) type_ origin =
   match List.assoc_opt node builder.extended with
   | None -> operand
   | Some target -> (
@@ -583,7 +578,7 @@ let note_bound_to_place builder local =
       { (Hashtbl.find builder.infos local) with has_several_bindings = true }
   else Hashtbl.replace builder.bound_to_places local ()
 
-type suspended = Tree.statement list
+type suspended = Mir.statement list
 
 let suspend_block builder =
   let enclosing = builder.statements in
@@ -632,7 +627,7 @@ let continue_ builder origin =
   | [], _ -> raise_bug "a `continue` outside a loop"
 
 let finish ?(captures = []) ?(is_functional = false) ?value_type ?(modifies = []) builder
-    ~parameters : Tree.body =
+    ~parameters : Mir.body =
   if builder.reaches then raise_bug "a body whose end control reaches";
   {
     parameters;
@@ -644,14 +639,14 @@ let finish ?(captures = []) ?(is_functional = false) ?value_type ?(modifies = []
     modifies;
   }
 
-let build_formula builder ~origin ~type_ (build : unit -> Tree.local list * Tree.operand option) :
-    Tree.formula =
+let build_formula builder ~origin ~type_ (build : unit -> Mir.local list * Mir.operand option) :
+    Mir.formula =
   let built = ref None in
   let record_formula parameters value =
     built :=
       Some
         {
-          Tree.parameters;
+          Mir.parameters;
           locals = [||];
           value = { statements = statements builder; value };
           type_;

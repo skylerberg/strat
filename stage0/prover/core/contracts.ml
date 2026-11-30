@@ -50,7 +50,7 @@ let list_law_proofs (lookups : Lookups.t) package (trait : Types.trait_reference
     (for_type : Types.ty) =
   List.map
     (fun (law, key, renaming) -> (law, (read_source_at_key lookups key, renaming)))
-    (Mir.Call_edges.list_law_proofs
+    (Call_edges.list_law_proofs
        { interface = lookups.interface; mir = lookups.mir }
        package trait for_type)
 

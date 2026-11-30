@@ -6,7 +6,7 @@ val makes_inductive_values :
   State.environment ->
   generics:Types.generic list ->
   substitution:Types.substitution ->
-  Mir.Call_edges.assumption list ->
+  Call_edges.assumption list ->
   bool
 
 val find_law_induction_premise :

@@ -5,11 +5,11 @@ let list_code_passed_to (interface : Interface.Lookups.t) path instantiation =
   match Interface.Impls.read_signature interface path with
   | Some (signature : Types.signature) -> (
       let substitution = Instances.make_substitution interface path signature instantiation in
-      Mir.Call_edges.list_code_passed_to_generics interface signature.generics substitution
+      Call_edges.list_code_passed_to_generics interface signature.generics substitution
       @
       match path with
       | Method { owner = Top _ as trait; _ } ->
-          Mir.Call_edges.list_code_passed_to_self interface ~trait substitution
+          Call_edges.list_code_passed_to_self interface ~trait substitution
       | _ -> [])
   | None -> []
 

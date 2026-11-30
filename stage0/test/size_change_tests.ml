@@ -1,4 +1,4 @@
-let make_lookups text : Mir.Call_edges.lookups =
+let make_lookups text : Call_edges.lookups =
   let database = Support.make_database (Support.setup [ ("app.main", text) ]) in
   let file = Support.parse_file "app.main" in
   (match
@@ -33,17 +33,17 @@ let function_type inputs output : Types.ty =
       modifies = [];
     }
 
-let show_occurrence : Mir.Size_change.occurrence -> string = function
+let show_occurrence : Size_change.occurrence -> string = function
   | Absent -> "Absent"
   | Whole -> "Whole"
   | Within -> "Within"
   | Consumed -> "Consumed"
   | Out_of_reach ty -> "Out_of_reach(" ^ Types.show ty ^ ")"
 
-let expect_occurrence ~expected (actual : Mir.Size_change.occurrence) label =
+let expect_occurrence ~expected (actual : Size_change.occurrence) label =
   let matches =
     match (expected, actual) with
-    | `Absent, Mir.Size_change.Absent -> true
+    | `Absent, Size_change.Absent -> true
     | `Whole, Whole -> true
     | `Within, Within -> true
     | `Consumed, Consumed -> true
@@ -55,12 +55,11 @@ let expect_occurrence ~expected (actual : Mir.Size_change.occurrence) label =
 let decide_program text names =
   let lookups = make_lookups text in
   let paths = List.map top_path names in
-  Mir.Size_change.decide
-    (List.map (fun path -> (path, Mir.Size_change.summarize lookups path)) paths)
+  Size_change.decide (List.map (fun path -> (path, Size_change.summarize lookups path)) paths)
 
 let expect_terminates text names =
   List.iter
-    (fun (path, (verdict : Mir.Size_change.verdict)) ->
+    (fun (path, (verdict : Size_change.verdict)) ->
       if verdict.calls_without_decrease <> [] then
         Harness.fail "%s has %d calls without decrease" (Path.show path)
           (List.length verdict.calls_without_decrease))
@@ -69,7 +68,7 @@ let expect_terminates text names =
 let expect_fails_termination text names =
   let failing =
     List.concat_map
-      (fun (_, (verdict : Mir.Size_change.verdict)) -> verdict.calls_without_decrease)
+      (fun (_, (verdict : Size_change.verdict)) -> verdict.calls_without_decrease)
       (decide_program text names)
   in
   if failing = [] then Harness.fail "expected size-change termination to fail"
@@ -95,7 +94,7 @@ let () =
       let interface = lookups.interface in
       let heads = [ top_path "Target" ] in
       let target = named_type "Target" in
-      let classify ty = Mir.Size_change.classify_holding interface ~heads ty in
+      let classify ty = Size_change.classify_holding interface ~heads ty in
       expect_occurrence ~expected:`Whole (classify target) "direct target";
       expect_occurrence ~expected:`Whole (classify (view_of target)) "view of target";
       expect_occurrence ~expected:`Absent (classify (Types.make_builtin Int64)) "primitive";
@@ -164,7 +163,7 @@ let () =
       let lookups = make_lookups text in
       let interface = lookups.interface in
       let heads = [ top_path "Target" ] in
-      let classify name = Mir.Size_change.classify_holding interface ~heads (named_type name) in
+      let classify name = Size_change.classify_holding interface ~heads (named_type name) in
       expect_occurrence ~expected:`Within (classify "CycleWithinA") "cycle reaching Within";
       expect_occurrence ~expected:`Within (classify "CycleWithinB") "cycle entry with Within";
       expect_occurrence ~expected:`Consumed (classify "CycleConsumedA") "cycle reaching Consumed";
@@ -196,10 +195,10 @@ let () =
       let start = Unix.gettimeofday () in
       let root = named_type "Root" in
       let node0 = named_type "Node0" in
-      let root_holds_self = Mir.Size_change.holds_itself lookups.interface root in
-      let node_holds_self = Mir.Size_change.holds_itself lookups.interface node0 in
+      let root_holds_self = Size_change.holds_itself lookups.interface root in
+      let node_holds_self = Size_change.holds_itself lookups.interface node0 in
       let occurrence =
-        Mir.Size_change.classify_holding lookups.interface
+        Size_change.classify_holding lookups.interface
           ~heads:[ top_path "Root" ]
           (named_type "Wrapper1")
       in
@@ -219,7 +218,7 @@ let () =
          type Outer(expr: Expr, tree: NodeTree)\n"
       in
       let lookups = make_lookups text in
-      let holds name = Mir.Size_change.holds_itself lookups.interface (named_type name) in
+      let holds name = Size_change.holds_itself lookups.interface (named_type name) in
       if holds "Flat" then Harness.fail "Flat should not hold itself";
       if not (holds "Expr") then Harness.fail "Expr should hold itself";
       if not (holds "NodeTree") then Harness.fail "NodeTree should hold itself";
@@ -254,7 +253,7 @@ let () =
           | _ -> Harness.fail "%s is not a function" fn_name
         in
         let parameter = (List.hd signature.generics).generic in
-        Mir.Size_change.find_value_maker lookups signature.generics parameter
+        Size_change.find_value_maker lookups signature.generics parameter
       in
       (match check_fn "with_maker" with
       | Some (Method { name = "make"; _ }) -> ()
@@ -267,14 +266,14 @@ let () =
       | Some path -> Harness.fail "expected no value maker, got %s" (Path.show path))
 
 let () =
-  let make_arc source target is_strict : Mir.Size_change.arc = { source; target; is_strict } in
-  let make_site origin target graphs : Mir.Size_change.site =
+  let make_arc source target is_strict : Size_change.arc = { source; target; is_strict } in
+  let make_site origin target graphs : Size_change.site =
     { origin = Written origin; target; graphs; passage = Direct_call }
   in
   let expect_all_decrease summaries =
-    let verdicts = Mir.Size_change.decide summaries in
+    let verdicts = Size_change.decide summaries in
     List.iter
-      (fun (path, (verdict : Mir.Size_change.verdict)) ->
+      (fun (path, (verdict : Size_change.verdict)) ->
         if verdict.calls_without_decrease <> [] then
           Harness.fail "%s had %d non-decreasing calls" (Path.show path)
             (List.length verdict.calls_without_decrease))
@@ -283,8 +282,8 @@ let () =
   in
   let collect_failing summaries =
     List.concat_map
-      (fun (_, (verdict : Mir.Size_change.verdict)) -> verdict.calls_without_decrease)
-      (Mir.Size_change.decide summaries)
+      (fun (_, (verdict : Size_change.verdict)) -> verdict.calls_without_decrease)
+      (Size_change.decide summaries)
   in
   Harness.test "decide accepts direct strict decrease and produces a ranking" (fun () ->
       let f = top_path "f" in

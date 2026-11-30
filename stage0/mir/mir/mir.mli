@@ -3,8 +3,6 @@ include module type of struct
 end
 
 module Graph = Graph
-module Call_edges = Call_edges
-module Size_change = Size_change
 
 include module type of struct
   include Walk
@@ -15,5 +13,3 @@ include module type of struct
 end
 
 val find_local_name : Core.local -> string option
-val make_body_part : ?interface:Interface.Environment.interface -> Core.t -> body_part
-val make_contract_part : ?type_interface:Types.type_interface -> Path.t -> Core.t -> contract_part

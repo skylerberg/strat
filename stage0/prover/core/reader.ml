@@ -333,7 +333,7 @@ let compute_changes ?(also = []) (environment : State.environment) run (frame : 
          (fun (changed : Mir.changed) -> list_parts changed.place)
          (Mir.list_changed_places
             ~list_modified:
-              (Mir.Call_edges.list_callee_modified_parts
+              (Call_edges.list_callee_modified_parts
                  ~read_signature:(Contracts.read_signature environment)
                  environment.lookups.interface frame.substitution)
             blocks)
@@ -1336,7 +1336,7 @@ and read_basic (frame : State.frame) run (statement : Mir.statement) (basic : Mi
                         (fun (asserted : Mir.statement) ->
                           match asserted.kind with
                           | Basic (Call { call; _ }) ->
-                              (Mir.Call_edges.resolve_callee frame.environment.lookups.interface
+                              (Call_edges.resolve_callee frame.environment.lookups.interface
                                  frame.substitution call.callee.target)
                                 .target
                           | _ -> None)

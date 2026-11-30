@@ -26,8 +26,7 @@ let holds_inductive_type (environment : State.environment) ty =
   environment.inductive_heads <> []
   &&
   match
-    Mir.Size_change.classify_holding environment.lookups.interface
-      ~heads:environment.inductive_heads ty
+    Size_change.classify_holding environment.lookups.interface ~heads:environment.inductive_heads ty
   with
   | Whole | Within -> true
   | Absent | Consumed | Out_of_reach _ -> false
@@ -52,8 +51,8 @@ let is_in_proof_group (environment : State.environment) path =
   List.exists (Path.equal path) (environment.lookups.list_proof_group environment.node)
 
 let makes_inductive_values (environment : State.environment) ~generics ~substitution
-    (assumptions : Mir.Call_edges.assumption list) =
-  let lookups : Mir.Call_edges.lookups =
+    (assumptions : Call_edges.assumption list) =
+  let lookups : Call_edges.lookups =
     { interface = environment.lookups.interface; mir = environment.lookups.mir }
   in
   let holds = holds_inductive_type environment in
@@ -61,11 +60,11 @@ let makes_inductive_values (environment : State.environment) ~generics ~substitu
     (fun (generic : Types.generic) ->
       match Types.find_argument generic.generic substitution with
       | Some (Type argument) when holds argument ->
-          Option.is_some (Mir.Size_change.find_value_maker lookups generics generic.generic)
+          Option.is_some (Size_change.find_value_maker lookups generics generic.generic)
       | Some _ | None -> false)
     generics
   || List.exists
-       (fun (assumption : Mir.Call_edges.assumption) ->
+       (fun (assumption : Call_edges.assumption) ->
          holds (fst assumption.assumed)
          &&
          match
@@ -74,7 +73,7 @@ let makes_inductive_values (environment : State.environment) ~generics ~substitu
                assumption.assumer )
          with
          | Some parameter, Some impl ->
-             Option.is_some (Mir.Size_change.find_value_maker lookups impl.impl_generics parameter)
+             Option.is_some (Size_change.find_value_maker lookups impl.impl_generics parameter)
          | None, _ | _, None -> true)
        assumptions
 
@@ -94,7 +93,7 @@ let find_law_induction_premise (frame : State.frame) (clauses : State.clauses) ~
       | None -> []
     in
     let impls, assumptions =
-      Mir.Call_edges.list_impls_of_bounds interface
+      Call_edges.list_impls_of_bounds interface
         (Interface.Impls.list_required_bounds generics substitution)
     in
     let assumes_group_laws = List.exists (Cycles.is_in_proof_cycle environment) impls in
@@ -110,7 +109,7 @@ let find_law_induction_premise (frame : State.frame) (clauses : State.clauses) ~
               (fun (parameter : Mir.parameter) input ->
                 let ty = Types.substitute_erased substitution parameter.type_ in
                 match
-                  ( Mir.Size_change.classify_holding interface ~heads:environment.inductive_heads ty,
+                  ( Size_change.classify_holding interface ~heads:environment.inductive_heads ty,
                     assumes_group_laws )
                 with
                 | Whole, true -> Some (rank_against_bound frame ty input ~is_strict:true ~bound)
@@ -152,7 +151,7 @@ let reached_calls : (Core.origin * Path.t) list ref Private_state.key =
 let makes_size_change_obligations (frame : State.frame) =
   frame.terminates && frame.makes_obligations && frame.environment.measures = []
 
-let oblige_call_without_decrease (frame : State.frame) location (call : Mir.Size_change.call) =
+let oblige_call_without_decrease (frame : State.frame) location (call : Size_change.call) =
   Obligations.oblige frame location
     (Recursion_without_smaller_part
        {
@@ -173,7 +172,7 @@ let check_size_change (frame : State.frame) location ~origin ~callee =
   if makes_size_change_obligations frame then
     match
       List.find_opt
-        (fun (call : Mir.Size_change.call) -> call.origin = origin && Path.equal call.callee callee)
+        (fun (call : Size_change.call) -> call.origin = origin && Path.equal call.callee callee)
         (Lazy.force frame.environment.termination).calls_without_decrease
     with
     | Some call ->
@@ -182,7 +181,7 @@ let check_size_change (frame : State.frame) location ~origin ~callee =
         oblige_call_without_decrease frame location call
     | None -> ()
 
-let is_rejected_at_its_call (environment : State.environment) (call : Mir.Size_change.call) =
+let is_rejected_at_its_call (environment : State.environment) (call : Size_change.call) =
   match Interface.find_form_origin environment.lookups.interface call.callee with
   | Some (Inherited _, _) -> true
   | Some (Written _, _) | None -> false
@@ -192,7 +191,7 @@ let reject_unreached_calls_without_decrease (frame : State.frame) =
   if makes_size_change_obligations frame then begin
     let reached = !(Query.read_state frame.query reached_calls) in
     List.iter
-      (fun (call : Mir.Size_change.call) ->
+      (fun (call : Size_change.call) ->
         if
           (not (List.mem (call.origin, call.callee) reached))
           && not (is_rejected_at_its_call environment call)
@@ -236,7 +235,7 @@ let check_recursive_call (frame : State.frame) location ~origin ~path (clauses :
   | [], _ :: _ | _ :: _, [] -> ()
 
 let compute_rank (frame : State.frame) (ranks : State.ranked_value list)
-    (component : Mir.Size_change.component) =
+    (component : Size_change.component) =
   match component with
   | Level level -> Some (Logic.int level)
   | Largest_rank positions -> (
@@ -330,7 +329,7 @@ let reject_recursion_through_higher_order_argument (frame : State.frame) locatio
   let reject recursion =
     Obligations.oblige frame location (Recursion_through_argument recursion) (Logic.Boolean false)
   in
-  let reject_passing (argument : Mir.Call_edges.higher_order_argument) code =
+  let reject_passing (argument : Call_edges.higher_order_argument) code =
     let recursive =
       List.filter
         (fun target ->
@@ -345,7 +344,7 @@ let reject_recursion_through_higher_order_argument (frame : State.frame) locatio
     | Dictionary | Function_value _ ->
         List.iter
           (fun callee ->
-            check_size_change frame location ~origin:(Mir.Call_edges.locate_call statement) ~callee)
+            check_size_change frame location ~origin:(Call_edges.locate_call statement) ~callee)
           code
     | Handler -> ());
     (match argument with
@@ -366,10 +365,9 @@ let reject_recursion_through_higher_order_argument (frame : State.frame) locatio
   in
   if frame.terminates && frame.makes_obligations then
     List.iter
-      (fun (edge : Mir.Call_edges.edge) ->
+      (fun (edge : Call_edges.edge) ->
         match edge with Calls _ -> () | Passes { argument; code } -> reject_passing argument code)
-      (Mir.Call_edges.list_statement_edges environment.lookups.interface frame.substitution
-         statement)
+      (Call_edges.list_statement_edges environment.lookups.interface frame.substitution statement)
 
 type loop_measure = { read : State.frame -> Logic.term list; at_head : Logic.term list }
 

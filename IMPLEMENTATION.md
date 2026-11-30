@@ -108,6 +108,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
 
 - **Every stage after the type checker reads the MIR.** Ownership, the
   prover, and code generation read no core expression.
+- **The MIR's types are a library of their own.** `mir` holds the tree, the
+  control-flow graph, their traversals, and the parts that the database
+  stores, and it depends on no interface lookup. `mir_builder` lowers the
+  core form to the MIR, `call_edges` resolves callees and lists the edges of
+  the call graph and the proof graph, and `size_change` decides termination.
+  A library that only reads the MIR, such as `moves`, depends on `mir`
+  alone, so a change to lowering or to callee resolution rebuilds none of
+  it.
 - **No stage rebuilds what an earlier stage had,** since a rebuilt fact can
   disagree with the original. The builder lowers each expression once and
   records each fact where it has it, and no stage finds a loop in the
@@ -301,7 +309,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
   The type checker accepts an `impl` of a restating trait only in the
   package that writes the `impl` of the required trait, so every added
   clause that a use can find was a case of the method's proof.
-  `Mir.Call_edges.list_inherited_contract_formulas` counts the added
+  `Call_edges.list_inherited_contract_formulas` counts the added
   clauses with the trait's own, so a method's contract depends on the
   definitions that an added clause names, and `Cycles` rejects two added
   clauses that depend on each other as it rejects any circular contract.
@@ -435,7 +443,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
   declares `Sequence`. `Intrinsic.has_contract` lists these operations.
   `Callee.resolve_target` resolves a call of one to its declaration, so the
   rules of a call prove its `requires` and assume its `ensures` and its
-  costs, and `Mir.Call_edges` gives the call an edge to the declaration. The
+  costs, and `Call_edges` gives the call an edge to the declaration. The
   contract is trusted: no proof compares it with the generated code. The
   declaration of an operation that may abort, which `Intrinsic.may_abort`
   lists, is an abort site. So its contract is no axiom and holds only of a
@@ -454,7 +462,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
   their invariants, the `requires`, and, for a callee in the recursion group
   of the definition being proven, arguments below the entry measure.
 - **`Termination` holds the rules that show a body to end.** A recursion
-  without `decreases` is checked by size-change termination. `Mir.Size_change`
+  without `decreases` is checked by size-change termination. `Size_change`
   lists, for each call of a definition, the size-change graphs of the call:
   which arguments are a part of a parameter, or the parameter unchanged,
   read from the MIR by the projections that take a field or an element out
@@ -495,7 +503,7 @@ develop as well as make it easier to bootstrap the compiler in parts.
 - **`Cycles` reads the recursion group and the proof group, and rejects a
   proof that assumes a fact whose own proof assumes it back.** Every fact
   that a proof takes from another definition is an edge of the proof graph,
-  which `Mir.Call_edges` lists: a callee's contract, a type's invariant, and
+  which `Call_edges` lists: a callee's contract, a type's invariant, and
   the laws of an `impl`. An `impl` that satisfies a bound brings the impls
   behind every bound that it assumes in turn. One walk lists them for the
   code that a call passes and for the laws that a callee assumes,

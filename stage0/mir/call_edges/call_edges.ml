@@ -4,7 +4,7 @@ module Entered_table = Hashtbl.Make (Structural_key.Make (struct
   type t = entered
 end))
 
-type lookups = { interface : Interface.Lookups.t; mir : Parts.lookups }
+type lookups = { interface : Interface.Lookups.t; mir : Mir.lookups }
 
 let normalize interface ty =
   Interface.Impls.normalize interface ~list_bounds:Interface.Impls.list_no_bounds ty
@@ -279,7 +279,7 @@ let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Core.t
   | Capability_method _ | Intrinsic _ | Indirect _ ->
       { target = None; callee = None; dictionaries = lazy [] }
 
-let list_callee_modified_parts ~read_signature interface instance (callee : Tree.callee) position :
+let list_callee_modified_parts ~read_signature interface instance (callee : Mir.callee) position :
     Types.modified list option =
   let list_parts_of path =
     Option.bind (read_signature path) (fun signature ->
@@ -294,7 +294,7 @@ let list_callee_modified_parts ~read_signature interface instance (callee : Tree
       Some [ { position; field_path = []; is_elements = true } ]
   | Intrinsic _ -> None
   | Indirect function_value -> (
-      match Types.strip_view (Walk.extract_operand_type function_value) with
+      match Types.strip_view (Mir.extract_operand_type function_value) with
       | Types.Function function_type -> Types.list_function_modified_parts function_type position
       | _ -> None)
 
@@ -336,9 +336,9 @@ let resolve_node (lookups : lookups) (declaration : Path.t) instance =
 type higher_order_argument = Dictionary | Function_value of Path.t | Handler
 type edge = Calls of Path.t | Passes of { argument : higher_order_argument; code : Path.t list }
 
-let list_statement_edges interface instance (statement : Tree.statement) =
+let list_statement_edges interface instance (statement : Mir.statement) =
   let pass argument code = if code = [] then [] else [ Passes { argument; code } ] in
-  (match Walk.find_callee statement with
+  (match Mir.find_callee statement with
     | Some callee ->
         let resolution = resolve_callee interface instance callee.target in
         List.map (fun target -> Calls target) (Option.to_list resolution.target)
@@ -353,7 +353,7 @@ let list_statement_edges interface instance (statement : Tree.statement) =
   | Provide { provided; _ } ->
       pass Handler
         (List.concat_map
-           (fun (implementation : Tree.provided) ->
+           (fun (implementation : Mir.provided) ->
              List.concat_map
                (fun (provided : Core.provided) ->
                  list_methods_of_evidence interface ~trait:provided.capability
@@ -377,7 +377,7 @@ let list_statement_edges interface instance (statement : Tree.statement) =
 
 type dependency_kind = Read | Direct_call | Passed of higher_order_argument
 
-let locate_call (statement : Tree.statement) =
+let locate_call (statement : Mir.statement) =
   match statement.kind with
   | For { iteration = Pull { next_origin; _ }; _ } -> next_origin
   | _ -> statement.origin
@@ -439,8 +439,8 @@ let list_laws_of_generics (interface : Interface.Lookups.t) instance path
         signature.generics
   | None -> []
 
-let list_laws_assumed_at (interface : Interface.Lookups.t) instance (statement : Tree.statement) =
-  (match Walk.find_callee statement with
+let list_laws_assumed_at (interface : Interface.Lookups.t) instance (statement : Mir.statement) =
+  (match Mir.find_callee statement with
     | Some { target = Trait_method { trait; self_type; name; instantiation; _ }; _ } ->
         list_laws_of_bound interface
           ~self_type:(substitute_type interface instance self_type)
@@ -474,26 +474,26 @@ let collect (lookups : lookups) instance visit_roots =
     in
     dependencies := { path; kind; origin; default } :: !dependencies
   in
-  let rec add_constant ~through ~instance origin (place : Tree.place) =
+  let rec add_constant ~through ~instance origin (place : Mir.place) =
     match place.root with
     | Constant { path = Default _ as path; substitution } ->
         if enters (`Default path) then
           Option.iter
-            (fun (default : Tree.t Parts.sourced) ->
+            (fun (default : Mir.t Mir.sourced) ->
               visit_code
                 ~through:(Some (Option.value through ~default:(origin, path)))
                 ~instance:(Types.substitute_substitution instance substitution)
                 default.form)
-            (Parts.read_initializer lookups.mir path)
+            (Mir.read_initializer lookups.mir path)
     | Constant { path; _ } -> add ~through origin Read path
     | Local _ | Literal _ -> ()
-  and visit_code ~through ~instance (code : Tree.t) =
-    Walk.iter_places (add_constant ~through ~instance) code;
-    Walk.iter_code (visit_statement ~through ~instance) code
-  and visit_formula ~through ~instance (formula : Tree.formula) =
-    Walk.iter_formula_places (add_constant ~through ~instance) formula;
-    Walk.iter_formula (visit_statement ~through ~instance) formula
-  and visit_statement ~through ~instance (statement : Tree.statement) =
+  and visit_code ~through ~instance (code : Mir.t) =
+    Mir.iter_places (add_constant ~through ~instance) code;
+    Mir.iter_code (visit_statement ~through ~instance) code
+  and visit_formula ~through ~instance (formula : Mir.formula) =
+    Mir.iter_formula_places (add_constant ~through ~instance) formula;
+    Mir.iter_formula (visit_statement ~through ~instance) formula
+  and visit_statement ~through ~instance (statement : Mir.statement) =
     let origin = locate_call statement in
     List.iter
       (function
@@ -513,10 +513,10 @@ let collect (lookups : lookups) instance visit_roots =
 
 let collect_dependencies lookups instance visit_roots = fst (collect lookups instance visit_roots)
 
-let list_dependencies lookups instance (code : Tree.t) =
+let list_dependencies lookups instance (code : Mir.t) =
   collect_dependencies lookups instance (fun ~code:visit ~formula:_ -> visit code)
 
-let list_formula_dependencies lookups instance (formula : Tree.formula) =
+let list_formula_dependencies lookups instance (formula : Mir.formula) =
   collect_dependencies lookups instance (fun ~code:_ ~formula:visit -> visit formula)
 
 let list_paths dependencies =
@@ -528,7 +528,7 @@ let find_instance (lookups : lookups) path =
   | None -> Types.no_substitution
 
 let find_code (lookups : lookups) path =
-  match Parts.read_body_part lookups.mir path with
+  match Mir.read_body_part lookups.mir path with
   | Some { form = Body code | Initializer code; _ } -> Some code.tree
   | Some { form = No_code; _ } | None -> None
 
@@ -540,17 +540,17 @@ let is_specification_only (lookups : lookups) path =
 let list_run_statements (lookups : lookups) path =
   let statements = ref [] in
   Option.iter
-    (Walk.iter_run_code (fun statement -> statements := statement :: !statements))
+    (Mir.iter_run_code (fun statement -> statements := statement :: !statements))
     (find_code lookups path);
   !statements
 
 let list_invariant_clauses (lookups : lookups) type_ =
-  match Parts.read_type_clauses lookups.mir type_ with
+  match Mir.read_type_clauses lookups.mir type_ with
   | Some { form = clauses; _ } ->
-      List.map (fun (requirement : Tree.requirement) -> requirement.clause) clauses.invariants
+      List.map (fun (requirement : Mir.requirement) -> requirement.clause) clauses.invariants
   | None -> []
 
-let is_abort_site (lookups : lookups) instance (statement : Tree.statement) =
+let is_abort_site (lookups : lookups) instance (statement : Mir.statement) =
   let states_no_allocation declaration =
     match Interface.Impls.read_signature lookups.interface declaration with
     | Some signature -> signature.specification_only || Types.states_no_allocation signature.costs
@@ -570,10 +570,10 @@ let is_abort_site (lookups : lookups) instance (statement : Tree.statement) =
          }) ->
       not (Z.equal capacity Z.zero)
   | _ -> (
-      match Walk.find_callee statement with
+      match Mir.find_callee statement with
       | Some { target = Intrinsic { operation; _ }; _ } -> Intrinsic.may_abort operation
       | Some { target = Indirect called; _ } -> (
-          match substitute_type lookups.interface instance (Walk.extract_operand_type called) with
+          match substitute_type lookups.interface instance (Mir.extract_operand_type called) with
           | Function function_type -> not (Types.states_no_allocation function_type.costs)
           | called_type ->
               Compiler_bug.raise_bug ~stage:"MIR" "a call through a value of type `%s`"
@@ -585,12 +585,12 @@ let is_abort_site (lookups : lookups) instance (statement : Tree.statement) =
           | Some _ | None -> not (states_no_allocation declaration))
       | Some { target = Function _ | Capability_method _; _ } | None -> false)
 
-let rec body_may_abort (lookups : lookups) instance ~lambdas (body : Tree.body) ~may_abort =
+let rec body_may_abort (lookups : lookups) instance ~lambdas (body : Mir.body) ~may_abort =
   let nested_may_abort index =
     body_may_abort lookups instance ~lambdas lambdas.(index) ~may_abort
   in
   let aborts = ref false in
-  Walk.iter_run_block
+  Mir.iter_run_block
     (fun statement ->
       if
         is_abort_site lookups instance statement
@@ -603,7 +603,7 @@ let rec body_may_abort (lookups : lookups) instance ~lambdas (body : Tree.body) 
         | Basic (Assign { value = Lambda { body = nested; _ }; _ }) -> nested_may_abort nested
         | Basic (Call { call; _ } | Lend { call; _ }) ->
             List.exists
-              (fun (argument : Tree.argument) ->
+              (fun (argument : Mir.argument) ->
                 match argument.function_ with
                 | Some (Lambda_expression { body = nested; _ }) -> nested_may_abort nested
                 | Some (Function_reference _) | None -> false)
@@ -626,7 +626,7 @@ let list_callees_that_run (lookups : lookups) path =
   List.sort_uniq Path.compare
     (List.concat_map
        (fun statement ->
-         match Walk.find_callee statement with
+         match Mir.find_callee statement with
          | Some { target = Intrinsic _; _ } -> []
          | Some _ | None ->
              List.concat_map
@@ -640,24 +640,24 @@ let list_path_edges (lookups : lookups) path =
        (fun code -> list_paths (list_dependencies lookups (find_instance lookups path) code))
        (Option.to_list (find_code lookups path)))
 
-let list_contract_formulas (contract : Tree.contract) =
+let list_contract_formulas (contract : Mir.contract) =
   let list_clauses requirements =
-    List.map (fun (requirement : Tree.requirement) -> requirement.clause) requirements
+    List.map (fun (requirement : Mir.requirement) -> requirement.clause) requirements
   in
   List.concat_map
-    (fun (conditional : Tree.conditional_use) -> list_clauses conditional.unless)
+    (fun (conditional : Mir.conditional_use) -> list_clauses conditional.unless)
     contract.conditional_uses
   @ list_clauses contract.requires @ contract.ensures @ contract.decreases
   @ List.map
-      (fun (cost : Tree.cost) ->
+      (fun (cost : Mir.cost) ->
         match cost.bound with Order_of amount | At_most amount | Exactly amount -> amount)
       contract.costs
   @ List.concat_map
-      (fun (_, (callback : Tree.callback)) -> callback.requires @ callback.ensures)
+      (fun (_, (callback : Mir.callback)) -> callback.requires @ callback.ensures)
       contract.callbacks
 
 let find_contract (lookups : lookups) path =
-  Option.map (fun (read : _ Parts.sourced) -> read.form) (Parts.read_contract lookups.mir path)
+  Option.map (fun (read : _ Mir.sourced) -> read.form) (Mir.read_contract lookups.mir path)
 
 let list_contract_dependencies (lookups : lookups) path =
   List.concat_map
@@ -684,7 +684,7 @@ let list_inherited_contract_dependencies (lookups : lookups) path =
     (list_inherited_contract_formulas lookups path)
 
 let list_potential_clauses (lookups : lookups) type_ =
-  match Parts.read_type_clauses lookups.mir type_ with
+  match Mir.read_type_clauses lookups.mir type_ with
   | Some { form = clauses; _ } -> Option.to_list clauses.potential
   | None -> []
 
@@ -752,17 +752,17 @@ let list_type_uses (lookups : lookups) path =
         | _ -> ())
       (substitute_type lookups.interface instance type_)
   in
-  let note_local (info : Tree.local_info) = note (Some info.origin) info.type_ in
+  let note_local (info : Mir.local_info) = note (Some info.origin) info.type_ in
   let contract = find_contract lookups path in
-  Option.iter (Walk.iter_locals note_local) (find_code lookups path);
+  Option.iter (Mir.iter_locals note_local) (find_code lookups path);
   List.iter
-    (fun (formula : Tree.formula) ->
-      Walk.iter_formula_locals note_local formula;
+    (fun (formula : Mir.formula) ->
+      Mir.iter_formula_locals note_local formula;
       note None formula.type_)
     (Option.fold ~none:[] ~some:list_contract_formulas contract);
   Option.iter
-    (fun (contract : Tree.contract) ->
-      List.iter (fun (parameter : Tree.parameter) -> note None parameter.type_) contract.parameters)
+    (fun (contract : Mir.contract) ->
+      List.iter (fun (parameter : Mir.parameter) -> note None parameter.type_) contract.parameters)
     contract;
   List.iter (note None) (list_signature_types lookups path);
   List.rev !ordered
@@ -880,7 +880,7 @@ let find_proven_law_formulas (lookups : lookups) path =
             .trait_generics
           ~self:impl.for_type impl.implements,
         List.concat_map
-          (fun (law : Tree.law) -> law.requires @ [ law.states ])
+          (fun (law : Mir.law) -> law.requires @ [ law.states ])
           (list_trait_laws lookups impl.implements.trait) ))
     (Interface.Definition.find_impl_interface lookups.interface path)
 

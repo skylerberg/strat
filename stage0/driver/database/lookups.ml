@@ -222,7 +222,7 @@ let make_mir (database : Tracker.t) recorder : Mir.lookups =
     read_contract_part = read_of_key database recorder Facts.contract_mir;
   }
 
-let make_call_edges database recorder : Mir.Call_edges.lookups =
+let make_call_edges database recorder : Call_edges.lookups =
   {
     interface = make_interface database recorder ~is_checked:true;
     mir = make_mir database recorder;
@@ -248,7 +248,7 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
     find_termination =
       (fun path ->
         Option.value
-          ~default:{ Mir.Size_change.calls_without_decrease = []; ranking = None }
+          ~default:{ Size_change.calls_without_decrease = []; ranking = None }
           (Tracker.find_value database recorder Facts.termination.whole (Path.locate_package path)
              ~id:(Ids.of_path path)));
     list_proof_group = list_group database recorder Facts.proof_group;
