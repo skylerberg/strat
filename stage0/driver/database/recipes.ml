@@ -1707,12 +1707,26 @@ let drain_stage (database : Tracker.t) ?on_bug (stage : Kind.stage) ~scope =
           in
           let member_ids = List.map Ids.of_path members in
           List.iter (fun member -> Hashtbl.replace visiting member ()) member_ids;
-          List.iter
-            (fun member ->
-              List.iter
-                (fun callee -> run_after_callees (Ids.of_path callee))
-                (read_untracked Facts.callees member))
-            members;
+          let callee_ids =
+            List.concat_map
+              (fun member -> List.map Ids.of_path (read_untracked Facts.callees member))
+              members
+          in
+          let rec run_stale_callees () =
+            let stale_callees =
+              List.filter
+                (fun callee ->
+                  Store.is_stale database.store ~stage:rank ~id:callee
+                  && (not (Hashtbl.mem visiting callee))
+                  && not (Tracker.is_broken database stage callee))
+                callee_ids
+            in
+            if stale_callees <> [] then begin
+              List.iter run_after_callees stale_callees;
+              run_stale_callees ()
+            end
+          in
+          run_stale_callees ();
           List.iter (Hashtbl.remove visiting) member_ids;
           run_units database ?on_bug stage member_ids (fun database id ->
               run_find_aborts database (read_first_definition database recipe id));

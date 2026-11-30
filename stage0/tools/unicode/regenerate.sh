@@ -23,5 +23,7 @@ mv stage0/support/unicode/unicode_tables.ml.new stage0/support/unicode/unicode_t
 dune build stage0/tools/unicode/library_tables.exe
 ./_build/default/stage0/tools/unicode/library_tables.exe "$data" > standard/text/unicode_data/unicode_data.truss.new
 mv standard/text/unicode_data/unicode_data.truss.new standard/text/unicode_data/unicode_data.truss
+python3 -I stage1/tools/generate_forbidden_characters.py stage0/support/unicode/unicode_tables.ml > stage1/toolchain/lexer/forbidden_characters.truss.new
+mv stage1/toolchain/lexer/forbidden_characters.truss.new stage1/toolchain/lexer/forbidden_characters.truss
 dune build stage0/tools/unicode/conformance.exe
 ./_build/default/stage0/tools/unicode/conformance.exe "$data"

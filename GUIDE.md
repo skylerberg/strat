@@ -2255,6 +2255,6 @@ Import with `use standard.name`, then reference `name.Item`.
 | `tls` | TLS client/server |
 | `toml` | TOML parse/encode/decode |
 | `trace` | Distributed tracing context |
-| `unicode` | Categories, normalization, case folding, display width |
+| `unicode` | Categories, the identifier properties `XID_Start` and `XID_Continue`, `Bidi_Control`, normalization, case folding, display width |
 | `url` | URL parsing/building, `Url` template |
 | `uuid` | Random, time-ordered, and name-based UUIDs |
