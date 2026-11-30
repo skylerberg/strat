@@ -1062,7 +1062,12 @@ let () =
 
 let () =
   Harness.test "a loop over a list of `String` elements is lent each element" (fun () ->
-      expect_fine Fixtures.Ownership.loop_over_a_list_of_strings)
+      expect_fine Fixtures.Ownership.loop_over_a_list_of_strings);
+  Harness.test "a loop over a call's result owns each element" (fun () ->
+      expect_fine Fixtures.Ownership.element_moved_out_of_a_loop_over_a_called_list);
+  Harness.test "a loop over a call's view, such as `keys()`, is lent each element" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.element_moved_out_of_a_loop_over_called_keys
+        "ownership.not_owned")
 
 let () =
   Harness.test "is on a temporary binds its parts as owned, as match does" (fun () ->

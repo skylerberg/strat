@@ -1218,6 +1218,7 @@ returns `Option`.
 | `for item in items` | Read-only view per element |
 | `for item in mut items` | In-place `mut` element (cannot change length) |
 | `for item in own items` | Moves elements out of the list |
+| `for item in make_items()` | Moves elements out of a temporary list, with no keyword |
 | `for index, item in items.enumerate()` | Index and view (tuple type) |
 | `for item in items.reversed()` | Reverse order |
 
