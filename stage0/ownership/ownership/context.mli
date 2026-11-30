@@ -1,6 +1,6 @@
 module Local_table : Hashtbl.S with type key = Mir.source_local
 
-type owned_scrutinee = { scrutinee : Mir.source_local; written : Source.origin; is_part : bool }
+type owned_scrutinee = { scrutinee : Mir.source_local; is_part : bool }
 
 module Type_table : Hashtbl.S with type key = Types.ty
 
@@ -11,7 +11,6 @@ type context = {
   package : Path.package;
   list_bounds : Interface.Impls.bounds;
   mode_keywords : (Source.node_id, Source.node_id) Hashtbl.t;
-  bare_names : (Mir.node, string) Hashtbl.t Lazy.t;
   places_without_keyword : (Mir.node, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
   origins : Source.origin Local_table.t;

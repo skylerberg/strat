@@ -15,6 +15,7 @@ type local_info = {
   type_ : Types.ty;
   origin : Source.origin;
   has_several_bindings : bool;
+  is_bound_from_a_local : bool;
 }
 
 type constant = Unit | Integer of Z.t | Float of float | Boolean of bool

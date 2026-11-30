@@ -13,7 +13,7 @@ let is_trait_method (interface : Interface.Lookups.t) key =
   | None -> false
 
 let check_body (context : Context.context) ~package ~function_ ~(modifies : Types.modified list)
-    ~parameter_type ~parameter_name ~written_entries ~check_unused (body : Mir.body) =
+    ~parameter_type ~parameter_name ~modifies_entries (body : Mir.body) =
   let interface = context.lookups.interface in
   let has_valid_parts position =
     List.for_all
@@ -96,8 +96,8 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
                  { at = origin; function_; parameter = parameter_name part.position; part })
           end)
         changes;
-      match (check_unused, function_, written_entries) with
-      | true, Some function_, Some (entries, read_written_part) ->
+      match function_ with
+      | Some function_ ->
           let is_changed (written : Types.modified) =
             List.exists
               (fun (_, (changed : Types.modified)) ->
@@ -106,32 +106,27 @@ let check_body (context : Context.context) ~package ~function_ ~(modifies : Type
                    || Types.is_field_path_prefix changed.field_path written.field_path))
               changes
           in
-          let written_parts = List.map read_written_part entries in
-          List.iteri
-            (fun index written_part ->
-              match written_part with
-              | Some ((written : Types.modified), root)
-                when List.mem written.position framed && List.mem written modifies
-                     && not (is_changed written) ->
-                  let is_parameter_changed =
-                    List.exists
-                      (fun (_, (changed : Types.modified)) -> changed.position = written.position)
-                      changes
-                  in
-                  context.diagnostics <-
-                    Catalog.Ownership
-                      (Unmodified_part
-                         {
-                           entry = (List.nth entries index : Lookups.written_modifies_entry).origin;
-                           function_;
-                           parameter = root;
-                           part = written;
-                           is_parameter_changed;
-                         })
-                    :: context.diagnostics
-              | Some _ | None -> ())
-            written_parts
-      | _ -> ())
+          List.iter
+            (fun ({ origin; part } : Interface.Environment.modifies_entry) ->
+              if List.mem part.position framed && not (is_changed part) then
+                let is_parameter_changed =
+                  List.exists
+                    (fun (_, (changed : Types.modified)) -> changed.position = part.position)
+                    changes
+                in
+                context.diagnostics <-
+                  Catalog.Ownership
+                    (Unmodified_part
+                       {
+                         entry = origin;
+                         function_;
+                         parameter = parameter_name part.position;
+                         part;
+                         is_parameter_changed;
+                       })
+                  :: context.diagnostics)
+            modifies_entries
+      | None -> ())
 
 let name_lambda_parameter (body : Mir.body) position =
   match List.nth_opt body.parameters position with
@@ -147,22 +142,12 @@ let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
   let package = Path.locate_package key.path in
   Option.iter
     (fun (signature : Types.signature) ->
-      let read_written_part (entry : Lookups.written_modifies_entry) =
-        Option.bind entry.part (fun { root; field_path; is_elements } ->
-            Option.map
-              (fun position -> ({ Types.position; field_path; is_elements }, root))
-              (Types.find_parameter_position signature root))
-      in
-      let written_entries =
-        Option.map
-          (fun entries -> (entries, read_written_part))
-          (context.lookups.find_written_modifies key)
-      in
       check_body context ~package ~function_:(Some key.path) ~modifies:signature.modifies
         ~parameter_type:(fun position -> (Types.read_parameter_at signature position).type_)
         ~parameter_name:(fun position -> (Types.read_parameter_at signature position).name)
-        ~written_entries
-        ~check_unused:(not (is_trait_method interface key || has_todo tree))
+        ~modifies_entries:
+          (if is_trait_method interface key || has_todo tree then []
+           else context.lookups.list_modifies_entries key)
         tree.body)
     (Interface.Impls.read_signature interface key.path);
   Array.iter
@@ -171,8 +156,7 @@ let check (context : Context.context) (key : Path.key) (tree : Mir.t) =
         check_body context ~package ~function_:None ~modifies:lambda.modifies
           ~parameter_type:(fun position ->
             lambda.locals.(List.nth lambda.parameters position).type_)
-          ~parameter_name:(name_lambda_parameter lambda) ~written_entries:None ~check_unused:false
-          lambda)
+          ~parameter_name:(name_lambda_parameter lambda) ~modifies_entries:[] lambda)
     tree.lambdas
 
 let check_ranges (context : Context.context) (tree : Mir.t) =

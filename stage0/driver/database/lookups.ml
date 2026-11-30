@@ -151,48 +151,6 @@ let may_abort (database : Tracker.t) recorder path =
   | Some (Failed | Blocked) -> true
   | None -> false
 
-let collect_bare_names (definition : Syntax.definition) =
-  let entries = ref [] in
-  Syntax_walk.walk_definition
-    {
-      Syntax_walk.ignore_all with
-      expression =
-        (fun value ->
-          match value.kind with
-          | Name name -> entries := (value.id, name.text) :: !entries
-          | Self_value -> entries := (value.id, "self") :: !entries
-          | _ -> ());
-    }
-    definition;
-  List.rev !entries
-
-let find_written_modifies (definition : Syntax.definition) =
-  match definition.kind with
-  | Function { signature; _ } | Method_declaration signature ->
-      List.find_map
-        (fun (clause : Syntax.clause) ->
-          match clause.kind with
-          | Modifies entries ->
-              Some
-                (List.map
-                   (fun (entry : Syntax.expression) : Ownership.Lookups.written_modifies_entry ->
-                     {
-                       origin = Core.Written entry.id;
-                       part =
-                         Option.map
-                           (fun (root, names, is_elements) : Ownership.Lookups.written_part ->
-                             {
-                               root;
-                               field_path = List.map (fun (name : Syntax.name) -> name.text) names;
-                               is_elements;
-                             })
-                           (Interface.Elaborator.split_part entry);
-                     })
-                   entries)
-          | _ -> None)
-        signature.clauses
-  | _ -> None
-
 let make_ownership database recorder : Ownership.Lookups.t =
   let names = make_names database recorder in
   {
@@ -204,8 +162,8 @@ let make_ownership database recorder : Ownership.Lookups.t =
     list_places_without_keyword =
       (fun key -> fst (read_of_key database recorder Facts.ownership_modes key));
     list_mode_keywords = (fun key -> snd (read_of_key database recorder Facts.ownership_modes key));
-    list_bare_names = (fun key -> collect_bare_names (names.read_definition key));
-    find_written_modifies = (fun key -> find_written_modifies (names.read_definition key));
+    list_modifies_entries =
+      (fun key -> (read_of_key database recorder Facts.checked_elaborated key).modifies_entries);
     interface = make_interface_with database recorder ~is_checked:true names;
   }
 

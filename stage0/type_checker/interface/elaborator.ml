@@ -258,10 +258,13 @@ let elaborate_modifies context ~(parameters : clause_parameter list) (clauses : 
                                List.map (fun (name : Syntax.name) -> (name.id, name.text)) names;
                              is_elements = part.is_elements;
                            });
-                      Some part)
+                      Some { Environment.origin = Written value.id; part })
                 numbered_parts)
       | Uses _ | Requires _ | Ensures _ | Decreases _ | Cost _ | Clause_error -> [])
     clauses
+
+let list_modified_parts entries =
+  List.map (fun (entry : Environment.modifies_entry) -> entry.part) entries
 
 let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
   match written.kind with
@@ -598,8 +601,8 @@ and elaborate_mode = function
 and elaborate_common_clauses context ~parameters clauses =
   let uses = elaborate_uses context clauses in
   report_time_of_run_forever context ~uses clauses;
-  let modifies = elaborate_modifies context ~parameters clauses in
-  (uses, modifies)
+  let modifies_entries = elaborate_modifies context ~parameters clauses in
+  (uses, modifies_entries)
 
 and elaborate_function_type context (written : Syntax.function_type) :
     (Types.function_type, Catalog.reported) Stdlib.result =
@@ -619,7 +622,7 @@ and elaborate_function_type context (written : Syntax.function_type) :
         { name = Option.map (fun (name : Syntax.name) -> name.text) input.name; mode; type_ })
       written.inputs inputs
   in
-  let uses, modifies = elaborate_common_clauses context ~parameters written.clauses in
+  let uses, modifies_entries = elaborate_common_clauses context ~parameters written.clauses in
   match elaborate_costs context written.clauses with
   | Ok costs ->
       Ok
@@ -628,7 +631,7 @@ and elaborate_function_type context (written : Syntax.function_type) :
           output;
           uses;
           costs = List.sort_uniq compare costs;
-          modifies = List.sort_uniq compare modifies;
+          modifies = List.sort_uniq compare (list_modified_parts modifies_entries);
         }
   | Error report -> Error report
 
@@ -955,7 +958,7 @@ let report_time_of_parameters_that_run_forever context ~(parameters : Types.para
     clauses
 
 let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signature) :
-    Types.signature =
+    Types.signature * Environment.modifies_entry list =
   let own = elaborate_generics context owner written.generics in
   let generics_ = head @ own in
   let receiver =
@@ -993,33 +996,34 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
           { name = Some parameter.name; mode = parameter.mode; type_ = parameter.type_ })
         parameters
   in
-  let uses, modifies =
+  let uses, modifies_entries =
     elaborate_common_clauses context ~parameters:clause_parameters written.clauses
   in
   report_time_of_parameters_that_run_forever context ~parameters written.clauses;
-  {
-    generics = generics_;
-    capability_parameters =
-      Array.fold_left
-        (fun listed -> function
-          | Some (Resolve.Capability_parameter (parameter : Types.parameter))
-            when Path.equal parameter.owner owner && not (List.mem parameter listed) ->
-              listed @ [ parameter ]
-          | _ -> listed)
-        [] context.resolved.names;
-    receiver;
-    parameters;
-    output;
-    uses;
-    costs = list_constant_costs written.clauses;
-    modifies;
-    specification_only =
-      Well_known.is Model owner
-      || Types.mentions_specification_only_type parameters output
-      || Option.is_some
-           (Option.bind receiver (fun (_, self) -> Types.find_specification_only_type self));
-    capture_free_parameters = Types.list_capture_free_parameters parameters;
-  }
+  ( {
+      generics = generics_;
+      capability_parameters =
+        Array.fold_left
+          (fun listed -> function
+            | Some (Resolve.Capability_parameter (parameter : Types.parameter))
+              when Path.equal parameter.owner owner && not (List.mem parameter listed) ->
+                listed @ [ parameter ]
+            | _ -> listed)
+          [] context.resolved.names;
+      receiver;
+      parameters;
+      output;
+      uses;
+      costs = list_constant_costs written.clauses;
+      modifies = list_modified_parts modifies_entries;
+      specification_only =
+        Well_known.is Model owner
+        || Types.mentions_specification_only_type parameters output
+        || Option.is_some
+             (Option.bind receiver (fun (_, self) -> Types.find_specification_only_type self));
+      capture_free_parameters = Types.list_capture_free_parameters parameters;
+    },
+    modifies_entries )
 
 let elaborate_type_head context owner (head : Syntax.type_head) =
   let generics = elaborate_generics context owner head.generics in
@@ -1320,12 +1324,14 @@ let elaborate_header (lookups : Lookups.elaboration) (key : Names.key) =
             container_applications = List.rev !(context.applications);
           }
 
-let make_elaborated_interface context interface : Environment.elaborated_interface =
+let make_elaborated_interface ?(modifies_entries = []) context interface :
+    Environment.elaborated_interface =
   {
     interface;
     diagnostics = List.rev !(context.diagnostics);
     applications = List.rev !(context.applications);
     scope = close_scope context.lookups (make_scope context);
+    modifies_entries;
   }
 
 let list_methods (lookups : Lookups.elaboration) key =
@@ -1437,6 +1443,7 @@ let make_container_interface lookups (key : Names.key) (header : Environment.hea
     diagnostics = [];
     applications = header.container_applications;
     scope = close_scope lookups header.container_scope;
+    modifies_entries = [];
   }
 
 let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition : Syntax.definition)
@@ -1449,11 +1456,12 @@ let elaborate_member (lookups : Lookups.elaboration) ~path resolved (definition 
         | Capability_parts -> true
         | Trait_parts _ | Impl_parts _ -> false
       in
-      make_elaborated_interface context
-        (Function_interface
-           (elaborate_signature
-              { context with self_capabilities = []; is_in_capability }
-              ~owner:path ~head:[] ~self_type:header.container_scope.self_type signature))
+      let signature, modifies_entries =
+        elaborate_signature
+          { context with self_capabilities = []; is_in_capability }
+          ~owner:path ~head:[] ~self_type:header.container_scope.self_type signature
+      in
+      make_elaborated_interface ~modifies_entries context (Function_interface signature)
   | _ -> make_elaborated_interface context (Error_interface Catalog.reported_elsewhere)
 
 let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
@@ -1490,8 +1498,10 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                     (generics, Some self)
               in
               let context = { context with self_type } in
-              let elaborated = elaborate_signature context ~owner:path ~head ~self_type signature in
-              make_elaborated_interface context (Function_interface elaborated)
+              let elaborated, modifies_entries =
+                elaborate_signature context ~owner:path ~head ~self_type signature
+              in
+              make_elaborated_interface ~modifies_entries context (Function_interface elaborated)
           | Type_definition { is_tuple; generics; body; clauses; _ } ->
               let type_generics = elaborate_generics context path generics in
               let self =
@@ -1563,7 +1573,7 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
               let signature : Syntax.signature =
                 { name = Plain_name name; generics; parameters; result = None; clauses }
               in
-              let elaborated =
+              let elaborated, _ =
                 elaborate_signature context ~owner:path ~head:[] ~self_type:None signature
               in
               make_elaborated_interface context

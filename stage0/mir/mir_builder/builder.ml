@@ -24,6 +24,20 @@ let compute_operand_origin : Core.operand -> Core.origin = function
   | Place place -> Core_walk.compute_place_origin place
   | Value value -> value.origin
 
+module Scrutinee = struct
+  type t = { place : Mir.place; origin : Core.origin; is_local : bool }
+
+  let of_operand place (written : Core.operand) =
+    {
+      place;
+      origin = compute_operand_origin written;
+      is_local = (match written with Place (Local _) -> true | Place _ | Value _ -> false);
+    }
+
+  let of_pattern place (pattern : Core.pattern) =
+    { place; origin = pattern.origin; is_local = false }
+end
+
 module In_order = struct
   type 'value t = {
     slots : int;
@@ -778,9 +792,7 @@ and lower_truth builder (node : Core.expression) : Mir.operand option =
   | Matches { value; pattern } ->
       let* scrutinee = lower_scrutinee builder value in
       Emitter.run_binding_to_statement builder (fun () ->
-          match_patterns builder [ pattern ]
-            [ (scrutinee, compute_operand_origin value) ]
-            node.origin)
+          match_patterns builder [ pattern ] [ Scrutinee.of_operand scrutinee value ] node.origin)
   | _ -> raise_bug "a condition that is no short-circuit operator and no `is`"
 
 and lower_pattern_tests ~bind_matched builder (patterns : Core.pattern list) places :
@@ -813,10 +825,12 @@ and lower_pattern_tests ~bind_matched builder (patterns : Core.pattern list) pla
 
 and match_patterns ?(covers = false) ?owned builder (patterns : Core.pattern list) scrutinees origin
     : Mir.operand option =
-  let places = List.map fst scrutinees in
+  let places = List.map (fun (scrutinee : Scrutinee.t) -> scrutinee.place) scrutinees in
   let bind_matched patterns () =
     List.iter2
-      (fun pattern (place, scrutinee_origin) -> bind ?owned builder pattern place ~scrutinee_origin)
+      (fun pattern (scrutinee : Scrutinee.t) ->
+        bind ?owned ~is_local_scrutinee:scrutinee.is_local builder pattern scrutinee.place
+          ~scrutinee_origin:scrutinee.origin)
       patterns scrutinees
   in
   let rec lower_alternatives = function
@@ -854,10 +868,12 @@ and match_ ?final_return builder (node : Core.expression) scrutinees (arms : Cor
         Some
           (List.map
              (fun ((scrutinee : Core.operand), value) ->
-               let origin = compute_operand_origin scrutinee in
-               ( value,
-                 ( lower_scrutinee_place builder value (compute_core_operand_type scrutinee) origin,
-                   origin ) ))
+               let place =
+                 lower_scrutinee_place builder value
+                   (compute_core_operand_type scrutinee)
+                   (compute_operand_origin scrutinee)
+               in
+               (value, Scrutinee.of_operand place scrutinee))
              scrutinee_values))
   in
   let* scrutinee_values = scrutinee_values in
@@ -1063,9 +1079,9 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
       | _ -> ())
   | Alternatives _ -> raise_bug "alternatives are expanded before they are tested"
 
-and bind ?(owned = false) builder (pattern : Core.pattern) (scrutinee : Mir.place) ~scrutinee_origin
-    =
-  let bind = bind ~owned ~scrutinee_origin in
+and bind ?(owned = false) ?(is_local_scrutinee = false) builder (pattern : Core.pattern)
+    (scrutinee : Mir.place) ~scrutinee_origin =
+  let bind = bind ~owned ~is_local_scrutinee ~scrutinee_origin in
   match pattern.kind with
   | Wildcard when Mir.is_in_sequence scrutinee ->
       ignore
@@ -1081,6 +1097,7 @@ and bind ?(owned = false) builder (pattern : Core.pattern) (scrutinee : Mir.plac
           pattern.type_ pattern.origin
       in
       if may_alias then Emitter.note_may_alias builder bound;
+      if is_local_scrutinee then Emitter.note_bound_from_a_local builder bound;
       (match mode with
       | (Read | Mut) when (not owned) && Emitter.reaches builder ->
           Emitter.note_bound_to_place builder bound
@@ -1144,14 +1161,14 @@ and lower_statement builder (node : Core.statement) =
           | Some place, None ->
               ignore
                 (match_patterns ~covers:true builder [ pattern ]
-                   [ (place, compute_operand_origin value) ]
+                   [ Scrutinee.of_operand place value ]
                    origin)
           | Some place, Some else_ ->
               let matches, bound =
                 Emitter.run_deferring builder (fun () ->
                     lower_condition_block builder (fun () ->
                         match_patterns builder [ pattern ]
-                          [ (place, compute_operand_origin value) ]
+                          [ Scrutinee.of_operand place value ]
                           origin))
               in
               Option.iter
@@ -1366,7 +1383,8 @@ and lower_statement builder (node : Core.statement) =
 and bind_or_match ?matched ?owned builder (pattern : Core.pattern) place ~origin =
   match matched with
   | Some matched ->
-      matched := match_patterns ?owned builder [ pattern ] [ (place, pattern.origin) ] origin
+      matched :=
+        match_patterns ?owned builder [ pattern ] [ Scrutinee.of_pattern place pattern ] origin
   | None -> bind ?owned builder pattern place ~scrutinee_origin:pattern.origin
 
 and lower_for_loop ?cursor_type ?(elements = ref None) ?matched builder ~origin
@@ -1576,7 +1594,7 @@ and lower_quantified builder (node : Core.expression) (quantifier : Language.Qua
         ( parameter,
           Emitter.build_block builder (fun () ->
               match_patterns builder [ pattern ]
-                [ (Emitter.make_local_place parameter, pattern.origin) ]
+                [ Scrutinee.of_pattern (Emitter.make_local_place parameter) pattern ]
                 origin) )
     | Over_elements { pattern; elements = { position; element; _ } } ->
         let parameter = Emitter.allocate_local builder Temporary value_type origin in
@@ -1586,7 +1604,7 @@ and lower_quantified builder (node : Core.expression) (quantifier : Language.Qua
                 (Emitter.make_local_place parameter)
                 ~scrutinee_origin:position.origin;
               let* element = lower_place builder element in
-              match_patterns builder [ pattern ] [ (element, pattern.origin) ] origin) )
+              match_patterns builder [ pattern ] [ Scrutinee.of_pattern element pattern ] origin) )
   in
   let body = Emitter.build_block builder (fun () -> lower_expression builder body) in
   Emitter.hold builder node.type_ origin

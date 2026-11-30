@@ -26,11 +26,14 @@ type 'bounds scope = {
   broken_parameters : (Types.parameter * Catalog.reported) list;
 }
 
+type modifies_entry = { origin : Source.origin; part : Types.modified }
+
 type elaborated_interface = {
   interface : interface;
   diagnostics : Catalog.Interface.t list;
   applications : (Syntax.id * Types.application) list;
   scope : known_bounds scope;
+  modifies_entries : modifies_entry list;
 }
 
 type container =
