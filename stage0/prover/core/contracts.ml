@@ -49,6 +49,16 @@ let keep_holding (env : Env.t) ~substitution (clauses : clauses) =
         (fun (cost : Mir.cost) ->
           Option.map (fun holds_when -> { cost with holds_when }) (decide cost.holds_when))
         clauses.costs;
+    callbacks =
+      List.map
+        (fun (position, (cb : Mir.callback)) ->
+          ( position,
+            {
+              cb with
+              requires = List.filter_map keep cb.requires;
+              ensures = List.filter_map keep cb.ensures;
+            } ))
+        clauses.callbacks;
   }
 
 let find_clauses (lookups : Lookups.t) path callee =

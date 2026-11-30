@@ -121,15 +121,7 @@ and lower_block (state : State.t) (block : Mir.block) : State.block_outcome =
       (fun next_state ->
         let term =
           match block.value with
-          | Some op ->
-              let term = Places.read_operand next_state op in
-              (if not (State.is_spec next_state) then
-                 let ty =
-                   Encoding.substitute_type next_state.env next_state.substitution
-                     (Mir.extract_operand_type op)
-                 in
-                 Callbacks.check_escaping_callback next_state ~term ~fn_ty:ty);
-              term
+          | Some op -> Places.read_operand next_state op
           | None -> Logic.Apply (Logic.Symbol.Unit, [])
         in
         (next_state, term))
@@ -441,7 +433,14 @@ and lower_assert_by_bit_vector (state : State.t) ~location ~origin ~names ~condi
       let cond = Places.read_operand after_state condition in
       emit_bit_vector_check after_state ~location ~origin ~assumed:[ cond ] ~named (fun iso_state ->
           let iso_state =
-            State.enter_pure { iso_state with is_ghost = true; charges = None; termination = None }
+            State.enter_pure
+              {
+                iso_state with
+                is_ghost = true;
+                charges = None;
+                termination = None;
+                provided_mut = [];
+              }
           in
           match (lower_block iso_state code).value with
           | Some (iso_after, _) -> Places.read_operand iso_after condition
@@ -450,17 +449,7 @@ and lower_assert_by_bit_vector (state : State.t) ~location ~origin ~names ~condi
   { State.fallthrough = Option.map fst out.value; exits = out.exits }
 
 and lower_proof (state : State.t) (mir : Mir.t) =
-  let proof_state =
-    State.enter_pure
-      {
-        (State.strip_mir_locals state) with
-        is_ghost = true;
-        charges = None;
-        termination = None;
-        infos = mir.body.locals;
-        lambdas = mir.lambdas;
-      }
-  in
+  let proof_state = State.enter_ghost_block state ~infos:mir.body.locals ~lambdas:mir.lambdas in
   let saw_hole, out =
     Obligations.with_hole_check state.sink (fun () ->
         lower_statements proof_state mir.body.code.statements)
@@ -479,14 +468,8 @@ and lower_evaluated_assert (state : State.t) ~location ~origin (code : Mir.t) =
   in
   Symbols.declare symbols (Logic.Constant (eval_sym, Logic.Bool));
   let ghost_state =
-    State.enter_pure
-      {
-        (State.strip_mir_locals state) with
-        is_ghost = true;
-        charges = None;
-        infos = code.body.locals;
-        lambdas = code.lambdas;
-      }
+    State.enter_ghost_block ?termination:state.termination state ~infos:code.body.locals
+      ~lambdas:code.lambdas
   in
   let out = lower_statements ghost_state code.body.code.statements in
   let holds =
@@ -849,7 +832,7 @@ and prepare_call (state : State.t) ~lends (call : Mir.call) =
       (fun (current_state, acc) (position, (arg : Mir.argument)) ->
         let current_state, term =
           if is_spec then (current_state, Places.read_operand current_state arg.value)
-          else Places.read_operand_recording current_state arg.value
+          else Places.read_operand_recording ~allow_callback:true current_state arg.value
         in
         let declared_type =
           Encoding.substitute_declared_type env state.substitution
@@ -921,7 +904,6 @@ and lower_statement (state : State.t) (statement : Mir.statement) : State.outcom
         ~origin:statement.origin
   | Basic (Assign { target; value }) ->
       let result_type = Encoding.compute_place_type env state.substitution state.infos target in
-      let state, term = Places.lower_rvalue state value ~origin:statement.origin ~result_type in
       let is_temp_target =
         match (target, value) with
         | { root = Local local; projections = [] }, (Operand _ | Convert { conversion = Widen; _ })
@@ -929,9 +911,33 @@ and lower_statement (state : State.t) (statement : Mir.statement) : State.outcom
             match state.infos.(local).kind with Temporary | Lent _ -> true | Source _ -> false)
         | _ -> false
       in
-      if (not is_spec) && not is_temp_target then
-        Callbacks.check_escaping_callback state ~term ~fn_ty:result_type;
-      State.continue_with (bind_or_write state target result_type term)
+      let state, term =
+        Places.lower_rvalue ~allow_callback:is_temp_target state value ~origin:statement.origin
+          ~result_type
+      in
+      let copied_callable =
+        match (target, value) with
+        | ( { root = Local dst; projections = [] },
+            ( Operand (Use { place = src; _ } | Borrow { place = src; _ } | Take { place = src; _ })
+            | Convert
+                {
+                  conversion = Widen;
+                  value =
+                    Use { place = src; _ } | Borrow { place = src; _ } | Take { place = src; _ };
+                  _;
+                } ) ) ->
+            Option.map
+              (fun knowledge -> (Locals.make_key state.infos dst, knowledge))
+              (State.find_callable_for_place state (Some src) term)
+        | _ -> None
+      in
+      let state = bind_or_write state target result_type term in
+      let state =
+        match copied_callable with
+        | Some (key, knowledge) -> State.record_local_callable state key knowledge
+        | None -> state
+      in
+      State.continue_with state
   | Basic (Call { destination; call }) ->
       let state, callee, is_recursive, passed_args, arg_origins =
         prepare_call state ~lends:None call
@@ -947,11 +953,16 @@ and lower_statement (state : State.t) (statement : Mir.statement) : State.outcom
       let state, result =
         match call.callee.target with
         | Indirect callee_op ->
-            let callee_term = Places.read_operand state callee_op in
+            let callee_place =
+              match callee_op with
+              | Borrow { place; _ } | Use { place; _ } | Take { place; _ } -> Some place
+              | Immediate _ -> None
+            in
+            let callee_term = Places.read_operand ~allow_callback:true state callee_op in
             let fn_ty =
               Encoding.substitute_type env state.substitution (Mir.extract_operand_type callee_op)
             in
-            Callbacks.apply_indirect state ~callee_term ~fn_ty ~values:passed_args
+            Callbacks.apply_indirect state ~callee_place ~callee_term ~fn_ty ~values:passed_args
               ~origin:statement.origin ~result_type ~declared_result_type
         | _ ->
             Calls.apply state ~is_recursive ~arg_origins ~origin:statement.origin ~result_type
@@ -1067,14 +1078,7 @@ and lower_statement (state : State.t) (statement : Mir.statement) : State.outcom
   | Jump (Return returned) ->
       let value =
         match returned with
-        | Some op ->
-            let term = Places.read_operand state op in
-            (if not is_spec then
-               let ty =
-                 Encoding.substitute_type env state.substitution (Mir.extract_operand_type op)
-               in
-               Callbacks.check_escaping_callback state ~term ~fn_ty:ty);
-            Some term
+        | Some op -> Some (Places.read_operand state op)
         | None -> Some (Logic.Apply (Logic.Symbol.Unit, []))
       in
       let popped, state = State.pop_all_lends state in
@@ -1145,7 +1149,13 @@ and eval_formula (state : State.t) ~emit_checks ?(in_axiom = false) (formula : M
     State.assumes state assumptions;
     term
 
-let hooks : State.lower_hooks = { statements = lower_statements; block = lower_block; eval_formula }
+let hooks : State.lower_hooks =
+  {
+    statements = lower_statements;
+    block = lower_block;
+    eval_formula;
+    check_escaping_callback = Callbacks.check_escaping_callback;
+  }
 
 let lower_body (state : State.t) (body : Mir.body) : State.outcome =
   lower_statements { state with infos = body.locals } body.code.statements

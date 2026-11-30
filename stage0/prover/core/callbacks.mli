@@ -6,7 +6,7 @@ val check_impl_contract :
   trait:(State.callback_context * Mir.callback) option ->
   unit
 
-val check_escaping_callback : State.t -> term:Logic.term -> fn_ty:Types.ty -> unit
+val check_escaping_callback : State.t -> Logic.term -> unit
 
 val lower_function_value_assign :
   State.t ->
@@ -37,6 +37,7 @@ val verify_callback_arguments :
 
 val apply_indirect :
   State.t ->
+  callee_place:Mir.place option ->
   callee_term:Logic.term ->
   fn_ty:Types.ty ->
   values:State.passed_arg list ->

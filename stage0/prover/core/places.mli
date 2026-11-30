@@ -4,11 +4,11 @@ val combine_pending_writes : pending_write list -> pending_write
 val finalize_write : State.t -> pending_write -> State.t
 val resolve_aliases : State.t -> Mir.place -> (Logic.term * Mir.place) list
 val find_operand_origin : Mir.operand -> Core.origin option
-val read_place : State.t -> Mir.place -> Logic.term
+val read_place : ?allow_callback:bool -> State.t -> Mir.place -> Logic.term
 val read_place_pure : State.t -> Mir.place -> Logic.term
-val read_operand : State.t -> Mir.operand -> Logic.term
+val read_operand : ?allow_callback:bool -> State.t -> Mir.operand -> Logic.term
 val read_operand_pure : State.t -> Mir.operand -> Logic.term
-val read_operand_recording : State.t -> Mir.operand -> State.t * Logic.term
+val read_operand_recording : ?allow_callback:bool -> State.t -> Mir.operand -> State.t * Logic.term
 val record_place_accesses : State.t -> Mir.place -> State.t
 
 val expand_validity :
@@ -23,7 +23,12 @@ val write_place_staged : State.t -> Mir.place -> Logic.term -> State.t * pending
 val write_place : State.t -> Mir.place -> Logic.term -> State.t
 
 val lower_rvalue :
-  State.t -> Mir.rvalue -> origin:Core.origin -> result_type:Types.ty -> State.t * Logic.term
+  ?allow_callback:bool ->
+  State.t ->
+  Mir.rvalue ->
+  origin:Core.origin ->
+  result_type:Types.ty ->
+  State.t * Logic.term
 
 val collect_modified_parts : State.t -> Mir.block list -> (Locals.local * string list) list
 

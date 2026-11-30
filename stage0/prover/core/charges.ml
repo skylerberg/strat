@@ -833,7 +833,19 @@ let spend_call (state : State.t) (callee : Callee.t) (values : State.passed_arg 
             is_recursive;
             eval_clause;
           } ->
-          let clauses = Contracts.list_clause_sets contract
+          let clauses =
+            List.map
+              (fun (clause_set : Contracts.clauses) ->
+                let substitution = definition.substitution_of clause_set in
+                let costs =
+                  List.filter
+                    (fun (cost : Mir.cost) ->
+                      Option.is_some
+                        (State.decide_clause_condition state ~substitution cost.holds_when))
+                    clause_set.costs
+                in
+                { clause_set with costs })
+              (Contracts.list_clause_sets contract)
           and counts_provider_potential = Option.is_some definition.capability_method in
           let potential_change () =
             let args_change =

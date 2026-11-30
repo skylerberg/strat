@@ -152,8 +152,14 @@ let assume_formulas (target_state : State.t) (formula_state : State.t) (formulas
   in
   List.iter
     (fun (formula : Mir.formula) ->
-      let term = State.eval_formula eval_state ~emit_checks:false formula in
-      State.assume target_state term)
+      Option.iter
+        (fun holds_when ->
+          let term =
+            State.eval_formula (State.in_spec ~holds_when eval_state) ~emit_checks:false formula
+          in
+          State.assume target_state term)
+        (State.decide_clause_condition target_state ~substitution:formula_state.substitution
+           formula.holds_when))
     formulas
 
 let assert_formulas (target_state : State.t) (formula_state : State.t) ~make_check
@@ -163,8 +169,14 @@ let assert_formulas (target_state : State.t) (formula_state : State.t) ~make_che
   in
   List.iter
     (fun (formula : Mir.formula) ->
-      let term = State.eval_formula eval_state ~emit_checks:true formula in
-      State.assert_ target_state (make_check formula term))
+      Option.iter
+        (fun holds_when ->
+          let term =
+            State.eval_formula (State.in_spec ~holds_when eval_state) ~emit_checks:true formula
+          in
+          State.assert_ target_state (make_check ~holds_when formula term))
+        (State.decide_clause_condition target_state ~substitution:formula_state.substitution
+           formula.holds_when))
     formulas
 
 let fresh_valid_term (state : State.t) label ty =
@@ -246,8 +258,8 @@ let spec_of_expected ~location ~unpromised ((clauses, _, _, (cb : Mir.callback))
       (fun target_state params res ->
         assert_formulas target_state
           (bind_expected target_state ~result:res exp params ~use_exit:true) cb.ensures
-          ~make_check:(fun ens term ->
-            Check.make ~cited:(clauses.callee.key, ens.origin) location
+          ~make_check:(fun ~holds_when ens term ->
+            Check.make ~cited:(clauses.callee.key, ens.origin) ~holds_when location
               (Callback_promise { promise = Env.quote clauses.callee ens.origin; unpromised })
               term));
   }
@@ -268,10 +280,10 @@ let spec_of_definition ~(definition : Callee.definition) ~(contract : Contracts.
         in
         assert_formulas target_state req_state
           (List.map (fun (req : Mir.requirement) -> req.clause) clauses.requires)
-          ~make_check:(fun formula term ->
+          ~make_check:(fun ~holds_when formula term ->
             Check.make
               ~cited:(clauses.callee.key, formula.origin)
-              location
+              ~holds_when location
               (Function_requirement
                  {
                    function_ = Named_function path;
@@ -336,13 +348,13 @@ let check_impl_contract (state : State.t) ~parameter ~(function_type : Types.fun
   and output = Encoding.substitute_type env state.substitution function_type.output in
   let own_spec =
     spec_of_callback state ~inherited:None own
-      ~make_req_check:(fun cb_source formula term ->
-        Check.make
+      ~make_req_check:(fun cb_source ~holds_when formula term ->
+        Check.make ~holds_when
           (Env.locate env state.source formula.origin)
           (Impl_callback_requires { parameter; clause = Env.quote cb_source formula.origin })
           term)
-      ~make_ens_check:(fun cb_source formula term ->
-        Check.make
+      ~make_ens_check:(fun cb_source ~holds_when formula term ->
+        Check.make ~holds_when
           (Env.locate env state.source formula.origin)
           (Impl_callback_ensures { parameter; clause = Env.quote cb_source formula.origin })
           term)
@@ -352,12 +364,12 @@ let check_impl_contract (state : State.t) ~parameter ~(function_type : Types.fun
     | None -> empty_spec
     | Some (inherited_ctx, cb) ->
         spec_of_callback state ~inherited:(Some inherited_ctx) cb
-          ~make_req_check:(fun cb_source formula term ->
-            Check.make impl_location
+          ~make_req_check:(fun cb_source ~holds_when formula term ->
+            Check.make ~holds_when impl_location
               (Trait_callback_requires { parameter; clause = Env.quote cb_source formula.origin })
               term)
-          ~make_ens_check:(fun cb_source formula term ->
-            Check.make impl_location
+          ~make_ens_check:(fun cb_source ~holds_when formula term ->
+            Check.make ~holds_when impl_location
               (Trait_callback_ensures { parameter; clause = Env.quote cb_source formula.origin })
               term)
   in
@@ -377,8 +389,8 @@ let check_callback_param_subtyping (state : State.t) ~location ~(fn_type : Types
     ~arg_name ~arg_cb ~inherited ~expected_cb ~use =
   let actual =
     spec_of_callback state ~inherited arg_cb
-      ~make_req_check:(fun cb_source req term ->
-        Check.make location
+      ~make_req_check:(fun cb_source ~holds_when req term ->
+        Check.make ~holds_when location
           (Function_requirement
              {
                function_ = Callback_parameter arg_name;
@@ -386,17 +398,23 @@ let check_callback_param_subtyping (state : State.t) ~location ~(fn_type : Types
                use;
              })
           term)
-      ~make_ens_check:(fun _ _ _ -> Env.raise_bug "unexpected callback ensures assertion")
+      ~make_ens_check:(fun _ ~holds_when:_ _ _ ->
+        Env.raise_bug "unexpected callback ensures assertion")
   in
   check_expected_subtyping state ~location ~inputs:fn_type.inputs ~output:fn_type.output
     ~list_modified:(Types.list_function_modified_parts fn_type)
     ~expected_cb ~unpromised:(Type_may_not_promise arg_name) ~actual
 
-let check_escaping_callback (state : State.t) ~term ~fn_ty =
-  match (State.find_callable state term, fn_ty) with
-  | ( Some
-        (Callback_parameter { name; contract = { requires = first :: _; _ } as arg_cb; inherited }),
-      Types.Function fn_type ) ->
+let check_escaping_callback (state : State.t) term =
+  match State.find_callable state term with
+  | Some
+      (Callback_parameter
+         {
+           name;
+           type_ = Types.Function fn_type as fn_ty;
+           contract = { requires = first :: _; _ } as arg_cb;
+           inherited;
+         }) ->
       let cb_source =
         match inherited with Some inherited_ctx -> inherited_ctx.cb_source | None -> state.source
       in
@@ -425,11 +443,9 @@ let emit_named_axioms (state : State.t) ~(definition : Callee.definition)
   let eval_if_holding sub clause_state (formula : Mir.formula) =
     match Conditions.decide env ~substitution:sub formula.holds_when with
     | Always | In_run _ ->
-        let _, _, term =
-          State.collect clause_state ~assume_asserts:false (fun collected ->
-              State.eval_formula collected ~emit_checks:true ~in_axiom:true formula)
-        in
-        Some term
+        Some
+          (State.evaluate_silently clause_state (fun collected ->
+               State.eval_formula collected ~emit_checks:true ~in_axiom:true formula))
     | Elsewhere _ -> None
   in
   let req_binders =
@@ -521,23 +537,16 @@ let emit_named_axioms (state : State.t) ~(definition : Callee.definition)
 let eval_named_cost_bounds (state : State.t) (definition : Callee.definition) contract =
   List.filter_map
     (fun metric ->
-      List.find_map
-        (fun (clauses : Contracts.clauses) ->
-          List.find_map
-            (fun (cost : Mir.cost) ->
-              if cost.resource = Metric metric && not cost.amortized then
-                let formula = match cost.bound with Order_of f | At_most f | Exactly f -> f in
-                try
-                  let term, _ =
-                    State.eval_theory_formula state ~source:clauses.callee
-                      ~substitution:(definition.substitution_of clauses)
-                      ~self:None ~locals:[] ~result:None ~binders:[] formula
-                  in
-                  Some (metric, term)
-                with Env.Unsupported _ -> None
-              else None)
-            clauses.costs)
-        (Contracts.list_clause_sets contract))
+      Option.map
+        (fun bound -> (metric, bound))
+        (List.find_map
+           (fun (clauses : Contracts.clauses) ->
+             Method_costs.find_static_bound state.env
+               ~eval_formula:(State.eval_theory_formula state) metric clauses
+               ~has_own_generics:false
+               ~substitution:(definition.substitution_of clauses)
+               ~self_type:None)
+           (Contracts.list_clause_sets contract)))
     [ Language.Metric.Time; Allocations; Allocated_bytes ]
 
 let verify_function_ref (state : State.t) ~path ~instantiation ~fn_ty ~fn_val ~cb_opt
@@ -574,11 +583,11 @@ let verify_function_ref (state : State.t) ~path ~instantiation ~fn_ty ~fn_val ~c
 
 let verify_callable_argument (state : State.t) ~(arg : State.passed_arg) ~cb_opt ~origin =
   let location = Env.locate state.env state.source origin in
-  match State.find_callable state arg.term with
+  match State.find_callable_for_place state arg.place arg.term with
   | Some (Named_function { path; instantiation; type_ }) ->
       verify_function_ref state ~path ~instantiation ~fn_ty:type_ ~fn_val:arg.term ~cb_opt
         ~check_escaping:true ~origin
-  | Some (Callback_parameter { name = arg_name; contract = arg_cb; inherited })
+  | Some (Callback_parameter { name = arg_name; contract = arg_cb; inherited; _ })
     when Option.is_some cb_opt || arg_cb.requires <> [] -> (
       match arg.type_ with
       | Types.Function fn_type ->
@@ -594,6 +603,16 @@ let verify_callable_argument (state : State.t) ~(arg : State.passed_arg) ~cb_opt
       | _ -> ())
   | Some (Lambda_body _) -> ()
 
+let record_target_callable (state : State.t) (target : Mir.place) term knowledge =
+  let state =
+    match target with
+    | { root = Local local; projections = [] } ->
+        State.record_local_callable state (Locals.make_key state.infos local) knowledge
+    | _ -> state
+  in
+  if Option.is_none (State.find_callable state term) then State.record_callable state term knowledge
+  else state
+
 let lower_function_value_assign (state : State.t) ~target ~path ~instantiation ~is_argument ~rvalue
     ~origin =
   let env = state.env in
@@ -601,7 +620,8 @@ let lower_function_value_assign (state : State.t) ~target ~path ~instantiation ~
   let state, fn_val = Places.lower_rvalue state rvalue ~origin ~result_type in
   let state = Places.write_place state target fn_val in
   let state =
-    State.record_callable state fn_val (Named_function { path; instantiation; type_ = result_type })
+    record_target_callable state target fn_val
+      (Named_function { path; instantiation; type_ = result_type })
   in
   if State.is_spec state then
     match (resolve_named_definition env state.substitution path instantiation, result_type) with
@@ -627,38 +647,41 @@ let make_lifting symbols ~start_mark ~end_mark ~start_decl_mark ~param_terms ~bo
       | _ -> ())
     param_terms;
   let lifted_fns = Tables.Symbol_table.create 8 in
-  let is_body_symbol sym =
-    Symbols.is_fresh_between start_mark end_mark sym
-    ||
-    match sym with
-    | Logic.Symbol.Lambda { definition; _ } -> Symbols.mentions_fresh_since start_mark definition
-    | _ -> false
+  let is_liftable_body_symbol = function
+    | Logic.Symbol.Named_term _ -> false
+    | sym -> Symbols.symbol_mentions_fresh_between start_mark end_mark sym
   in
   List.iter
     (function
       | Logic.Constant (sym, sort)
-        when (not (Tables.Symbol_table.mem replaced sym)) && is_body_symbol sym ->
+        when (not (Tables.Symbol_table.mem replaced sym)) && is_liftable_body_symbol sym ->
           let lifted = Logic.Symbol.Lifted sym in
           Symbols.declare symbols (Logic.Function (lifted, param_sorts, sort));
           Tables.Symbol_table.replace replaced sym (Logic.Apply (lifted, variables))
       | Logic.Function (sym, inputs, sort)
-        when (not (Tables.Symbol_table.mem replaced sym)) && is_body_symbol sym ->
+        when (not (Tables.Symbol_table.mem replaced sym)) && is_liftable_body_symbol sym ->
           let lifted = Logic.Symbol.Lifted sym in
           Symbols.declare symbols (Logic.Function (lifted, inputs @ param_sorts, sort));
           Tables.Symbol_table.replace lifted_fns sym lifted
       | _ -> ())
     (Symbols.list_declarations_since symbols start_decl_mark);
-  Logic.map_bottom_up (function
-    | Logic.Symbol sym as term ->
-        Option.value (Tables.Symbol_table.find_opt replaced sym) ~default:term
-    | Logic.Apply (sym, args) as term -> (
+  let rec lift term =
+    match term with
+    | Logic.Symbol (Logic.Symbol.Named_term inner)
+      when Symbols.mentions_fresh_since start_mark inner ->
+        lift inner
+    | Logic.Symbol sym -> Option.value (Tables.Symbol_table.find_opt replaced sym) ~default:term
+    | Logic.Apply (sym, args) -> (
+        let args = List.map lift args in
         match Tables.Symbol_table.find_opt replaced sym with
         | Some replacement -> replacement
         | None -> (
             match Tables.Symbol_table.find_opt lifted_fns sym with
             | Some lifted -> Logic.Apply (lifted, args @ variables)
-            | None -> term))
-    | term -> term)
+            | None -> Logic.Apply (sym, args)))
+    | term -> Logic.map_children lift term
+  in
+  lift
 
 let generalize_lambda (state : State.t) ~(fn_type : Types.function_type) ~lam_ty ~lam_term
     ~start_mark ~end_mark ~start_decl_mark ~param_entries ~premises ~body_facts ~returns ~may_abort
@@ -741,30 +764,26 @@ let prepare_lambda_entry (base_state : State.t) (enclosing_state : State.t) (lam
     ~captures ~cb_opt =
   let env = base_state.env and symbols = State.symbols base_state in
   let empty_state =
-    {
-      base_state with
-      condition = Logic.Boolean true;
-      locals = Locals.empty;
-      types = Locals.empty;
-      old_locals = Locals.empty;
-      aliases = Locals.empty;
-      changed_in_place = [];
-      valid_terms = [];
-      visited = None;
-      active_lends = [];
-      element_accesses = [];
-      callables = [];
-      costs = { spent = []; conditional_counters = [] };
-      provided_blocks = [];
-    }
+    State.enter_isolated_body base_state ~infos:lambda_body.locals ~is_ghost:base_state.is_ghost
+      ~bound_vars:base_state.bound_vars ?spec:base_state.spec ?termination:base_state.termination
   in
   let cap_state =
     List.fold_left
       (fun acc (cap_local, cap_ty, cap_term, is_valid) ->
-        let acc = State.bind acc (Locals.Core_local cap_local) cap_ty cap_term in
+        let key = Locals.Core_local cap_local in
+        let acc = State.bind acc key cap_ty cap_term in
+        let knowledge =
+          match State.find_local_callable enclosing_state key with
+          | Some _ as hit -> hit
+          | None -> State.find_callable enclosing_state cap_term
+        in
         let acc =
-          match State.find_callable enclosing_state cap_term with
-          | Some knowledge -> State.record_callable acc cap_term knowledge
+          match knowledge with
+          | Some knowledge ->
+              let acc = State.record_local_callable acc key knowledge in
+              if Option.is_none (State.find_callable acc cap_term) then
+                State.record_callable acc cap_term knowledge
+              else acc
           | None -> acc
         in
         if is_valid then State.note_valid acc cap_ty cap_term else acc)
@@ -804,7 +823,7 @@ let generalize_spec_lambda (enclosing_state : State.t) ~body_index ~captures ~la
     | Types.Function fn_type ->
         let lambda_body = enclosing_state.lambdas.(body_index) in
         let pre_facts, _, (lam_mark, lam_decl_mark, lam_state, param_entries) =
-          State.collect enclosing_state ~assume_asserts:true (fun collected ->
+          State.collect enclosing_state ~assume_asserts:false (fun collected ->
               prepare_lambda_entry collected enclosing_state lambda_body ~captures ~cb_opt:None)
         in
         let param_syms =
@@ -822,10 +841,11 @@ let generalize_spec_lambda (enclosing_state : State.t) ~body_index ~captures ~la
             provided_mut = [];
           }
         in
-        let body_facts, _, (out : State.outcome) =
-          State.collect lam_state ~assume_asserts:true (fun body_state ->
+        let body_facts, body_checks, (out : State.outcome) =
+          State.collect lam_state ~assume_asserts:false (fun body_state ->
               State.lower_statements body_state lambda_body.code.statements)
         in
+        let body_facts = if body_checks = [] then body_facts else [] in
         let lam_end_mark = Symbols.mark (State.symbols enclosing_state) in
         let returns =
           List.map (fun (ret : State.return_exit) -> (ret.state, ret.value)) out.exits.returns
@@ -962,8 +982,9 @@ let verify_lambda (enclosing_state : State.t) ~body_index ~captures ~lam_ty ~lam
                   let ens_state =
                     bind_expected check_state ?result:ret_val exp params ~use_exit:true
                   in
-                  assert_formulas check_state ens_state cb.ensures ~make_check:(fun ens term ->
-                      Check.make ~cited:(clauses.callee.key, ens.origin) ret_loc
+                  assert_formulas check_state ens_state cb.ensures
+                    ~make_check:(fun ~holds_when ens term ->
+                      Check.make ~cited:(clauses.callee.key, ens.origin) ~holds_when ret_loc
                         (Lambda_promise { promise = Env.quote clauses.callee ens.origin })
                         term))
               cb_opt;
@@ -1104,50 +1125,28 @@ let try_canonical_lambda (enclosing_state : State.t) ~(lambda_body : Mir.body) ~
   in
   let lam_state =
     {
-      enclosing_state with
-      is_ghost = true;
-      bound_vars = own_syms @ enclosing_state.bound_vars;
-      spec = Some spec_mode;
-      charges = None;
-      termination = None;
-      infos = lambda_body.locals;
-      provided_mut = [];
-      condition = Logic.Boolean true;
+      (State.enter_isolated_body enclosing_state ~infos:lambda_body.locals ~is_ghost:true
+         ~bound_vars:(own_syms @ enclosing_state.bound_vars)
+         ~spec:spec_mode)
+      with
       locals;
       types;
       old_locals = locals;
-      aliases = Locals.empty;
-      visited = None;
     }
   in
   let binder_sorts = List.map (fun (_, _, sym, _, sort) -> (sym, sort)) param_binders in
-  let assumptions, _, (out : State.outcome) =
+  let (out : State.outcome) =
     Symbols.with_binders symbols binder_sorts (fun () ->
-        State.collect lam_state ~assume_asserts:false (fun body_state ->
+        State.evaluate_silently lam_state (fun body_state ->
             State.lower_statements body_state lambda_body.code.statements))
   in
   match State.merge_return_values out.exits.returns with
   | None -> Env.raise_unsupported Whole_definition Unreadable_function_value
   | Some body_term ->
-      let has_fresh_body_symbol term =
-        let has_fresh = ref false in
-        Logic.iter_subterms
-          (fun ~bound -> function
-            | Logic.Symbol (Logic.Symbol.Variable { numbers = [ id ]; _ } as sym)
-            | Logic.Apply ((Logic.Symbol.Variable { numbers = [ id ]; _ } as sym), _)
-              when id > start_mark
-                   && (not (List.mem sym own_syms))
-                   && not (List.mem_assoc sym bound) ->
-                has_fresh := true
-            | Logic.Symbol (Logic.Symbol.Lambda { definition; _ })
-              when Symbols.mentions_fresh_since start_mark definition ->
-                has_fresh := true
-            | _ -> ())
-          term;
-        !has_fresh
-      in
-      if has_fresh_body_symbol body_term || Logic.mentions enclosing_state.bound_vars body_term then
-        Env.raise_unsupported Whole_definition Unreadable_function_value;
+      if
+        Symbols.mentions_fresh_since ~except:own_syms start_mark body_term
+        || Logic.mentions enclosing_state.bound_vars body_term
+      then Env.raise_unsupported Whole_definition Unreadable_function_value;
       let rename_pairs =
         List.map (fun (_, _, sym, canon, _) -> (sym, Logic.Symbol canon)) param_binders
       in
@@ -1183,12 +1182,7 @@ let try_canonical_lambda (enclosing_state : State.t) ~(lambda_body : Mir.body) ~
                     (State.find_lambda_cost enclosing_state.lambda_costs lam_val metric))
                 [ Language.Metric.Time; Allocations; Allocated_bytes ])
       then None
-      else (
-        List.iter
-          (fun fact ->
-            if (not (has_fresh_body_symbol fact)) && not (Logic.mentions own_syms fact) then
-              State.assume enclosing_state fact)
-          assumptions;
+      else
         let applied =
           Logic.Apply
             ( Logic.Symbol.Apply sorts,
@@ -1199,7 +1193,7 @@ let try_canonical_lambda (enclosing_state : State.t) ~(lambda_body : Mir.body) ~
         (match result_type with
         | Types.Function fn_type -> emit_logic_link enclosing_state fn_type result_type lam_val
         | _ -> ());
-        Some lam_val)
+        Some lam_val
 
 let lower_lambda_assign (state : State.t) ~target ~body_index ~captures ~is_argument ~origin =
   let env = state.env and symbols = State.symbols state in
@@ -1208,7 +1202,7 @@ let lower_lambda_assign (state : State.t) ~target ~body_index ~captures ~is_argu
   let eval_captures =
     List.map
       (fun (cap : Mir.capture) ->
-        let term = Places.read_place state cap.place in
+        let term = Places.read_place ~allow_callback:true state cap.place in
         let ty = Encoding.substitute_type env state.substitution cap.type_ in
         (cap.local, ty, term, State.is_known_valid state ty term))
       captures
@@ -1232,7 +1226,7 @@ let lower_lambda_assign (state : State.t) ~target ~body_index ~captures ~is_argu
   in
   let state = Places.write_place state target lam_term in
   let state =
-    State.record_callable state lam_term
+    record_target_callable state target lam_term
       (Lambda_body { body = body_index; captures = eval_captures; type_ = result_type })
   in
   if is_spec && Option.is_none canonical then
@@ -1250,7 +1244,7 @@ let verify_callback_arguments (state : State.t) (callee : Callee.t) (values : St
       let origin =
         Option.value (Option.join (List.nth_opt arg_origins arg.position)) ~default:call_origin
       in
-      match State.find_callable state arg.term with
+      match State.find_callable_for_place state arg.place arg.term with
       | Some (Lambda_body { body; captures; type_ }) ->
           verify_lambda state ~body_index:body ~captures ~lam_ty:type_ ~lam_term:arg.term ~cb_opt
             ~lam_origin:origin
@@ -1269,14 +1263,14 @@ let apply_unknown_indirect (state : State.t) ~callee_term ~fn_ty ~(fn_type : Typ
   let state = if is_ghost then state else Calls.check_argument_invariants state ~location values in
   (if not is_spec then
      match knowledge with
-     | Some (State.Callback_parameter { name; contract = cb; inherited }) ->
+     | Some (State.Callback_parameter { name; contract = cb; inherited; _ }) ->
          let cb_source, base = make_callback_base state inherited in
          let params =
            List.map (fun (arg : State.passed_arg) -> (arg.type_, arg.term, None)) values
          in
          assert_formulas state (bind_callback_inputs base cb.inputs params ~use_exit:false)
-           cb.requires ~make_check:(fun req term ->
-             Check.make location
+           cb.requires ~make_check:(fun ~holds_when req term ->
+             Check.make ~holds_when location
                (Callback_precondition
                   {
                     name;
@@ -1346,8 +1340,8 @@ let apply_unknown_indirect (state : State.t) ~callee_term ~fn_ty ~(fn_type : Typ
   in
   (after_state, result)
 
-let apply_indirect (state : State.t) ~callee_term ~fn_ty ~(values : State.passed_arg list) ~origin
-    ~result_type ~declared_result_type =
+let apply_indirect (state : State.t) ~callee_place ~callee_term ~fn_ty
+    ~(values : State.passed_arg list) ~origin ~result_type ~declared_result_type =
   let env = state.env in
   let location = Env.locate env state.source origin in
   let fn_type =
@@ -1355,7 +1349,7 @@ let apply_indirect (state : State.t) ~callee_term ~fn_ty ~(values : State.passed
     | Types.Function fn_type -> fn_type
     | _ -> Env.raise_unsupported location Unreadable_function_value
   in
-  let knowledge = State.find_callable state callee_term in
+  let knowledge = State.find_callable_for_place state callee_place callee_term in
   match knowledge with
   | Some (State.Named_function { path; instantiation; _ }) -> (
       let resolved =

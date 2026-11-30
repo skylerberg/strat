@@ -123,7 +123,9 @@ and walk_resolved (state : State.t) ~record_accesses ~guard ~emit_checks (place 
             (next_prefix, current_state, selected)
         | Element { node; index; origin; _ } ->
             let idx_term =
-              snd (read_operand_inner current_state ~record_accesses:false ~emit_checks index)
+              snd
+                (read_operand_inner current_state ~record_accesses:false ~emit_checks
+                   ~allow_callback:false index)
             in
             let ev =
               Sequences.read_element env ~source:state.source ~origin ~is_ghost:(not emit_checks)
@@ -138,12 +140,16 @@ and walk_resolved (state : State.t) ~record_accesses ~guard ~emit_checks (place 
             (next_prefix, current_state, ev.term)
         | Range { node; start; stop; origin; _ } ->
             let start_term =
-              snd (read_operand_inner current_state ~record_accesses:false ~emit_checks start)
+              snd
+                (read_operand_inner current_state ~record_accesses:false ~emit_checks
+                   ~allow_callback:false start)
             in
             let stop_opt =
               Option.map
                 (fun op ->
-                  snd (read_operand_inner current_state ~record_accesses:false ~emit_checks op))
+                  snd
+                    (read_operand_inner current_state ~record_accesses:false ~emit_checks
+                       ~allow_callback:false op))
                 stop
             in
             let ev =
@@ -163,30 +169,36 @@ and walk_resolved (state : State.t) ~record_accesses ~guard ~emit_checks (place 
   in
   (state, term)
 
-and read_place_inner (state : State.t) ~record_accesses ~emit_checks (place : Mir.place) =
+and read_place_inner (state : State.t) ~record_accesses ~emit_checks ~allow_callback
+    (place : Mir.place) =
   let track = record_accesses && should_track_accesses state in
-  if State.is_spec state then
-    walk_resolved state ~record_accesses:false ~guard:(Logic.Boolean true) ~emit_checks place
-  else
-    match List.rev (resolve_aliases state place) with
-    | [] -> Env.raise_bug "a place with no alias resolution"
-    | [ (guard, resolved) ] ->
-        walk_resolved state ~record_accesses:track ~guard ~emit_checks resolved
-    | (last_guard, last) :: earlier ->
-        let state, last_term =
-          walk_resolved state ~record_accesses:track ~guard:last_guard ~emit_checks last
-        in
-        List.fold_left
-          (fun (current_state, acc) (cond, resolved) ->
-            let current_state, term =
-              walk_resolved current_state ~record_accesses:track ~guard:cond ~emit_checks resolved
-            in
-            (current_state, Logic.ite cond term acc))
-          (state, last_term) earlier
+  let state, term =
+    if State.is_spec state then
+      walk_resolved state ~record_accesses:false ~guard:(Logic.Boolean true) ~emit_checks place
+    else
+      match List.rev (resolve_aliases state place) with
+      | [] -> Env.raise_bug "a place with no alias resolution"
+      | [ (guard, resolved) ] ->
+          walk_resolved state ~record_accesses:track ~guard ~emit_checks resolved
+      | (last_guard, last) :: earlier ->
+          let state, last_term =
+            walk_resolved state ~record_accesses:track ~guard:last_guard ~emit_checks last
+          in
+          List.fold_left
+            (fun (current_state, acc) (cond, resolved) ->
+              let current_state, term =
+                walk_resolved current_state ~record_accesses:track ~guard:cond ~emit_checks resolved
+              in
+              (current_state, Logic.ite cond term acc))
+            (state, last_term) earlier
+  in
+  if emit_checks && (not allow_callback) && not (State.is_spec state) then
+    state.hooks.check_escaping_callback state term;
+  (state, term)
 
-and read_operand_inner (state : State.t) ~record_accesses ~emit_checks = function
+and read_operand_inner (state : State.t) ~record_accesses ~emit_checks ~allow_callback = function
   | Mir.Use { place; _ } | Borrow { place; _ } | Take { place; _ } ->
-      read_place_inner state ~record_accesses ~emit_checks place
+      read_place_inner state ~record_accesses ~emit_checks ~allow_callback place
   | Immediate { value; type_ } ->
       let ty = Encoding.substitute_type state.env state.substitution type_ in
       let term =
@@ -201,20 +213,20 @@ and read_operand_inner (state : State.t) ~record_accesses ~emit_checks = functio
       in
       (state, term)
 
-let read_place state place =
-  snd (read_place_inner state ~record_accesses:false ~emit_checks:true place)
+let read_place ?(allow_callback = false) state place =
+  snd (read_place_inner state ~record_accesses:false ~emit_checks:true ~allow_callback place)
 
 let read_place_pure state place =
-  snd (read_place_inner state ~record_accesses:false ~emit_checks:false place)
+  snd (read_place_inner state ~record_accesses:false ~emit_checks:false ~allow_callback:true place)
 
-let read_operand state op =
-  snd (read_operand_inner state ~record_accesses:false ~emit_checks:true op)
+let read_operand ?(allow_callback = false) state op =
+  snd (read_operand_inner state ~record_accesses:false ~emit_checks:true ~allow_callback op)
 
 let read_operand_pure state op =
-  snd (read_operand_inner state ~record_accesses:false ~emit_checks:false op)
+  snd (read_operand_inner state ~record_accesses:false ~emit_checks:false ~allow_callback:true op)
 
-let read_operand_recording state op =
-  read_operand_inner state ~record_accesses:true ~emit_checks:true op
+let read_operand_recording ?(allow_callback = false) state op =
+  read_operand_inner state ~record_accesses:true ~emit_checks:true ~allow_callback op
 
 let record_place_accesses (state : State.t) (place : Mir.place) =
   if not (should_track_accesses state) then state
@@ -390,7 +402,8 @@ let write_place state place value =
   let state, pending = write_place_staged state place value in
   finalize_write state pending
 
-let lower_rvalue (state : State.t) (value : Mir.rvalue) ~origin ~result_type =
+let lower_rvalue ?(allow_callback = false) (state : State.t) (value : Mir.rvalue) ~origin
+    ~result_type =
   let env = state.env and symbols = State.symbols state in
   let location = Env.locate env state.source origin in
   let is_spec = State.is_spec state in
@@ -421,7 +434,8 @@ let lower_rvalue (state : State.t) (value : Mir.rvalue) ~origin ~result_type =
         | Value_error _ -> Env.raise_bug "a value parameter with an error"
       in
       (state, resolve (Value_parameter parameter))
-  | Convert { conversion = Widen | To_integer | To_view; value; _ } -> (state, read value)
+  | Convert { conversion = Widen; value; _ } -> (state, read_operand ~allow_callback state value)
+  | Convert { conversion = To_integer | To_view; value; _ } -> (state, read value)
   | Convert { conversion = From_integer; value; _ } ->
       let ev =
         Operations.convert_from_integer ~is_spec env ~source:state.source ~origin result_type
@@ -520,7 +534,8 @@ let lower_rvalue (state : State.t) (value : Mir.rvalue) ~origin ~result_type =
       Symbols.declare symbols (Logic.Constant (fn_val_sym, Encoding.sort_of result_type));
       (state, Logic.Symbol fn_val_sym)
   | Operand operand ->
-      if is_spec then (state, read operand) else read_operand_recording state operand
+      if is_spec then (state, read operand)
+      else read_operand_recording ~allow_callback state operand
   | Copy copied_operand ->
       let state, term =
         if is_spec then (state, read copied_operand)

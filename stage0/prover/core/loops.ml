@@ -38,18 +38,11 @@ type visited_frame = {
   restore_visited : State.t -> State.t;
 }
 
-let allows_run_forever (state : State.t) =
-  match state.termination with
-  | Some term -> term.allows_run_forever
-  | None -> not state.env.terminates
+let allows_run_forever (state : State.t) = not state.env.terminates
 
 let is_active_formula (state : State.t) (formula : Mir.formula) =
-  match Conditions.decide state.env ~substitution:state.substitution formula.holds_when with
-  | Always | In_run _ -> true
-  | Elsewhere (Some undecided) ->
-      State.note state (Check.Undecided undecided);
-      false
-  | Elsewhere None -> false
+  Option.is_some
+    (State.decide_clause_condition state ~substitution:state.substitution formula.holds_when)
 
 let extract_clauses (state : State.t) (loop : Mir.loop) =
   let invariants =
@@ -101,8 +94,8 @@ let eval_measures (state : State.t) formulas =
     formulas
 
 let eval_compared (state : State.t) (compared : Mir.compared) =
-  let _, _, (out : State.outcome) =
-    State.collect state ~assume_asserts:false (fun local_state ->
+  let (out : State.outcome) =
+    State.evaluate_silently state (fun local_state ->
         State.lower_statements local_state compared.statements)
   in
   Option.bind out.fallthrough (fun prep_state ->
@@ -128,8 +121,8 @@ let compute_measure_bounds ~head_state ~entry_state ~iterations measure =
   in
   match measure with
   | Explicit ([ formula ], [ at_head ]) -> (
-      let _, _, measures =
-        State.collect entry_state ~assume_asserts:false (fun local_state ->
+      let measures =
+        State.evaluate_silently entry_state (fun local_state ->
             eval_measures local_state [ formula ])
       in
       match measures with [ on_entry ] -> relate ~on_entry ~at_head | _ -> [])
@@ -825,8 +818,8 @@ let lower_range_for (state : State.t) (frame : visited_frame) ~(loop : Mir.loop)
     in
     if elements <> None then bound
     else
-      let _, _, out =
-        State.collect bound ~assume_asserts:false (fun local_state ->
+      let out =
+        State.evaluate_silently bound (fun local_state ->
             State.lower_statements local_state bindings.statements)
       in
       Option.fold ~none:bound
@@ -859,7 +852,7 @@ let lower_range_for (state : State.t) (frame : visited_frame) ~(loop : Mir.loop)
           match elements with
           | Some { count; _ } when collection_is_modified -> (
               let count_assumes, _, count_out =
-                State.collect head_state ~assume_asserts:true (fun count_state ->
+                State.collect head_state ~assume_asserts:false (fun count_state ->
                     State.lower_block count_state count)
               in
               match count_out.value with

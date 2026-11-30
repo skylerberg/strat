@@ -307,6 +307,26 @@ let compute_symbol_axioms cache (symbol : Logic.symbol) : Logic.term list * Logi
             let axioms =
               match symbol with
               | Logic.Symbol.Named_term inner -> [ Logic.equal (Logic.Symbol symbol) inner ]
+              | Lambda { sorts; definition }
+                when Symbols.find_argument_sorts symbols symbol = Some [] -> (
+                  match List.rev sorts with
+                  | _ :: rev_inputs ->
+                      let binders =
+                        List.mapi
+                          (fun index sort ->
+                            (Symbols.make_variable "lam.arg" ~numbers:[ index ], sort))
+                          (List.rev rev_inputs)
+                      in
+                      let applied =
+                        Logic.Apply
+                          ( Logic.Symbol.Apply sorts,
+                            Logic.Symbol symbol
+                            :: List.map (fun (sym, _) -> Logic.Symbol sym) binders )
+                      in
+                      [
+                        Logic.forall ~trigger:[ applied ] (binders, Logic.equal applied definition);
+                      ]
+                  | [] -> [])
               | Valid ty -> Validity_theory.axioms_for_valid env ~eval_formula ty
               | Field { type_; variant; field }
                 when Tables.Type_table.mem cache.sequence_elements (Types.erase_views type_)

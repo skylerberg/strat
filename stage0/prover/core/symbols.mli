@@ -8,8 +8,8 @@ val fresh : t -> string -> Logic.sort -> Logic.term
 val with_binders : t -> (Logic.symbol * Logic.sort) list -> (unit -> 'a) -> 'a
 val mark : t -> int
 val decl_mark : t -> int
-val is_fresh_between : int -> int -> Logic.symbol -> bool
-val mentions_fresh_since : int -> Logic.term -> bool
+val symbol_mentions_fresh_between : int -> int -> Logic.symbol -> bool
+val mentions_fresh_since : ?except:Logic.symbol list -> int -> Logic.term -> bool
 val declare : t -> Logic.declaration -> unit
 val find_argument_sorts : t -> Logic.symbol -> Logic.sort list option
 val is_defined : t -> Logic.symbol -> bool

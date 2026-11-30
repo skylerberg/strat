@@ -4753,4 +4753,146 @@ let () =
       let source =
         "type Token =\n" ^ String.concat "\n" variants ^ "\n  derives Equal, Hash, Ordered\n"
       in
-      expect_proven source)
+      expect_proven source);
+  Harness.test
+    "a canonical lambda whose body has failing checks does not leak assumptions into the enclosing \
+     state" (fun () ->
+      expect_not_proven
+        "fn requires_positive(y: Int64) -> Int64\n\
+        \  requires y > 0\n\
+        \  ensures y > 0\n\
+         {\n\
+        \  y\n\
+         }\n\n\
+         fn call_when_positive(y: Int64, f: (fn(x: Int64) -> Int64 requires y > 0)) {}\n\n\
+         fn caller(y: Int64)\n\
+        \  ensures y > 0\n\
+         {\n\
+        \  call_when_positive(\n\
+        \    y,\n\
+        \    fn(x: Int64) {\n\
+        \      let _ = requires_positive(y)\n\
+        \      x\n\
+        \    },\n\
+        \  )\n\
+         }\n"
+        "prover.ensures");
+  Harness.test "two argument lambdas with the same canonical body are both verified" (fun () ->
+      expect_not_proven
+        "fn take_two(first: fn(Int64) -> Int64, second: fn(Int64) -> Int64) {}\n\n\
+         fn caller() {\n\
+        \  take_two(\n\
+        \    fn(x: Int64) {\n\
+        \      proof {\n\
+        \        assert false\n\
+        \      }\n\
+        \      x\n\
+        \    },\n\
+        \    fn(x: Int64) { x },\n\
+        \  )\n\
+         }\n"
+        "prover.assertion");
+  Harness.test "lambda lifting unwraps named terms around nested logic calls" (fun () ->
+      let base =
+        "fn id(n: Int64) -> Int64\n\
+        \  ensures result == n\n\
+         {\n\
+        \  n\n\
+         }\n\n\
+         fn apply(f: fn(Int64) -> Int64, value: Int64) -> Int64\n\
+        \  ensures f.ensures(value, result)\n\
+         {\n\
+        \  f(value)\n\
+         }\n\n\
+         fn caller(a: Int64, b: Int64) -> Int64\n\
+        \  requires a != b\n\
+        \  ensures result == b\n\
+         {\n\
+        \  let f = fn(x: Int64) {\n\
+        \    var tmp = id(x)\n\
+        \    tmp = id(tmp)\n\
+        \    tmp\n\
+        \  }\n\
+        \  let _ = apply(f, a)\n\
+        \  apply(f, b)\n\
+         }\n"
+      in
+      expect_proven base;
+      expect_not_proven
+        (Support.apply_edit base ("ensures result == b", "ensures result == a"))
+        "prover.ensures");
+  Harness.test "a pure lambda inside a RunForever function still proves termination" (fun () ->
+      expect_not_proven
+        "fn loop_forever(flag: Bool) uses RunForever {\n\
+        \  if flag {\n\
+        \    while true {}\n\
+        \  }\n\
+        \  let _ = fn(x: Int64) {\n\
+        \    while x > 0 {}\n\
+        \    x\n\
+        \  }\n\
+         }\n"
+        "prover.termination");
+  Harness.test
+    "a named function passed as a callback does not assume an undecided conditional ensures"
+    (fun () ->
+      let base =
+        "trait Tagged {}\n\n\
+         fn tag_value[T](x: T) -> Int64\n\
+        \  ensures result == 1 when T: Tagged\n\
+         {\n\
+        \  1\n\
+         }\n\n\
+         fn expect_one[T](f: (fn(x: T) -> Int64 ensures result == 1), x: T) -> Int64\n\
+        \  ensures result == 1\n\
+         {\n\
+        \  f(x)\n\
+         }\n\n\
+         fn caller[U](x: U) -> Int64 {\n\
+        \  expect_one(tag_value, x)\n\
+         }\n"
+      in
+      expect_not_proven base "prover.ensures";
+      expect_proven (Support.apply_edit base ("fn caller[U](", "fn caller[U: Tagged](")));
+  Harness.test "a callback parameter with requires cannot escape in a constructor or list"
+    (fun () ->
+      expect_not_proven
+        "fn escape_in_option(visit: (fn(x: Int64) requires x > 0)) -> Option[fn(Int64)] {\n\
+        \  Some(visit)\n\
+         }\n"
+        "prover.requires";
+      expect_not_proven
+        "fn escape_in_list(visit: (fn(x: Int64) requires x > 0)) -> List[fn(Int64)] {\n\
+        \  [visit]\n\
+         }\n"
+        "prover.requires");
+  Harness.test "passing a named function with a parameterized cost bound does not fail" (fun () ->
+      expect_proven
+        "fn linear(n: UInt64)\n\
+        \  cost time O(n)\n\
+         {\n\
+        \  for _ in 0..n {}\n\
+         }\n\n\
+         fn accept(f: fn(UInt64)) {\n\
+        \  f(1)\n\
+         }\n\n\
+         fn caller() {\n\
+        \  accept(linear)\n\
+         }\n");
+  Harness.test "a call does not use an undecided conditional cost clause" (fun () ->
+      let base =
+        "trait Fast {}\n\n\
+         trait Worker {\n\
+        \  fn work(self, n: UInt64)\n\
+        \    cost time O(1) when Self: Fast\n\
+        \    cost time O(n)\n\
+         }\n\n\
+         fn caller[U: Worker](worker: U, n: UInt64)\n\
+        \  cost time O(1)\n\
+         {\n\
+        \  worker.work(n)\n\
+         }\n"
+      in
+      expect_not_proven base "prover.cost";
+      expect_proven
+        (Support.apply_edit base ("fn caller[U: Worker](", "fn caller[U: Worker + Fast](")))

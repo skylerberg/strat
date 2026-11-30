@@ -1,3 +1,13 @@
+val find_static_bound :
+  Env.t ->
+  eval_formula:Validity_theory.formula_evaluator ->
+  Language.Metric.t ->
+  Contracts.clauses ->
+  has_own_generics:bool ->
+  substitution:Types.substitution ->
+  self_type:Types.ty option ->
+  Logic.term option
+
 val make_callback_cost : Language.Metric.t -> Types.ty -> Logic.term -> Logic.term
 
 val make_method_cost :

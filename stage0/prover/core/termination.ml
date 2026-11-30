@@ -8,7 +8,6 @@ type t = {
   lambda_costs : State.lambda_costs;
   source : Env.source;
   substitution : Types.substitution;
-  allows_run_forever : bool;
   entry_measures : (Logic.term list * Catalog.Prover.quoted list) option;
   entry_ranks : ranked_value list;
   verdict : Mir.Size_change.verdict Lazy.t;
@@ -169,7 +168,7 @@ let check_size_change ?fallback_origin termination (state : State.t) location ~o
     unproved_origin = origin
     || match fallback_origin with Some fallback -> unproved_origin = fallback | None -> false
   in
-  if env.terminates && Option.is_none termination.entry_measures then
+  if state.env.terminates && Option.is_none termination.entry_measures then
     let verdict = Lazy.force termination.verdict in
     let reached = !(termination.reached_calls) in
     match
@@ -197,7 +196,7 @@ let check_call termination (state : State.t) ~origin ?fallback_origin (callee : 
   match callee.target with
   | Callee.Definition definition when Env.is_in_recursion_group env definition.path -> (
       let impl_rejection =
-        if not env.terminates then None
+        if not state.env.terminates then None
         else
           match env.lookups.mir.find_form_origin definition.path with
           | Some (Inherited _, _) -> Some Catalog.Prover.Inherits
@@ -237,26 +236,25 @@ let check_call termination (state : State.t) ~origin ?fallback_origin (callee : 
                       { call = { at = location; callee = None }; measures = before_quotes })
                    goal)
           | Some _, None ->
-              if env.terminates || not (Types.may_use (Built_in Run_forever) callee.uses) then
+              if state.env.terminates || not (Types.may_use (Built_in Run_forever) callee.uses) then
                 State.assert_ state
                   (Check.make location
                      (Recursion_may_not_end { call = call_info; is_self_call })
                      (Logic.Boolean false))
           | None, Some _ ->
-              if env.terminates then
+              if state.env.terminates then
                 State.assert_ state
                   (Check.make location
                      (Recursion_may_not_end { call = call_info; is_self_call })
                      (Logic.Boolean false))
           | None, None ->
-              if not termination.allows_run_forever then
+              if state.env.terminates then
                 check_size_change ?fallback_origin termination state location ~origin
                   ~callee:definition.path))
   | _ -> ()
 
 let create (entry_state : State.t) ~parameters ~decreases =
   let env = entry_state.env in
-  let allows_run_forever = not env.terminates in
   let active_decreases =
     List.filter_map
       (fun (formula : Mir.formula) ->
@@ -310,16 +308,13 @@ let create (entry_state : State.t) ~parameters ~decreases =
       lambda_costs = entry_state.lambda_costs;
       source = entry_state.source;
       substitution = entry_state.substitution;
-      allows_run_forever;
       entry_measures;
       entry_ranks;
       verdict;
       reached_calls = ref [];
     }
   in
-  let termination_hooks : State.termination_hooks =
-    { allows_run_forever; check_call = check_call termination }
-  in
+  let termination_hooks : State.termination_hooks = { check_call = check_call termination } in
   let find_induction_premise = find_induction_premise_for termination in
   (termination, termination_hooks, find_induction_premise, emit_entry_checks)
 

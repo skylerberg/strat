@@ -355,10 +355,12 @@ let bind_callback_parameters (entry_state : State.t) ~parameters ~(own : Contrac
     | Some (parameter : Mir.parameter) -> (
         match Locals.find_opt (Locals.Core_local parameter.local) state.State.locals with
         | Some term ->
+            let ty = Encoding.substitute_type env state.substitution parameter.type_ in
             State.record_callable state term
               (Callback_parameter
                  {
                    name = Env.read_parameter_name parameter;
+                   type_ = ty;
                    contract = callback;
                    inherited = inherited_ctx;
                  })
@@ -931,15 +933,14 @@ let run_explicit_law_proofs (root_state : State.t) ~bound_values ~check_law proo
           Obligations.with_cited_key root_state.sink proof_source.key (fun () ->
               State.scoped root_state (fun proof_base ->
                   let proof_state =
-                    State.enter_pure
-                      {
-                        (bind_params proof_base body_parameters bound_values) with
-                        source = proof_source;
-                        substitution = renaming;
-                        is_ghost = true;
-                        lambdas = mir.lambdas;
-                        termination = None;
-                      }
+                    {
+                      (State.enter_ghost_block
+                         (bind_params proof_base body_parameters bound_values)
+                         ~infos:mir.body.locals ~lambdas:mir.lambdas)
+                      with
+                      source = proof_source;
+                      substitution = renaming;
+                    }
                   in
                   let out = Lower.lower_body (State.snapshot_old proof_state) mir.body in
                   List.iter

@@ -53,6 +53,7 @@ type callable_knowledge =
   | Named_function of { path : Path.t; instantiation : Types.instantiation; type_ : Types.ty }
   | Callback_parameter of {
       name : string;
+      type_ : Types.ty;
       contract : Mir.callback;
       inherited : callback_context option;
     }
@@ -115,7 +116,6 @@ and spec_mode = {
 }
 
 and termination_hooks = {
-  allows_run_forever : bool;
   check_call :
     t ->
     origin:Core.origin ->
@@ -157,6 +157,7 @@ and lower_hooks = {
   statements : t -> Mir.statement list -> outcome;
   block : t -> Mir.block -> block_outcome;
   eval_formula : t -> emit_checks:bool -> ?in_axiom:bool -> Mir.formula -> Logic.term;
+  check_escaping_callback : t -> Logic.term -> unit;
 }
 
 and t = {
@@ -185,6 +186,7 @@ and t = {
   active_lends : active_lend list;
   element_accesses : element_access list;
   callables : (Logic.term * callable_knowledge) list;
+  local_callables : callable_knowledge Locals.t;
   costs : cost_state;
   provided_blocks : Mir.provided list list;
 }
@@ -218,6 +220,11 @@ val emit_evaluated : t -> Check.evaluated -> unit
 val scoped : t -> (t -> 'a) -> 'a
 val scoped_under : t -> (t -> 'a) -> 'a
 val collect : t -> ?assume_asserts:bool -> (t -> 'a) -> Logic.term list * Check.t list * 'a
+val evaluate_silently : t -> (t -> 'a) -> 'a
+
+val decide_clause_condition :
+  t -> substitution:Types.substitution -> Types.condition -> Types.condition option
+
 val mark : t -> Obligations.mark
 val facts_since : t -> Obligations.mark -> Logic.term list
 val restrict : t -> Logic.term -> t
@@ -248,6 +255,24 @@ val eval_theory_formula :
   Mir.formula ->
   Logic.term * Logic.term list
 
+val enter_isolated_body :
+  ?env:Env.t ->
+  ?source:Env.source ->
+  ?substitution:Types.substitution ->
+  ?lambdas:Mir.body array ->
+  ?bound_vars:Logic.symbol list ->
+  ?spec:spec_mode ->
+  ?charges:cost_tracker ->
+  ?termination:termination_hooks ->
+  ?callables:(Logic.term * callable_knowledge) list ->
+  infos:Mir.local_info array ->
+  is_ghost:bool ->
+  t ->
+  t
+
+val enter_ghost_block :
+  ?termination:termination_hooks -> infos:Mir.local_info array -> lambdas:Mir.body array -> t -> t
+
 val enter_pure : t -> t
 val enter_capabilities : t -> Types.capability_set -> t
 val with_spec_sort : t -> Logic.sort -> t
@@ -264,6 +289,9 @@ val pop_lends_for_locals : t -> Locals.local list -> active_lend list * t
 val pop_all_lends : t -> active_lend list * t
 val record_callable : t -> Logic.term -> callable_knowledge -> t
 val find_callable : t -> Logic.term -> callable_knowledge option
+val record_local_callable : t -> Locals.local -> callable_knowledge -> t
+val find_local_callable : t -> Locals.local -> callable_knowledge option
+val find_callable_for_place : t -> Mir.place option -> Logic.term -> callable_knowledge option
 val snapshot_old : t -> t
 val mark_changed : t -> Mir.local -> t
 val is_changed : t -> Mir.local -> bool

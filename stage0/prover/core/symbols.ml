@@ -69,18 +69,43 @@ let with_binders arena binders action =
 let mark arena = arena.fresh_counter
 let decl_mark arena = List.length arena.declarations
 
-let is_fresh_between start_mark end_mark = function
-  | Logic.Symbol.Variable { numbers = [ id ]; _ } -> id > start_mark && id <= end_mark
-  | _ -> false
+let rec symbol_mentions_fresh ~except ~start_mark ~end_mark bound symbol =
+  let is_fresh_id id =
+    id > start_mark && match end_mark with Some stop -> id <= stop | None -> true
+  in
+  match symbol with
+  | Logic.Symbol.Variable { numbers = [ id ]; _ } ->
+      is_fresh_id id && (not (List.mem symbol except)) && not (List.mem_assoc symbol bound)
+  | Named_term inner | Lambda { definition = inner; _ } ->
+      term_mentions_fresh ~except ~start_mark ~end_mark bound inner
+  | Lifted inner | Unspecified inner ->
+      symbol_mentions_fresh ~except ~start_mark ~end_mark bound inner
+  | Variable _ | Function _ | Limited _ | Can_call _ | Function_value _ | Constant _ | Evaluated _
+  | Generic_value _ | Literal _ | Constructor _ | Field _ | Unit | Apply _ | Callback_ensures _
+  | Equal _ | Valid _ | Hidden_invariants _ | Rank _ | Capacity _ | Range_of _ | Model _
+  | Sequence_range _ | Slack _ | Potential _ | Potential_measure _ | Block_bytes _ | Callback_cost _
+  | Method_cost _ | Opaque_operation _ | Bit_count _ | System _ | Libc_number _
+  | Compare_bytes_order | Cost_most | Integer_log | Integer_power ->
+      false
 
-let mentions_fresh_since mark term =
-  Logic.exists_subterm
-    (function
-      | Logic.Symbol (Logic.Symbol.Variable { numbers = [ id ]; _ })
-      | Logic.Apply (Logic.Symbol.Variable { numbers = [ id ]; _ }, _) ->
-          id > mark
-      | _ -> false)
-    term
+and term_mentions_fresh ~except ~start_mark ~end_mark outer_bound term =
+  let has_fresh = ref false in
+  Logic.iter_subterms
+    (fun ~bound -> function
+      | Logic.Symbol symbol | Logic.Apply (symbol, _) ->
+          if
+            (not !has_fresh)
+            && symbol_mentions_fresh ~except ~start_mark ~end_mark (bound @ outer_bound) symbol
+          then has_fresh := true
+      | _ -> ())
+    term;
+  !has_fresh
+
+let symbol_mentions_fresh_between start_mark end_mark symbol =
+  symbol_mentions_fresh ~except:[] ~start_mark ~end_mark:(Some end_mark) [] symbol
+
+let mentions_fresh_since ?(except = []) mark term =
+  term_mentions_fresh ~except ~start_mark:mark ~end_mark:None [] term
 
 let find_argument_sorts arena symbol = Tables.Symbol_table.find_opt arena.declared symbol
 let is_defined arena symbol = Tables.Symbol_table.mem arena.definitions symbol

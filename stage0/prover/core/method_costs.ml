@@ -20,7 +20,7 @@ let mentions_specification (formula : Mir.formula) predicate =
   visit_block formula.value;
   !matched
 
-let is_static ~has_own_generics (amount : Mir.formula) =
+let is_static ~has_own_generics ~allows_self (amount : Mir.formula) =
   if has_own_generics then Option.is_some (find_integer_literal amount)
   else
     let reads_a_parameter = ref false in
@@ -28,7 +28,11 @@ let is_static ~has_own_generics (amount : Mir.formula) =
       (fun _ (place : Mir.place) ->
         match place.root with
         | Local local when List.mem local amount.parameters -> reads_a_parameter := true
-        | Local _ | Constant _ | Literal _ -> ())
+        | Local local -> (
+            match amount.locals.(local).kind with
+            | Source { local = Self; _ } when not allows_self -> reads_a_parameter := true
+            | _ -> ())
+        | Constant _ | Literal _ -> ())
       amount;
     (not !reads_a_parameter)
     && not
@@ -40,6 +44,7 @@ let find_static_bound (env : Env.t) ~eval_formula (metric : Language.Metric.t)
     (clauses : Contracts.clauses) ~has_own_generics ~substitution ~self_type =
   let counter = Costs.make_operand_counter metric in
   let substitution = Types.combine_substitutions substitution clauses.bindings in
+  let allows_self = Option.is_some self_type in
   List.find_map
     (fun (cost : Mir.cost) ->
       if
@@ -52,12 +57,16 @@ let find_static_bound (env : Env.t) ~eval_formula (metric : Language.Metric.t)
       else
         match (counter.counting, cost.bound) with
         | (Units, Order_of amount | (At_most | Exactly), (At_most amount | Exactly amount))
-          when is_static ~has_own_generics amount -> (
+          when is_static ~has_own_generics ~allows_self amount -> (
             try
+              let self =
+                Option.map
+                  (fun ty -> (ty, Logic.Symbol (Symbols.make_variable "static.self")))
+                  self_type
+              in
               let bound, _ =
-                eval_formula ~source:clauses.callee ~substitution
-                  ~self:(Some (self_type, Logic.Symbol (Symbols.make_variable "static.self")))
-                  ~locals:[] ~result:None ~binders:[] amount
+                eval_formula ~source:clauses.callee ~substitution ~self ~locals:[] ~result:None
+                  ~binders:[] amount
               in
               Some
                 (match counter.counting with
@@ -133,7 +142,7 @@ let find_method_cost_bound (env : Env.t) (symbols : Symbols.t) ~eval_formula ~ev
                                 (if clauses.inherited then
                                    Contracts.make_trait_substitution env.lookups reference self_type
                                  else substitution)
-                              ~self_type)
+                              ~self_type:(Some self_type))
                           (Contracts.list_clause_sets contract))
                 in
                 match (stated_bound, impl) with

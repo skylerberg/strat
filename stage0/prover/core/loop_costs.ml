@@ -152,7 +152,10 @@ let enter (tracker : State.cost_tracker) (state : State.t) ~(entry : State.t) cl
             (function
               | Mir.Cost cost
                 when Costs.is_same_resource cost ~locals:state.locals counter
-                     && Costs.classify_counting cost = counter.counting ->
+                     && Costs.classify_counting cost = counter.counting
+                     && Option.is_some
+                          (State.decide_clause_condition state ~substitution:state.substitution
+                             cost.holds_when) ->
                   Some cost
               | Mir.Cost _ | Invariant _ | Decreases _ -> None)
             clauses
@@ -178,7 +181,7 @@ let enter (tracker : State.cost_tracker) (state : State.t) ~(entry : State.t) cl
           match written with
           | Some written_cost ->
               Conditions.find_obligation_condition
-                (Conditions.decide env ~substitution:Types.no_substitution written_cost.holds_when)
+                (Conditions.decide env ~substitution:state.substitution written_cost.holds_when)
               <> Some []
           | None -> false
         in

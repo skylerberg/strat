@@ -50,6 +50,7 @@ type callable_knowledge =
   | Named_function of { path : Path.t; instantiation : Types.instantiation; type_ : Types.ty }
   | Callback_parameter of {
       name : string;
+      type_ : Types.ty;
       contract : Mir.callback;
       inherited : callback_context option;
     }
@@ -112,7 +113,6 @@ and spec_mode = {
 }
 
 and termination_hooks = {
-  allows_run_forever : bool;
   check_call :
     t ->
     origin:Core.origin ->
@@ -154,6 +154,7 @@ and lower_hooks = {
   statements : t -> Mir.statement list -> outcome;
   block : t -> Mir.block -> block_outcome;
   eval_formula : t -> emit_checks:bool -> ?in_axiom:bool -> Mir.formula -> Logic.term;
+  check_escaping_callback : t -> Logic.term -> unit;
 }
 
 and t = {
@@ -182,6 +183,7 @@ and t = {
   active_lends : active_lend list;
   element_accesses : element_access list;
   callables : (Logic.term * callable_knowledge) list;
+  local_callables : callable_knowledge Locals.t;
   costs : cost_state;
   provided_blocks : Mir.provided list list;
 }
@@ -214,6 +216,7 @@ let create ~sink ~hooks ~lambda_costs ~source ~substitution ?(infos = [||]) ?(la
     active_lends = [];
     element_accesses = [];
     callables = [];
+    local_callables = Locals.empty;
     costs = { spent = []; conditional_counters = [] };
     provided_blocks = [];
   }
@@ -239,6 +242,18 @@ let scoped_under state fn =
 let collect state ?assume_asserts fn =
   Obligations.collect state.sink ?assume_asserts (fun () ->
       fn { state with condition = Logic.Boolean true })
+
+let evaluate_silently state fn =
+  let _, _, value = collect state ~assume_asserts:false fn in
+  value
+
+let decide_clause_condition state ~substitution holds_when =
+  match Conditions.decide state.env ~substitution holds_when with
+  | Always | In_run _ -> Some (Types.substitute_condition substitution holds_when)
+  | Elsewhere (Some undecided) ->
+      if undecided <> [] then note state (Check.Undecided undecided);
+      None
+  | Elsewhere None -> None
 
 let mark state = Obligations.mark state.sink
 let facts_since state start = Obligations.facts_since state.sink start
@@ -292,6 +307,39 @@ let in_spec ?source ?substitution ?result ?final_result ?holds_when state =
         };
   }
 
+let enter_isolated_body ?env ?source ?substitution ?lambdas ?(bound_vars = []) ?spec ?charges
+    ?termination ?(callables = []) ~infos ~is_ghost state =
+  {
+    sink = state.sink;
+    env = Option.value env ~default:state.env;
+    hooks = state.hooks;
+    lambda_costs = state.lambda_costs;
+    source = Option.value source ~default:state.source;
+    substitution = Option.value substitution ~default:state.substitution;
+    infos;
+    lambdas = Option.value lambdas ~default:state.lambdas;
+    is_ghost;
+    spec;
+    bound_vars;
+    charges;
+    termination;
+    provided_mut = [];
+    condition = Logic.Boolean true;
+    locals = Locals.empty;
+    types = Locals.empty;
+    old_locals = Locals.empty;
+    aliases = Locals.empty;
+    changed_in_place = [];
+    valid_terms = [];
+    visited = None;
+    active_lends = [];
+    element_accesses = [];
+    callables;
+    local_callables = Locals.empty;
+    costs = { spent = []; conditional_counters = [] };
+    provided_blocks = [];
+  }
+
 let eval_theory_formula (state : t) ~source ~substitution ~self ~locals ~result ~binders
     (formula : Mir.formula) =
   let all_locals =
@@ -305,35 +353,24 @@ let eval_theory_formula (state : t) ~source ~substitution ~self ~locals ~result 
   let type_map =
     List.fold_left (fun map (key, ty, _) -> Locals.add key ty map) Locals.empty all_locals
   in
-  let child =
+  let spec =
     {
-      state with
-      source;
-      substitution;
-      infos = formula.locals;
-      lambdas = formula.lambdas;
-      locals = local_map;
-      types = type_map;
-      old_locals = local_map;
-      aliases = Locals.empty;
-      visited = None;
-      termination = None;
-      condition = Logic.Boolean true;
-      spec =
-        Some
-          {
-            in_axiom = false;
-            result;
-            final_result = None;
-            binders;
-            holds_when = formula.holds_when;
-            evaluating_requires = [];
-            limiting = [];
-            expected_sort =
-              Encoding.sort_of (Encoding.substitute_type state.env substitution formula.type_);
-          };
+      in_axiom = false;
+      result;
+      final_result = None;
+      binders;
+      holds_when = formula.holds_when;
+      evaluating_requires = [];
+      limiting = [];
+      expected_sort =
+        Encoding.sort_of (Encoding.substitute_type state.env substitution formula.type_);
     }
   in
+  let base =
+    enter_isolated_body state ~source ~substitution ~infos:formula.locals ~lambdas:formula.lambdas
+      ~is_ghost:true ~spec
+  in
+  let child = { base with locals = local_map; types = type_map; old_locals = local_map } in
   let assumptions, _checks, term =
     collect child ~assume_asserts:false (fun collected ->
         eval_formula collected ~emit_checks:true ~in_axiom:false formula)
@@ -404,7 +441,12 @@ let push_provided state provided =
   { state with provided_blocks = provided :: state.provided_blocks }
 
 let bind state key ty term =
-  { state with locals = Locals.add key term state.locals; types = Locals.add key ty state.types }
+  {
+    state with
+    locals = Locals.add key term state.locals;
+    types = Locals.add key ty state.types;
+    local_callables = Locals.remove key state.local_callables;
+  }
 
 let add_lend state lend = { state with active_lends = lend :: state.active_lends }
 
@@ -421,6 +463,20 @@ let record_callable state term knowledge =
   { state with callables = (term, knowledge) :: List.remove_assoc term state.callables }
 
 let find_callable state term = List.assoc_opt term state.callables
+
+let record_local_callable state key knowledge =
+  { state with local_callables = Locals.add key knowledge state.local_callables }
+
+let find_local_callable state key = Locals.find_opt key state.local_callables
+
+let find_callable_for_place state place term =
+  match place with
+  | Some { Mir.root = Local local; projections = [] } -> (
+      match find_local_callable state (Locals.make_key state.infos local) with
+      | Some _ as hit -> hit
+      | None -> find_callable state term)
+  | _ -> find_callable state term
+
 let snapshot_old state = { state with old_locals = state.locals }
 
 let mark_changed state local =
@@ -439,7 +495,12 @@ let is_known_valid state ty term = List.mem (Types.erase_views ty, term) state.v
 let remove_locals state keys =
   List.fold_left
     (fun acc key ->
-      { acc with locals = Locals.remove key acc.locals; aliases = Locals.remove key acc.aliases })
+      {
+        acc with
+        locals = Locals.remove key acc.locals;
+        aliases = Locals.remove key acc.aliases;
+        local_callables = Locals.remove key acc.local_callables;
+      })
     state keys
 
 let keep_core_locals map =
@@ -454,7 +515,21 @@ let strip_mir_locals state =
     types = keep_core_locals state.types;
     old_locals = keep_core_locals state.old_locals;
     aliases = keep_core_locals state.aliases;
+    local_callables = keep_core_locals state.local_callables;
   }
+
+let enter_ghost_block ?termination ~infos ~lambdas state =
+  enter_pure
+    {
+      (strip_mir_locals state) with
+      is_ghost = true;
+      spec = None;
+      charges = None;
+      termination;
+      provided_mut = [];
+      infos;
+      lambdas;
+    }
 
 let merge ?merged_condition ~condition left right =
   let can_name_here = can_name left in
@@ -526,6 +601,14 @@ let merge ?merged_condition ~condition left right =
         if List.mem_assoc term acc then acc else (term, knowledge) :: acc)
       left.callables right.callables
   in
+  let local_callables =
+    Locals.merge
+      (fun _ left_entry right_entry ->
+        match (left_entry, right_entry) with
+        | Some first, Some second when first = second -> Some first
+        | _ -> None)
+      left.local_callables right.local_callables
+  in
   let list_renamings incoming_locals =
     Locals.fold
       (fun id joined acc ->
@@ -570,6 +653,7 @@ let merge ?merged_condition ~condition left right =
     valid_terms;
     element_accesses;
     callables;
+    local_callables;
     costs = { spent; conditional_counters };
   }
 
@@ -767,20 +851,11 @@ let bind_clauses state (clauses : Contracts.clauses) ~substitution ~entries ~exi
       limiting;
     }
   in
-  {
-    state with
-    source = clauses.callee;
-    substitution;
-    locals;
-    types;
-    old_locals;
-    aliases = Locals.empty;
-    visited = None;
-    lambdas = [||];
-    is_ghost = true;
-    termination = None;
-    spec = Some spec;
-  }
+  let base =
+    enter_isolated_body state ~source:clauses.callee ~substitution ~infos:[||] ~lambdas:[||]
+      ~bound_vars:state.bound_vars ~is_ghost:true ~spec ~callables:state.callables
+  in
+  { base with condition = state.condition; locals; types; old_locals }
 
 let inspect_lend_mentions (formula : Mir.formula) =
   let has_final = ref false in
