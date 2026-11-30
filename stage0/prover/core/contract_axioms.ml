@@ -75,7 +75,7 @@ let declare_function query ~path ~type_arguments ~sorts ~result_type =
 let run_limiting (query : Query.t) symbols run =
   let state = read_state query in
   let axiomatizing = state.axiomatizing in
-  state.axiomatizing <- symbols @ axiomatizing;
+  state.axiomatizing <- symbols;
   Fun.protect ~finally:(fun () -> state.axiomatizing <- axiomatizing) run
 
 let apply_can_call query (application : application) arguments =

@@ -109,31 +109,84 @@ let list_group_functions (environment : State.environment) fact =
        (list_applied_functions fact))
 
 let make_law_facts ?below (frame : State.frame) source ~substitution law =
-  match make_law_fact ?below frame source ~substitution law with
+  match
+    Contract_axioms.run_limiting frame.query [] (fun () ->
+        make_law_fact ?below frame source ~substitution law)
+  with
   | Some fact_ when Option.is_some below -> (
       match list_group_functions frame.environment fact_ with
       | [] -> [ fact_ ]
       | functions ->
-          fact_
-          :: Option.to_list
-               (Contract_axioms.run_limiting frame.query functions (fun () ->
-                    make_law_fact ?below frame source ~substitution law)))
+          Option.to_list
+            (Contract_axioms.run_limiting frame.query functions (fun () ->
+                 make_law_fact ?below frame source ~substitution law)))
   | Some fact_ -> [ fact_ ]
   | None -> []
 
-let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Types.ty) =
+let list_mentioned_trait_methods (trait : Path.t) (law : Mir.law) =
+  let methods = ref [] in
+  let visit (formula : Mir.formula) =
+    Mir.iter_formula
+      (fun statement ->
+        Option.iter
+          (fun (callee : Mir.callee) ->
+            match callee.target with
+            | Trait_method { trait = target_trait; name; _ }
+              when Path.equal target_trait.trait trait ->
+                methods := name :: !methods
+            | Function { path = Path.Method { owner; name }; _ } when Path.equal owner trait ->
+                methods := name :: !methods
+            | _ -> ())
+          (Mir.find_callee statement))
+      formula
+  in
+  List.iter visit law.requires;
+  visit law.states;
+  !methods
+
+let is_relevant_law trait ~method_name (law : Mir.law) =
+  match list_mentioned_trait_methods trait law with
+  | [] -> true
+  | methods -> List.mem method_name methods
+
+type law_assumption = Unbounded | Smaller_values of Logic.term | Unavailable
+
+let classify_law_assumption (frame : State.frame) (required : Types.trait_reference) (ty : Types.ty)
+    =
+  let environment = frame.environment in
+  let impls, assumptions =
+    Call_edges.list_impls_of_bounds environment.lookups.interface [ (ty, required) ]
+  in
+  if
+    not
+      (environment.proven_laws = Some (required, ty)
+      || List.exists (Cycles.is_in_proof_cycle environment) impls)
+  then Unbounded
+  else
+    match Termination.read_induction_bound frame with
+    | Some bound
+      when not
+             (Termination.makes_inductive_values environment ~generics:[]
+                ~substitution:Types.no_substitution assumptions) ->
+        Smaller_values bound
+    | Some _ | None -> Unavailable
+
+let can_assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Types.ty) =
+  list_laws frame.environment trait.trait <> []
+  && classify_law_assumption frame trait ty <> Unavailable
+
+let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Types.ty) ~method_name =
   let environment = frame.environment in
   List.iter
     (fun (required : Types.trait_reference) ->
       let impl = Option.map fst (Encoding.find_impl environment required ty) in
-      let impls, assumptions =
-        Call_edges.list_impls_of_bounds environment.lookups.interface [ (ty, required) ]
-      in
-      let assume key ?below () =
-        Facts.run_once_at_top_level frame key @@ fun top_level ->
-        let substitution = Contracts.make_trait_substitution environment.lookups required ty in
-        List.iter
-          (fun (source, (law : Mir.law)) ->
+      let assumption = classify_law_assumption frame required ty in
+      let is_direct = Path.equal required.trait trait.trait in
+      let assume_law (source, (law : Mir.law)) =
+        if (not is_direct) || is_relevant_law required.trait ~method_name law then
+          let assume key ?below () =
+            Facts.run_once_at_top_level frame key @@ fun top_level ->
+            let substitution = Contracts.make_trait_substitution environment.lookups required ty in
             match make_law_facts ?below top_level source ~substitution law with
             | [] -> ()
             | facts ->
@@ -145,20 +198,13 @@ let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Type
                 List.iter
                   (Query.add_theorem top_level.query
                      ~because:(match impl with Some impl -> Proven_by impl | None -> Hypothesis))
-                  facts)
-          (list_laws environment required.trait)
+                  facts
+          in
+          match assumption with
+          | Unbounded -> assume (Law_of (required, ty, law.name)) ()
+          | Smaller_values bound ->
+              assume (Law_of_smaller_values (required, ty, law.name)) ~below:bound ()
+          | Unavailable -> ()
       in
-      if
-        not
-          (environment.proven_laws = Some (required, ty)
-          || List.exists (Cycles.is_in_proof_cycle environment) impls)
-      then assume (Laws_of (required, ty)) ()
-      else
-        match Termination.read_induction_bound frame with
-        | Some bound
-          when not
-                 (Termination.makes_inductive_values environment ~generics:[]
-                    ~substitution:Types.no_substitution assumptions) ->
-            assume (Laws_of_smaller_values (required, ty)) ~below:bound ()
-        | Some _ | None -> ())
+      List.iter assume_law (list_laws environment required.trait))
     (Interface.Properties.list_bound_closure environment.lookups.interface ~self:ty trait)

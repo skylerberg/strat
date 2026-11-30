@@ -9,8 +9,8 @@ type stated =
   | Ranked_elements of Types.ty
   | Range_elements of Types.ty
   | Method_cost_bound of Logic.symbol
-  | Laws_of of Types.trait_reference * Types.ty
-  | Laws_of_smaller_values of Types.trait_reference * Types.ty
+  | Law_of of Types.trait_reference * Types.ty * string
+  | Law_of_smaller_values of Types.trait_reference * Types.ty * string
   | Potential_of of Logic.term
 
 module Symbol_table : Hashtbl.S with type key = Logic.symbol
