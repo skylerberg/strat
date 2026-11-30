@@ -5130,4 +5130,28 @@ let () =
         \      items[0] = 1\n\
         \    }\n\
         \  }\n\
+         }\n");
+  Harness.test
+    "a match arm block returning an indexed field proves without reading a dead temporary"
+    (fun () ->
+      expect_proven
+        "type Entry(depth: UInt64)\n\
+         type Kind = | First | Second | Third\n\n\
+         fn pick_depth(kind: Kind, entries: List[Entry]) -> UInt64\n\
+        \  requires !entries.is_empty()\n\
+         {\n\
+        \  let from_temporary = match kind {\n\
+        \    First => 0\n\
+        \    Second | Third => {\n\
+        \      if entries.is_empty() {\n\
+        \        return 0\n\
+        \      }\n\
+        \      entries[entries.length() - 1].depth\n\
+        \    }\n\
+        \  }\n\
+        \  let from_binding = {\n\
+        \    let last = entries.length() - 1\n\
+        \    entries[last].depth\n\
+        \  }\n\
+        \  from_temporary.saturating_add(from_binding)\n\
          }\n")

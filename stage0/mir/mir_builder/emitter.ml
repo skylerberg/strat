@@ -334,24 +334,32 @@ let run_in_guarded_block builder scope origin build =
       end_scope builder { scope with bound = [] } origin;
       run_in_block_scope builder { scope with loans = []; temporaries = [] } origin build
 
+let place_mentions_scope_local scope origin place =
+  let has_scope_local = ref false in
+  Mir.visit_place
+    (fun _ (visited : Mir.place) ->
+      match visited.root with
+      | Local local when List.mem local scope.bound || List.mem local scope.temporaries ->
+          has_scope_local := true
+      | Local _ | Constant _ | Literal _ -> ())
+    origin place;
+  !has_scope_local
+
 let run_in_value_scope builder origin (build : unit -> Mir.operand option) =
   run_in_scope builder origin (fun () ->
       let value = build () in
       match (value, builder.scopes) with
-      | Some (Use { place = { root = Local local; _ }; type_; _ } as read), scope :: enclosing :: _
-        ->
-          if List.mem local scope.temporaries then begin
-            scope.temporaries <- List.filter (fun temporary -> temporary <> local) scope.temporaries;
-            enclosing.temporaries <- local :: enclosing.temporaries;
-            value
-          end
-          else if List.mem local scope.bound then begin
-            let held = allocate_local builder Temporary type_ origin in
-            enclosing.temporaries <- held :: enclosing.temporaries;
-            assign builder (make_local_place held) (Operand read) origin;
-            Some (Use { place = make_local_place held; type_; origin })
-          end
-          else value
+      | Some (Use { place = { root = Local local; projections = [] }; _ }), scope :: enclosing :: _
+        when List.mem local scope.temporaries && not (Hashtbl.mem builder.lent_parts local) ->
+          scope.temporaries <- List.filter (fun temporary -> temporary <> local) scope.temporaries;
+          enclosing.temporaries <- local :: enclosing.temporaries;
+          value
+      | Some (Use { place; type_; _ } as read), scope :: enclosing :: _
+        when place_mentions_scope_local scope origin place ->
+          let held = allocate_local builder Temporary type_ origin in
+          enclosing.temporaries <- held :: enclosing.temporaries;
+          assign builder (make_local_place held) (Operand read) origin;
+          Some (Use { place = make_local_place held; type_; origin })
       | _ -> value)
 
 let run_in_loop builder build =

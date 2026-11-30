@@ -1392,6 +1392,28 @@ let () =
            \  let trimmed = make_text(name).trim()\n\
            \  let part = [1, 2, 3].split_at(1).first\n\
            \  xs.length() + ys.length() + m.length() + trimmed.length() + part.length()\n\
+            }\n"));
+  Harness.test "a value block materializes an indexed place whose index dies with the block"
+    (fun () ->
+      ignore
+        (lower_graph
+           "type Entry(depth: UInt64)\n\
+            type Kind = | First | Second | Third\n\n\
+            fn g(kind: Kind, entries: List[Entry]) -> UInt64 {\n\
+           \  let from_temporary = match kind {\n\
+           \    First => 0\n\
+           \    Second | Third => {\n\
+           \      if entries.is_empty() {\n\
+           \        return 0\n\
+           \      }\n\
+           \      entries[entries.length() - 1].depth\n\
+           \    }\n\
+           \  }\n\
+           \  let from_binding = {\n\
+           \    let last = entries.length() - 1\n\
+           \    entries[last].depth\n\
+           \  }\n\
+           \  from_temporary + from_binding\n\
             }\n"))
 
 let () =
