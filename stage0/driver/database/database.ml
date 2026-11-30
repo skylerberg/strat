@@ -852,6 +852,7 @@ let find_lowered_lookups (database : t) packages : (Lowering.lowered_lookups, st
           read_test_key = read_reached database Facts.test_key;
           list_linked = list_linked database;
           read_unit_text = (fun profile -> read_reached database (Facts.unit_text profile));
+          is_worked_on = Lookups.is_worked_on database;
         }
 
 type read = {

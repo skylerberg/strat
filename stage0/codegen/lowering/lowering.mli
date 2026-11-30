@@ -38,6 +38,7 @@ type lowered_lookups = {
   read_test_key : Lowered.Item.t -> (string, unbuildable) result;
   list_linked : Profile.t -> Lowered.Item.t list -> linked list;
   read_unit_text : Profile.t -> Lowered.Item.t -> string;
+  is_worked_on : Path.package -> bool;
 }
 
 exception Infinite_size of Ground.ty
