@@ -1,0 +1,2660 @@
+use codegen.builtin_records
+use codegen.catalog
+use codegen.convention
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use mir.mir
+use mir.moves
+use standard_library.intrinsic
+use standard_library.well_known
+use support.big_int
+use support.language
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type DeferredAction =
+  | DeferredDrop(type_value: ground.Type)
+  | DeferredWriteBack(source: lowered.Place, type_value: ground.Type)
+  | DeferredFree(variant: String)
+
+type DeferredEntry(projections: List[lowered.Projection], action: DeferredAction)
+
+type CapturedPlace(name: String, place: lowered.Place, capture_type: ground.Type)
+
+type AllocatedLambdaParam(
+  allocated: AllocatedParameter,
+  mode: language.Mode,
+  param_type: ground.Type,
+)
+
+fn provide_capabilities(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  provided: List[mir.Provided],
+  can_use_tasks: Bool,
+  site: Option[lowered.Site],
+)
+  uses Panic, RunForever
+{
+  let enclosing = state.evidence.copy()
+  var impl_modes: List[language.Mode] = []
+  var impl_evidences: List[List[EvidenceEntry]] = []
+  for implementation in provided {
+    let place = match implementation.value {
+      Use(place: written, ..) | Borrow(place: written, ..) => lower_mir_place(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        written: written,
+      )
+      other => lower_mir_operand_place(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: other,
+      )
+    }
+    let impl_type = ground_in_state(state, type_value: implementation.provided_type)
+    let pointer = if is_zero_size_in_state(mut layout_env, type_value: impl_type) {
+      lowered.Operand.Constant(constant: lowered.Constant.Null)
+    } else {
+      lowered.Operand.Address(place: own place, is_writable: true)
+    }
+    var entries: List[ProvidedCapabilityEntry] = List.with_capacity(implementation.provides.length())
+    for cap in implementation.provides {
+      mut entries.push(
+        ProvidedCapabilityEntry(
+          capability_path: cap.capability_path.copy(),
+          impl_path: cap.impl_path.copy(),
+          arguments: cap.arguments.copy(),
+        ),
+      )
+    }
+    let evidence = lower_provided_evidence(
+      state,
+      builder: mut builder,
+      implementation: pointer,
+      site: site,
+      provides: entries,
+    )
+    mut impl_modes.push(implementation.mode)
+    mut impl_evidences.push(own evidence)
+  }
+  let tasks_path = well_known.make_path(well_known.Item.Tasks)
+  var tasks_evidence: Option[lowered.Operand] = None
+  if can_use_tasks {
+    for ev_list in impl_evidences {
+      match find_evidence_entry(ev_list, capability_path: tasks_path) {
+        Some(found) => {
+          tasks_evidence = Some(own found)
+          break
+        }
+        None => {}
+      }
+    }
+    if tasks_evidence is None {
+      tasks_evidence = find_evidence_entry(enclosing, capability_path: tasks_path)
+    }
+  }
+  var added: List[EvidenceEntry] = []
+  for index in 0..impl_evidences.length().min(impl_modes.length()) {
+    let mode = impl_modes[index]
+    let ev_list = impl_evidences[index]
+    let has_tasks = find_evidence_entry(ev_list, capability_path: tasks_path) is Some(_)
+    let effective = match tasks_evidence {
+      Some(tasks_op) if mode == language.Mode.Mut && !has_tasks =>
+        lock_evidence(mut builder, tasks: tasks_op, evidence: ev_list)
+      _ => ev_list.copy()
+    }
+    for entry in own effective {
+      mut added.push(own entry)
+    }
+  }
+  let frame_id = require_mir_frame_id(state)
+  mut state.mir_frames[frame_id].provides.push(enclosing.copy())
+  for entry in own enclosing {
+    mut added.push(own entry)
+  }
+  state.evidence = own added
+}
+
+public fn lower_body(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  frame_id: UInt64,
+)
+  uses Panic, RunForever
+{
+  state.frame.mir_frame_id = Some(frame_id)
+  if frame_id >= state.mir_frames.length() {
+    Panic.crash("Lower: MIR frame index out of bounds")
+  }
+  let flags = state.mir_frames[frame_id].flags.copy()
+  for path in moves.list_held_at_entry(move_analysis) {
+    for binding in flags {
+      if binding.path == path {
+        mut builder.emit(
+          lowered.Statement.Assign(
+            place: binding.place.copy(),
+            rvalue: lowered.Rvalue.Use(
+              operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: true)),
+            ),
+          ),
+        )
+        break
+      }
+    }
+  }
+  let region_id = make_region(mut state)
+  run_region(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    move_analysis: move_analysis,
+    region_id: region_id,
+    entry_block: 0,
+    entry_index: 0,
+  )
+}
+
+public fn run_region(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  region_id: UInt64,
+  entry_block: UInt64,
+  entry_index: UInt64,
+)
+  uses Panic, RunForever
+{
+  if region_id >= state.regions.length() {
+    Panic.crash("Lower: region index out of bounds")
+  }
+  if region_id >= state.regions.length() {
+    Panic.crash("Lower: region index out of bounds")
+  }
+  let caller = state.frame.copy()
+  state.frame = state.regions[region_id].region_frame.copy()
+  lower_from(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    move_analysis: move_analysis,
+    region_id: region_id,
+    block: entry_block,
+    start_index: entry_index,
+  )
+  while region_id < state.regions.length() && !state.regions[region_id].pending.is_empty() {
+    let pending = state.regions[region_id].pending.copy()
+    var best_pos: UInt64 = 0
+    for pos in 1..pending.length() {
+      if best_pos < pending.length() && pending[pos].mir_block < pending[best_pos].mir_block {
+        best_pos = pos
+      }
+    }
+    if best_pos >= pending.length() {
+      break
+    }
+    let next_pending = pending[best_pos].copy()
+    var remaining: List[PendingBlock] = []
+    for entry in pending {
+      if entry.mir_block != next_pending.mir_block {
+        mut remaining.push(entry.copy())
+      }
+    }
+    state.regions[region_id].pending = own remaining
+    restore_region_entry(mut state, entry: next_pending.entry)
+    mut builder.start(next_pending.lowered_block)
+    lower_from(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      move_analysis: move_analysis,
+      region_id: region_id,
+      block: next_pending.mir_block,
+      start_index: 0,
+    )
+    mut builder.finish(lowered.Terminator.Unreachable)
+  }
+  state.frame = own caller
+}
+
+fn initialize_entry_flags(
+  builder: mut emit_c.IrBuilder,
+  initialized: List[moves.PlacePath],
+  flags: List[FlagBinding],
+)
+  uses Panic
+{
+  for init_path in initialized {
+    for binding in flags {
+      if binding.path == init_path {
+        mut builder.emit(
+          lowered.Statement.Assign(
+            place: binding.place.copy(),
+            rvalue: lowered.Rvalue.Use(
+              operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: true)),
+            ),
+          ),
+        )
+        break
+      }
+    }
+  }
+}
+
+fn lower_block_statements(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  frame_id: UInt64,
+  statements: List[mir.GraphStatement],
+  start_index: UInt64,
+)
+  uses Panic, RunForever
+{
+  for position in 0..statements.length() {
+    let statement = statements[position]
+    if frame_id >= state.mir_frames.length() {
+      Panic.crash("Lower: MIR frame index out of bounds")
+    }
+    if position >= start_index {
+      let site = locate_site(state, origin: statement.origin)
+      let before = moves.copy_state(state.mir_frames[frame_id].move_state)
+      var ms_after_moves = moves.copy_state(state.mir_frames[frame_id].move_state)
+      moves.apply_moves(move_analysis, state: mut ms_after_moves, statement: statement)
+      state.mir_frames[frame_id].move_state = own ms_after_moves
+      let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
+      lower_statement_at_site(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        move_analysis: move_analysis,
+        site: site,
+        statement: statement,
+      )
+      close_scope(mut state, builder: mut builder, scope_index: stmt_scope)
+      if frame_id >= state.mir_frames.length() {
+        Panic.crash("Lower: MIR frame index out of bounds")
+      }
+      var ms_after = moves.copy_state(state.mir_frames[frame_id].move_state)
+      moves.apply(move_analysis, state: mut ms_after, statement: statement)
+      state.mir_frames[frame_id].move_state = own ms_after
+      update_flags(state, builder: mut builder, move_analysis: move_analysis, before: before)
+    } else {
+      var ms_after = moves.copy_state(state.mir_frames[frame_id].move_state)
+      moves.apply(move_analysis, state: mut ms_after, statement: statement)
+      state.mir_frames[frame_id].move_state = own ms_after
+    }
+  }
+}
+
+fn lower_from(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  region_id: UInt64,
+  block: UInt64,
+  start_index: UInt64,
+)
+  uses Panic, RunForever
+{
+  if region_id >= state.regions.length() {
+    Panic.crash("Lower: region index out of bounds")
+  }
+  state.frame = state.regions[region_id].region_frame.copy()
+  let frame_id = require_mir_frame_id(state)
+  if block >= state.mir_frames[frame_id].body.blocks.length() {
+    Panic.crash("Lower: block index out of bounds")
+  }
+  let basic = state.mir_frames[frame_id].body.blocks[block].copy()
+  state.mir_frames[frame_id].current_block = block
+  if frame_id < state.mir_frames.length() {
+    state.mir_frames[frame_id].move_state = moves.copy_entry_state(move_analysis, block: block)
+  }
+  if start_index == 0 {
+    let initialized = moves.list_initialized_on_entry(move_analysis, block: block)
+    let flags = match state.mir_frames.get(frame_id) {
+      Some(frame) => frame.flags.copy()
+      None => []
+    }
+    initialize_entry_flags(mut builder, initialized: initialized, flags: flags)
+  }
+  lower_block_statements(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    move_analysis: move_analysis,
+    frame_id: frame_id,
+    statements: basic.statements,
+    start_index: start_index,
+  )
+  let before_term = moves.copy_state(state.mir_frames[frame_id].move_state)
+  var ms_term = moves.copy_state(state.mir_frames[frame_id].move_state)
+  moves.apply_terminator_moves(move_analysis, state: mut ms_term, basic: basic)
+  state.mir_frames[frame_id].move_state = own ms_term
+  update_flags(state, builder: mut builder, move_analysis: move_analysis, before: before_term)
+  lower_terminator(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    move_analysis: move_analysis,
+    region_id: region_id,
+    terminator: basic.terminator,
+    origin: basic.terminator_origin,
+  )
+}
+
+fn lower_statement_at_site(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  site: lowered.Site,
+  statement: mir.GraphStatement,
+)
+  uses Panic, RunForever
+{
+  let origin = statement.origin
+  let _ = site
+  match statement.kind {
+    ProvideStart(provided, can_use_tasks) => provide_capabilities(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      provided: provided,
+      can_use_tasks: can_use_tasks,
+      site: Some(locate_site(state, origin: origin)),
+    )
+    ProvideEnd => {
+      let frame_id = require_mir_frame_id(state)
+      match mut state.mir_frames[frame_id].provides.pop() {
+        Some(enclosing) => state.evidence = own enclosing
+        None => Panic.crash("Lower: the end of a provide that did not start")
+      }
+    }
+    Basic(basic) => lower_basic(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      move_analysis: move_analysis,
+      basic: basic,
+      origin: origin,
+    )
+  }
+}
+
+fn lower_concurrent_block(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  region_id: UInt64,
+  fork: UInt64,
+  branches: List[mir.GraphBranch],
+  join: Option[UInt64],
+)
+  uses Panic, RunForever
+{
+  let function_type = compute_task_function_type(mut state)
+  let item = mut builder.allocate_local(
+    lowered.Type.Value(type_value: ground.make_builtin(language.BuiltinType.UInt64)),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: lowered.make_local_place(item),
+      rvalue: lowered.Rvalue.Use(
+        operand: make_int_constant(memory_layout.IntegerType.UInt64, value: big_int.BigInt.zero()),
+      ),
+    ),
+  )
+  let opened = open_task_group(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+  )
+  var branch_rvalues: List[lowered.Rvalue] = List.with_capacity(branches.length())
+  let system = layout_env.system()
+  for index in 0..branches.length() {
+    let branch = branches[index]
+    let capabilities = mut builder.allocate_local(convention.capabilities())
+    let nested_index = state.next_nested
+    state.next_nested += 1024
+    let state_snapshot = state.copy()
+    let cache_snapshot = cache.copy()
+    let group_copy = opened.group.copy()
+    let holder = mut builder.outline(
+      nested_index,
+      parts: [item, capabilities],
+      body: fn(outlined_builder) {
+        var inner_state = state_snapshot.copy()
+        inner_state.lend_record = None
+        inner_state.next_nested = nested_index + 1
+        var inner_cache = cache_snapshot.copy()
+        var inner_layout_env = memory_layout.LayoutEnvironment.create(system, compute_shape: fn(shape_type) { compute_lowering_shape(state_snapshot.context.mir_context.interface_table, names_table: state_snapshot.context.mir_context.names_table, type_value: shape_type) })
+        let end_block = mut outlined_builder.allocate_block()
+        let task_depth = inner_state.scopes.length()
+        mut inner_state.tasks.push(
+          TaskState(
+            id: mir.Task.Branch(fork: fork, index: index),
+            group: group_copy.copy(),
+            end_block: end_block,
+            scope_depth: task_depth,
+          ),
+        )
+        let inner_region = make_region(
+          mut inner_state,
+          ending: Some(RegionEnding(fork_node: fork, end_block: end_block)),
+          enclosing: Some(region_id),
+        )
+        run_region(
+          mut inner_state,
+          cache: mut inner_cache,
+          layout_env: mut inner_layout_env,
+          builder: mut outlined_builder,
+          move_analysis: move_analysis,
+          region_id: inner_region,
+          entry_block: branch.entry,
+          entry_index: 0,
+        )
+        let _ = mut inner_state.tasks.pop()
+        mut outlined_builder.finish(lowered.Terminator.Goto(target: end_block))
+        mut outlined_builder.start(end_block)
+        mut outlined_builder.finish(lowered.Terminator.Return(value: None))
+      },
+    )
+    mut branch_rvalues.push(
+      lowered.Rvalue.FunctionValue(
+        code: lowered.FunctionRef.Nested(nested_index: nested_index),
+        environment: Some(
+          lowered.Operand.Address(place: lowered.make_local_place(holder), is_writable: false),
+        ),
+      ),
+    )
+  }
+  for code in own branch_rvalues {
+    let fn_place = allocate_local_place(mut builder, lowered_type: function_type.copy())
+    mut builder.emit(lowered.Statement.Assign(place: fn_place.copy(), rvalue: own code))
+    let _ = call_tasks_bool(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      method: well_known.Method.TasksSpawn,
+      places: [opened.group.copy(), own fn_place, lowered.make_local_place(item)],
+    )
+  }
+  close_task_group(mut state, builder: mut builder, opened: opened)
+  match join {
+    Some(join_block) => goto_mir_block(
+      mut state,
+      builder: mut builder,
+      region_id: region_id,
+      target: join_block,
+    )
+    None => emit_unreachable_block(mut builder)
+  }
+}
+
+fn lower_basic(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  basic: mir.Basic,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match basic {
+    Assign(target, value) => lower_assign(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      move_analysis: move_analysis,
+      target: target,
+      value: value,
+      origin: origin,
+    )
+    Call(destination, call) => {
+      let dest_place = match destination {
+        Some(written) => {
+          let lowered_dest = lower_mir_place(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            written: written,
+          )
+          match find_place_type(builder, layout_env: mut layout_env, place: lowered_dest) {
+            Some(Value(ty)) => drop_overwritten(
+              mut state,
+              cache: mut cache,
+              layout_env: mut layout_env,
+              builder: mut builder,
+              move_analysis: move_analysis,
+              target: written,
+              destination: lowered_dest,
+              type_value: ty,
+            )
+            _ => {}
+          }
+          lowered_dest
+        }
+        None => make_discard_place(
+          mut state,
+          cache: mut cache,
+          layout_env: layout_env,
+          builder: mut builder,
+        )
+      }
+      lower_call_into(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        call: call,
+        destination: dest_place,
+        origin: origin,
+      )
+    }
+    Lend(part, call) => lower_lend(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      forwards: 0,
+      part: part,
+      call: call,
+      origin: origin,
+    )
+    Live(_) | LoanStart(..) | LoanEnd(_) | GhostAssert(..) | Proof(_) | EvaluatedAssert(_) => {}
+    Dead(locals) => {
+      for local in locals {
+        end_local(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          move_analysis: move_analysis,
+          local: local,
+        )
+      }
+    }
+    Assert(condition) => {
+      let holds = lower_mir_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: condition,
+      )
+      let failed = mut builder.allocate_block()
+      let after = mut builder.allocate_block()
+      mut builder.branch(emit_c.Condition.Holds(operand: own holds), yes: after, no: failed)
+      mut builder.start(failed)
+      let message = "assert ${quote_span(state, span: locate_span(state, origin: origin))}"
+      mut builder.finish(
+        lowered.Terminator.Fail(
+          failure: lowered.Failure.Assertion,
+          message: lowered.Operand.Constant(constant: lowered.Constant.Bytes(bytes: message.copy())),
+          length: lowered.make_uint64_constant(message.length()),
+          site: locate_site(state, origin: origin),
+          reported: None,
+          trace: None,
+        ),
+      )
+      mut builder.start(after)
+    }
+    Echo(echoed) => {
+      let place = lower_mir_operand_place(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: echoed,
+      )
+      let ty = compute_operand_type(state, operand: echoed)
+      emit_echo(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        place: place,
+        type_value: ty,
+        site: locate_site(state, origin: origin),
+      )
+    }
+  }
+}
+
+fn equal_mir_place(left: mir.Place, right: mir.Place) -> Bool {
+  match left.root, right.root {
+    Local(a), Local(b) => a == b && left.projections.length() == right.projections.length()
+    _, _ => false
+  }
+}
+
+fn lower_assign(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  target: mir.Place,
+  value: mir.Rvalue,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match target.root, value {
+    Local(local), Operand(Borrow(place: source, mode, ..)) if target.projections.is_empty() => {
+      let lowered_source = lower_mir_place(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        written: source,
+      )
+      alias_local(
+        mut state,
+        cache: mut cache,
+        layout_env: layout_env,
+        builder: mut builder,
+        local: local,
+        source: lowered_source,
+        is_writable: mode == language.Mode.Mut,
+      )
+      return
+    }
+    _, _ => {}
+  }
+  let target_type = compute_target_type(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    target: target,
+    value: value,
+  )
+  let types_type: Option[types.Type] = match target.root {
+    Local(local) if target.projections.is_empty() =>
+      Some(lookup_local_info(state, local: local).local_type)
+    _ => None
+  }
+  let reads_target = match target.root {
+    Local(local) => rvalue_reads_local(value, local: local)
+    Constant(..) | Literal(..) => false
+  }
+  let evaluated: Option[lowered.Place] = if reads_target {
+    let fresh = allocate_temporary(
+      mut state,
+      cache: mut cache,
+      layout_env: layout_env,
+      builder: mut builder,
+      type_value: target_type,
+    )
+    lower_rvalue_into(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      types_type: types_type,
+      rvalue: value,
+      destination: fresh,
+      target_type: target_type,
+      origin: origin,
+    )
+    Some(own fresh)
+  } else {
+    None
+  }
+  let destination = lower_mir_place(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    written: target,
+  )
+  let frame_id = require_mir_frame_id(state)
+  var was_taken = false
+  var remaining_taken: List[mir.Place] = []
+  for taken_place in state.mir_frames[frame_id].taken {
+    if equal_mir_place(taken_place, right: target) {
+      was_taken = true
+    } else {
+      mut remaining_taken.push(taken_place.copy())
+    }
+  }
+  if was_taken {
+    state.mir_frames[frame_id].taken = own remaining_taken
+  } else {
+    drop_overwritten(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      move_analysis: move_analysis,
+      target: target,
+      destination: destination,
+      type_value: target_type,
+    )
+  }
+  match evaluated {
+    Some(fresh) => {
+      let operand = make_owned_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: layout_env,
+        place: fresh,
+        type_value: target_type,
+      )
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.Use(operand: own operand),
+        ),
+      )
+    }
+    None => lower_rvalue_into(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      types_type: types_type,
+      rvalue: value,
+      destination: destination,
+      target_type: target_type,
+      origin: origin,
+    )
+  }
+}
+
+fn lower_rvalue_into(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  types_type: Option[types.Type],
+  rvalue: mir.Rvalue,
+  destination: lowered.Place,
+  target_type: ground.Type,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match rvalue {
+    Operand(operand) => write_mir_operand(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      operand: operand,
+      destination: destination,
+    )
+    Operation(operation, type_arguments, operands) => {
+      let split = split_type_arguments(state, type_arguments: type_arguments)
+      var lowered_args: List[IntrinsicArgument] = List.with_capacity(operands.length())
+      for operand in operands {
+        let operand_type = compute_operand_type(state, operand: operand)
+        if storage.find_storage_element(operand_type) is Some(_) {
+          mut lowered_args.push(
+            IntrinsicArgument.Place(
+              place: lower_mir_operand_place(
+                mut state,
+                cache: mut cache,
+                layout_env: mut layout_env,
+                builder: mut builder,
+                operand: operand,
+              ),
+            ),
+          )
+        } else {
+          mut lowered_args.push(
+            IntrinsicArgument.Value(
+              operand: lower_mir_operand(
+                mut state,
+                cache: mut cache,
+                layout_env: mut layout_env,
+                builder: mut builder,
+                operand: operand,
+              ),
+            ),
+          )
+        }
+      }
+      let _ = lower_intrinsic(
+        mut layout_env,
+        builder: mut builder,
+        types: state.context.types,
+        operation: intrinsic.Operation.Scalar(scalar: operation),
+        type_arguments: split.type_arguments,
+        value_arguments: split.value_arguments,
+        arguments: lowered_args,
+        destination: Some(destination.copy()),
+        site: locate_site(state, origin: origin),
+        reported: find_reported_site(state),
+        trace: find_panic_trace(state),
+      )
+    }
+    Compare(comparison, left, right) => {
+      let left_op = lower_mir_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: left,
+      )
+      let right_op = lower_mir_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: right,
+      )
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.Compare(
+            condition: lowered.Test(
+              comparison: convert_comparison(comparison),
+              left: own left_op,
+              right: own right_op,
+            ),
+          ),
+        ),
+      )
+    }
+    Not(inner) => {
+      let operand = lower_mir_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: inner,
+      )
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.Unary(operator: lowered.Unary.Not, operand: own operand),
+        ),
+      )
+    }
+    Construct(variant, fields, constructed_type) => {
+      let built = ground_in_state(state, type_value: constructed_type)
+      var lowered_fields: List[lowered.FieldOperand] = List.with_capacity(fields.length())
+      for field in fields {
+        let operand = lower_mir_operand(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          operand: field.value,
+        )
+        mut lowered_fields.push(
+          lowered.FieldOperand(name: field.name.copy(), operand: own operand),
+        )
+      }
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.Build(
+            type_value: own built,
+            variant: variant.copy(),
+            fields: own lowered_fields,
+          ),
+        ),
+      )
+    }
+    Array(elements) => {
+      for index in 0..elements.length() {
+        write_mir_operand(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          operand: elements[index],
+          destination: lowered.project(
+            destination,
+            projection: lowered.Projection.Index(operand: lowered.make_uint64_constant(index)),
+          ),
+        )
+      }
+    }
+    IsVariant(place, variant) => {
+      let lowered_place = lower_mir_place(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        written: place,
+      )
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.IsVariant(place: own lowered_place, variant: variant.copy()),
+        ),
+      )
+    }
+    Convert(conversion: Widen, value: inner, ..) => {
+      let source_type = compute_operand_type(state, operand: inner)
+      match source_type, target_type {
+        Function(source_fn), Function(target_fn) if source_fn != target_fn => {
+          let source_place = lower_mir_operand_place(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            operand: inner,
+          )
+          mut builder.emit(
+            lowered.Statement.Assign(
+              place: builtin_records.project_function_code(destination),
+              rvalue: lowered.Rvalue.Use(
+                operand: lowered.Operand.Copy(
+                  place: builtin_records.project_function_code(source_place),
+                ),
+              ),
+            ),
+          )
+          mut builder.emit(
+            lowered.Statement.Assign(
+              place: builtin_records.project_function_environment(destination),
+              rvalue: lowered.Rvalue.Use(
+                operand: lowered.Operand.Copy(
+                  place: builtin_records.project_function_environment(source_place),
+                ),
+              ),
+            ),
+          )
+        }
+        _, _ => write_mir_operand(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          operand: inner,
+          destination: destination,
+        )
+      }
+    }
+    Convert(conversion: ToInteger | FromInteger, ..) =>
+      Panic.crash("Lower: a conversion that exists only in specifications")
+    Convert(conversion: ToView, value, ..) => {
+      let place = lower_mir_operand_place(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: value,
+      )
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: own place)),
+        ),
+      )
+    }
+    Copy(source) => {
+      let source_place = lower_mir_operand_place(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: source,
+      )
+      copy_into(
+        mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        destination: destination,
+        source: source_place,
+        type_value: target_type,
+      )
+    }
+    FunctionValue(item_path, instantiation, ..) => match target_type {
+      Function(function_type) => {
+        let adapter = lowered.Generated.Adapter(
+          function_path: item_path.copy(),
+          instantiation: ground_mir_instantiation(state, instantiation: instantiation),
+          function_type: function_type.copy(),
+        )
+        mut builder.emit(
+          lowered.Statement.Assign(
+            place: destination.copy(),
+            rvalue: lowered.Rvalue.FunctionValue(
+              code: lowered.FunctionRef.Item(item: lowered.Item.Generated(generated: own adapter)),
+              environment: None,
+            ),
+          ),
+        )
+      }
+      _ => Panic.crash("Lower: a function value of type ${ground.to_string(target_type)}")
+    }
+    ValueParameter(parameter) => match ground_mir_argument(
+      state,
+      argument: types.Argument.Value(value: types.Value.ValueParameter(parameter: parameter.copy())),
+    ) {
+      Value(number) => {
+        let literal = lower_literal(
+          mut layout_env,
+          type_value: target_type,
+          literal: LiteralValue.IntegerValue(value: own number),
+        )
+        mut builder.emit(
+          lowered.Statement.Assign(
+            place: destination.copy(),
+            rvalue: lowered.Rvalue.Use(operand: own literal),
+          ),
+        )
+      }
+      Type(_) => Panic.crash("Lower: the value parameter ${parameter.name} is not a number")
+    }
+    Lambda(body: index, captures, ..) => {
+      let function_type = match target_type {
+        Function(ft) => ft.copy()
+        _ => Panic.crash("Lower: a lambda of ${ground.to_string(target_type)}")
+      }
+      let frame_id = require_mir_frame_id(state)
+      let lambdas = state.mir_frames[frame_id].lambdas.copy()
+      if index >= lambdas.length() {
+        Panic.crash("Lower: lambda index out of bounds")
+      }
+      let lambda = lambdas[index].copy()
+      let nested_index = state.next_nested
+      state.next_nested += 1024
+      var captured: List[CapturedPlace] = List.with_capacity(captures.length())
+      var env_fields: List[lowered.EnvironmentField] = List.with_capacity(captures.length())
+      for position in 0..captures.length() {
+        let capture = captures[position]
+        let place = lower_mir_place(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          written: capture.place,
+        )
+        let capture_type = ground_in_state(state, type_value: capture.capture_type)
+        let field_name = "capture${position}"
+        mut env_fields.push(
+          lowered.EnvironmentField(
+            name: field_name.copy(),
+            field_type: lowered.Type.Pointer(
+              target: lowered.Type.Value(type_value: capture_type.copy()),
+              is_writable: false,
+            ),
+          ),
+        )
+        mut captured.push(
+          CapturedPlace(name: own field_name, place: own place, capture_type: own capture_type),
+        )
+      }
+      let environment_local = allocate_local_place(
+        mut builder,
+        lowered_type: lowered.Type.Environment(nested_index: nested_index),
+      )
+      for entry in captured {
+        mut builder.emit(
+          lowered.Statement.Assign(
+            place: lowered.project(
+              environment_local,
+              projection: lowered.Projection.Field(name: entry.name.copy()),
+            ),
+            rvalue: lowered.Rvalue.Use(
+              operand: lowered.Operand.Address(place: entry.place.copy(), is_writable: false),
+            ),
+          ),
+        )
+      }
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.FunctionValue(
+            code: lowered.FunctionRef.Nested(nested_index: nested_index),
+            environment: Some(
+              lowered.Operand.Address(place: own environment_local, is_writable: false),
+            ),
+          ),
+        ),
+      )
+      let lambda_output: Option[types.Output] = match types_type {
+        Some(Function(ft)) => Some(types.Output.Returns(value: ft.output.copy()))
+        _ => None
+      }
+      let outer_context = state.context.copy()
+      let outer_frame = state.frame.copy()
+      let cache_snapshot = cache.copy()
+      let system = layout_env.system()
+      var nested_layout_env = memory_layout.LayoutEnvironment.create(
+        system,
+        compute_shape: fn(shape_type) {
+          compute_lowering_shape(
+            outer_context.mir_context.interface_table,
+            names_table: outer_context.mir_context.names_table,
+            type_value: shape_type,
+          )
+        },
+      )
+      mut builder.build_nested(
+        mut nested_layout_env,
+        index: nested_index,
+        environment: own env_fields,
+        body: fn(child_builder) {
+          var inner_code = outer_frame.code.copy()
+          match lambda_output {
+            Some(out) => inner_code.result = out.copy()
+            None => {}
+          }
+          var inner_frame = Frame(
+            code: own inner_code,
+            self_place: outer_frame.self_place.copy(),
+            exit: None,
+            mir_frame_id: None,
+          )
+          var inner = enter_state(
+            outer_context,
+            next_nested: nested_index + 1,
+            frame: own inner_frame,
+          )
+          var inner_cache = cache_snapshot.copy()
+          var inner_layout_env = memory_layout.LayoutEnvironment.create(system, compute_shape: fn(shape_type) { compute_lowering_shape(outer_context.mir_context.interface_table, names_table: outer_context.mir_context.names_table, type_value: shape_type) })
+          let environment_parameter = mut child_builder.allocate_local(
+            lowered.Type.Raw(
+              scalar: memory_layout.Scalar.NullablePointer(pointee: memory_layout.Pointee.Opaque),
+            ),
+          )
+          let res_classification = match convention.classify_result(
+            mut inner_layout_env,
+            type_value: function_type.result,
+          ) {
+            Ok(value) => value
+            Err(infinite) => Panic.crash(
+              "Lower: infinite size for ${ground.to_string(infinite.type_value)}",
+            )
+          }
+          set_result_slot(mut inner, builder: mut child_builder, call_result: res_classification)
+          var parameter_places: List[AllocatedLambdaParam] = List.with_capacity(
+            function_type.parameters.length(),
+          )
+          var passed_modes: List[language.Mode] = List.with_capacity(
+            function_type.parameters.length(),
+          )
+          for param in function_type.parameters {
+            let allocated = allocate_parameter(
+              mut inner,
+              cache: mut inner_cache,
+              layout_env: mut inner_layout_env,
+              builder: mut child_builder,
+              in_scope: false,
+              is_owned: param.mode == language.Mode.Own,
+              mode: param.mode,
+              type_value: param.value,
+            )
+            mut passed_modes.push(param.mode)
+            mut parameter_places.push(
+              AllocatedLambdaParam(
+                allocated: own allocated,
+                mode: param.mode,
+                param_type: param.value.copy(),
+              ),
+            )
+          }
+          let capabilities = mut child_builder.allocate_local(convention.capabilities())
+          let environment_pointer = mut child_builder.allocate_local(
+            lowered.Type.Pointer(
+              target: lowered.Type.Environment(nested_index: nested_index),
+              is_writable: false,
+            ),
+          )
+          let entry_block = mut child_builder.allocate_block()
+          mut child_builder.start(entry_block)
+          mut child_builder.emit(
+            lowered.Statement.Assign(
+              place: lowered.make_local_place(environment_pointer),
+              rvalue: lowered.Rvalue.Use(
+                operand: lowered.Operand.Copy(place: lowered.make_local_place(environment_parameter)),
+              ),
+            ),
+          )
+          look_up_capabilities(
+            mut inner,
+            builder: mut child_builder,
+            table: lowered.Operand.Copy(place: lowered.make_local_place(capabilities)),
+            capabilities: function_type.used_capabilities,
+          )
+          let built_frame = make_body_frame(
+            mut inner,
+            cache: mut inner_cache,
+            layout_env: inner_layout_env,
+            builder: mut child_builder,
+            owner_scope: Some(lookup_innermost_scope_index(inner)),
+            passed_modes: Some(own passed_modes),
+            lambdas: lambdas,
+            body: lambda,
+          )
+          inner.frame.mir_frame_id = Some(built_frame.frame_id)
+          for pos in 0..lambda.captures.length().min(captured.length()) {
+            let cap_place = lowered.Place(
+              root: lowered.Root.Local(local: environment_pointer),
+              projections: [
+                lowered.Projection.Deref,
+                lowered.Projection.Field(name: captured[pos].name.copy()),
+                lowered.Projection.Deref,
+              ],
+            )
+            bind_local(mut inner, local: lambda.captures[pos], place: cap_place)
+          }
+          make_owned_locals(
+            mut inner,
+            builder: mut child_builder,
+            move_analysis: built_frame.move_analysis,
+          )
+          for pos in 0..lambda.parameters.length().min(parameter_places.length()) {
+            bind_local(
+              mut inner,
+              local: lambda.parameters[pos],
+              place: parameter_places[pos].allocated.place,
+            )
+          }
+          lower_body(
+            mut inner,
+            cache: mut inner_cache,
+            layout_env: mut inner_layout_env,
+            builder: mut child_builder,
+            move_analysis: built_frame.move_analysis,
+            frame_id: built_frame.frame_id,
+          )
+          var rest: List[UInt64] = []
+          for entry in parameter_places {
+            match entry.allocated.arrives {
+              Some(local) => mut rest.push(local)
+              None => {}
+            }
+          }
+          mut rest.push(capabilities)
+          finish_function(
+            inner,
+            builder: mut child_builder,
+            first: [environment_parameter],
+            rest: own rest,
+          )
+        },
+      )
+    }
+    Specification(_) => Panic.crash("Lower: a specification's expression in code that runs")
+  }
+}
+
+public fn lower_mir_into(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  arguments: List[lowered.Place] = [],
+  expression_mir: mir.Graph,
+  destination: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  let prepared = end_loop_parts(expression_mir)
+  let caller = state.frame.copy()
+  let exit_block = mut builder.allocate_block()
+  let built = make_body_frame(
+    mut state,
+    cache: mut cache,
+    layout_env: layout_env,
+    builder: mut builder,
+    returns_into: Some(destination.copy()),
+    lambdas: prepared.lambdas,
+    body: prepared.body,
+  )
+  state.frame = Frame(
+    code: caller.code.copy(),
+    self_place: caller.self_place.copy(),
+    exit: Some(FrameExit(exit_block: exit_block, depth: state.scopes.length())),
+    mir_frame_id: Some(built.frame_id),
+  )
+  for index in 0..prepared.body.parameters.length().min(arguments.length()) {
+    bind_local(mut state, local: prepared.body.parameters[index], place: arguments[index])
+  }
+  lower_body(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    move_analysis: built.move_analysis,
+    frame_id: built.frame_id,
+  )
+  mut builder.finish(lowered.Terminator.Unreachable)
+  mut builder.start(exit_block)
+  state.frame = own caller
+}
+
+fn lower_call_into(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  call: mir.Call,
+  destination: lowered.Place,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match call.callee.target {
+    Function(..) | TraitMethod(..) => {
+      let resolved = resolve_call_item(state, callee: call.callee)
+      let sig_info = read_callee_signature(
+        state,
+        item_path: resolved.item_path,
+        instantiation: resolved.instantiation,
+      )
+      let arguments = evaluate_call_arguments(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        signature: sig_info.signature,
+        substitution: sig_info.substitution,
+        arguments: call.arguments,
+      )
+      match sig_info.signature.output {
+        Returns(_) => lower_item_call(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          item: lowered.make_code(resolved.item_path, instantiation: resolved.instantiation),
+          signature: sig_info.signature,
+          substitution: sig_info.substitution,
+          arguments: arguments,
+          destination: destination,
+          site: Some(locate_site(state, origin: origin)),
+        )
+        Lends(..) => Panic.crash("Lower: a lending call that lends no part")
+      }
+    }
+    Intrinsic(operation, type_arguments) => {
+      match lower_mir_intrinsic(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operation: operation,
+        type_arguments: type_arguments,
+        arguments: call.arguments,
+        destination: Some(destination.copy()),
+        site: locate_site(state, origin: origin),
+      ) {
+        Some(_) => Panic.crash("Lower: a lending intrinsic that lends no part")
+        None => {}
+      }
+    }
+    CapabilityMethod(capability_path, name) => {
+      let method_slot = match lookup_capability_method(
+        mut state,
+        capability_path: capability_path,
+        name: name,
+      ) {
+        Some(found) => found
+        None => return
+      }
+      let without_receiver = types.Signature(
+        generics: method_slot.signature.generics.copy(),
+        capability_parameters: method_slot.signature.capability_parameters.copy(),
+        capture_free_parameters: method_slot.signature.capture_free_parameters.copy(),
+        receiver: None,
+        parameters: method_slot.signature.parameters.copy(),
+        output: method_slot.signature.output.copy(),
+        used_capabilities: method_slot.signature.used_capabilities.copy(),
+        costs: method_slot.signature.costs.copy(),
+        modified_parts: method_slot.signature.modified_parts.copy(),
+        is_specification_only: method_slot.signature.is_specification_only,
+      )
+      let arguments = evaluate_call_arguments(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        signature: without_receiver,
+        substitution: types.no_substitution(),
+        arguments: call.arguments,
+      )
+      if lacks_assumed_evidence(state, capability_path: capability_path) {
+        emit_unreachable_block(mut builder)
+      } else if capability_path == panic_capability_path() {
+        if arguments.length() != 1 {
+          Panic.crash("Lower: Panic.crash takes one message")
+        }
+        match find_panic_trace(state) {
+          Some(trace) => {
+            let _ = lower_intrinsic(
+              mut layout_env,
+              builder: mut builder,
+              types: state.context.types,
+              operation: intrinsic.Operation.Runtime(runtime: intrinsic.Runtime.Crash),
+              type_arguments: [],
+              arguments: [IntrinsicArgument.Place(place: arguments[0].place.copy())],
+              destination: None,
+              site: locate_site(state, origin: origin),
+              trace: Some(own trace),
+            )
+          }
+          None => Panic.crash("Lower: Panic.crash where Panic has no evidence")
+        }
+      } else {
+        let entry = make_entry_signature(
+          state.context,
+          layout_env: mut layout_env,
+          signature: method_slot.signature,
+        )
+        let evidence = lookup_evidence(
+          state,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          capability_path: capability_path,
+        )
+        var passed: List[lowered.Operand] = []
+        for arg in arguments {
+          match pass_argument(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            mode: arg.mode,
+            type_value: arg.argument_type,
+            place: arg.place,
+          ) {
+            Some(operand) => mut passed.push(own operand)
+            None => {}
+          }
+        }
+        let returns = entry.signature.returns
+        mut builder.emit(
+          lowered.Statement.Call(
+            target: lowered.Target.EvidenceCall(
+              evidence: own evidence,
+              capability_path: capability_path.copy(),
+              slot: method_slot.slot,
+              signature: own entry.signature,
+            ),
+            arguments: own passed,
+            result: convention.make_destination(entry.call_result, place: destination.copy()),
+          ),
+        )
+        if !returns {
+          emit_unreachable_block(mut builder)
+        }
+      }
+    }
+    Indirect(function_value) => {
+      let callee_type = compute_operand_type(state, operand: function_value)
+      let function_type = match callee_type {
+        Function(ft) => ft.copy()
+        other => Panic.crash("Lower: a call of ${ground.to_string(other)}")
+      }
+      let value = lower_mir_operand_place(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: function_value,
+      )
+      var places: List[lowered.Place] = List.with_capacity(call.arguments.length())
+      for argument in call.arguments {
+        let arg = lower_argument_place(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          argument: argument,
+        )
+        mut places.push(own arg.place)
+      }
+      lower_indirect_call(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        function_type: function_type,
+        value: value,
+        site: Some(locate_site(state, origin: origin)),
+        places: places,
+        destination: destination,
+      )
+    }
+  }
+}
+
+fn lower_forwarded_setup_entries(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  frame_id: UInt64,
+  setup_entries: List[ForwardedSetup],
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  for setup_entry in setup_entries {
+    let dest_type = ground_in_state(state, type_value: setup_entry.value_type)
+    let dest = allocate_local_place(
+      mut builder,
+      lowered_type: lowered.Type.Value(type_value: own dest_type),
+    )
+    if frame_id < state.mir_frames.length() {
+      mut state.mir_frames[frame_id].places.insert(setup_entry.local, value: dest.copy())
+    }
+    lower_call_into(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      call: setup_entry.call,
+      destination: dest,
+      origin: origin,
+    )
+  }
+}
+
+fn lower_lend(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  forwards: UInt64,
+  part: UInt64,
+  call: mir.Call,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  let forwarded = if forwards < 8 {
+    find_forwarded_call(mut state, cache: mut cache, layout_env: layout_env, call: call)
+  } else {
+    None
+  }
+  match call.callee.target {
+    Intrinsic(operation, type_arguments) => {
+      let frame_id = require_mir_frame_id(state)
+      mut state.mir_frames[frame_id].placed_parts.insert(part)
+      let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
+      let lent_place = lower_mir_intrinsic(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        reported: find_reported_site(state),
+        operation: operation,
+        type_arguments: type_arguments,
+        arguments: call.arguments,
+        destination: None,
+        site: locate_site(state, origin: origin),
+      )
+      match lent_place {
+        Some(place) => bind_local(mut state, local: part, place: place)
+        None => Panic.crash("Lower: a lent place from an intrinsic that does not lend")
+      }
+      close_scope(mut state, builder: mut builder, scope_index: stmt_scope)
+      return
+    }
+    _ => {}
+  }
+  match forwarded {
+    Some(fwd) => {
+      let frame_id = require_mir_frame_id(state)
+      lower_forwarded_setup_entries(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        frame_id: frame_id,
+        setup_entries: fwd.setup,
+        origin: origin,
+      )
+      match fwd.lent {
+        Call(inner) => lower_lend(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          forwards: forwards + 1,
+          part: part,
+          call: inner,
+          origin: origin,
+        )
+        Place(place) => {
+          mut state.mir_frames[frame_id].placed_parts.insert(part)
+          let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
+          let lowered_place = lower_mir_place(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            written: place,
+          )
+          bind_local(mut state, local: part, place: lowered_place)
+          close_scope(mut state, builder: mut builder, scope_index: stmt_scope)
+        }
+      }
+      return
+    }
+    None => {}
+  }
+  let frame_id = require_mir_frame_id(state)
+  let lent = obtain_lent_call(mut state, builder: mut builder, part: part)
+  match call.callee.target {
+    Function(..) | TraitMethod(..) => {
+      let resolved = resolve_call_item(state, callee: call.callee)
+      let sig_info = read_callee_signature(
+        state,
+        item_path: resolved.item_path,
+        instantiation: resolved.instantiation,
+      )
+      let arguments = evaluate_call_arguments(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        signature: sig_info.signature,
+        substitution: sig_info.substitution,
+        arguments: call.arguments,
+      )
+      let lend_mode = match sig_info.signature.output {
+        Lends(mode, value: _) => mode
+        Returns(_) => Panic.crash("Lower: a lending call of a method that does not lend")
+      }
+      let part_type = match sig_info.signature.output {
+        Lends(mode: _, value: ty) => ground_type_in(state.context,
+          substitution: sig_info.substitution,
+          type_value: ty,
+        )
+        Returns(_) => Panic.crash("Lower: a lending call of a method that does not lend")
+      }
+      emit_lend_mark(mut builder, intrinsic_op: lowered.Intrinsic.LendBegin, call: lent)
+      var lent_operands: List[lowered.Operand] = []
+      let zero_sized = is_zero_size_in_state(mut layout_env, type_value: part_type)
+      if !zero_sized {
+        let slot_op = match state.mir_frames[frame_id].lending {
+          Some(lending_info) => match lending_info.slot {
+            Some(slot_place) if is_forwarded_whole(state, frame_id: frame_id, part: part) && lending_info.part == part_type =>
+              lowered.Operand.Copy(place: slot_place.copy())
+            _ if contains_local(state.mir_frames[frame_id].ended_after_lend, target: part) =>
+              lowered.Operand.Constant(constant: lowered.Constant.Null)
+            _ => lowered.Operand.Address(
+              place: allocate_local_place(
+                mut builder,
+                lowered_type: lowered.Type.Value(type_value: part_type.copy()),
+              ),
+              is_writable: true,
+            )
+          }
+          None => lowered.Operand.Address(
+            place: allocate_local_place(
+              mut builder,
+              lowered_type: lowered.Type.Value(type_value: part_type.copy()),
+            ),
+            is_writable: true,
+          )
+        }
+        mut lent_operands.push(own slot_op)
+      }
+      mut lent_operands.push(lent.record.copy())
+      let site_op = match find_reported_site(state) {
+        Some(reported) => reported
+        None => lowered.Operand.Constant(
+          constant: lowered.Constant.Site(site: locate_site(state, origin: origin)),
+        )
+      }
+      mut lent_operands.push(own site_op)
+      let place = if zero_sized {
+        let discard = make_discard_place(
+          mut state,
+          cache: mut cache,
+          layout_env: layout_env,
+          builder: mut builder,
+        )
+        lower_item_call(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          item: lowered.make_code(resolved.item_path, instantiation: resolved.instantiation),
+          signature: sig_info.signature,
+          substitution: sig_info.substitution,
+          arguments: arguments,
+          lending: lent_operands,
+          destination: discard,
+          site: Some(locate_site(state, origin: origin)),
+        )
+        allocate_local_place(
+          mut builder,
+          lowered_type: lowered.Type.Value(type_value: own part_type),
+        )
+      } else {
+        let pointer = allocate_local_place(
+          mut builder,
+          lowered_type: lowered.Type.Pointer(
+            target: lowered.Type.Value(type_value: own part_type),
+            is_writable: lend_mode == language.Mode.Mut,
+          ),
+        )
+        lower_item_call(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          item: lowered.make_code(resolved.item_path, instantiation: resolved.instantiation),
+          signature: sig_info.signature,
+          substitution: sig_info.substitution,
+          arguments: arguments,
+          lending: lent_operands,
+          destination: pointer,
+          site: Some(locate_site(state, origin: origin)),
+        )
+        lowered.project(pointer, projection: lowered.Projection.Deref)
+      }
+      emit_lend_mark(mut builder, intrinsic_op: lowered.Intrinsic.LendCalled, call: lent)
+      bind_local(mut state, local: part, place: place)
+    }
+    CapabilityMethod(capability_path, name) => record_unsupported(
+      mut state,
+      construct: catalog.Construct.LendingCapabilityMethod(
+        capability_path: capability_path.copy(),
+        method_name: name.copy(),
+      ),
+    )
+    Indirect(_) => Panic.crash("Lower: a lending call of a function value, whose type cannot lend")
+    Intrinsic(..) => Panic.crash("Lower: a lending call of an intrinsic that lends no part")
+  }
+}
+
+fn is_owned_local_place(move_analysis: moves.Analysis, place: mir.Place) -> Bool {
+  match place.root {
+    Local(local) => moves.owns(move_analysis, local: local)
+    _ => false
+  }
+}
+
+fn is_returned_local_place(returned: List[UInt64], place: mir.Place) -> Bool {
+  match place.root {
+    Local(local) => contains_local(returned, target: local)
+    _ => false
+  }
+}
+
+fn check_outlives_in_state(
+  state: LoweringState,
+  move_analysis: moves.Analysis,
+  body: mir.GraphBody,
+  place: mir.Place,
+) -> Bool
+  uses Panic, RunForever
+{
+  let interface_table = state.context.mir_context.interface_table
+  let names_table = state.context.mir_context.names_table
+  let substitution = state.frame.code.substitution
+  outlives_call(
+    move_analysis,
+    body: body,
+    is_view: fn(ty) {
+      match interface.is_view(
+        interface_table,
+        names_table: names_table,
+        bounds: interface.Bounds.none(),
+        type_value: types.substitute(substitution, type_value: ty),
+      ) {
+        Ok(result) => result
+        Err(_) => false
+      }
+    },
+    place: place,
+  )
+}
+
+fn write_yielded_part(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  mode: language.Mode,
+  yielded: mir.Yielded,
+  destination: lowered.Place,
+) -> List[DeferredEntry]
+  uses Panic, RunForever
+{
+  let frame_id = require_mir_frame_id(state)
+  let body = state.mir_frames[frame_id].body.copy()
+  match yielded {
+    Part(operand) => {
+      let ty = compute_operand_type(state, operand: operand)
+      match operand {
+        Borrow(place: written, ..) if written.projections.is_empty() && is_owned_local_place(move_analysis, place: written) =>
+        {
+          let source = lower_mir_place(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            written: written,
+          )
+          take_value(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            place: source,
+            type_value: ty,
+            destination: destination,
+          )
+          if is_trivial_type(mut cache, layout_env: layout_env, type_value: ty) {
+            []
+          } else {
+            [DeferredEntry(projections: [], action: DeferredAction.DeferredDrop(type_value: own ty))]
+          }
+        }
+        Borrow(place: written, ..) => {
+          let lowered_place = lower_mir_place(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            written: written,
+          )
+          mut builder.emit(
+            lowered.Statement.Assign(
+              place: destination.copy(),
+              rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: lowered_place.copy())),
+            ),
+          )
+          let outlives = check_outlives_in_state(
+            state,
+            move_analysis: move_analysis,
+            body: body,
+            place: written,
+          )
+          let through_ptr = is_reached_through_pointer(
+            builder,
+            layout_env: mut layout_env,
+            place: lowered_place,
+          )
+          if outlives && through_ptr {
+            if mode == language.Mode.Mut {
+              [
+                DeferredEntry(
+                  projections: [],
+                  action: DeferredAction.DeferredWriteBack(
+                    source: own lowered_place,
+                    type_value: own ty,
+                  ),
+                ),
+              ]
+            } else {
+              []
+            }
+          } else if mode == language.Mode.Mut && outlives {
+            Panic.crash("Lower: a place lent `mut` that is not reached through a pointer")
+          } else {
+            if !outlives && !is_trivial_type(mut cache, layout_env: layout_env, type_value: ty) {
+              Panic.crash("Lower: a lent part of ${ground.to_string(ty)} that the method owns")
+            }
+            []
+          }
+        }
+        Use(..) | Take(..) | Immediate(..) => {
+          write_mir_operand(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            operand: operand,
+            destination: destination,
+          )
+          if is_trivial_type(mut cache, layout_env: layout_env, type_value: ty) {
+            []
+          } else {
+            [DeferredEntry(projections: [], action: DeferredAction.DeferredDrop(type_value: own ty))]
+          }
+        }
+      }
+    }
+    Built(variant, fields, yielded_type) => {
+      let ty = ground_in_state(state, type_value: yielded_type)
+      let variants = list_type_variants(layout_env, type_value: ty)
+      let field_types = find_variant_fields(variants, variant: variant)
+      var built_fields: List[lowered.FieldOperand] = List.with_capacity(fields.length())
+      var all_deferred: List[DeferredEntry] = []
+      match variant {
+        Some(variant_name) => {
+          let is_indirect_variant = match mut layout_env.is_indirect(ty, variant: variant_name) {
+            Ok(result) => result
+            Err(infinite) => Panic.crash(
+              "Lower: infinite size for ${ground.to_string(infinite.type_value)}",
+            )
+          }
+          if is_indirect_variant {
+            mut all_deferred.push(
+              DeferredEntry(
+                projections: [],
+                action: DeferredAction.DeferredFree(variant: variant_name.copy()),
+              ),
+            )
+          }
+        }
+        None => {}
+      }
+      for field in fields {
+        let field_type = find_named_field_type(field_types, name: field.name)
+        let value = allocate_local_place(
+          mut builder,
+          lowered_type: lowered.Type.Value(type_value: field_type.copy()),
+        )
+        let child_deferred = write_yielded_part(
+          mut state,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          move_analysis: move_analysis,
+          mode: mode,
+          yielded: field.value,
+          destination: value,
+        )
+        let operand = if is_trivial_type(mut cache, layout_env: layout_env, type_value: field_type) {
+          lowered.Operand.Copy(place: own value)
+        } else {
+          lowered.Operand.Move(place: own value)
+        }
+        mut built_fields.push(lowered.FieldOperand(name: field.name.copy(), operand: own operand))
+        let proj = make_field_projection(variant, field: field.name)
+        for entry in own child_deferred {
+          var nested_projs: List[lowered.Projection] = [proj.copy()]
+          for existing in own entry.projections {
+            mut nested_projs.push(own existing)
+          }
+          mut all_deferred.push(
+            DeferredEntry(projections: own nested_projs, action: own entry.action),
+          )
+        }
+      }
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: destination.copy(),
+          rvalue: lowered.Rvalue.Build(
+            type_value: own ty,
+            variant: variant.copy(),
+            fields: own built_fields,
+          ),
+        ),
+      )
+      all_deferred
+    }
+  }
+}
+
+fn lend_part(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  mode: language.Mode,
+  part: mir.Yielded,
+)
+  uses Panic, RunForever
+{
+  let frame_id = require_mir_frame_id(state)
+  let lending = match state.mir_frames[frame_id].lending {
+    Some(info) => info.copy()
+    None => Panic.crash("Lower: a part lent outside a lending method")
+  }
+  let interface_table = state.context.mir_context.interface_table.copy()
+  let names_table = state.context.mir_context.names_table.copy()
+  let substitution = state.frame.code.substitution.copy()
+  let is_view: (fn(types.Type) -> Bool uses Panic, RunForever) = fn(ty) {
+    match interface.is_view(
+      interface_table,
+      names_table: names_table,
+      bounds: interface.Bounds.none(),
+      type_value: types.substitute(substitution, type_value: ty),
+    ) {
+      Ok(result) => result
+      Err(_) => false
+    }
+  }
+  let body = state.mir_frames[frame_id].body.copy()
+  match lending.slot {
+    None => {}
+    Some(slot_pointer) => {
+      var direct_place: Option[lowered.Place] = None
+      match part {
+        Part(Borrow(place: written, ..)) => {
+          let lowered_place = lower_mir_place(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            written: written,
+          )
+          if outlives_call(move_analysis, body: body, is_view: is_view, place: written)
+            && is_reached_through_pointer(builder, layout_env: mut layout_env, place: lowered_place)
+          {
+            direct_place = Some(own lowered_place)
+          }
+        }
+        _ => {}
+      }
+      let pointer = match own direct_place {
+        Some(lent_place) => lowered.Operand.Address(
+          place: own lent_place,
+          is_writable: mode == language.Mode.Mut,
+        )
+        None => {
+          mut builder.emit_when(
+            emit_c.Condition.Test(
+              condition: lowered.Test(
+                comparison: lowered.Comparison.Equal,
+                left: lowered.Operand.Copy(place: slot_pointer.copy()),
+                right: lowered.Operand.Constant(constant: lowered.Constant.Null),
+              ),
+            ),
+            body: fn(alloc_builder) {
+              mut alloc_builder.emit(
+                lowered.Statement.Call(
+                  target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.LendAllocate),
+                  arguments: [
+                    lending.record.copy(),
+                    lowered.Operand.Constant(
+                      constant: lowered.Constant.SizeOf(type_value: lending.part.copy()),
+                    ),
+                    lowered.Operand.Constant(
+                      constant: lowered.Constant.AlignmentOf(type_value: lending.part.copy()),
+                    ),
+                  ],
+                  result: lowered.Destination.Returned(place: slot_pointer.copy()),
+                ),
+              )
+            },
+          )
+          let slot = lowered.project(slot_pointer, projection: lowered.Projection.Deref)
+          let deferred_list = write_yielded_part(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            move_analysis: move_analysis,
+            mode: mode,
+            yielded: part,
+            destination: slot,
+          )
+          for entry in own deferred_list {
+            var target = slot.copy()
+            for proj in own entry.projections {
+              target = lowered.project(target, projection: own proj)
+            }
+            match own entry.action {
+              DeferredDrop(ty) => mut builder.emit(
+                lowered.Statement.Call(
+                  target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.LendDeferDrop),
+                  arguments: [
+                    lending.record.copy(),
+                    lowered.Operand.Constant(
+                      constant: lowered.Constant.SymbolAddress(
+                        item: lowered.Item.UntypedDrop(type_value: own ty),
+                      ),
+                    ),
+                    lowered.Operand.Address(place: own target, is_writable: true),
+                  ],
+                  result: lowered.Destination.Discarded,
+                ),
+              )
+              DeferredWriteBack(source, type_value: ty) => mut builder.emit(
+                lowered.Statement.Call(
+                  target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.LendDeferWriteBack),
+                  arguments: [
+                    lending.record.copy(),
+                    lowered.Operand.Address(place: own source, is_writable: true),
+                    lowered.Operand.Address(place: own target, is_writable: true),
+                    lowered.Operand.Constant(constant: lowered.Constant.SizeOf(type_value: own ty)),
+                  ],
+                  result: lowered.Destination.Discarded,
+                ),
+              )
+              DeferredFree(variant) => mut builder.emit(
+                lowered.Statement.DeferFreeBlock(
+                  lend: lending.record.copy(),
+                  place: own target,
+                  variant: own variant,
+                ),
+              )
+            }
+          }
+          lowered.Operand.Address(place: own slot, is_writable: mode == language.Mode.Mut)
+        }
+      }
+      match find_result_place(state) {
+        Some(result) => mut builder.emit(
+          lowered.Statement.Assign(place: own result, rvalue: lowered.Rvalue.Use(operand: own pointer)),
+        )
+        None => Panic.crash("Lower: a lending method with no result")
+      }
+    }
+  }
+}
+
+fn locate_branch_region(state: LoweringState, region_id: UInt64, task: mir.Task) -> UInt64
+  uses Panic, RunForever
+{
+  if region_id >= state.regions.length() {
+    Panic.crash("Lower: region index out of bounds")
+  }
+  let region = state.regions[region_id]
+  match region.ending, task {
+    Some(ending), Branch(fork, ..) if ending.fork_node == fork => region_id
+    _, _ => match region.enclosing {
+      Some(parent_id) => locate_branch_region(state, region_id: parent_id, task: task)
+      None => Panic.crash("Lower: an early exit from a branch outside its block")
+    }
+  }
+}
+
+fn lower_non_concurrent_fork(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  region_id: UInt64,
+  fork: core.Node,
+  branches: List[mir.ForkBranch],
+  join: Option[UInt64],
+)
+  uses Panic, RunForever
+{
+  match branches.get(0) {
+    None => emit_unreachable_block(mut builder)
+    Some(first_branch) if !may_fork(state) => goto_mir_block(
+      mut state,
+      builder: mut builder,
+      region_id: region_id,
+      target: first_branch.entry,
+    )
+    Some(_) => {
+      var forked: List[lowered.ForkBranch] = List.with_capacity(branches.length())
+      let system = layout_env.system()
+      for branch in branches {
+        let nested_index = state.next_nested
+        state.next_nested += 1024
+        let state_snapshot = state.copy()
+        let cache_snapshot = cache.copy()
+        let holder = mut builder.outline(
+          nested_index,
+          parts: [],
+          body: fn(outlined_builder) {
+            var inner_state = state_snapshot.copy()
+            inner_state.lend_record = None
+            inner_state.next_nested = nested_index + 1
+            var inner_cache = cache_snapshot.copy()
+            var inner_layout_env = memory_layout.LayoutEnvironment.create(system, compute_shape: fn(shape_type) { compute_lowering_shape(state_snapshot.context.mir_context.interface_table, names_table: state_snapshot.context.mir_context.names_table, type_value: shape_type) })
+            let end_block = mut outlined_builder.allocate_block()
+            let inner_region = make_region(
+              mut inner_state,
+              ending: Some(RegionEnding(fork_node: fork, end_block: end_block)),
+              enclosing: Some(region_id),
+            )
+            run_region(
+              mut inner_state,
+              cache: mut inner_cache,
+              layout_env: mut inner_layout_env,
+              builder: mut outlined_builder,
+              move_analysis: move_analysis,
+              region_id: inner_region,
+              entry_block: branch.entry,
+              entry_index: 0,
+            )
+            mut outlined_builder.finish(lowered.Terminator.Goto(target: end_block))
+            mut outlined_builder.start(end_block)
+            mut outlined_builder.finish(lowered.Terminator.Return(value: None))
+          },
+        )
+        mut forked.push(
+          lowered.ForkBranch(
+            nested_index: nested_index,
+            environment: lowered.Operand.Address(
+              place: lowered.make_local_place(holder),
+              is_writable: false,
+            ),
+          ),
+        )
+      }
+      mut builder.emit(lowered.Statement.Fork(branches: own forked))
+      match join {
+        Some(join_block) => goto_mir_block(
+          mut state,
+          builder: mut builder,
+          region_id: region_id,
+          target: join_block,
+        )
+        None => emit_unreachable_block(mut builder)
+      }
+    }
+  }
+}
+
+fn lower_terminator(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  region_id: UInt64,
+  terminator: mir.Terminator,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match terminator {
+    Goto(target) => goto_mir_block(mut state, builder: mut builder, region_id: region_id, target: target)
+    Branch(condition, yes, no) => {
+      let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
+      let cond_operand = lower_mir_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        operand: condition,
+      )
+      close_scope(mut state, builder: mut builder, scope_index: stmt_scope)
+      let yes_block = resolve_jump(mut state, builder: mut builder, region_id: region_id, target: yes)
+      let no_block = resolve_jump(mut state, builder: mut builder, region_id: region_id, target: no)
+      mut builder.branch(
+        emit_c.Condition.Holds(operand: own cond_operand),
+        yes: yes_block,
+        no: no_block,
+      )
+      let next = mut builder.allocate_block()
+      mut builder.start(next)
+    }
+    Unreachable | WrittenUnreachable => emit_unreachable_block(mut builder)
+    Todo => {
+      let message = "todo reached"
+      mut builder.finish(
+        lowered.Terminator.Fail(
+          failure: lowered.Failure.Todo,
+          message: lowered.Operand.Constant(constant: lowered.Constant.Bytes(bytes: message.copy())),
+          length: lowered.make_uint64_constant(message.length()),
+          site: locate_site(state, origin: origin),
+          reported: None,
+          trace: None,
+        ),
+      )
+      let next = mut builder.allocate_block()
+      mut builder.start(next)
+    }
+    Return(returned) => {
+      let frame_id = require_mir_frame_id(state)
+      let returned_locals = state.mir_frames[frame_id].returned.copy()
+      state.mir_frames[frame_id].move_state_at_return = Some(
+        moves.copy_state(state.mir_frames[frame_id].move_state),
+      )
+      match find_mir_result_slot(state), returned {
+        Some(_), Some(Use(place, ..)) if place.projections.is_empty() && is_returned_local_place(returned_locals, place: place) => {}
+        Some(slot), Some(returned_operand) => {
+          let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
+          write_mir_operand(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            operand: returned_operand,
+            destination: slot,
+          )
+          close_scope(mut state, builder: mut builder, scope_index: stmt_scope)
+        }
+        _, _ => {}
+      }
+      return_from_frame(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        move_analysis: move_analysis,
+      )
+    }
+    IterationEnd(_) => continue_loop(state, builder: mut builder)
+    Cancel(task, task_end, winner, number, returned) => {
+      match task_end {
+        Some(target) => {
+          let branch_region = locate_branch_region(state, region_id: region_id, task: task)
+          let branch_start = match state.regions.get(branch_region) {
+            Some(reg) => reg.start.copy()
+            None => Panic.crash("Lower: branch region index out of bounds")
+          }
+          let _ = resolve_jump(
+            mut state,
+            builder: mut builder,
+            region_id: branch_region,
+            target: target,
+            entry: Some(own branch_start),
+          )
+        }
+        None => {}
+      }
+      let cancel_value: Option[CancelValue] = match returned {
+        Some(cancel_ret) => {
+          let ty = ground_in_state(
+            state,
+            type_value: lookup_local_info(state, local: cancel_ret.local).local_type,
+          )
+          let value_place = allocate_local_place(
+            mut builder,
+            lowered_type: lowered.Type.Value(type_value: ty.copy()),
+          )
+          write_mir_operand(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            operand: cancel_ret.value,
+            destination: value_place,
+          )
+          Some(CancelValue(value: own value_place, value_type: own ty, slot: cancel_ret.local))
+        }
+        None => None
+      }
+      cancel_task(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        task: task,
+        winner: winner,
+        number: number,
+        value: cancel_value,
+      )
+    }
+    Resume(winner, exits, next) => {
+      var cases: List[lowered.SwitchCase] = List.with_capacity(exits.length())
+      for index in 0..exits.length() {
+        let exit_target = match exits.get(index) {
+          Some(entry) => entry.resume
+          None => continue
+        }
+        let target_block = resolve_jump(
+          mut state,
+          builder: mut builder,
+          region_id: region_id,
+          target: exit_target,
+        )
+        mut cases.push(
+          lowered.SwitchCase(value: big_int.BigInt.of_uint64(index + 1), target: target_block),
+        )
+      }
+      let default_target = resolve_jump(
+        mut state,
+        builder: mut builder,
+        region_id: region_id,
+        target: next,
+      )
+      let winner_place = lookup_local_place(mut state, builder: mut builder, local: winner)
+      mut builder.finish(
+        lowered.Terminator.Switch(
+          value: lowered.Operand.Copy(place: own winner_place),
+          cases: own cases,
+          default_target: default_target,
+        ),
+      )
+      let next_block = mut builder.allocate_block()
+      mut builder.start(next_block)
+    }
+    Yield(mode, part, resume) => {
+      let stmt_scope = open_scope(mut state, kind: ScopeKind.Statement)
+      lend_part(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        move_analysis: move_analysis,
+        mode: mode,
+        part: part,
+      )
+      close_scope(mut state, builder: mut builder, scope_index: stmt_scope)
+      goto_mir_block(mut state, builder: mut builder, region_id: region_id, target: resume)
+    }
+    For(head) => {
+      claim_block(mut state, builder: mut builder, region_id: region_id, target: head.after)
+      lower_for_loop(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        move_analysis: move_analysis,
+        region_id: region_id,
+        iteration: head.iteration,
+        part: head.part,
+        body: head.body,
+        loop_info: head.loop_info,
+      )
+      goto_mir_block(mut state, builder: mut builder, region_id: region_id, target: head.after)
+    }
+    Fork(fork, is_concurrent: true, branches, join) => lower_concurrent_block(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      move_analysis: move_analysis,
+      region_id: region_id,
+      fork: fork,
+      branches: branches,
+      join: join,
+    )
+    Fork(fork, is_concurrent: false, branches, join) => lower_non_concurrent_fork(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      move_analysis: move_analysis,
+      region_id: region_id,
+      fork: fork,
+      branches: branches,
+      join: join,
+    )
+    Join(fork, next) => {
+      let region_ending: Option[RegionEnding] = match state.regions.get(region_id) {
+        Some(reg) => reg.ending.copy()
+        None => None
+      }
+      match region_ending {
+        Some(ending) if ending.fork_node == fork => {
+          mut builder.finish(lowered.Terminator.Goto(target: ending.end_block))
+          let next_block = mut builder.allocate_block()
+          mut builder.start(next_block)
+        }
+        _ => goto_mir_block(mut state, builder: mut builder, region_id: region_id, target: next)
+      }
+    }
+  }
+}
+
+public fn lower_loop_body(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  region_id: UInt64,
+  part: UInt64,
+  body: UInt64,
+  value: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  if region_id >= state.regions.length() {
+    Panic.crash("Lower: region index out of bounds")
+  }
+  let caller = state.frame.copy()
+  state.frame = state.regions[region_id].region_frame.copy()
+  bind_local(mut state, local: part, place: value)
+  let inner_region = make_region(mut state, enclosing: Some(region_id))
+  state.frame = own caller
+  run_region(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    move_analysis: move_analysis,
+    region_id: inner_region,
+    entry_block: body,
+    entry_index: 0,
+  )
+}
+
+fn lower_for_loop(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  move_analysis: moves.Analysis,
+  region_id: UInt64,
+  iteration: mir.Iteration,
+  part: UInt64,
+  body: UInt64,
+  loop_info: mir.Loop,
+)
+  uses Panic, RunForever
+{
+  let origin = loop_info.origin
+  let task = mir.Task.Iteration(loop_node: loop_info.node)
+  match loop_info.schedule {
+    Concurrent => {
+      let opened = open_task_group(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+      )
+      let item = mut builder.allocate_local(
+        lowered.Type.Value(type_value: ground.make_builtin(language.BuiltinType.UInt64)),
+      )
+      let element = ground_in_state(state, type_value: lookup_local_info(state, local: part).local_type)
+      let spawning = SpawnLoop(
+        task: task,
+        group: opened.group.copy(),
+        item: item,
+        element: own element,
+      )
+      lower_for_each(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        move_analysis: move_analysis,
+        region_id: region_id,
+        part: part,
+        body: body,
+        schedule: Schedule.Spawned(spawn_loop: own spawning),
+        iteration: iteration,
+        origin: origin,
+      )
+      close_task_group(mut state, builder: mut builder, opened: opened)
+    }
+    Parallel => lower_for_each(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      move_analysis: move_analysis,
+      region_id: region_id,
+      part: part,
+      body: body,
+      schedule: Schedule.Chunked,
+      iteration: iteration,
+      origin: origin,
+    )
+    Sequential => lower_for_each(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      move_analysis: move_analysis,
+      region_id: region_id,
+      part: part,
+      body: body,
+      schedule: Schedule.Sequential,
+      iteration: iteration,
+      origin: origin,
+    )
+  }
+}
+
+public fn lower_code(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  item_path: path.ItemPath,
+  parameters: List[lowered.Place],
+  lending: Option[LendingInfo] = None,
+)
+  uses Panic, RunForever
+{
+  let code_mir = end_loop_parts(read_mir_graph(state.context, item_path: item_path))
+  let built = make_body_frame(
+    mut state,
+    cache: mut cache,
+    layout_env: layout_env,
+    builder: mut builder,
+    owner_scope: Some(lookup_innermost_scope_index(state)),
+    lending: lending,
+    lambdas: code_mir.lambdas,
+    body: code_mir.body,
+  )
+  state.frame.mir_frame_id = Some(built.frame_id)
+  match lending {
+    Some(lending_info) => state.lend_record = Some(lending_info.record.copy())
+    None => {}
+  }
+  for index in 0..code_mir.body.parameters.length().min(parameters.length()) {
+    bind_local(mut state, local: code_mir.body.parameters[index], place: parameters[index])
+  }
+  make_owned_locals(mut state, builder: mut builder, move_analysis: built.move_analysis)
+  lower_body(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    move_analysis: built.move_analysis,
+    frame_id: built.frame_id,
+  )
+}

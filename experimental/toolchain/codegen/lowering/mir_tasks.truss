@@ -1,0 +1,525 @@
+use codegen.convention
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use mir.mir
+use standard_library.well_known
+use support.big_int
+use support.language
+use type_checker.types
+
+public type CancelValue(value: lowered.Place, value_type: ground.Type, slot: UInt64)
+
+public fn make_tasks_call(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  method: well_known.Method,
+  output: Option[lowered.Place] = None,
+  places: List[lowered.Place],
+) -> lowered.Statement
+  uses Panic, RunForever
+{
+  let location = well_known.locate_method(method)
+  let capability_path = well_known.make_path(location.owner)
+  let method_slot = match lookup_capability_method(
+    mut state,
+    capability_path: capability_path,
+    name: location.name,
+  ) {
+    Some(found) => found
+    None => Panic.crash("Lower: Tasks.${location.name} cannot lend")
+  }
+  let entry = make_entry_signature(
+    state.context,
+    layout_env: mut layout_env,
+    signature: method_slot.signature,
+  )
+  let evidence = lookup_evidence(
+    state,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    capability_path: capability_path,
+  )
+  let without_receiver = types.Signature(
+    generics: method_slot.signature.generics.copy(),
+    capability_parameters: method_slot.signature.capability_parameters.copy(),
+    capture_free_parameters: method_slot.signature.capture_free_parameters.copy(),
+    receiver: None,
+    parameters: method_slot.signature.parameters.copy(),
+    output: method_slot.signature.output.copy(),
+    used_capabilities: method_slot.signature.used_capabilities.copy(),
+    costs: method_slot.signature.costs.copy(),
+    modified_parts: method_slot.signature.modified_parts.copy(),
+    is_specification_only: method_slot.signature.is_specification_only,
+  )
+  let params = list_interface_parameters(without_receiver)
+  var call_args: List[lowered.Operand] = []
+  let count = params.length().min(places.length())
+  for index in 0..count {
+    let param = params[index]
+    let grounded = ground_type_in(state.context,
+      substitution: types.no_substitution(),
+      type_value: param.parameter_type,
+    )
+    match pass_argument(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      mode: param.mode,
+      type_value: grounded,
+      place: places[index],
+    ) {
+      Some(operand) => mut call_args.push(own operand)
+      None => {}
+    }
+  }
+  let destination = match output {
+    Some(place) => convention.make_destination(entry.call_result, place: place.copy())
+    None => lowered.Destination.Discarded
+  }
+  lowered.Statement.Call(
+    target: lowered.Target.EvidenceCall(
+      evidence: own evidence,
+      capability_path: own capability_path,
+      slot: method_slot.slot,
+      signature: own entry.signature,
+    ),
+    arguments: own call_args,
+    result: own destination,
+  )
+}
+
+public fn call_tasks_bool(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  method: well_known.Method,
+  places: List[lowered.Place],
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let result = allocate_local_place(
+    mut builder,
+    lowered_type: lowered.Type.Value(type_value: state.context.bool_type.copy()),
+  )
+  let statement = make_tasks_call(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    method: method,
+    output: Some(result.copy()),
+    places: places,
+  )
+  mut builder.emit(own statement)
+  lowered.Operand.Copy(place: own result)
+}
+
+public type OpenTaskGroup(
+  scope_index: UInt64,
+  group: lowered.Place,
+  join_statement: lowered.Statement,
+  cleanup_tag: UInt64,
+)
+
+public fn open_task_group(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+) -> OpenTaskGroup
+  uses Panic, RunForever
+{
+  let scope_index = open_scope(mut state, kind: ScopeKind.Statement)
+  let group = allocate_local_place(
+    mut builder,
+    lowered_type: lowered.Type.Value(type_value: ground.make_builtin(language.BuiltinType.UInt64)),
+  )
+  let open_call = make_tasks_call(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    method: well_known.Method.TasksOpen,
+    output: Some(group.copy()),
+    places: [],
+  )
+  mut builder.emit(own open_call)
+  let join_call = make_tasks_call(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    method: well_known.Method.TasksJoin,
+    places: [group.copy()],
+  )
+  let tag = state.next_cleanup_tag
+  state.next_cleanup_tag += 1
+  if scope_index < state.scopes.length() {
+    mut state.scopes[scope_index].owned.push(Cleanup.JoinGroup(statement: join_call.copy(), tag: tag))
+  }
+  OpenTaskGroup(
+    scope_index: scope_index,
+    group: own group,
+    join_statement: own join_call,
+    cleanup_tag: tag,
+  )
+}
+
+public fn close_task_group(
+  state: mut LoweringState,
+  builder: mut emit_c.IrBuilder,
+  opened: OpenTaskGroup,
+)
+  uses Panic
+{
+  mut builder.emit(opened.join_statement.copy())
+  if opened.scope_index >= state.scopes.length() {
+    Panic.crash("Lower: task group scope index out of bounds")
+  }
+  var filtered: List[Cleanup] = []
+  for cleanup in state.scopes[opened.scope_index].owned {
+    match cleanup {
+      JoinGroup(tag, ..) if tag == opened.cleanup_tag => {}
+      _ => mut filtered.push(cleanup.copy())
+    }
+  }
+  state.scopes[opened.scope_index].owned = own filtered
+  close_scope(mut state, builder: mut builder, scope_index: opened.scope_index)
+}
+
+public fn compute_task_function_type(state: mut LoweringState) -> lowered.Type
+  uses Panic, RunForever
+{
+  let location = well_known.locate_method(well_known.Method.TasksSpawn)
+  let method_slot = match lookup_capability_method(
+    mut state,
+    capability_path: well_known.make_path(location.owner),
+    name: location.name,
+  ) {
+    Some(found) => found
+    None => Panic.crash("Lower: Tasks.spawn cannot lend")
+  }
+  if method_slot.signature.parameters.length() != 3 {
+    Panic.crash("Lower: Tasks.spawn does not take a group, a function, and an item")
+  }
+  let work_type = ground_type_in(state.context,
+    substitution: types.no_substitution(),
+    type_value: method_slot.signature.parameters[1].parameter_type,
+  )
+  lowered.Type.Value(type_value: own work_type)
+}
+
+public fn lock_evidence(
+  builder: mut emit_c.IrBuilder,
+  tasks: lowered.Operand,
+  evidence: List[EvidenceEntry],
+) -> List[EvidenceEntry]
+  uses Panic
+{
+  let mutex = allocate_local_place(
+    mut builder,
+    lowered_type: lowered.Type.Value(type_value: ground.make_builtin(language.BuiltinType.UInt64)),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: mutex.copy(),
+      rvalue: lowered.Rvalue.Use(
+        operand: make_int_constant(memory_layout.IntegerType.UInt64, value: big_int.BigInt.zero()),
+      ),
+    ),
+  )
+  var locked: List[EvidenceEntry] = List.with_capacity(evidence.length())
+  for entry in evidence {
+    let slot = mut builder.allocate_local(lowered.Type.Evidence(count: 2))
+    mut builder.emit(
+      lowered.Statement.Call(
+        target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.EvidenceFill),
+        arguments: [
+          lowered.Operand.Address(place: lowered.make_local_place(slot), is_writable: true),
+          lowered.Operand.Address(place: mutex.copy(), is_writable: true),
+          lowered.Operand.Constant(
+            constant: lowered.Constant.SymbolAddress(
+              item: lowered.Item.Table(
+                table: lowered.ItemTable.LockedTable(capability_path: entry.capability_path.copy()),
+              ),
+            ),
+          ),
+          entry.operand.copy(),
+          tasks.copy(),
+        ],
+        result: lowered.Destination.Discarded,
+      ),
+    )
+    mut locked.push(
+      EvidenceEntry(
+        capability_path: entry.capability_path.copy(),
+        operand: lowered.Operand.Address(place: lowered.make_local_place(slot), is_writable: false),
+      ),
+    )
+  }
+  locked
+}
+
+public fn cancel_task(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  task: mir.Task,
+  winner: UInt64,
+  number: UInt64,
+  value: Option[CancelValue],
+)
+  uses Panic, RunForever
+{
+  if state.tasks.is_empty() {
+    Panic.crash("Lower: an early exit leaves a task that is not the innermost enclosing task")
+  }
+  let current = state.tasks[state.tasks.length() - 1].copy()
+  if current.id != task {
+    Panic.crash("Lower: an early exit leaves a task that is not the innermost enclosing task")
+  }
+  let won = mut builder.allocate_block()
+  let lost = mut builder.allocate_block()
+  let after = mut builder.allocate_block()
+  let cancelled = call_tasks_bool(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    method: well_known.Method.TasksCancel,
+    places: [current.group.copy()],
+  )
+  mut builder.branch(emit_c.Condition.Holds(operand: own cancelled), yes: won, no: lost)
+  mut builder.start(won)
+  let winner_place = lookup_local_place(mut state, builder: mut builder, local: winner)
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: own winner_place,
+      rvalue: lowered.Rvalue.Use(
+        operand: make_int_constant(
+          memory_layout.IntegerType.UInt32,
+          value: big_int.BigInt.of_uint64(number),
+        ),
+      ),
+    ),
+  )
+  match value {
+    Some(cancel_val) => {
+      let slot_place = lookup_local_place(mut state, builder: mut builder, local: cancel_val.slot)
+      let owned_op = make_owned_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: layout_env,
+        place: cancel_val.value,
+        type_value: cancel_val.value_type,
+      )
+      mut builder.emit(
+        lowered.Statement.Assign(
+          place: own slot_place,
+          rvalue: lowered.Rvalue.Use(operand: own owned_op),
+        ),
+      )
+    }
+    None => {}
+  }
+  mut builder.finish(lowered.Terminator.Goto(target: after))
+  mut builder.start(lost)
+  match value {
+    Some(cancel_val) => {
+      if !is_trivial_type(mut cache, layout_env: layout_env, type_value: cancel_val.value_type) {
+        mut builder.emit(lowered.Statement.Drop(place: cancel_val.value.copy()))
+      }
+    }
+    None => {}
+  }
+  mut builder.finish(lowered.Terminator.Goto(target: after))
+  mut builder.start(after)
+  leave_to_depth(state, builder: mut builder, depth: current.scope_depth)
+  mut builder.finish(lowered.Terminator.Goto(target: current.end_block))
+  let next = mut builder.allocate_block()
+  mut builder.start(next)
+}
+
+public fn unbox_spawn_item(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  spawn_loop: SpawnLoop,
+  is_owned: Bool,
+  dropped_here: Bool,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let element_type = spawn_loop.element
+  let item = lowered.make_local_place(spawn_loop.item)
+  if !is_zero_size_in_state(mut layout_env, type_value: element_type) {
+    let unboxed = if is_owned && dropped_here {
+      allocate_binding(
+        mut state,
+        cache: mut cache,
+        layout_env: layout_env,
+        builder: mut builder,
+        type_value: element_type,
+      )
+    } else {
+      allocate_local_place(
+        mut builder,
+        lowered_type: lowered.Type.Value(type_value: element_type.copy()),
+      )
+    }
+    let pointer = mut builder.allocate_local(
+      lowered.Type.Raw(scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque)),
+    )
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: lowered.make_local_place(pointer),
+        rvalue: lowered.Rvalue.Convert(
+          operand: lowered.Operand.Copy(place: own item),
+          scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque),
+        ),
+      ),
+    )
+    let typed = mut builder.allocate_local(
+      lowered.Type.Pointer(
+        target: lowered.Type.Value(type_value: element_type.copy()),
+        is_writable: true,
+      ),
+    )
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: lowered.make_local_place(typed),
+        rvalue: lowered.Rvalue.Use(
+          operand: lowered.Operand.Copy(place: lowered.make_local_place(pointer)),
+        ),
+      ),
+    )
+    let inside = lowered.make_deref_place(typed)
+    let operand = if is_owned {
+      make_owned_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: layout_env,
+        place: inside,
+        type_value: element_type,
+      )
+    } else {
+      lowered.Operand.Copy(place: own inside)
+    }
+    mut builder.emit(
+      lowered.Statement.Assign(place: unboxed.copy(), rvalue: lowered.Rvalue.Use(operand: own operand)),
+    )
+    mut builder.emit(
+      lowered.Statement.Call(
+        target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.Free),
+        arguments: [lowered.Operand.Copy(place: lowered.make_local_place(pointer))],
+        result: lowered.Destination.Discarded,
+      ),
+    )
+    unboxed
+  } else {
+    allocate_local_place(
+      mut builder,
+      lowered_type: lowered.Type.Value(type_value: element_type.copy()),
+    )
+  }
+}
+
+public fn box_spawn_item(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  spawn_loop: SpawnLoop,
+  value: lowered.Place,
+  is_owned: Bool,
+)
+  uses Panic, RunForever
+{
+  let element_type = spawn_loop.element
+  let item = lowered.make_local_place(spawn_loop.item)
+  if !is_zero_size_in_state(mut layout_env, type_value: element_type) {
+    let pointer = mut builder.allocate_local(
+      lowered.Type.Raw(scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque)),
+    )
+    mut builder.emit(
+      lowered.Statement.Call(
+        target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.Allocate),
+        arguments: [
+          lowered.Operand.Constant(constant: lowered.Constant.SizeOf(type_value: element_type.copy())),
+          lowered.Operand.Constant(
+            constant: lowered.Constant.AlignmentOf(type_value: element_type.copy()),
+          ),
+        ],
+        result: lowered.Destination.Returned(place: lowered.make_local_place(pointer)),
+      ),
+    )
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: item.copy(),
+        rvalue: lowered.Rvalue.Convert(
+          operand: lowered.Operand.Copy(place: lowered.make_local_place(pointer)),
+          scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.UInt64),
+        ),
+      ),
+    )
+    let pointer2 = mut builder.allocate_local(
+      lowered.Type.Raw(scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque)),
+    )
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: lowered.make_local_place(pointer2),
+        rvalue: lowered.Rvalue.Convert(
+          operand: lowered.Operand.Copy(place: own item),
+          scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque),
+        ),
+      ),
+    )
+    let typed = mut builder.allocate_local(
+      lowered.Type.Pointer(
+        target: lowered.Type.Value(type_value: element_type.copy()),
+        is_writable: true,
+      ),
+    )
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: lowered.make_local_place(typed),
+        rvalue: lowered.Rvalue.Use(
+          operand: lowered.Operand.Copy(place: lowered.make_local_place(pointer2)),
+        ),
+      ),
+    )
+    let operand = if is_owned {
+      make_owned_operand(
+        mut state,
+        cache: mut cache,
+        layout_env: layout_env,
+        place: value,
+        type_value: element_type,
+      )
+    } else {
+      lowered.Operand.Copy(place: value.copy())
+    }
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: lowered.make_deref_place(typed),
+        rvalue: lowered.Rvalue.Use(operand: own operand),
+      ),
+    )
+  } else {
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: own item,
+        rvalue: lowered.Rvalue.Use(
+          operand: make_int_constant(memory_layout.IntegerType.UInt64, value: big_int.BigInt.zero()),
+        ),
+      ),
+    )
+  }
+}

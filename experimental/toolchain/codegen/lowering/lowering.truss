@@ -1,0 +1,359 @@
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.profile
+use mir.call_edges
+use source
+use standard_library.libc
+use standard_library.well_known
+use support.language
+use support.path
+use type_checker.names
+
+public type LoweredItem =
+  | Compiled(fragment: emit_c.Fragment)
+  | Folded(data: lowered.Data, fragment: emit_c.Fragment)
+  | Evaluate(evaluator: lowered.Item, value_type: ground.Type)
+
+public type Unbuildable =
+  | Unsupported(unsupported: Unsupported)
+  | TodoTypes(todo_types: List[path.ItemPath])
+
+fn lower_source_code(
+  context: LoweringContext,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  item_path: path.ItemPath,
+  instantiation: ground.Instantiation,
+  assumed: List[path.ItemPath],
+) -> Result[emit_c.Fragment, Unbuildable]
+  uses Panic, RunForever
+{
+  let item = lowered.Item.Code(
+    item_path: item_path.copy(),
+    instantiation: instantiation.copy(),
+    assumed: assumed.copy(),
+  )
+  var code = make_code(context, item_path: item_path, instantiation: instantiation)
+  code.used_capabilities = remove_assumed(
+    context,
+    substitution: code.substitution,
+    assumed: assumed,
+    capabilities: code.used_capabilities,
+  )
+  code.assumed = assumed.copy()
+  let body = read_mir_graph(context, item_path: item_path).body
+  var state = enter_item_state(context, code: code)
+  var builder = make_item_builder(item, code: code)
+  let classified = classify_output(
+    context,
+    layout_env: mut layout_env,
+    substitution: code.substitution,
+    output: code.result,
+  )
+  set_result_slot(mut state, builder: mut builder, call_result: classified.call_result)
+  var parameter_locals: List[UInt64] = []
+  var parameter_places: List[lowered.Place] = List.with_capacity(body.parameters.length())
+  for local in body.parameters {
+    let extracted = extract_parameter(body, local: local)
+    let param_type = ground_in_state(state, type_value: extracted.parameter_type)
+    let allocated = allocate_parameter(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      in_scope: false,
+      name: extracted.name,
+      is_owned: extracted.mode == language.Mode.Own,
+      mode: extracted.mode,
+      type_value: param_type,
+    )
+    match allocated.arrives {
+      Some(arrives) => mut parameter_locals.push(arrives)
+      None => {}
+    }
+    mut parameter_places.push(own allocated.place)
+  }
+  let evidence_locals = list_evidence_parameters(
+    mut state,
+    builder: mut builder,
+    capabilities: list_evidence(
+      context,
+      substitution: code.substitution,
+      capabilities: code.used_capabilities,
+    ),
+  )
+  for local in own evidence_locals {
+    mut parameter_locals.push(local)
+  }
+  let entry_block = mut builder.allocate_block()
+  mut builder.start(entry_block)
+  let lending_types = list_lending_parameters(
+    context,
+    layout_env: mut layout_env,
+    substitution: code.substitution,
+    output: code.result,
+  )
+  var lending_locals: List[UInt64] = List.with_capacity(lending_types.length())
+  for lending_type in own lending_types {
+    mut lending_locals.push(mut builder.allocate_local(own lending_type))
+  }
+  let lending: Option[LendingInfo] = match code.result {
+    Lends(mode: _, value: ty) if lending_locals.length() >= 2 => {
+      let count = lending_locals.length()
+      let site_local = lending_locals[count - 1]
+      let record_local = lending_locals[count - 2]
+      let slot = if count == 3 {
+        Some(lowered.make_local_place(lending_locals[0]))
+      } else {
+        None
+      }
+      Some(
+        LendingInfo(
+          slot: own slot,
+          part: ground_in_state(state, type_value: ty),
+          record: lowered.Operand.Copy(place: lowered.make_local_place(record_local)),
+          site: lowered.Operand.Copy(place: lowered.make_local_place(site_local)),
+        ),
+      )
+    }
+    _ => None
+  }
+  lower_code(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    item_path: item_path,
+    parameters: parameter_places,
+    lending: lending,
+  )
+  match state.unsupported {
+    Some(unsupported) => Err(Unbuildable.Unsupported(unsupported: unsupported.copy()))
+    None => {
+      for local in own lending_locals {
+        mut parameter_locals.push(local)
+      }
+      Ok(
+        finish_item(
+          state,
+          layout_env: mut layout_env,
+          builder: mut builder,
+          returns: classified.returns,
+          rest: own parameter_locals,
+        ),
+      )
+    }
+  }
+}
+
+public fn lower(
+  mir_context: call_edges.Context,
+  source_table: names.SourceTable,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  item: lowered.Item,
+) -> Result[LoweredItem, Unbuildable]
+  uses Panic, RunForever
+{
+  let context = make_lowering_context(mir_context, source_table: source_table)
+  var cache = DropAndCopyCache.create()
+  lower_with_context(context, cache: mut cache, layout_env: mut layout_env, item: item)
+}
+
+public fn lower_with_context(
+  context: LoweringContext,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  item: lowered.Item,
+) -> Result[LoweredItem, Unbuildable]
+  uses Panic, RunForever
+{
+  match item {
+    Code(item_path, instantiation, assumed) => match lower_source_code(
+      context,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      item_path: item_path,
+      instantiation: instantiation,
+      assumed: assumed,
+    ) {
+      Ok(fragment) => Ok(LoweredItem.Compiled(fragment: own fragment))
+      Err(unbuildable) => Err(own unbuildable)
+    }
+    Generated(generated) => Ok(
+      LoweredItem.Compiled(
+        fragment: lower_generated(
+          context,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          generated: generated,
+        ),
+      ),
+    )
+    Table(table) => {
+      let lowered_table = lower_table(context, layout_env: mut layout_env, table: table)
+      Ok(
+        LoweredItem.Compiled(
+          fragment: emit_c.make_table_fragment(mut layout_env, table: lowered_table),
+        ),
+      )
+    }
+    Constant(..) | Assertion(..) => match compile_evaluated(
+      context,
+      layout_env: mut layout_env,
+      evaluated: item,
+    ) {
+      Folded(data) => {
+        let fragment = emit_c.make_data_fragment(mut layout_env, data: data)
+        Ok(LoweredItem.Folded(data: own data, fragment: own fragment))
+      }
+      Run(value_type) => Ok(
+        LoweredItem.Evaluate(
+          evaluator: lowered.Item.Evaluator(evaluated: item.copy()),
+          value_type: own value_type,
+        ),
+      )
+    }
+    Drop(type_value) => Ok(
+      LoweredItem.Compiled(
+        fragment: build_drop(mut cache, layout_env: mut layout_env, type_value: type_value),
+      ),
+    )
+    Copy(type_value) => Ok(
+      LoweredItem.Compiled(
+        fragment: build_copy(mut cache, layout_env: mut layout_env, type_value: type_value),
+      ),
+    )
+    UntypedDrop(type_value) => Ok(
+      LoweredItem.Compiled(
+        fragment: build_untyped_drop(mut cache, layout_env: mut layout_env, type_value: type_value),
+      ),
+    )
+    Debug(type_value) => Ok(
+      LoweredItem.Compiled(fragment: build_debug(mut layout_env, type_value: type_value)),
+    )
+    Encode(type_value) => Ok(
+      LoweredItem.Compiled(fragment: build_encode(mut layout_env, type_value: type_value)),
+    )
+    Evaluator(evaluated) => Ok(
+      LoweredItem.Compiled(
+        fragment: build_evaluator(
+          context,
+          cache: mut cache,
+          layout_env: mut layout_env,
+          evaluated: evaluated,
+        ),
+      ),
+    )
+  }
+}
+
+public fn test_runner_item() -> lowered.Item {
+  lowered.make_code(
+    well_known.make_path(well_known.Item.RunTests),
+    instantiation: ground.no_instantiation(),
+  )
+}
+
+public fn list_references(lowered_item: LoweredItem) -> List[lowered.Item] {
+  match lowered_item {
+    Compiled(fragment) | Folded(fragment, ..) => fragment.references()
+    Evaluate(evaluator, ..) => [evaluator.copy(), test_runner_item()]
+  }
+}
+
+public fn list_sites(lowered_item: LoweredItem) -> List[lowered.Site] {
+  match lowered_item {
+    Compiled(fragment) | Folded(fragment, ..) => fragment.sites()
+    Evaluate(..) => []
+  }
+}
+
+public fn is_evaluated(lowered_item: LoweredItem) -> Bool {
+  match lowered_item {
+    Evaluate(..) => true
+    Compiled(_) | Folded(..) => false
+  }
+}
+
+public fn make_data_fragment(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  item: lowered.Item,
+  type_value: ground.Type,
+  encoded: String,
+) -> emit_c.Fragment
+  uses Panic, RunForever
+{
+  let value = decode_static_value(mut layout_env, type_value: type_value, encoded: encoded)
+  emit_c.make_data_fragment(
+    mut layout_env,
+    data: lowered.Data(data_item: item.copy(), type_value: type_value.copy(), value: own value),
+  )
+}
+
+public fn render_unit(
+  mir_context: call_edges.Context,
+  system: libc.System,
+  source_table: names.SourceTable,
+  build_profile: profile.Profile,
+  read_source: (fn(path.FilePath) -> source.Source uses Panic),
+  is_worked_on: (fn(path.Package) -> Bool uses generic Granted),
+  find_lowered: (fn(lowered.Item) -> Option[LoweredItem] uses generic Granted),
+  fragment: emit_c.Fragment,
+) -> String
+  uses Panic, RunForever, generic Granted
+{
+  var local_layout_env = memory_layout.LayoutEnvironment.create(
+    system,
+    compute_shape: fn(shape_type) {
+      compute_lowering_shape(
+        mir_context.interface_table,
+        names_table: mir_context.names_table,
+        type_value: shape_type,
+      )
+    },
+  )
+  let resolver = PositionResolver.create(
+    mir_context.names_table,
+    source_table: source_table,
+    read_source: read_source,
+  )
+  emit_c.render_unit(
+    mut local_layout_env,
+    build_profile: build_profile,
+    resolve_position: fn(site) {
+      var local_resolver = resolver.copy()
+      mut local_resolver.resolve_emit_position(site)
+    },
+    is_worked_on: is_worked_on,
+    find_fragment: fn(called) {
+      match find_lowered(called) {
+        Some(Compiled(copy) | Folded(fragment: copy, ..)) => Some(own copy)
+        Some(Evaluate(..)) | None => None
+      }
+    },
+    fragment: fragment,
+  )
+}
+
+public fn make_root(item_path: path.ItemPath) -> lowered.Item {
+  match item_path {
+    Test(..) => lowered.Item.Generated(generated: lowered.Generated.TestMain(test_path: item_path.copy()))
+    _ => lowered.Item.Generated(generated: lowered.Generated.ProgramMain(entry_path: item_path.copy()))
+  }
+}
+
+public fn list_roots(tests: List[path.ItemPath], mains: List[path.ItemPath]) -> List[lowered.Item] {
+  var roots: List[lowered.Item] = []
+  if !tests.is_empty() {
+    mut roots.push(test_runner_item())
+    for test_path in tests {
+      mut roots.push(make_root(test_path))
+    }
+  }
+  for main_path in mains {
+    mut roots.push(make_root(main_path))
+  }
+  roots
+}

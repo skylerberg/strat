@@ -1,0 +1,521 @@
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use standard_library.intrinsic
+use standard_library.libc
+use support.big_int
+use support.language
+
+type WrittenBack(destination: lowered.Place, structure: UInt64, index: UInt64)
+
+type PassedLibcParameter(name: String, passes: Option[libc.Passes], index: UInt64)
+
+public fn make_libc_number_constant(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  number: libc.Number,
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let scalar = classify_intrinsic_scalar(
+    mut layout_env,
+    type_value: ground.make_builtin(intrinsic.convert_libc_scalar(libc.classify_number(number))),
+  )
+  let integer = match scalar {
+    Integer(found) => found
+    _ => Panic.crash("Intrinsics: a number of the C library that is not an integer")
+  }
+  let evaluated = libc.evaluate_number(layout_env.system(), number: number)
+  lowered.Operand.Constant(
+    constant: lowered.Constant.Integer(integer: integer, value: big_int.BigInt.of_int64(evaluated)),
+  )
+}
+
+public fn load_text_at(
+  builder: mut emit_c.IrBuilder,
+  context: IntrinsicContext,
+  address: UInt64,
+  is_present: lowered.Place,
+)
+  uses Panic
+{
+  let byte_type = ground.make_builtin(language.BuiltinType.UInt8)
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: is_present.copy(),
+      rvalue: lowered.Rvalue.Compare(
+        condition: lowered.Test(
+          comparison: lowered.Comparison.NotEqual,
+          left: lowered.Operand.Copy(place: lowered.make_local_place(address)),
+          right: lowered.Operand.Constant(constant: lowered.Constant.Null),
+        ),
+      ),
+    ),
+  )
+  let elements = mut builder.allocate_local(
+    lowered.Type.Raw(
+      scalar: memory_layout.Scalar.Pointer(
+        pointee: memory_layout.Pointee.Data(target: byte_type.copy()),
+      ),
+    ),
+  )
+  let count = allocate_uint64_local(context, builder: mut builder)
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: lowered.make_local_place(elements),
+      rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Constant(constant: storage.empty_buffer())),
+    ),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: lowered.make_local_place(count),
+      rvalue: lowered.Rvalue.Use(operand: lowered.make_uint64_constant(0)),
+    ),
+  )
+  mut builder.emit_when(
+    emit_c.Condition.Holds(operand: lowered.Operand.Copy(place: is_present.copy())),
+    body: fn(inner_builder) {
+      mut inner_builder.emit(
+        lowered.Statement.Assign(
+          place: lowered.make_local_place(elements),
+          rvalue: lowered.Rvalue.Use(
+            operand: lowered.Operand.Copy(place: lowered.make_local_place(address)),
+          ),
+        ),
+      )
+      call_lowered_intrinsic(
+        mut inner_builder,
+        output: Some(lowered.make_local_place(count)),
+        intrinsic_op: lowered.Intrinsic.TerminatedLength,
+        arguments: [lowered.Operand.Copy(place: lowered.make_local_place(address))],
+      )
+    },
+  )
+  set_intrinsic_result(
+    context,
+    builder: mut builder,
+    rvalue: storage.build_borrowed(
+      storage.make_storage_type(byte_type),
+      buffer: lowered.Operand.Copy(place: lowered.make_local_place(elements)),
+      length: lowered.Operand.Copy(place: lowered.make_local_place(count)),
+    ),
+  )
+}
+
+fn find_passed_index(passed: List[PassedLibcParameter], name: String) -> Option[UInt64] {
+  for entry in passed {
+    if entry.name == name {
+      return Some(entry.index)
+    }
+  }
+  None
+}
+
+fn find_extent_count(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  context: IntrinsicContext,
+  passed: List[PassedLibcParameter],
+  extent: libc.Extent,
+) -> Option[lowered.Operand]
+  uses Panic, RunForever
+{
+  match extent {
+    Counted(by, each) => match find_passed_index(passed, name: by) {
+      Some(index) => {
+        let count = emit_uint64_value(
+          context,
+          builder: mut builder,
+          rvalue: lowered.Rvalue.Convert(
+            operand: read_intrinsic_operand(context, position: index),
+            scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.UInt64),
+          ),
+        )
+        if each == 1 {
+          Some(own count)
+        } else {
+          Some(
+            emit_uint64_value(
+              context,
+              builder: mut builder,
+              rvalue: lowered.Rvalue.Binary(
+                operator: lowered.Binary.Multiply,
+                left: own count,
+                right: lowered.make_uint64_constant(each),
+              ),
+            ),
+          )
+        }
+      }
+      None => Panic.crash("Intrinsics: a C library row counts by ${by}, which it does not take")
+    }
+    Exactly(elements) => Some(lowered.make_uint64_constant(elements))
+    Number(number) => Some(
+      emit_uint64_value(
+        context,
+        builder: mut builder,
+        rvalue: lowered.Rvalue.Convert(
+          operand: make_libc_number_constant(mut layout_env, number: number),
+          scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.UInt64),
+        ),
+      ),
+    )
+    ThroughZero => None
+  }
+}
+
+public fn lower_libc_call(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  context: IntrinsicContext,
+  function: libc.Function,
+)
+  uses Panic, RunForever
+{
+  let byte_type = ground.make_builtin(language.BuiltinType.UInt8)
+  if !libc.is_available(layout_env.system(), function: function) {
+    emit_panic(
+      context,
+      builder: mut builder,
+      message: "this system's C library has no ${libc.show_function(function)}",
+    )
+    let next_block = mut builder.allocate_block()
+    mut builder.start(next_block)
+    return
+  }
+  let signature = libc.make_signature(function)
+  var write_backs: List[WrittenBack] = []
+  var next_index: UInt64 = 0
+  var call_arguments: List[lowered.Operand] = List.with_capacity(signature.parameters.length())
+  for param in signature.parameters {
+    match param.passes {
+      Value(_) => {
+        let index = next_index
+        next_index += 1
+        mut call_arguments.push(read_intrinsic_operand(context, position: index))
+      }
+      Elements(..) | ElementsToChange(..) => {
+        let index = next_index
+        next_index += 1
+        mut call_arguments.push(
+          lowered.Operand.Copy(
+            place: storage.project_buffer(read_intrinsic_storage_place(context, position: index)),
+          ),
+        )
+      }
+      Room(..) => {
+        let index = next_index
+        next_index += 1
+        let storage_place = read_intrinsic_storage_place(context, position: index)
+        mut call_arguments.push(
+          lowered.Operand.Address(
+            place: storage.index_element(storage_place, index: copy_storage_length(storage_place)),
+            is_writable: true,
+          ),
+        )
+      }
+      Written(scalar, names) => {
+        let scalar_type = ground.make_builtin(intrinsic.convert_libc_scalar(scalar))
+        let structure = mut builder.allocate_local(
+          lowered.Type.Value(
+            type_value: ground.make_builtin(
+              language.BuiltinType.Array,
+              arguments: [
+                ground.Argument.Type(value: own scalar_type),
+                ground.Argument.Value(value: big_int.BigInt.of_uint64(names.length())),
+              ],
+            ),
+          ),
+        )
+        for slot_index in 0..names.length() {
+          let arg_index = next_index
+          next_index += 1
+          let written = read_intrinsic_storage_place(context, position: arg_index)
+          mut builder.emit(
+            lowered.Statement.Assign(
+              place: lowered.project(
+                lowered.make_local_place(structure),
+                projection: lowered.Projection.Index(
+                  operand: lowered.make_uint64_constant(slot_index),
+                ),
+              ),
+              rvalue: lowered.Rvalue.Use(operand: lowered.Operand.Copy(place: written.copy())),
+            ),
+          )
+          mut write_backs.push(
+            WrittenBack(destination: own written, structure: structure, index: slot_index),
+          )
+        }
+        mut call_arguments.push(
+          lowered.Operand.Address(place: lowered.make_local_place(structure), is_writable: true),
+        )
+      }
+      Always(number) => {
+        let uint_value = UInt64.from_integer(number)
+        mut call_arguments.push(lowered.make_uint64_constant(uint_value))
+      }
+      Fixed(number) => mut call_arguments.push(
+        make_libc_number_constant(mut layout_env, number: number),
+      )
+    }
+  }
+  var passed: List[PassedLibcParameter] = []
+  var position: UInt64 = 0
+  for param in signature.parameters {
+    match param.passes {
+      Value(_) | Elements(..) | Room(..) | ElementsToChange(..) => {
+        let index = position
+        position += 1
+        mut passed.push(
+          PassedLibcParameter(
+            name: param.name.copy(),
+            passes: Some(param.passes.copy()),
+            index: index,
+          ),
+        )
+      }
+      Written(scalar: _, names) => {
+        for name in names {
+          let index = position
+          position += 1
+          mut passed.push(PassedLibcParameter(name: name.copy(), passes: None, index: index))
+        }
+      }
+      Always(_) | Fixed(_) => {}
+    }
+  }
+  for entry in passed {
+    match entry.passes {
+      Some(Room(scalar: _, extent)) => {
+        match find_extent_count(
+          mut layout_env,
+          builder: mut builder,
+          context: context,
+          passed: passed,
+          extent: extent,
+        ) {
+          Some(count) => {
+            let room = emit_compute_room(
+              context,
+              builder: mut builder,
+              storage_place: read_intrinsic_storage_place(context, position: entry.index),
+            )
+            emit_fail_obligation_when(
+              context,
+              builder: mut builder,
+              condition: emit_c.Condition.Test(
+                condition: lowered.Test(
+                  comparison: lowered.Comparison.Greater,
+                  left: own count,
+                  right: own room,
+                ),
+              ),
+              message: "a call of the C library with less room than it writes",
+            )
+          }
+          None => {}
+        }
+      }
+      Some(ElementsToChange(scalar: _, extent)) => {
+        match find_extent_count(
+          mut layout_env,
+          builder: mut builder,
+          context: context,
+          passed: passed,
+          extent: extent,
+        ) {
+          Some(count) => emit_fail_obligation_when(
+            context,
+            builder: mut builder,
+            condition: emit_c.Condition.Test(
+              condition: lowered.Test(
+                comparison: lowered.Comparison.Greater,
+                left: own count,
+                right: copy_storage_length(read_intrinsic_storage_place(context, position: entry.index)),
+              ),
+            ),
+            message: "a call of the C library with fewer elements than it mutates",
+          )
+          None => {}
+        }
+      }
+      Some(Elements(scalar: element, extent)) => {
+        let storage_view = read_intrinsic_storage_place(context, position: entry.index)
+        match find_extent_count(
+          mut layout_env,
+          builder: mut builder,
+          context: context,
+          passed: passed,
+          extent: extent,
+        ) {
+          Some(count) => emit_fail_obligation_when(
+            context,
+            builder: mut builder,
+            condition: emit_c.Condition.Test(
+              condition: lowered.Test(
+                comparison: lowered.Comparison.Greater,
+                left: own count,
+                right: copy_storage_length(storage_view),
+              ),
+            ),
+            message: "a call of the C library with fewer elements than it reads",
+          )
+          None => {
+            let message = "a call of the C library with text that does not end with a zero"
+            let element_scalar = classify_intrinsic_scalar(
+              mut layout_env,
+              type_value: ground.make_builtin(intrinsic.convert_libc_scalar(element)),
+            )
+            let zero = match element_scalar {
+              Integer(integer) => lowered.Operand.Constant(
+                constant: lowered.Constant.Integer(integer: integer, value: big_int.BigInt.zero()),
+              )
+              _ => Panic.crash(
+                "Intrinsics: a C library row reads up to a zero that is not an integer",
+              )
+            }
+            emit_fail_obligation_when(
+              context,
+              builder: mut builder,
+              condition: emit_c.Condition.Test(
+                condition: lowered.Test(
+                  comparison: lowered.Comparison.Equal,
+                  left: copy_storage_length(storage_view),
+                  right: lowered.make_uint64_constant(0),
+                ),
+              ),
+              message: message,
+            )
+            let last = emit_uint64_value(
+              context,
+              builder: mut builder,
+              rvalue: lowered.Rvalue.Binary(
+                operator: lowered.Binary.Subtract,
+                left: copy_storage_length(storage_view),
+                right: lowered.make_uint64_constant(1),
+              ),
+            )
+            emit_fail_obligation_when(
+              context,
+              builder: mut builder,
+              condition: emit_c.Condition.Test(
+                condition: lowered.Test(
+                  comparison: lowered.Comparison.NotEqual,
+                  left: lowered.Operand.Copy(place: storage.index_element(storage_view, index: own last)),
+                  right: own zero,
+                ),
+              ),
+              message: message,
+            )
+          }
+        }
+      }
+      Some(Value(_) | Written(..) | Always(_) | Fixed(_)) | None => {}
+    }
+  }
+  let target = lowered.Target.Foreign(
+    declaration: libc.make_declaration(layout_env.system(), function: function),
+  )
+  let blocking = libc.is_blocking(function)
+  let call_result_dest = match signature.result {
+    Returns(_) => match context.destination {
+      Some(place) => lowered.Destination.Returned(place: place.copy())
+      None => lowered.Destination.Discarded
+    }
+    Never => lowered.Destination.Discarded
+    PointsAt(scalar) => {
+      let scalar_type = ground.make_builtin(intrinsic.convert_libc_scalar(scalar))
+      let address = mut builder.allocate_local(
+        lowered.Type.Raw(
+          scalar: memory_layout.Scalar.Pointer(
+            pointee: memory_layout.Pointee.Data(target: own scalar_type),
+          ),
+        ),
+      )
+      lowered.Destination.Returned(place: lowered.make_local_place(address))
+    }
+    Text => {
+      let address = mut builder.allocate_local(
+        lowered.Type.Raw(
+          scalar: memory_layout.Scalar.NullablePointer(
+            pointee: memory_layout.Pointee.Data(target: byte_type.copy()),
+          ),
+        ),
+      )
+      lowered.Destination.Returned(place: lowered.make_local_place(address))
+    }
+  }
+  if blocking {
+    mut builder.emit(
+      lowered.Statement.Call(
+        target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.BlockingBegin),
+        arguments: [],
+        result: lowered.Destination.Discarded,
+      ),
+    )
+  }
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: own target,
+      arguments: own call_arguments,
+      result: call_result_dest.copy(),
+    ),
+  )
+  if blocking {
+    mut builder.emit(
+      lowered.Statement.Call(
+        target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.BlockingEnd),
+        arguments: [],
+        result: lowered.Destination.Discarded,
+      ),
+    )
+  }
+  for wb in write_backs {
+    mut builder.emit(
+      lowered.Statement.Assign(
+        place: wb.destination.copy(),
+        rvalue: lowered.Rvalue.Use(
+          operand: lowered.Operand.Copy(
+            place: lowered.project(
+              lowered.make_local_place(wb.structure),
+              projection: lowered.Projection.Index(operand: lowered.make_uint64_constant(wb.index)),
+            ),
+          ),
+        ),
+      ),
+    )
+  }
+  match signature.result {
+    Returns(_) => {}
+    Never => {
+      mut builder.finish(lowered.Terminator.Unreachable)
+      let next_block = mut builder.allocate_block()
+      mut builder.start(next_block)
+    }
+    PointsAt(_) => match call_result_dest {
+      Returned(address_place) => set_intrinsic_result(
+        context,
+        builder: mut builder,
+        rvalue: lowered.Rvalue.Use(
+          operand: lowered.Operand.Copy(
+            place: lowered.project(address_place, projection: lowered.Projection.Deref),
+          ),
+        ),
+      )
+      _ => {}
+    }
+    Text => match call_result_dest {
+      Returned(address_place) => match address_place.root {
+        Local(address_local) => load_text_at(
+          mut builder,
+          context: context,
+          address: address_local,
+          is_present: read_intrinsic_storage_place(context, position: next_index),
+        )
+        Static(..) => {}
+      }
+      _ => {}
+    }
+  }
+}

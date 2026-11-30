@@ -1,0 +1,1036 @@
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.monomorphic
+use codegen.storage
+use mir.mir
+use standard_library.intrinsic
+use standard_library.well_known
+use support.big_int
+use support.language
+use support.path
+use type_checker.interface
+use type_checker.types
+
+public type EvaluatedResult =
+  | Folded(data: lowered.Data)
+  | Run(type_value: ground.Type)
+
+type EvaluatedState(
+  state: LoweringState,
+  builder: emit_c.IrBuilder,
+  graph: mir.Graph,
+  value_type: ground.Type,
+)
+
+type FoldOutcome(value_type: ground.Type, value: Option[lowered.StaticValue])
+
+let max_fold_call_depth: UInt64 = 8
+let max_fold_steps: UInt64 = 10000
+
+fn make_static_integer(
+  kind: memory_layout.IntegerType,
+  value: big_int.BigInt,
+) -> Option[lowered.StaticValue] {
+  let range = memory_layout.compute_integer_range(kind)
+  if range.minimum <= value && value <= range.maximum {
+    Some(
+      lowered.StaticValue.StaticScalar(
+        constant: lowered.Constant.Integer(integer: kind, value: value.copy()),
+      ),
+    )
+  } else {
+    None
+  }
+}
+
+fn find_integer_kind(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+) -> Option[memory_layout.IntegerType]
+  uses Panic, RunForever
+{
+  let layout = match mut layout_env.of_type(type_value) {
+    Ok(found) => found
+    Err(infinite) => Panic.crash("Lower: infinite size for ${ground.to_string(infinite.type_value)}")
+  }
+  match layout.form {
+    Scalar(Integer(kind)) => Some(kind)
+    _ => None
+  }
+}
+
+fn make_static_bool(value: Bool) -> Option[lowered.StaticValue] {
+  Some(lowered.StaticValue.StaticScalar(constant: lowered.Constant.Bool(value: value)))
+}
+
+fn float64_from_signed_bits(bits: Int64) -> Float64 {
+  Float64.from_bits(UInt64.from_big_endian_bytes(bits.to_big_endian_bytes()))
+}
+
+fn float32_from_signed_bits(bits: Int32) -> Float32 {
+  Float32.from_bits(UInt32.from_big_endian_bytes(bits.to_big_endian_bytes()))
+}
+
+fn signed_bits_from_float64(value: Float64) -> Int64 {
+  Int64.from_big_endian_bytes(value.to_bits().to_big_endian_bytes())
+}
+
+fn signed_bits_from_float32(value: Float32) -> Int32 {
+  Int32.from_big_endian_bytes(value.to_bits().to_big_endian_bytes())
+}
+
+fn fold_arithmetic(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  operation: intrinsic.Scalar,
+  left: lowered.StaticValue,
+  right: lowered.StaticValue,
+) -> Option[lowered.StaticValue]
+  uses Panic, RunForever
+{
+  match left, right {
+    StaticScalar(Integer(integer: kind, value: x)), StaticScalar(Integer(integer: _, value: y)) => {
+      let bits = 8 * memory_layout.compute_integer_size(kind)
+      let target_kind = match find_integer_kind(mut layout_env, type_value: type_value) {
+        Some(found) => found
+        None => return None
+      }
+      match operation {
+        Add => make_static_integer(target_kind, value: x + y)
+        Subtract => make_static_integer(target_kind, value: x - y)
+        Multiply => make_static_integer(target_kind, value: x * y)
+        Divide => if y.is_zero() { None } else { make_static_integer(target_kind, value: x / y) }
+        Remainder => if y.is_zero() { None } else { make_static_integer(target_kind, value: x % y) }
+        BitAnd => make_static_integer(target_kind, value: x.bit_and(y))
+        BitOr => make_static_integer(target_kind, value: x.bit_or(y))
+        BitXor => make_static_integer(target_kind, value: x.bit_xor(y))
+        ShiftLeft => {
+          if y.sign() >= 0 && y < big_int.BigInt.of_uint64(bits) {
+            match y.to_uint64() {
+              Some(amount) => make_static_integer(target_kind, value: x.shift_left(amount))
+              None => None
+            }
+          } else {
+            None
+          }
+        }
+        ShiftRight => {
+          if y.sign() >= 0 && y < big_int.BigInt.of_uint64(bits) {
+            match y.to_uint64() {
+              Some(amount) => make_static_integer(target_kind, value: x.shift_right(amount))
+              None => None
+            }
+          } else {
+            None
+          }
+        }
+        _ => None
+      }
+    }
+    StaticScalar(Float64(x_bits)), StaticScalar(Float64(y_bits)) => {
+      let x = float64_from_signed_bits(x_bits)
+      let y = float64_from_signed_bits(y_bits)
+      let result: Option[Float64] = match operation {
+        Add => Some(x + y)
+        Subtract => Some(x - y)
+        Multiply => Some(x * y)
+        Divide => Some(x / y)
+        _ => None
+      }
+      match result {
+        Some(val) => Some(
+          lowered.StaticValue.StaticScalar(
+            constant: lowered.Constant.Float64(bits: signed_bits_from_float64(val)),
+          ),
+        )
+        None => None
+      }
+    }
+    StaticScalar(Float32(x_bits)), StaticScalar(Float32(y_bits)) => {
+      let x = float32_from_signed_bits(x_bits)
+      let y = float32_from_signed_bits(y_bits)
+      let result: Option[Float32] = match operation {
+        Add => Some(x + y)
+        Subtract => Some(x - y)
+        Multiply => Some(x * y)
+        Divide => Some(x / y)
+        _ => None
+      }
+      match result {
+        Some(val) => Some(
+          lowered.StaticValue.StaticScalar(
+            constant: lowered.Constant.Float32(bits: signed_bits_from_float32(val)),
+          ),
+        )
+        None => None
+      }
+    }
+    _, _ => None
+  }
+}
+
+fn fold_negation(value: lowered.StaticValue) -> Option[lowered.StaticValue] {
+  match value {
+    StaticScalar(Integer(integer: kind, value: x)) => make_static_integer(kind, value: -x)
+    StaticScalar(Float64(bits)) => Some(
+      lowered.StaticValue.StaticScalar(
+        constant: lowered.Constant.Float64(
+          bits: signed_bits_from_float64(-float64_from_signed_bits(bits)),
+        ),
+      ),
+    )
+    StaticScalar(Float32(bits)) => Some(
+      lowered.StaticValue.StaticScalar(
+        constant: lowered.Constant.Float32(
+          bits: signed_bits_from_float32(-float32_from_signed_bits(bits)),
+        ),
+      ),
+    )
+    _ => None
+  }
+}
+
+fn fold_comparison(
+  comparison: language.Comparison,
+  left: lowered.StaticValue,
+  right: lowered.StaticValue,
+) -> Option[lowered.StaticValue] {
+  match left, right {
+    StaticScalar(Integer(integer: _, value: x)), StaticScalar(Integer(integer: _, value: y)) => {
+      let truth = match comparison {
+        Equal => x == y
+        NotEqual => x != y
+        Less => x < y
+        LessEqual => x <= y
+        Greater => x > y
+        GreaterEqual => x >= y
+      }
+      make_static_bool(truth)
+    }
+    StaticScalar(Bool(x)), StaticScalar(Bool(y)) => match comparison {
+      Equal => make_static_bool(x == y)
+      NotEqual => make_static_bool(x != y)
+      Less | LessEqual | Greater | GreaterEqual => None
+    }
+    _, _ => None
+  }
+}
+
+fn find_static_field(fields: List[lowered.StaticField], name: String) -> Option[lowered.StaticValue] {
+  for field in fields {
+    if field.name == name {
+      return Some(field.value.copy())
+    }
+  }
+  None
+}
+
+fn project_static_value(
+  value: lowered.StaticValue,
+  projections: List[mir.Projection],
+) -> Option[lowered.StaticValue] {
+  var current = value.copy()
+  for projection in projections {
+    match projection, current {
+      Field(name), StaticRecord(fields) => match find_static_field(fields, name: name) {
+        Some(found) => current = own found
+        None => return None
+      }
+      VariantField(variant, field), StaticVariant(variant: built, fields) if built == variant =>
+        match find_static_field(fields, name: field) {
+          Some(found) => current = own found
+          None => return None
+        }
+      _, _ => return None
+    }
+  }
+  Some(own current)
+}
+
+fn fold_constant_literal(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  constant: mir.Constant,
+) -> Option[lowered.StaticValue]
+  uses Panic, RunForever
+{
+  match constant {
+    Integer(number) => match lower_literal(
+      mut layout_env,
+      type_value: type_value,
+      literal: LiteralValue.IntegerValue(value: number.copy()),
+    ) {
+      Constant(scalar) => Some(lowered.StaticValue.StaticScalar(constant: own scalar))
+      _ => None
+    }
+    Float(number) => match lower_literal(
+      mut layout_env,
+      type_value: type_value,
+      literal: LiteralValue.FloatValue(value: number),
+    ) {
+      Constant(scalar) => Some(lowered.StaticValue.StaticScalar(constant: own scalar))
+      _ => None
+    }
+    Boolean(truth) => make_static_bool(truth)
+    Unit => None
+  }
+}
+
+fn make_evaluated_state(
+  context: LoweringContext,
+  evaluated: lowered.Item,
+) -> EvaluatedState
+  uses Panic, RunForever
+{
+  match evaluated {
+    Constant(item_path, arguments) => {
+      var mono_args: List[monomorphic.ParameterArgument] = List.with_capacity(arguments.length())
+      for entry in arguments {
+        mut mono_args.push(
+          monomorphic.ParameterArgument(
+            parameter: entry.parameter.copy(),
+            argument: entry.argument.copy(),
+          ),
+        )
+      }
+      let substitution = monomorphic.make_parameter_substitution(mono_args)
+      match find_initializer_graph(context, item_path: item_path) {
+        Some(sourced) => {
+          let constant_type = ground_type_in(context,
+            substitution: substitution,
+            type_value: interface.read_constant_type(
+              context.mir_context.interface_table,
+              item_path: item_path,
+            ),
+          )
+          let base = make_unwritten_code(
+            definition: sourced.source.path,
+            substitution: substitution,
+            output: types.Output.Returns(value: types.unit_type()),
+          )
+          let code = CodeInfo(
+            definition: own base.definition,
+            written: Some(read_written_source(context, key: sourced.source)),
+            enclosing_impl: None,
+            result: own base.result,
+            substitution: own base.substitution,
+            used_capabilities: own base.used_capabilities,
+            assumed: [],
+          )
+          let eval_item = lowered.Item.Evaluator(evaluated: evaluated.copy())
+          EvaluatedState(
+            state: enter_item_state(context, code: code),
+            builder: make_item_builder(eval_item, code: code),
+            graph: own sourced.graph,
+            value_type: own constant_type,
+          )
+        }
+        None => Panic.crash("Lower: ${path.show(item_path)} is not a constant")
+      }
+    }
+    Assertion(definition, condition) => {
+      match find_evaluated_assert_graph(context, item_path: definition, node: condition) {
+        Some(sourced) => {
+          let base = make_unwritten_code(
+            definition: sourced.source.path,
+            substitution: types.no_substitution(),
+            output: types.Output.Returns(value: types.unit_type()),
+          )
+          let code = CodeInfo(
+            definition: own base.definition,
+            written: Some(read_written_source(context, key: sourced.source)),
+            enclosing_impl: None,
+            result: own base.result,
+            substitution: own base.substitution,
+            used_capabilities: own base.used_capabilities,
+            assumed: [],
+          )
+          let eval_item = lowered.Item.Evaluator(evaluated: evaluated.copy())
+          EvaluatedState(
+            state: enter_item_state(context, code: code),
+            builder: make_item_builder(eval_item, code: code),
+            graph: own sourced.graph,
+            value_type: ground.make_builtin(language.BuiltinType.Bool),
+          )
+        }
+        None => Panic.crash(
+          "Lower: ${path.show(definition)} has no assertion by evaluation at ${condition}",
+        )
+      }
+    }
+    _ => Panic.crash("Lower: ${lowered.show_item(evaluated)} is not evaluated")
+  }
+}
+
+fn contains_item(items: List[lowered.Item], target: lowered.Item) -> Bool {
+  for item in items {
+    if item == target {
+      return true
+    }
+  }
+  false
+}
+
+fn fold_place(
+  context: LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  state: LoweringState,
+  locals: Map[UInt64, lowered.StaticValue],
+  visiting: List[lowered.Item],
+  place: mir.Place,
+) -> Option[lowered.StaticValue]
+  uses Panic, RunForever
+{
+  let whole = match place.root {
+    Local(local) => match locals.get(local) {
+      Some(value) => value.copy()
+      None => return None
+    }
+    Constant(item_path, substitution) => {
+      let item = make_constant_item(state, item_path: item_path, substitution: substitution)
+      if contains_item(visiting, target: item) {
+        return None
+      }
+      let folded = fold_evaluated(
+        context,
+        layout_env: mut layout_env,
+        visiting: visiting,
+        evaluated: item,
+      )
+      match own folded.value {
+        Some(val) => val
+        None => return None
+      }
+    }
+    Literal(value, literal_type) => make_static_literal(state.context,
+      type_value: ground_in_state(state, type_value: literal_type),
+      literal: value,
+    )
+  }
+  project_static_value(whole, projections: place.projections)
+}
+
+fn fold_operand(
+  context: LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  state: LoweringState,
+  locals: Map[UInt64, lowered.StaticValue],
+  visiting: List[lowered.Item],
+  operand: mir.Operand,
+) -> Option[lowered.StaticValue]
+  uses Panic, RunForever
+{
+  match operand {
+    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => fold_place(
+      context,
+      layout_env: mut layout_env,
+      state: state,
+      locals: locals,
+      visiting: visiting,
+      place: place,
+    )
+    Immediate(value, operand_type) => fold_constant_literal(
+      mut layout_env,
+      type_value: ground_in_state(state, type_value: operand_type),
+      constant: value,
+    )
+  }
+}
+
+fn fold_body(
+  context: LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  visiting: List[lowered.Item],
+  depth: UInt64,
+  steps_remaining: mut UInt64,
+  state: LoweringState,
+  graph: mir.Graph,
+  arguments: List[lowered.StaticValue],
+) -> Option[lowered.StaticValue]
+  uses Panic, RunForever
+{
+  let body = graph.body
+  if arguments.length() != body.parameters.length() {
+    return None
+  }
+  var locals: Map[UInt64, lowered.StaticValue] = Map.with_capacity(16)
+  for index in 0..body.parameters.length() {
+    mut locals.insert(body.parameters[index], value: arguments[index].copy())
+  }
+  var block: UInt64 = 0
+  while true {
+    if steps_remaining == 0 {
+      return None
+    }
+    steps_remaining -= 1
+    if block >= body.blocks.length() {
+      return None
+    }
+    let basic = body.blocks[block]
+    for statement in basic.statements {
+      match statement.kind {
+        Basic(Assign(target, value)) if target.projections.is_empty() => {
+          let local = match target.root {
+            Local(id) => id
+            _ => return None
+          }
+          let folded_value: Option[lowered.StaticValue] = match value {
+            Operand(operand) | Copy(operand) => fold_operand(
+              context,
+              layout_env: mut layout_env,
+              state: state,
+              locals: locals,
+              visiting: visiting,
+              operand: operand,
+            )
+            Operation(operation: Negate, operands, ..) if operands.length() == 1 => {
+              match fold_operand(
+                context,
+                layout_env: mut layout_env,
+                state: state,
+                locals: locals,
+                visiting: visiting,
+                operand: operands[0],
+              ) {
+                Some(inner) => fold_negation(inner)
+                None => None
+              }
+            }
+            Operation(operation, operands, ..) if operands.length() == 2 => {
+              let left_opt = fold_operand(
+                context,
+                layout_env: mut layout_env,
+                state: state,
+                locals: locals,
+                visiting: visiting,
+                operand: operands[0],
+              )
+              let right_opt = fold_operand(
+                context,
+                layout_env: mut layout_env,
+                state: state,
+                locals: locals,
+                visiting: visiting,
+                operand: operands[1],
+              )
+              match left_opt, right_opt {
+                Some(left_val), Some(right_val) if local < body.locals.length() => fold_arithmetic(
+                  mut layout_env,
+                  type_value: ground_in_state(state, type_value: body.locals[local].local_type),
+                  operation: operation,
+                  left: left_val,
+                  right: right_val,
+                )
+                _, _ => None
+              }
+            }
+            Compare(comparison, left, right) => {
+              let left_opt = fold_operand(
+                context,
+                layout_env: mut layout_env,
+                state: state,
+                locals: locals,
+                visiting: visiting,
+                operand: left,
+              )
+              let right_opt = fold_operand(
+                context,
+                layout_env: mut layout_env,
+                state: state,
+                locals: locals,
+                visiting: visiting,
+                operand: right,
+              )
+              match left_opt, right_opt {
+                Some(left_val), Some(right_val) =>
+                  fold_comparison(comparison, left: left_val, right: right_val)
+                _, _ => None
+              }
+            }
+            Not(inner) => match fold_operand(
+              context,
+              layout_env: mut layout_env,
+              state: state,
+              locals: locals,
+              visiting: visiting,
+              operand: inner,
+            ) {
+              Some(StaticScalar(Bool(truth))) => make_static_bool(!truth)
+              _ => None
+            }
+            Construct(variant, fields, ..) => {
+              var static_fields: List[lowered.StaticField] = List.with_capacity(fields.length())
+              var all_ok = true
+              for field in fields {
+                match fold_operand(
+                  context,
+                  layout_env: mut layout_env,
+                  state: state,
+                  locals: locals,
+                  visiting: visiting,
+                  operand: field.value,
+                ) {
+                  Some(val) => mut static_fields.push(
+                    lowered.StaticField(name: field.name.copy(), value: own val),
+                  )
+                  None => {
+                    all_ok = false
+                    break
+                  }
+                }
+              }
+              if !all_ok {
+                None
+              } else {
+                match variant {
+                  Some(variant_name) => Some(
+                    lowered.StaticValue.StaticVariant(
+                      variant: variant_name.copy(),
+                      fields: own static_fields,
+                    ),
+                  )
+                  None => Some(lowered.StaticValue.StaticRecord(fields: own static_fields))
+                }
+              }
+            }
+            Array(elements) => {
+              var static_elements: List[lowered.StaticValue] = List.with_capacity(elements.length())
+              var all_ok = true
+              for element in elements {
+                match fold_operand(
+                  context,
+                  layout_env: mut layout_env,
+                  state: state,
+                  locals: locals,
+                  visiting: visiting,
+                  operand: element,
+                ) {
+                  Some(val) => mut static_elements.push(own val)
+                  None => {
+                    all_ok = false
+                    break
+                  }
+                }
+              }
+              if all_ok {
+                Some(lowered.StaticValue.StaticArray(elements: own static_elements))
+              } else {
+                None
+              }
+            }
+            _ => None
+          }
+          match own folded_value {
+            Some(val) => mut locals.insert(local, value: own val)
+            None => return None
+          }
+        }
+        Basic(Call(destination, call)) => {
+          let call_ok = match call.callee.target {
+            Intrinsic(operation: Buffer(StorageWithCapacity), type_arguments) if type_arguments.length() == 1 && call.arguments.length() == 1 =>
+            {
+              match type_arguments[0] {
+                Type(element) => match fold_operand(
+                  context,
+                  layout_env: mut layout_env,
+                  state: state,
+                  locals: locals,
+                  visiting: visiting,
+                  operand: call.arguments[0].value,
+                ) {
+                  Some(StaticScalar(Integer(integer: _, value: cap_val))) => match cap_val.to_uint64() {
+                    Some(capacity) => match destination {
+                      Some(dest_place) if dest_place.projections.is_empty() => match dest_place.root {
+                        Local(dest_local) => {
+                          mut locals.insert(
+                            dest_local,
+                            value: lowered.StaticValue.StaticStorage(
+                              element: ground_in_state(state, type_value: element),
+                              elements: [],
+                              capacity: capacity,
+                            ),
+                          )
+                          true
+                        }
+                        _ => false
+                      }
+                      None => true
+                      _ => false
+                    }
+                    None => false
+                  }
+                  _ => false
+                }
+                Value(_) => false
+              }
+            }
+            Intrinsic(operation: Buffer(StoragePush), ..) if call.arguments.length() == 2 => {
+              match call.arguments[0].value {
+                Borrow(place: storage_place, ..) if storage_place.projections.is_empty() =>
+                match storage_place.root {
+                  Local(storage_local) => match fold_operand(
+                    context,
+                    layout_env: mut layout_env,
+                    state: state,
+                    locals: locals,
+                    visiting: visiting,
+                    operand: call.arguments[1].value,
+                  ) {
+                    Some(element_val) => {
+                      let next_storage: Option[lowered.StaticValue] = match locals.get(storage_local) {
+                        Some(StaticStorage(element, elements, capacity)) if elements.length() < capacity =>
+                        {
+                          var updated = elements.copy()
+                          mut updated.push(own element_val)
+                          Some(
+                            lowered.StaticValue.StaticStorage(
+                              element: element.copy(),
+                              elements: own updated,
+                              capacity: capacity,
+                            ),
+                          )
+                        }
+                        _ => None
+                      }
+                      match own next_storage {
+                        Some(storage_val) => {
+                          mut locals.insert(storage_local, value: own storage_val)
+                          true
+                        }
+                        None => false
+                      }
+                    }
+                    None => false
+                  }
+                  _ => false
+                }
+                _ => false
+              }
+            }
+            Intrinsic(operation: Buffer(StorageFromArray), type_arguments) if !type_arguments.is_empty() && call.arguments.length() == 1 =>
+            {
+              match type_arguments[0] {
+                Type(element) => match fold_operand(
+                  context,
+                  layout_env: mut layout_env,
+                  state: state,
+                  locals: locals,
+                  visiting: visiting,
+                  operand: call.arguments[0].value,
+                ) {
+                  Some(StaticArray(elements)) => match destination {
+                    Some(dest_place) if dest_place.projections.is_empty() => match dest_place.root {
+                      Local(dest_local) => {
+                        let cap = elements.length()
+                        mut locals.insert(
+                          dest_local,
+                          value: lowered.StaticValue.StaticStorage(
+                            element: ground_in_state(state, type_value: element),
+                            elements: own elements,
+                            capacity: cap,
+                          ),
+                        )
+                        true
+                      }
+                      _ => false
+                    }
+                    None => true
+                    _ => false
+                  }
+                  _ => false
+                }
+                Value(_) => false
+              }
+            }
+            Function(item_path, instantiation) if depth > 0 => {
+              match find_mir_graph(context, item_path: item_path) {
+                Some(sourced) => {
+                  let grounded_inst = ground_instantiation_in(context,
+                    substitution: state.frame.code.substitution,
+                    instantiation: instantiation,
+                  )
+                  let callee_code = make_code(
+                    context,
+                    item_path: item_path,
+                    instantiation: grounded_inst,
+                  )
+                  let callee_state = enter_state(
+                    context,
+                    next_nested: 0,
+                    frame: make_frame(callee_code),
+                  )
+                  var arg_values: List[lowered.StaticValue] = List.with_capacity(
+                    call.arguments.length(),
+                  )
+                  var all_ok = true
+                  for arg in call.arguments {
+                    match fold_operand(
+                      context,
+                      layout_env: mut layout_env,
+                      state: state,
+                      locals: locals,
+                      visiting: visiting,
+                      operand: arg.value,
+                    ) {
+                      Some(val) => mut arg_values.push(own val)
+                      None => {
+                        all_ok = false
+                        break
+                      }
+                    }
+                  }
+                  if !all_ok {
+                    false
+                  } else {
+                    match fold_body(
+                      context,
+                      layout_env: mut layout_env,
+                      visiting: visiting,
+                      depth: depth - 1,
+                      steps_remaining: mut steps_remaining,
+                      state: callee_state,
+                      graph: sourced.graph,
+                      arguments: arg_values,
+                    ) {
+                      Some(val) => match destination {
+                        Some(dest_place) if dest_place.projections.is_empty() => match dest_place.root {
+                          Local(dest_local) => {
+                            mut locals.insert(dest_local, value: own val)
+                            true
+                          }
+                          _ => false
+                        }
+                        None => true
+                        _ => false
+                      }
+                      None => false
+                    }
+                  }
+                }
+                None => false
+              }
+            }
+            _ => false
+          }
+          if !call_ok {
+            return None
+          }
+        }
+        Basic(Assert(condition)) => match fold_operand(
+          context,
+          layout_env: mut layout_env,
+          state: state,
+          locals: locals,
+          visiting: visiting,
+          operand: condition,
+        ) {
+          Some(StaticScalar(Bool(true))) => {}
+          _ => return None
+        }
+        Basic(
+          Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_) | GhostAssert(..) | Proof(_)
+            | EvaluatedAssert(_),
+        ) => {}
+        Basic(Assign(..) | Lend(..) | Echo(_)) | ProvideStart(..) | ProvideEnd => return None
+      }
+    }
+    match basic.terminator {
+      Goto(target) => block = target
+      Branch(condition, yes, no) => match fold_operand(
+        context,
+        layout_env: mut layout_env,
+        state: state,
+        locals: locals,
+        visiting: visiting,
+        operand: condition,
+      ) {
+        Some(StaticScalar(Bool(true))) => block = yes
+        Some(StaticScalar(Bool(false))) => block = no
+        _ => return None
+      }
+      Return(Some(value)) => return fold_operand(
+        context,
+        layout_env: mut layout_env,
+        state: state,
+        locals: locals,
+        visiting: visiting,
+        operand: value,
+      )
+      _ => return None
+    }
+  }
+}
+
+fn fold_evaluated(
+  context: LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  visiting: List[lowered.Item],
+  evaluated: lowered.Item,
+) -> FoldOutcome
+  uses Panic, RunForever
+{
+  let eval_state = make_evaluated_state(context, evaluated: evaluated)
+  var next_visiting = visiting.copy()
+  if evaluated is Constant(..) {
+    mut next_visiting.push(evaluated.copy())
+  }
+  var steps = max_fold_steps
+  let value = fold_body(
+    context,
+    layout_env: mut layout_env,
+    visiting: next_visiting,
+    depth: max_fold_call_depth,
+    steps_remaining: mut steps,
+    state: eval_state.state,
+    graph: eval_state.graph,
+    arguments: [],
+  )
+  FoldOutcome(value_type: own eval_state.value_type, value: own value)
+}
+
+public fn compile_evaluated(
+  context: LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  evaluated: lowered.Item,
+) -> EvaluatedResult
+  uses Panic, RunForever
+{
+  let outcome = fold_evaluated(
+    context,
+    layout_env: mut layout_env,
+    visiting: [],
+    evaluated: evaluated,
+  )
+  match own outcome.value {
+    Some(value) => EvaluatedResult.Folded(
+      data: lowered.Data(
+        data_item: evaluated.copy(),
+        type_value: own outcome.value_type,
+        value: own value,
+      ),
+    )
+    None => EvaluatedResult.Run(type_value: own outcome.value_type)
+  }
+}
+
+fn write_evaluator_output(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  output: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  let write_fully = well_known.make_path(well_known.Item.WriteFully)
+  let int32_type = ground.make_builtin(language.BuiltinType.Int32)
+  let bytes_type = storage.make_storage_type(ground.make_builtin(language.BuiltinType.UInt8))
+  let descriptor = allocate_temporary(
+    mut state,
+    cache: mut cache,
+    layout_env: layout_env,
+    builder: mut builder,
+    type_value: int32_type,
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: descriptor.copy(),
+      rvalue: lowered.Rvalue.Use(
+        operand: lowered.Operand.Constant(
+          constant: lowered.Constant.Integer(
+            integer: memory_layout.IntegerType.Int32,
+            value: big_int.BigInt.one(),
+          ),
+        ),
+      ),
+    ),
+  )
+  let signature = read_signature(state.context, item_path: write_fully)
+  let result_type = match signature.output {
+    Returns(ty) => ground_type_in(state.context,
+      substitution: types.no_substitution(),
+      type_value: ty,
+    )
+    Lends(..) => Panic.crash("Lower: write_fully does not return")
+  }
+  let dest = allocate_temporary(
+    mut state,
+    cache: mut cache,
+    layout_env: layout_env,
+    builder: mut builder,
+    type_value: result_type,
+  )
+  lower_item_call(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    item: lowered.make_code(write_fully, instantiation: ground.no_instantiation()),
+    signature: signature,
+    substitution: types.no_substitution(),
+    arguments: [
+      CallArgument(mode: language.Mode.Read, argument_type: own int32_type, place: own descriptor),
+      CallArgument(mode: language.Mode.Read, argument_type: own bytes_type, place: output.copy()),
+    ],
+    destination: dest,
+    site: None,
+  )
+}
+
+public fn build_evaluator(
+  context: LoweringContext,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  evaluated: lowered.Item,
+) -> emit_c.Fragment
+  uses Panic, RunForever
+{
+  var eval_state = make_evaluated_state(context, evaluated: evaluated)
+  let entry = mut eval_state.builder.allocate_block()
+  mut eval_state.builder.start(entry)
+  let scope = open_scope(mut eval_state.state, kind: ScopeKind.Bindings)
+  let place = allocate_temporary(
+    mut eval_state.state,
+    cache: mut cache,
+    layout_env: layout_env,
+    builder: mut eval_state.builder,
+    type_value: eval_state.value_type,
+  )
+  lower_mir_into(
+    mut eval_state.state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut eval_state.builder,
+    expression_mir: eval_state.graph,
+    destination: place,
+  )
+  let output = begin_output(
+    mut eval_state.state,
+    cache: mut cache,
+    layout_env: layout_env,
+    builder: mut eval_state.builder,
+  )
+  emit_encode_call(
+    mut layout_env,
+    builder: mut eval_state.builder,
+    output: lowered.Operand.Address(place: output.copy(), is_writable: true),
+    type_value: eval_state.value_type,
+    place: place,
+  )
+  write_evaluator_output(
+    mut eval_state.state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut eval_state.builder,
+    output: output,
+  )
+  close_scope(mut eval_state.state, builder: mut eval_state.builder, scope_index: scope)
+  finish_item(
+    eval_state.state,
+    layout_env: mut layout_env,
+    builder: mut eval_state.builder,
+    rest: [],
+  )
+}

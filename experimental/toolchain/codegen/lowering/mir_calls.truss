@@ -1,0 +1,395 @@
+use codegen.builtin_records
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use mir.mir
+use standard_library.intrinsic
+use support.path
+use type_checker.types
+
+public type ResolvedCalleeSignature(
+  signature: types.Signature,
+  substitution: types.Substitution,
+)
+
+public type ResolvedCall(
+  item_path: path.ItemPath,
+  item: lowered.Item,
+  signature: types.Signature,
+  substitution: types.Substitution,
+)
+
+public fn ground_mir_instantiation(
+  state: LoweringState,
+  instantiation: types.Instantiation,
+) -> ground.Instantiation
+  uses Panic, RunForever
+{
+  ground_instantiation_in(state.context,
+    substitution: state.frame.code.substitution,
+    instantiation: instantiation,
+  )
+}
+
+public fn resolve_call_item(state: LoweringState, callee: mir.Callee) -> ResolvedTraitMethod
+  uses Panic, RunForever
+{
+  match callee.target {
+    Function(item_path, instantiation) => ResolvedTraitMethod(
+      item_path: item_path.copy(),
+      instantiation: ground_mir_instantiation(state, instantiation: instantiation),
+    )
+    TraitMethod(trait_reference, name, self_type, instantiation, evidence) =>
+      resolve_trait_method(
+        state.context,
+        substitution: state.frame.code.substitution,
+        trait_reference: trait_reference,
+        name: name,
+        self_type: self_type,
+        instantiation: instantiation,
+        evidence: evidence,
+      )
+    CapabilityMethod(..) | Intrinsic(..) | Indirect(_) =>
+      Panic.crash("Lower: a callee that is not a function or a method")
+  }
+}
+
+public fn read_callee_signature(
+  state: LoweringState,
+  item_path: path.ItemPath,
+  instantiation: ground.Instantiation,
+) -> ResolvedCalleeSignature
+  uses Panic, RunForever
+{
+  let signature = read_signature(state.context, item_path: item_path)
+  let substitution = make_instance_substitution(
+    state.context.mir_context.interface_table,
+    item_path: item_path,
+    signature: signature,
+    instantiation: instantiation,
+  )
+  ResolvedCalleeSignature(signature: own signature, substitution: own substitution)
+}
+
+public fn resolve_call_signature(state: LoweringState, callee: mir.Callee) -> ResolvedCall
+  uses Panic, RunForever
+{
+  let resolved = resolve_call_item(state, callee: callee)
+  let sig_info = read_callee_signature(
+    state,
+    item_path: resolved.item_path,
+    instantiation: resolved.instantiation,
+  )
+  let item = lowered.make_code(resolved.item_path, instantiation: resolved.instantiation)
+  ResolvedCall(
+    item_path: own resolved.item_path,
+    item: own item,
+    signature: own sig_info.signature,
+    substitution: own sig_info.substitution,
+  )
+}
+
+public fn compute_call_result_type(state: LoweringState, callee: mir.Callee) -> ground.Type
+  uses Panic, RunForever
+{
+  let resolved = resolve_call_signature(state, callee: callee)
+  match resolved.signature.output {
+    Returns(type_value) => ground_type_in(state.context,
+      substitution: resolved.substitution,
+      type_value: type_value,
+    )
+    Lends(..) => Panic.crash("Lower: ${path.show(resolved.item_path)} does not return a value")
+  }
+}
+
+public fn lower_call_with_places(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  callee: mir.Callee,
+  places: List[lowered.Place],
+  destination: lowered.Place,
+  site: Option[lowered.Site],
+)
+  uses Panic, RunForever
+{
+  let resolved = resolve_call_signature(state, callee: callee)
+  let params = list_interface_parameters(resolved.signature)
+  var arguments: List[CallArgument] = List.with_capacity(params.length())
+  let count = params.length().min(places.length())
+  for index in 0..count {
+    let param = params[index]
+    let grounded = ground_type_in(state.context,
+      substitution: resolved.substitution,
+      type_value: param.parameter_type,
+    )
+    mut arguments.push(
+      CallArgument(mode: param.mode, argument_type: own grounded, place: places[index].copy()),
+    )
+  }
+  lower_item_call(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    item: resolved.item,
+    signature: resolved.signature,
+    substitution: resolved.substitution,
+    arguments: arguments,
+    destination: destination,
+    site: site,
+  )
+}
+
+public fn evaluate_call_arguments(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  signature: types.Signature,
+  substitution: types.Substitution,
+  arguments: List[mir.Argument],
+) -> List[CallArgument]
+  uses Panic, RunForever
+{
+  let parameters = list_interface_parameters(signature)
+  if parameters.length() != arguments.length() {
+    Panic.crash(
+      "Lower: a call with ${arguments.length()} arguments for ${parameters.length()} parameters",
+    )
+  }
+  var evaluated: List[CallArgument] = List.with_capacity(parameters.length())
+  for index in 0..parameters.length() {
+    let param = parameters[index]
+    let grounded = ground_type_in(state.context,
+      substitution: substitution,
+      type_value: param.parameter_type,
+    )
+    let place = lower_mir_operand_place(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      operand: arguments[index].value,
+    )
+    mut evaluated.push(CallArgument(mode: param.mode, argument_type: own grounded, place: own place))
+  }
+  evaluated
+}
+
+public fn lower_argument_place(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  argument: mir.Argument,
+) -> CallArgument
+  uses Panic, RunForever
+{
+  let arg_type = compute_operand_type(state, operand: argument.value)
+  let place = lower_mir_operand_place(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    operand: argument.value,
+  )
+  CallArgument(mode: argument.mode, argument_type: own arg_type, place: own place)
+}
+
+fn lower_shared_update(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  shared: mir.Argument,
+  input: mir.Argument,
+  change: mir.Argument,
+  destination: Option[lowered.Place],
+  site: lowered.Site,
+)
+  uses Panic, RunForever
+{
+  let shared_arg = lower_argument_place(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    argument: shared,
+  )
+  let input_arg = lower_argument_place(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    argument: input,
+  )
+  let change_arg = lower_argument_place(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    argument: change,
+  )
+  let function_type = match change_arg.argument_type {
+    Function(ft) => ft.copy()
+    other => Panic.crash(
+      "Lower: shared_update with a ${ground.to_string(other)}, which is not a function",
+    )
+  }
+  if function_type.parameters.is_empty() {
+    Panic.crash("Lower: shared_update with a function that takes no value")
+  }
+  let value_type = function_type.parameters[0].value.copy()
+  let result_type = function_type.result.copy()
+  let pointer = lowered.Operand.Copy(place: builtin_records.project_shared_value(shared_arg.place))
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.SharedLock),
+      arguments: [pointer.copy()],
+      result: lowered.Destination.Discarded,
+    ),
+  )
+  let typed = mut builder.allocate_local(
+    lowered.Type.Pointer(target: lowered.Type.Value(type_value: own value_type), is_writable: true),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: lowered.make_local_place(typed),
+      rvalue: lowered.Rvalue.Use(operand: pointer.copy()),
+    ),
+  )
+  let result = match destination {
+    Some(dest) => dest.copy()
+    None => allocate_temporary(
+      mut state,
+      cache: mut cache,
+      layout_env: layout_env,
+      builder: mut builder,
+      type_value: result_type,
+    )
+  }
+  lower_indirect_call(
+    mut state,
+    cache: mut cache,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    function_type: function_type,
+    value: change_arg.place,
+    site: Some(site.copy()),
+    places: [lowered.make_deref_place(typed), input_arg.place.copy()],
+    destination: result,
+  )
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.SharedUnlock),
+      arguments: [own pointer],
+      result: lowered.Destination.Discarded,
+    ),
+  )
+}
+
+public fn lower_mir_intrinsic(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  reported: Option[lowered.Operand] = None,
+  operation: intrinsic.Operation,
+  type_arguments: List[types.Argument],
+  arguments: List[mir.Argument],
+  destination: Option[lowered.Place],
+  site: lowered.Site,
+) -> Option[lowered.Place]
+  uses Panic, RunForever
+{
+  match operation {
+    Runtime(SharedUpdate) if arguments.length() == 3 => {
+      lower_shared_update(
+        mut state,
+        cache: mut cache,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        shared: arguments[0],
+        input: arguments[1],
+        change: arguments[2],
+        destination: destination,
+        site: site,
+      )
+      return None
+    }
+    _ => {}
+  }
+  let split = split_type_arguments(state, type_arguments: type_arguments)
+  var lowered_args: List[IntrinsicArgument] = List.with_capacity(arguments.length())
+  for argument in arguments {
+    match argument.value {
+      Borrow(..) => mut lowered_args.push(
+        IntrinsicArgument.Place(
+          place: lower_mir_operand_place(
+            mut state,
+            cache: mut cache,
+            layout_env: mut layout_env,
+            builder: mut builder,
+            operand: argument.value,
+          ),
+        ),
+      )
+      passed => {
+        let operand_type = compute_operand_type(state, operand: passed)
+        if storage.find_storage_element(operand_type) is Some(_) {
+          mut lowered_args.push(
+            IntrinsicArgument.Place(
+              place: lower_mir_operand_place(
+                mut state,
+                cache: mut cache,
+                layout_env: mut layout_env,
+                builder: mut builder,
+                operand: passed,
+              ),
+            ),
+          )
+        } else {
+          mut lowered_args.push(
+            IntrinsicArgument.Value(
+              operand: lower_mir_operand(
+                mut state,
+                cache: mut cache,
+                layout_env: mut layout_env,
+                builder: mut builder,
+                operand: passed,
+              ),
+            ),
+          )
+        }
+      }
+    }
+  }
+  for position in list_consumed_places(operation) {
+    if position < lowered_args.length() {
+      match lowered_args[position] {
+        Place(place) => {
+          let _ = move_place(mut state, place: place)
+        }
+        Value(_) => {}
+      }
+    }
+  }
+  let trace = find_panic_trace(state)
+  lower_intrinsic(
+    mut layout_env,
+    builder: mut builder,
+    types: state.context.types,
+    operation: operation,
+    type_arguments: split.type_arguments,
+    value_arguments: split.value_arguments,
+    arguments: lowered_args,
+    destination: destination,
+    site: site,
+    reported: reported,
+    trace: trace,
+  )
+}

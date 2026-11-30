@@ -1,0 +1,948 @@
+use codegen.builtin_records
+use codegen.catalog
+use codegen.convention
+use codegen.emit_c
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use support.big_int
+use support.language
+use support.path
+use type_checker.interface
+use type_checker.types
+
+public type ResolvedTraitMethod(item_path: path.ItemPath, instantiation: ground.Instantiation)
+
+public type CapabilityMethodSlot(slot: UInt64, signature: types.Signature)
+
+public type CallArgument(mode: language.Mode, argument_type: ground.Type, place: lowered.Place)
+
+public type ListParts(field_name: String, storage_type: ground.Type, element_type: ground.Type)
+
+public type LiteralValue =
+  | IntegerValue(value: big_int.BigInt)
+  | FloatValue(value: Float64)
+
+public type ProvidedCapabilityEntry(
+  capability_path: path.ItemPath,
+  impl_path: path.ItemPath,
+  arguments: types.Substitution,
+)
+
+public fn resolve_trait_method(
+  context: LoweringContext,
+  substitution: types.Substitution,
+  trait_reference: types.TraitReference,
+  name: String,
+  self_type: types.Type,
+  instantiation: types.Instantiation,
+  evidence: types.Evidence,
+) -> ResolvedTraitMethod
+  uses Panic, RunForever
+{
+  let resolved_evidence = match interface.resolve_evidence(
+    context.mir_context.interface_table,
+    names_table: context.mir_context.names_table,
+    substitution: substitution,
+    self_type: self_type,
+    trait_reference: trait_reference,
+    evidence: evidence,
+  ) {
+    Ok(found) => found
+    Err(_) => types.Evidence.Bound
+  }
+  match interface.locate_method(
+    context.mir_context.interface_table,
+    evidence: resolved_evidence,
+    name: name,
+  ) {
+    Some(DeclarationForView) => {
+      let own_inst = ground_instantiation_in(context,
+        substitution: substitution,
+        instantiation: instantiation,
+      )
+      var type_arguments: List[ground.Argument] = [
+        ground.Argument.Type(
+          value: ground_type_in(context,
+            substitution: substitution,
+            type_value: self_type,
+          ),
+        ),
+      ]
+      for arg in trait_reference.trait_arguments {
+        mut type_arguments.push(
+          ground_argument_in(context,
+            substitution: substitution,
+            argument: arg,
+          ),
+        )
+      }
+      for arg in own_inst.type_arguments {
+        mut type_arguments.push(arg.copy())
+      }
+      ResolvedTraitMethod(
+        item_path: path.ItemPath.Method(
+          owner: trait_reference.trait_path.copy(),
+          name: name.copy(),
+        ),
+        instantiation: ground.Instantiation(
+          type_arguments: own type_arguments,
+          capability_arguments: own own_inst.capability_arguments,
+        ),
+      )
+    }
+    Some(MethodOfImpl(impl_path, substitution: impl_args_subst)) => {
+      let impl_interface = read_impl_interface(context, impl_path: impl_path)
+      let own_inst = ground_instantiation_in(context,
+        substitution: substitution,
+        instantiation: instantiation,
+      )
+      var type_arguments: List[ground.Argument] = []
+      for generic in impl_interface.impl_generics {
+        match types.find_argument(generic.generic, substitution: impl_args_subst) {
+          Some(argument) => mut type_arguments.push(
+            ground_argument_in(context,
+              substitution: types.no_substitution(),
+              argument: argument,
+            ),
+          )
+          None => Panic.crash(
+            "Lower: the impl's parameter ${generic.generic.name} is not bound",
+          )
+        }
+      }
+      for arg in own_inst.type_arguments {
+        mut type_arguments.push(arg.copy())
+      }
+      ResolvedTraitMethod(
+        item_path: path.ItemPath.Method(owner: impl_path.copy(), name: name.copy()),
+        instantiation: ground.Instantiation(
+          type_arguments: own type_arguments,
+          capability_arguments: own own_inst.capability_arguments,
+        ),
+      )
+    }
+    None => Panic.crash(
+      "Lower: no impl of ${types.show_trait(trait_reference)} for ${types.show(types.substitute(substitution, type_value: self_type))}",
+    )
+  }
+}
+
+public fn pass_argument(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  mode: language.Mode,
+  type_value: ground.Type,
+  place: lowered.Place,
+) -> Option[lowered.Operand]
+  uses Panic, RunForever
+{
+  let classified = match convention.classify_parameter(
+    mut layout_env,
+    mode: mode,
+    type_value: type_value,
+  ) {
+    Ok(value) => value
+    Err(infinite) => Panic.crash("Lower: infinite size for ${ground.to_string(infinite.type_value)}")
+  }
+  match classified {
+    None => None
+    Some(Pointer(..)) if mode == language.Mode.Own => {
+      let _ = move_place(mut state, place: place)
+      Some(lowered.Operand.MovedAddress(place: place.copy()))
+    }
+    Some(Pointer(is_writable, ..)) =>
+      Some(lowered.Operand.Address(place: place.copy(), is_writable: is_writable))
+    Some(_) => match mode {
+      Own => Some(
+        make_owned_operand(
+          mut state,
+          cache: mut cache,
+          layout_env: layout_env,
+          place: place,
+          type_value: type_value,
+        ),
+      )
+      Read | Mut => Some(lowered.Operand.Copy(place: place.copy()))
+    }
+  }
+}
+
+public fn lookup_capability_method(
+  state: mut LoweringState,
+  capability_path: path.ItemPath,
+  name: String,
+) -> Option[CapabilityMethodSlot]
+  uses Panic
+{
+  let methods = read_trait_interface(state.context, trait_path: capability_path).methods
+  var found_slot: Option[UInt64] = None
+  for index in 0..methods.length() {
+    if methods[index].method_name == name {
+      found_slot = Some(index)
+      break
+    }
+  }
+  let slot = match found_slot {
+    Some(index) => index
+    None => Panic.crash("Lower: ${path.show(capability_path)} has no method ${name}")
+  }
+  let signature = interface.read_method_signature(
+    state.context.mir_context.interface_table,
+    owner: capability_path,
+    name: name,
+  )
+  match signature.output {
+    Returns(_) => Some(CapabilityMethodSlot(slot: slot, signature: own signature))
+    Lends(..) => {
+      record_unsupported(
+        mut state,
+        construct: catalog.Construct.LendingCapabilityMethod(
+          capability_path: capability_path.copy(),
+          method_name: name.copy(),
+        ),
+      )
+      None
+    }
+  }
+}
+
+public fn make_entry_signature(
+  context: LoweringContext,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  signature: types.Signature,
+) -> CSignatureResult
+  uses Panic, RunForever
+{
+  let without_receiver = types.Signature(
+    generics: signature.generics.copy(),
+    capability_parameters: signature.capability_parameters.copy(),
+    capture_free_parameters: signature.capture_free_parameters.copy(),
+    receiver: None,
+    parameters: signature.parameters.copy(),
+    output: signature.output.copy(),
+    used_capabilities: signature.used_capabilities.copy(),
+    costs: signature.costs.copy(),
+    modified_parts: signature.modified_parts.copy(),
+    is_specification_only: signature.is_specification_only,
+  )
+  let entry = make_c_signature(
+    context,
+    layout_env: mut layout_env,
+    substitution: types.no_substitution(),
+    parameters: list_interface_parameters(without_receiver),
+    output: signature.output,
+  )
+  var params: List[lowered.Type] = [convention.evidence()]
+  for param in own entry.signature.parameters {
+    mut params.push(own param)
+  }
+  CSignatureResult(
+    signature: lowered.Signature(
+      parameters: own params,
+      result: own entry.signature.result,
+      returns: entry.signature.returns,
+    ),
+    call_result: own entry.call_result,
+  )
+}
+
+public fn extend_evidence(
+  builder: mut emit_c.IrBuilder,
+  site: Option[lowered.Site],
+  capability_path: path.ItemPath,
+  evidence: lowered.Operand,
+) -> lowered.Operand
+  uses Panic
+{
+  match site {
+    Some(resolved_site) if capability_path == panic_capability_path() => {
+      let link = mut builder.allocate_local(lowered.Type.Trace)
+      mut builder.emit(
+        lowered.Statement.Call(
+          target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.TraceLink),
+          arguments: [
+            lowered.Operand.Address(place: lowered.make_local_place(link), is_writable: true),
+            lowered.Operand.Constant(constant: lowered.Constant.Site(site: resolved_site.copy())),
+            evidence.copy(),
+          ],
+          result: lowered.Destination.Discarded,
+        ),
+      )
+      lowered.Operand.Address(place: lowered.make_local_place(link), is_writable: false)
+    }
+    _ => evidence.copy()
+  }
+}
+
+public fn lower_implementation_evidence(
+  state: LoweringState,
+  builder: mut emit_c.IrBuilder,
+  impl_path: path.ItemPath,
+  type_arguments: List[ground.Argument],
+  implementation: lowered.Operand,
+  site: Option[lowered.Site],
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let impl_uses = read_impl_interface(state.context, impl_path: impl_path).impl_uses
+  let captured_capabilities = list_evidence(
+    state.context,
+    substitution: types.no_substitution(),
+    capabilities: impl_uses,
+  )
+  var outer: List[lowered.Operand] = List.with_capacity(captured_capabilities.length())
+  for captured in captured_capabilities {
+    match find_evidence_entry(state.evidence, capability_path: captured) {
+      Some(operand) => mut outer.push(
+        extend_evidence(mut builder, site: site, capability_path: captured, evidence: operand),
+      )
+      None => Panic.crash("Lower: no evidence for ${path.show(captured)} here")
+    }
+  }
+  let slot = mut builder.allocate_local(lowered.Type.Evidence(count: outer.length()))
+  var fill_args: List[lowered.Operand] = [
+    lowered.Operand.Address(place: lowered.make_local_place(slot), is_writable: true),
+    implementation.copy(),
+    lowered.Operand.Constant(
+      constant: lowered.Constant.SymbolAddress(
+        item: lowered.Item.Table(
+          table: lowered.ItemTable.ImplTable(
+            impl_path: impl_path.copy(),
+            type_arguments: type_arguments.copy(),
+          ),
+        ),
+      ),
+    ),
+  ]
+  for entry in own outer {
+    mut fill_args.push(own entry)
+  }
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.EvidenceFill),
+      arguments: own fill_args,
+      result: lowered.Destination.Discarded,
+    ),
+  )
+  lowered.Operand.Address(place: lowered.make_local_place(slot), is_writable: false)
+}
+
+public fn lookup_evidence(
+  state: LoweringState,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  capability_path: path.ItemPath,
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  match find_evidence_entry(state.evidence, capability_path: capability_path) {
+    Some(operand) => operand
+    None => match state.frame.code.enclosing_impl {
+      Some(impl_path) => {
+        let impl_interface = read_impl_interface(state.context, impl_path: impl_path)
+        if impl_interface.implements.trait_path == capability_path {
+          let self_type = ground_type_in(state.context,
+            substitution: state.frame.code.substitution,
+            type_value: impl_interface.for_type,
+          )
+          let implementation = if is_zero_size_in_state(mut layout_env, type_value: self_type) {
+            lowered.Operand.Constant(constant: lowered.Constant.Null)
+          } else {
+            match state.frame.self_place {
+              Some(self_place) =>
+                lowered.Operand.Address(place: self_place.copy(), is_writable: true)
+              None => Panic.crash("Lower: no evidence for ${path.show(capability_path)} here")
+            }
+          }
+          var type_arguments: List[ground.Argument] = []
+          for generic in impl_interface.impl_generics {
+            match types.find_argument(generic.generic, substitution: state.frame.code.substitution) {
+              Some(argument) => mut type_arguments.push(
+                ground_argument_in(state.context,
+                  substitution: types.no_substitution(),
+                  argument: argument,
+                ),
+              )
+              None => Panic.crash("Lower: an unbound parameter of ${path.show(impl_path)}")
+            }
+          }
+          lower_implementation_evidence(
+            state,
+            builder: mut builder,
+            impl_path: impl_path,
+            type_arguments: type_arguments,
+            implementation: implementation,
+            site: None,
+          )
+        } else {
+          Panic.crash("Lower: no evidence for ${path.show(capability_path)} here")
+        }
+      }
+      None => Panic.crash("Lower: no evidence for ${path.show(capability_path)} here")
+    }
+  }
+}
+
+public fn pass_evidence(
+  state: LoweringState,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  site: Option[lowered.Site],
+  capability_path: path.ItemPath,
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let evidence = lookup_evidence(
+    state,
+    layout_env: mut layout_env,
+    builder: mut builder,
+    capability_path: capability_path,
+  )
+  extend_evidence(mut builder, site: site, capability_path: capability_path, evidence: evidence)
+}
+
+public fn pass_capabilities(
+  state: LoweringState,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  site: Option[lowered.Site],
+  capabilities: List[path.ItemPath],
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  if capabilities.is_empty() {
+    return lowered.Operand.Constant(constant: lowered.Constant.Null)
+  }
+  let table = mut builder.allocate_local(
+    lowered.Type.Capabilities(count: capabilities.length()),
+  )
+  var args: List[lowered.Operand] = [
+    lowered.Operand.Address(place: lowered.make_local_place(table), is_writable: true),
+  ]
+  for capability_path in capabilities {
+    mut args.push(
+      lowered.Operand.Constant(
+        constant: lowered.Constant.Capability(capability_path: capability_path.copy()),
+      ),
+    )
+    mut args.push(
+      pass_evidence(
+        state,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        site: site,
+        capability_path: capability_path,
+      ),
+    )
+  }
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Intrinsic(intrinsic: lowered.Intrinsic.CapabilitiesFill),
+      arguments: own args,
+      result: lowered.Destination.Discarded,
+    ),
+  )
+  lowered.Operand.Address(place: lowered.make_local_place(table), is_writable: false)
+}
+
+public fn lacks_assumed_evidence(state: LoweringState, capability_path: path.ItemPath) -> Bool {
+  contains_item_path(state.frame.code.assumed, target: capability_path)
+    && find_evidence_entry(state.evidence, capability_path: capability_path) is None
+}
+
+public fn is_unreachable_call(state: LoweringState, capabilities: List[path.ItemPath]) -> Bool {
+  for capability_path in capabilities {
+    if lacks_assumed_evidence(state, capability_path: capability_path) {
+      return true
+    }
+  }
+  false
+}
+
+public fn lower_indirect_call(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  function_type: ground.FunctionType,
+  value: lowered.Place,
+  site: Option[lowered.Site],
+  places: List[lowered.Place],
+  destination: lowered.Place,
+)
+  uses Panic, RunForever
+{
+  if is_unreachable_call(state, capabilities: function_type.used_capabilities) {
+    emit_unreachable_block(mut builder)
+    return
+  }
+  var passed: List[lowered.Operand] = []
+  let count = function_type.parameters.length().min(places.length())
+  for index in 0..count {
+    let param = function_type.parameters[index]
+    match pass_argument(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      mode: param.mode,
+      type_value: param.value,
+      place: places[index],
+    ) {
+      Some(operand) => mut passed.push(own operand)
+      None => {}
+    }
+  }
+  mut passed.push(
+    pass_capabilities(
+      state,
+      layout_env: mut layout_env,
+      builder: mut builder,
+      site: site,
+      capabilities: function_type.used_capabilities,
+    ),
+  )
+  let signature = match convention.make_function_value_signature(
+    mut layout_env,
+    function_type: function_type,
+  ) {
+    Ok(found) => found
+    Err(infinite) => Panic.crash("Lower: infinite size for ${ground.to_string(infinite.type_value)}")
+  }
+  let call_result = match convention.classify_result(mut layout_env, type_value: function_type.result) {
+    Ok(found) => found
+    Err(infinite) => Panic.crash("Lower: infinite size for ${ground.to_string(infinite.type_value)}")
+  }
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Indirect(
+        code: lowered.Operand.Copy(place: builtin_records.project_function_code(value)),
+        environment: lowered.Operand.Copy(place: builtin_records.project_function_environment(value)),
+        signature: own signature,
+      ),
+      arguments: own passed,
+      result: convention.make_destination(call_result, place: destination.copy()),
+    ),
+  )
+  if function_type.result is Never {
+    emit_unreachable_block(mut builder)
+  }
+}
+
+public fn begin_output(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let out_type = output_type()
+  let output = allocate_temporary(
+    mut state,
+    cache: mut cache,
+    layout_env: layout_env,
+    builder: mut builder,
+    type_value: out_type,
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(place: output.copy(), rvalue: storage.build_empty(out_type)),
+  )
+  output
+}
+
+public fn emit_echo(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  place: lowered.Place,
+  type_value: ground.Type,
+  site: lowered.Site,
+)
+  uses Panic, RunForever
+{
+  let output = begin_output(mut state, cache: mut cache, layout_env: layout_env, builder: mut builder)
+  emit_debug_call(
+    mut layout_env,
+    builder: mut builder,
+    output: lowered.Operand.Address(place: output.copy(), is_writable: true),
+    type_value: type_value,
+    place: place,
+  )
+  mut builder.emit(
+    lowered.Statement.Echo(
+      text: lowered.Operand.Copy(place: storage.project_buffer(output)),
+      length: lowered.Operand.Copy(place: storage.project_length(output)),
+      site: site.copy(),
+    ),
+  )
+}
+
+public fn lower_provided_evidence(
+  state: LoweringState,
+  builder: mut emit_c.IrBuilder,
+  implementation: lowered.Operand,
+  site: Option[lowered.Site],
+  provides: List[ProvidedCapabilityEntry],
+) -> List[EvidenceEntry]
+  uses Panic, RunForever
+{
+  var entries: List[EvidenceEntry] = List.with_capacity(provides.length())
+  for provided in provides {
+    let impl_generics = read_impl_interface(state.context, impl_path: provided.impl_path).impl_generics
+    var type_arguments: List[ground.Argument] = []
+    for generic in impl_generics {
+      match types.find_argument(generic.generic, substitution: provided.arguments) {
+        Some(argument) => mut type_arguments.push(
+          ground_argument_in(state.context,
+            substitution: state.frame.code.substitution,
+            argument: argument,
+          ),
+        )
+        None => Panic.crash("Lower: an unbound parameter of ${path.show(provided.impl_path)}")
+      }
+    }
+    let evidence = lower_implementation_evidence(
+      state,
+      builder: mut builder,
+      impl_path: provided.impl_path,
+      type_arguments: type_arguments,
+      implementation: implementation,
+      site: site,
+    )
+    mut entries.push(
+      EvidenceEntry(capability_path: provided.capability_path.copy(), operand: own evidence),
+    )
+  }
+  entries
+}
+
+public fn lower_item_call(
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  item: lowered.Item,
+  signature: types.Signature,
+  substitution: types.Substitution,
+  arguments: List[CallArgument],
+  lending: List[lowered.Operand] = [],
+  destination: lowered.Place,
+  site: Option[lowered.Site],
+)
+  uses Panic, RunForever
+{
+  let resolved_item = match item {
+    Code(item_path, instantiation, assumed) if assumed.is_empty() => {
+      var missing_assumed: List[path.ItemPath] = []
+      for capability_path in list_conditional_evidence(
+        state.context,
+        substitution: substitution,
+        capabilities: signature.used_capabilities,
+      ) {
+        if find_evidence_entry(state.evidence, capability_path: capability_path) is None {
+          mut missing_assumed.push(capability_path.copy())
+        }
+      }
+      lowered.Item.Code(
+        item_path: item_path.copy(),
+        instantiation: instantiation.copy(),
+        assumed: own missing_assumed,
+      )
+    }
+    _ => item.copy()
+  }
+  let effective_uses = match resolved_item {
+    Code(assumed, ..) => remove_assumed(
+      state.context,
+      substitution: substitution,
+      assumed: assumed,
+      capabilities: signature.used_capabilities,
+    )
+    _ => signature.used_capabilities.copy()
+  }
+  let evidence_paths = list_evidence(
+    state.context,
+    substitution: substitution,
+    capabilities: effective_uses,
+  )
+  if is_unreachable_call(state, capabilities: evidence_paths) {
+    emit_unreachable_block(mut builder)
+    return
+  }
+  let c_sig_result = make_c_signature(
+    state.context,
+    layout_env: mut layout_env,
+    substitution: substitution,
+    parameters: list_interface_parameters(signature),
+    used_capabilities: effective_uses,
+    output: signature.output,
+  )
+  var call_args: List[lowered.Operand] = []
+  for arg in arguments {
+    match pass_argument(
+      mut state,
+      cache: mut cache,
+      layout_env: mut layout_env,
+      mode: arg.mode,
+      type_value: arg.argument_type,
+      place: arg.place,
+    ) {
+      Some(operand) => mut call_args.push(own operand)
+      None => {}
+    }
+  }
+  for cap_path in evidence_paths {
+    mut call_args.push(
+      pass_evidence(
+        state,
+        layout_env: mut layout_env,
+        builder: mut builder,
+        site: site,
+        capability_path: cap_path,
+      ),
+    )
+  }
+  for lend_arg in lending {
+    mut call_args.push(lend_arg.copy())
+  }
+  let returns = c_sig_result.signature.returns
+  mut builder.emit(
+    lowered.Statement.Call(
+      target: lowered.Target.Direct(
+        function_ref: lowered.FunctionRef.Item(item: own resolved_item),
+        signature: own c_sig_result.signature,
+      ),
+      arguments: own call_args,
+      result: convention.make_destination(c_sig_result.call_result, place: destination.copy()),
+    ),
+  )
+  if !returns {
+    emit_unreachable_block(mut builder)
+  }
+}
+
+public fn lower_literal(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  literal: LiteralValue,
+) -> lowered.Operand
+  uses Panic, RunForever
+{
+  let scalar = classify_scalar_in_state(mut layout_env, type_value: type_value)
+  match literal, scalar {
+    IntegerValue(value), Integer(integer) => make_int_constant(integer, value: value)
+    IntegerValue(value), Character => match value.to_uint64() {
+      Some(cp) => lowered.Operand.Constant(
+        constant: lowered.Constant.Character(code_point: UInt32.from_integer(cp)),
+      )
+      None => Panic.crash("Lower: character literal out of range")
+    }
+    FloatValue(value), Float64 => {
+      let raw = value.to_bits()
+      lowered.Operand.Constant(
+        constant: lowered.Constant.Float64(
+          bits: Int64.from_big_endian_bytes(raw.to_big_endian_bytes()),
+        ),
+      )
+    }
+    FloatValue(value), Float32 => {
+      let raw = value.to_float32().to_bits()
+      lowered.Operand.Constant(
+        constant: lowered.Constant.Float32(
+          bits: Int32.from_big_endian_bytes(raw.to_big_endian_bytes()),
+        ),
+      )
+    }
+    _, _ => Panic.crash("Lower: a literal of type ${ground.to_string(type_value)}")
+  }
+}
+
+public fn make_static_literal(
+  context: LoweringContext,
+  type_value: ground.Type,
+  literal: language.Literal,
+) -> lowered.StaticValue
+  uses Panic, RunForever
+{
+  match storage.find_storage_element(type_value) {
+    Some(element) => {
+      var elements: List[lowered.StaticValue] = []
+      match literal {
+        Text(text) => {
+          for index in 0..text.length() {
+            mut elements.push(
+              lowered.StaticValue.StaticScalar(
+                constant: lowered.Constant.Integer(
+                  integer: memory_layout.IntegerType.UInt8,
+                  value: big_int.BigInt.of_uint64(UInt64.from(text.byte(index))),
+                ),
+              ),
+            )
+          }
+        }
+        Elements(items) => {
+          for item in items {
+            mut elements.push(make_static_literal(context, type_value: element, literal: item))
+          }
+        }
+      }
+      let capacity = elements.length()
+      lowered.StaticValue.StaticStorage(
+        element: own element,
+        elements: own elements,
+        capacity: capacity,
+      )
+    }
+    None => match compute_shape_in(context, type_value: type_value) {
+      Ok(Record(fields)) if fields.length() == 1 => match fields[0].member {
+        Typed(part_type) => lowered.StaticValue.StaticRecord(
+          fields: [
+            lowered.StaticField(
+              name: fields[0].name.copy(),
+              value: make_static_literal(context, type_value: part_type, literal: literal),
+            ),
+          ],
+        )
+        Raw(_) => Panic.crash("Lower: a literal of type ${ground.to_string(type_value)}")
+      }
+      Ok(_) => Panic.crash("Lower: a literal of type ${ground.to_string(type_value)}")
+      Err(todo_type) => Panic.crash("Lower: todo type ${path.show(todo_type.item_path)}")
+    }
+  }
+}
+
+public fn lower_literal_place(
+  state: LoweringState,
+  builder: mut emit_c.IrBuilder,
+  type_value: ground.Type,
+  literal: language.Literal,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let built = allocate_local_place(
+    mut builder,
+    lowered_type: lowered.Type.Value(type_value: type_value.copy()),
+  )
+  let static_val = make_static_literal(state.context,
+    type_value: type_value,
+    literal: literal,
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: built.copy(),
+      rvalue: lowered.Rvalue.Data(type_value: type_value.copy(), value: own static_val),
+    ),
+  )
+  built
+}
+
+public fn read_list_parts(context: LoweringContext, type_value: ground.Type) -> ListParts
+  uses Panic, RunForever
+{
+  match compute_shape_in(context, type_value: type_value) {
+    Ok(Record(fields)) if fields.length() == 1 => match fields[0].member {
+      Typed(storage_type) => match storage.find_storage_element(storage_type) {
+        Some(element_type) => ListParts(
+          field_name: fields[0].name.copy(),
+          storage_type: storage_type.copy(),
+          element_type: own element_type,
+        )
+        None => Panic.crash("Lower: ${ground.to_string(type_value)} is not a list")
+      }
+      Raw(_) => Panic.crash("Lower: ${ground.to_string(type_value)} is not a list")
+    }
+    Ok(_) => Panic.crash("Lower: ${ground.to_string(type_value)} is not a list")
+    Err(todo_type) => Panic.crash("Lower: todo type ${path.show(todo_type.item_path)}")
+  }
+}
+
+public fn lower_borrowed_sequence(
+  state: LoweringState,
+  builder: mut emit_c.IrBuilder,
+  sequence_type: ground.Type,
+  buffer: own lowered.Operand,
+  length: own lowered.Operand,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let parts = read_list_parts(state.context, type_value: sequence_type)
+  let borrowed_storage = allocate_local_place(
+    mut builder,
+    lowered_type: lowered.Type.Value(type_value: parts.storage_type.copy()),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: borrowed_storage.copy(),
+      rvalue: storage.build_borrowed(parts.storage_type, buffer: own buffer, length: own length),
+    ),
+  )
+  let borrowed = allocate_local_place(
+    mut builder,
+    lowered_type: lowered.Type.Value(type_value: sequence_type.copy()),
+  )
+  mut builder.emit(
+    lowered.Statement.Assign(
+      place: borrowed.copy(),
+      rvalue: lowered.Rvalue.Build(
+        type_value: sequence_type.copy(),
+        variant: None,
+        fields: [
+          lowered.FieldOperand(
+            name: own parts.field_name,
+            operand: lowered.Operand.Copy(place: own borrowed_storage),
+          ),
+        ],
+      ),
+    ),
+  )
+  borrowed
+}
+
+public fn make_constant_item(
+  state: LoweringState,
+  item_path: path.ItemPath,
+  substitution: types.Substitution,
+) -> lowered.Item
+  uses Panic, RunForever
+{
+  let combined = types.substitute_substitution(state.frame.code.substitution, inner: substitution)
+  var arguments: List[lowered.ParameterArgument] = []
+  for binding in types.list_arguments(combined) {
+    mut arguments.push(
+      lowered.ParameterArgument(
+        parameter: binding.parameter.copy(),
+        argument: ground_argument_in(state.context,
+          substitution: types.no_substitution(),
+          argument: binding.argument,
+        ),
+      ),
+    )
+  }
+  lowered.Item.Constant(item_path: item_path.copy(), arguments: own arguments)
+}
+
+public fn lower_static_constant(
+  state: LoweringState,
+  item_path: path.ItemPath,
+  substitution: types.Substitution,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let item = make_constant_item(state, item_path: item_path, substitution: substitution)
+  let combined = types.substitute_substitution(state.frame.code.substitution, inner: substitution)
+  let constant_type = ground_type_in(state.context,
+    substitution: combined,
+    type_value: interface.read_constant_type(
+      state.context.mir_context.interface_table,
+      item_path: item_path,
+    ),
+  )
+  lowered.Place(
+    root: lowered.Root.Static(item: own item, type_value: own constant_type),
+    projections: [],
+  )
+}
