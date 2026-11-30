@@ -189,24 +189,39 @@ database, so the first check starts warm.
 `truss` keeps a project's results in `.truss/database.sqlite` under the
 project's root. The database records a digest of the stage0 sources of the
 compiler that wrote it, and `truss` deletes a database that a compiler with
-another digest wrote. A compiler built in the worktree has a digest of its
-own, so its first check of `stage1/toolchain` starts cold and proves
-everything again.
+another digest wrote. The digest covers the files under `stage0/`, not where
+the compiler was built. The main checkout's compiler is usually built from
+an older `stage0/` than a new worktree has, so a compiler built in the
+worktree has another digest, and its first check of `stage1/toolchain`
+starts cold and proves everything again.
 
-With `MAIN` set to the main checkout's root, run this from the worktree's
-root:
+Run this from the worktree's root, before the worktree's first check:
 
 ```sh
+MAIN="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
 TRUSS="$MAIN/_build/default/stage0/driver/truss/truss.exe"
+"$TRUSS" check -C "$MAIN/stage1/toolchain/driver" > /dev/null
 mkdir -p stage1/toolchain/.truss
 sqlite3 "$MAIN/stage1/toolchain/.truss/database.sqlite" \
   "VACUUM INTO '$PWD/stage1/toolchain/.truss/database.sqlite'"
 "$TRUSS" check -C stage1/toolchain/prover
 ```
 
+- The check of `driver` in the main checkout reaches every stage1 package
+  and brings the main checkout's database up to date with the code checked
+  out there. The first check there is cold and takes about half an hour;
+  later ones redo only what changed, such as code pulled into `main`. Its
+  diagnostics describe the main checkout, not your change, so the block
+  discards them.
+- The server commits a check's results only when the check finishes, so a
+  copy taken while a check runs in the main checkout lacks that check's
+  results. The server runs one request at a time, so the block's check
+  waits for one that another session started, and the copy follows the
+  commit.
 - Copy with `VACUUM INTO`, not `cp`. The source's server holds the database
   open in WAL mode, so a copy of the file alone can miss committed pages or
-  contain a torn page.
+  contain a torn page. `VACUUM INTO` refuses to overwrite a file, so copy
+  before the worktree's first check writes a database of its own.
 - The main checkout's compiler can lag `main`'s stage0. A stage1 change
   does not need it current, since it matches the database it wrote.
 - A change that edits `stage0/`, or that needs a stage0 change the main
