@@ -3606,6 +3606,57 @@ let () =
           if about_second.facts <> [] then
             Harness.fail "the second query keeps a fact that its goal does not reach"
       | queries -> Harness.fail "%d queries" (List.length queries));
+  Harness.test "prune drops a fact whose premises contradict the goal's premises" (fun () ->
+      let make_symbol label = Logic.Symbol.Variable { label; numbers = [] } in
+      let scrutinee = make_symbol "scrutinee"
+      and other = make_symbol "other"
+      and guard = make_symbol "guard"
+      and stated = make_symbol "stated" in
+      let tests_scrutinee = Logic.equal (Logic.Symbol scrutinee) (Logic.int 0)
+      and tests_other = Logic.equal (Logic.Symbol other) (Logic.int 1) in
+      let earlier_arm = Logic.( &&& ) tests_scrutinee tests_other in
+      let later_arm = Logic.( &&& ) (Logic.Symbol guard) (Logic.not_ earlier_arm) in
+      let under_earlier_arm = Logic.( ==> ) earlier_arm (Logic.Symbol stated)
+      and under_one_test = Logic.( ==> ) tests_scrutinee (Logic.Symbol stated)
+      and without_guard = Logic.( ==> ) (Logic.not_ (Logic.Symbol guard)) (Logic.Symbol stated)
+      and under_later_arm = Logic.( ==> ) later_arm (Logic.Symbol stated) in
+      let pruned =
+        Logic.prune
+          ~find_signature:(fun _ -> None)
+          ~list_axioms:(fun _ -> [])
+          {
+            declarations =
+              [
+                Logic.Constant (scrutinee, Logic.Int);
+                Logic.Constant (other, Logic.Int);
+                Logic.Constant (guard, Logic.Bool);
+                Logic.Constant (stated, Logic.Bool);
+              ];
+            facts = [ under_earlier_arm; under_one_test; without_guard; under_later_arm ];
+            goal = Logic.( ==> ) later_arm (Logic.Symbol stated);
+          }
+      in
+      if pruned.facts <> [ under_one_test; under_later_arm ] then
+        Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
+  Harness.test "prune drops every fact of a goal whose premises contradict each other" (fun () ->
+      let make_symbol label = Logic.Symbol.Variable { label; numbers = [] } in
+      let flag = make_symbol "flag" and stated = make_symbol "stated" in
+      let pruned =
+        Logic.prune
+          ~find_signature:(fun _ -> None)
+          ~list_axioms:(fun _ -> [])
+          {
+            declarations =
+              [ Logic.Constant (flag, Logic.Bool); Logic.Constant (stated, Logic.Bool) ];
+            facts = [ Logic.Symbol stated; Logic.( ==> ) (Logic.Symbol flag) (Logic.Symbol stated) ];
+            goal =
+              Logic.( ==> )
+                (Logic.( &&& ) (Logic.Symbol flag) (Logic.not_ (Logic.Symbol flag)))
+                (Logic.Symbol stated);
+          }
+      in
+      if pruned.facts <> [] then
+        Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
   Harness.test "quantifier traversals visit explicit triggers and shadow bound variables" (fun () ->
       let make_symbol label = Logic.Symbol.Variable { label; numbers = [] } in
       let bound = make_symbol "bound"
@@ -3737,7 +3788,7 @@ let () =
       in
       if answers <> [ Solver.Proven; Solver.Proven ] then
         Harness.fail "a constant of another sort under the same name was not proven");
-  let find_obligation_query ?name text code =
+  let list_obligation_queries ?name text code =
     let packages = Support.setup [ ("app.main", text) ] in
     let declarations = Support.list_declarations packages (Support.parse_module "app.main") in
     let key =
@@ -3753,14 +3804,33 @@ let () =
       Support.read_proofs (Support.make_database packages) (Support.parse_file "app.main") key.key
     with
     | Obligations { obligations; _ } ->
-        List.find_map
+        List.filter_map
           (fun (obligation : Prover.Obligation.t) ->
             if Catalog.Prover_description.find_code obligation.obligation = code then
               Some obligation.query
             else None)
           obligations
-    | Unsupported _ | Not_proven_here -> None
+    | Unsupported _ | Not_proven_here -> []
   in
+  let find_obligation_query ?name text code =
+    List.nth_opt (list_obligation_queries ?name text code) 0
+  in
+  test "the query of an arm of a `match` shares no conditional fact with the first arm's" (fun () ->
+      match
+        list_obligation_queries ~name:"color_from_tag"
+          Fixtures.Prover.tag_conversion_whose_postcondition_is_a_match Ensures
+      with
+      | first :: _ :: _ as queries -> (
+          let last = List.hd (List.rev queries) in
+          let is_conditional = function Logic.Operation (Implies, _) -> true | _ -> false in
+          match
+            List.filter (fun fact -> is_conditional fact && List.mem fact first.facts) last.facts
+          with
+          | [] -> ()
+          | shared ->
+              Harness.fail "the last arm's query holds facts of the first arm's: %s"
+                (String.concat ", " (List.map Logic.show_term shared)))
+      | queries -> Harness.fail "%d obligations of the `ensures`" (List.length queries));
   test "an unknown answer without an uninterpreted sort is not searched further" (fun () ->
       match (find_obligation_query Fixtures.Prover.sum_of_two_cubes Ensures, find_solver ()) with
       | None, _ -> Harness.fail "no obligation of the `ensures`"
@@ -4767,4 +4837,20 @@ let () =
            {\n\
            }\n"
       in
-      expect_proven source)
+      expect_proven source);
+  Harness.test "recursive functions over a recursive type without bounded scalars prove" (fun () ->
+      expect_proven
+        "type Tree =\n\
+        \  | Leaf(name: String)\n\
+        \  | indirect Node(left: Tree, name: String)\n\
+        \  derives Equal, Hash, Ordered\n\n\
+         type Tagged(tag: UInt64, tree: Tree)\n\n\
+         fn holds(tree: Tree) -> Bool {\n\
+        \  match tree {\n\
+        \    Leaf(name: _) => true\n\
+        \    Node(left, name: _) => holds(left)\n\
+        \  }\n\
+         }\n\n\
+         fn check_tagged(tagged: Tagged) -> Bool {\n\
+        \  tagged.tag >= 0 && holds(tagged.tree)\n\
+         }\n")

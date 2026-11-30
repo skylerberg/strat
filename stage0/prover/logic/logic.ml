@@ -135,6 +135,10 @@ module Symbol_table = Hashtbl.Make (Structural_key.Make (struct
   type t = symbol
 end))
 
+module Term_table = Hashtbl.Make (Structural_key.Make (struct
+  type t = term
+end))
+
 let list_children = function
   | Symbol _ | Integer _ | Boolean _ | Bits _ -> []
   | Apply (_, arguments) | Operation (_, arguments) -> arguments
@@ -864,6 +868,48 @@ let list_declared_symbols ~is_declared term =
     term;
   !symbols
 
+let rec list_premises = function
+  | Operation (Implies, [ premise; conclusion ]) ->
+      list_conjuncts premise @ list_premises conclusion
+  | _ -> []
+
+let make_vacuity_test goal =
+  let goal_premises = list_premises goal in
+  let assumed = Term_table.create 64 in
+  List.iter (fun premise -> Term_table.add assumed premise ()) goal_premises;
+  let is_assumed conjunct = Term_table.mem assumed conjunct in
+  let is_refuted = function
+    | Operation (Not, [ negated ]) -> List.for_all is_assumed (list_conjuncts negated)
+    | _ -> false
+  in
+  let is_contradictory_goal = List.exists is_refuted goal_premises in
+  let goal_negations = Term_table.create 16 in
+  List.iter
+    (function
+      | Operation (Not, [ negated ]) -> (
+          match
+            List.filter (fun conjunct -> not (is_assumed conjunct)) (list_conjuncts negated)
+          with
+          | [] -> ()
+          | first_unassumed :: other_unassumed ->
+              Term_table.add goal_negations first_unassumed other_unassumed)
+      | _ -> ())
+    goal_premises;
+  fun fact ->
+    is_contradictory_goal
+    ||
+    let premises = list_premises fact in
+    List.iter (fun premise -> Term_table.add assumed premise ()) premises;
+    let is_vacuous =
+      List.exists
+        (fun premise ->
+          is_refuted premise
+          || List.exists (List.for_all is_assumed) (Term_table.find_all goal_negations premise))
+        premises
+    in
+    List.iter (Term_table.remove assumed) premises;
+    is_vacuous
+
 let prune ~find_signature ~list_axioms query =
   let declared = Symbol_table.create 64 in
   let bodies = Symbol_table.create 8 in
@@ -922,6 +968,7 @@ let prune ~find_signature ~list_axioms query =
               List.exists (fun trigger -> List.for_all (Symbol_table.mem reached) trigger) triggers)
     | _ -> fun () -> List.exists (Symbol_table.mem reached) symbols
   in
+  let is_vacuous = make_vacuity_test query.goal in
   let distinct =
     let alike_by_start = Hashtbl.create 64 in
     List.filter
@@ -937,7 +984,7 @@ let prune ~find_signature ~list_axioms query =
         in
         if is_new then Hashtbl.add alike_by_start start_hash (whole_hash, fact);
         is_new)
-      query.facts
+      (List.filter (fun fact -> not (is_vacuous fact)) query.facts)
   in
   let describe fact =
     let symbols = list_declared_symbols ~is_declared fact in
