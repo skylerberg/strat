@@ -63,7 +63,7 @@ let check_promise_amounts (start : State.frame) promises ~output =
                   let _, returned = Facts.suppose start "returned" in
                   let result = Encoding.arrive returned "result" output in
                   Validity.assume_valid returned output result;
-                  { returned with result = Some result }
+                  State.with_result returned (Some result)
               | Some _ | None -> start
             in
             Validity.check_defined at_return ~holds_when:promise.clause.holds_when amount)
@@ -74,7 +74,7 @@ let check_promise ?cited (frame : State.frame) promise ~(at : State.frame) ~loca
   let amount =
     match promise.clause.bound with
     | Order_of amount | At_most amount | Exactly amount ->
-        snd (Validity.read_specification { at with makes_obligations = false } amount)
+        snd (Validity.read_specification (State.without_obligations at) amount)
   in
   let goal =
     match promise.counter.counting with

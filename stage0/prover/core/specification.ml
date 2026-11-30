@@ -8,7 +8,7 @@ type t = {
 }
 
 let assume_requires (frame : State.frame) specification entries =
-  Facts.restrict frame (Logic.conjunction (List.map snd (specification.list_requires entries)))
+  State.restrict frame (Logic.conjunction (List.map snd (specification.list_requires entries)))
 
 let oblige_each (frame : State.frame) location clauses ~describe =
   List.iter (fun (clause, term) -> Obligations.oblige frame location (describe clause) term) clauses
@@ -30,7 +30,7 @@ let refine (frame : State.frame) location ~by refined entries ~havoc ~describe_e
       (fun (specify, describe) ->
         let by = specify at_call in
         let required = oblige_requires at_call location by entries ~describe in
-        (by, Facts.restrict_unless_proven at_call required))
+        (by, State.restrict_unless_proven at_call required))
       by
   in
   if refined.has_ensures then begin

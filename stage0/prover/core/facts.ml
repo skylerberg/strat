@@ -74,13 +74,14 @@ let define (frame : State.frame) defined value =
     Query.add_scoped_fact frame.query ~bound:frame.bound definition
   else Query.define frame.query defined value
 
-let assume (frame : State.frame) term =
+let assume ?under (frame : State.frame) term =
+  let condition = Option.value under ~default:frame.condition in
   match term with
   | Logic.Boolean true -> ()
   | _ ->
-      if not (Logic.mentions frame.bound term || Logic.mentions frame.bound frame.condition) then
-        Query.assume frame.query ~under:frame.condition term
-      else Query.add_scoped_fact frame.query ~bound:frame.bound (Logic.( ==> ) frame.condition term)
+      if not (Logic.mentions frame.bound term || Logic.mentions frame.bound condition) then
+        Query.assume frame.query ~under:condition term
+      else Query.add_scoped_fact frame.query ~bound:frame.bound (Logic.( ==> ) condition term)
 
 let locate_source environment source origin =
   if is_home_source environment source then Obligation.Node origin else Whole_definition
@@ -95,108 +96,14 @@ let remove_panic (uses : Types.capability_set) =
     uses
 
 let quote (source : State.source) origin : Catalog.Prover.quoted = { key = source.key; origin }
-let empty_costs : State.cost_state = { spent = []; conditional_counters = [] }
-
-let empty_capabilities : State.capability_state =
-  { available = Types.no_capabilities; provided = [] }
-
-let empty_guards : State.recursion_guards =
-  { validating = []; instantiating = []; callees_whose_requires_are_read = [] }
-
-let empty_reading : State.reading_state = { obligation_condition = []; is_reading_callback = false }
-
-let make_empty_frame (environment : State.environment) (query : Query.t) source =
-  {
-    State.environment;
-    query;
-    source;
-    locals = Locals.empty;
-    types = Locals.empty;
-    old_locals = Locals.empty;
-    self = None;
-    old_self = None;
-    result = None;
-    condition = Logic.Boolean true;
-    makes_obligations = true;
-    is_ghost = false;
-    bound = [];
-    binders = [];
-    substitution = Types.no_substitution;
-    self_type = None;
-    aliases = Locals.empty;
-    lends = Locals.empty;
-    callbacks = [];
-    costs = empty_costs;
-    capabilities = empty_capabilities;
-    guards = empty_guards;
-    reading = empty_reading;
-    terminates = environment.terminates;
-    lent_part_type = None;
-    definition_entry = None;
-    visited = None;
-    final_result = None;
-  }
-
-let enter_top_level ?(bound = []) (frame : State.frame) =
-  {
-    frame with
-    condition = Logic.Boolean true;
-    bound;
-    binders = [];
-    makes_obligations = false;
-    aliases = Locals.empty;
-    lends = Locals.empty;
-    costs = empty_costs;
-    capabilities = empty_capabilities;
-    reading = empty_reading;
-  }
 
 let run_once_at_top_level (frame : State.frame) stated run =
-  Query.run_once frame.query stated (fun () -> run (enter_top_level frame))
+  Query.run_once frame.query stated (fun () -> run (State.enter_top_level frame))
 
 let run_in_axiom_scope (frame : State.frame) bound read =
-  let inside = enter_top_level ~bound frame in
+  let inside = State.enter_top_level ~bound frame in
   Query.run_in_scope frame.query bound (fun () -> read inside)
-
-let make_clause_frame ?(locals = Locals.empty) ?(types = Locals.empty) ?old_locals ?(self = None)
-    ?old_self ?(self_type = None) ?(result = None) ?(substitution = Types.no_substitution)
-    ?(callbacks = []) (frame : State.frame) source =
-  let old_locals = Option.value old_locals ~default:locals in
-  let old_self = Option.value old_self ~default:self in
-  {
-    (make_empty_frame frame.environment frame.query source) with
-    locals;
-    types;
-    old_locals;
-    self;
-    old_self;
-    self_type;
-    result;
-    condition = frame.condition;
-    makes_obligations = false;
-    is_ghost = frame.is_ghost;
-    bound = frame.bound;
-    binders = frame.binders;
-    substitution;
-    callbacks;
-    guards = frame.guards;
-    terminates = frame.terminates;
-    definition_entry = frame.definition_entry;
-  }
-
-let bind (frame : State.frame) local ty term =
-  {
-    frame with
-    State.locals = Locals.add local term frame.locals;
-    types = Locals.add local ty frame.types;
-  }
-
-let restrict (frame : State.frame) condition =
-  { frame with State.condition = Logic.( &&& ) frame.condition condition }
-
-let restrict_unless_proven (frame : State.frame) precondition =
-  if frame.makes_obligations then frame else restrict frame precondition
 
 let suppose (frame : State.frame) label =
   let hypothesis = declare_fresh frame label Logic.Bool in
-  (hypothesis, restrict frame hypothesis)
+  (hypothesis, State.restrict frame hypothesis)

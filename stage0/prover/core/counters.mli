@@ -10,7 +10,6 @@ val find_lambda_captures : Query.t -> Logic.term -> Mir.source_local list option
 val assumes_recursive_costs : Query.t -> Logic.term -> bool
 val read_lambda_cost : Query.t -> Logic.term -> Language.Metric.t -> Logic.term option
 val lookup_spent : State.frame -> Costs.counter -> Logic.term
-val stop_counting : State.frame -> State.frame
 val read_condition : State.frame -> Costs.counter -> Types.condition
 val spend : State.frame -> (Costs.counter -> Logic.term) -> State.frame
 val declare_unknown_amount : State.frame -> Costs.counter -> Logic.term

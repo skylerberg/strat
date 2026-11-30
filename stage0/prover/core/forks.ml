@@ -15,12 +15,11 @@ let read_alone (frame : State.frame) branch =
 let read_end_of_every_branch (frame : State.frame) branches alone =
   if List.exists (fun outcomes -> Option.is_none outcomes.ended) alone then None
   else
-    Option.map
-      (fun (ended : State.frame) -> { ended with makes_obligations = frame.makes_obligations })
-      (List.fold_left
-         (fun after_earlier branch -> Option.bind after_earlier branch.read_end)
-         (Some (snd (Facts.suppose { frame with makes_obligations = false } "ended")))
-         branches)
+    State.run_without_obligations frame (fun without ->
+        List.fold_left
+          (fun after_earlier branch -> Option.bind after_earlier branch.read_end)
+          (Some (snd (Facts.suppose without "ended")))
+          branches)
 
 let forget_changes (frame : State.frame) (changed : State.changed_part list) =
   let roots =
@@ -31,9 +30,7 @@ let forget_changes (frame : State.frame) (changed : State.changed_part list) =
 
 let assume_an_outcome (frame : State.frame) (left : State.frame) parts outcomes =
   let amounts =
-    List.map
-      (fun (counter, _) -> (counter, Facts.declare_fresh left "spent" Logic.Int))
-      left.costs.spent
+    List.map (fun (counter, _) -> (counter, Facts.declare_fresh left "spent" Logic.Int)) left.spent
   in
   let describe (at : State.frame) =
     Logic.conjunction

@@ -9,5 +9,4 @@ val lend_part :
   write_back:(State.frame -> Logic.term -> State.frame) ->
   State.lent_part * State.frame
 
-val bind_final : State.frame -> Logic.term -> State.frame
 val read_final_result : State.frame -> Logic.term

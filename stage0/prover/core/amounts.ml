@@ -133,7 +133,7 @@ let find_capability_reach (frame : State.frame) ~(uses : Types.capability_set) c
       Not_reached
       (List.map Types.find_base (Types.list_capabilities uses))
   in
-  reach frame.capabilities.provided uses
+  reach frame.provided uses
 
 let compute_capability_amount (frame : State.frame) ~uses capability counter ~direct =
   match find_capability_reach frame ~uses capability with
@@ -391,9 +391,8 @@ let compute_construction_amount (environment : State.environment) (ty : Types.ty
   | Metric Allocated_bytes -> Logic.Symbol (Logic.Symbol.Block_bytes { type_ = ty; variant })
   | Metric Time | Calls _ -> Costs.zero
 
-let make_static_frame (frame : State.frame) source ~substitution ~self_type =
-  Facts.make_clause_frame (Facts.enter_top_level frame) source ~substitution
-    ~self_type:(Some self_type)
+let make_static_frame (frame : State.frame) source ~substitution =
+  State.make_clause_frame (State.enter_top_level frame) source ~substitution
 
 let is_static ~has_own_generics (amount : Mir.formula) =
   if has_own_generics then Option.is_some (Contracts.find_integer_literal amount)
@@ -412,7 +411,7 @@ let is_static ~has_own_generics (amount : Mir.formula) =
            | Identical _ | Applied _ | Method_cost _ | Map _ | Quantified _ -> false))
 
 let find_static_bound (frame : State.frame) (metric : Language.Metric.t) (clauses : State.clauses)
-    ~has_own_generics ~substitution ~self_type =
+    ~has_own_generics ~substitution =
   let counter = Costs.make_operand_counter metric in
   let substitution = Types.combine_substitutions substitution clauses.bindings in
   List.find_map
@@ -430,7 +429,7 @@ let find_static_bound (frame : State.frame) (metric : Language.Metric.t) (clause
               let bound =
                 snd
                   (Validity.read_specification
-                     (make_static_frame frame clauses.callee ~substitution ~self_type)
+                     (make_static_frame frame clauses.callee ~substitution)
                      amount)
               in
               Some
@@ -460,7 +459,7 @@ let rec drop_parameter_branches parameter_symbols (term : Logic.term) =
     | _ -> None
 
 let find_body_cost (frame : State.frame) (metric : Language.Metric.t) path
-    (signature : Types.signature) ~substitution ~self_type =
+    (signature : Types.signature) ~substitution =
   let has_mut_parameter =
     (match signature.receiver with Some (Language.Mode.Mut, _) -> true | _ -> false)
     || List.exists
@@ -475,44 +474,35 @@ let find_body_cost (frame : State.frame) (metric : Language.Metric.t) path
   with
   | false, Types.Returns declared_output, Some (source, _, _), Some { form = code; _ } -> (
       let counter = Costs.make_operand_counter metric in
-      let base = make_static_frame frame source ~substitution ~self_type in
+      let base = make_static_frame frame source ~substitution in
       let result_type = Types.substitute_erased substitution declared_output in
-      let locals, types, self_term, parameter_symbols =
+      let start, parameter_symbols =
         List.fold_left
-          (fun (locals, types, self_term, parameter_symbols) parameter ->
+          (fun (inside, parameter_symbols) parameter ->
             match code.body.locals.(parameter) with
             | { kind = Source { local; _ }; type_; _ } ->
                 let ty = Types.substitute_erased substitution type_ in
-                let term = Encoding.arrive base "parameter" ty in
-                Validity.assume_valid base ty term;
-                let locals = Locals.add (Core_local local) term locals
-                and types = Locals.add (Core_local local) ty types
-                and self_term = if local = Self then Some term else self_term
+                let term = Encoding.arrive inside "parameter" ty in
+                Validity.assume_valid inside ty term;
+                let inside = State.bind inside (Core_local local) ty term
                 and parameter_symbols =
                   match term with
                   | Logic.Symbol symbol -> symbol :: parameter_symbols
                   | _ -> parameter_symbols
                 in
-                (locals, types, self_term, parameter_symbols)
-            | { kind = Temporary | Lent _; _ } -> (locals, types, self_term, parameter_symbols))
-          (Locals.empty, Locals.empty, None, [])
-          code.body.parameters
+                (inside, parameter_symbols)
+            | { kind = Temporary | Lent _; _ } -> (inside, parameter_symbols))
+          (base, []) code.body.parameters
       in
       let start =
-        {
-          base with
-          locals;
-          types;
-          self = self_term;
-          old_self = self_term;
-          costs = { Facts.empty_costs with spent = [ (counter, Costs.zero) ] };
-        }
+        State.set_costs ~conditional_counters:[] (State.snapshot_entry start)
+          [ (counter, Costs.zero) ]
       in
       let find_spent () =
         match Lambdas.run_lambda_body start ~lambdas:code.lambdas code.body ~type_:result_type with
         | Some (finished, result) ->
             let spent =
-              match (List.assoc_opt counter finished.costs.spent, metric) with
+              match (List.assoc_opt counter finished.spent, metric) with
               | Some spent, Time ->
                   Some (Logic.add spent (Potentials.compute_potential finished result_type result))
               | spent, (Allocations | Allocated_bytes) -> spent
@@ -598,8 +588,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                                 (if clauses.inherited then
                                    Contracts.make_trait_substitution frame.environment.lookups
                                      reference self_type
-                                 else substitution)
-                              ~self_type)
+                                 else substitution))
                           (Contracts.list_clause_sets contract))
                 in
                 match (stated_bound, impl) with
@@ -608,7 +597,7 @@ let find_method_cost_bound (frame : State.frame) (metric : Language.Metric.t) (m
                   when (not has_own_generics)
                        && (Well_known.is Equal trait || Well_known.is Hash trait
                          || Well_known.is Ordered trait || Well_known.is Default trait) ->
-                    find_body_cost frame metric path signature ~substitution ~self_type
+                    find_body_cost frame metric path signature ~substitution
                 | None, _ -> None)
             | None -> None)
         | None -> None)
@@ -675,7 +664,7 @@ let spend_copy ?literal (frame : State.frame) ~(declared : Types.ty) term =
     | literal, _ -> literal
   in
   if
-    frame.costs.spent = []
+    frame.spent = []
     || is_plain frame.environment ty
        && not (may_hold_potential frame.environment frame.query declared)
   then frame

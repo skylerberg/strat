@@ -275,13 +275,10 @@ let rec find_part (environment : State.environment) ty term = function
       Option.bind (find_field_type environment ty None field) (fun field_type ->
           find_part environment field_type (select_field environment ty None field term) fields)
 
-let find_root (frame : State.frame) : Locals.local -> (Types.ty * Logic.term) option = function
-  | Core_local Self -> (
-      match (frame.self_type, frame.self) with Some ty, Some term -> Some (ty, term) | _ -> None)
-  | root -> (
-      match (find_local_type frame root, Locals.find_opt root frame.locals) with
-      | Some ty, Some term -> Some (ty, term)
-      | _ -> None)
+let find_root (frame : State.frame) root =
+  match (find_local_type frame root, Locals.find_opt root frame.locals) with
+  | Some ty, Some term -> Some (ty, term)
+  | _ -> None
 
 let find_changed_part (frame : State.frame) (part : State.changed_part) =
   Option.bind (find_root frame part.root) (fun (ty, term) ->

@@ -22,11 +22,7 @@ let bind_own (frame : State.frame) own =
           Encoding.find_local_type frame (Core_local local) )
       with
       | Some term, Some (Types.Function function_type) ->
-          {
-            frame with
-            callbacks =
-              (term, (function_type, State.Own { name; callback; inherited })) :: frame.callbacks;
-          }
+          State.bind_callback frame term function_type (State.Own { name; callback; inherited })
       | _ -> Facts.raise_bug "the callback parameter `%s` is not a function bound at entry" name)
     frame own
 
@@ -174,8 +170,8 @@ type parameter_contract = (State.source * State.frame * Mir.callback) option
 
 let bind_inputs (frame : State.frame) inputs terms =
   List.fold_left2
-    (fun locals input term -> Locals.add (Core_local input) term locals)
-    frame.old_locals inputs terms
+    (fun frame input term -> State.update_local frame (Core_local input) term)
+    frame inputs terms
 
 let read_clauses (source : State.source) inside clauses =
   List.map
@@ -186,29 +182,17 @@ let read_clauses (source : State.source) inside clauses =
 let read_requires (stated : parameter_contract) arguments =
   match stated with
   | Some (source, inside, { inputs; requires; _ }) ->
-      read_clauses source
-        {
-          inside with
-          locals = bind_inputs inside inputs arguments;
-          self = inside.old_self;
-          makes_obligations = false;
-        }
-        requires
+      let at = State.without_obligations (State.at_entry inside) in
+      read_clauses source (bind_inputs at inputs arguments) requires
   | None -> []
 
 let read_ensures (stated : parameter_contract) ~entries ~exits ~result =
   match stated with
   | Some (source, inside, { inputs; ensures; _ }) ->
-      read_clauses source
-        {
-          inside with
-          locals = bind_inputs inside inputs exits;
-          old_locals = bind_inputs inside inputs entries;
-          self = inside.old_self;
-          result = Some result;
-          makes_obligations = false;
-        }
-        ensures
+      let at = State.without_obligations (State.at_entry inside) in
+      let at = State.snapshot_entry (bind_inputs at inputs entries) in
+      let at = State.with_result (bind_inputs at inputs exits) (Some result) in
+      read_clauses source at ensures
   | None -> []
 
 let find_named (frame : State.frame) path instantiation : State.known_function option =
@@ -231,15 +215,10 @@ let find_named (frame : State.frame) path instantiation : State.known_function o
 
 let number terms = List.mapi (fun position term -> (position, term)) terms
 
-let make_own_contract (frame : State.frame) (inherited : State.callback_context option) callback =
+let make_own_contract (frame : State.frame) (inherited : State.frame option) callback =
   match inherited with
   | None -> Some (frame.source, frame, callback)
-  | Some { source; locals; types; self; self_type; substitution } ->
-      Some
-        ( source,
-          Facts.make_clause_frame frame source ~locals ~types ~old_locals:locals ~self
-            ~old_self:self ~self_type ~substitution,
-          callback )
+  | Some inside -> Some (inside.source, State.in_caller_context ~from:frame inside, callback)
 
 let list_requires (frame : State.frame) (known : State.known_function) arguments =
   match known with
@@ -311,13 +290,13 @@ let check_escaping (frame : State.frame) location known (function_type : Types.f
          (declare_arguments supposed function_type.inputs))
 
 let check_read (frame : State.frame) term =
-  if frame.makes_obligations && not frame.reading.is_reading_callback then
+  if frame.makes_obligations && not frame.is_reading_callback then
     match find_typed frame term with
     | Some (function_type, (Own { callback = { requires = first :: _; _ }; inherited; _ } as known))
       ->
         let source =
           Option.fold ~none:frame.source
-            ~some:(fun (context : State.callback_context) -> context.source)
+            ~some:(fun (inside : State.frame) -> inside.source)
             inherited
         in
         check_escaping frame
@@ -388,16 +367,7 @@ let check_impl_contract (frame : State.frame) ~havoc_modified ~parameter ~functi
     specify_parameter
       (Option.map
          (fun (trait_source, trait_inside, trait_callback) ->
-           ( trait_source,
-             {
-               trait_inside with
-               State.condition = supposed.condition;
-               bound = supposed.bound;
-               binders = supposed.binders;
-               guards = supposed.guards;
-               query = supposed.query;
-             },
-             trait_callback ))
+           (trait_source, State.in_caller_context ~from:supposed trait_inside, trait_callback))
          trait)
   in
   let check_direction ~label ~refined ~by ~locate_requires ~describe_requires ~locate_ensures
@@ -406,7 +376,7 @@ let check_impl_contract (frame : State.frame) ~havoc_modified ~parameter ~functi
     let entries = declare_arguments supposed function_type.inputs in
     let (refined : Specification.t) = refined supposed in
     let at_call =
-      Facts.restrict supposed (Logic.conjunction (List.map snd (refined.list_requires entries)))
+      State.restrict supposed (Logic.conjunction (List.map snd (refined.list_requires entries)))
     in
     let (by : Specification.t) = by at_call in
     let required = by.list_requires entries in
@@ -415,7 +385,7 @@ let check_impl_contract (frame : State.frame) ~havoc_modified ~parameter ~functi
         Obligations.oblige at_call (locate_requires clause) (describe_requires clause) term)
       required;
     let returned =
-      Facts.restrict_unless_proven at_call (Logic.conjunction (List.map snd required))
+      State.restrict_unless_proven at_call (Logic.conjunction (List.map snd required))
     in
     if refined.has_ensures then begin
       let exits, result =

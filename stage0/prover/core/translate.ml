@@ -47,7 +47,7 @@ let merge_outcomes (outcomes : Obligation.outcome list) : Obligation.outcome =
 
 let start_proof ?blocked_holders ?proven_laws (lookups : Lookups.t) (source : State.source) ~current
     =
-  Facts.make_empty_frame
+  State.make_empty_frame
     (make_environment lookups ?blocked_holders ?proven_laws ~home:source.key ~current
        ~terminates:false ~measures:[] ~inherits_precondition:false)
     (Query.create ()) source
@@ -72,26 +72,20 @@ let bind_parameters (empty : State.frame) (parameters : Mir.parameter list) =
     List.fold_left
       (fun frame (parameter : Mir.parameter) ->
         let ty = Encoding.substitute_type frame parameter.type_ in
-        match parameter.local with
-        | Self ->
-            let self = Encoding.arrive frame "self" ty in
-            Validity.assume_valid frame ty self;
-            { frame with self = Some self; self_type = Some ty }
-        | local ->
-            let name = Facts.read_parameter_name parameter in
-            let term = Encoding.arrive frame ("parameter." ^ name) ty in
-            Validity.assume_valid frame ty term;
-            Facts.bind frame (Core_local local) ty term)
+        let prefix =
+          match parameter.local with
+          | Self -> "self"
+          | _ -> "parameter." ^ Facts.read_parameter_name parameter
+        in
+        let term = Encoding.arrive frame prefix ty in
+        Validity.assume_valid frame ty term;
+        State.bind frame (Core_local parameter.local) ty term)
       empty parameters
   in
-  { bound with old_locals = bound.locals; old_self = bound.self }
+  State.snapshot_entry bound
 
 let read_parameter (parameter : Mir.parameter) (at : State.frame) =
-  match
-    match parameter.local with
-    | Self -> at.self
-    | local -> Locals.find_opt (Core_local local) at.locals
-  with
+  match Locals.find_opt (Core_local parameter.local) at.locals with
   | Some term -> term
   | None ->
       Facts.raise_bug "the parameter `%s` of `%s` has no value"
@@ -105,17 +99,13 @@ let bind_parameter_values (entry : State.frame) (clauses : State.clauses) ~subst
     ?result (at : State.frame) =
   let number terms = List.mapi (fun position term -> (position, term)) terms in
   let inside =
-    {
-      (Contracts.make_exit_frame at clauses
-         ~entries:(number (list_values entry))
-         ~exits:(number (list_values at))
-         ~result:(Option.value result ~default:at.result)
-         ~substitution)
-      with
-      old_self = entry.self;
-    }
+    Contracts.make_exit_frame at clauses
+      ~entries:(number (list_values entry))
+      ~exits:(number (list_values at))
+      ~result:(Option.value result ~default:at.result)
+      ~substitution
   in
-  Option.fold ~none:inside ~some:(Lending.bind_final inside) at.final_result
+  Option.fold ~none:inside ~some:(State.with_final_result inside) at.final_result
 
 let assume_precondition (start : State.frame) (source : State.source) ~(own : State.clauses)
     ~(inherited : (State.clauses * State.frame) option) ~trait_requires =
@@ -146,7 +136,7 @@ let assume_precondition (start : State.frame) (source : State.source) ~(own : St
                (Impl_precondition { clause = Facts.quote source requirement.origin })
                term;
              frame)
-           (Facts.restrict start trait_requires)
+           (State.restrict start trait_requires)
            declared_requires);
       let assumed = assume_own () in
       List.iter
@@ -200,7 +190,7 @@ let check_capability_conditions_against_the_trait (start : State.frame) (source 
                           })
                        term;
                      frame)
-                   (Facts.restrict (Facts.restrict start trait_requires) trait_condition)
+                   (State.restrict (State.restrict start trait_requires) trait_condition)
                    conditional.unless))
         own.conditional_uses
   | None -> ()
@@ -209,16 +199,6 @@ let bind_inherited_callbacks (start : State.frame) ~parameters ~(own : State.cla
     ~(inherited : (State.clauses * State.frame) option) =
   match inherited with
   | Some (clauses, inside) when start.environment.inherits_precondition ->
-      let context : State.callback_context =
-        {
-          source = clauses.callee;
-          locals = inside.locals;
-          types = inside.types;
-          self = inside.self;
-          self_type = inside.self_type;
-          substitution = inside.substitution;
-        }
-      in
       Callbacks.bind_own start
         (List.filter_map
            (fun (position, callback) ->
@@ -226,7 +206,7 @@ let bind_inherited_callbacks (start : State.frame) ~parameters ~(own : State.cla
              else
                Option.map
                  (fun (parameter : Mir.parameter) ->
-                   (parameter.local, Facts.read_parameter_name parameter, callback, Some context))
+                   (parameter.local, Facts.read_parameter_name parameter, callback, Some inside))
                  (List.nth_opt parameters position))
            clauses.callbacks)
   | Some _ | None -> start
@@ -382,12 +362,8 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   let output = match signature with Some { output = Returns ty; _ } -> Some ty | _ -> None in
   let start =
     bind_parameters
-      {
-        (Facts.make_empty_frame environment query source) with
-        substitution;
-        is_ghost = is_specification_only;
-        capabilities = { Facts.empty_capabilities with available };
-      }
+      (State.make_empty_frame ~substitution ~is_ghost:is_specification_only ~available environment
+         query source)
       parameters
   in
   let start =
@@ -421,7 +397,7 @@ let bind_entry (run : run) (query : Query.t) (source : State.source) ~path ~subs
   let start =
     match signature with
     | Some { output = Lends (_, part); _ } ->
-        { start with lent_part_type = Some (Encoding.substitute_type start part) }
+        State.with_lent_part_type start (Encoding.substitute_type start part)
     | Some { output = Returns _; _ } | None -> start
   in
   (start, output)
@@ -465,7 +441,7 @@ let enter_function ~substitution ~condition ?ruled_out ?blocked_holders (lookups
             pair_up clauses (list_parameter_values parameters at))
     | None -> (
         fun ?result (at : State.frame) ->
-          match result with Some result -> { at with result } | None -> at)
+          match result with Some result -> State.with_result at result | None -> at)
   in
   let inherited =
     Option.map
@@ -558,7 +534,7 @@ let check_lent_part entered ({ lent_frame; lent_origin } : State.lent_part) =
 
 let bind_returned entered (exit_ : State.function_exit) : State.function_exit =
   if Option.is_some entered.start.lent_part_type then exit_
-  else { exit_ with frame = { exit_.frame with result = exit_.returned } }
+  else { exit_ with frame = State.with_result exit_.frame exit_.returned }
 
 let check_returned_values entered ({ frame; returned; return_origin } : State.function_exit) =
   let exit_location = Facts.locate frame return_origin in
@@ -566,27 +542,19 @@ let check_returned_values entered ({ frame; returned; return_origin } : State.fu
   | Some term, Some output ->
       Validity.check_valid frame exit_location output term ~deep:true ~moment:Returned_value
   | _ -> ());
-  let is_mut (parameter : Mir.parameter) = parameter.mode = Language.Mode.Mut in
-  let mut_self, mut_parameters =
-    List.partition
-      (fun (parameter : Mir.parameter) -> parameter.local = Self)
-      (List.filter is_mut entered.parameters)
-  in
   List.iter
     (fun (parameter : Mir.parameter) ->
-      match
-        ( Locals.find_opt (Core_local parameter.local) frame.locals,
-          Encoding.find_local_type frame (Core_local parameter.local) )
-      with
-      | Some term, Some ty ->
-          Validity.check_valid frame exit_location ty term ~deep:true
-            ~moment:(Mut_parameter_at_return (Facts.read_parameter_name parameter))
-      | _ -> ())
-    mut_parameters;
-  match (mut_self, frame.self, frame.self_type) with
-  | _ :: _, Some self, Some self_type ->
-      Validity.check_valid frame exit_location self_type self ~deep:true ~moment:Self_at_return
-  | _ -> ()
+      if parameter.mode = Language.Mode.Mut then
+        match Encoding.find_root frame (Core_local parameter.local) with
+        | Some (ty, term) ->
+            let moment : Catalog.Prover.invariant_moment =
+              match parameter.local with
+              | Self -> Self_at_return
+              | _ -> Mut_parameter_at_return (Facts.read_parameter_name parameter)
+            in
+            Validity.check_valid frame exit_location ty term ~deep:true ~moment
+        | None -> ())
+    entered.parameters
 
 let check_return entered ({ frame; returned; return_origin } : State.function_exit) =
   let lends = Option.is_some entered.start.lent_part_type in
@@ -601,9 +569,7 @@ let check_return entered ({ frame; returned; return_origin } : State.function_ex
         (fun (promise : Cost_promises.promise) ->
           Cost_promises.check_promise
             ~cited:(promise.written_in.key, promise.clause.origin)
-            frame promise
-            ~at:{ inside with locals = inside.old_locals; self = inside.old_self }
-            ~location:exit_location)
+            frame promise ~at:(State.at_entry inside) ~location:exit_location)
         case.costs)
     entered.cases
 
@@ -687,20 +653,16 @@ let prove_law (start : State.frame) ~substitution ~trait ~for_type ~proofs ~at
     let start =
       if start.environment.inductive_heads = [] then start
       else
-        {
-          start with
-          definition_entry =
-            Some
-              {
-                entry_measures = [];
-                entry_ranks = [];
-                induction_bound =
-                  Termination.find_induction_bound start
-                    (List.mapi
-                       (fun position (type_, value) -> { State.position; type_; value })
-                       (List.combine types terms));
-              };
-        }
+        State.with_definition_entry start
+          {
+            entry_measures = [];
+            entry_ranks = [];
+            induction_bound =
+              Termination.find_induction_bound start
+                (List.mapi
+                   (fun position (type_, value) -> { State.position; type_; value })
+                   (List.combine types terms));
+          }
     in
     let inside = Laws.bind_law_parameters start law_source ~substitution law terms in
     List.iter
@@ -732,17 +694,10 @@ let prove_law (start : State.frame) ~substitution ~trait ~for_type ~proofs ~at
               (start.locals, start.types) parameters
               (List.take (List.length parameters) terms)
           in
-          Facts.restrict start
+          State.restrict start
             (Logic.not_
                (Values.run_ghost_code
-                  {
-                    start with
-                    source = proof_source;
-                    makes_obligations = false;
-                    locals;
-                    types;
-                    substitution = renaming;
-                  }
+                  (State.make_clause_frame start proof_source ~locals ~types ~substitution:renaming)
                   proof)))
         start
         (List.filter_map (fun (name, proof) -> if name = law.name then Some proof else None) proofs)
@@ -824,14 +779,13 @@ let translate_type (lookups : Lookups.t) (source : State.source) ~path =
               Types.Named { path; arguments = Types.list_generic_arguments interface.type_generics }
           | _ -> Facts.raise_bug "%s is not a type" (Path.show path)
         in
-        let start = { start with self_type = Some ty } in
         let evaluated_constants = prove_defaults start path in
         (match Cycles.list_circular_clauses start ~type_:ty with
         | _ :: _ as circular -> List.iter (Cycles.reject_circular_proof start) circular
         | [] ->
             let value_ = Encoding.arrive start "value" ty in
             Validity.assume_parts_valid start ty value_;
-            let at_value = { start with self = Some value_; old_self = Some value_ } in
+            let at_value = State.snapshot_entry (State.bind start (Core_local Self) ty value_) in
             List.iter
               (fun (invariant : Mir.requirement) ->
                 let after, holds = Validity.read_specification at_value invariant.clause in

@@ -1,7 +1,6 @@
-val remove_temporaries : 'a Locals.t -> 'a Locals.t
-
 val run_lambda_body :
   ?enter:(State.frame -> State.frame) ->
+  ?is_ghost:bool ->
   State.frame ->
   lambdas:Mir.body array ->
   Mir.body ->

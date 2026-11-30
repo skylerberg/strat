@@ -20,7 +20,7 @@ let bind_law_parameters frame source ~substitution (law : Mir.law) terms =
       (List.combine law.parameters types)
       terms
   in
-  Facts.make_clause_frame frame source ~locals ~types ~substitution
+  State.make_clause_frame frame source ~locals ~types ~substitution
 
 let bound_law_parameters (frame : State.frame) symbols types ~below =
   match below with

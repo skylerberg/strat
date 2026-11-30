@@ -14,7 +14,7 @@ let run_ghost_code (frame : State.frame) (code : Mir.t) =
     ~finally:(fun () -> state.unfinished <- unfinished)
     (fun () ->
       ignore
-        (Lambdas.run_lambda_body { frame with is_ghost = true } ~lambdas:code.lambdas code.body
+        (Lambdas.run_lambda_body ~is_ghost:true frame ~lambdas:code.lambdas code.body
            ~type_:Types.unit);
       Logic.disjunction state.unfinished)
 
@@ -326,7 +326,7 @@ let evaluate_constant (frame : State.frame) path substitution =
         else Constant { path; type_arguments = List.map snd (Types.list_arguments substitution) }
       in
       Facts.run_once_at_top_level frame (Value_of symbol) (fun top_level ->
-          let empty = Facts.make_clause_frame top_level constant_source ~substitution in
+          let empty = State.make_clause_frame top_level constant_source ~substitution in
           let ty =
             Encoding.substitute_type empty
               (Interface.Definition.read_constant_type top_level.environment.lookups.interface path)

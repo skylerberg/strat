@@ -11,9 +11,7 @@ let run_under_binder :
     (State.frame -> 'read) ->
     State.frame * 'read * (Logic.term -> Logic.term) =
  fun frame bound_symbol sort premise read ->
-  let body_frame =
-    Facts.restrict { frame with binders = (bound_symbol, sort, premise) :: frame.binders } premise
-  in
+  let body_frame = State.under_binder frame bound_symbol sort premise in
   let body, with_facts =
     Query.run_under_binder frame.query bound_symbol (fun () -> read body_frame)
   in
@@ -203,7 +201,7 @@ let quantify_over (frame : State.frame) (quantifier : Language.Quantifier.t)
     (frame, with_facts term)
   in
   let symbol = Query.make_fresh_name frame.query "bound" in
-  let inner = { frame with bound = symbol :: frame.bound } in
+  let inner = State.with_bound frame [ symbol ] in
   let each = Logic.Symbol symbol in
   match range with
   | Range_of_type ty ->

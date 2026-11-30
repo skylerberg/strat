@@ -322,7 +322,7 @@ let require_precondition (frame : State.frame) (site : Invocation.site) requirem
     Obligations.oblige frame (Facts.locate frame site.origin)
       (Intrinsic_requirement { at = Facts.quote frame.source site.origin; requirement })
       condition;
-  Facts.restrict_unless_proven frame condition
+  State.restrict_unless_proven frame condition
 
 let translate_buffer_operation (frame : State.frame) ~(site : Invocation.site)
     (operation : Intrinsic.buffer) element (values : State.passed list) result_type known =
@@ -513,7 +513,7 @@ let read_sequence_element (frame : State.frame) (sequence : Types.ty) term index
   oblige_in_bounds frame ~origin is_in_bounds;
   Validity.note_place frame ~node ~origin (One index);
   let read = index_element frame.environment frame.query element model index in
-  let defined = Facts.restrict_unless_proven frame is_in_bounds in
+  let defined = State.restrict_unless_proven frame is_in_bounds in
   Facts.assume defined (Encoding.make_in_range element read);
   Validity.assume_valid defined element read;
   read

@@ -89,21 +89,11 @@ let oblige_preconditions (frame : State.frame) (callee : Callee.t) (contract : S
   let call : Catalog.Prover.call = { at = location; callee = Some path } in
   let precondition_clauses = Contracts.select_precondition_clauses contract in
   let required =
-    if List.exists (Path.equal path) frame.guards.callees_whose_requires_are_read then
-      Logic.Boolean true
+    if List.exists (Path.equal path) frame.callees_whose_requires_are_read then Logic.Boolean true
     else
       Logic.conjunction
         (oblige_each precondition_clauses
-           (let entry = read_entry_frame frame precondition_clauses in
-            {
-              entry with
-              guards =
-                {
-                  entry.guards with
-                  callees_whose_requires_are_read =
-                    path :: frame.guards.callees_whose_requires_are_read;
-                };
-            })
+           (State.guard_requires (read_entry_frame frame precondition_clauses) path)
            precondition_clauses.requires
            ~make_obligation:(fun (clause : Mir.formula) ~cited ~quoted term ->
              Obligations.oblige ~cited ~holds_when:clause.holds_when frame location
@@ -223,18 +213,8 @@ let enter_instantiation (frame : State.frame) (definition : Callee.definition) =
   if
     List.for_all
       (fun (outer, outer_size) -> (not (Path.equal definition.path outer)) || size < outer_size)
-      frame.guards.instantiating
-  then
-    Some
-      (fun (entered : State.frame) ->
-        {
-          entered with
-          guards =
-            {
-              entered.guards with
-              instantiating = (definition.path, size) :: frame.guards.instantiating;
-            };
-        })
+      frame.instantiating
+  then Some (fun (entered : State.frame) -> State.guard_instantiation entered definition.path size)
   else None
 
 let state_axiom (after : State.frame) (call : call) applied =
@@ -252,8 +232,7 @@ let state_axiom (after : State.frame) (call : call) applied =
           ~group_member:call.callee.group_member ~is_on_bound_values)
       applied
 
-let assume_ensures (call : call) ~(base : State.frame) ~(after : State.frame) ~changed ~applied
-    ~result ~final is_kept =
+let assume_ensures (call : call) ~(after : State.frame) ~changed ~applied ~result ~final is_kept =
   let arguments = list_arguments call.values in
   let proves_the_axiom_domain =
     List.for_all
@@ -281,17 +260,11 @@ let assume_ensures (call : call) ~(base : State.frame) ~(after : State.frame) ~c
   List.fold_left
     (fun defining_term (clauses : State.clauses) ->
       let ensures_frame =
-        {
-          (Contracts.make_exit_frame base clauses ~entries:arguments ~exits ~result:(Some result)
-             ~substitution:(call.definition.substitution_of clauses))
-          with
-          condition = after.condition;
-        }
+        Contracts.make_exit_frame after clauses ~entries:arguments ~exits ~result:(Some result)
+          ~substitution:(call.definition.substitution_of clauses)
       in
       let ensures_frame =
-        match final with
-        | Some final -> Lending.bind_final ensures_frame final
-        | None -> ensures_frame
+        Option.fold ~none:ensures_frame ~some:(State.with_final_result ensures_frame) final
       in
       List.fold_left
         (fun defining_term (clause : Mir.formula) ->
@@ -312,11 +285,7 @@ let spend (call : call) ~(before : State.frame) ~(after : State.frame) ~changed 
   Amounts.spend_contract_call ~before ~after call.site call.callee call.definition call.contract
     call.values ~changed ~result ~result_type:call.declared_result_type ~final
     ~is_recursive:call.is_recursive ~bind_frame:(fun clauses ->
-      {
-        (read_entry_frame call.definition call.values before clauses) with
-        result = Some result;
-        condition = after.condition;
-      })
+      State.with_result (read_entry_frame call.definition call.values after clauses) (Some result))
 
 let end_lend (call : call) ~applied ~result ~where_lent (ended : State.frame) final =
   let havoc =
@@ -335,8 +304,8 @@ let end_lend (call : call) ~applied ~result ~where_lent (ended : State.frame) fi
   Option.iter
     (fun enter ->
       ignore
-        (assume_ensures call ~base:(enter ended) ~after:(enter after) ~changed ~applied ~result
-           ~final:(Some final) (fun clause -> not (Lending.holds_where_lent clause))))
+        (assume_ensures call ~after:(enter after) ~changed ~applied ~result ~final:(Some final)
+           (fun clause -> not (Lending.holds_where_lent clause))))
     (enter_instantiation call.at_call call.definition);
   let after = spend call ~before:ended ~after ~changed ~result ~final:(Some final) in
   havoc.end_writes after;
@@ -395,16 +364,14 @@ let call_contract (frame : State.frame) (site : Invocation.site) (callee : Calle
     match result with
     | Logic.Apply (symbol, _) -> Query.note_withheld frame.query symbol definition.path
     | _ -> ()
-  else Validity.assume_valid (Facts.restrict_unless_proven after required) call.result_type result;
+  else Validity.assume_valid (State.restrict_unless_proven after required) call.result_type result;
   assume_changed_validity after values ~changed ~left_valid:None;
   let defining_term =
     Option.bind (enter_instantiation frame definition) (fun enter ->
         state_axiom (enter after) call applied;
         if is_unspecified_application then None
         else
-          let assume =
-            assume_ensures call ~base:(enter frame) ~after:(enter after) ~changed ~applied ~result
-          in
+          let assume = assume_ensures call ~after:(enter after) ~changed ~applied ~result in
           match contract.result_kind with
           | `Lends -> (
               let where_lent = assume ~final:(Some result) Lending.holds_where_lent in
@@ -528,7 +495,7 @@ let call_function_value (frame : State.frame) (site : Invocation.site) ~through
     if Callbacks.is_in_the_logic function_type then begin
       let term = Callbacks.apply_function function_type called entries in
       Facts.assume
-        (Facts.restrict_unless_proven frame is_defined)
+        (State.restrict_unless_proven frame is_defined)
         (Encoding.make_in_range result_type term);
       term
     end
@@ -538,14 +505,14 @@ let call_function_value (frame : State.frame) (site : Invocation.site) ~through
     frame.is_ghost && not (Types.states_no_allocation function_type.costs)
   in
   if not is_unspecified_application then
-    Validity.assume_valid (Facts.restrict_unless_proven frame is_defined) result_type result;
+    Validity.assume_valid (State.restrict_unless_proven frame is_defined) result_type result;
   let frame =
     Amounts.spend_indirect_call ~before ~after:frame ~location function_type called values
       ~changed:(List.rev havoc.written) ~result_type:declared_result_type ~result
   in
   if not is_unspecified_application then
     Callbacks.assume_returned
-      (Facts.restrict_unless_proven frame is_defined)
+      (State.restrict_unless_proven frame is_defined)
       function_type called ~entries
       ~exits:(List.map (find_written havoc) values)
       ~result;

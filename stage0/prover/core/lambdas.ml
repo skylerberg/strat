@@ -134,28 +134,21 @@ let generalize_lambda (frame : State.frame) ~capture_free (function_type : Types
         (Logic.forall ?trigger (parameters, wrap statement)))
     (List.map lift execution.shown @ exited)
 
-let remove_temporaries locals =
-  Locals.filter
-    (fun key _ -> match key with Locals.Mir_local _ -> false | Core_local _ -> true)
-    locals
-
 let bind_parameters (frame : State.frame) (code : Mir.body) terms =
   List.fold_left2
     (fun inside parameter term ->
       let info = code.locals.(parameter) in
-      Facts.bind inside
+      State.bind inside
         (Locals.make_key code.locals parameter)
         (Encoding.substitute_type inside info.type_)
         term)
     frame code.parameters terms
 
-let run_lambda_body ?(enter = Fun.id) (frame : State.frame) ~(lambdas : Mir.body array)
+let run_lambda_body ?(enter = Fun.id) ?is_ghost (frame : State.frame) ~(lambdas : Mir.body array)
     (body : Mir.body) ~type_ =
   let inside =
     enter
-      (Obligations.set_available
-         { frame with locals = remove_temporaries frame.locals }
-         Types.no_capabilities)
+      (State.enter_body ~remove_temporaries:true ?is_ghost ~available:Types.no_capabilities frame)
   in
   let exits =
     Facts.run_in_source frame (fun () -> frame.environment.run_body inside ~lambdas body)
@@ -166,7 +159,7 @@ let run_lambda_body ?(enter = Fun.id) (frame : State.frame) ~(lambdas : Mir.body
          (fun (exit_ : State.function_exit) -> (exit_.frame, exit_.returned))
          exits.returns)
   with
-  | Some (returned, Some term) -> Some ({ frame with costs = returned.costs }, term)
+  | Some (returned, Some term) -> Some (State.copy_costs ~from:returned frame, term)
   | Some (_, None) | None -> None
 
 let run_code (frame : State.frame) (code : Mir.t) ~type_ =
@@ -211,11 +204,11 @@ let compute_range_clause (frame : State.frame) (function_type : Types.function_t
   let value_type = Encoding.substitute_type frame value_type in
   if Types.list_value_ranges value_type = [] then Ok None
   else
-    let inner = { frame with bound = bound_names @ frame.bound; makes_obligations = false } in
+    let inner = State.without_obligations (State.with_bound frame bound_names) in
     let inner_stated =
       Option.map
         (fun (source, (inside : State.frame), callback) ->
-          (source, { inside with bound = bound_names @ inside.bound }, callback))
+          (source, State.with_bound inside bound_names, callback))
         stated
     in
     let mark = Query.mark frame.query in
@@ -250,12 +243,8 @@ let find_lambda_definition (frame : State.frame) (function_type : Types.function
       try
         run_lambda_body
           ~enter:(fun inside -> bind_parameters inside written.code entries)
-          {
-            (Counters.stop_counting supposed) with
-            bound = bound_names @ frame.bound;
-            makes_obligations = false;
-            result = None;
-          }
+          (State.without_obligations
+             (State.with_bound (State.with_result (State.stop_counting supposed) None) bound_names))
           ~lambdas:written.lambdas written.code
           ~type_:(Encoding.substitute_type frame function_type.output)
       with Facts.Unsupported _ -> None
@@ -295,7 +284,7 @@ let find_lambda_definition (frame : State.frame) (function_type : Types.function
             let mentions_binder (name, _, _) = Logic.mentions [ name ] defined_by_position in
             let term =
               Facts.declare_value_symbol
-                { frame with binders = List.filter mentions_binder frame.binders }
+                (State.filter_binders frame mentions_binder)
                 symbol
                 (Encoding.sort_of (Types.Function function_type))
             in
@@ -343,7 +332,7 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
       (Callbacks.find_logic_link function_type term)
   in
   let fast_definition =
-    if (not frame.makes_obligations) && frame.costs.spent = [] && states_application then
+    if (not frame.makes_obligations) && frame.spent = [] && states_application then
       find_lambda_definition frame function_type written ~stated
     else None
   in
@@ -353,7 +342,7 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
       (frame, term)
   | None ->
       let called, supposed = Facts.suppose frame "called" in
-      let inside = { supposed with result = None } in
+      let inside = State.with_result supposed None in
       let start = Query.mark frame.query in
       let arguments = Callbacks.declare_arguments inside function_type.inputs in
       List.iter
@@ -384,13 +373,9 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
       in
       let body_frame =
         bind_parameters
-          (Obligations.set_available
-             {
-               inside with
-               locals = remove_temporaries inside.locals;
-               terminates = not (Types.may_use (Built_in Run_forever) available);
-             }
-             available)
+          (State.enter_body ~remove_temporaries:true ~available
+             ~terminates:(not (Types.may_use (Built_in Run_forever) available))
+             inside)
           written.code arguments
       in
       let returns =
@@ -445,7 +430,7 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
       let captures = list_captured_locals written in
       let term =
         let defined =
-          if states_application && (frame.makes_obligations || frame.costs.spent <> []) then
+          if states_application && (frame.makes_obligations || frame.spent <> []) then
             find_lambda_definition frame function_type written ~stated
           else None
         in
@@ -467,21 +452,18 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
 
 let translate_lambda (frame : State.frame) ~(site : Invocation.site) (written : State.lambda_code)
     ~stated =
-  let find_captured (local : Mir.source_local) =
-    match local with Self -> frame.self | local -> Locals.find_opt (Core_local local) frame.locals
-  in
   if
     frame.bound <> []
     && List.for_all
          (fun capture ->
-           match find_captured capture with
+           match Locals.find_opt (Core_local capture) frame.locals with
            | Some term -> not (Logic.mentions frame.bound term)
            | None -> false)
          (list_captured_locals written)
   then
     let _, term =
       read_lambda ~capture_free:true
-        { frame with binders = []; condition = Logic.Boolean true }
+        (State.outside_binders ~clear_binders:true frame)
         ~site written ~stated
     in
     (frame, term)
