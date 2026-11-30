@@ -111,9 +111,17 @@ let () =
       | actual when List.mem "patterns.not_covered" actual ->
           Harness.fail "found [%s]" (String.concat "; " actual)
       | _ -> ());
-  Harness.test "a let whose type reaches an unresolved field type reports nothing more" (fun () ->
-      match list_codes Fixtures.Patterns.let_on_a_type_that_reaches_an_unresolved_field with
+  Harness.test "a match on a type whose field failed to resolve reports nothing more" (fun () ->
+      match list_codes Fixtures.Patterns.match_on_a_type_with_an_unresolved_field with
       | [ "resolve.unknown_name" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
+  Harness.test "a let whose type reaches an unresolved field type still reports that it can fail"
+    (fun () ->
+      match
+        List.sort compare
+          (list_codes Fixtures.Patterns.let_on_a_type_that_reaches_an_unresolved_field)
+      with
+      | [ "patterns.refutable"; "resolve.unknown_name" ] -> ()
       | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "code that builds a type that failed to parse reports nothing more" (fun () ->
       List.iter
@@ -152,27 +160,3 @@ let () =
   Harness.test "character literals and ranges cover their values" (fun () ->
       expect_one_diagnostic Fixtures.Patterns.character_range_and_literal_arms
         "patterns.unreachable_arm")
-
-let mutually_recursive_types count =
-  let name index = Printf.sprintf "Node%d" index in
-  let declare index =
-    let fields =
-      List.filter_map
-        (fun other ->
-          if other = index then None
-          else Some (Printf.sprintf "child%d: List[%s]" other (name other)))
-        (List.init count Fun.id)
-    in
-    Printf.sprintf "type %s(%s)\n" (name index) (String.concat ", " fields)
-  in
-  String.concat "" (List.init count declare)
-  ^ "fn count(node: Node0) -> UInt64 {\n\
-    \  match node {\n\
-    \    (child1, ..) => child1.length()\n\
-    \    _ => 0\n\
-    \  }\n\
-     }\n"
-
-let () =
-  Harness.test "an unreachable arm over many mutually recursive types visits each type once"
-    (fun () -> expect_one_diagnostic (mutually_recursive_types 12) "patterns.unreachable_arm")

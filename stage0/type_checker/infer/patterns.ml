@@ -297,22 +297,6 @@ let read_operand_type : Core.operand -> Types.ty = function
   | Place core_place -> Core_walk.compute_place_type core_place
   | Value value -> value.type_
 
-let has_error context types =
-  let visited = ref [] in
-  let rec contains_error = function
-    | Types.Error _ | Types.Hole -> true
-    | Types.Named { path; arguments } -> (
-        List.exists (function Types.Type type_ -> contains_error type_ | _ -> false) arguments
-        || (not (List.exists (Path.equal path) !visited))
-           &&
-           let () = visited := path :: !visited in
-           match Interface.Definition.find_type_interface context.lookups.interface path with
-           | Some interface -> List.exists contains_error (Types.list_field_types interface)
-           | None -> false)
-    | _ -> false
-  in
-  List.exists contains_error types
-
 let rec list_or_patterns (written : Core.pattern) =
   match written.kind with
   | Alternatives alternatives ->
@@ -413,7 +397,8 @@ let rec names_unevaluated_constant context (written : Core.pattern) =
   | Alternatives alternatives -> List.exists (names_unevaluated_constant context) alternatives
   | Wildcard | Bind _ | Literal _ | Equal_to _ -> false
 
-let check_match context (node : Core.expression) types (arms : Core.arm list) =
+let check_match context (node : Core.expression) scrutinees (arms : Core.arm list) =
+  let types = List.map read_operand_type scrutinees in
   if
     List.exists
       (fun (arm : Core.arm) -> List.exists (names_unevaluated_constant context) arm.patterns)
@@ -497,24 +482,15 @@ let check_irrefutable context (written : Core.pattern) : Catalog.Inference.t lis
 
 let check_definition context (definition : Core.definition) =
   let diagnostics = ref [] in
-  let report_unless_error types = function
-    | [] -> ()
-    | site_diagnostics ->
-        if not (has_error context types) then
-          diagnostics := List.rev_append site_diagnostics !diagnostics
-  in
-  let report_refutable (written : Core.pattern) =
-    report_unless_error [ written.type_ ] (check_irrefutable context written)
-  in
+  let report site_diagnostics = diagnostics := List.rev_append site_diagnostics !diagnostics in
+  let report_refutable written = report (check_irrefutable context written) in
   Core_walk.walk_definition
     {
       Core_walk.ignore_all with
       expression =
         (fun (node : Core.expression) ->
           match node.kind with
-          | Match { scrutinees; arms; _ } ->
-              let types = List.map read_operand_type scrutinees in
-              report_unless_error types (check_match context node types arms)
+          | Match { scrutinees; arms; _ } -> report (check_match context node scrutinees arms)
           | Lambda { parameters; _ } -> List.iter report_refutable parameters
           | _ -> ());
       statement =
