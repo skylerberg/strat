@@ -104,3 +104,64 @@ let build ~output =
       (Report.make_document report [ ("output", Json.String (Shown_path.show_path output)) ])
   else Output.printf "Built %s.\n" (Shown_path.show_path output);
   Outcome.Exit 0
+
+let read_nonempty_env variable =
+  match Sys.getenv_opt variable with Some value when value <> "" -> Some value | _ -> None
+
+let resolve_install_bin_directory ~root =
+  match root with
+  | Some directory -> Filename.concat (Shown_path.normalize directory) "bin"
+  | None -> (
+      match read_nonempty_env "TRUSS_BIN" with
+      | Some directory -> Shown_path.normalize directory
+      | None -> (
+          match read_nonempty_env "TRUSS_HOME" with
+          | Some directory -> Filename.concat (Shown_path.normalize directory) "bin"
+          | None -> (
+              match read_nonempty_env "HOME" with
+              | Some home -> Filename.concat (Filename.concat home ".truss") "bin"
+              | None ->
+                  Outcome.raise_cannot_run
+                    "No install directory: set HOME, TRUSS_HOME, or TRUSS_BIN, or pass --root.")))
+
+let validate_binary_name name =
+  if name = "" || name = "." || name = ".." || String.contains name '/' then
+    Outcome.raise_cannot_run "Invalid binary name `%s`." name;
+  name
+
+let is_directory_on_path directory =
+  let target = Shown_path.resolve_real_path directory in
+  match read_nonempty_env "PATH" with
+  | None -> false
+  | Some path_value ->
+      List.exists
+        (fun entry -> entry <> "" && Shown_path.resolve_real_path entry = target)
+        (String.split_on_char ':' path_value)
+
+let install ~path ~root ~name =
+  let snapshot, packages = Command_packages.load (Option.value path ~default:".") in
+  let package = Command_packages.require_one packages in
+  let binary_name = validate_binary_name (Option.value name ~default:(Path.show_package package)) in
+  let bin_directory = resolve_install_bin_directory ~root in
+  File_system.make_directory bin_directory;
+  let destination = Filename.concat bin_directory binary_name in
+  let staging =
+    Filename.concat bin_directory (Printf.sprintf ".%s.%d.partial" binary_name (Unix.getpid ()))
+  in
+  let report =
+    Fun.protect
+      ~finally:(fun () -> File_system.remove staging)
+      (fun () ->
+        let _, report = build_program snapshot packages Release ~output:staging ~is_kept:false in
+        Sys.rename staging destination;
+        report)
+  in
+  if Output.json () then
+    Json.print (Report.make_document report [ ("output", Json.String destination) ])
+  else begin
+    Output.printf "Installed %s.\n" destination;
+    if not (is_directory_on_path bin_directory) then
+      Output.eprintf "Note: %s is not in PATH. Add it to PATH to run %s directly.\n" bin_directory
+        binary_name
+  end;
+  Outcome.Exit 0
