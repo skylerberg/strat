@@ -26,16 +26,13 @@ and check_lent_part state env (value : Syntax.expression) : Types.ty =
   | Some (Lends (mode, part)) ->
       let inner =
         match value.kind with
-        | Mode (_, inner)
-          when Option.is_none
-                 (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-            State.note_mode_keyword state value inner;
-            inner
+        | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) -> inner
         | _ -> value
       in
       Hashtbl.replace state.yielded inner.id (match mode with Mut -> Mut | Read | Own -> Read);
       let actual = check_expression state env ~expected:part inner in
-      if inner != value then if mode = Mut then Modes.mutate state env ~by:Passed_mut inner;
+      if inner != value then
+        Modes.check_keyword_operand state env ~keyword:value ~mutates:(mode = Mut) inner;
       Conversions.coerce state env inner ~actual ~expected:part;
       actual
   | _ -> check_expression_kind state env value
@@ -106,19 +103,14 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
   | With (base, updates) -> Calls.check_record_update state env value base updates
   | Prefix (operator, inner) -> Operators.check_prefix state env ?expected value operator inner
   | Mode (mode, inner) ->
-      State.note_mode_keyword state value inner;
-      (match Places.find_keyword_operation state.State.resolved state.State.tables inner with
+      (match Places.find_keyword_operation inner with
       | Some (call_id, _) ->
           state.keyword_modes <-
             (call_id, match mode with Mut -> Language.Mode.Mut | Own -> Language.Mode.Own)
             :: state.keyword_modes
       | None -> ());
       let type_ = check_expression state env ?expected inner in
-      if
-        mode = Mut
-        && Option.is_none
-             (Places.find_keyword_operation state.State.resolved state.State.tables inner)
-      then Modes.mutate state env ~by:Passed_mut inner;
+      Modes.check_keyword_operand state env ~keyword:value ~mutates:(mode = Mut) inner;
       type_
   | Binary { operator; left; right; _ } ->
       Operators.check_binary state env ?expected value operator left right

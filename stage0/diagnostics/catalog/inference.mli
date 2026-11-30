@@ -275,6 +275,7 @@ type t =
       keyword : Language.Mode.t;
     }
   | Not_assignable_place of { at : Source.origin }
+  | Not_a_place of { at : Source.origin }
   | Mode_on_read_argument of { at : Source.origin; recipient : recipient }
   | Missing_mut_argument of { at : Source.origin; recipient : recipient }
   | Lent_read_only_argument of { at : Source.origin; recipient : recipient }

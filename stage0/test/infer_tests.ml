@@ -1221,9 +1221,37 @@ let () =
   Harness.test "a call cannot be assigned" (fun () ->
       expect_one_diagnostic Fixtures.Infer.assignment_to_a_call "types.not_assignable"
         ~says:"Only a place, such as a variable, a field, or an element, can be assigned.");
+  Harness.test "mut before a call to a function is an error" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.mut_before_a_function_call "types.not_a_place");
+  Harness.test "mut before a local's field and method call is a place" (fun () ->
+      expect_fine Fixtures.Infer.mut_push_onto_a_var_list);
+  Harness.test "a ? after a call with a mode keyword works on its result" (fun () ->
+      expect_fine Fixtures.Infer.question_mark_after_a_mut_pop);
+  Harness.test "a ? before any method call does not make a place" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.mut_call_through_a_question_mark "types.not_a_place");
+  Harness.test "a receiver passed to a method called by its path can be a keyword operation"
+    (fun () -> expect_fine Fixtures.Infer.path_call_receiver_lent_by_a_keyword_operation);
+  Harness.test "a member constant takes a mode keyword, as a module constant does" (fun () ->
+      expect_fine Fixtures.Infer.own_before_a_member_constant);
+  Harness.test "a law's parameter is a place, so a proof cannot pass it `mut`" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.law_proof_passing_a_parameter_mut
+        "types.not_in_specification");
   Harness.test "a mode keyword before a call that is assigned is reported once, as not a place"
-    (fun () ->
-      expect_one_diagnostic Fixtures.Infer.mut_before_an_assigned_call "resolve.not_a_place");
+    (fun () -> expect_one_diagnostic Fixtures.Infer.mut_before_an_assigned_call "types.not_a_place");
+  List.iter
+    (fun (written, text) ->
+      Harness.test
+        ("a mode keyword before a temporary is reported once, as not a place: " ^ written)
+        (fun () -> expect_one_diagnostic text "types.not_a_place"))
+    [
+      ("an argument that is read", Fixtures.Infer.own_before_a_call_passed_to_a_read);
+      ("an argument passed `own`", Fixtures.Infer.mut_before_a_call_passed_own);
+      ("a function's name", Fixtures.Infer.mut_before_a_function_name);
+      ("the iterable of a loop", Fixtures.Infer.mut_before_an_iterated_call);
+      ("a scrutinee", Fixtures.Infer.mut_before_a_matched_call);
+      ("the receiver of a method called by its path", Fixtures.Infer.mut_before_a_receiver_call);
+      ("the part that a function lends", Fixtures.Infer.mut_before_a_lent_call);
+    ];
   List.iter
     (fun (written, text, says) ->
       Harness.test ("a mode keyword before an assigned place is redundant: " ^ written) (fun () ->

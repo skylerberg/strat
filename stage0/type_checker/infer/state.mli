@@ -196,6 +196,5 @@ val declare_compiled :
 val find_target : state -> Syntax.name -> Resolve.target option
 val find_head : state -> Syntax.expression -> Resolve.head option
 val make_shown : state -> Types.ty -> Catalog.Inference.shown
-val note_mode_keyword : state -> Syntax.expression -> Syntax.expression -> unit
 val find_local_type : state -> Syntax.name -> Types.ty option
 val find_local : state -> Syntax.name -> local option

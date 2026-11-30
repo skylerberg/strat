@@ -1,10 +1,11 @@
 val find_target : Resolve.resolved -> Syntax.name -> Resolve.target option
 val is_member_constant : Tables.t -> Syntax.expression -> bool
 val is_place : Resolve.resolved -> Tables.t -> Syntax.expression -> bool
+val find_keyword_operation : Syntax.expression -> (Syntax.id * Syntax.expression) option
 
-val find_keyword_operation :
-  Resolve.resolved -> Tables.t -> Syntax.expression -> (Syntax.id * Syntax.expression) option
+type keyword_operand = Operation of { receiver : Syntax.expression } | Place | Temporary
 
+val classify_keyword_operand : Resolve.resolved -> Tables.t -> Syntax.expression -> keyword_operand
 val find_lent_mode : Resolve.resolved -> Tables.t -> Syntax.expression -> Language.Mode.t option
 val is_plain_string_literal : Syntax.expression -> bool
 val is_borrowed : Resolve.resolved -> Tables.t -> Syntax.expression -> bool

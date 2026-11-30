@@ -305,14 +305,17 @@ and check_static_call state env ?expected (value : Syntax.expression) type_ (mem
               | receiver :: rest ->
                   let inner =
                     match receiver.value.kind with
-                    | Mode (_, inner) ->
-                        State.note_mode_keyword state receiver.value inner;
+                    | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) ->
                         inner
                     | _ -> receiver.value
                   in
                   let receiver_type = Hooks.check_expression state env inner in
                   let receiver_head = Conversions.read_actual_head state inner receiver_type in
-                  if inner != receiver.value then State.record state receiver.value receiver_type;
+                  if inner != receiver.value then begin
+                    State.record state receiver.value receiver_type;
+                    Modes.check_keyword_operand state env ~keyword:receiver.value ~mutates:false
+                      inner
+                  end;
                   let receiver_as_self =
                     match Types.find_list_of_array receiver_head with
                     | Some list when Types.is_well_known List type_ -> list
@@ -498,6 +501,7 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
   let place =
     Places.is_place state.State.resolved state.State.tables base || Option.is_some lent_mode
   in
+  let is_keyword_on_temporary = Option.is_some keyword_mode && not place in
   let find_method_receiver : Name_lookup.resolved_method -> Language.Mode.t option = function
     | Type_method method_path | List_method method_path -> (
         match Instantiation.find_function_signature state.signatures state.lookups method_path with
@@ -562,6 +566,7 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
           | Some ((Mut | Own) as receiver) when is_view_receiver && not view_implements ->
               State.make_error_type state
                 (View_receiver { at = Written member.id; name = member.text; receiver })
+          | Some _ when is_keyword_on_temporary -> invoke resolved
           | Some Read -> (
               match keyword_mode with
               | None -> invoke resolved

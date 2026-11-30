@@ -106,7 +106,6 @@ module Code : sig
     | Intrinsic_import
     | Shadowed_name
     | Duplicate_definition
-    | Not_a_place
     | Not_generic
     | Not_a_constant
     | Alternative_bindings
@@ -148,6 +147,7 @@ module Code : sig
     | Upper_bound_in_exact_bound
     | Cost_of_other_resource
     | Not_assignable
+    | Not_a_place
     | Wrong_try
     | Not_a_record
     | Not_a_tuple_type

@@ -1764,9 +1764,7 @@ and build_statement_kind form env (written : Syntax.statement) : Core.statement_
   | For { mode = running; pattern = written_pattern; iterable; clauses; body; _ } ->
       let inner =
         match iterable.kind with
-        | Mode (_, inner)
-          when Option.is_none (Places.find_keyword_operation form.resolved form.tables inner) ->
-            inner
+        | Mode (_, inner) when Option.is_none (Places.find_keyword_operation inner) -> inner
         | _ -> iterable
       in
       let pattern = build_pattern form written_pattern in

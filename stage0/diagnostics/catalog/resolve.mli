@@ -53,7 +53,6 @@ type t =
   | Not_a_constant of { name : Source.origin; written : string }
   | Null of { name : Source.origin; written : string }
   | Not_generic of { value : Source.origin; function_ : string }
-  | Not_a_place of { written : Source.origin }
   | Shadowed of { name : Source.origin; written : string; existing : binding }
   | Shadowed_in_branch of { branch : Source.origin; block : branching_block; written : string }
   | Prelude_definition of { name : Source.origin; written : string }

@@ -126,10 +126,7 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
       State.reject_in_formula state env (Written written.id) For_statement;
       let mode, inner =
         match iterable.kind with
-        | Mode (mode, inner)
-          when Option.is_none
-                 (Places.find_keyword_operation state.State.resolved state.State.tables inner) ->
-            State.note_mode_keyword state iterable inner;
+        | Mode (mode, inner) when Option.is_none (Places.find_keyword_operation inner) ->
             ((match mode with Mut -> Language.Mode.Mut | Own -> Language.Mode.Own), inner)
         | _ -> (Language.Mode.Read, iterable)
       in
@@ -155,11 +152,12 @@ and check_statement state env (written : Syntax.statement) ~last : unit =
               | Binding name -> Hashtbl.replace state.annotatable name.id ()
               | _ -> ()));
           loop_element := Some element;
-          (if inner != iterable then
-             match state.tables.types.(inner.id) with
-             | Some type_ -> State.record state iterable type_
-             | None -> ());
-          if mode = Language.Mode.Mut then Modes.mutate state env ~by:Passed_mut inner;
+          if inner != iterable then begin
+            (match state.tables.types.(inner.id) with
+            | Some type_ -> State.record state iterable type_
+            | None -> ());
+            Modes.check_keyword_operand state env ~keyword:iterable ~mutates:(mode = Mut) inner
+          end;
           Pattern_typing.check_binding_pattern state env written_pattern element ~is_var:false
             ~accepts_tuple_pattern:(Option.is_none annotation) ~mode:variable_mode);
       List.iter

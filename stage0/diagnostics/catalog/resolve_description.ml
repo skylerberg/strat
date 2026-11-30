@@ -136,11 +136,6 @@ let describe : Resolve.t -> Nodes.description = function
               "`%s` is a function without generic parameters, so `[...]` cannot give it type \
                arguments, and a function cannot be indexed."
               function_))
-  | Not_a_place { written } ->
-      make Not_a_place (Build.at written)
-        (say
-           "Only a place, such as a variable, a field, or an element, can take `mut` or `own`. A \
-            temporary value is always passed as owned.")
   | Shadowed { name; written; existing } ->
       make Shadowed_name (Build.at name)
         (say
