@@ -1,8 +1,10 @@
 type dependency = { package : Path.package; capabilities : Grant.capability list }
 type package = { name : Path.package; truss : string option; dependencies : dependency list }
+type path_package = { package : Path.package; directory : string }
 
 type t = {
   package : package option;
+  paths : path_package list;
   time_limit_seconds : int option;
   x86_64_level : X86_64_level.t option;
 }
@@ -207,7 +209,7 @@ let parse_granted_capability (entry : entry) written =
   | Some capability -> capability
   | None -> raise_malformed entry.line (Unknown_capability written)
 
-let parse_dependency (entry : entry) : dependency =
+let read_key_package (entry : entry) =
   let package =
     match parse_name entry.key with
     | Some package -> package
@@ -215,6 +217,10 @@ let parse_dependency (entry : entry) : dependency =
   in
   if (not entry.quoted) && package.owner <> None then
     raise_malformed entry.line (Unquoted_owned_name entry.key);
+  package
+
+let parse_dependency (entry : entry) : dependency =
+  let package = read_key_package entry in
   match entry.value with
   | List capabilities ->
       { package; capabilities = List.map (parse_granted_capability entry) capabilities }
@@ -225,6 +231,13 @@ let parse_dependency (entry : entry) : dependency =
       raise_malformed entry.line
         (Text_dependency (if entry.quoted then Printf.sprintf "%S" entry.key else entry.key))
   | Number _ -> raise_malformed entry.line Number_dependency
+
+let parse_path_package (entry : entry) : path_package =
+  let package = read_key_package entry in
+  let directory = read_text entry in
+  if not (Filename.is_relative directory) then
+    raise_malformed entry.line (Absolute_path (Path.show_package package));
+  { package; directory }
 
 let parse text =
   let tables = parse_tables text in
@@ -244,8 +257,9 @@ let parse text =
   let list_entries name = match find_table name with Some table -> table.entries | None -> [] in
   List.iter
     (fun (table : table) ->
-      if not (List.mem table.name [ "package"; "dependencies"; "test"; "build"; "project" ]) then
-        raise_malformed table.line (Unknown_table table.name))
+      if
+        not (List.mem table.name [ "package"; "dependencies"; "paths"; "test"; "build"; "project" ])
+      then raise_malformed table.line (Unknown_table table.name))
     tables;
   let name = ref None and truss = ref None in
   List.iter
@@ -304,8 +318,9 @@ let parse text =
         | Some table -> raise_malformed table.line Dependencies_without_package
         | None -> None)
   in
+  let paths = List.map parse_path_package (list_entries "paths") in
   if package = None && find_table "project" = None then raise_malformed 1 Neither_table;
-  { package; time_limit_seconds = !time_limit_seconds; x86_64_level = !x86_64_level }
+  { package; paths; time_limit_seconds = !time_limit_seconds; x86_64_level = !x86_64_level }
 
 let has_project_table text =
   List.exists (fun (table : table) -> table.name = "project") (fst (read_tables text))

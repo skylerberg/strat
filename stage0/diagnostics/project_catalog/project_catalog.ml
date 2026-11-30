@@ -32,8 +32,7 @@ let describe_manifest_problem : Problem.manifest -> string = function
         written
   | Not_a_package_name key ->
       Printf.sprintf "`%s` is not a package's name, which is %s." key name_expected
-  | Unquoted_owned_name key ->
-      Printf.sprintf "A name with `.` is written in quotes: `\"%s\" = []`." key
+  | Unquoted_owned_name key -> Printf.sprintf "A name with `.` is written in quotes: `\"%s\"`." key
   | Inline_table_dependency key ->
       Printf.sprintf
         "A dependency's entry is the list of capabilities it is granted, as in `%s = []`. A \
@@ -45,12 +44,17 @@ let describe_manifest_problem : Problem.manifest -> string = function
          version. `truss add` writes versions in `truss.lock`."
         key
   | Number_dependency -> "A dependency's entry is the list of capabilities it is granted."
+  | Absolute_path key ->
+      Printf.sprintf
+        "The path of `%s` is absolute. A path in `[paths]` is relative to the manifest's \
+         directory, so the project builds wherever it is checked out."
+        key
   | Repeated_table name -> Printf.sprintf "The table `[%s]` is already written above." name
   | Repeated_key key -> Printf.sprintf "`%s` is already written above." key
   | Unknown_table name ->
       Printf.sprintf
         "A manifest has no table `[%s]`. Its tables are `[package]`, `[dependencies]`, \
-         `[project]`, `[test]`, and `[build]`."
+         `[project]`, `[paths]`, `[test]`, and `[build]`."
         name
   | Bad_package_name -> Printf.sprintf "A package's name is %s." name_expected
   | Bad_truss_version { toolchain } ->
@@ -186,6 +190,7 @@ let describe : Problem.t -> string = function
         match setting with
         | Time_limit -> ("A test's time limit", "test")
         | X86_64_level -> ("A build's x86-64 level", "build")
+        | Paths -> ("The directory of a path package", "paths")
       in
       Printf.sprintf
         "%s is its project's. Write `[%s]` in the project's manifest, `truss.toml` at its root."
@@ -199,7 +204,16 @@ let describe : Problem.t -> string = function
          two ways. Give one of them another name."
         name (show other)
   | Not_a_project_package name ->
-      Printf.sprintf "`%s` is not a package of this project." (show name)
+      Printf.sprintf
+        "`%s` is not a package of this project, and `[paths]` gives no directory for it."
+        (show name)
+  | No_path_package { name; directory } ->
+      Printf.sprintf "No package's manifest is in %s, the directory that `[paths]` gives `%s`."
+        directory (show name)
+  | Misnamed_path_package { name; directory; found } ->
+      Printf.sprintf
+        "The manifest in %s names the package `%s`, and `[paths]` gives that directory to `%s`."
+        directory (show found) (show name)
   | Self_dependency name -> Printf.sprintf "`%s` cannot depend on itself." (show name)
   | Dependency_cycle cycle ->
       Printf.sprintf "Packages cannot depend on each other in a cycle: %s."

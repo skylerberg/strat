@@ -194,20 +194,25 @@ let make_database packages =
 let make_example_package files : Project.package list =
   [ { name = { owner = None; name = "example" }; dependencies = []; files } ]
 
-let create_backend ?evaluation_cpu_time_limit_ms ?(profile = Backend.Development) ~package database
+let make_standard_package files : Project.package =
+  { name = Path.standard_package; dependencies = []; files }
+
+let create_backend ?evaluation_cpu_time_limit_ms ?(profile = Backend.Development) ~packages database
     =
   Database.For_testing.lower_roots database;
   Backend.create ?evaluation_cpu_time_limit_ms
-    (match Database.find_lowered_lookups database [ package ] with
+    (match Database.find_lowered_lookups database packages with
     | Ok lookups -> lookups
     | Error message -> failwith message)
     (Lazy.force c_compiler) profile
 
 let make_backend ?evaluation_cpu_time_limit_ms ?profile database =
-  create_backend ?evaluation_cpu_time_limit_ms ?profile ~package:example.package database
+  create_backend ?evaluation_cpu_time_limit_ms ?profile ~packages:[ example.package ] database
 
 let extend_standard_library files =
-  Database.For_testing.extend_package ~loaded:(Lazy.force standard_package_database) files
+  Database.For_testing.extend_package
+    ~loaded:(Lazy.force standard_package_database)
+    [ make_standard_package files ]
 
 let load_standard_probe ?(roots = []) (file : Path.file) text =
   let database = extend_standard_library [ (file, text) ] in
@@ -220,12 +225,9 @@ let load_standard_probe ?(roots = []) (file : Path.file) text =
       let source = Source.create ~path:(Path.show_file file) text in
       fail "the source has diagnostics:\n%s"
         (String.concat "" (List.map (Diagnostic.render ~is_colored:false source) diagnostics)));
-  (database, create_backend ~package:Path.standard_package database)
+  (database, create_backend ~packages:[ Path.standard_package ] database)
 
-let load_checked ~list_diagnostics ?(roots = []) ?profile files =
-  let packages = make_example_package files in
-  let database = make_database packages in
-  List.iter (Database.For_testing.add_root database) roots;
+let check_files ~list_diagnostics database files =
   List.iter
     (fun ((file : Path.file), text) ->
       let source = Source.create ~path:(Path.show_file file) text in
@@ -234,17 +236,25 @@ let load_checked ~list_diagnostics ?(roots = []) ?profile files =
       | diagnostics ->
           fail "the source has diagnostics:\n%s"
             (String.concat "" (List.map (Diagnostic.render ~is_colored:false source) diagnostics)))
-    files;
-  (database, make_backend ?profile database)
+    files
 
-let load_files ?roots ?profile files =
-  load_checked ~list_diagnostics:Database.list_file_diagnostics ?roots ?profile files
+let load_files ~standard files =
+  let database =
+    Database.For_testing.extend_package
+      ~loaded:(Lazy.force standard_package_database)
+      (make_standard_package standard :: make_example_package files)
+  in
+  check_files ~list_diagnostics:Database.list_file_diagnostics database (standard @ files);
+  (database, create_backend ~packages:[ Path.standard_package; example.package ] database)
 
-let load ?roots ?profile text =
-  load_checked
+let load ?(roots = []) ?profile text =
+  let files = [ (example_file, text) ] in
+  let database = make_database (make_example_package files) in
+  List.iter (Database.For_testing.add_root database) roots;
+  check_files
     ~list_diagnostics:(Database.For_testing.list_diagnostics Database.For_testing.fragment_checkers)
-    ?roots ?profile
-    [ (example_file, text) ]
+    database files;
+  (database, make_backend ?profile database)
 
 let list_tests_in database (module_ : Path.module_) =
   List.filter_map

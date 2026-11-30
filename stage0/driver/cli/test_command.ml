@@ -212,12 +212,12 @@ let run_tests ?rerun ?report_progress database snapshot packages tests =
     | Ok records -> records
     | Error failure -> Outcome.raise_cannot_run "%s" (Backend.describe_failure backend failure)
 
-let run ~paths ~match_ ~timings:show_timings ~rerun =
+let run ~paths ~match_ ~timings:show_timings ~rerun ~skip_proofs =
   let json = Output.json () in
   let started = read_microseconds () in
   let snapshot, packages = Command_packages.load_current () in
   let database = Workspace.open_database snapshot in
-  let report = Report.gather ~proofs:true database snapshot packages in
+  let report = Report.gather ~proofs:(not skip_proofs) database snapshot packages in
   let tests = select snapshot database packages ~paths ~match_ in
   Report.require_no_errors report;
   let checked = read_microseconds () in
