@@ -516,7 +516,28 @@ let () =
         \    }\n\
         \  }\n\
          }\n"
-        [ "walk" ]);
+        [ "walk" ];
+      expect_terminates
+        "type Node = Leaf | indirect Wrap(inner: Node)\n\
+         fn unknown() -> Node { Node.Leaf }\n\
+         fn bound_condition(node: own Node, flag: Bool) -> Bool {\n\
+        \  match own node {\n\
+        \    Leaf => false\n\
+        \    Wrap(inner) => {\n\
+        \      var next: Node = unknown()\n\
+        \      let ready = flag && {\n\
+        \        next = own inner\n\
+        \        true\n\
+        \      }\n\
+        \      if ready {\n\
+        \        bound_condition(own next, flag)\n\
+        \      } else {\n\
+        \        false\n\
+        \      }\n\
+        \    }\n\
+        \  }\n\
+         }\n"
+        [ "bound_condition" ]);
   Harness.test "size-change rejects non-decreasing values across short-circuit connectives"
     (fun () ->
       let node_type =

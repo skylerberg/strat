@@ -14,6 +14,10 @@ type raw_arc = { from : source; into : int; is_strict_arc : bool }
 
 module Locals = Map.Make (Int)
 
+type state = { bounds : bound list Locals.t; outcomes : (state option * state option) Locals.t }
+
+let empty_state = { bounds = Locals.empty; outcomes = Locals.empty }
+
 module Site_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Source.origin * Path.t
 end))
@@ -58,7 +62,7 @@ let strengthen bounds = List.map (fun (bound : bound) -> { bound with is_strict 
 let relate_place state (place : Mir.place) =
   match place.root with
   | Local local ->
-      let bounds = Option.value (Locals.find_opt local state) ~default:[] in
+      let bounds = Option.value (Locals.find_opt local state.bounds) ~default:[] in
       if
         List.exists
           (function Mir.Field _ | Variant_field _ | Element _ -> true | Range _ -> false)
@@ -79,8 +83,15 @@ let relate_rvalue state : Mir.rvalue -> bound list = function
   | Lambda _ | Value_parameter _ | Specification _ ->
       []
 
-let assign state local bounds = Locals.add local bounds state
-let forget state local = Locals.add local [] state
+let assign state local bounds =
+  {
+    bounds =
+      (if bounds = [] then Locals.remove local state.bounds
+       else Locals.add local bounds state.bounds);
+    outcomes = Locals.empty;
+  }
+
+let forget state local = { bounds = Locals.remove local state.bounds; outcomes = Locals.empty }
 
 let find_root (place : Mir.place) =
   match place.root with Local local -> Some local | Constant _ | Literal _ -> None
@@ -95,16 +106,21 @@ let join_bounds left right =
 
 let join left right =
   match (left, right) with
-  | None, state | state, None -> state
+  | None, state | state, None ->
+      Option.map (fun state -> { state with outcomes = Locals.empty }) state
   | Some left, Some right ->
       Some
-        (Locals.merge
-           (fun _ left right ->
-             match (left, right) with
-             | Some left, Some right -> Some (join_bounds left right)
-             | Some assigned, None | None, Some assigned -> Some assigned
-             | None, None -> None)
-           left right)
+        {
+          bounds =
+            Locals.merge
+              (fun _ left right ->
+                match (left, right) with
+                | Some left, Some right -> (
+                    match join_bounds left right with [] -> None | bounds -> Some bounds)
+                | Some _, None | None, Some _ | None, None -> None)
+              left.bounds right.bounds;
+          outcomes = Locals.empty;
+        }
 
 let list_mut_argument_places (call : Mir.call) =
   List.filter_map
@@ -145,7 +161,24 @@ let rec list_written_locals (block : Mir.block) =
       @ List.concat_map list_written_locals (Mir.list_nested_blocks statement))
     block.statements
 
-let forget_locals state locals = List.fold_left forget state locals
+let forget_locals state locals = List.fold_left forget { state with outcomes = Locals.empty } locals
+
+let record_outcome local (when_true, when_false) =
+  let when_true = Option.map (fun state -> forget state local) when_true in
+  let when_false = Option.map (fun state -> forget state local) when_false in
+  Option.map
+    (fun joined -> { joined with outcomes = Locals.singleton local (when_true, when_false) })
+    (join when_true when_false)
+
+let find_assigned_outcome state : Mir.rvalue -> (state option * state option) option = function
+  | Operand (Use { place = { root = Local local; projections = [] }; _ })
+  | Copy (Use { place = { root = Local local; projections = [] }; _ }) ->
+      Locals.find_opt local state.outcomes
+  | Not (Use { place = { root = Local local; projections = [] }; _ }) ->
+      Option.map
+        (fun (when_true, when_false) -> (when_false, when_true))
+        (Locals.find_opt local state.outcomes)
+  | _ -> None
 
 let record walk ~origin ~target ~passage raw_graphs =
   let key = (origin, target) in
@@ -792,6 +825,17 @@ let record_call walk ~origin (callee : Mir.callee) arguments (call : Mir.call op
             (Call_edges.list_dictionary_methods dictionary))
         dictionaries
 
+let join_branch_results ends =
+  let joined_state = List.fold_left (fun joined (state, _) -> join joined state) None ends in
+  let reached = List.filter (fun (state, _) -> Option.is_some state) ends in
+  let value =
+    match reached with
+    | (_, first) :: rest ->
+        List.fold_left (fun value (_, other) -> join_bounds value other) first rest
+    | [] -> []
+  in
+  (joined_state, value)
+
 let rec walk_block walk state (block : Mir.block) =
   let state =
     List.fold_left
@@ -799,13 +843,23 @@ let rec walk_block walk state (block : Mir.block) =
         match state with
         | Some state -> walk_statement walk state statement
         | None ->
-            ignore (walk_statement walk Locals.empty statement);
+            ignore (walk_statement walk empty_state statement);
             None)
       (Some state) block.statements
   in
   ( state,
     match (state, block.value) with Some state, Some value -> relate_operand state value | _ -> []
   )
+
+and walk_condition walk state (block : Mir.block) =
+  let state, _ = walk_block walk state block in
+  match (state, block.value) with
+  | None, _ -> (None, None)
+  | Some state, Some (Immediate { value = Boolean true; _ }) -> (Some state, None)
+  | Some state, Some (Immediate { value = Boolean false; _ }) -> (None, Some state)
+  | Some state, Some (Use { place = { root = Local local; projections = [] }; _ }) ->
+      Option.value (Locals.find_opt local state.outcomes) ~default:(Some state, Some state)
+  | Some state, _ -> (Some state, Some state)
 
 and walk_connective walk state (connective : Language.Connective.t) left right =
   let left_true, left_false = walk_condition walk state left in
@@ -829,111 +883,6 @@ and walk_connective walk state (connective : Language.Connective.t) left right =
           (join left_false right_true, right_false)
       | None -> (left_false, None))
 
-and walk_condition walk state (block : Mir.block) =
-  let forget_in_outcome local (when_true, when_false) =
-    ( Option.map (fun state -> forget state local) when_true,
-      Option.map (fun state -> forget state local) when_false )
-  in
-  let state, outcomes =
-    List.fold_left
-      (fun (state, outcomes) (statement : Mir.statement) ->
-        match state with
-        | None ->
-            ignore (walk_statement walk Locals.empty statement);
-            (None, Locals.empty)
-        | Some state -> (
-            match statement.kind with
-            | Choose
-                {
-                  target = { root = Local local; projections = [] };
-                  choice = Connective { connective; left; right };
-                } ->
-                let when_true, when_false =
-                  forget_in_outcome local (walk_connective walk state connective left right)
-                in
-                (join when_true when_false, Locals.singleton local (when_true, when_false))
-            | Basic
-                (Assign
-                   {
-                     target = { root = Local target_local; projections = [] };
-                     value =
-                       ( Operand (Use { place = { root = Local source_local; projections = [] }; _ })
-                       | Copy (Use { place = { root = Local source_local; projections = [] }; _ }) );
-                   }) -> (
-                match Locals.find_opt source_local outcomes with
-                | Some outcome ->
-                    let when_true, when_false = forget_in_outcome target_local outcome in
-                    ( join when_true when_false,
-                      Locals.singleton target_local (when_true, when_false) )
-                | None -> (walk_statement walk state statement, Locals.empty))
-            | Basic
-                (Assign
-                   {
-                     target = { root = Local target_local; projections = [] };
-                     value =
-                       Not (Use { place = { root = Local source_local; projections = [] }; _ });
-                   }) -> (
-                match Locals.find_opt source_local outcomes with
-                | Some (when_true, when_false) ->
-                    let when_true, when_false =
-                      forget_in_outcome target_local (when_false, when_true)
-                    in
-                    ( join when_true when_false,
-                      Locals.singleton target_local (when_true, when_false) )
-                | None -> (walk_statement walk state statement, Locals.empty))
-            | Basic (Live _ | Dead _ | Loan_end _ | Ghost_assert _ | Assert _ | Echo _) ->
-                (Some state, outcomes)
-            | Basic (Loan_start { mode; _ }) when mode <> Mut -> (Some state, outcomes)
-            | _ -> (walk_statement walk state statement, Locals.empty)))
-      (Some state, Locals.empty) block.statements
-  in
-  match (state, block.value) with
-  | None, _ -> (None, None)
-  | Some state, Some (Immediate { value = Boolean true; _ }) -> (Some state, None)
-  | Some state, Some (Immediate { value = Boolean false; _ }) -> (None, Some state)
-  | Some state, Some (Use { place = { root = Local local; projections = [] }; _ }) ->
-      Option.value (Locals.find_opt local outcomes) ~default:(Some state, Some state)
-  | Some state, _ -> (Some state, Some state)
-
-and walk_choice walk state (choice : Mir.choice) =
-  let ends =
-    match choice with
-    | Cases cases ->
-        List.map
-          (fun (case : Mir.case) ->
-            let tested, _ = walk_condition walk state case.tests in
-            let guarded =
-              match (tested, case.guard) with
-              | Some tested, Some guard -> fst (walk_condition walk tested guard)
-              | _ -> tested
-            in
-            match guarded with
-            | Some guarded -> walk_block walk guarded case.value
-            | None -> (None, []))
-          cases
-    | Conditional { condition; then_; else_ } ->
-        let when_true, when_false = walk_condition walk state condition in
-        let then_end =
-          match when_true with Some tested -> [ walk_block walk tested then_ ] | None -> []
-        in
-        let else_end =
-          match when_false with Some tested -> [ walk_block walk tested else_ ] | None -> []
-        in
-        then_end @ else_end
-    | Connective { connective; left; right } ->
-        let when_true, when_false = walk_connective walk state connective left right in
-        [ (when_true, []); (when_false, []) ]
-  in
-  let joined_state = List.fold_left (fun joined (state, _) -> join joined state) None ends in
-  let reached = List.filter (fun (state, _) -> Option.is_some state) ends in
-  let value =
-    match reached with
-    | (_, first) :: rest ->
-        List.fold_left (fun value (_, other) -> join_bounds value other) first rest
-    | [] -> []
-  in
-  (joined_state, value)
-
 and walk_lambda walk state body (captures : Mir.capture list) =
   let lambda = walk.lambdas.(body) in
   let walk = { walk with scope = lambda.locals } in
@@ -941,7 +890,7 @@ and walk_lambda walk state body (captures : Mir.capture list) =
     List.fold_left2
       (fun start local (capture : Mir.capture) ->
         assign start local (relate_place state capture.place))
-      Locals.empty lambda.captures captures
+      empty_state lambda.captures captures
   in
   let start =
     List.fold_left
@@ -970,8 +919,8 @@ and walk_nested_code walk state (code : Mir.t) =
   incr walk.count_codes;
   let relate_source source =
     match
-      List.filter_map
-        (fun local -> Locals.find_opt local state)
+      List.map
+        (fun local -> Option.value (Locals.find_opt local state.bounds) ~default:[])
         (List.filter
            (fun local ->
              match walk.scope.(local).kind with
@@ -988,35 +937,51 @@ and walk_nested_code walk state (code : Mir.t) =
         match code.body.locals.(local).kind with
         | Source { local = source; _ } -> assign start local (relate_source source)
         | Temporary | Lent _ -> start)
-      Locals.empty code.body.parameters
+      empty_state code.body.parameters
   in
   ignore (walk_block nested start code.body.code)
 
 and walk_statement walk state (statement : Mir.statement) =
   let origin = Call_edges.locate_call statement in
   let forget_written state =
-    List.fold_left
-      (fun state place ->
-        match find_root place with Some local -> forget state local | None -> state)
-      state (list_written_places statement)
+    match list_written_places statement with
+    | [] -> state
+    | places ->
+        List.fold_left
+          (fun state place ->
+            match find_root place with Some local -> forget state local | None -> state)
+          { state with outcomes = Locals.empty }
+          places
+  in
+  let assign_choice (target : Mir.place) ends =
+    let joined, value = join_branch_results ends in
+    Option.map
+      (fun joined ->
+        match (target.root, target.projections) with
+        | Local local, [] -> assign joined local value
+        | _ -> forget_written joined)
+      joined
   in
   let relate_arguments (call : Mir.call) =
     List.map (fun (argument : Mir.argument) -> relate_operand state argument.value) call.arguments
   in
   match statement.kind with
-  | Basic (Assign { target; value }) ->
-      (match value with
-      | Lambda { body; captures; _ } -> walk_lambda walk state body captures
-      | Specification (Quantified { matches; body; _ }) ->
-          let matched = Option.value (fst (walk_condition walk state matches)) ~default:state in
-          ignore (walk_block walk matched body)
-      | _ -> ());
-      let bounds = relate_rvalue state value in
-      let state = forget_written state in
-      Some
-        (match (target.root, target.projections) with
-        | Local local, [] -> assign state local bounds
-        | _ -> state)
+  | Basic (Assign { target; value }) -> (
+      match (target, find_assigned_outcome state value) with
+      | { root = Local local; projections = [] }, Some outcome -> record_outcome local outcome
+      | _ ->
+          (match value with
+          | Lambda { body; captures; _ } -> walk_lambda walk state body captures
+          | Specification (Quantified { matches; body; _ }) ->
+              let matched = Option.value (fst (walk_condition walk state matches)) ~default:state in
+              ignore (walk_block walk matched body)
+          | _ -> ());
+          let bounds = relate_rvalue state value in
+          let state = forget_written state in
+          Some
+            (match (target.root, target.projections) with
+            | Local local, [] -> assign state local bounds
+            | _ -> state))
   | Basic (Call { call; _ } | Lend { call; _ }) ->
       record_call walk ~origin call.callee (relate_arguments call) (Some call);
       Some (forget_written state)
@@ -1050,15 +1015,34 @@ and walk_statement walk state (statement : Mir.statement) =
         (fun tested -> ignore (walk_block walk tested { statements = failed; value = None }))
         when_false;
       Some looping
-  | Choose { target; choice } -> (
-      let joined, value = walk_choice walk state choice in
-      match joined with
-      | Some joined ->
-          Some
-            (match (target.root, target.projections) with
-            | Local local, [] -> assign joined local value
-            | _ -> forget_written joined)
-      | None -> None)
+  | Choose { target; choice = Connective { connective; left; right } } -> (
+      let when_true, when_false = walk_connective walk state connective left right in
+      match (target.root, target.projections) with
+      | Local local, [] -> record_outcome local (when_true, when_false)
+      | _ -> Option.map forget_written (join when_true when_false))
+  | Choose { target; choice = Cases cases } ->
+      assign_choice target
+        (List.map
+           (fun (case : Mir.case) ->
+             let tested, _ = walk_condition walk state case.tests in
+             let guarded =
+               match (tested, case.guard) with
+               | Some tested, Some guard -> fst (walk_condition walk tested guard)
+               | _ -> tested
+             in
+             match guarded with
+             | Some guarded -> walk_block walk guarded case.value
+             | None -> (None, []))
+           cases)
+  | Choose { target; choice = Conditional { condition; then_; else_ } } ->
+      let when_true, when_false = walk_condition walk state condition in
+      let then_end =
+        match when_true with Some tested -> [ walk_block walk tested then_ ] | None -> []
+      in
+      let else_end =
+        match when_false with Some tested -> [ walk_block walk tested else_ ] | None -> []
+      in
+      assign_choice target (then_end @ else_end)
   | Fork { branches; _ } ->
       List.fold_left
         (fun joined branch -> join joined (fst (walk_block walk state branch)))
@@ -1160,7 +1144,7 @@ let list_sites (lookups : Call_edges.lookups) ~instance (code : Mir.t) =
     List.fold_left
       (fun start (position, local) ->
         assign start local [ { limit = Parameter position; is_strict = false } ])
-      Locals.empty
+      empty_state
       (List.mapi (fun position local -> (position, local)) code.body.parameters)
   in
   ignore (walk_block walk start code.body.code);
