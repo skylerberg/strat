@@ -1,0 +1,2002 @@
+use codegen.builtin_records
+use codegen.convention
+use codegen.ground
+use codegen.lowered
+use codegen.memory_layout
+use codegen.storage
+use support.big_int
+
+type RenderedValue(text: CText, lowered_type: lowered.Type)
+
+type FunctionContext(
+  local_types: List[lowered.Type],
+  record_mentions: Bool,
+  mentioned: List[UInt64],
+)
+
+fn create_function_context(
+  local_types: own List[lowered.Type],
+  record_mentions: Bool,
+) -> FunctionContext {
+  FunctionContext(
+    local_types: own local_types,
+    record_mentions: record_mentions,
+    mentioned: [],
+  )
+}
+
+fn lookup_local_ref(context: mut FunctionContext, local: UInt64) -> RenderedValue
+  uses Panic
+{
+  if context.record_mentions {
+    mut context.mentioned.push(local)
+  }
+  let lowered_type = match context.local_types.get(local) {
+    Some(value) => value.copy()
+    None => Panic.crash("Emit_c: local ${local} out of bounds")
+  }
+  RenderedValue(
+    text: CText.Name(reference: Reference.Local(local: local)),
+    lowered_type: own lowered_type,
+  )
+}
+
+fn render_cast(c_type: own CText, text: own CText) -> CText {
+  concat_all([text_of("(("), own c_type, text_of(")"), own text, text_of(")")])
+}
+
+fn render_local_name(local: UInt64, name: Option[String]) -> String {
+  match name {
+    Some(local_name) => "l${local}_${local_name}"
+    None => "l${local}"
+  }
+}
+
+fn has_field(fields: List[memory_layout.Field], name: String) -> Bool {
+  for field in fields {
+    if field.name == name {
+      return true
+    }
+  }
+  false
+}
+
+fn render_integer_literal(integer: memory_layout.IntegerType, value: big_int.BigInt) -> String {
+  let c_type = render_integer_type(integer)
+  if value.sign() >= 0 {
+    "((${c_type})${value.to_string()}ULL)"
+  } else if is_signed_integer(integer) && value == -big_int.BigInt.one().shift_left(63) {
+    "((${c_type})(-9223372036854775807LL - 1))"
+  } else {
+    "((${c_type})${value.to_string()}LL)"
+  }
+}
+
+fn push_hex_digits(value: UInt64, count: UInt64, output: mut String)
+  uses Panic
+{
+  var remaining = count
+  while remaining > 0 {
+    remaining -= 1
+    let shift = remaining * 4
+    let nibble = UInt8.from_integer((value >> shift) & 0x0f)
+    mut output.push_byte(hex_lower_digit(nibble))
+  }
+}
+
+fn push_uint32_hex(value: UInt32, output: mut String)
+  uses Panic
+{
+  if value == 0 {
+    mut output.push("0")
+    return
+  }
+  var digits: List[UInt8] = []
+  var remaining = value
+  while remaining > 0 {
+    let nibble = UInt8.from_integer(remaining & 0x0f)
+    mut digits.push(hex_lower_digit(nibble))
+    remaining = remaining >> 4
+  }
+  var index = digits.length()
+  while index > 0
+    invariant index <= digits.length()
+  {
+    index -= 1
+    mut output.push_byte(digits[index])
+  }
+}
+
+fn render_float64_literal(bits: Int64) -> String
+  uses Panic
+{
+  let raw = UInt64.from_big_endian_bytes(bits.to_big_endian_bytes())
+  let is_negative = (raw >> 63) != 0
+  let exponent = (raw >> 52) & 0x7ff
+  let mantissa = raw & 0x000f_ffff_ffff_ffff
+  if exponent == 0x7ff {
+    if mantissa != 0 {
+      return "__builtin_nan(\"\")"
+    } else if is_negative {
+      return "(-__builtin_inf())"
+    } else {
+      return "__builtin_inf()"
+    }
+  }
+  var output = if is_negative { "-" } else { "" }
+  if exponent == 0 && mantissa == 0 {
+    mut output.push("0x0p+0")
+    return output
+  }
+  if exponent == 0 {
+    mut output.push("0x0.")
+    push_hex_digits(mantissa, count: 13, output: mut output)
+    mut output.push("p-1022")
+    return output
+  }
+  mut output.push("0x1.")
+  push_hex_digits(mantissa, count: 13, output: mut output)
+  mut output.push("p")
+  if exponent >= 1023 {
+    mut output.push("+")
+    (exponent - 1023).display(mut output)
+  } else {
+    mut output.push("-")
+    (1023 - exponent).display(mut output)
+  }
+  output
+}
+
+fn render_float32_literal(bits: Int32) -> String
+  uses Panic
+{
+  let raw = UInt32.from_big_endian_bytes(bits.to_big_endian_bytes())
+  let is_negative = (raw >> 31) != 0
+  let exponent = (raw >> 23) & 0xff
+  let mantissa = UInt64.from_integer(raw & 0x7f_ffff)
+  if exponent == 0xff {
+    if mantissa != 0 {
+      return "__builtin_nanf(\"\")"
+    } else if is_negative {
+      return "(-__builtin_inff())"
+    } else {
+      return "__builtin_inff()"
+    }
+  }
+  var output = if is_negative { "-" } else { "" }
+  if exponent == 0 && mantissa == 0 {
+    mut output.push("0x0p+0f")
+    return output
+  }
+  if exponent == 0 {
+    mut output.push("0x0.")
+    push_hex_digits(mantissa << 1, count: 6, output: mut output)
+    mut output.push("p-126f")
+    return output
+  }
+  mut output.push("0x1.")
+  push_hex_digits(mantissa << 1, count: 6, output: mut output)
+  mut output.push("p")
+  if exponent >= 127 {
+    mut output.push("+")
+    (exponent - 127).display(mut output)
+  } else {
+    mut output.push("-")
+    (127 - exponent).display(mut output)
+  }
+  mut output.push("f")
+  output
+}
+
+fn render_bytes_initializer(text: String) -> String {
+  let length = text.length()
+  let dimension = if length > 1 { length } else { 1 }
+  var output = "[${dimension}] = { "
+  if length == 0 {
+    mut output.push("0")
+  } else {
+    for index in 0..length {
+      if index > 0 {
+        mut output.push(", ")
+      }
+      text.byte(index).display(mut output)
+    }
+  }
+  mut output.push(" }")
+  output
+}
+
+fn render_function_ref_symbol(emission: mut Emission, function_ref: lowered.FunctionRef) -> CText {
+  match function_ref {
+    Item(item) => render_item(mut emission, item: item)
+    Nested(nested_index) => CText.Name(reference: Reference.NestedFunction(index: nested_index))
+  }
+}
+
+fn render_block_pointer(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  text: own CText,
+  sum_type: ground.Type,
+  variant: String,
+) -> CText
+  uses Panic, RunForever
+{
+  match compute_layout(mut layout_env, type_value: sum_type).form {
+    Tagged(..) => concat_two(own text, second: text_of(".payload.v_${variant}"))
+    NicheEncoded(..) => own text
+    _ => Panic.crash("Emit_c: a block of ${ground.to_string(sum_type)}, which is not a sum type")
+  }
+}
+
+fn find_non_environment_projection_type(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  lowered_type: lowered.Type,
+  projection: lowered.Projection,
+) -> Option[lowered.Type]
+  uses Panic, RunForever
+{
+  match lowered.find_projection_type(
+    mut layout_env,
+    list_environment: fn(_) { [] },
+    lowered_type: lowered_type,
+    projection: projection,
+  ) {
+    Ok(maybe_type) => own maybe_type
+    Err(infinite) =>
+      Panic.crash("Emit_c: infinite size for ${ground.to_string(infinite.type_value)}")
+  }
+}
+
+fn render_place(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  context: mut FunctionContext,
+  place: lowered.Place,
+) -> Option[RenderedValue]
+  uses Panic, RunForever
+{
+  var current = match place.root {
+    Local(local) => lookup_local_ref(mut context, local: local)
+    Static(item, type_value) => {
+      let symbol = render_item(mut emission, item: item)
+      let c_type = render_value_type(
+        mut emission.types,
+        layout_env: mut layout_env,
+        type_value: type_value,
+      )
+      declare_prototype(
+        mut emission,
+        symbol: symbol,
+        declaration: concat_all([
+          text_of("extern const "),
+          own c_type,
+          text_of(" "),
+          symbol.copy(),
+          text_of(";\n"),
+        ]),
+      )
+      RenderedValue(text: own symbol, lowered_type: lowered.Type.Value(type_value: type_value.copy()))
+    }
+  }
+  if is_erased_or_crash(mut layout_env, lowered_type: current.lowered_type) {
+    return None
+  }
+  for projection in place.projections {
+    let next_type: Option[lowered.Type] = match projection {
+      Field(name) => match current.lowered_type {
+        Environment(nested_index) => {
+          let env_fields = read_environment(emission.types, nested_index: nested_index)
+          var matched: Option[lowered.Type] = None
+          for field in env_fields {
+            if field.name == name {
+              matched = Some(field.field_type.copy())
+              break
+            }
+          }
+          match own matched {
+            Some(field_type) =>
+              if is_erased_or_crash(mut layout_env, lowered_type: field_type) {
+                None
+              } else {
+                Some(own field_type)
+              }
+            None => Panic.crash("Emit_c: environment ${nested_index} has no field ${name}")
+          }
+        }
+        _ => find_non_environment_projection_type(
+          mut layout_env,
+          lowered_type: current.lowered_type,
+          projection: projection,
+        )
+      }
+      _ => find_non_environment_projection_type(
+        mut layout_env,
+        lowered_type: current.lowered_type,
+        projection: projection,
+      )
+    }
+    match own next_type {
+      None => return None
+      Some(projected_type) => {
+        let projected_text = match projection {
+          Deref => concat_all([text_of("(*"), own current.text, text_of(")")])
+          Field(name) => concat_two(own current.text, second: text_of(".f_${name}"))
+          VariantField(variant, field) => match current.lowered_type {
+            Value(sum_type) => {
+              if is_indirect_or_crash(mut layout_env, type_value: sum_type, variant: variant) {
+                let block_pointer = render_block_pointer(
+                  mut layout_env,
+                  text: own current.text,
+                  sum_type: sum_type,
+                  variant: variant,
+                )
+                concat_two(own block_pointer, second: text_of("->f_${field}"))
+              } else {
+                let payload = match compute_layout(mut layout_env, type_value: sum_type).form {
+                  Tagged(..) => ".payload.v_${variant}"
+                  _ => ""
+                }
+                concat_two(own current.text, second: text_of("${payload}.f_${field}"))
+              }
+            }
+            _ => Panic.crash("Emit_c: a variant of a place that is not a value")
+          }
+          Index(index_operand) => {
+            let rendered_index = render_operand_required(
+              mut emission,
+              layout_env: mut layout_env,
+              context: mut context,
+              operand: index_operand,
+            )
+            match current.lowered_type {
+              Value(_) =>
+                concat_all([own current.text, text_of(".items["), own rendered_index.text, text_of("]")])
+              _ =>
+                concat_all([own current.text, text_of("["), own rendered_index.text, text_of("]")])
+            }
+          }
+        }
+        current = RenderedValue(text: own projected_text, lowered_type: own projected_type)
+      }
+    }
+  }
+  Some(own current)
+}
+
+fn render_address(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  context: mut FunctionContext,
+  place: lowered.Place,
+  is_writable: Bool,
+) -> Option[RenderedValue]
+  uses Panic, RunForever
+{
+  match render_place(mut emission, layout_env: mut layout_env, context: mut context, place: place) {
+    Some(rendered) => {
+      let pointer_type = lowered.Type.Pointer(
+        target: rendered.lowered_type.copy(),
+        is_writable: is_writable,
+      )
+      let address = concat_two(text_of("&"), second: own rendered.text)
+      let is_local_pointer = match place.root {
+        Local(_) => place.projections.is_empty() && (rendered.lowered_type is Pointer(..))
+        Static(..) => false
+      }
+      let text = if is_local_pointer {
+        let pointer_c_type = render_lowered_type(
+          mut emission.types,
+          layout_env: mut layout_env,
+          lowered_type: pointer_type,
+        )
+        render_cast(own pointer_c_type, text: own address)
+      } else {
+        concat_all([text_of("("), own address, text_of(")")])
+      }
+      Some(RenderedValue(text: own text, lowered_type: own pointer_type))
+    }
+    None => Panic.crash("Emit_c: the address of a place of zero size")
+  }
+}
+
+fn render_operand(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  context: mut FunctionContext,
+  operand: lowered.Operand,
+) -> Option[RenderedValue]
+  uses Panic, RunForever
+{
+  match operand {
+    Move(place) => match place.root {
+      Static(item, ..) =>
+        Panic.crash("Emit_c: a move out of ${lowered.show_item(item)}, which is static data")
+      Local(_) => render_place(mut emission, layout_env: mut layout_env, context: mut context, place: place)
+    }
+    MovedAddress(place) => match place.root {
+      Static(item, ..) =>
+        Panic.crash("Emit_c: a move out of ${lowered.show_item(item)}, which is static data")
+      Local(_) => render_address(
+        mut emission,
+        layout_env: mut layout_env,
+        context: mut context,
+        place: place,
+        is_writable: true,
+      )
+    }
+    Copy(place) =>
+      render_place(mut emission, layout_env: mut layout_env, context: mut context, place: place)
+    Address(place, is_writable) =>
+      render_address(
+        mut emission,
+        layout_env: mut layout_env,
+        context: mut context,
+        place: place,
+        is_writable: is_writable,
+      )
+    Constant(constant) =>
+      Some(render_constant(mut emission, layout_env: mut layout_env, constant: constant))
+  }
+}
+
+fn render_operand_required(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  context: mut FunctionContext,
+  operand: lowered.Operand,
+) -> RenderedValue
+  uses Panic, RunForever
+{
+  match render_operand(mut emission, layout_env: mut layout_env, context: mut context, operand: operand) {
+    Some(rendered) => own rendered
+    None => Panic.crash("Emit_c: an operand of zero size")
+  }
+}
+
+fn render_constant(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  constant: lowered.Constant,
+) -> RenderedValue
+  uses Panic, RunForever
+{
+  let opaque_pointer = lowered.Type.Raw(
+    scalar: memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque),
+  )
+  match constant {
+    Integer(integer, value) => RenderedValue(
+      text: text_of(render_integer_literal(integer, value: value)),
+      lowered_type: lowered.Type.Raw(scalar: memory_layout.Scalar.Integer(integer: integer)),
+    )
+    Float32(bits) => RenderedValue(
+      text: text_of(render_float32_literal(bits)),
+      lowered_type: lowered.Type.Raw(scalar: memory_layout.Scalar.Float32),
+    )
+    Float64(bits) => RenderedValue(
+      text: text_of(render_float64_literal(bits)),
+      lowered_type: lowered.Type.Raw(scalar: memory_layout.Scalar.Float64),
+    )
+    Bool(value) => RenderedValue(
+      text: text_of(if value { "((uint8_t)1)" } else { "((uint8_t)0)" }),
+      lowered_type: lowered.Type.Raw(scalar: memory_layout.Scalar.Bool),
+    )
+    Character(code_point) => {
+      var output = "((uint32_t)0x"
+      push_uint32_hex(code_point, output: mut output)
+      mut output.push("U)")
+      RenderedValue(
+        text: text_of(output),
+        lowered_type: lowered.Type.Raw(scalar: memory_layout.Scalar.Character),
+      )
+    }
+    Bytes(bytes) => {
+      let name = render_bytes_name(mut emission, text: bytes)
+      RenderedValue(
+        text: render_cast(text_of("void *"), text: own name),
+        lowered_type: own opaque_pointer,
+      )
+    }
+    Null => RenderedValue(
+      text: text_of("((void *)0)"),
+      lowered_type: lowered.Type.Raw(
+        scalar: memory_layout.Scalar.NullablePointer(pointee: memory_layout.Pointee.Opaque),
+      ),
+    )
+    SizeOf(type_value) => {
+      let c_type = render_value_type(
+        mut emission.types,
+        layout_env: mut layout_env,
+        type_value: type_value,
+      )
+      RenderedValue(
+        text: concat_all([text_of("((uint64_t)sizeof("), own c_type, text_of("))")]),
+        lowered_type: lowered.Type.Raw(
+          scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.UInt64),
+        ),
+      )
+    }
+    AlignmentOf(type_value) => {
+      let c_type = render_value_type(
+        mut emission.types,
+        layout_env: mut layout_env,
+        type_value: type_value,
+      )
+      RenderedValue(
+        text: concat_all([text_of("((uint64_t)_Alignof("), own c_type, text_of("))")]),
+        lowered_type: lowered.Type.Raw(
+          scalar: memory_layout.Scalar.Integer(integer: memory_layout.IntegerType.UInt64),
+        ),
+      )
+    }
+    Site(site) => {
+      let site_ref = render_site(mut emission, site: site)
+      RenderedValue(
+        text: render_cast(text_of("void *"), text: own site_ref),
+        lowered_type: own opaque_pointer,
+      )
+    }
+    Capability(capability_path) => {
+      let cap_ref = render_capability(mut emission, capability_path: capability_path)
+      RenderedValue(
+        text: render_cast(text_of("void *"), text: concat_two(text_of("&"), second: own cap_ref)),
+        lowered_type: own opaque_pointer,
+      )
+    }
+    SymbolAddress(item) => {
+      let symbol = render_item(mut emission, item: item)
+      let prototype = match item {
+        Table(_) =>
+          concat_all([text_of("extern const void *const "), symbol.copy(), text_of("[];\n")])
+        UntypedDrop(_) =>
+          concat_all([text_of("void "), symbol.copy(), text_of("(void *);\n")])
+        _ =>
+          concat_all([text_of("extern const struct truss_evidence "), symbol.copy(), text_of(";\n")])
+      }
+      declare_prototype(mut emission, symbol: symbol, declaration: own prototype)
+      RenderedValue(
+        text: render_cast(text_of("void *"), text: concat_two(text_of("&"), second: own symbol)),
+        lowered_type: own opaque_pointer,
+      )
+    }
+  }
+}
+
+fn classify_scalar(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  lowered_type: lowered.Type,
+) -> memory_layout.Scalar
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Value(type_value) => match compute_layout(mut layout_env, type_value: type_value).form {
+      Scalar(scalar) => own scalar
+      TagOnly(tag, variants: _) => memory_layout.Scalar.Integer(integer: tag)
+      _ => Panic.crash("Emit_c: an operator on ${ground.to_string(type_value)}, which is not a scalar")
+    }
+    Raw(scalar) => scalar.copy()
+    Pointer(..) | Environment(_) | Evidence(_) =>
+      memory_layout.Scalar.Pointer(pointee: memory_layout.Pointee.Opaque)
+    Lend | LendMark => Panic.crash("Emit_c: an operator on a lend's record")
+    Trace => Panic.crash("Emit_c: an operator on a link of the call chain")
+    Capabilities(_) => Panic.crash("Emit_c: an operator on a table of capabilities")
+  }
+}
+
+fn is_float_scalar(scalar: memory_layout.Scalar) -> Bool {
+  match scalar {
+    Float32 | Float64 => true
+    _ => false
+  }
+}
+
+fn compute_bit_width(scalar: memory_layout.Scalar) -> UInt64 {
+  8 * memory_layout.compute_scalar_size(scalar)
+}
+
+fn render_unsigned_scalar_type(
+  registry: mut TypeRegistry,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  scalar: memory_layout.Scalar,
+) -> CText
+  uses Panic, RunForever
+{
+  match scalar {
+    Integer(integer) => text_of(render_unsigned_integer_type(integer))
+    _ => render_scalar_type(mut registry, layout_env: mut layout_env, scalar: scalar)
+  }
+}
+
+fn render_lawful(symbol: String, tie: String, left: CText, right: CText) -> CText {
+  concat_all([
+    text_of("("),
+    left.copy(),
+    text_of(symbol.copy()),
+    right.copy(),
+    text_of(" || ("),
+    left.copy(),
+    text_of(tie.copy()),
+    left.copy(),
+    text_of(" && "),
+    right.copy(),
+    text_of(" != "),
+    right.copy(),
+    text_of("))"),
+  ])
+}
+
+fn is_unsigned_scalar(scalar: memory_layout.Scalar) -> Bool {
+  match scalar {
+    Integer(integer) => match integer {
+      UInt8 | UInt16 | UInt32 | UInt64 => true
+      Int8 | Int16 | Int32 | Int64 => false
+    }
+    _ => false
+  }
+}
+
+fn is_zero_operand(operand: lowered.Operand) -> Bool {
+  match operand {
+    Constant(constant) => match constant {
+      Integer(integer: _, value) => value.is_zero()
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn render_comparison(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  context: mut FunctionContext,
+  condition: lowered.Test,
+) -> CText
+  uses Panic, RunForever
+{
+  let left = render_operand_required(
+    mut emission,
+    layout_env: mut layout_env,
+    context: mut context,
+    operand: condition.left,
+  )
+  let right = render_operand_required(
+    mut emission,
+    layout_env: mut layout_env,
+    context: mut context,
+    operand: condition.right,
+  )
+  let left_scalar = classify_scalar(mut layout_env, lowered_type: left.lowered_type)
+  let right_scalar = classify_scalar(mut layout_env, lowered_type: right.lowered_type)
+  let is_unsigned_pair = is_unsigned_scalar(left_scalar) && right_scalar == left_scalar
+  if (condition.comparison == lowered.Comparison.GreaterEqual
+    || condition.comparison == lowered.Comparison.Less)
+    && is_unsigned_pair
+    && is_zero_operand(condition.right)
+  {
+    return render_cast(
+      text_of("uint8_t"),
+      text: text_of(if condition.comparison == lowered.Comparison.GreaterEqual { "1" } else { "0" }),
+    )
+  }
+  if (condition.comparison == lowered.Comparison.LessEqual
+    || condition.comparison == lowered.Comparison.Greater)
+    && is_unsigned_pair
+    && is_zero_operand(condition.left)
+  {
+    return render_cast(
+      text_of("uint8_t"),
+      text: text_of(if condition.comparison == lowered.Comparison.LessEqual { "1" } else { "0" }),
+    )
+  }
+  let is_float = is_float_scalar(left_scalar)
+  match condition.comparison {
+    Equal =>
+      if is_float {
+        render_cast(
+          text_of("uint8_t"),
+          text: render_lawful(" == ", tie: " != ", left: left.text, right: right.text),
+        )
+      } else {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_all([text_of("("), own left.text, text_of(" == "), own right.text, text_of(")")]),
+        )
+      }
+    NotEqual =>
+      if is_float {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_two(
+            text_of("!"),
+            second: render_lawful(" == ", tie: " != ", left: left.text, right: right.text),
+          ),
+        )
+      } else {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_all([text_of("("), own left.text, text_of(" != "), own right.text, text_of(")")]),
+        )
+      }
+    Less =>
+      if is_float {
+        render_cast(
+          text_of("uint8_t"),
+          text: render_lawful(" < ", tie: " == ", left: left.text, right: right.text),
+        )
+      } else {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_all([text_of("("), own left.text, text_of(" < "), own right.text, text_of(")")]),
+        )
+      }
+    LessEqual =>
+      if is_float {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_two(
+            text_of("!"),
+            second: render_lawful(" < ", tie: " == ", left: right.text, right: left.text),
+          ),
+        )
+      } else {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_all([text_of("("), own left.text, text_of(" <= "), own right.text, text_of(")")]),
+        )
+      }
+    Greater =>
+      if is_float {
+        render_cast(
+          text_of("uint8_t"),
+          text: render_lawful(" < ", tie: " == ", left: right.text, right: left.text),
+        )
+      } else {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_all([text_of("("), own left.text, text_of(" > "), own right.text, text_of(")")]),
+        )
+      }
+    GreaterEqual =>
+      if is_float {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_two(
+            text_of("!"),
+            second: render_lawful(" < ", tie: " == ", left: left.text, right: right.text),
+          ),
+        )
+      } else {
+        render_cast(
+          text_of("uint8_t"),
+          text: concat_all([text_of("("), own left.text, text_of(" >= "), own right.text, text_of(")")]),
+        )
+      }
+    IeeeEqual => render_cast(
+      text_of("uint8_t"),
+      text: concat_all([text_of("("), own left.text, text_of(" == "), own right.text, text_of(")")]),
+    )
+    IeeeLess => render_cast(
+      text_of("uint8_t"),
+      text: concat_all([text_of("("), own left.text, text_of(" < "), own right.text, text_of(")")]),
+    )
+    IeeeLessEqual => render_cast(
+      text_of("uint8_t"),
+      text: concat_all([text_of("("), own left.text, text_of(" <= "), own right.text, text_of(")")]),
+    )
+  }
+}
+
+fn find_wrapping_type(scalar: memory_layout.Scalar) -> Option[String] {
+  match scalar {
+    Integer(integer) => match integer {
+      Int8 | UInt8 | Int16 | UInt16 | Int32 => Some("uint32_t")
+      Int64 => Some("uint64_t")
+      UInt32 | UInt64 => None
+    }
+    Float32 | Float64 | Bool | Character | Pointer(_) | NullablePointer(_) => None
+  }
+}
+
+fn render_binary_operation(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  operator: lowered.Binary,
+  left: own RenderedValue,
+  right: own RenderedValue,
+) -> CText
+  uses Panic, RunForever
+{
+  let scalar = classify_scalar(mut layout_env, lowered_type: left.lowered_type)
+  let c_type = render_scalar_type(mut emission.types, layout_env: mut layout_env, scalar: scalar)
+  let is_float = is_float_scalar(scalar)
+  let mask = " & ${compute_bit_width(scalar) - 1})"
+  match operator {
+    Add | Subtract | Multiply => {
+      let symbol = match operator {
+        Add => " + "
+        Subtract => " - "
+        _ => " * "
+      }
+      match find_wrapping_type(scalar) {
+        Some(wrapping_type) => {
+          let operation = concat_all([
+            text_of("("),
+            render_cast(text_of(wrapping_type.copy()), text: own left.text),
+            text_of(symbol),
+            render_cast(text_of(wrapping_type.copy()), text: own right.text),
+            text_of(")"),
+          ])
+          render_cast(own c_type, text: own operation)
+        }
+        None => {
+          let operation = concat_all([text_of("("), own left.text, text_of(symbol), own right.text, text_of(")")])
+          if is_float { own operation } else { render_cast(own c_type, text: own operation) }
+        }
+      }
+    }
+    AddWithoutOverflow | SubtractWithoutOverflow | MultiplyWithoutOverflow | Divide | BitAnd | BitOr | BitXor => {
+      let symbol = match operator {
+        AddWithoutOverflow => " + "
+        SubtractWithoutOverflow => " - "
+        MultiplyWithoutOverflow => " * "
+        Divide => " / "
+        BitAnd => " & "
+        BitOr => " | "
+        _ => " ^ "
+      }
+      let operation = concat_all([text_of("("), own left.text, text_of(symbol), own right.text, text_of(")")])
+      if is_float { own operation } else { render_cast(own c_type, text: own operation) }
+    }
+    Remainder => {
+      if is_float {
+        let builtin = if scalar == memory_layout.Scalar.Float32 {
+          "__builtin_fmodf("
+        } else {
+          "__builtin_fmod("
+        }
+        concat_all([text_of(builtin), own left.text, text_of(", "), own right.text, text_of(")")])
+      } else {
+        let operation = concat_all([text_of("("), own left.text, text_of(" % "), own right.text, text_of(")")])
+        render_cast(own c_type, text: own operation)
+      }
+    }
+    ShiftLeft => {
+      let unsigned_c = render_unsigned_scalar_type(
+        mut emission.types,
+        layout_env: mut layout_env,
+        scalar: scalar,
+      )
+      render_cast(
+        own c_type,
+        text: concat_all([
+          text_of("(("),
+          own unsigned_c,
+          text_of(")"),
+          own left.text,
+          text_of(" << ("),
+          own right.text,
+          text_of(mask),
+          text_of(")"),
+        ]),
+      )
+    }
+    ShiftRight => render_cast(
+      own c_type,
+      text: concat_all([
+        text_of("("),
+        own left.text,
+        text_of(" >> ("),
+        own right.text,
+        text_of(mask),
+        text_of(")"),
+      ]),
+    )
+  }
+}
+
+fn render_unary_operation(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  operator: lowered.Unary,
+  operand: own RenderedValue,
+) -> CText
+  uses Panic, RunForever
+{
+  let scalar = classify_scalar(mut layout_env, lowered_type: operand.lowered_type)
+  let c_type = render_scalar_type(mut emission.types, layout_env: mut layout_env, scalar: scalar)
+  match operator {
+    Negate => match find_wrapping_type(scalar) {
+      Some(wrapping_type) => render_cast(
+        own c_type,
+        text: concat_two(
+          text_of("-"),
+          second: render_cast(text_of(wrapping_type), text: own operand.text),
+        ),
+      )
+      None =>
+        if is_float_scalar(scalar) {
+          concat_all([text_of("(-"), own operand.text, text_of(")")])
+        } else {
+          render_cast(own c_type, text: concat_two(text_of("-"), second: own operand.text))
+        }
+    }
+    NegateWithoutOverflow =>
+      render_cast(own c_type, text: concat_two(text_of("-"), second: own operand.text))
+    Not => render_cast(text_of("uint8_t"), text: concat_two(text_of("!"), second: own operand.text))
+    Complement =>
+      render_cast(own c_type, text: concat_two(text_of("~"), second: own operand.text))
+  }
+}
+
+fn render_step_path(steps: List[memory_layout.Step]) -> String {
+  var output = ""
+  for step in steps {
+    match step {
+      Field(name) => {
+        mut output.push(".f_")
+        mut output.push(name)
+      }
+      Tag => mut output.push(".tag")
+    }
+  }
+  output
+}
+
+fn render_niche_value(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  niche: memory_layout.Niche,
+  value: big_int.BigInt,
+) -> CText
+  uses Panic, RunForever
+{
+  match niche.scalar {
+    Pointer(_) => text_of("((void *)0)")
+    scalar => {
+      let scalar_c = render_scalar_type(
+        mut emission.types,
+        layout_env: mut layout_env,
+        scalar: scalar,
+      )
+      render_cast(own scalar_c, text: text_of("${value.to_string()}ULL"))
+    }
+  }
+}
+
+fn render_discriminant_test(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  text: CText,
+  discriminant: memory_layout.Discriminant,
+) -> CText
+  uses Panic, RunForever
+{
+  match discriminant {
+    Only => text_of("((uint8_t)1)")
+    TagValue(tag, value) => render_cast(
+      text_of("uint8_t"),
+      text: concat_all([
+        text_of("("),
+        text.copy(),
+        text_of(
+          "${render_step_path(tag.at)} == (${render_integer_type(tag.integer)})${value.to_string()}ULL)",
+        ),
+      ]),
+    )
+    NicheValue(niche, value) => {
+      let niche_val = render_niche_value(
+        mut emission,
+        layout_env: mut layout_env,
+        niche: niche,
+        value: value,
+      )
+      render_cast(
+        text_of("uint8_t"),
+        text: concat_all([
+          text_of("("),
+          text.copy(),
+          text_of("${render_step_path(niche.path)} == "),
+          own niche_val,
+          text_of(")"),
+        ]),
+      )
+    }
+    NotNiche(niche, stop) => {
+      let at = concat_two(text.copy(), second: text_of(render_step_path(niche.path)))
+      match niche.scalar {
+        Pointer(_) => render_cast(
+          text_of("uint8_t"),
+          text: concat_all([text_of("("), own at, text_of(" != ((void *)0))")]),
+        )
+        scalar => {
+          let scalar_c = render_scalar_type(
+            mut emission.types,
+            layout_env: mut layout_env,
+            scalar: scalar,
+          )
+          let start_bound = concat_all([
+            text_of("("),
+            scalar_c.copy(),
+            text_of(")${niche.start.to_string()}ULL"),
+          ])
+          let stop_bound = concat_all([
+            text_of("("),
+            own scalar_c,
+            text_of(")${stop.to_string()}ULL"),
+          ])
+          render_cast(
+            text_of("uint8_t"),
+            text: concat_all([
+              text_of("!("),
+              at.copy(),
+              text_of(" >= "),
+              own start_bound,
+              text_of(" && "),
+              own at,
+              text_of(" < "),
+              own stop_bound,
+              text_of(")"),
+            ]),
+          )
+        }
+      }
+    }
+  }
+}
+
+fn render_variant_test(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  text: CText,
+  sum_type: ground.Type,
+  variant: String,
+) -> CText
+  uses Panic, RunForever
+{
+  let layout = compute_layout(mut layout_env, type_value: sum_type)
+  let discriminant = memory_layout.compute_discriminant(layout, name: variant)
+  render_discriminant_test(
+    mut emission,
+    layout_env: mut layout_env,
+    text: text,
+    discriminant: discriminant,
+  )
+}
+
+fn render_initializers(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  context: mut FunctionContext,
+  prefix: String,
+  fields: List[memory_layout.Field],
+  values: List[lowered.FieldOperand],
+) -> List[CText]
+  uses Panic, RunForever
+{
+  var rendered: List[CText] = []
+  for entry in values {
+    if has_field(fields, name: entry.name) {
+      let designator = "${prefix}.f_${entry.name} = "
+      match render_operand(
+        mut emission,
+        layout_env: mut layout_env,
+        context: mut context,
+        operand: entry.operand,
+      ) {
+        Some(value) => {
+          let rhs = match value.lowered_type {
+            Pointer(target, is_writable: false) => {
+              let writable_c = render_lowered_type(
+                mut emission.types,
+                layout_env: mut layout_env,
+                lowered_type: lowered.Type.Pointer(target: target.copy(), is_writable: true),
+              )
+              render_cast(own writable_c, text: own value.text)
+            }
+            _ => own value.text
+          }
+          mut rendered.push(concat_two(text_of(designator), second: own rhs))
+        }
+        None => {}
+      }
+    }
+  }
+  rendered
+}
+
+fn list_payload_fields(payload: memory_layout.Layout) -> List[memory_layout.Field] {
+  match payload.form {
+    Struct(fields) => fields.copy()
+    _ => []
+  }
+}
+
+type BuiltRvalue =
+  | Expression(text: CText)
+  | Allocating(
+    block: TypeKey,
+    fill: CText,
+    tag_prefix: Option[String],
+    variant_field_prefix: Option[String],
+    wrapper_c_type: Option[CText],
+  )
+
+fn apply_allocating_value(
+  tag_prefix: Option[String],
+  variant_field_prefix: Option[String],
+  wrapper_c_type: Option[CText],
+  pointer_text: own CText,
+) -> CText {
+  match wrapper_c_type {
+    None => own pointer_text
+    Some(c_type) => {
+      var parts: List[CText] = []
+      match tag_prefix {
+        Some(tag) => mut parts.push(text_of(tag.copy()))
+        None => {}
+      }
+      match variant_field_prefix {
+        Some(prefix) => mut parts.push(concat_two(text_of(prefix.copy()), second: own pointer_text))
+        None => mut parts.push(own pointer_text)
+      }
+      render_cast(c_type.copy(), text: render_braces(own parts))
+    }
+  }
+}
+
+fn contains_field_name(names: List[String], target: String) -> Bool {
+  for name in names {
+    if name == target {
+      return true
+    }
+  }
+  false
+}
+
+fn build_laid_out_c(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  context: mut FunctionContext,
+  type_value: ground.Type,
+  variant: Option[String],
+  values: List[lowered.FieldOperand],
+) -> Option[BuiltRvalue]
+  uses Panic, RunForever
+{
+  let c_type = render_value_type(
+    mut emission.types,
+    layout_env: mut layout_env,
+    type_value: type_value,
+  )
+  let layout = compute_layout(mut layout_env, type_value: type_value)
+  if layout.size > 0 {
+    let shape = layout_env.compute_shape(type_value)
+    let expected_names: Option[List[String]] = match variant {
+      None => match shape {
+        Record(members) => {
+          var names: List[String] = List.with_capacity(members.length())
+          for member in members {
+            mut names.push(member.name.copy())
+          }
+          Some(own names)
+        }
+        _ => None
+      }
+      Some(variant_name) => match shape {
+        Sum(variants) => {
+          var matched: Option[List[String]] = None
+          for candidate in variants {
+            if candidate.name == variant_name {
+              var names: List[String] = List.with_capacity(candidate.fields.length())
+              for field in candidate.fields {
+                mut names.push(field.name.copy())
+              }
+              matched = Some(own names)
+              break
+            }
+          }
+          own matched
+        }
+        _ => None
+      }
+    }
+    match expected_names {
+      None => Panic.crash("Emit_c: a value of ${ground.to_string(type_value)} built as another type")
+      Some(names) => {
+        for entry in values {
+          if !contains_field_name(names, target: entry.name) {
+            Panic.crash(
+              "Emit_c: a value of ${ground.to_string(type_value)} built with a field ${entry.name}, which it does not have",
+            )
+          }
+        }
+      }
+    }
+  }
+  match layout.form {
+    ZeroSize => None
+    Struct(fields) => match variant {
+      None => {
+        let initializers = render_initializers(
+          mut emission,
+          layout_env: mut layout_env,
+          context: mut context,
+          prefix: "",
+          fields: fields,
+          values: values,
+        )
+        Some(BuiltRvalue.Expression(text: render_cast(own c_type, text: render_braces(own initializers))))
+      }
+      Some(_) => Panic.crash("Emit_c: building ${ground.to_string(type_value)}")
+    }
+    TagOnly(tag: _, variants) => match variant {
+      Some(variant_name) => {
+        for index in 0..variants.length() {
+          if variants[index] == variant_name {
+            return Some(
+              BuiltRvalue.Expression(text: render_cast(own c_type, text: text_of("${index}"))),
+            )
+          }
+        }
+        Panic.crash("Emit_c: no variant ${variant_name}")
+      }
+      None => Panic.crash("Emit_c: building ${ground.to_string(type_value)}")
+    }
+    Tagged(tag: _, payload_offset: _, variants) => match variant {
+      Some(name) => {
+        for candidate in variants {
+          if candidate.name == name {
+            let tag_text = ".tag = ${candidate.index}"
+            match candidate.payload.form {
+              ZeroSize =>
+                return Some(
+                  BuiltRvalue.Expression(
+                    text: render_cast(own c_type, text: render_braces([text_of(tag_text)])),
+                  ),
+                )
+              Struct(fields) => {
+                var parts: List[CText] = [text_of(tag_text)]
+                let field_inits = render_initializers(
+                  mut emission,
+                  layout_env: mut layout_env,
+                  context: mut context,
+                  prefix: ".payload.v_${name}",
+                  fields: fields,
+                  values: values,
+                )
+                for init in own field_inits {
+                  mut parts.push(own init)
+                }
+                return Some(
+                  BuiltRvalue.Expression(text: render_cast(own c_type, text: render_braces(own parts))),
+                )
+              }
+              Scalar(scalar) => match scalar {
+                Pointer(pointee) => match pointee {
+                  Block(..) => {
+                    let block_key = TypeKey.Block(type_value: type_value.copy(), variant: name.copy())
+                    let block_fields = list_payload_fields(
+                      lay_out_block_or_crash(mut layout_env, type_value: type_value, variant: name),
+                    )
+                    let block_type_c = render_key(mut emission.types, key: block_key)
+                    let block_inits = render_initializers(
+                      mut emission,
+                      layout_env: mut layout_env,
+                      context: mut context,
+                      prefix: "",
+                      fields: block_fields,
+                      values: values,
+                    )
+                    let fill = concat_all([
+                      text_of("("),
+                      own block_type_c,
+                      text_of(")"),
+                      render_braces(own block_inits),
+                    ])
+                    return Some(
+                      BuiltRvalue.Allocating(
+                        block: own block_key,
+                        fill: own fill,
+                        tag_prefix: Some(own tag_text),
+                        variant_field_prefix: Some(".payload.v_${name} = "),
+                        wrapper_c_type: Some(own c_type),
+                      ),
+                    )
+                  }
+                  _ => Panic.crash("Emit_c: a payload")
+                }
+                _ => Panic.crash("Emit_c: a payload")
+              }
+              _ => Panic.crash("Emit_c: a payload")
+            }
+          }
+        }
+        Panic.crash("Emit_c: no variant ${name}")
+      }
+      None => Panic.crash("Emit_c: building ${ground.to_string(type_value)}")
+    }
+    NicheEncoded(dataful, dataless) => match variant {
+      Some(name) => {
+        if dataful.name == name {
+          match dataful.payload.form {
+            Struct(fields) => {
+              let initializers = render_initializers(
+                mut emission,
+                layout_env: mut layout_env,
+                context: mut context,
+                prefix: "",
+                fields: fields,
+                values: values,
+              )
+              Some(
+                BuiltRvalue.Expression(
+                  text: render_cast(own c_type, text: render_braces(own initializers)),
+                ),
+              )
+            }
+            Scalar(scalar) => match scalar {
+              Pointer(pointee) => match pointee {
+                Block(..) => {
+                  let block_key = TypeKey.Block(type_value: type_value.copy(), variant: name.copy())
+                  let block_fields = list_payload_fields(
+                    lay_out_block_or_crash(mut layout_env, type_value: type_value, variant: name),
+                  )
+                  let block_type_c = render_key(mut emission.types, key: block_key)
+                  let block_inits = render_initializers(
+                    mut emission,
+                    layout_env: mut layout_env,
+                    context: mut context,
+                    prefix: "",
+                    fields: block_fields,
+                    values: values,
+                  )
+                  let fill = concat_all([
+                    text_of("("),
+                    own block_type_c,
+                    text_of(")"),
+                    render_braces(own block_inits),
+                  ])
+                  Some(
+                    BuiltRvalue.Allocating(
+                      block: own block_key,
+                      fill: own fill,
+                      tag_prefix: None,
+                      variant_field_prefix: None,
+                      wrapper_c_type: None,
+                    ),
+                  )
+                }
+                _ => Panic.crash("Emit_c: a payload")
+              }
+              _ => Panic.crash("Emit_c: a payload")
+            }
+            _ => Panic.crash("Emit_c: a payload")
+          }
+        } else {
+          match dataless {
+            Some(dataless_info) => {
+              for entry in dataless_info.niche_values {
+                if entry.name == name {
+                  let stored = render_niche_value(
+                    mut emission,
+                    layout_env: mut layout_env,
+                    niche: dataless_info.niche,
+                    value: entry.value,
+                  )
+                  if dataless_info.niche.path.is_empty() {
+                    return Some(BuiltRvalue.Expression(text: render_cast(own c_type, text: own stored)))
+                  } else {
+                    let part = concat_two(
+                      text_of("${render_step_path(dataless_info.niche.path)} = "),
+                      second: own stored,
+                    )
+                    return Some(
+                      BuiltRvalue.Expression(
+                        text: render_cast(own c_type, text: render_braces([own part])),
+                      ),
+                    )
+                  }
+                }
+              }
+              Panic.crash("Emit_c: no variant ${name}")
+            }
+            None => Panic.crash("Emit_c: no variant ${name}")
+          }
+        }
+      }
+      None => Panic.crash("Emit_c: building ${ground.to_string(type_value)}")
+    }
+    _ => Panic.crash("Emit_c: building ${ground.to_string(type_value)}")
+  }
+}
+
+fn render_prototype(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  symbol: CText,
+  names: Option[List[CText]],
+  linkage: Linkage,
+  signature: lowered.Signature,
+) -> CText
+  uses Panic, RunForever
+{
+  let linkage_text = match linkage {
+    Internal => "static inline "
+    External => ""
+  }
+  let noreturn_text = if signature.returns { "" } else { "_Noreturn " }
+  let result_c = match signature.result {
+    None => text_of("void")
+    Some(result_type) =>
+      render_lowered_type(mut emission.types, layout_env: mut layout_env, lowered_type: result_type)
+  }
+  let params_c = render_signature_parameters(
+    mut emission.types,
+    layout_env: mut layout_env,
+    parameters: signature.parameters,
+    names: names,
+  )
+  concat_all([
+    text_of(linkage_text),
+    text_of(noreturn_text),
+    own result_c,
+    text_of(" "),
+    symbol.copy(),
+    text_of("("),
+    own params_c,
+    text_of(")"),
+  ])
+}
+
+fn render_static_declaration(
+  c_type: CText,
+  name: CText,
+  dimension: String,
+  value: own CText,
+) -> CText {
+  concat_all([
+    text_of("static const "),
+    c_type.copy(),
+    text_of(" "),
+    name.copy(),
+    text_of("${dimension} = "),
+    own value,
+    text_of(";\n"),
+  ])
+}
+
+fn find_static_field(values: List[lowered.StaticField], name: String) -> Option[lowered.StaticValue] {
+  for entry in values {
+    if entry.name == name {
+      return Some(entry.value.copy())
+    }
+  }
+  None
+}
+
+fn render_static_fields(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  fields: List[memory_layout.Field],
+  values: List[lowered.StaticField],
+  prefix: String,
+) -> List[CText]
+  uses Panic, RunForever
+{
+  var rendered: List[CText] = []
+  for field in fields {
+    match find_static_field(values, name: field.name) {
+      Some(value) => match field.member {
+        Typed(field_type) => match render_initializer(
+          mut emission,
+          layout_env: mut layout_env,
+          type_value: field_type,
+          value: value,
+        ) {
+          Some(initializer) =>
+            mut rendered.push(concat_two(text_of("${prefix}.f_${field.name} = "), second: own initializer))
+          None => {}
+        }
+        Raw(_) => {}
+      }
+      None => {}
+    }
+  }
+  rendered
+}
+
+fn render_static_block(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  variant: String,
+  fields: List[lowered.StaticField],
+) -> CText
+  uses Panic, RunForever
+{
+  let key_c = render_key(
+    mut emission.types,
+    key: TypeKey.Block(type_value: type_value.copy(), variant: variant.copy()),
+  )
+  let block_fields = list_payload_fields(
+    lay_out_block_or_crash(mut layout_env, type_value: type_value, variant: variant),
+  )
+  let block_value = render_static_fields(
+    mut emission,
+    layout_env: mut layout_env,
+    fields: block_fields,
+    values: fields,
+    prefix: "",
+  )
+  let block_braces = render_braces(own block_value)
+  let name = add_static(mut emission, render: fn(static_name) {
+    render_static_declaration(key_c, name: static_name, dimension: "", value: block_braces.copy())
+  })
+  concat_all([text_of("(("), own key_c, text_of(" *)&"), own name, text_of(")")])
+}
+
+fn render_static_buffer(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  element: ground.Type,
+  elements: List[lowered.StaticValue],
+) -> CText
+  uses Panic, RunForever
+{
+  let element_c = render_value_type(
+    mut emission.types,
+    layout_env: mut layout_env,
+    type_value: element,
+  )
+  let count = elements.length()
+  if count == 0 || has_zero_size_or_crash(mut layout_env, type_value: element) {
+    return render_constant(
+      mut emission,
+      layout_env: mut layout_env,
+      constant: storage.empty_buffer(),
+    ).text
+  }
+  var byte_string = ""
+  var all_bytes = true
+  for item in elements {
+    match item {
+      StaticScalar(constant) => match constant {
+        Integer(integer: UInt8, value) => match value.to_uint64() {
+          Some(byte_val) => mut byte_string.push_byte(UInt8.from_integer(byte_val))
+          None => {
+            all_bytes = false
+            break
+          }
+        }
+        _ => {
+          all_bytes = false
+          break
+        }
+      }
+      _ => {
+        all_bytes = false
+        break
+      }
+    }
+  }
+  if all_bytes {
+    let bytes_ref = render_constant(
+      mut emission,
+      layout_env: mut layout_env,
+      constant: lowered.Constant.Bytes(bytes: own byte_string),
+    )
+    return render_cast(concat_two(own element_c, second: text_of(" *")), text: own bytes_ref.text)
+  }
+  var values: List[CText] = []
+  for item in elements {
+    match render_initializer(mut emission, layout_env: mut layout_env, type_value: element, value: item) {
+      Some(initializer) => mut values.push(own initializer)
+      None => {}
+    }
+  }
+  let values_braces = render_braces(own values)
+  let dimension = "[${count}]"
+  let name = add_static(mut emission, render: fn(static_name) {
+    render_static_declaration(
+      element_c,
+      name: static_name,
+      dimension: dimension,
+      value: values_braces.copy(),
+    )
+  })
+  render_cast(concat_two(own element_c, second: text_of(" *")), text: own name)
+}
+
+fn render_initializer(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  value: lowered.StaticValue,
+) -> Option[CText]
+  uses Panic, RunForever
+{
+  let layout = compute_layout(mut layout_env, type_value: type_value)
+  if layout.form is ZeroSize {
+    return None
+  }
+  match value {
+    StaticStorage(element, elements, capacity) => {
+      let buffer_c = render_static_buffer(
+        mut emission,
+        layout_env: mut layout_env,
+        element: element,
+        elements: elements,
+      )
+      let fields = storage.list_storage_fields(
+        buffer: own buffer_c,
+        length: text_of("${elements.length()}"),
+        capacity: text_of("${capacity}"),
+      )
+      var parts: List[CText] = List.with_capacity(fields.length())
+      for field in own fields {
+        mut parts.push(concat_two(text_of(".f_${field.name} = "), second: own field.value))
+      }
+      return Some(render_braces(own parts))
+    }
+    _ => {}
+  }
+  match layout.form {
+    ZeroSize => None
+    Scalar(_) => match value {
+      StaticScalar(constant) =>
+        Some(render_constant(mut emission, layout_env: mut layout_env, constant: constant).text)
+      _ => Panic.crash("Emit_c: static data that does not fit ${ground.to_string(type_value)}")
+    }
+    Struct(fields) => match value {
+      StaticRecord(values) =>
+        Some(
+          render_braces(
+            render_static_fields(
+              mut emission,
+              layout_env: mut layout_env,
+              fields: fields,
+              values: values,
+              prefix: "",
+            ),
+          ),
+        )
+      _ => Panic.crash("Emit_c: static data that does not fit ${ground.to_string(type_value)}")
+    }
+    Array(element, element_layout: _, count: _) => match value {
+      StaticArray(values) => {
+        var rendered: List[CText] = []
+        for item in values {
+          match render_initializer(mut emission, layout_env: mut layout_env, type_value: element, value: item) {
+            Some(init) => mut rendered.push(own init)
+            None => {}
+          }
+        }
+        Some(concat_all([text_of("{ .items = "), render_braces(own rendered), text_of(" }")]))
+      }
+      _ => Panic.crash("Emit_c: static data that does not fit ${ground.to_string(type_value)}")
+    }
+    TagOnly(tag: _, variants) => match value {
+      StaticVariant(variant, fields: _) => {
+        for index in 0..variants.length() {
+          if variants[index] == variant {
+            return Some(text_of("${index}"))
+          }
+        }
+        Panic.crash("Emit_c: no variant ${variant}")
+      }
+      _ => Panic.crash("Emit_c: static data that does not fit ${ground.to_string(type_value)}")
+    }
+    Tagged(tag: _, payload_offset: _, variants) => match value {
+      StaticVariant(variant: name, fields: values) => {
+        for variant in variants {
+          if variant.name == name {
+            let tag_text = text_of(".tag = ${variant.index}")
+            match variant.payload.form {
+              ZeroSize => return Some(render_braces([own tag_text]))
+              Struct(fields) => {
+                var parts: List[CText] = [own tag_text]
+                let field_inits = render_static_fields(
+                  mut emission,
+                  layout_env: mut layout_env,
+                  fields: fields,
+                  values: values,
+                  prefix: ".payload.v_${name}",
+                )
+                for init in own field_inits {
+                  mut parts.push(own init)
+                }
+                return Some(render_braces(own parts))
+              }
+              Scalar(scalar) => match scalar {
+                Pointer(pointee) => match pointee {
+                  Block(..) => {
+                    let block = render_static_block(
+                      mut emission,
+                      layout_env: mut layout_env,
+                      type_value: type_value,
+                      variant: name,
+                      fields: values,
+                    )
+                    return Some(
+                      render_braces([
+                        own tag_text,
+                        concat_two(text_of(".payload.v_${name} = "), second: own block),
+                      ]),
+                    )
+                  }
+                  _ => Panic.crash("Emit_c: a payload")
+                }
+                _ => Panic.crash("Emit_c: a payload")
+              }
+              _ => Panic.crash("Emit_c: a payload")
+            }
+          }
+        }
+        Panic.crash("Emit_c: no variant ${name}")
+      }
+      _ => Panic.crash("Emit_c: static data that does not fit ${ground.to_string(type_value)}")
+    }
+    NicheEncoded(dataful, dataless) => match value {
+      StaticVariant(variant: name, fields: values) => {
+        if dataful.name == name {
+          match dataful.payload.form {
+            Struct(fields) =>
+              Some(
+                render_braces(
+                  render_static_fields(
+                    mut emission,
+                    layout_env: mut layout_env,
+                    fields: fields,
+                    values: values,
+                    prefix: "",
+                  ),
+                ),
+              )
+            Scalar(scalar) => match scalar {
+              Pointer(pointee) => match pointee {
+                Block(..) => Some(
+                  render_static_block(
+                    mut emission,
+                    layout_env: mut layout_env,
+                    type_value: type_value,
+                    variant: name,
+                    fields: values,
+                  ),
+                )
+                _ => Panic.crash("Emit_c: a payload")
+              }
+              _ => Panic.crash("Emit_c: a payload")
+            }
+            _ => Panic.crash("Emit_c: a payload")
+          }
+        } else {
+          match dataless {
+            Some(dataless_info) => {
+              for entry in dataless_info.niche_values {
+                if entry.name == name {
+                  let stored = render_niche_value(
+                    mut emission,
+                    layout_env: mut layout_env,
+                    niche: dataless_info.niche,
+                    value: entry.value,
+                  )
+                  if dataless_info.niche.path.is_empty() {
+                    return Some(own stored)
+                  } else {
+                    return Some(
+                      render_braces([
+                        concat_two(
+                          text_of("${render_step_path(dataless_info.niche.path)} = "),
+                          second: own stored,
+                        ),
+                      ]),
+                    )
+                  }
+                }
+              }
+              Panic.crash("Emit_c: no variant ${name}")
+            }
+            None => Panic.crash("Emit_c: no variant ${name}")
+          }
+        }
+      }
+      _ => Panic.crash("Emit_c: static data that does not fit ${ground.to_string(type_value)}")
+    }
+  }
+}
+
+fn render_rvalue(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  context: mut FunctionContext,
+  target: lowered.Type,
+  rvalue: lowered.Rvalue,
+) -> Option[BuiltRvalue]
+  uses Panic, RunForever
+{
+  match rvalue {
+    Use(operand) => match render_operand(
+      mut emission,
+      layout_env: mut layout_env,
+      context: mut context,
+      operand: operand,
+    ) {
+      Some(rendered) => Some(BuiltRvalue.Expression(text: own rendered.text))
+      None => None
+    }
+    Unary(operator, operand) => {
+      let rendered = render_operand_required(
+        mut emission,
+        layout_env: mut layout_env,
+        context: mut context,
+        operand: operand,
+      )
+      Some(
+        BuiltRvalue.Expression(
+          text: render_unary_operation(
+            mut emission,
+            layout_env: mut layout_env,
+            operator: operator,
+            operand: own rendered,
+          ),
+        ),
+      )
+    }
+    Binary(operator, left, right) => {
+      let rendered_left = render_operand_required(
+        mut emission,
+        layout_env: mut layout_env,
+        context: mut context,
+        operand: left,
+      )
+      let rendered_right = render_operand_required(
+        mut emission,
+        layout_env: mut layout_env,
+        context: mut context,
+        operand: right,
+      )
+      Some(
+        BuiltRvalue.Expression(
+          text: render_binary_operation(
+            mut emission,
+            layout_env: mut layout_env,
+            operator: operator,
+            left: own rendered_left,
+            right: own rendered_right,
+          ),
+        ),
+      )
+    }
+    Compare(condition) => Some(
+      BuiltRvalue.Expression(
+        text: render_comparison(
+          mut emission,
+          layout_env: mut layout_env,
+          context: mut context,
+          condition: condition,
+        ),
+      ),
+    )
+    Convert(operand, scalar) => {
+      let scalar_c = render_scalar_type(
+        mut emission.types,
+        layout_env: mut layout_env,
+        scalar: scalar,
+      )
+      let rendered = render_operand_required(
+        mut emission,
+        layout_env: mut layout_env,
+        context: mut context,
+        operand: operand,
+      )
+      Some(BuiltRvalue.Expression(text: render_cast(own scalar_c, text: own rendered.text)))
+    }
+    Build(type_value, variant, fields) => build_laid_out_c(
+      mut emission,
+      layout_env: mut layout_env,
+      context: mut context,
+      type_value: type_value,
+      variant: variant,
+      values: fields,
+    )
+    Data(type_value, value) => match render_initializer(
+      mut emission,
+      layout_env: mut layout_env,
+      type_value: type_value,
+      value: value,
+    ) {
+      Some(initializer) => {
+        let value_c = render_value_type(
+          mut emission.types,
+          layout_env: mut layout_env,
+          type_value: type_value,
+        )
+        Some(
+          BuiltRvalue.Expression(
+            text: concat_all([text_of("("), own value_c, text_of(")"), own initializer]),
+          ),
+        )
+      }
+      None => None
+    }
+    IsVariant(place, variant) => match render_place(
+      mut emission,
+      layout_env: mut layout_env,
+      context: mut context,
+      place: place,
+    ) {
+      Some(rendered) => match rendered.lowered_type {
+        Value(sum_type) => Some(
+          BuiltRvalue.Expression(
+            text: render_variant_test(
+              mut emission,
+              layout_env: mut layout_env,
+              text: rendered.text,
+              sum_type: sum_type,
+              variant: variant,
+            ),
+          ),
+        )
+        _ => Panic.crash("Emit_c: a variant test on a place that is not a value")
+      }
+      None => Some(BuiltRvalue.Expression(text: text_of("((uint8_t)1)")))
+    }
+    FunctionValue(code, environment) => {
+      let function_type = match target {
+        Value(type_value) => match type_value {
+          Function(ft) => ft.copy()
+          _ => Panic.crash("Emit_c: a function value stored where no function goes")
+        }
+        _ => Panic.crash("Emit_c: a function value stored where no function goes")
+      }
+      let symbol = render_function_ref_symbol(mut emission, function_ref: code)
+      match code {
+        Item(_) => {
+          let signature = match convention.make_function_value_signature(
+            mut layout_env,
+            function_type: function_type,
+          ) {
+            Ok(sig) => own sig
+            Err(infinite) =>
+              Panic.crash("Emit_c: infinite size for ${ground.to_string(infinite.type_value)}")
+          }
+          let prototype = concat_two(
+            render_prototype(
+              mut emission,
+              layout_env: mut layout_env,
+              symbol: symbol,
+              names: None,
+              linkage: Linkage.External,
+              signature: signature,
+            ),
+            second: text_of(";\n"),
+          )
+          declare_prototype(mut emission, symbol: symbol, declaration: own prototype)
+        }
+        Nested(_) => {}
+      }
+      let env_c = match environment {
+        None => text_of("((void *)0)")
+        Some(env_operand) => render_operand_required(
+          mut emission,
+          layout_env: mut layout_env,
+          context: mut context,
+          operand: env_operand,
+        ).text
+      }
+      let target_c = render_lowered_type(
+        mut emission.types,
+        layout_env: mut layout_env,
+        lowered_type: target,
+      )
+      let fields = builtin_records.list_function_value_fields(
+        code: concat_two(text_of("&"), second: own symbol),
+        environment: own env_c,
+      )
+      var parts: List[CText] = List.with_capacity(fields.length())
+      for field in own fields {
+        mut parts.push(concat_two(text_of(".f_${field.name} = "), second: own field.value))
+      }
+      Some(BuiltRvalue.Expression(text: render_cast(own target_c, text: render_braces(own parts))))
+    }
+  }
+}

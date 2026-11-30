@@ -1,0 +1,671 @@
+use codegen.lowered
+use codegen.memory_layout
+use codegen.profile
+use support.path
+
+public type Position(file: String, line: UInt64, column: UInt64)
+  derives Equal
+
+public type FragmentWithLinkage(fragment: Fragment, linkage: Linkage)
+
+public type ReachableFragment(fragment: Fragment, chain: List[lowered.Item])
+
+let small_function_limit: UInt64 = 24
+let generated_file_name: String = "<generated>"
+
+type QueueEntry(item: lowered.Item, chain: List[lowered.Item])
+
+type CalledSlot(slot: UInt64, chain: List[lowered.Item])
+
+fn contains_slot(slots: List[CalledSlot], target: UInt64) -> Bool {
+  for entry in slots {
+    if entry.slot == target {
+      return true
+    }
+  }
+  false
+}
+
+fn enqueue_table_entry(
+  table: Fragment,
+  slot: UInt64,
+  chain: List[lowered.Item],
+  queue: mut List[QueueEntry],
+)
+  uses Panic
+{
+  if slot < table.references.length() {
+    mut queue.push(QueueEntry(item: table.references[slot].copy(), chain: chain.copy()))
+  } else {
+    Panic.crash("Emit_c: a call of method ${slot} of ${lowered.show_item(table.item)}")
+  }
+}
+
+public fn trace_reachable(
+  roots: List[lowered.Item],
+  lookup: (fn(lowered.Item) -> Option[Fragment] uses generic Granted),
+) -> List[ReachableFragment]
+  uses Panic, RunForever, generic Granted
+{
+  var visited: Map[String, Bool] = Map.with_capacity(256)
+  var queue: List[QueueEntry] = List.with_capacity(roots.length())
+  for root in roots {
+    mut queue.push(QueueEntry(item: root.copy(), chain: []))
+  }
+  var reachable: List[ReachableFragment] = []
+  var tables: Map[String, List[Fragment]] = Map.with_capacity(16)
+  var called_slots: Map[String, List[CalledSlot]] = Map.with_capacity(16)
+  var head: UInt64 = 0
+  while head < queue.length() {
+    let entry_item = queue[head].item.copy()
+    let entry_chain = queue[head].chain.copy()
+    head += 1
+    let item_key = make_symbol(entry_item)
+    if !visited.contains(item_key) {
+      mut visited.insert(own item_key, value: true)
+      match lookup(entry_item) {
+        None => {}
+        Some(fragment) => {
+          var chain = entry_chain.copy()
+          mut chain.push(entry_item.copy())
+          mut reachable.push(ReachableFragment(fragment: fragment.copy(), chain: chain.copy()))
+          match fragment.kind {
+            TableEntries(capability_path) => {
+              let cap_key = path.show(capability_path)
+              var existing_tables = match tables.get(cap_key) {
+                Some(list) => list.copy()
+                None => []
+              }
+              mut existing_tables.push(fragment.copy())
+              mut tables.insert(cap_key.copy(), value: own existing_tables)
+              match called_slots.get(cap_key) {
+                Some(slots) => {
+                  for called in slots {
+                    enqueue_table_entry(
+                      fragment,
+                      slot: called.slot,
+                      chain: called.chain,
+                      queue: mut queue,
+                    )
+                  }
+                }
+                None => {}
+              }
+            }
+            Functions(..) | StaticData => {
+              for call in fragment.calls {
+                let cap_key = path.show(call.capability_path)
+                var existing_slots = match called_slots.get(cap_key) {
+                  Some(list) => list.copy()
+                  None => []
+                }
+                if !contains_slot(existing_slots, target: call.slot) {
+                  mut existing_slots.push(CalledSlot(slot: call.slot, chain: chain.copy()))
+                  mut called_slots.insert(cap_key.copy(), value: own existing_slots)
+                  match tables.get(cap_key) {
+                    Some(table_list) => {
+                      for table in table_list {
+                        enqueue_table_entry(
+                          table,
+                          slot: call.slot,
+                          chain: chain,
+                          queue: mut queue,
+                        )
+                      }
+                    }
+                    None => {}
+                  }
+                }
+              }
+              for reference in fragment.references {
+                mut queue.push(QueueEntry(item: reference.copy(), chain: chain.copy()))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  reachable
+}
+
+fn is_small_fragment(fragment: Fragment) -> Bool {
+  match fragment.kind {
+    Functions(nested, weight) => nested == 0 && weight <= small_function_limit
+    StaticData | TableEntries(_) => false
+  }
+}
+
+public fn make_data_fragment(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  data: lowered.Data,
+) -> Fragment
+  uses Panic, RunForever
+{
+  var emission = create_emission(data.data_item)
+  let definition = render_data(mut emission, layout_env: mut layout_env, data: data)
+  let references = emission.references.copy()
+  make_fragment(
+    mut emission,
+    layout_env: mut layout_env,
+    kind: FragmentKind.StaticData,
+    references: own references,
+    functions: [],
+    definition: definition,
+  )
+}
+
+public fn make_table_fragment(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  table: lowered.Table,
+) -> Fragment
+  uses Panic, RunForever
+{
+  var emission = create_emission(table.table_item)
+  let definition = render_table(mut emission, layout_env: mut layout_env, table: table)
+  var references: List[lowered.Item] = List.with_capacity(table.entries.length())
+  for entry in table.entries {
+    mut references.push(entry.item.copy())
+  }
+  make_fragment(
+    mut emission,
+    layout_env: mut layout_env,
+    kind: FragmentKind.TableEntries(capability_path: table.capability_path.copy()),
+    references: own references,
+    functions: [],
+    definition: definition,
+  )
+}
+
+fn render_type_text(text: CText) -> String
+  uses Panic
+{
+  render_text(text, resolve: fn(reference) {
+    match reference {
+      TypeName(key) => render_key_name(key)
+      _ => Panic.crash("Emit_c: a type definition that names something other than a type")
+    }
+  })
+}
+
+fn render_string_literal(text: String) -> String {
+  var output = "\""
+  for index in 0..text.length() {
+    let byte = text.byte(index)
+    if byte == UInt8"\"" || byte == UInt8"\\" || byte < 32 || byte > 126 {
+      mut output.push("\\")
+      mut output.push_byte(UInt8"0" + (byte / 64))
+      mut output.push_byte(UInt8"0" + ((byte / 8) % 8))
+      mut output.push_byte(UInt8"0" + (byte % 8))
+    } else {
+      mut output.push_byte(byte)
+    }
+  }
+  mut output.push("\"")
+  output
+}
+
+type PresumedLocation(presumed_file: String, presumed_line: UInt64)
+  derives Equal
+
+type LineWriter(
+  output: String,
+  presumed: Option[PresumedLocation],
+  is_at_line_start: Bool,
+)
+
+fn write_line_control(writer: mut LineWriter, file: String, line: UInt64) {
+  mut writer.output.push("#line ")
+  line.display(mut writer.output)
+  mut writer.output.push(" ")
+  mut writer.output.push(render_string_literal(file))
+  mut writer.output.push("\n")
+  writer.presumed = Some(PresumedLocation(presumed_file: file.copy(), presumed_line: line))
+}
+
+fn place_line(
+  writer: mut LineWriter,
+  site: Option[lowered.Site],
+  resolve_position: (fn(lowered.Site) -> Position uses generic Granted),
+)
+  uses generic Granted
+{
+  match site {
+    None => match writer.presumed {
+      Some(presumed) => {
+        if presumed.presumed_file != generated_file_name {
+          write_line_control(mut writer, file: generated_file_name, line: 1)
+        }
+      }
+      None => write_line_control(mut writer, file: generated_file_name, line: 1)
+    }
+    Some(resolved_site) => {
+      let position = resolve_position(resolved_site)
+      let target = PresumedLocation(presumed_file: position.file.copy(), presumed_line: position.line)
+      if writer.presumed != Some(own target) {
+        write_line_control(mut writer, file: position.file, line: position.line)
+      }
+    }
+  }
+}
+
+fn write_segment(
+  writer: mut LineWriter,
+  segment: Segment,
+  resolve_position: (fn(lowered.Site) -> Position uses generic Granted),
+)
+  uses generic Granted
+{
+  for character in segment.text.characters() {
+    if writer.is_at_line_start {
+      place_line(mut writer, site: segment.site, resolve_position: resolve_position)
+    }
+    mut writer.output.push_character(character)
+    if character == Character"\n" {
+      writer.is_at_line_start = true
+      match mut writer.presumed {
+        Some(presumed) => presumed.presumed_line = presumed.presumed_line.saturating_add(1)
+        None => {}
+      }
+    } else {
+      writer.is_at_line_start = false
+    }
+  }
+}
+
+fn render_linkage_prefix(linkage: Linkage) -> String {
+  match linkage {
+    Internal => "static inline "
+    External => ""
+  }
+}
+
+fn contains_helper(helpers: List[Helper], target: Helper) -> Bool {
+  for helper in helpers {
+    if helper == target {
+      return true
+    }
+  }
+  false
+}
+
+fn emit_typedef_recursive(
+  key: TypeKey,
+  definitions: Map[String, DefinedType[String]],
+  emitted: mut Map[String, Bool],
+  output: mut String,
+)
+  uses Panic, RunForever
+{
+  let key_name = render_key_name(key)
+  if emitted.contains(key_name) {
+    return
+  }
+  match definitions.get(key_name) {
+    None => {}
+    Some(defined) => match defined.definition {
+      Struct(..) => {}
+      Typedef(c_type) => {
+        mut emitted.insert(key_name.copy(), value: true)
+        for reference in defined.references {
+          emit_typedef_recursive(reference, definitions: definitions, emitted: mut emitted, output: mut output)
+        }
+        mut output.push("typedef ${c_type} ${key_name};\n")
+      }
+      CodeTypedef(text) => {
+        mut emitted.insert(own key_name, value: true)
+        for reference in defined.references {
+          emit_typedef_recursive(reference, definitions: definitions, emitted: mut emitted, output: mut output)
+        }
+        mut output.push(text)
+      }
+    }
+  }
+}
+
+fn emit_struct_recursive(
+  key: TypeKey,
+  definitions: Map[String, DefinedType[String]],
+  emitted: mut Map[String, Bool],
+  output: mut String,
+)
+  uses Panic, RunForever
+{
+  let key_name = render_key_name(key)
+  if emitted.contains(key_name) {
+    return
+  }
+  mut emitted.insert(key_name.copy(), value: true)
+  match definitions.get(key_name) {
+    None => {}
+    Some(defined) => match defined.definition {
+      Struct(body, holds) => {
+        for held in holds {
+          emit_struct_recursive(held, definitions: definitions, emitted: mut emitted, output: mut output)
+        }
+        mut output.push("struct ${key_name} {\n${body}};\n")
+      }
+      Typedef(_) | CodeTypedef(_) => {}
+    }
+  }
+}
+
+public fn render_file(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  build_profile: profile.Profile,
+  resolve_position: (fn(lowered.Site) -> Position uses generic Granted),
+  fragments: List[FragmentWithLinkage],
+) -> String
+  uses Panic, RunForever, generic Granted
+{
+  var types = create_type_registry(None)
+  var local_types: Map[String, DefinedType[String]] = Map.with_capacity(16)
+  for entry in fragments {
+    for key in entry.fragment.types {
+      register_key(mut types, key: key)
+    }
+    for env_entry in entry.fragment.environments {
+      mut local_types.insert(render_key_name(env_entry.key), value: env_entry.defined.copy())
+      register_key(mut types, key: env_entry.key)
+      for reference in env_entry.defined.references {
+        register_key(mut types, key: reference)
+      }
+    }
+  }
+
+  var function_texts: List[FunctionText] = []
+  for entry in fragments {
+    let count = entry.fragment.functions.length()
+    for position in 0..count {
+      let text = entry.fragment.functions[position]
+      let effective_linkage = if position + 1 < count {
+        Linkage.Internal
+      } else {
+        entry.linkage
+      }
+      mut function_texts.push(
+        FunctionText(
+          symbol: text.symbol.copy(),
+          header: "${render_linkage_prefix(effective_linkage)}${text.header}",
+          opening: text.opening.copy(),
+          body: text.body.copy(),
+        ),
+      )
+    }
+  }
+
+  var declared: Map[String, Bool] = Map.with_capacity(64)
+  var declarations = ""
+  for text in function_texts {
+    mut declared.insert(text.symbol.copy(), value: true)
+    mut declarations.push(text.header)
+    mut declarations.push(";\n")
+  }
+  for entry in fragments {
+    for proto in entry.fragment.prototypes {
+      if !declared.contains(proto.symbol) {
+        mut declared.insert(proto.symbol.copy(), value: true)
+        mut declarations.push(proto.declaration)
+      }
+    }
+  }
+
+  var definitions: Map[String, DefinedType[String]] = Map.with_capacity(64)
+  var defined_count: UInt64 = 0
+  while defined_count < types.order.length() {
+    let key = types.order[defined_count].copy()
+    defined_count += 1
+    let key_name = render_key_name(key)
+    if !definitions.contains(key_name) {
+      let defined = match local_types.get(key_name) {
+        Some(local_defined) => local_defined.copy()
+        None => {
+          let defined_c = define_key(mut types, layout_env: mut layout_env, key: key)
+          map_defined(defined_c, transform: fn(text) { render_type_text(text) })
+        }
+      }
+      mut definitions.insert(own key_name, value: own defined)
+    }
+  }
+
+  let keys = types.order.copy()
+  var buffer = ""
+  mut buffer.push(runtime_declarations())
+  match build_profile {
+    Development => {
+      mut buffer.push("#define TRUSS_UNREACHABLE() truss_runtime_compiler_bug()\n")
+      mut buffer.push("#define TRUSS_FAIL_OBLIGATION_WHEN(condition, message, length, site, trace) ((condition) ? truss_runtime_panic(message, length, site, trace) : (void)0)\n")
+    }
+    Release => {
+      mut buffer.push("#define TRUSS_UNREACHABLE() __builtin_unreachable()\n")
+      mut buffer.push("#define TRUSS_FAIL_OBLIGATION_WHEN(condition, message, length, site, trace) ((void)(condition), (void)(message), (void)(length), (void)(site), (void)(trace))\n")
+    }
+  }
+
+  var helpers_used: List[Helper] = []
+  for entry in fragments {
+    for helper in entry.fragment.helpers {
+      mut helpers_used.push(helper)
+    }
+  }
+  for helper_def in helper_definitions() {
+    if contains_helper(helpers_used, target: helper_def.helper) {
+      mut buffer.push(helper_def.source)
+    }
+  }
+
+  for key in keys {
+    let key_name = render_key_name(key)
+    match definitions.get(key_name) {
+      Some(defined) => match defined.definition {
+        Struct(..) => mut buffer.push("typedef struct ${key_name} ${key_name};\n")
+        Typedef(_) | CodeTypedef(_) => {}
+      }
+      None => {}
+    }
+  }
+
+  var emitted: Map[String, Bool] = Map.with_capacity(keys.length())
+  for key in keys {
+    emit_typedef_recursive(key, definitions: definitions, emitted: mut emitted, output: mut buffer)
+  }
+  for key in keys {
+    emit_struct_recursive(key, definitions: definitions, emitted: mut emitted, output: mut buffer)
+  }
+
+  for key in keys {
+    let layout_opt: Option[memory_layout.Layout] = match key {
+      Type(type_value) => Some(compute_layout(mut layout_env, type_value: type_value))
+      Block(type_value, variant) =>
+        Some(lay_out_block_or_crash(mut layout_env, type_value: type_value, variant: variant))
+      Code(_) | Environment(..) | Evidence(_) | Capabilities(_) => None
+    }
+    match layout_opt {
+      Some(layout) => {
+        let key_name = render_key_name(key)
+        mut buffer.push(
+          "_Static_assert(sizeof(${key_name}) == ${layout.size} && _Alignof(${key_name}) == ${layout.alignment}, \"layout\");\n",
+        )
+      }
+      None => {}
+    }
+  }
+
+  var all_sites: List[lowered.Site] = []
+  var all_capabilities: List[path.ItemPath] = []
+  for entry in fragments {
+    for site in entry.fragment.sites {
+      mut all_sites.push(site.copy())
+    }
+    for capability_path in entry.fragment.capabilities {
+      mut all_capabilities.push(capability_path.copy())
+    }
+  }
+  for site in sort_unique_sites(own all_sites) {
+    mut buffer.push("extern const struct truss_site ${render_site_symbol(site)};\n")
+  }
+  for capability_path in sort_unique_paths(own all_capabilities) {
+    mut buffer.push(
+      "__attribute__((weak)) const uint8_t ${render_capability_symbol(capability_path)} = 0;\n",
+    )
+  }
+
+  mut buffer.push(declarations)
+  for entry in fragments {
+    for static_text in entry.fragment.statics {
+      mut buffer.push(static_text)
+    }
+  }
+  for entry in fragments {
+    mut buffer.push(entry.fragment.definition)
+  }
+
+  match build_profile {
+    Development => {
+      for text in function_texts {
+        mut buffer.push(text.header)
+        for segment in text.body {
+          mut buffer.push(segment.text)
+        }
+      }
+      buffer
+    }
+    Release => {
+      var writer = LineWriter(output: "", presumed: None, is_at_line_start: true)
+      write_segment(
+        mut writer,
+        segment: Segment(site: None, text: own buffer),
+        resolve_position: resolve_position,
+      )
+      for text in function_texts {
+        write_segment(
+          mut writer,
+          segment: Segment(site: text.opening.copy(), text: text.header.copy()),
+          resolve_position: resolve_position,
+        )
+        for segment in text.body {
+          write_segment(mut writer, segment: segment, resolve_position: resolve_position)
+        }
+      }
+      own writer.output
+    }
+  }
+}
+
+fn list_inlined_copies(
+  fragment: Fragment,
+  is_worked_on: (fn(path.Package) -> Bool uses generic Granted),
+  find_fragment: (fn(lowered.Item) -> Option[Fragment] uses generic Granted),
+) -> List[Fragment]
+  uses generic Granted
+{
+  match fragment.item {
+    Code(..) => {
+      var copies: List[Fragment] = []
+      for called_item in sort_unique_items(fragment.called.copy()) {
+        match called_item {
+          Code(item_path, ..) => {
+            if called_item != fragment.item && !is_worked_on(path.locate_package(item_path)) {
+              match find_fragment(called_item) {
+                Some(copy) => {
+                  if is_small_fragment(copy) {
+                    mut copies.push(own copy)
+                  }
+                }
+                None => {}
+              }
+            }
+          }
+          _ => {}
+        }
+      }
+      copies
+    }
+    _ => []
+  }
+}
+
+public fn render_unit(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  build_profile: profile.Profile,
+  resolve_position: (fn(lowered.Site) -> Position uses generic Granted),
+  is_worked_on: (fn(path.Package) -> Bool uses generic Granted),
+  find_fragment: (fn(lowered.Item) -> Option[Fragment] uses generic Granted),
+  fragment: Fragment,
+) -> String
+  uses Panic, RunForever, generic Granted
+{
+  let copies = match build_profile {
+    Development =>
+      list_inlined_copies(fragment, is_worked_on: is_worked_on, find_fragment: find_fragment)
+    Release => []
+  }
+  var all: List[FragmentWithLinkage] = [
+    FragmentWithLinkage(fragment: fragment.copy(), linkage: Linkage.External),
+  ]
+  for copy in own copies {
+    mut all.push(FragmentWithLinkage(fragment: own copy, linkage: Linkage.Internal))
+  }
+  render_file(
+    mut layout_env,
+    build_profile: build_profile,
+    resolve_position: resolve_position,
+    fragments: all,
+  )
+}
+
+type SitePosition(site: lowered.Site, position: Position)
+
+public fn render_sites_file(
+  sites: List[lowered.Site],
+  resolve_position: (fn(lowered.Site) -> Position uses generic Granted),
+) -> String
+  uses Panic, generic Granted
+{
+  let unique_sites = sort_unique_sites(sites.copy())
+  var positions: List[SitePosition] = List.with_capacity(unique_sites.length())
+  var files: List[String] = List.with_capacity(unique_sites.length())
+  for site in unique_sites {
+    let position = resolve_position(site)
+    mut files.push(position.file.copy())
+    mut positions.push(SitePosition(site: site.copy(), position: own position))
+  }
+  mut files.sort()
+  var unique_files: List[String] = []
+  for file in files {
+    if unique_files.is_empty() || unique_files[unique_files.length() - 1] != file {
+      mut unique_files.push(file.copy())
+    }
+  }
+  var file_symbols: Map[String, String] = Map.with_capacity(unique_files.length())
+  var output = runtime_declarations()
+  for index in 0..unique_files.length() {
+    let symbol = "truss_file_${index}"
+    mut file_symbols.insert(unique_files[index].copy(), value: symbol.copy())
+    mut output.push(
+      "static const uint8_t ${symbol}${render_bytes_initializer(unique_files[index])};\n",
+    )
+  }
+  for entry in positions {
+    let file_symbol = match file_symbols.get(entry.position.file) {
+      Some(symbol) => symbol.copy()
+      None => Panic.crash("Emit_c: missing file symbol for ${entry.position.file}")
+    }
+    mut output.push(
+      "const struct truss_site ${render_site_symbol(entry.site)} = { ${file_symbol}, ${entry.position.file.length()}, ${entry.position.line}, ${entry.position.column} };\n",
+    )
+  }
+  output
+}
+
+public fn render_fragment_c(fragment: Fragment) -> String {
+  var output = ""
+  for text in fragment.functions {
+    mut output.push(text.header)
+    for segment in text.body {
+      mut output.push(segment.text)
+    }
+  }
+  mut output.push(fragment.definition)
+  output
+}

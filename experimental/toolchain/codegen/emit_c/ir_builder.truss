@@ -1,0 +1,1731 @@
+use codegen.lowered
+use codegen.memory_layout
+use support.big_int
+
+type LocalInfo(lowered_type: lowered.Type, name: Option[String], is_zeroed: Bool)
+
+type NestedPieces(index: UInt64, pieces: FunctionPieces)
+
+type Role =
+  | Enclosing
+  | Outlined(
+    index: UInt64,
+    parent: UInt64,
+    arrives: UInt64,
+    parts: List[UInt64],
+    holder: UInt64,
+    environment: UInt64,
+  )
+
+public type Prototype(
+  parameters: List[UInt64],
+  result: Option[lowered.Type],
+  returns: Bool,
+)
+
+type FunctionState(
+  role: Role,
+  entry: UInt64,
+  opening: Option[lowered.Site],
+  size: UInt64,
+)
+
+type Passing =
+  | ByValue
+  | ByAddress
+  derives Equal
+
+type Capture(local: UInt64, field: String, passing: Passing)
+
+type LocatedStatement(site: Option[lowered.Site], statement: lowered.Statement)
+
+type LocatedTerminator(site: Option[lowered.Site], terminator: lowered.Terminator)
+
+type BlockBody(
+  statements: List[LocatedStatement],
+  terminator: Option[LocatedTerminator],
+)
+
+public opaque type IrBuilder(
+  emission: Emission,
+  nested: List[NestedPieces],
+  locals: List[LocalInfo],
+  bodies: List[BlockBody],
+  owners: List[Option[UInt64]],
+  current: UInt64,
+  functions: List[FunctionState],
+  current_function: UInt64,
+  site: Option[lowered.Site],
+)
+
+public type Condition =
+  | Test(condition: lowered.Test)
+  | Holds(operand: lowered.Operand)
+  | indirect Negation(inner: Condition)
+  | indirect Conjunction(first: Condition, second: Condition)
+  | indirect Disjunction(first: Condition, second: Condition)
+
+fn make_empty_body() -> BlockBody {
+  BlockBody(statements: [], terminator: None)
+}
+
+fn make_child_builder(item: lowered.Item, site: Option[lowered.Site]) -> IrBuilder {
+  IrBuilder(
+    emission: create_emission(item),
+    nested: [],
+    locals: [],
+    bodies: [],
+    owners: [],
+    current: 0,
+    functions: [
+      FunctionState(
+        role: Role.Enclosing,
+        entry: 0,
+        opening: site.copy(),
+        size: 0,
+      ),
+    ],
+    current_function: 0,
+    site: site.copy(),
+  )
+}
+
+public fn IrBuilder.create(item: lowered.Item, site: Option[lowered.Site] = None) -> IrBuilder {
+  make_child_builder(item, site: site)
+}
+
+public fn IrBuilder.with_site[Value](
+  mut self,
+  site: lowered.Site,
+  body: (fn(mut IrBuilder) -> Value uses generic Granted),
+) -> Value
+  uses generic Granted
+{
+  let enclosing = self.site.copy()
+  self.site = Some(site.copy())
+  let result = body(mut self)
+  self.site = own enclosing
+  result
+}
+
+public fn IrBuilder.allocate_local(
+  mut self,
+  lowered_type: own lowered.Type,
+  name: Option[String] = None,
+  is_zeroed: Bool = false,
+) -> UInt64 {
+  let index = self.locals.length()
+  mut self.locals.push(
+    LocalInfo(lowered_type: own lowered_type, name: name.copy(), is_zeroed: is_zeroed),
+  )
+  index
+}
+
+public fn IrBuilder.lookup_local_type(self, local: UInt64) -> lowered.Type
+  uses Panic
+{
+  match self.locals.get(local) {
+    Some(info) => info.lowered_type.copy()
+    None => Panic.crash("Ir_builder: local ${local} out of bounds")
+  }
+}
+
+public fn IrBuilder.allocate_block(mut self) -> UInt64 {
+  let index = self.bodies.length()
+  mut self.bodies.push(make_empty_body())
+  mut self.owners.push(None)
+  index
+}
+
+public fn IrBuilder.start(mut self, block: UInt64)
+  uses Panic
+{
+  if block >= self.owners.length() || block >= self.bodies.length() {
+    Panic.crash("Ir_builder: block ${block} out of bounds")
+  }
+  self.owners[block] = Some(self.current_function)
+  self.bodies[block] = make_empty_body()
+  self.current = block
+}
+
+fn find_constant_truth(condition: lowered.Test) -> Option[Bool] {
+  match condition.left {
+    Constant(left_const) => match condition.right {
+      Constant(right_const) => match left_const {
+        Integer(integer: left_int, value: left_val) => match right_const {
+          Integer(integer: right_int, value: right_val) => {
+            if left_int != right_int {
+              return None
+            }
+            match condition.comparison {
+              Greater => Some(left_val > right_val)
+              GreaterEqual => Some(left_val >= right_val)
+              Less => Some(left_val < right_val)
+              LessEqual => Some(left_val <= right_val)
+              Equal => Some(left_val == right_val)
+              NotEqual => Some(left_val != right_val)
+              IeeeEqual | IeeeLess | IeeeLessEqual => None
+            }
+          }
+          _ => None
+        }
+        Bool(left_bool) => match right_const {
+          Bool(right_bool) => match condition.comparison {
+            Equal => Some(left_bool == right_bool)
+            NotEqual => Some(left_bool != right_bool)
+            _ => None
+          }
+          _ => None
+        }
+        _ => None
+      }
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn fold_constants(rvalue: own lowered.Rvalue) -> lowered.Rvalue {
+  match own rvalue {
+    Compare(condition) => match find_constant_truth(condition) {
+      Some(truth) =>
+        lowered.Rvalue.Use(operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: truth)))
+      None => lowered.Rvalue.Compare(condition: own condition)
+    }
+    Unary(operator: Not, operand) => match operand {
+      Constant(constant) => match constant {
+        Bool(truth) =>
+          lowered.Rvalue.Use(
+            operand: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: !truth)),
+          )
+        _ => lowered.Rvalue.Unary(operator: lowered.Unary.Not, operand: own operand)
+      }
+      _ => lowered.Rvalue.Unary(operator: lowered.Unary.Not, operand: own operand)
+    }
+    other => own other
+  }
+}
+
+fn find_folded_statement(statement: own lowered.Statement) -> Option[lowered.Statement] {
+  match own statement {
+    Assign(place, rvalue) =>
+      Some(lowered.Statement.Assign(place: own place, rvalue: fold_constants(own rvalue)))
+    FailObligationWhen(condition, message, length, site, reported, trace) => {
+      if find_constant_truth(condition) == Some(false) {
+        None
+      } else {
+        Some(
+          lowered.Statement.FailObligationWhen(
+            condition: own condition,
+            message: own message,
+            length: own length,
+            site: own site,
+            reported: own reported,
+            trace: own trace,
+          ),
+        )
+      }
+    }
+    other => Some(own other)
+  }
+}
+
+public fn IrBuilder.emit(mut self, statement: own lowered.Statement)
+  uses Panic
+{
+  match find_folded_statement(own statement) {
+    None => {}
+    Some(folded) => {
+      if self.current_function >= self.functions.length() || self.current >= self.bodies.length() {
+        Panic.crash("Ir_builder: invalid current function or block")
+      }
+      self.functions[self.current_function].size =
+        self.functions[self.current_function].size.saturating_add(1)
+      mut self.bodies[self.current].statements.push(
+        LocatedStatement(site: self.site.copy(), statement: own folded),
+      )
+    }
+  }
+}
+
+public fn IrBuilder.finish(mut self, terminator: own lowered.Terminator)
+  uses Panic
+{
+  if self.current_function >= self.functions.length() || self.current >= self.bodies.length() {
+    Panic.crash("Ir_builder: invalid current function or block")
+  }
+  self.functions[self.current_function].size =
+    self.functions[self.current_function].size.saturating_add(2)
+  self.bodies[self.current].terminator = Some(
+    LocatedTerminator(site: self.site.copy(), terminator: own terminator),
+  )
+}
+
+public fn IrBuilder.run_in_block(
+  mut self,
+  block: UInt64,
+  body: (fn(mut IrBuilder) uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let previous = self.current
+  mut self.start(block)
+  body(mut self)
+  self.current = previous
+}
+
+public fn IrBuilder.emit_value(
+  mut self,
+  lowered_type: own lowered.Type,
+  rvalue: own lowered.Rvalue,
+) -> lowered.Operand
+  uses Panic
+{
+  let temporary = mut self.allocate_local(own lowered_type)
+  mut self.emit(
+    lowered.Statement.Assign(place: lowered.make_local_place(temporary), rvalue: own rvalue),
+  )
+  lowered.Operand.Copy(place: lowered.make_local_place(temporary))
+}
+
+fn make_holds_test(operand: own lowered.Operand) -> lowered.Test {
+  lowered.Test(
+    comparison: lowered.Comparison.NotEqual,
+    left: own operand,
+    right: lowered.Operand.Constant(constant: lowered.Constant.Bool(value: false)),
+  )
+}
+
+fn IrBuilder.branch_test(mut self, test_condition: lowered.Test, yes: UInt64, no: UInt64)
+  uses Panic
+{
+  match find_constant_truth(test_condition) {
+    Some(true) => mut self.finish(lowered.Terminator.Goto(target: yes))
+    Some(false) => mut self.finish(lowered.Terminator.Goto(target: no))
+    None => mut self.finish(
+      lowered.Terminator.Branch(condition: test_condition.copy(), yes: yes, no: no),
+    )
+  }
+}
+
+public fn IrBuilder.branch(mut self, condition: Condition, yes: UInt64, no: UInt64)
+  uses Panic
+{
+  match condition {
+    Test(test_condition) => mut self.branch_test(test_condition, yes: yes, no: no)
+    Holds(operand) => mut self.branch_test(make_holds_test(operand.copy()), yes: yes, no: no)
+    Negation(inner) => mut self.branch(inner, yes: no, no: yes)
+    Conjunction(first, second) => {
+      let second_test = mut self.allocate_block()
+      mut self.branch(first, yes: second_test, no: no)
+      mut self.start(second_test)
+      mut self.branch(second, yes: yes, no: no)
+    }
+    Disjunction(first, second) => {
+      let second_test = mut self.allocate_block()
+      mut self.branch(first, yes: yes, no: second_test)
+      mut self.start(second_test)
+      mut self.branch(second, yes: yes, no: no)
+    }
+  }
+}
+
+public fn IrBuilder.evaluate(mut self, condition: Condition) -> lowered.Rvalue
+  uses Panic
+{
+  match condition {
+    Test(test_condition) => lowered.Rvalue.Compare(condition: test_condition.copy())
+    Holds(operand) => lowered.Rvalue.Use(operand: operand.copy())
+    Negation(inner) =>
+      lowered.Rvalue.Unary(
+        operator: lowered.Unary.Not,
+        operand: mut self.evaluate_operand(inner),
+      )
+    Conjunction(first, second) => {
+      let first_operand = mut self.evaluate_operand(first)
+      let second_operand = mut self.evaluate_operand(second)
+      lowered.Rvalue.Binary(
+        operator: lowered.Binary.BitAnd,
+        left: own first_operand,
+        right: own second_operand,
+      )
+    }
+    Disjunction(first, second) => {
+      let first_operand = mut self.evaluate_operand(first)
+      let second_operand = mut self.evaluate_operand(second)
+      lowered.Rvalue.Binary(
+        operator: lowered.Binary.BitOr,
+        left: own first_operand,
+        right: own second_operand,
+      )
+    }
+  }
+}
+
+fn IrBuilder.evaluate_operand(mut self, condition: Condition) -> lowered.Operand
+  uses Panic
+{
+  match mut self.evaluate(condition) {
+    Use(operand) => own operand
+    rvalue =>
+      mut self.emit_value(
+        lowered.Type.Raw(scalar: memory_layout.Scalar.Bool),
+        rvalue: own rvalue,
+      )
+  }
+}
+
+public fn IrBuilder.evaluate_test(mut self, condition: Condition) -> lowered.Test
+  uses Panic
+{
+  match condition {
+    Test(test_condition) => test_condition.copy()
+    Holds(operand) => make_holds_test(operand.copy())
+    Negation(_) | Conjunction(..) | Disjunction(..) =>
+      make_holds_test(mut self.evaluate_operand(condition))
+  }
+}
+
+public fn IrBuilder.emit_when(
+  mut self,
+  condition: Condition,
+  body: (fn(mut IrBuilder) uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let inside = mut self.allocate_block()
+  let after = mut self.allocate_block()
+  mut self.branch(condition, yes: inside, no: after)
+  mut self.start(inside)
+  body(mut self)
+  mut self.finish(lowered.Terminator.Goto(target: after))
+  mut self.start(after)
+}
+
+public fn IrBuilder.emit_if(
+  mut self,
+  condition: Condition,
+  yes: (fn(mut IrBuilder) uses generic Granted),
+  no: (fn(mut IrBuilder) uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let when_true = mut self.allocate_block()
+  let when_false = mut self.allocate_block()
+  let after = mut self.allocate_block()
+  mut self.branch(condition, yes: when_true, no: when_false)
+  mut self.start(when_true)
+  yes(mut self)
+  mut self.finish(lowered.Terminator.Goto(target: after))
+  mut self.start(when_false)
+  no(mut self)
+  mut self.finish(lowered.Terminator.Goto(target: after))
+  mut self.start(after)
+}
+
+public fn IrBuilder.emit_loop(
+  mut self,
+  count: own lowered.Operand,
+  integer: memory_layout.IntegerType = memory_layout.IntegerType.UInt64,
+  body: (fn(mut IrBuilder, UInt64) uses generic Granted),
+)
+  uses Panic, generic Granted
+{
+  let zero = lowered.Operand.Constant(
+    constant: lowered.Constant.Integer(integer: integer, value: big_int.BigInt.zero()),
+  )
+  let one = lowered.Operand.Constant(
+    constant: lowered.Constant.Integer(integer: integer, value: big_int.BigInt.one()),
+  )
+  let index = mut self.allocate_local(
+    lowered.Type.Raw(scalar: memory_layout.Scalar.Integer(integer: integer)),
+  )
+  let test_block = mut self.allocate_block()
+  let inside = mut self.allocate_block()
+  let after = mut self.allocate_block()
+  mut self.emit(
+    lowered.Statement.Assign(
+      place: lowered.make_local_place(index),
+      rvalue: lowered.Rvalue.Use(operand: own zero),
+    ),
+  )
+  mut self.finish(lowered.Terminator.Goto(target: test_block))
+  mut self.start(test_block)
+  mut self.branch(
+    Condition.Test(
+      condition: lowered.Test(
+        comparison: lowered.Comparison.Less,
+        left: lowered.Operand.Copy(place: lowered.make_local_place(index)),
+        right: own count,
+      ),
+    ),
+    yes: inside,
+    no: after,
+  )
+  mut self.start(inside)
+  body(mut self, index)
+  mut self.emit(
+    lowered.Statement.Assign(
+      place: lowered.make_local_place(index),
+      rvalue: lowered.Rvalue.Binary(
+        operator: lowered.Binary.Add,
+        left: lowered.Operand.Copy(place: lowered.make_local_place(index)),
+        right: own one,
+      ),
+    ),
+  )
+  mut self.finish(lowered.Terminator.Goto(target: test_block))
+  mut self.start(after)
+}
+
+public fn IrBuilder.outline(
+  mut self,
+  index: UInt64,
+  parts: own List[UInt64],
+  body: (fn(mut IrBuilder) uses generic Granted),
+) -> UInt64
+  uses Panic, generic Granted
+{
+  let holder = mut self.allocate_local(lowered.Type.Environment(nested_index: index))
+  let arrives = mut self.allocate_local(
+    lowered.Type.Raw(
+      scalar: memory_layout.Scalar.NullablePointer(pointee: memory_layout.Pointee.Opaque),
+    ),
+  )
+  let environment = mut self.allocate_local(
+    lowered.Type.Pointer(
+      target: lowered.Type.Environment(nested_index: index),
+      is_writable: false,
+    ),
+  )
+  let entry = mut self.allocate_block()
+  let number = self.functions.length()
+  let parent = self.current_function
+  mut self.functions.push(
+    FunctionState(
+      role: Role.Outlined(
+        index: index,
+        parent: parent,
+        arrives: arrives,
+        parts: own parts,
+        holder: holder,
+        environment: environment,
+      ),
+      entry: entry,
+      opening: self.site.copy(),
+      size: 0,
+    ),
+  )
+  let previous_function = self.current_function
+  let previous_block = self.current
+  self.current_function = number
+  mut self.start(entry)
+  body(mut self)
+  self.current_function = previous_function
+  self.current = previous_block
+  holder
+}
+
+fn contains_uint64(items: List[UInt64], target: UInt64) -> Bool {
+  for item in items {
+    if item == target {
+      return true
+    }
+  }
+  false
+}
+
+fn sort_unique_uint64(items: own List[UInt64]) -> List[UInt64] {
+  var sorted = own items
+  mut sorted.sort()
+  var unique: List[UInt64] = []
+  for item in sorted {
+    if unique.is_empty() || unique[unique.length() - 1] != item {
+      mut unique.push(item)
+    }
+  }
+  unique
+}
+
+type Reachability(reached: List[Bool], jump_targets: Map[UInt64, Bool])
+
+fn mark_reached_blocks(bodies: List[BlockBody], functions: List[FunctionState]) -> Reachability
+  uses Panic, RunForever
+{
+  var reached: List[Bool] = List.with_capacity(bodies.length())
+  for _ in 0..bodies.length() {
+    mut reached.push(false)
+  }
+  var jump_targets: Map[UInt64, Bool] = Map.with_capacity(bodies.length())
+  var worklist: List[UInt64] = []
+  for function_state in functions {
+    mut worklist.push(function_state.entry)
+  }
+  while !worklist.is_empty() {
+    let block = worklist[worklist.length() - 1]
+    let _ = mut worklist.pop()
+    if block < reached.length() && block < bodies.length() && !reached[block] {
+      reached[block] = true
+      match bodies[block].terminator {
+        Some(located) => {
+          for target in lowered.list_successors(located.terminator) {
+            mut jump_targets.insert(target, value: true)
+            if target < reached.length() && !reached[target] {
+              mut worklist.push(target)
+            }
+          }
+        }
+        None => {}
+      }
+    }
+  }
+  Reachability(reached: own reached, jump_targets: own jump_targets)
+}
+
+fn check_return(expected_result: Option[lowered.Type], gives: Bool)
+  uses Panic
+{
+  match expected_result {
+    Some(_) => {
+      if !gives {
+        Panic.crash("Ir_builder: a return of nothing from a function with a result")
+      }
+    }
+    None => {
+      if gives {
+        Panic.crash("Ir_builder: a return of a value from a function with no result")
+      }
+    }
+  }
+}
+
+fn find_storage_local(place: lowered.Place) -> Option[UInt64] {
+  match place.root {
+    Local(local) => {
+      if has_deref_from(place.projections, start: 0) {
+        None
+      } else {
+        Some(local)
+      }
+    }
+    Static(..) => None
+  }
+}
+
+fn append_operand_addressed(operand: lowered.Operand, output: mut List[UInt64]) {
+  match operand {
+    Copy(place) | Move(place) => append_index_addressed(place, output: mut output)
+    Address(place, ..) | MovedAddress(place) =>
+      append_place_written_or_addressed(place, output: mut output)
+    Constant(_) => {}
+  }
+}
+
+fn append_index_addressed(place: lowered.Place, output: mut List[UInt64]) {
+  for projection in place.projections {
+    match projection {
+      Index(operand) => append_operand_addressed(operand, output: mut output)
+      Field(_) | VariantField(..) | Deref => {}
+    }
+  }
+}
+
+fn append_place_written_or_addressed(place: lowered.Place, output: mut List[UInt64]) {
+  match find_storage_local(place) {
+    Some(local) => mut output.push(local)
+    None => {}
+  }
+  append_index_addressed(place, output: mut output)
+}
+
+fn append_rvalue_addressed(rvalue: lowered.Rvalue, output: mut List[UInt64]) {
+  match rvalue {
+    Use(operand) | Unary(operator: _, operand) | Convert(operand, scalar: _) =>
+      append_operand_addressed(operand, output: mut output)
+    Binary(operator: _, left, right) => {
+      append_operand_addressed(left, output: mut output)
+      append_operand_addressed(right, output: mut output)
+    }
+    Compare(condition) => {
+      append_operand_addressed(condition.left, output: mut output)
+      append_operand_addressed(condition.right, output: mut output)
+    }
+    Build(fields, ..) => {
+      for entry in fields {
+        append_operand_addressed(entry.operand, output: mut output)
+      }
+    }
+    IsVariant(place, variant: _) => append_index_addressed(place, output: mut output)
+    FunctionValue(environment, ..) => match environment {
+      Some(operand) => append_operand_addressed(operand, output: mut output)
+      None => {}
+    }
+    Data(..) => {}
+  }
+}
+
+fn append_failure_operands_addressed(
+  message: lowered.Operand,
+  length: lowered.Operand,
+  reported: Option[lowered.Operand],
+  trace: Option[lowered.Operand],
+  output: mut List[UInt64],
+) {
+  append_operand_addressed(message, output: mut output)
+  append_operand_addressed(length, output: mut output)
+  match reported {
+    Some(operand) => append_operand_addressed(operand, output: mut output)
+    None => {}
+  }
+  match trace {
+    Some(operand) => append_operand_addressed(operand, output: mut output)
+    None => {}
+  }
+}
+
+fn append_statement_written_or_addressed(
+  statement: lowered.Statement,
+  output: mut List[UInt64],
+) {
+  match statement {
+    Assign(place, rvalue) => {
+      append_place_written_or_addressed(place, output: mut output)
+      append_rvalue_addressed(rvalue, output: mut output)
+    }
+    Call(target, arguments, result) => {
+      match target {
+        Direct(..) | Intrinsic(_) | Foreign(_) => {}
+        Indirect(code, environment, ..) => {
+          append_operand_addressed(code, output: mut output)
+          append_operand_addressed(environment, output: mut output)
+        }
+        EvidenceCall(evidence, ..) => append_operand_addressed(evidence, output: mut output)
+      }
+      for argument in arguments {
+        append_operand_addressed(argument, output: mut output)
+      }
+      match result {
+        Discarded => {}
+        Returned(place) | Written(place) =>
+          append_place_written_or_addressed(place, output: mut output)
+      }
+    }
+    Drop(place) | FreeBlock(place, ..) =>
+      append_place_written_or_addressed(place, output: mut output)
+    DeferFreeBlock(lend, place, ..) => {
+      append_operand_addressed(lend, output: mut output)
+      append_place_written_or_addressed(place, output: mut output)
+    }
+    Echo(text, length, ..) => {
+      append_operand_addressed(text, output: mut output)
+      append_operand_addressed(length, output: mut output)
+    }
+    FailObligationWhen(condition, message, length, site: _, reported, trace) => {
+      append_operand_addressed(condition.left, output: mut output)
+      append_operand_addressed(condition.right, output: mut output)
+      append_failure_operands_addressed(
+        message,
+        length: length,
+        reported: reported,
+        trace: trace,
+        output: mut output,
+      )
+    }
+    Fork(branches) => {
+      for branch in branches {
+        append_operand_addressed(branch.environment, output: mut output)
+      }
+    }
+    ForkRange(body: _, environment, first, last) => {
+      append_operand_addressed(environment, output: mut output)
+      append_operand_addressed(first, output: mut output)
+      append_operand_addressed(last, output: mut output)
+    }
+  }
+}
+
+fn append_terminator_addressed(terminator: lowered.Terminator, output: mut List[UInt64]) {
+  match terminator {
+    Goto(_) | Unreachable => {}
+    Branch(condition, ..) => {
+      append_operand_addressed(condition.left, output: mut output)
+      append_operand_addressed(condition.right, output: mut output)
+    }
+    Switch(value, ..) => append_operand_addressed(value, output: mut output)
+    SwitchVariant(place, ..) => append_index_addressed(place, output: mut output)
+    Return(value) => match value {
+      Some(operand) => append_operand_addressed(operand, output: mut output)
+      None => {}
+    }
+    Fail(failure: _, message, length, site: _, reported, trace) =>
+      append_failure_operands_addressed(
+        message,
+        length: length,
+        reported: reported,
+        trace: trace,
+        output: mut output,
+      )
+  }
+}
+
+fn compute_written_or_addressed(
+  bodies: List[BlockBody],
+  owners: List[Option[UInt64]],
+  functions: List[FunctionState],
+) -> List[Map[UInt64, Bool]]
+  uses RunForever
+{
+  var own_sets: List[Map[UInt64, Bool]] = List.with_capacity(functions.length())
+  for _ in 0..functions.length() {
+    mut own_sets.push(Map.with_capacity(16))
+  }
+  for block in 0..bodies.length() {
+    match owners.get(block) {
+      Some(owner_opt) => match owner_opt {
+        Some(number) => {
+          if number < own_sets.length() {
+            var locals: List[UInt64] = []
+            for located in bodies[block].statements {
+              append_statement_written_or_addressed(located.statement, output: mut locals)
+            }
+            match bodies[block].terminator {
+              Some(located) => append_terminator_addressed(located.terminator, output: mut locals)
+              None => {}
+            }
+            var updated = own_sets[number].copy()
+            for local in locals {
+              mut updated.insert(local, value: true)
+            }
+            own_sets[number] = own updated
+          }
+        }
+        None => {}
+      }
+      None => {}
+    }
+  }
+  var within: List[Map[UInt64, Bool]] = List.with_capacity(own_sets.length())
+  for index in 0..own_sets.length() {
+    mut within.push(own_sets[index].copy())
+  }
+  for number in 0..functions.length() {
+    var cursor = number
+    while cursor < functions.length() {
+      match functions[cursor].role {
+        Outlined(parent, ..) => {
+          if number < own_sets.length() && parent < within.length() {
+            var updated = within[parent].copy()
+            for entry in own_sets[number] {
+              mut updated.insert(entry.key, value: true)
+            }
+            within[parent] = own updated
+          }
+          cursor = parent
+        }
+        Enclosing => break
+      }
+    }
+  }
+  within
+}
+
+fn read_function_parent(functions: List[FunctionState], number: UInt64) -> UInt64 {
+  match functions.get(number) {
+    Some(state) => match state.role {
+      Enclosing => number
+      Outlined(parent, ..) => parent
+    }
+    None => number
+  }
+}
+
+fn compute_function_depth(functions: List[FunctionState], number: UInt64) -> UInt64
+  uses RunForever
+{
+  var depth: UInt64 = 0
+  var cursor = number
+  while cursor < functions.length() {
+    match functions[cursor].role {
+      Enclosing => break
+      Outlined(parent, ..) => {
+        depth = depth.saturating_add(1)
+        cursor = parent
+      }
+    }
+  }
+  depth
+}
+
+fn compute_common_enclosing(
+  functions: List[FunctionState],
+  first: UInt64,
+  second: UInt64,
+) -> UInt64
+  uses RunForever
+{
+  var a = first
+  var b = second
+  var depth_a = compute_function_depth(functions, number: a)
+  var depth_b = compute_function_depth(functions, number: b)
+  while a != b {
+    if depth_a >= depth_b {
+      a = read_function_parent(functions, number: a)
+      depth_a = if depth_a > 0 { depth_a - 1 } else { 0 }
+    } else {
+      b = read_function_parent(functions, number: b)
+      depth_b = if depth_b > 0 { depth_b - 1 } else { 0 }
+    }
+  }
+  a
+}
+
+fn find_homes(
+  functions: List[FunctionState],
+  mentioned: List[List[UInt64]],
+) -> Map[UInt64, UInt64]
+  uses RunForever
+{
+  var homes: Map[UInt64, UInt64] = Map.with_capacity(64)
+  for number in 0..functions.length() {
+    let excluded_parts = match functions[number].role {
+      Outlined(parts, ..) => parts.copy()
+      Enclosing => []
+    }
+    match mentioned.get(number) {
+      Some(locals) => {
+        for local in locals {
+          if !contains_uint64(excluded_parts, target: local) {
+            let updated = match homes.get(local) {
+              Some(other) => compute_common_enclosing(functions, first: number, second: other)
+              None => number
+            }
+            mut homes.insert(local, value: updated)
+          }
+        }
+      }
+      None => {}
+    }
+  }
+  homes
+}
+
+fn is_scalar_lowered_type(
+  layout_env: mut memory_layout.LayoutEnvironment,
+  lowered_type: lowered.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  match lowered_type {
+    Pointer(..) | Raw(_) => true
+    Value(type_value) => !is_struct(mut layout_env, type_value: type_value)
+    Environment(_) | Evidence(_) | Capabilities(_) | Trace | Lend | LendMark => false
+  }
+}
+
+fn make_address_type(locals: List[LocalInfo], local: UInt64) -> lowered.Type
+  uses Panic
+{
+  match locals.get(local) {
+    Some(info) => lowered.Type.Pointer(target: info.lowered_type.copy(), is_writable: true)
+    None => Panic.crash("Ir_builder: local ${local} out of bounds")
+  }
+}
+
+fn render_address_name(locals: List[LocalInfo], local: UInt64) -> String
+  uses Panic
+{
+  match locals.get(local) {
+    Some(info) => "${render_local_name(local, name: info.name)}_address"
+    None => Panic.crash("Ir_builder: local ${local} out of bounds")
+  }
+}
+
+fn get_local_info(locals: List[LocalInfo], local: UInt64) -> LocalInfo
+  uses Panic
+{
+  match locals.get(local) {
+    Some(info) => info.copy()
+    None => Panic.crash("Ir_builder: local ${local} out of bounds")
+  }
+}
+
+fn render_local_declarations(
+  locals_info: List[LocalInfo],
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  locals: List[UInt64],
+  parameters: List[UInt64],
+) -> CText
+  uses Panic, RunForever
+{
+  var parts: List[CText] = []
+  for local in locals {
+    let info = get_local_info(locals_info, local: local)
+    let lowered_type = info.lowered_type
+    if !contains_uint64(parameters, target: local)
+      && !is_erased_or_crash(mut layout_env, lowered_type: lowered_type)
+    {
+      let c_type = render_lowered_type(
+        mut emission.types,
+        layout_env: mut layout_env,
+        lowered_type: lowered_type,
+      )
+      let is_zeroed = info.is_zeroed
+      let declaration = match lowered_type {
+        Lend => {
+          if is_zeroed {
+            Panic.crash(
+              "Ir_builder: a zeroed environment, evidence slot, table, link of the call chain, lend record, or lend mark",
+            )
+          }
+          concat_all([
+            text_of("  "),
+            own c_type,
+            text_of(" "),
+            CText.Name(reference: Reference.Local(local: local)),
+            text_of(";\n  "),
+            use_helper(mut emission, helper: Helper.Lend),
+            text_of("_init(&"),
+            CText.Name(reference: Reference.Local(local: local)),
+            text_of(");\n"),
+          ])
+        }
+        LendMark => {
+          if is_zeroed {
+            Panic.crash(
+              "Ir_builder: a zeroed environment, evidence slot, table, link of the call chain, lend record, or lend mark",
+            )
+          }
+          concat_all([
+            text_of("  "),
+            own c_type,
+            text_of(" "),
+            CText.Name(reference: Reference.Local(local: local)),
+            text_of(";\n  "),
+            use_helper(mut emission, helper: Helper.Lend),
+            text_of("_init_mark(&"),
+            CText.Name(reference: Reference.Local(local: local)),
+            text_of(");\n"),
+          ])
+        }
+        Value(type_value) => {
+          let init = if !is_zeroed {
+            ""
+          } else if is_struct(mut layout_env, type_value: type_value) {
+            " = {0}"
+          } else {
+            " = 0"
+          }
+          concat_all([
+            text_of("  "),
+            own c_type,
+            text_of(" "),
+            CText.Name(reference: Reference.Local(local: local)),
+            text_of("${init};\n"),
+          ])
+        }
+        Pointer(..) | Raw(_) => {
+          let init = if is_zeroed { " = 0" } else { "" }
+          concat_all([
+            text_of("  "),
+            own c_type,
+            text_of(" "),
+            CText.Name(reference: Reference.Local(local: local)),
+            text_of("${init};\n"),
+          ])
+        }
+        Environment(_) | Evidence(_) | Capabilities(_) | Trace => {
+          if is_zeroed {
+            Panic.crash(
+              "Ir_builder: a zeroed environment, evidence slot, table, link of the call chain, lend record, or lend mark",
+            )
+          }
+          concat_all([
+            text_of("  "),
+            own c_type,
+            text_of(" "),
+            CText.Name(reference: Reference.Local(local: local)),
+            text_of(";\n"),
+          ])
+        }
+      }
+      mut parts.push(own declaration)
+    }
+  }
+  concat_all(own parts)
+}
+
+fn render_blocks(
+  owners: List[Option[UInt64]],
+  number: UInt64,
+  function_state: FunctionState,
+  reached: List[Bool],
+  jump_targets: Map[UInt64, Bool],
+  texts: List[CText],
+) -> CText {
+  var ordered_blocks: List[UInt64] = [function_state.entry]
+  for block in 0..owners.length() {
+    let is_reached = match reached.get(block) {
+      Some(flag) => flag
+      None => false
+    }
+    if block != function_state.entry && owners[block] == Some(number) && is_reached {
+      mut ordered_blocks.push(block)
+    }
+  }
+  var parts: List[CText] = List.with_capacity(ordered_blocks.length())
+  for block in ordered_blocks {
+    let block_text = match texts.get(block) {
+      Some(text) => text.copy()
+      None => empty_text()
+    }
+    if jump_targets.contains(block) {
+      mut parts.push(concat_two(text_of("b${block}:;\n"), second: own block_text))
+    } else {
+      mut parts.push(own block_text)
+    }
+  }
+  concat_all(own parts)
+}
+
+fn build_local_names_map(
+  locals: List[LocalInfo],
+  is_local_list: List[Bool],
+  captures: List[Capture],
+) -> Map[UInt64, String]
+  uses Panic
+{
+  var names: Map[UInt64, String] = Map.with_capacity(locals.length())
+  for local in 0..locals.length() {
+    if is_local_list.get(local) == Some(true) {
+      mut names.insert(local, value: render_local_name(local, name: locals[local].name))
+    }
+  }
+  for capture in captures {
+    if is_local_list.get(capture.local) != Some(true) {
+      let rendered = match capture.passing {
+        ByValue => match locals.get(capture.local) {
+          Some(info) => render_local_name(capture.local, name: info.name)
+          None => Panic.crash("Ir_builder: local ${capture.local} out of bounds")
+        }
+        ByAddress => "(*${render_address_name(locals, local: capture.local)})"
+      }
+      mut names.insert(capture.local, value: own rendered)
+    }
+  }
+  names
+}
+
+fn make_pieces(
+  emission: mut Emission,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  opening: Option[lowered.Site],
+  symbol: Reference,
+  names: List[CText],
+  signature: lowered.Signature,
+  body: own CText,
+  local_names: own Map[UInt64, String],
+) -> FunctionPieces
+  uses Panic, RunForever
+{
+  let symbol_text = CText.Name(reference: symbol.copy())
+  let optional_names = Some(names.copy())
+  let header = render_prototype(
+    mut emission,
+    layout_env: mut layout_env,
+    symbol: symbol_text,
+    names: optional_names,
+    linkage: Linkage.External,
+    signature: signature,
+  )
+  FunctionPieces(
+    symbol: symbol.copy(),
+    header: own header,
+    opening: opening.copy(),
+    body: own body,
+    local_names: own local_names,
+  )
+}
+
+fn extract_local_types(locals: List[LocalInfo]) -> List[lowered.Type] {
+  var types: List[lowered.Type] = List.with_capacity(locals.length())
+  for info in locals {
+    mut types.push(info.lowered_type.copy())
+  }
+  types
+}
+
+fn write_functions(
+  locals: List[LocalInfo],
+  bodies: List[BlockBody],
+  owners: List[Option[UInt64]],
+  functions: List[FunctionState],
+  emission: mut Emission,
+  nested: mut List[NestedPieces],
+  layout_env: mut memory_layout.LayoutEnvironment,
+  enclosing_symbol: Reference,
+  prototype: Prototype,
+) -> FunctionPieces
+  uses Panic, RunForever
+{
+  let function_count = functions.length()
+  let local_count = locals.length()
+  let all_local_types = extract_local_types(locals)
+
+  var result_types: List[Option[lowered.Type]] = List.with_capacity(function_count)
+  for function_state in functions {
+    match function_state.role {
+      Enclosing => mut result_types.push(prototype.result.copy())
+      Outlined(..) => mut result_types.push(None)
+    }
+  }
+
+  let reachability = mark_reached_blocks(bodies, functions: functions)
+
+  var contexts: List[FunctionContext] = List.with_capacity(function_count)
+  for number in 0..function_count {
+    var context = create_function_context(all_local_types.copy(), record_mentions: true)
+    if number == 0 {
+      for param in prototype.parameters {
+        mut context.mentioned.push(param)
+      }
+    }
+    mut contexts.push(own context)
+  }
+
+  var texts: List[CText] = List.with_capacity(bodies.length())
+  for block in 0..bodies.length() {
+    let owner_opt = match owners.get(block) {
+      Some(value) => value
+      None => None
+    }
+    let is_block_reached = reachability.reached.get(block) == Some(true)
+    match owner_opt {
+      Some(number) => {
+        if is_block_reached && number < contexts.length() && number < result_types.length() {
+          let body = bodies[block]
+          var context = contexts[number].copy()
+          var parts: List[CText] = List.with_capacity(body.statements.length() + 1)
+          for located in body.statements {
+            let rendered_stmt = render_statement(
+              mut emission,
+              layout_env: mut layout_env,
+              context: mut context,
+              statement: located.statement,
+            )
+            mut parts.push(
+              concat_two(CText.LineControl(site: located.site.copy()), second: own rendered_stmt),
+            )
+          }
+          match body.terminator {
+            Some(located) => {
+              match located.terminator {
+                Return(value) => {
+                  let gives = match value {
+                    Some(operand) =>
+                      render_operand(
+                        mut emission,
+                        layout_env: mut layout_env,
+                        context: mut context,
+                        operand: operand,
+                      ) is Some(_)
+                    None => false
+                  }
+                  check_return(result_types[number], gives: gives)
+                }
+                _ => {}
+              }
+              let rendered_term = render_terminator(
+                mut emission,
+                layout_env: mut layout_env,
+                context: mut context,
+                terminator: located.terminator,
+              )
+              mut parts.push(
+                concat_two(CText.LineControl(site: located.site.copy()), second: own rendered_term),
+              )
+            }
+            None => Panic.crash("Ir_builder: block ${block} is never finished")
+          }
+          contexts[number] = own context
+          mut texts.push(concat_all(own parts))
+        } else {
+          mut texts.push(empty_text())
+        }
+      }
+      None => mut texts.push(empty_text())
+    }
+  }
+
+  var mentioned: List[List[UInt64]] = List.with_capacity(function_count)
+  for number in 0..contexts.length() {
+    mut mentioned.push(sort_unique_uint64(contexts[number].mentioned.copy()))
+  }
+
+  let homes = find_homes(functions, mentioned: mentioned)
+  let written_or_addressed = compute_written_or_addressed(
+    bodies,
+    owners: owners,
+    functions: functions,
+  )
+
+  var is_erased_local: List[Bool] = List.with_capacity(local_count)
+  var is_scalar_local: List[Bool] = List.with_capacity(local_count)
+  for local in 0..local_count {
+    mut is_erased_local.push(
+      is_erased_or_crash(mut layout_env, lowered_type: locals[local].lowered_type),
+    )
+    mut is_scalar_local.push(
+      is_scalar_lowered_type(mut layout_env, lowered_type: locals[local].lowered_type),
+    )
+  }
+
+  var is_local_matrix: List[List[Bool]] = List.with_capacity(function_count)
+  for number in 0..function_count {
+    let params = match functions[number].role {
+      Enclosing => prototype.parameters.copy()
+      Outlined(parts, ..) => parts.copy()
+    }
+    var row: List[Bool] = List.with_capacity(local_count)
+    for local in 0..local_count {
+      let is_home = match homes.get(local) {
+        Some(owner) => owner == number
+        None => false
+      }
+      let is_erased = is_erased_local.get(local) == Some(true)
+      mut row.push(contains_uint64(params, target: local) || is_home || is_erased)
+    }
+    mut is_local_matrix.push(own row)
+  }
+
+  var captured_sets: List[Map[UInt64, Bool]] = List.with_capacity(function_count)
+  for _ in 0..function_count {
+    mut captured_sets.push(Map.with_capacity(8))
+  }
+  for number in 0..function_count {
+    let local_mentions = match mentioned.get(number) {
+      Some(list) => list.copy()
+      None => []
+    }
+    let local_row = match is_local_matrix.get(number) {
+      Some(row) => row.copy()
+      None => []
+    }
+    for local in local_mentions {
+      if local_row.get(local) != Some(true) {
+        let owner = match homes.get(local) {
+          Some(owner_number) => owner_number
+          None => Panic.crash("Ir_builder: local ${local} has no home")
+        }
+        var cursor = number
+        while cursor != owner && cursor < captured_sets.length() && cursor < functions.length() {
+          var updated = captured_sets[cursor].copy()
+          mut updated.insert(local, value: true)
+          captured_sets[cursor] = own updated
+          match functions[cursor].role {
+            Outlined(parent, ..) => cursor = parent
+            Enclosing => break
+          }
+        }
+      }
+    }
+  }
+
+  var captures: List[List[Capture]] = List.with_capacity(function_count)
+  for number in 0..function_count {
+    var captured_locals: List[UInt64] = []
+    match captured_sets.get(number) {
+      Some(set) => {
+        for entry in set {
+          mut captured_locals.push(entry.key)
+        }
+      }
+      None => {}
+    }
+    mut captured_locals.sort()
+    var list: List[Capture] = List.with_capacity(captured_locals.length())
+    let written_set = match written_or_addressed.get(number) {
+      Some(set) => set.copy()
+      None => Map.with_capacity(0)
+    }
+    for position in 0..captured_locals.length() {
+      let local = captured_locals[position]
+      let passing = if is_scalar_local.get(local) == Some(true) && !written_set.contains(local) {
+        Passing.ByValue
+      } else {
+        Passing.ByAddress
+      }
+      mut list.push(Capture(local: local, field: "capture${position}", passing: passing))
+    }
+    mut captures.push(own list)
+  }
+
+  for number in 0..function_count {
+    match functions[number].role {
+      Outlined(index, ..) => {
+        let function_captures = match captures.get(number) {
+          Some(list) => list.copy()
+          None => []
+        }
+        var env_fields: List[lowered.EnvironmentField] = List.with_capacity(function_captures.length())
+        for capture in function_captures {
+          mut env_fields.push(
+            lowered.EnvironmentField(
+              name: capture.field.copy(),
+              field_type: make_address_type(locals, local: capture.local),
+            ),
+          )
+        }
+        add_environment(mut emission.types, nested_index: index, fields: own env_fields)
+      }
+      Enclosing => {}
+    }
+  }
+
+  var fills: List[List[CText]] = List.with_capacity(function_count)
+  for _ in 0..function_count {
+    mut fills.push([])
+  }
+  var ignore_context = create_function_context(all_local_types.copy(), record_mentions: false)
+  for number in 0..function_count {
+    match functions[number].role {
+      Outlined(holder, parent, ..) => {
+        let function_captures = match captures.get(number) {
+          Some(list) => list.copy()
+          None => []
+        }
+        if parent < fills.length() {
+          var parent_fills = fills[parent].copy()
+          for capture in function_captures {
+            let fill_stmt = render_statement(
+              mut emission,
+              layout_env: mut layout_env,
+              context: mut ignore_context,
+              statement: lowered.Statement.Assign(
+                place: lowered.Place(
+                  root: lowered.Root.Local(local: holder),
+                  projections: [lowered.Projection.Field(name: capture.field.copy())],
+                ),
+                rvalue: lowered.Rvalue.Use(
+                  operand: lowered.Operand.Address(
+                    place: lowered.make_local_place(capture.local),
+                    is_writable: true,
+                  ),
+                ),
+              ),
+            )
+            mut parent_fills.push(own fill_stmt)
+          }
+          fills[parent] = own parent_fills
+        }
+      }
+      Enclosing => {}
+    }
+  }
+
+  var function_locals: List[List[UInt64]] = List.with_capacity(function_count)
+  for _ in 0..function_count {
+    mut function_locals.push([])
+  }
+  for entry in homes {
+    if entry.value < function_locals.length() {
+      var list = function_locals[entry.value].copy()
+      mut list.push(entry.key)
+      function_locals[entry.value] = own list
+    }
+  }
+  var sorted_function_locals: List[List[UInt64]] = List.with_capacity(function_locals.length())
+  for list in own function_locals {
+    var sorted = own list
+    mut sorted.sort()
+    mut sorted_function_locals.push(own sorted)
+  }
+  function_locals = own sorted_function_locals
+
+  for number in 0..function_count {
+    match functions[number].role {
+      Outlined(index, parent: _, arrives, parts, holder: _, environment) => {
+        let function_captures = match captures.get(number) {
+          Some(list) => list.copy()
+          None => []
+        }
+        let local_list = match function_locals.get(number) {
+          Some(list) => list.copy()
+          None => []
+        }
+        let fill_list = match fills.get(number) {
+          Some(list) => list.copy()
+          None => []
+        }
+        let local_row = match is_local_matrix.get(number) {
+          Some(row) => row.copy()
+          None => []
+        }
+        var capture_names: List[CText] = List.with_capacity(function_captures.length() + parts.length())
+        var capture_types: List[lowered.Type] = List.with_capacity(function_captures.length() + parts.length())
+        for capture in function_captures {
+          match capture.passing {
+            ByValue => {
+              mut capture_names.push(CText.Name(reference: Reference.Local(local: capture.local)))
+              mut capture_types.push(get_local_info(locals, local: capture.local).lowered_type)
+            }
+            ByAddress => {
+              mut capture_names.push(text_of(render_address_name(locals, local: capture.local)))
+              mut capture_types.push(make_address_type(locals, local: capture.local))
+            }
+          }
+        }
+        for part in parts {
+          mut capture_names.push(CText.Name(reference: Reference.Local(local: part)))
+          mut capture_types.push(get_local_info(locals, local: part).lowered_type)
+        }
+        let body_decls = render_local_declarations(
+          locals,
+          emission: mut emission,
+          layout_env: mut layout_env,
+          locals: local_list,
+          parameters: parts,
+        )
+        let body_blocks = render_blocks(
+          owners,
+          number: number,
+          function_state: functions[number],
+          reached: reachability.reached,
+          jump_targets: reachability.jump_targets,
+          texts: texts,
+        )
+        let body_text = concat_all([
+          text_of(" {\n"),
+          own body_decls,
+          concat_all(own fill_list),
+          own body_blocks,
+          text_of("}\n"),
+        ])
+        let body_local_names = build_local_names_map(
+          locals,
+          is_local_list: local_row,
+          captures: function_captures,
+        )
+        let body_pieces = make_pieces(
+          mut emission,
+          layout_env: mut layout_env,
+          opening: functions[number].opening,
+          symbol: Reference.NestedBody(index: index),
+          names: capture_names,
+          signature: lowered.Signature(parameters: own capture_types, result: None, returns: true),
+          body: own body_text,
+          local_names: own body_local_names,
+        )
+
+        var thunk_args: List[CText] = List.with_capacity(function_captures.length() + parts.length())
+        for capture in function_captures {
+          let field_addr = concat_all([
+            text_of("(*"),
+            CText.Name(reference: Reference.Local(local: environment)),
+            text_of(").f_${capture.field}"),
+          ])
+          match capture.passing {
+            ByValue => mut thunk_args.push(concat_two(text_of("*"), second: own field_addr))
+            ByAddress => mut thunk_args.push(own field_addr)
+          }
+        }
+        for part in parts {
+          mut thunk_args.push(CText.Name(reference: Reference.Local(local: part)))
+        }
+        let thunk_decls = render_local_declarations(
+          locals,
+          emission: mut emission,
+          layout_env: mut layout_env,
+          locals: [environment],
+          parameters: [],
+        )
+        let thunk_assign = render_statement(
+          mut emission,
+          layout_env: mut layout_env,
+          context: mut ignore_context,
+          statement: lowered.Statement.Assign(
+            place: lowered.make_local_place(environment),
+            rvalue: lowered.Rvalue.Use(
+              operand: lowered.Operand.Copy(place: lowered.make_local_place(arrives)),
+            ),
+          ),
+        )
+        let thunk_body = concat_all([
+          text_of(" {\n"),
+          own thunk_decls,
+          own thunk_assign,
+          text_of("  "),
+          CText.Name(reference: Reference.NestedBody(index: index)),
+          text_of("("),
+          join_text(", ", parts: own thunk_args),
+          text_of(");\n}\n"),
+        ])
+        let arrives_info = get_local_info(locals, local: arrives)
+        let env_info = get_local_info(locals, local: environment)
+        var thunk_param_names: List[CText] = [CText.Name(reference: Reference.Local(local: arrives))]
+        var thunk_param_types: List[lowered.Type] = [arrives_info.lowered_type.copy()]
+        var thunk_local_names: Map[UInt64, String] = Map.with_capacity(parts.length() + 2)
+        mut thunk_local_names.insert(arrives, value: render_local_name(arrives, name: arrives_info.name))
+        mut thunk_local_names.insert(
+          environment,
+          value: render_local_name(environment, name: env_info.name),
+        )
+        for part in parts {
+          let part_info = get_local_info(locals, local: part)
+          mut thunk_param_names.push(CText.Name(reference: Reference.Local(local: part)))
+          mut thunk_param_types.push(part_info.lowered_type.copy())
+          mut thunk_local_names.insert(part, value: render_local_name(part, name: part_info.name))
+        }
+        let thunk_pieces = make_pieces(
+          mut emission,
+          layout_env: mut layout_env,
+          opening: functions[number].opening,
+          symbol: Reference.NestedFunction(index: index),
+          names: thunk_param_names,
+          signature: lowered.Signature(parameters: own thunk_param_types, result: None, returns: true),
+          body: own thunk_body,
+          local_names: own thunk_local_names,
+        )
+        mut nested.push(NestedPieces(index: index, pieces: own body_pieces))
+        mut nested.push(NestedPieces(index: index, pieces: own thunk_pieces))
+      }
+      Enclosing => {}
+    }
+  }
+
+  let enclosing_state = match functions.get(0) {
+    Some(state) => state.copy()
+    None => Panic.crash("Ir_builder: missing enclosing function")
+  }
+  let enclosing_locals_list = match function_locals.get(0) {
+    Some(list) => list.copy()
+    None => []
+  }
+  let enclosing_fills_list = match fills.get(0) {
+    Some(list) => list.copy()
+    None => []
+  }
+  let enclosing_local_row = match is_local_matrix.get(0) {
+    Some(row) => row.copy()
+    None => []
+  }
+  let enclosing_captures = match captures.get(0) {
+    Some(list) => list.copy()
+    None => []
+  }
+  var enclosing_param_names: List[CText] = List.with_capacity(prototype.parameters.length())
+  var enclosing_param_types: List[lowered.Type] = List.with_capacity(prototype.parameters.length())
+  for param in prototype.parameters {
+    mut enclosing_param_names.push(CText.Name(reference: Reference.Local(local: param)))
+    mut enclosing_param_types.push(get_local_info(locals, local: param).lowered_type)
+  }
+  let enclosing_decls = render_local_declarations(
+    locals,
+    emission: mut emission,
+    layout_env: mut layout_env,
+    locals: enclosing_locals_list,
+    parameters: prototype.parameters,
+  )
+  let enclosing_blocks = render_blocks(
+    owners,
+    number: 0,
+    function_state: enclosing_state,
+    reached: reachability.reached,
+    jump_targets: reachability.jump_targets,
+    texts: texts,
+  )
+  let enclosing_body = concat_all([
+    text_of(" {\n"),
+    own enclosing_decls,
+    concat_all(own enclosing_fills_list),
+    own enclosing_blocks,
+    text_of("}\n"),
+  ])
+  let enclosing_local_names = build_local_names_map(
+    locals,
+    is_local_list: enclosing_local_row,
+    captures: enclosing_captures,
+  )
+  make_pieces(
+    mut emission,
+    layout_env: mut layout_env,
+    opening: enclosing_state.opening,
+    symbol: enclosing_symbol,
+    names: enclosing_param_names,
+    signature: lowered.Signature(
+      parameters: own enclosing_param_types,
+      result: prototype.result.copy(),
+      returns: prototype.returns,
+    ),
+    body: own enclosing_body,
+    local_names: own enclosing_local_names,
+  )
+}
+
+public fn IrBuilder.build_nested(
+  mut self,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  index: UInt64,
+  environment: own List[lowered.EnvironmentField],
+  body: (fn(mut IrBuilder) -> Prototype uses generic Granted),
+)
+  uses Panic, RunForever, generic Granted
+{
+  add_environment(mut self.emission.types, nested_index: index, fields: own environment)
+  var child = make_child_builder(self.emission.item, site: self.site)
+  let prototype = body(mut child)
+  let pieces = write_functions(
+    child.locals,
+    bodies: child.bodies,
+    owners: child.owners,
+    functions: child.functions,
+    emission: mut self.emission,
+    nested: mut self.nested,
+    layout_env: mut layout_env,
+    enclosing_symbol: Reference.NestedFunction(index: index),
+    prototype: prototype,
+  )
+  mut self.nested.push(NestedPieces(index: index, pieces: own pieces))
+}
+
+public fn IrBuilder.build(
+  mut self,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  prototype: own Prototype,
+) -> Fragment
+  uses Panic, RunForever
+{
+  let enclosing_size = match self.functions.get(0) {
+    Some(state) => state.size
+    None => 0
+  }
+  let item = self.emission.item.copy()
+  let enclosing_pieces = write_functions(
+    self.locals,
+    bodies: self.bodies,
+    owners: self.owners,
+    functions: self.functions,
+    emission: mut self.emission,
+    nested: mut self.nested,
+    layout_env: mut layout_env,
+    enclosing_symbol: Reference.Item(item: own item),
+    prototype: prototype,
+  )
+  var nested = self.nested.copy()
+  mut nested.sort_by_stable(fn(first, second) { first.index.compare(second.index) })
+  let nested_count = nested.length()
+  var all_functions: List[FunctionPieces] = List.with_capacity(nested_count + 1)
+  for entry in own nested {
+    mut all_functions.push(own entry.pieces)
+  }
+  mut all_functions.push(own enclosing_pieces)
+  let references = self.emission.references.copy()
+  make_fragment(
+    mut self.emission,
+    layout_env: mut layout_env,
+    kind: FragmentKind.Functions(nested: nested_count, weight: enclosing_size),
+    references: own references,
+    functions: own all_functions,
+    definition: empty_text(),
+  )
+}
