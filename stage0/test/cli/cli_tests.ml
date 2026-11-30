@@ -2566,8 +2566,9 @@ let () =
         [ "\027[1;33mwarning[usage.unused_function]\027[0m"; "\027[1;33m2 warnings\027[0m" ]);
   test "install builds the package's program into --root/bin and runs it" (fun () ->
       let package_dir =
-        make_package
+        make_directory
           [
+            ("truss.toml", make_manifest "demo_app");
             ( "main.truss",
               "fn main(arguments: List[String]) -> ExitCode\n\
               \  uses Console\n\
@@ -2580,7 +2581,7 @@ let () =
       let install_root = Harness.make_scratch_directory "install-root" in
       let status, output = run_truss [ "install"; "--path"; package_dir; "--root"; install_root ] in
       if status <> 0 then fail "install exited %d:\n%s" status output;
-      let binary = Filename.concat (Filename.concat install_root "bin") "demo" in
+      let binary = Filename.concat (Filename.concat install_root "bin") "demo-app" in
       if not (Sys.file_exists binary) then fail "expected installed binary at %s" binary;
       let run_status, run_out, run_err = Process.run binary [] in
       if run_status <> 0 || run_out <> "installed ok\n" then

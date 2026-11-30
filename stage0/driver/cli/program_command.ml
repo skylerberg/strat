@@ -138,10 +138,15 @@ let is_directory_on_path directory =
         (fun entry -> entry <> "" && Shown_path.resolve_real_path entry = target)
         (String.split_on_char ':' path_value)
 
+let default_binary_name package =
+  String.map (function '_' -> '-' | character -> character) (Path.show_package package)
+
 let install ~path ~root ~name =
   let snapshot, packages = Command_packages.load (Option.value path ~default:".") in
   let package = Command_packages.require_one packages in
-  let binary_name = validate_binary_name (Option.value name ~default:(Path.show_package package)) in
+  let binary_name =
+    validate_binary_name (Option.value name ~default:(default_binary_name package))
+  in
   let bin_directory = resolve_install_bin_directory ~root in
   File_system.make_directory bin_directory;
   let destination = Filename.concat bin_directory binary_name in

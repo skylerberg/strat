@@ -170,7 +170,9 @@ let install =
       value
       & opt (some string) None
       & info [ "name" ] ~docv:"NAME"
-          ~doc:"Install the program under $(docv) instead of the package's name.")
+          ~doc:
+            "Install the program under $(docv) instead of the package's name with underscores \
+             replaced by hyphens.")
   in
   make_command "install"
     ~doc:
