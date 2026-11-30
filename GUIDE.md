@@ -831,6 +831,12 @@ Without `invariant power >= 1`, `while power <= limit` fails with
 - `test "name" { ... }` defines a test in any file of a module. `truss check`
   type-checks and proves tests like ordinary functions; tests calling panicking
   or diverging code declare `uses Panic` / `uses RunForever`.
+- **Test files:** put a module's tests in files of its directory whose names
+  end in `.tests.truss`: `json/json.tests.truss` beside `json/json.truss`, and
+  a file per topic where one file grows long, such as `http/csrf.tests.truss`.
+  A test file is a file of its module, so its tests can call private
+  definitions, and the modules that only tests import stay out of the source
+  files' `use` lines.
 - `assert condition` fails the test when false (only valid in tests and proofs);
   subsequent lines in the test may rely on the asserted fact.
 - **Deterministic caching:** A test whose `uses` names at most `Panic` and

@@ -40,12 +40,15 @@ let add_package_rows (database : t) (package : Project.package) =
   if package.name = Well_known.intrinsic_module.package then
     Recipes.replace_builtin_entries database
 
-let add_package (database : t) (package : Project.package) =
-  add_package_rows database package;
+let write_package_files (database : t) (package : Project.package) =
   List.iter
     (fun (file, text) ->
       Recipes.write_file database ~package:(Path.show_package package.name) file text)
     package.files
+
+let add_package (database : t) (package : Project.package) =
+  add_package_rows database package;
+  write_package_files database package
 
 let run_past_bugs (database : t) ?on_bug drain =
   Tracker.reset_broken database;
@@ -1298,14 +1301,22 @@ module For_testing = struct
   let list_items (database : t) : Lowered.Item.t list =
     List.map (fun key -> Marshal.from_string key 0) (Store.list_item_keys database.store)
 
-  let extend_package ~loaded files =
+  let extend_package ~loaded (packages : Project.package list) =
     let database = Tracker.create (Store.copy_file loaded) ~records_reads:true in
+    let loaded_packages =
+      List.filter_map Path.parse_package (Store.list_packages database.store Main)
+    in
+    let is_loaded (package : Project.package) = List.mem package.name loaded_packages in
     Store.replace_project database.store
-      (List.filter_map Path.parse_package (Store.list_packages database.store Main));
+      (loaded_packages
+      @ List.filter_map
+          (fun (package : Project.package) -> if is_loaded package then None else Some package.name)
+          packages);
     List.iter
-      (fun ((file : Path.file), text) ->
-        Recipes.write_file database ~package:(Path.show_package file.module_.package) file text)
-      files;
+      (fun package ->
+        if not (is_loaded package) then add_package_rows database package;
+        write_package_files database package)
+      packages;
     drain database ~through:last_checking_stage ~scope:Everything ();
     database
 end

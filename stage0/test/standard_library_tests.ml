@@ -49,11 +49,12 @@ let run_timed label work =
   result
 
 let unread_test = "every fact whose kind is always read has a reader"
+let test_in_source_test = "the standard library's source files declare no tests"
 let name_lint_test module_name = module_name ^ "'s core forms and MIR keep their invariants"
 
 let has_wanted_test =
   let is_selected name = Harness.is_wanted name && Harness.is_in_share name in
-  is_selected unread_test
+  is_selected unread_test || is_selected test_in_source_test
   || List.exists
        (fun ((module_ : Path.module_), _) ->
          let name = Path.show_module module_ in
@@ -71,6 +72,19 @@ let () =
             match Database.For_testing.list_unread database with
             | [] -> ()
             | unread -> Harness.fail "no unit reads %s" (String.concat ", " unread));
+        Harness.test test_in_source_test (fun () ->
+            let names = Database.make_name_lookups database in
+            List.iter
+              (fun ((file : Path.file), _) ->
+                List.iter
+                  (fun (declaration : Names.declaration) ->
+                    match declaration.key.path with
+                    | Test { name; _ } ->
+                        Harness.fail "%s declares the test %S outside a .tests.truss file"
+                          (Path.show_file file) name
+                    | _ -> ())
+                  (names.list_declarations_in file))
+              Standard_library.files);
         let list_clean files =
           List.filter_map
             (fun (file, _) ->
