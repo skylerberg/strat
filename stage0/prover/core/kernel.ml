@@ -188,7 +188,10 @@ let join_either ~(outer : State.frame) ~condition ((entered : State.frame), (aft
 let branch (frame : State.frame) condition ~then_ ~else_ ~choose =
   let entered_then = State.restrict frame condition
   and entered_else = State.restrict frame (Logic.not_ condition) in
-  match (then_ entered_then, else_ entered_else) with
+  let read_reachable read (entered : State.frame) =
+    if State.is_unreachable entered then None else read entered
+  in
+  match (read_reachable then_ entered_then, read_reachable else_ entered_else) with
   | None, None -> None
   | Some after, None | None, Some after -> Some after
   | Some (after_then, value_then), Some (after_else, value_else) ->
@@ -203,9 +206,12 @@ let when_ (frame : State.frame) condition update =
   | _ ->
       let entered_then = State.restrict frame condition
       and entered_else = State.restrict frame (Logic.not_ condition) in
-      join_either ~outer:frame ~condition
-        (entered_then, update entered_then)
-        (entered_else, entered_else)
+      if State.is_unreachable entered_then then frame
+      else if State.is_unreachable entered_else then update frame
+      else
+        join_either ~outer:frame ~condition
+          (entered_then, update entered_then)
+          (entered_else, entered_else)
 
 let join ?value_type frames =
   match frames with

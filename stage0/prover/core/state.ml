@@ -238,7 +238,10 @@ let enter_body ?(remove_temporaries = false) ?is_ghost ?available ?terminates (f
   }
 
 let restrict (frame : frame) condition =
-  { frame with condition = Logic.( &&& ) frame.condition condition }
+  { frame with condition = Logic.conjoin_condition frame.condition condition }
+
+let is_unreachable (frame : frame) =
+  match frame.condition with Logic.Boolean false -> true | _ -> false
 
 let restrict_unless_proven (frame : frame) precondition =
   if frame.makes_obligations then frame else restrict frame precondition

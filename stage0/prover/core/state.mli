@@ -168,6 +168,7 @@ val enter_body :
   frame
 
 val restrict : frame -> Logic.term -> frame
+val is_unreachable : frame -> bool
 val restrict_unless_proven : frame -> Logic.term -> frame
 val collapse_unchanged_condition : outer:frame -> entered:frame -> frame -> frame
 val without_obligations : frame -> frame
