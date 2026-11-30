@@ -10,7 +10,8 @@ the lexer and the parser, with their diagnostics.
 | `compare/` | The comparison program in two implementations: `compare.ml` prints stage0's results, and the Truss package `compare` prints stage1's, in the same formats |
 | `compare.sh` | Builds both implementations and compares their output on every `.truss` file in the repository |
 | `tools/benchmark.py` | The standard benchmark of the two implementations |
-| `tools/` | Generators for the Unicode tables of `lexer` and for mutated copies of the corpus |
+| `tools/find_unused_functions_and_constants.py` | The functions and constants of `toolchain/` that nothing in `toolchain/` or `compare/` uses, public ones included |
+| `tools/` | Generators of `lexer`'s table of forbidden characters and of mutated copies of the corpus |
 
 The Truss package `compare` is a project of its own. Its `[paths]` gives the
 directories of the front end's packages in `toolchain/`:
@@ -43,6 +44,27 @@ implementations agree on the whole corpus. To compare them on broken input,
 `tools/mutate_corpus.py` writes mutated copies of the corpus and a list of
 them to pass to both executables.
 
+## Updating state
+
+Truss has no persistent data structures: `copy()` of a `List`, a `Map`, or a
+record that holds them takes time in proportion to their size. Code ported
+from OCaml often updates a value by copying it, so a loop that updates a
+value through such a helper takes quadratic time. Update in place instead:
+
+| Instead of | Write |
+|---|---|
+| `fn f(x: T, ...) -> T` that copies `x` to change it, called as `x = f(x, ...)` | `fn f(x: mut T, ...)`, or `fn f(x: own T, ...) -> T` that returns `own x with (...)` |
+| A map value copied out, changed, and inserted again | `mut map.get_or_insert(key, default: ...).push(...)` |
+| `var e = xs[i].copy()`, changed, then `xs[i] = own e` | `mut xs[i].push(...)` |
+| A list rebuilt to drop elements | `mut xs.retain(...)` |
+| A list rebuilt to insert one element | `mut xs.insert_at(i, item: ...)` |
+| `let saved = s.f.copy()`, then `s.f = []` | `let saved = own s.f`, then `s.f = []` |
+| A visited list copied into each recursive call | A `mut` list, pushed before the call and popped after it |
+| A lookup that returns a copy of a table's entry | `lends T`, or `-> view List[T]` |
+
+Copy where the old value must survive, as when a scope splits into two
+branches; the `.copy()` then shows the cost where it is paid.
+
 ## Benchmark
 
 `python3 -I stage1/tools/benchmark.py remote liquid` copies this
@@ -63,3 +85,35 @@ report compares it with the label's previous run, or with the result that
 change edits stage0's lexer or parser, its change says how much the machine
 moved, and the ratio of the two cancels that drift. `local` measures this
 machine instead, whose load varies too much for a small change to show.
+
+## Unused functions and constants
+
+stage0 reports a private or internal function or constant that no
+definition uses, as `usage.unused_function` or `usage.unused_constant`. It
+counts every public one as used, because a package outside the project may
+use it. Only `toolchain/` and `compare/` use stage1's packages, so
+`tools/find_unused_functions_and_constants.py` treats those two projects as
+the whole program:
+
+```sh
+python3 -I stage1/tools/find_unused_functions_and_constants.py
+```
+
+The script runs `truss check` on both projects and reads the references
+that the check recorded in their databases. A reference is an edge from a
+checked body, contract and invariants included, to a definition that the
+body names. stage0's unused check reads the same edges. The roots are the
+definitions that stage0's check never reports: types, traits, impls and
+their methods, and each project's `main`. A function or constant is unused
+when no chain of references from a root reaches it.
+
+The report lists the unused public functions and constants, then the
+unused private and internal ones. stage0 already reports a private or
+internal definition that nothing references, so the second list holds the
+ones that only unused public definitions reach.
+
+The script checks with the main checkout's compiler, as "Checking stage1 in
+a worktree" in [AGENTS.md](../AGENTS.md) describes; seed a worktree's
+database first. `--truss` names another compiler. The script decodes the
+database with the `kind.ml` and `declarations.ml` in that compiler's dune
+build directory. The first check of `compare/` takes about a minute.
