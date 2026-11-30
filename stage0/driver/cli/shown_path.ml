@@ -1,18 +1,7 @@
 let make_absolute path =
   if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path else path
 
-let normalize path =
-  let parts = String.split_on_char '/' (make_absolute path) in
-  let segments =
-    List.fold_left
-      (fun segments part ->
-        match part with
-        | "" | "." -> segments
-        | ".." -> ( match segments with _ :: rest -> rest | [] -> [])
-        | part -> part :: segments)
-      [] parts
-  in
-  "/" ^ String.concat "/" (List.rev segments)
+let normalize path = File_system.normalize (make_absolute path)
 
 let make_relative ~from path =
   let split path = List.filter (( <> ) "") (String.split_on_char '/' path) in
