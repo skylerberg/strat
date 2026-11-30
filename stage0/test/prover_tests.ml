@@ -2462,19 +2462,31 @@ let () =
       expect_not_proven Fixtures.Prover.impl_method_widening_its_trait_precondition
         "prover.requires"
         ~says:"The trait's precondition `n > 0` may not follow from the method's own");
-  Harness.test "a law of an unfinished impl is a hole where it is assumed" (fun () ->
+  Harness.test "a proof that assumes a law of an unfinished impl holds none of the impl's holes"
+    (fun () ->
       let text = Fixtures.Prover.sized_law_of_an_unfinished_impl in
       let holes = count_holes ~in_:(is_function "f") text in
-      if holes <> 1 then Harness.fail "%d holes" holes);
+      if holes <> 0 then Harness.fail "%d holes" holes);
   Harness.test "an unfinished impl of a trait with a law holds each todo as a hole" (fun () ->
       let holes = count_holes ~in_:is_impl Fixtures.Prover.sized_law_of_an_unfinished_impl in
       if holes <> 1 then Harness.fail "%d holes" holes);
+  Harness.test "an unfinished impl of a trait with a law holds the todos of its law proofs too"
+    (fun () ->
+      let holes =
+        count_holes ~in_:is_impl Fixtures.Prover.zero_law_of_an_unfinished_impl_with_a_todo_proof
+      in
+      if holes <> 2 then Harness.fail "%d holes" holes);
   Harness.test "an unfinished impl of a trait without laws holds no hole" (fun () ->
       let holes = count_holes ~in_:is_impl Fixtures.Prover.box_of_an_unfinished_impl_without_laws in
       if holes <> 0 then Harness.fail "%d holes" holes);
-  Harness.test "a law whose proof holds a todo is a hole where it is assumed" (fun () ->
+  Harness.test
+    "a todo in a law's proof is a hole of the impl, not of the proofs that assume the law"
+    (fun () ->
       let text = Fixtures.Prover.zero_law_with_a_todo_proof in
-      if count_holes text <> 2 then Harness.fail "%d holes" (count_holes text));
+      let in_impl = count_holes ~in_:is_impl text
+      and in_function = count_holes ~in_:(is_function "f") text in
+      if in_impl <> 1 || in_function <> 0 then
+        Harness.fail "%d holes in the impl, %d in f" in_impl in_function);
   Harness.test "each impl of a trait with arguments keeps its own laws" (fun () ->
       expect_not_proven Fixtures.Prover.scale_impls_with_their_own_laws "prover.law");
   Harness.test "an element mutated through a lend meets its invariant when the lend ends" (fun () ->

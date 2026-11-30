@@ -201,11 +201,6 @@ let assume_laws (frame : State.frame) (trait : Types.trait_reference) (ty : Type
             match make_law_facts ?below top_level source ~substitution law with
             | [] -> ()
             | facts ->
-                Option.iter
-                  (fun impl ->
-                    List.iter (Query.add_hole top_level.query)
-                      (Contracts.list_law_holes environment.lookups impl required ty law.name))
-                  impl;
                 List.iter
                   (Query.add_theorem top_level.query
                      ~because:(match impl with Some impl -> Proven_by impl | None -> Hypothesis))

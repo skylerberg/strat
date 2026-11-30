@@ -3170,12 +3170,13 @@ public opaque type Session = todo
   against the signature of an unfinished function.
 - A `todo` in a specification is a hole: on the paths through it, the
   specification is neither proven nor assumed.
-- The laws of an `impl` that holds a `todo` are not proven, so the `todo` is
-  a hole in each proof that assumes them.
+- The laws of an `impl` that holds a `todo`, in a method or in the proof of
+  a law, are not proven, so each proof that assumes them relies on the
+  `todo`.
 - A release build rejects any program whose `main` can reach a `todo`,
-  following runtime calls, proofs, contracts read by those proofs, and
-  `impl`s invoked or passed to generic code. At run time, evaluating a
-  `todo` terminates the program.
+  following runtime calls, proofs, contracts read by those proofs, `impl`s
+  whose laws those proofs assume, and `impl`s invoked or passed to generic
+  code. At run time, evaluating a `todo` terminates the program.
 - A constant whose evaluation reaches a `todo` has no value: proofs know it
   only through its call contracts, tests reaching it are incomplete, and
   release builds reject programs reaching it.

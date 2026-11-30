@@ -16,19 +16,25 @@ type proof =
 
 let translate_impl (lookups : Lookups.t) (key : Names.key) source =
   let interface = Interface.Definition.read_impl_interface lookups.interface key.path in
+  let list_proofs () =
+    Contracts.list_law_proofs lookups (Path.locate_package key.path) interface.implements
+      interface.for_type
+  in
   match Contracts.list_impl_holes lookups key with
   | _ :: _ as holes ->
       if Contracts.has_impl_obligations lookups interface.implements.trait then
-        [ { Obligation.obligations = []; holes; evaluated_constants = [] } ]
+        [
+          {
+            Obligation.obligations = [];
+            holes = holes @ Contracts.list_law_proof_holes lookups (list_proofs ());
+            evaluated_constants = [];
+          };
+        ]
       else []
   | [] ->
       [
         Translate.translate_laws lookups source ~impl:key.path ~trait:interface.implements
-          ~for_type:interface.for_type
-          ~proofs:
-            (Contracts.list_law_proofs lookups (Path.locate_package key.path) interface.implements
-               interface.for_type)
-          ~at:Whole_definition;
+          ~for_type:interface.for_type ~proofs:(list_proofs ()) ~at:Whole_definition;
       ]
 
 let list_integer_instances (lookups : Lookups.t) (path : Path.t) =

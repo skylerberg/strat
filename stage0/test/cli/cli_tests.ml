@@ -1090,6 +1090,23 @@ let () =
                \    demo.main -> demo.impl demo.Combine for demo.Maximum"
              output)
       then fail "%s" output);
+  test "build refuses a program whose proof assumes a supertrait law whose proof is a hole"
+    (fun () ->
+      let root =
+        make_package
+          [ ("main.truss", Fixtures.Cli.call_relying_on_a_supertrait_law_proof_with_a_hole) ]
+      in
+      let status, output = run_truss [ "build"; "-C"; root ] in
+      if status <> 1 then fail "status %d: %s" status output;
+      if
+        not
+          (String.includes
+             ~affix:
+               "main.truss:22:3: `todo` leaves unfinished a proof that `main` relies on, so the \
+                program cannot be built.\n\
+               \    demo.read_label -> demo.impl demo.Sized for demo.Box"
+             output)
+      then fail "%s" output);
   test "build refuses a program that gives generic code an unfinished impl of a trait with a law"
     (fun () ->
       let root =

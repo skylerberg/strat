@@ -694,6 +694,18 @@ let list_holes proofs ~reached =
   let contract_kind = Kind.rank_target (Fact Contract_mir)
   and definition_kind = Kind.rank_target (Entity Definition) in
   let list_next (key : Names.key) =
+    let definition_edges =
+      List.filter
+        (fun (edge : Store.edge) -> edge.target.kind = definition_kind)
+        (Store.list_edges database.store Main
+           ~source:(Tracker.locate_unit List_calls (Ids.of_path key.path)))
+    in
+    let assumed_paths =
+      List.filter_map
+        (fun (edge : Store.edge) ->
+          if Kind.has_marker edge.markers Assumes then Some edge.target.id else None)
+        definition_edges
+    in
     List.filter_map
       (fun (target : Store.endpoint) ->
         if target.kind = contract_kind then
@@ -703,16 +715,13 @@ let list_holes proofs ~reached =
         else None)
       (list_unit_targets database Prove (Ids.of_key key))
     @ List.filter_map
-        (fun (_, callee) ->
+        (fun (path, callee) ->
           match (Declarations.decode_key callee).path with
           | Method { owner = Impl _ as impl; _ } -> Some (Ids.of_path impl)
+          | Impl _ when List.mem path assumed_paths -> Some path
           | _ -> None)
         (Store.list_keys_of_paths database.store
-           ~paths:
-             (List.filter_map
-                (fun (target : Store.endpoint) ->
-                  if target.kind = definition_kind then Some target.id else None)
-                (list_unit_targets database List_calls (Ids.of_path key.path))))
+           ~paths:(List.map (fun (edge : Store.edge) -> edge.target.id) definition_edges))
   in
   let lookups = make_render_lookups database (Hashtbl.create 1) in
   let locate ({ home; location } : Store.hole) =

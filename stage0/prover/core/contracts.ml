@@ -67,20 +67,13 @@ let has_impl_obligations (lookups : Lookups.t) trait =
   | Some trait -> trait.laws <> []
   | None -> false
 
-let list_law_holes (lookups : Lookups.t) (impl : Path.t) (trait : Types.trait_reference) for_type
-    name =
-  match lookups.interface.find_key impl with
-  | Some key ->
-      list_impl_holes lookups key
-      @ List.concat_map
-          (fun (law, ((proof : State.source), _)) ->
-            if law = name then
-              List.map
-                (fun origin -> (proof.key, Obligation.Node origin))
-                (list_todo_origins lookups proof.key)
-            else [])
-          (list_law_proofs lookups (Path.locate_package impl) trait for_type)
-  | None -> []
+let list_law_proof_holes (lookups : Lookups.t) proofs =
+  List.concat_map
+    (fun (_, ((proof : State.source), _)) ->
+      List.map
+        (fun origin -> (proof.key, Obligation.Node origin))
+        (list_todo_origins lookups proof.key))
+    proofs
 
 type known_callee = {
   known_signature : Types.signature option Lazy.t;

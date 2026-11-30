@@ -15,12 +15,9 @@ val list_law_proofs :
 val list_impl_holes : Lookups.t -> Names.key -> (Names.key * Obligation.location) list
 val has_impl_obligations : Lookups.t -> Path.t -> bool
 
-val list_law_holes :
+val list_law_proof_holes :
   Lookups.t ->
-  Path.t ->
-  Types.trait_reference ->
-  Types.ty ->
-  string ->
+  (string * (State.source * Types.substitution)) list ->
   (Names.key * Obligation.location) list
 
 val select_precondition_clauses : State.contract -> State.clauses
