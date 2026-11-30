@@ -224,10 +224,10 @@ let describe_subject = function
 let show_alternative = function
   | Inference.Add_decreases -> "give the loop a `decreases` clause"
   | Add_decreases_or_bound type_ ->
-      Printf.sprintf "give the loop a `decreases` clause, or bound `%s` by `FiniteCursor`"
+      Printf.sprintf "give the loop a `decreases` clause, or bound `%s` by `core.FiniteCursor`"
         (Types.show type_)
   | Add_decreases_or_implement type_ ->
-      Printf.sprintf "give the loop a `decreases` clause, or implement `FiniteCursor` for `%s`"
+      Printf.sprintf "give the loop a `decreases` clause, or implement `core.FiniteCursor` for `%s`"
         (Types.show type_)
 
 let add_alternative ~sentence_start = function
@@ -782,8 +782,8 @@ let describe : Inference.t -> Nodes.description = function
       make (code_of_mutation by) (Build.at origin)
         (say
            (Printf.sprintf
-              "An element of `%s` cannot be mutated in place: `%s` implements `Index`, which lends \
-               an element read-only, and not `IndexMut`.%s"
+              "An element of `%s` cannot be mutated in place: `%s` implements `core.Index`, which \
+               lends an element read-only, and not `core.IndexMut`.%s"
               (Types.show self_type) (Types.show self_type)
               (if assigns then " Assign the whole element with `=`." else "")))
   | View_written { at = origin; by; view } ->
@@ -1164,23 +1164,25 @@ let describe : Inference.t -> Nodes.description = function
                 elements. Loop over the place that it views."
            | Read ->
                Printf.sprintf
-                 "A `for` loop cannot go over %s: it implements neither `Iterable` nor `Cursor`."
+                 "A `for` loop cannot go over %s: it implements neither `core.Iterable` nor \
+                  `core.Cursor`."
                  (show_shown type_)
            | Mut ->
                Printf.sprintf
                  "A `for` loop cannot mutate the elements of %s: it implements neither \
-                  `IterableMut` nor `Cursor`."
+                  `core.IterableMut` nor `core.Cursor`."
                  (show_shown type_)
            | Own ->
                Printf.sprintf
-                 "A `for` loop cannot consume %s: it implements neither `IntoCursor` nor `Cursor`."
+                 "A `for` loop cannot consume %s: it implements neither `core.IntoCursor` nor \
+                  `core.Cursor`."
                  (show_shown type_)))
   | Cursor_not_cursor { at = origin; type_; cursor } ->
       make Not_iterable (Build.at origin)
         (say
            (Printf.sprintf
-              "The `IntoCursor` impl of `%s` gives `%s` as its `Cursor`, which does not implement \
-               `Cursor`."
+              "The `core.IntoCursor` impl of `%s` gives `%s` as its `Cursor`, which does not \
+               implement `core.Cursor`."
               (Types.show type_) (Types.show cursor)))
   | Not_displayable { at = origin; type_ } ->
       make No_impl (Build.at origin)
@@ -1196,7 +1198,7 @@ let describe : Inference.t -> Nodes.description = function
   | Not_a_tag { at = origin; tag_type } ->
       make No_impl (Build.at origin)
         (say
-           (Printf.sprintf "`%s` does not implement `FromTemplate`, so it is not a tag."
+           (Printf.sprintf "`%s` does not implement `text.FromTemplate`, so it is not a tag."
               (Types.show tag_type)))
   | Tag_not_a_type { at = origin } ->
       make Not_a_type (Build.at origin) (say "A string's tag is a type.")
@@ -1217,7 +1219,7 @@ let describe : Inference.t -> Nodes.description = function
   | Not_iterable_quantifier { at = origin; type_ } ->
       make Not_iterable (Build.at origin)
         (say
-           (Printf.sprintf "A quantifier cannot go over %s: it does not implement `Iterable`."
+           (Printf.sprintf "A quantifier cannot go over %s: it does not implement `core.Iterable`."
               (show_shown type_)))
   | Specification_only_type { at = origin; subject; type_; specification_type } ->
       let subject =

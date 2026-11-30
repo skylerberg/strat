@@ -28,7 +28,7 @@ let () =
       expect_one_diagnostic "type Point(x: Int64) derives Equal, Equal\n" "types.repeated_derive"
         ~says:"The type already derives `Equal`.");
   Harness.test "only some traits can be derived" (fun () ->
-      expect_one_diagnostic "type P()\n  derives Iterable\n" "types.not_derivable");
+      expect_one_diagnostic "type P()\n  derives Display\n" "types.not_derivable");
   Harness.test "a type cannot be derived" (fun () ->
       expect_one_diagnostic "type Point(x: Int64)\n  derives Int64\n" "types.not_derivable");
   Harness.test "a type parameter cannot be derived" (fun () ->

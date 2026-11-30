@@ -507,7 +507,8 @@ let () =
       let path = Filename.concat (Lazy.force Codegen_support.scratch) "served.socket" in
       let status, output, _ =
         Codegen_support.run_main ~arguments:[ path ]
-          {|use standard.network
+          {|use standard.files
+use standard.network
 
 fn say(text: String) uses Console {
   Console.print_line(text)
@@ -516,7 +517,7 @@ fn say(text: String) uses Console {
 fn main(arguments: List[String]) -> ExitCode
   uses Console, NetworkServer, NetworkClient, Handles
 {
-  let path = Path.new(arguments[1])
+  let path = files.Path.new(arguments[1])
   match NetworkServer.listen_local(path) {
     Ok(opened) => {
       var listener = own opened
@@ -538,7 +539,7 @@ fn main(arguments: List[String]) -> ExitCode
     }
     Err(error) => say("listening failed: ${error}")
   }
-  if NetworkClient.connect_local(Path.new("${arguments[1]}.missing")) is Err(_) {
+  if NetworkClient.connect_local(files.Path.new("${arguments[1]}.missing")) is Err(_) {
     say("a missing path is refused")
   }
   let loopback = network.SocketAddress(address: network.IpAddress.loopback, port: 0)

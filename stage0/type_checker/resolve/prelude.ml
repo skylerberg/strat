@@ -18,38 +18,17 @@ let items : Well_known.t list =
     Copyable;
     Plain;
     Storable;
-    Add;
-    Subtract;
-    Multiply;
-    Divide;
-    Remainder;
-    Negate;
-    Index;
-    Index_mut;
-    Index_assign;
-    Model;
-    Iterable;
-    Iterable_mut;
-    Cursor;
-    Finite_cursor;
-    Into_cursor;
-    Range;
     Exit_code;
     String;
-    From_template;
-    Template;
     List;
-    From_elements;
     Sequence;
     Finite_set;
     Finite_map;
     Map;
-    From_entries;
     Set;
     System_error;
     Instant;
     Duration;
-    File_path;
   ]
 
 let locate (path : Path.t) =

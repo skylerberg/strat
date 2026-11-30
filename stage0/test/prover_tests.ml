@@ -4989,9 +4989,10 @@ let () =
   Harness.test "cursor loops check cursor invariants, capability conditions, and `visited` measures"
     (fun () ->
       expect_proven
-        "type Countdown(remaining: Int64)\n\
+        "use standard.core\n\n\
+         type Countdown(remaining: Int64)\n\
         \  invariant self.remaining >= 0\n\n\
-         impl Cursor for Countdown {\n\
+         impl core.Cursor for Countdown {\n\
         \  type Element = Int64\n\n\
         \  fn next(mut self) -> Option[Int64]\n\
         \    ensures result is Some(_) ==> self.remaining == old(self.remaining) - 1 && \
@@ -5017,9 +5018,10 @@ let () =
         \  }\n\
          }\n";
       expect_not_proven
-        "type PositiveCursor(value: Int64)\n\
+        "use standard.core\n\n\
+         type PositiveCursor(value: Int64)\n\
         \  invariant self.value > 0\n\n\
-         impl Cursor for PositiveCursor {\n\
+         impl core.Cursor for PositiveCursor {\n\
         \  type Element = Int64\n\n\
         \  fn next(mut self) -> Option[Int64]\n\
         \    ensures old(self.value) > 0\n\
@@ -5041,8 +5043,9 @@ let () =
          }\n"
         "prover.invariant";
       expect_not_proven
-        "type EmptyCursor()\n\n\
-         impl Cursor for EmptyCursor {\n\
+        "use standard.core\n\n\
+         type EmptyCursor()\n\n\
+         impl core.Cursor for EmptyCursor {\n\
         \  type Element = Int64\n\n\
         \  fn next(mut self) -> Option[Int64] {\n\
         \    None\n\
@@ -5061,12 +5064,13 @@ let () =
          }\n"
         "prover.ensures";
       expect_not_proven
-        "capability Ping {\n\
+        "use standard.core\n\n\
+         capability Ping {\n\
         \  fn ping()\n\
          }\n\n\
          type PingCursor(remaining: Int64)\n\
         \  invariant self.remaining >= 0\n\n\
-         impl Cursor for PingCursor {\n\
+         impl core.Cursor for PingCursor {\n\
         \  type Element = Int64\n\
         \  capability Uses = Ping\n\
         \  fn next(mut self) -> Option[Int64]\n\

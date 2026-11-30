@@ -780,7 +780,7 @@ specifications.
 | Construct | Termination measure |
 |---|---|
 | `for` loop over a range or collection | Remaining elements |
-| `for` loop over a `FiniteCursor` | `remaining()` |
+| `for` loop over a `core.FiniteCursor` | `remaining()` |
 | `while` loop starting with `<`, `<=`, `>`, or `>=` | Distance between the two sides |
 | Structural recursion on a subvalue (`Expression.evaluate`) | Shrinking parameter |
 | Loop or recursive function with `decreases m` | Non-negative integer `m` strictly decreasing each step |
@@ -1010,8 +1010,8 @@ use standard.time
 fn archive(name: String) -> Result[UInt64, SystemError]
   uses FileRead, FileWrite, Console
 {
-  let text = FileRead.read_text(Path.new(name))?
-  FileWrite.write_text(Path.new("${name}.bak"), contents: text)?
+  let text = FileRead.read_text(files.Path.new(name))?
+  FileWrite.write_text(files.Path.new("${name}.bak"), contents: text)?
   Console.print_line("archived ${name}")
   Ok(text.length())
 }
@@ -1023,13 +1023,13 @@ fn stamp(message: String) -> String
 }
 
 test "providing fakes" uses RunForever {
-  var disk = files.MemoryFiles.new().with_text(Path.new("notes.txt"), contents: "hello")
+  var disk = files.MemoryFiles.new().with_text(files.Path.new("notes.txt"), contents: "hello")
   var screen = console.CapturedConsole.new()
   let size = provide mut disk, mut screen {
     archive("notes.txt")
   }
   assert size == Ok(5)
-  assert disk.text(Path.new("notes.txt.bak")) == Some("hello")
+  assert disk.text(files.Path.new("notes.txt.bak")) == Some("hello")
   assert screen.captured_output() == "archived notes.txt\n"
   let clock = time.FixedClock(time: Instant.from_unix_nanoseconds(1_700_000_000_000_000_000))
   assert (provide clock { stamp("started") }) == "1700000000 started"
@@ -1052,7 +1052,7 @@ use standard.files
 fn count_lines(name: String) -> Result[UInt64, SystemError]
   uses FileRead, Handles, RunForever
 {
-  var reader = FileRead.open(Path.new(name))?
+  var reader = FileRead.open(files.Path.new(name))?
   var count: UInt64 = 0
   while mut reader.read_line()? is Some(_) {
     count = count.saturating_add(1)
@@ -1061,7 +1061,7 @@ fn count_lines(name: String) -> Result[UInt64, SystemError]
 }
 
 test "file handle" uses RunForever {
-  var disk = files.MemoryFiles.new().with_text(Path.new("a.txt"), contents: "one\ntwo\n")
+  var disk = files.MemoryFiles.new().with_text(files.Path.new("a.txt"), contents: "one\ntwo\n")
   let counted = provide mut disk {
     count_lines("a.txt")
   }
@@ -1144,8 +1144,11 @@ test "custom and narrowing capability" {
   the same name; importing two modules with the same final segment is an error;
   unused `use` warns; modules within a package may import cyclically.
 - **Prelude:** built-in types, `Option`, `Result`, `List`, `Map`, `Set`,
-  `String`, `ExitCode`, `Path`, core traits (`Equal`, `Ordered`, etc.), and
+  `String`, `ExitCode`, core traits (`Equal`, `Ordered`, etc.), and
   standard capabilities are in scope everywhere and cannot be redefined.
+  The traits that give a type syntax (`core.Index`, `core.Iterable`,
+  `core.Cursor`, `core.Add`, `list.FromElements`, `text.FromTemplate`, and
+  the rest), `core.Range`, and `files.Path` are written with their module.
 
 #### Visibility
 
@@ -1206,7 +1209,7 @@ returns `Option`.
 | `for index, item in items.enumerate()` | Index and view (tuple type) |
 | `for item in items.reversed()` | Reverse order |
 
-`Iterable` types (`List`, `Array`, ranges, `Map`) provide `map`, `filter`,
+`core.Iterable` types (`List`, `Array`, ranges, `Map`) provide `map`, `filter`,
 `filter_map`, `flat_map`, and `fold`. A callback passed to `map`/`filter` knows
 only that its argument is an element of the collection (unless caller
 `requires` bounds every element).
@@ -1433,8 +1436,8 @@ test "traits and conditional impl" {
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |
 | `From[Source]`, `TryFrom[Source]` | `Type.from(v)`, `Type.try_from(v)` | Manual |
-| `Add[R]`, `Subtract[R]`, `Multiply[R]`, `Divide[R]`, `Remainder[R]`, `Negate` | Arithmetic operators (`Add` uses `Panic unless add_is_defined`) | Manual |
-| `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `Cursor` | `[]` and `for` ([Chapter 11](#11-advanced-features)) | Manual |
+| `core.Add[R]`, `core.Subtract[R]`, `core.Multiply[R]`, `core.Divide[R]`, `core.Remainder[R]`, `core.Negate` | Arithmetic operators (`core.Add` uses `Panic unless add_is_defined`) | Manual |
+| `core.Index`, `core.IndexMut`, `core.IndexAssign`, `core.Iterable`, `core.Cursor` | `[]` and `for` ([Chapter 11](#11-advanced-features)) | Manual |
 
 `Copyable`, `Plain`, and `Storable` are compiler-assigned from fields (never
 manually implemented). `derives` requires every field's type to implement the
@@ -1442,9 +1445,10 @@ trait.
 
 Associated types (`type Output`, `type Key`) are chosen by each `impl`,
 referenced in generic code as `Collection.Key`, and constrained in bounds as
-`Cursor[Element = Int64]`.
+`core.Cursor[Element = Int64]`.
 
 ```truss
+use standard.core
 use standard.json
 use standard.serialization
 
@@ -1454,7 +1458,7 @@ type Account(owner: String, balance: Int64)
 type Cents(amount: Int64)
   derives Equal, Hash, Ordered
 
-impl Add[Cents] for Cents {
+impl core.Add[Cents] for Cents {
   type Output = Cents
 
   fn add_is_defined(self, right: Cents) -> Bool
@@ -1717,8 +1721,8 @@ fn same_contents(first: String, second: String) -> Result[Bool, SystemError]
   uses Tasks, FileRead
 {
   concurrent {
-    let one = FileRead.read_text(Path.new(first))?
-    let two = FileRead.read_text(Path.new(second))?
+    let one = FileRead.read_text(files.Path.new(first))?
+    let two = FileRead.read_text(files.Path.new(second))?
   }
   Ok(one == two)
 }
@@ -1749,8 +1753,8 @@ fn produce_and_consume() -> List[Int64]
 
 test "concurrent reads and channels" uses Panic, RunForever {
   var disk = files.MemoryFiles.new()
-    .with_text(Path.new("a"), contents: "abc")
-    .with_text(Path.new("b"), contents: "de")
+    .with_text(files.Path.new("a"), contents: "abc")
+    .with_text(files.Path.new("b"), contents: "de")
   assert (provide mut disk, tasks.SeededTasks.new(1) { same_contents("a", second: "b") }) == Ok(false)
   assert (provide tasks.SeededTasks.new(7) { produce_and_consume() }) == [1, 2, 3]
 }
@@ -1946,25 +1950,27 @@ conditions, callee `ensures`, type invariants, and loop invariants.
 
 ### Cursors
 
-A *cursor* yields owned values one at a time via `Cursor` (`type Element`,
+A *cursor* yields owned values one at a time via `core.Cursor` (`type Element`,
 associated capability set `capability Uses`, `fn next(mut self) ->
-Option[Self.Element] uses Self.Uses`). Implementing `FiniteCursor` (`remaining()`)
-proves that `for` loops and provided terminal methods terminate without
+Option[Self.Element] uses Self.Uses`). Implementing `core.FiniteCursor`
+(`remaining()`) proves that `for` loops and provided terminal methods terminate without
 `RunForever`.
 
 - Provided methods: `to_list`, `count`, `last`, `fold`, `find` (declare
-  `uses Self.Uses, RunForever unless Self: FiniteCursor`) and chainable
+  `uses Self.Uses, RunForever unless Self: core.FiniteCursor`) and chainable
   adapters `skip`, `take`, `step_by`, `chain`, `zip`, `enumerate`, `peekable`.
-  `take` is always a `FiniteCursor`; `skip`, `step_by`, `enumerate`, and `zip`
+  `take` is always a `core.FiniteCursor`; `skip`, `step_by`, `enumerate`, and `zip`
   preserve finiteness (`zip` from its first cursor); `chain` and `peekable`
-  yield plain `Cursor`.
-- `IntoCursor` (`items.cursor()`) yields an owning finite cursor used by
+  yield plain `core.Cursor`.
+- `core.IntoCursor` (`items.cursor()`) yields an owning finite cursor used by
   `for item in own items`.
 
 ```truss
+use standard.core
+
 type Countdown(left: UInt64)
 
-impl Cursor for Countdown {
+impl core.Cursor for Countdown {
   type Element = UInt64
 
   fn next(mut self) -> Option[UInt64]
@@ -1978,7 +1984,7 @@ impl Cursor for Countdown {
   }
 }
 
-impl FiniteCursor for Countdown {
+impl core.FiniteCursor for Countdown {
   fn remaining(self) -> UInt64
     ensures result == self.left
   {
@@ -1997,20 +2003,22 @@ test "cursors" {
 
 | Syntax | Trait | Key methods |
 |---|---|---|
-| `for x in xs` | `Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) lends Element` |
-| `for x in mut xs` | `IterableMut` | `element_mut(mut self, position: UInt64) lends mut Element` |
-| `for x in own xs` | `IntoCursor` | `cursor(own self)` |
-| `xs[k]` | `Index` / `IndexMut` | `contains_key(self, key)`, `at(self, key) lends Output`, `at_mut(mut self, key) lends mut Output` |
-| `xs[k] = v` | `IndexAssign` | Insert/update entry (as on `Map`) |
+| `for x in xs` | `core.Iterable` | `count(self) -> UInt64`, `element(self, position: UInt64) lends Element` |
+| `for x in mut xs` | `core.IterableMut` | `element_mut(mut self, position: UInt64) lends mut Element` |
+| `for x in own xs` | `core.IntoCursor` | `cursor(own self)` |
+| `xs[k]` | `core.Index` / `core.IndexMut` | `contains_key(self, key)`, `at(self, key) lends Output`, `at_mut(mut self, key) lends mut Output` |
+| `xs[k] = v` | `core.IndexAssign` | Insert/update entry (as on `Map`) |
 
-`Iterable` automatically provides `map`, `filter`, and `fold`. Both
+`core.Iterable` automatically provides `map`, `filter`, and `fold`. Both
 `contains_key` and `count` need `ensures` so `at` and `element` can prove
 bounds.
 
 ```truss
+use standard.core
+
 type Board(cells: List[Bool])
 
-impl Index for Board {
+impl core.Index for Board {
   type Key = UInt64
   type Output = Bool
 
@@ -2028,7 +2036,7 @@ impl Index for Board {
   }
 }
 
-impl Iterable for Board {
+impl core.Iterable for Board {
   type Element = Bool
 
   fn count(self) -> UInt64
@@ -2088,8 +2096,8 @@ compile time and constructs a `Tag` value (and can be used in constants).
 Standard tags: `regex.Regex`, `html.Html` (auto-escapes interpolations),
 `url.Url`, `json.Value`, `files.Glob`, `processes.Command`, `http.Route`,
 `time.Layout`, `Character`, and `UInt8`. Define custom tags by implementing
-`FromTemplate` (`is_valid_template`, `type Interpolation`, `from_template`; see
-`truss show FromTemplate`).
+`text.FromTemplate` (`is_valid_template`, `type Interpolation`,
+`from_template`; see `truss show text.FromTemplate`).
 
 ```truss
 use standard.html
@@ -2204,17 +2212,18 @@ Import with `use standard.name`, then reference `name.Item`.
 | `collections` | `Deque`, `Heap`, `SortedMap`, `SortedSet`, `BitSet`, `LruCache` |
 | `compression` | Data compression/decompression |
 | `console` | `CapturedConsole`, terminal styles, secret input |
+| `core` | `Range`, and the traits that give a type syntax: `Index`, `IndexMut`, `IndexAssign`, `Iterable`, `IterableMut`, `Cursor`, `FiniteCursor`, `IntoCursor`, `Model`, and the arithmetic traits |
 | `cron` | Cron schedule parsing and execution |
 | `cryptography` | Hashing, MACs, ciphers, signatures, key agreement |
 | `csv` | CSV reader/writer |
 | `cursors` | `Skip`, `Take`, `Zip`, `Chain`, `Enumerate`, `Peekable`, `StepBy` |
 | `der`, `x509`, `jwk`, `jwt` | Certificates, keys, tokens |
 | `environment` | `FixedEnvironment`, platform/architecture/standard directories |
-| `files` | `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
+| `files` | `Path`, `MemoryFiles`, `FilesWithin`, file handles, metadata, globs, file helpers |
 | `html` | `Html` template, escaping, sanitizing |
 | `http` | HTTP client/server, routes, cookies, forms, CORS, CSRF |
 | `json` | JSON parse/encode/decode, `json.Value` template |
-| `list`, `map`, `set` | Prelude collections `List`, `Map`, `Set` |
+| `list`, `map`, `set` | Prelude collections `List`, `Map`, `Set`; `list.FromElements` and `map.FromEntries` for literals |
 | `log` | Structured logging, `ConsoleLog`, `DiscardLog` |
 | `mail` | SMTP client |
 | `math` | `BigInteger`, `Decimal`, statistics (`mean`, `median`) |
@@ -2229,7 +2238,7 @@ Import with `use standard.name`, then reference `name.Item`.
 | `specification` | `Sequence`, `FiniteSet`, `FiniteMap` |
 | `streams` | Buffered handle readers/writers |
 | `tasks` | `Channel`, `Cell`, `Counter`, `Limiter`, `Pool`, `SeededTasks`, `with_timeout` |
-| `text` | `String`, `Parse`, `FromTemplate` |
+| `text` | `String`, `Parse`, `FromTemplate`, `Template` |
 | `time` | `Instant`, `Duration`, dates, time zones, layouts, `FixedClock`, `ManualClock` |
 | `tls` | TLS client/server |
 | `toml` | TOML parse/encode/decode |

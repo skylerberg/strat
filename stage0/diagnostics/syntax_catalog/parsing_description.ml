@@ -15,7 +15,7 @@ let show_expected = function
   | Modifies_separator -> "`,` or the end of the `modifies` clause, which takes no condition"
   | Uses_separator ->
       "`,` or the end of the `uses` clause; a capability's condition follows `unless`, as in `uses \
-       RunForever unless Source: FiniteCursor`"
+       RunForever unless Source: core.FiniteCursor`"
   | Self_capability_set ->
       "`.` and an associated capability set, as in `Self.Uses`; `Self` is a type, not a capability"
   | Type_arguments_end -> "`>` after the type arguments"
