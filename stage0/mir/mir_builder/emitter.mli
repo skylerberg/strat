@@ -16,11 +16,13 @@ val note_bound_from_a_local : t -> Mir.local -> unit
 val make_local_place : Mir.local -> Mir.place
 val find_source : t -> Core.local -> Mir.local option
 val add_source : t -> Core.local -> Mir.local -> unit
+val remove_source : t -> Core.local -> unit
 val obtain_free_source : t -> Core.local -> type_:Types.ty -> origin:Core.origin -> Mir.local
 
 val bind_source :
   ?is_var:bool -> t -> Core.local -> Language.Mode.t -> Types.ty -> Core.origin -> Mir.local
 
+val bind_guard_view : t -> Core.local -> Types.ty -> Core.origin -> Mir.local
 val register_binding : t -> Mir.local -> unit
 val note_bound_to_place : t -> Mir.local -> unit
 val allocate_place_temporary : t -> node:Core.id -> Types.ty -> Core.origin -> Mir.local
@@ -55,6 +57,7 @@ val run_in_value_scope : t -> Core.origin -> (unit -> Mir.operand option) -> Mir
 val run_in_condition : t -> scope -> (unit -> 'a) -> 'a
 val run_in_scrutinee_frame : t -> (unit -> 'a) -> 'a * scope
 val make_arm_scope : scrutinee:scope -> scope
+val remove_binding : scope -> Mir.local -> unit
 val run_in_guarded_block : t -> scope -> Core.origin -> (unit -> 'a) -> 'a
 val end_scope : t -> scope -> Core.origin -> unit
 val list_scope_ends : scope -> Core.origin -> Mir.statement list

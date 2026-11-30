@@ -237,3 +237,88 @@ let () =
         \  assert scanner.diagnostics[0] == \"warn\"\n\
          }\n"
         "test 0 passed\ntest 1 passed\n")
+
+let () =
+  Codegen_support.test "match own with a guard keeps the scrutinee intact on guard failure"
+    (fun () ->
+      Codegen_support.expect_output
+        "type Outcome =\n\
+        \  | Known(items: List[Int64])\n\
+        \  | Empty\n\n\
+         type Tagged =\n\
+        \  | First(items: List[Int64])\n\
+        \  | Second(items: List[Int64])\n\
+        \  | Neither\n\n\
+         type Pair(left: Option[List[Int64]], right: Option[List[Int64]])\n\n\
+         fn filter_outcome(outcome: own Outcome) -> Outcome {\n\
+        \  match own outcome {\n\
+        \    Known(items) if items.length() > 3 => Outcome.Empty\n\
+        \    other => other\n\
+        \  }\n\
+         }\n\n\
+         fn take_if_long(outcome: own Outcome) -> List[Int64] {\n\
+        \  match own outcome {\n\
+        \    Known(items) if items.length() > 2 => items\n\
+        \    Known(items) => items\n\
+        \    Empty => []\n\
+        \  }\n\
+         }\n\n\
+         fn filter_tagged(tagged: own Tagged) -> Tagged {\n\
+        \  match own tagged {\n\
+        \    First(items) | Second(items) if items.length() > 2 => Tagged.Neither\n\
+        \    other => other\n\
+        \  }\n\
+         }\n\n\
+         fn extract_tagged(tagged: own Tagged) -> List[Int64] {\n\
+        \  match own tagged {\n\
+        \    First(items) | Second(items) if items.length() > 1 => items\n\
+        \    _ => []\n\
+        \  }\n\
+         }\n\n\
+         fn filter_pair(pair: own Pair) -> Pair {\n\
+        \  match own pair {\n\
+        \    (left: Some(a), right: Some(b)) if a.length() > b.length() =>\n\
+        \      Pair(left: None, right: None)\n\
+        \    other => other\n\
+        \  }\n\
+         }\n\n\
+         test \"failing and passing guards on match own keep heap payloads intact\" {\n\
+        \  let kept = filter_outcome(Outcome.Known([10, 20]))\n\
+        \  match kept {\n\
+        \    Known(items) => {\n\
+        \      assert items.length() == 2\n\
+        \      assert items[0] == 10\n\
+        \      assert items[1] == 20\n\
+        \    }\n\
+        \    Empty => assert false\n\
+        \  }\n\
+        \  let dropped = filter_outcome(Outcome.Known([1, 2, 3, 4]))\n\
+        \  assert dropped is Empty\n\
+        \  let short = take_if_long(Outcome.Known([7, 8]))\n\
+        \  assert short.length() == 2\n\
+        \  assert short[0] == 7\n\
+        \  assert short[1] == 8\n\
+        \  let long = take_if_long(Outcome.Known([1, 2, 3]))\n\
+        \  assert long.length() == 3\n\
+        \  assert long[2] == 3\n\
+         }\n\n\
+         test \"or-pattern and nested pattern guards on match own\" {\n\
+        \  let kept_first = filter_tagged(Tagged.First([4, 5]))\n\
+        \  assert kept_first is First(items) && items.length() == 2 && items[1] == 5\n\
+        \  let kept_second = filter_tagged(Tagged.Second([6]))\n\
+        \  assert kept_second is Second(items) && items.length() == 1 && items[0] == 6\n\
+        \  let dropped_first = filter_tagged(Tagged.First([1, 2, 3]))\n\
+        \  assert dropped_first is Neither\n\
+        \  let dropped_second = filter_tagged(Tagged.Second([1, 2, 3]))\n\
+        \  assert dropped_second is Neither\n\
+        \  let extracted_first = extract_tagged(Tagged.First([9, 10]))\n\
+        \  assert extracted_first.length() == 2 && extracted_first[0] == 9\n\
+        \  let extracted_second = extract_tagged(Tagged.Second([11, 12]))\n\
+        \  assert extracted_second.length() == 2 && extracted_second[1] == 12\n\
+        \  let kept_pair = filter_pair(Pair(left: Some([1]), right: Some([2, 3])))\n\
+        \  assert kept_pair.left is Some(a) && a.length() == 1 && a[0] == 1\n\
+        \  assert kept_pair.right is Some(b) && b.length() == 2 && b[1] == 3\n\
+        \  let cleared_pair = filter_pair(Pair(left: Some([1, 2, 3]), right: Some([4])))\n\
+        \  assert cleared_pair.left is None && cleared_pair.right is None\n\
+         }\n"
+        "test 0 passed\ntest 1 passed\n")
