@@ -228,15 +228,19 @@ let load_standard_probe ?(roots = []) (file : Path.file) text =
   (database, create_backend ~packages:[ Path.standard_package ] database)
 
 let check_files ~list_diagnostics database files =
-  List.iter
-    (fun ((file : Path.file), text) ->
-      let source = Source.create ~path:(Path.show_file file) text in
-      match list_diagnostics database file with
-      | [] -> ignore (Core_lint.check_file database file)
-      | diagnostics ->
-          fail "the source has diagnostics:\n%s"
-            (String.concat "" (List.map (Diagnostic.render ~is_colored:false source) diagnostics)))
-    files
+  let rendered =
+    List.concat_map
+      (fun ((file : Path.file), text) ->
+        match list_diagnostics database file with
+        | [] ->
+            ignore (Core_lint.check_file database file);
+            []
+        | diagnostics ->
+            let source = Source.create ~path:(Path.show_file file) text in
+            List.map (Diagnostic.render ~is_colored:false source) diagnostics)
+      files
+  in
+  if rendered <> [] then fail "the source has diagnostics:\n%s" (String.concat "" rendered)
 
 let load_files ~standard files =
   let database =
@@ -244,7 +248,14 @@ let load_files ~standard files =
       ~loaded:(Lazy.force standard_package_database)
       (make_standard_package standard :: make_example_package files)
   in
-  check_files ~list_diagnostics:Database.list_file_diagnostics database (standard @ files);
+  let extended_modules = List.map (fun ((file : Path.file), _) -> file.module_) standard in
+  let extended_sources =
+    List.filter
+      (fun ((file : Path.file), _) -> List.mem file.module_ extended_modules)
+      Standard_library.files
+  in
+  check_files ~list_diagnostics:Database.list_file_diagnostics database
+    (extended_sources @ standard @ files);
   (database, create_backend ~packages:[ Path.standard_package; example.package ] database)
 
 let load ?(roots = []) ?profile text =
