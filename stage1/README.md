@@ -45,7 +45,7 @@ them to pass to both executables.
 
 ## Benchmark
 
-`python3 -I experimental/tools/benchmark.py remote liquid` copies this
+`python3 -I stage1/tools/benchmark.py remote liquid` copies this
 checkout to a directory on `liquid` that it deletes afterwards, builds and
 measures there under `flock ~/benchmark/truss.lock`, and reports here. The
 measuring takes about a minute:

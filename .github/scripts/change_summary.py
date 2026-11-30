@@ -15,7 +15,7 @@ PARTS = [
     "Tests",
     "Fixtures",
     "Standard library",
-    "Experimental",
+    "Stage 1",
     "Documents",
     "Other",
 ]
@@ -53,8 +53,8 @@ def run(command: list[str], stdin: bytes | None = None) -> str:
 
 
 def find_part(path: str) -> str:
-    if path.startswith("experimental/"):
-        return "Experimental"
+    if path.startswith("stage1/"):
+        return "Stage 1"
     if path.endswith(".md"):
         return "Documents"
     if path.startswith("stage0/test/"):

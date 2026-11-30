@@ -58,7 +58,7 @@ def run_command(command, directory, environment=None, check=True, timeout=None):
 
 def list_corpus(root):
     paths = run_command(["git", "ls-files", "*.truss"], root).stdout.split()
-    return [path for path in paths if not path.startswith("experimental/")]
+    return [path for path in paths if not path.startswith("stage1/")]
 
 
 def read_timings(text):
@@ -73,8 +73,8 @@ def read_timings(text):
 class Executables:
     def __init__(self, root):
         self.truss = os.path.join(root, "_build/default/stage0/driver/truss/truss.exe")
-        self.ocaml = os.path.join(root, "_build/default/experimental/compare/compare.exe")
-        self.port = os.path.join(root, "experimental/toolchain/port/port")
+        self.ocaml = os.path.join(root, "_build/default/stage1/compare/compare.exe")
+        self.port = os.path.join(root, "stage1/toolchain/port/port")
 
     def program(self, language):
         return self.ocaml if language == "ocaml" else self.port
@@ -82,11 +82,11 @@ class Executables:
 
 def build(root, executables):
     started = time.monotonic()
-    run_command(["dune", "build", "stage0/driver/truss/truss.exe", "experimental/compare/compare.exe"], root)
+    run_command(["dune", "build", "stage0/driver/truss/truss.exe", "stage1/compare/compare.exe"], root)
     dune_seconds = time.monotonic() - started
     started = time.monotonic()
     environment = dict(os.environ, TRUSS_NO_SERVER="1")
-    built = run_command([executables.truss, "build"], os.path.join(root, "experimental/toolchain/port"), environment, check=False)
+    built = run_command([executables.truss, "build"], os.path.join(root, "stage1/toolchain/port"), environment, check=False)
     if built.returncode != 0:
         sys.exit("truss build failed:\n" + built.stdout + built.stderr)
     return {"dune_seconds": dune_seconds, "port_seconds": time.monotonic() - started}
@@ -371,13 +371,13 @@ def run_remotely(arguments):
         try:
             run_command(
                 ["rsync", "-a", "--exclude", "_build", "--exclude", ".git", "--exclude", ".truss",
-                 "--exclude", "/experimental/toolchain/port/port", "--exclude", "*.dSYM", root + "/", "%s:%s/" % (arguments.host, remote_directory)],
+                 "--exclude", "/stage1/toolchain/port/port", "--exclude", "*.dSYM", root + "/", "%s:%s/" % (arguments.host, remote_directory)],
                 root,
             )
             run_command(["scp", "-q", corpus_path, "%s:%s/corpus.txt" % (arguments.host, remote_directory)], root)
             measure_command = " ".join(
                 shlex.quote(part)
-                for part in ["python3", "-I", "experimental/tools/benchmark.py", "measure", "--corpus", "corpus.txt", "--output", "result.json",
+                for part in ["python3", "-I", "stage1/tools/benchmark.py", "measure", "--corpus", "corpus.txt", "--output", "result.json",
                              "--label", label, "--commit", commit] + (["--has-uncommitted-changes"] if has_changes else [])
             )
             remote_command = "eval $(opam env --switch=default) && cd ~/%s && flock -w 900 ~/benchmark/truss.lock timeout 1500 %s" % (
