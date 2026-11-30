@@ -731,6 +731,16 @@ develop as well as make it easier to bootstrap the compiler in parts.
   `Query.mark` and reads the facts added since, and a module that
   reads code under a binder takes the facts of that scope from
   `Query.run_in_scope`.
+- **`Logic.prune` drops a fact that is vacuous under the goal.** A
+  definition is read into one `Query.t`, and `Query.make_obligation` passes
+  every fact read so far to `Logic.prune`. A fact whose premises, together
+  with the premises of the goal, include a conjunct and its negation holds
+  in every model of the negated goal, so `Logic.prune` drops it, then keeps
+  each remaining fact that names a symbol the goal reaches. A `match`
+  enters each arm under the negation of every earlier arm's test, so the
+  query of one arm holds no fact of another. Without this, the query of
+  the last of n arms holds the facts of all n, and the queries of a
+  `match` grow with the square of its arms.
 - **A term is built without the query.** The sort of a type is
   `Encoding.sort_of`, a function of the type. A symbol whose structure
   fixes its signature, such as `Capacity` of a type or `Apply` of a list of
