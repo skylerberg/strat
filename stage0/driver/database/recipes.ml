@@ -104,11 +104,27 @@ let is_synthetic_definition (database : Tracker.t) (row : Store.definition) =
         (Marshal.from_string encoded 0 : Source.Definition_span.t array)
   | None -> false
 
+let show_synthesized_error (description : Catalog.description) =
+  Diagnostic.Code.name description.code
+  ^ ": "
+  ^ String.concat ""
+      (List.map
+         (function Catalog.Text text -> text | Quote _ | Quote_over _ -> "_")
+         description.message)
+
 let report_on_definition database (recorder : Tracker.recorder) (row : Store.definition) diagnostics
     =
-  if diagnostics <> [] && not (is_synthetic_definition database row) then
+  if diagnostics <> [] then
     let key = Declarations.decode_key row.key in
-    List.iter (fun diagnostic -> recorder.report (On_definition (key, diagnostic))) diagnostics
+    if not (is_synthetic_definition database row) then
+      List.iter (fun diagnostic -> recorder.report (On_definition (key, diagnostic))) diagnostics
+    else
+      Option.iter
+        (fun error ->
+          Compiler_bug.raise_bug ~stage:"Database" "the synthesized %s has the error %s"
+            (Path.show_key key)
+            (show_synthesized_error (Catalog.describe error)))
+        (List.find_opt Catalog.is_error diagnostics)
 
 let run_resolve (database : Tracker.t) (row : Store.definition) =
   let key = Declarations.decode_key row.key in

@@ -59,4 +59,11 @@ let () =
       expect_parent "/project/main" (Some "/project"));
   Harness.test "the empty directory and the file-system root have no parent" (fun () ->
       expect_parent "" None;
-      expect_parent "/" None)
+      expect_parent "/" None);
+  Harness.test
+    "normalizing removes . and a name followed by .., and keeps the .. that leave a relative path"
+    (fun () ->
+      Harness.expect_strings
+        ~expected:[ "../toolchain/lexer"; "lexer"; ""; "../.."; "/b"; "/"; "a/b" ]
+        (List.map File_system.normalize
+           [ "./../toolchain/lexer/"; "a/../lexer"; "."; "../a/../.."; "/../a/../b"; "/.."; "a//b" ]))

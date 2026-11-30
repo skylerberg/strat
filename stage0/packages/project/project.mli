@@ -1,4 +1,4 @@
-type root = Project | Registry of string
+type root = Project | Registry of string | Directory of string
 
 type files = {
   find_tree : root -> string list option;
@@ -18,6 +18,7 @@ val show_problem : problem -> string
 
 type layout = {
   packages : (string * Manifest.package) list;
+  paths : Manifest.path_package list;
   files : source_file list;
   problems : problem list;
   time_limit_ms : int;
@@ -41,6 +42,7 @@ type package = {
 
 type t = {
   project_layout : layout;
+  path_packages : (string * Manifest.package) list;
   selection : selection;
   places : (Path.package * place) list;
   packages : package list;
