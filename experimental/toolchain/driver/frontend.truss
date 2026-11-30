@@ -1,0 +1,654 @@
+use lexer
+use mir.call_edges
+use mir.mir_builder
+use packages.project
+use parser
+use source
+use standard_library.well_known
+use support.diagnostic
+use support.language
+use support.path
+use syntax
+use type_checker.catalog_front
+use type_checker.catalog_inference
+use type_checker.catalog_interface
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.package_checks
+use type_checker.resolve
+use type_checker.usage
+
+type ParsedPackageFile(
+  file: path.FilePath,
+  text: String,
+  syntax_file: syntax.File,
+)
+
+type FrontendOutput(
+  names_table: names.NamesTable,
+  source_table: names.SourceTable,
+  sources_by_file: Map[path.FilePath, source.Source],
+  interface_table: interface.InterfaceTable,
+  inferences: infer.InferenceTable,
+  mir_table: call_edges.MirTable,
+  all_keys: List[path.Key],
+  checked_keys: List[path.Key],
+)
+
+fn is_in_package_set(packages: Set[path.Package], package: path.Package) -> Bool {
+  packages.contains(package)
+}
+
+fn collect_checked_packages(
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+) -> Set[path.Package]
+  uses RunForever
+{
+  var dependencies_by_package: Map[path.Package, List[path.Package]] = Map.with_capacity(
+    all_packages.length(),
+  )
+  for pkg in all_packages {
+    var deps: List[path.Package] = []
+    for dep in pkg.dependencies {
+      mut deps.push(dep.package.copy())
+    }
+    mut dependencies_by_package.insert(pkg.name.copy(), value: own deps)
+  }
+  var checked: Set[path.Package] = Set.with_capacity(target_packages.length())
+  var queue: List[path.Package] = []
+  for target in target_packages {
+    mut queue.push(target.copy())
+  }
+  let standard_pkg = path.standard_package()
+  while mut queue.pop() is Some(current) {
+    if current != standard_pkg && mut checked.insert_new(current.copy()) {
+      if dependencies_by_package.get(current) is Some(deps) {
+        for dep in deps {
+          mut queue.push(dep.copy())
+        }
+      }
+    }
+  }
+  checked
+}
+
+fn contains_string(items: List[String], target: String) -> Bool {
+  for item in items {
+    if item == target {
+      return true
+    }
+  }
+  false
+}
+
+fn append_unique_path(items: mut List[path.ItemPath], item_path: path.ItemPath) {
+  for existing in items {
+    if existing == item_path {
+      return
+    }
+  }
+  mut items.push(item_path.copy())
+}
+
+fn append_unique_key(items: mut List[path.Key], key: path.Key) {
+  for existing in items {
+    if existing == key {
+      return
+    }
+  }
+  mut items.push(key.copy())
+}
+
+fn append_unique_impl_of_type(items: mut List[names.ImplOfType], entry: names.ImplOfType) {
+  for existing in items {
+    if existing == entry {
+      return
+    }
+  }
+  mut items.push(entry.copy())
+}
+
+fn run_frontend(
+  all_packages: List[project.Package],
+  target_packages: List[path.Package],
+  collector: mut DiagnosticCollector,
+) -> FrontendOutput
+  uses Panic, RunForever
+{
+  let checked_packages = collect_checked_packages(all_packages, target_packages)
+  var names_table = names.NamesTable.empty()
+  var source_table = names.SourceTable.empty()
+  var resolved_nodes_table = resolve.ResolvedNodesTable.empty()
+  var sources_by_file: Map[path.FilePath, source.Source] = Map.with_capacity(64)
+  var parsed_by_file: Map[path.FilePath, ParsedPackageFile] = Map.with_capacity(64)
+
+  let intrinsic_module = well_known.intrinsic_module()
+  mut names_table.symbols.add_module(intrinsic_module.copy())
+  for entry in resolve.builtin_entries() {
+    mut names_table.symbols.insert_entry(intrinsic_module, name: entry.name, entry: entry.copy())
+  }
+
+  var package_grants: List[interface.PackageGrantEntry] = []
+  for pkg in all_packages {
+    mut names_table.add_known_package(pkg.name.copy())
+    var dependency_names: List[path.Package] = []
+    for dependency in pkg.dependencies {
+      mut dependency_names.push(dependency.package.copy())
+      mut package_grants.push(
+        interface.PackageGrantEntry(
+          package: pkg.name.copy(),
+          dependency: dependency.package.copy(),
+          capabilities: dependency.capabilities.copy(),
+        ),
+      )
+    }
+    mut names_table.insert_dependencies(pkg.name.copy(), dependencies: own dependency_names)
+
+    let report_package = is_in_package_set(checked_packages, package: pkg.name)
+    for pkg_file in pkg.files {
+      mut names_table.symbols.add_module(pkg_file.file.module_path.copy())
+      let display_source = source.Source.create(path: pkg_file.path, text: pkg_file.text.copy())
+      let lex_input = source.Source.create(path: pkg_file.path, text: pkg_file.text.copy())
+      let lexed = lexer.lex(own lex_input)
+      if report_package {
+        for item in lexed.diagnostics {
+          mut collector.push_source(file: pkg_file.file, file_source: display_source, item: item)
+        }
+      }
+      let parsed = parser.parse(
+        own lexed.lexed,
+        file_source: own lexed.source,
+        lexer_diagnostics: lexed.diagnostics,
+      )
+      if report_package {
+        for item in parsed.diagnostics {
+          mut collector.push_source(file: pkg_file.file, file_source: display_source, item: item)
+        }
+      }
+      for entry in resolve.list_entries(parsed.file) {
+        if names_table.symbols.find_entry(pkg_file.file.module_path, name: entry.name) is None {
+          mut names_table.symbols.insert_entry(
+            pkg_file.file.module_path,
+            name: entry.name,
+            entry: entry.copy(),
+          )
+        }
+      }
+      mut sources_by_file.insert(pkg_file.file.copy(), value: own display_source)
+      mut parsed_by_file.insert(
+        pkg_file.file.copy(),
+        value: ParsedPackageFile(
+          file: pkg_file.file.copy(),
+          text: pkg_file.text.copy(),
+          syntax_file: own parsed.file,
+        ),
+      )
+    }
+  }
+
+  var all_keys: List[path.Key] = []
+  var checked_keys: List[path.Key] = []
+  var file_imports_list: List[resolve.FileImports] = []
+  var derive_diagnostics: List[resolve.DeriveDiagnosticEntry] = []
+
+  for pkg in all_packages {
+    let report_package = is_in_package_set(checked_packages, package: pkg.name)
+    let visible_packages = names.list_visible_packages(names_table, package: pkg.name)
+    var package_declarations: List[names.Declaration] = []
+    var traits_declaring_by_name: Map[String, List[path.ItemPath]] = Map.with_capacity(16)
+    var traits_declaring_names: List[String] = []
+    var impls_by_type_key: Map[String, List[names.ImplOfType]] = Map.with_capacity(16)
+    var impl_type_paths: Map[String, path.ItemPath] = Map.with_capacity(16)
+    var impl_type_keys: List[String] = []
+    var impls_by_trait_key: Map[String, List[path.ItemPath]] = Map.with_capacity(16)
+    var impl_trait_paths: Map[String, path.ItemPath] = Map.with_capacity(16)
+    var impl_trait_keys: List[String] = []
+    var law_proofs_by_key: Map[String, List[path.Key]] = Map.with_capacity(8)
+    var law_proof_names: Map[String, names.LawProofName] = Map.with_capacity(8)
+    var law_proof_keys: List[String] = []
+
+    for module_sources in project.list_module_files(pkg) {
+      var parsed_files: List[resolve.ParsedFile] = []
+      for pkg_file in module_sources.files {
+        if parsed_by_file.get(pkg_file.file) is Some(parsed_entry) {
+          mut parsed_files.push(
+            resolve.ParsedFile(
+              file: parsed_entry.file.copy(),
+              text: parsed_entry.text.copy(),
+              syntax_file: parsed_entry.syntax_file.copy(),
+            ),
+          )
+        }
+      }
+      let declared_module = resolve.declare_module(
+        symbols: names_table.symbols,
+        visible_packages: visible_packages,
+        files: parsed_files,
+      )
+      var imports_by_file: Map[path.FilePath, List[names.ImportEntry]] = Map.with_capacity(
+        declared_module.imports.length(),
+      )
+      for file_imports in declared_module.imports {
+        var entries: List[names.ImportEntry] = []
+        for imp in file_imports.imports {
+          mut entries.push(
+            names.ImportEntry(alias: imp.name.copy(), module_path: imp.module_path.copy()),
+          )
+        }
+        mut imports_by_file.insert(file_imports.file.copy(), value: own entries)
+        if report_package {
+          mut file_imports_list.push(file_imports.copy())
+        }
+      }
+      if report_package {
+        for item in declared_module.diagnostics {
+          mut derive_diagnostics.push(item.copy())
+        }
+      }
+      var module_declarations: List[names.Declaration] = []
+      var declarations_by_file: Map[path.FilePath, List[names.Declaration]] = Map.with_capacity(
+        module_sources.files.length(),
+      )
+      var contained_by_container_id: Map[String, List[path.Key]] = Map.with_capacity(16)
+      var container_keys_by_id: Map[String, path.Key] = Map.with_capacity(16)
+      var container_ids: List[String] = []
+
+      for declared in declared_module.definitions {
+        let key = declared.declaration.key
+        mut all_keys.push(key.copy())
+        if report_package {
+          mut checked_keys.push(key.copy())
+        }
+        if key.ordinal == 0 {
+          mut names_table.insert_key(key.path, key: key.copy())
+        }
+        mut names_table.insert_declaration(key, declaration: declared.declaration.copy())
+        mut names_table.insert_definition(key, definition: declared.item.value.copy())
+        mut names_table.insert_order(
+          key,
+          order: names.compute_node_order(declared.item.positions.spans),
+        )
+        mut names_table.insert_broken_parts(
+          key,
+          parts: names.list_broken_parts(
+            declared.item.positions.spans,
+            syntax_errors: declared.item.positions.syntax_errors,
+            definition: declared.item.value,
+          ),
+        )
+        mut names_table.insert_file_order(
+          key,
+          order: names.FileOrder(file: declared.file.copy(), index: declared.position),
+        )
+        let file_imports = match imports_by_file.get(declared.file) {
+          Some(entries) => entries.copy()
+          None => []
+        }
+        mut names_table.insert_imports(key, imports: own file_imports)
+        match declared.container {
+          Some(container_key) => {
+            mut names_table.insert_container(key, container: container_key.copy())
+            let container_id = path.show_key(container_key)
+            if !contained_by_container_id.contains(container_id) {
+              mut container_ids.push(container_id.copy())
+              mut container_keys_by_id.insert(container_id.copy(), value: container_key.copy())
+            }
+            var children = match contained_by_container_id.get(container_id) {
+              Some(existing) => existing.copy()
+              None => []
+            }
+            mut children.push(key.copy())
+            mut contained_by_container_id.insert(own container_id, value: own children)
+            if
+              declared.declaration.kind == language.DefinitionKind.Method
+                && names_table.read_declaration(container_key).kind == language.DefinitionKind.Trait
+            {
+              if key.path is Method(owner, name) {
+                if !traits_declaring_by_name.contains(name) {
+                  mut traits_declaring_names.push(name.copy())
+                }
+                var declaring = match traits_declaring_by_name.get(name) {
+                  Some(existing) => existing.copy()
+                  None => []
+                }
+                append_unique_path(mut declaring, item_path: owner)
+                mut traits_declaring_by_name.insert(name.copy(), value: own declaring)
+              }
+            }
+          }
+          None => {}
+        }
+        let file_text = match parsed_by_file.get(declared.file) {
+          Some(parsed_entry) => parsed_entry.text.copy()
+          None => ""
+        }
+        mut source_table.insert(
+          key,
+          definition_source: names.DefinitionSource(
+            text: own file_text,
+            spans: declared.item.positions.spans.copy(),
+            place: names.Place(file: declared.file.copy(), base: declared.item.base),
+          ),
+        )
+        mut resolved_nodes_table.insert(key, resolved_nodes: declared.resolved_nodes.copy())
+        mut module_declarations.push(declared.declaration.copy())
+        mut package_declarations.push(declared.declaration.copy())
+        var file_decls = match declarations_by_file.get(declared.file) {
+          Some(existing) => existing.copy()
+          None => []
+        }
+        mut file_decls.push(declared.declaration.copy())
+        mut declarations_by_file.insert(declared.file.copy(), value: own file_decls)
+      }
+
+      mut names_table.insert_module_declarations(
+        module_sources.module_path.copy(),
+        declarations: own module_declarations,
+      )
+      for pkg_file in module_sources.files {
+        let file_decls = match declarations_by_file.get(pkg_file.file) {
+          Some(existing) => existing.copy()
+          None => []
+        }
+        mut names_table.insert_file_declarations(pkg_file.file.copy(), declarations: own file_decls)
+      }
+      for container_id in container_ids {
+        if container_keys_by_id.get(container_id) is Some(container_key) {
+          let children = match contained_by_container_id.get(container_id) {
+            Some(existing) => existing.copy()
+            None => []
+          }
+          mut names_table.insert_contained(container_key, contained: own children)
+        }
+      }
+      for impl_entry in declared_module.impls {
+        let type_id = path.show(impl_entry.for_type)
+        if !impls_by_type_key.contains(type_id) {
+          mut impl_type_keys.push(type_id.copy())
+          mut impl_type_paths.insert(type_id.copy(), value: impl_entry.for_type.copy())
+        }
+        var of_type = match impls_by_type_key.get(type_id) {
+          Some(existing) => existing.copy()
+          None => []
+        }
+        append_unique_impl_of_type(
+          mut of_type,
+          entry: names.ImplOfType(
+            trait_path: impl_entry.trait_path.copy(),
+            impl_path: impl_entry.impl_path.copy(),
+          ),
+        )
+        mut impls_by_type_key.insert(own type_id, value: own of_type)
+
+        let trait_id = path.show(impl_entry.trait_path)
+        if !impls_by_trait_key.contains(trait_id) {
+          mut impl_trait_keys.push(trait_id.copy())
+          mut impl_trait_paths.insert(trait_id.copy(), value: impl_entry.trait_path.copy())
+        }
+        var of_trait = match impls_by_trait_key.get(trait_id) {
+          Some(existing) => existing.copy()
+          None => []
+        }
+        append_unique_path(mut of_trait, item_path: impl_entry.impl_path)
+        mut impls_by_trait_key.insert(own trait_id, value: own of_trait)
+      }
+      for proof_entry in declared_module.law_proofs {
+        let proof_id = "${path.show(proof_entry.name.trait_path)}:${proof_entry.name.law_name}:${path.show(proof_entry.name.type_head)}"
+        if !law_proofs_by_key.contains(proof_id) {
+          mut law_proof_keys.push(proof_id.copy())
+          mut law_proof_names.insert(proof_id.copy(), value: proof_entry.name.copy())
+        }
+        var proofs = match law_proofs_by_key.get(proof_id) {
+          Some(existing) => existing.copy()
+          None => []
+        }
+        append_unique_key(mut proofs, key: proof_entry.key)
+        mut law_proofs_by_key.insert(own proof_id, value: own proofs)
+      }
+    }
+
+    mut names_table.insert_package_declarations(
+      pkg.name.copy(),
+      declarations: own package_declarations,
+    )
+    for method_name in traits_declaring_names {
+      if traits_declaring_by_name.get(method_name) is Some(traits) {
+        mut names_table.insert_traits_declaring(
+          pkg.name,
+          name: method_name,
+          traits: traits.copy(),
+        )
+      }
+    }
+    for type_id in impl_type_keys {
+      if impl_type_paths.get(type_id) is Some(type_path) {
+        if impls_by_type_key.get(type_id) is Some(entries) {
+          mut names_table.insert_impls_of_type(
+            pkg.name,
+            type_path: type_path,
+            impls: entries.copy(),
+          )
+        }
+      }
+    }
+    for trait_id in impl_trait_keys {
+      if impl_trait_paths.get(trait_id) is Some(trait_path) {
+        if impls_by_trait_key.get(trait_id) is Some(entries) {
+          mut names_table.insert_impls_of_trait(
+            pkg.name,
+            trait_path: trait_path,
+            impls: entries.copy(),
+          )
+        }
+      }
+    }
+    for proof_id in law_proof_keys {
+      if law_proof_names.get(proof_id) is Some(law_name) {
+        if law_proofs_by_key.get(proof_id) is Some(entries) {
+          mut names_table.insert_law_proofs(
+            pkg.name,
+            law_proof: law_name,
+            proofs: entries.copy(),
+          )
+        }
+      }
+    }
+  }
+
+  for entry in derive_diagnostics {
+    mut collector.push_description(
+      source_table,
+      sources_by_file,
+      key: entry.key,
+      description: catalog_front.describe_derive(entry.diagnostic),
+    )
+  }
+
+  let resolutions = resolve.resolve_all(
+    names_table,
+    keys: all_keys,
+    resolved_nodes: resolved_nodes_table,
+  )
+
+  for key in checked_keys {
+    if resolutions.find(key) is Some(resolved_def) {
+      for section_result in resolved_def.sections {
+        if section_result.outcome is Some(FailedSection(diagnostics)) {
+          for item in diagnostics {
+            mut collector.push_description(
+              source_table,
+              sources_by_file,
+              key: key,
+              description: catalog_front.describe_resolve(item),
+            )
+          }
+        }
+      }
+    }
+  }
+
+  for file_imports in file_imports_list {
+    let file = file_imports.file
+    let declarations = names_table.list_declarations_in(file)
+    var all_clean = true
+    var used_names: List[String] = []
+    for declaration in declarations {
+      match resolutions.find(declaration.key) {
+        Some(resolved_def) => {
+          for section_result in resolved_def.sections {
+            match section_result.outcome {
+              Some(ResolvedSection(resolution)) => {
+                for used_name in resolution.used_imports {
+                  if !contains_string(used_names, target: used_name) {
+                    mut used_names.push(used_name.copy())
+                  }
+                }
+              }
+              Some(FailedSection(_)) => all_clean = false
+              None => {}
+            }
+          }
+        }
+        None => all_clean = false
+      }
+    }
+    var checked_imports: List[resolve.CheckedImport] = []
+    for imp in file_imports.imports {
+      let local_entry = match names_table.symbols.find_entry(file.module_path, name: imp.name) {
+        Some(entry) => Some(entry.copy())
+        None => None
+      }
+      mut checked_imports.push(
+        resolve.CheckedImport(
+          import_entry: imp.copy(),
+          module_exists: names_table.symbols.module_exists(imp.module_path),
+          local_entry: own local_entry,
+        ),
+      )
+    }
+    let used_option = if all_clean {
+      Some(own used_names)
+    } else {
+      None
+    }
+    let import_diagnostics = resolve.list_file_diagnostics(
+      module_path: file.module_path,
+      dependencies: names_table.list_dependency_names(file.module_path.package),
+      used: used_option,
+      imports: checked_imports,
+    )
+    if sources_by_file.get(file) is Some(file_source) {
+      for item in import_diagnostics {
+        let description = catalog_front.describe_import(item)
+        let rendered = diagnostic.render_file(text: file_source.text, description: description)
+        mut collector.push_diagnostic(file: file, file_source: file_source, item: rendered)
+      }
+    }
+  }
+
+  let interface_table = interface.build_interfaces(
+    names_table,
+    resolutions,
+    keys: all_keys,
+    package_grants: package_grants,
+  )
+  for key in checked_keys {
+    for item in interface_table.list_diagnostics(key) {
+      mut collector.push_description(
+        source_table,
+        sources_by_file,
+        key: key,
+        description: catalog_interface.describe_interface(item),
+      )
+    }
+  }
+
+  let inferences = infer.infer_all(
+    names_table,
+    resolutions,
+    interface_table,
+    keys: all_keys,
+  )
+  for key in checked_keys {
+    for item in inferences.list_diagnostics(key) {
+      mut collector.push_description(
+        source_table,
+        sources_by_file,
+        key: key,
+        description: catalog_inference.describe(item),
+      )
+    }
+  }
+
+  var core_table = package_checks.CoreTable.empty()
+  var mir_table = call_edges.MirTable.empty()
+  for key in all_keys {
+    if inferences.find_checked(key) is Some(checked) {
+      mut core_table.insert(key, definition: checked.form.copy())
+      let body_part = mir_builder.build_body_part(
+        interfaces: interface_table,
+        item_path: key.path,
+        definition: checked.form,
+      )
+      let contract_part = mir_builder.build_contract_part(
+        interfaces: interface_table,
+        item_path: key.path,
+        definition: checked.form,
+      )
+      mut mir_table.insert_body_part(key, part: own body_part)
+      mut mir_table.insert_contract_part(key, part: own contract_part)
+    }
+  }
+
+  for pkg in all_packages {
+    if is_in_package_set(checked_packages, package: pkg.name) {
+      let pkg_diagnostics = package_checks.check_package(
+        interface_table,
+        names_table,
+        core_table,
+        package: pkg.name,
+      )
+      for placed in pkg_diagnostics {
+        let description = match placed.diagnostic {
+          Package(item) => catalog_interface.describe_package(item)
+          Unexported(item) => catalog_front.describe_unexported(item)
+        }
+        mut collector.push_description(
+          source_table,
+          sources_by_file,
+          key: placed.key,
+          description: description,
+        )
+      }
+    }
+  }
+
+  let usage_diagnostics = usage.check_all(
+    names_table,
+    resolutions,
+    interface_table,
+    inferences,
+    keys: checked_keys,
+  )
+  for placed in usage_diagnostics {
+    mut collector.push_description(
+      source_table,
+      sources_by_file,
+      key: placed.key,
+      description: catalog_front.describe_usage(placed.diagnostic),
+    )
+  }
+
+  FrontendOutput(
+    names_table: own names_table,
+    source_table: own source_table,
+    sources_by_file: own sources_by_file,
+    interface_table: own interface_table,
+    inferences: own inferences,
+    mir_table: own mir_table,
+    all_keys: own all_keys,
+    checked_keys: own checked_keys,
+  )
+}

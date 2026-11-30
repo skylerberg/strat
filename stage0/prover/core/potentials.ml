@@ -8,14 +8,23 @@ type buffer = {
   model_of : Logic.term -> Logic.term;
 }
 
+type stated_potential = Quantified | Needs_ground
+
 type state = {
   holds_potential : bool Tables.Type_table.t;
+  holds_elements_potential : bool Tables.Type_table.t;
   buffers : buffer option Tables.Type_table.t;
+  stated : stated_potential Tables.Type_table.t;
 }
 
 let state =
   Private_state.make_key (fun () ->
-      { holds_potential = Tables.Type_table.create 16; buffers = Tables.Type_table.create 16 })
+      {
+        holds_potential = Tables.Type_table.create 16;
+        holds_elements_potential = Tables.Type_table.create 16;
+        buffers = Tables.Type_table.create 16;
+        stated = Tables.Type_table.create 16;
+      })
 
 let compute_buffer (environment : State.environment) (query : Query.t) (ty : Types.ty) =
   match Encoding.find_storage_element ty with
@@ -101,17 +110,15 @@ let compute_declared_potential (frame : State.frame) (ty : Types.ty) term =
       snd (Validity.read_specification (Validity.make_type_frame frame source ty term) written)
   | None -> Costs.zero
 
-let rec has_potential (environment : State.environment) (query : Query.t) ?(seen = [])
+let rec has_potential_with_seen (environment : State.environment) (query : Query.t) ~seen
     (declared : Types.ty) =
-  if seen <> [] then holds_potential_type environment query ~seen declared
-  else
-    let holds_potential = (Query.read_state query state).holds_potential in
-    match Tables.Type_table.find_opt holds_potential declared with
-    | Some holds -> holds
-    | None ->
-        let holds = holds_potential_type environment query ~seen declared in
-        Tables.Type_table.replace holds_potential declared holds;
-        holds
+  let holds_potential = (Query.read_state query state).holds_potential in
+  match Tables.Type_table.find_opt holds_potential declared with
+  | Some holds -> holds
+  | None ->
+      let holds = holds_potential_type environment query ~seen declared in
+      if holds || seen = [] then Tables.Type_table.replace holds_potential declared holds;
+      holds
 
 and holds_potential_type (environment : State.environment) (query : Query.t) ~seen
     (declared : Types.ty) =
@@ -127,7 +134,7 @@ and holds_potential_type (environment : State.environment) (query : Query.t) ~se
         match find_buffer environment query ty with
         | Some { kind = Storage; _ } -> true
         | Some { element; _ } ->
-            has_potential environment query ~seen:(declared :: seen)
+            has_potential_with_seen environment query ~seen:(declared :: seen)
               (find_declared_element declared ~erased:element)
         | None -> false)
     | Types.Named _ when Types.find_builtin ty = None -> (
@@ -135,138 +142,372 @@ and holds_potential_type (environment : State.environment) (query : Query.t) ~se
         | Some fields ->
             List.exists
               (fun (_, field_type) ->
-                has_potential environment query ~seen:(declared :: seen) field_type)
+                has_potential_with_seen environment query ~seen:(declared :: seen) field_type)
               fields
         | None -> false)
     | Types.Named { arguments; _ } ->
         if
           List.exists
             (function
-              | Types.Type element -> has_potential environment query ~seen:(ty :: seen) element
+              | Types.Type element ->
+                  has_potential_with_seen environment query ~seen:(ty :: seen) element
               | _ -> false)
             arguments
         then Facts.raise_unsupported Whole_definition Potential_of_elements
         else false
     | _ -> false
 
-and compute_potential (frame : State.frame) ?(seen = []) (declared : Types.ty) term =
-  if not (has_potential frame.environment frame.query declared) then Costs.zero
-  else begin
-    let ty = Types.erase_views declared in
-    let held = make_held_potential declared term in
-    if not (Logic.mentions frame.bound term) then
-      Facts.run_once_at_top_level frame (Potential_of held) begin fun top_level ->
-          Facts.add_theorem top_level
-            ~because:(match ty with Named { path; _ } -> Proven_by path | _ -> Lemma)
-            Logic.(
-              Validity.make_validity top_level ~assuming:true ty term ==> less_equal (int 0) held);
-          match
-            ( find_potential_clause top_level.environment ty,
-              Encoding.find_constructors top_level.environment ty )
-          with
-          | None, None when Option.is_some (find_buffer top_level.environment top_level.query ty)
-            -> (
-              match find_buffer top_level.environment top_level.query ty with
-              | Some { kind; element; model_of } ->
-                  let sequence = model_of term in
-                  let slack = Intrinsics.make_buffer_slack ty term in
-                  let length = Models.make_sequence_length element sequence in
-                  (match (ty, kind) with
-                  | Types.Named { path; _ }, _ when Well_known.find_builtin_type path = Some Storage
-                    ->
-                      let capacity = Intrinsics.make_buffer_capacity element term in
-                      Facts.add_theorem top_level ~because:(Specifies capacity)
-                        (Logic.less_equal (Logic.int 0) capacity);
-                      let saved = Logic.subtract (Logic.multiply (Logic.int 2) length) capacity in
-                      Facts.define top_level slack
-                        (Logic.ite (Logic.greater_equal saved (Logic.int 0)) saved (Logic.int 0))
-                  | _, Array -> Facts.define top_level slack (Logic.int 0)
-                  | _ ->
-                      Facts.add_theorem top_level ~because:(Specifies slack)
-                        Logic.(
-                          less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length)));
-                  let elements =
-                    if
-                      has_potential top_level.environment top_level.query
-                        (find_declared_element declared ~erased:element)
-                    then sum_element_potentials top_level.query element sequence
-                    else Costs.zero
-                  in
-                  Facts.define top_level held (Logic.add slack elements)
-              | None -> ())
-          | _, Some shape -> (
-              try
-                let declared_potential = compute_declared_potential top_level ty term in
-                let parts =
-                  choose_by_variant ty term shape
-                    (compute_parts_potential top_level ~seen declared term)
-                in
-                Facts.define top_level held (Logic.add declared_potential parts)
-              with Facts.Unsupported _ -> ())
-          | _ -> ()
-        end;
-    match
-      (find_potential_clause frame.environment ty, Encoding.find_constructors frame.environment ty)
-    with
-    | None, Some [ (None, fields) ] -> (
-        try compute_parts_potential frame ~seen declared term (None, fields)
-        with Facts.Unsupported _ -> held)
-    | _ -> held
-  end
+let has_potential environment query declared =
+  has_potential_with_seen environment query ~seen:[] declared
 
-and compute_parts_potential (frame : State.frame) ~seen declared term (variant, fields) =
+let sum_selected_parts (environment : State.environment) (query : Query.t) declared term
+    declared_fields (variant, fields) =
   let ty = Types.erase_views declared in
-  let declared_fields =
-    Option.value ~default:[] (Encoding.find_declared_fields frame.environment declared)
-  in
   List.fold_left
     (fun total (field, erased_field_type) ->
       let field_type =
         Option.value ~default:erased_field_type (List.assoc_opt (variant, field) declared_fields)
       in
-      if has_potential frame.environment frame.query field_type then
-        let part = Encoding.select_field frame.environment ty variant field term in
-        Logic.add total
-          (if List.exists (Types.equal field_type) (declared :: seen) then
-             make_held_potential field_type part
-           else compute_potential frame ~seen:(declared :: seen) field_type part)
+      if has_potential environment query field_type then
+        let part = Encoding.select_field environment ty variant field term in
+        Logic.add total (make_held_potential field_type part)
       else total)
     Costs.zero fields
 
+let rec state_potential_type (frame : State.frame) (declared : Types.ty) =
+  let stated = (Query.read_state frame.query state).stated in
+  match Tables.Type_table.find_opt stated declared with
+  | Some status -> status
+  | None ->
+      Tables.Type_table.replace stated declared Quantified;
+      let query = frame.query and environment = frame.environment in
+      let ty = Types.erase_views declared in
+      let symbol = Query.make_fresh_name query "potential" in
+      let value = Logic.Symbol symbol in
+      let sort = Encoding.sort_of ty in
+      let held = make_held_potential declared value in
+      let outside = State.enter_top_level ~bound:[ symbol ] frame in
+      Query.add_theorem query
+        ~because:(match ty with Named { path; _ } -> Proven_by path | _ -> Lemma)
+        (Logic.forall ~trigger:[ held ]
+           ( [ (symbol, sort) ],
+             Logic.(
+               Validity.make_validity outside ~assuming:true ty value ==> less_equal (int 0) held)
+           ));
+      let status =
+        match (find_potential_clause environment ty, Encoding.find_constructors environment ty) with
+        | None, None when Option.is_some (find_buffer environment query ty) -> (
+            match find_buffer environment query ty with
+            | Some { kind; element; model_of } ->
+                let sequence = model_of value in
+                let slack = Intrinsics.make_buffer_slack ty value in
+                let length = Models.make_sequence_length element sequence in
+                (match (ty, kind) with
+                | Types.Named { path; _ }, _ when Well_known.find_builtin_type path = Some Storage
+                  ->
+                    let capacity = Intrinsics.make_buffer_capacity element value in
+                    Query.add_theorem query ~because:Lemma
+                      (Logic.forall ~trigger:[ capacity ]
+                         ([ (symbol, sort) ], Logic.less_equal (Logic.int 0) capacity));
+                    let saved = Logic.subtract (Logic.multiply (Logic.int 2) length) capacity in
+                    Query.add_theorem query ~because:Lemma
+                      (Logic.forall ~trigger:[ slack ]
+                         ( [ (symbol, sort) ],
+                           Logic.equal slack
+                             (Logic.ite
+                                (Logic.greater_equal saved (Logic.int 0))
+                                saved (Logic.int 0)) ))
+                | _, Array ->
+                    Query.add_theorem query ~because:Lemma
+                      (Logic.forall ~trigger:[ slack ]
+                         ([ (symbol, sort) ], Logic.equal slack (Logic.int 0)))
+                | _ ->
+                    Query.add_theorem query ~because:Lemma
+                      (Logic.forall ~trigger:[ slack ]
+                         ( [ (symbol, sort) ],
+                           Logic.(
+                             less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length))
+                         )));
+                let declared_element = find_declared_element declared ~erased:element in
+                let elements =
+                  if has_potential environment query declared_element then begin
+                    ignore (state_potential_type frame declared_element);
+                    sum_element_potentials query element sequence
+                  end
+                  else Costs.zero
+                in
+                Query.add_theorem query ~because:Lemma
+                  (Logic.forall ~trigger:[ held ]
+                     ([ (symbol, sort) ], Logic.equal held (Logic.add slack elements)));
+                Quantified
+            | None -> Quantified)
+        | _, Some shape -> (
+            let declared_fields =
+              Option.value ~default:[] (Encoding.find_declared_fields environment declared)
+            in
+            List.iter
+              (fun (variant, fields) ->
+                List.iter
+                  (fun (field, erased_field_type) ->
+                    let field_type =
+                      Option.value ~default:erased_field_type
+                        (List.assoc_opt (variant, field) declared_fields)
+                    in
+                    if has_potential environment query field_type then
+                      ignore (state_potential_type frame field_type))
+                  fields)
+              shape;
+            let mark = Query.mark query in
+            let declared_result, facts =
+              Facts.run_in_axiom_scope frame [ symbol ] (fun scope ->
+                  match compute_declared_potential scope ty value with
+                  | amount when not (Query.mentions_fresh_since query mark amount) -> `Ok amount
+                  | _ -> `Needs_ground
+                  | exception Facts.Unsupported _ -> `Unsupported)
+            in
+            let facts =
+              List.filter (fun fact -> not (Query.mentions_fresh_since query mark fact)) facts
+            in
+            let guard_facts conclusion =
+              match facts with
+              | [] -> conclusion
+              | _ -> Logic.( ==> ) (Logic.conjunction facts) conclusion
+            in
+            match declared_result with
+            | `Unsupported -> Quantified
+            | `Needs_ground -> Needs_ground
+            | `Ok declared_potential -> (
+                match shape with
+                | [ (None, fields) ] ->
+                    let parts =
+                      sum_selected_parts environment query declared value declared_fields
+                        (None, fields)
+                    in
+                    Query.add_theorem query ~because:Lemma
+                      (Logic.forall ~trigger:[ held ]
+                         ( [ (symbol, sort) ],
+                           guard_facts (Logic.equal held (Logic.add declared_potential parts)) ));
+                    Quantified
+                | variants ->
+                    List.iter
+                      (fun (variant, fields) ->
+                        let parts =
+                          sum_selected_parts environment query declared value declared_fields
+                            (variant, fields)
+                        in
+                        let tester =
+                          Logic.Is (Encoding.make_constructor_symbol ty variant, value)
+                        in
+                        Query.add_theorem query ~because:Lemma
+                          (Logic.forall ~trigger:[ held; tester ]
+                             ( [ (symbol, sort) ],
+                               Logic.( ==> ) tester
+                                 (guard_facts
+                                    (Logic.equal held (Logic.add declared_potential parts))) ));
+                        let parameters =
+                          List.mapi
+                            (fun index (_, field_type) ->
+                              ( Logic.Symbol.Variable
+                                  {
+                                    label = "part";
+                                    numbers = [ Query.take_fresh_number query; index ];
+                                  },
+                                Encoding.sort_of field_type ))
+                            fields
+                        in
+                        let constructed =
+                          Logic.Apply
+                            ( Encoding.make_constructor_symbol ty variant,
+                              List.map (fun (name, _) -> Logic.Symbol name) parameters )
+                        in
+                        let constructed_held = make_held_potential declared constructed in
+                        let constructed_parts =
+                          List.fold_left2
+                            (fun total (field, erased_field_type) (name, _) ->
+                              let field_type =
+                                Option.value ~default:erased_field_type
+                                  (List.assoc_opt (variant, field) declared_fields)
+                              in
+                              if has_potential environment query field_type then
+                                Logic.add total (make_held_potential field_type (Logic.Symbol name))
+                              else total)
+                            Costs.zero fields parameters
+                        in
+                        let constructed_declared =
+                          Logic.substitute [ (symbol, constructed) ] declared_potential
+                        in
+                        let constructed_facts =
+                          List.map (Logic.substitute [ (symbol, constructed) ]) facts
+                        in
+                        let equation =
+                          let base =
+                            Logic.equal constructed_held
+                              (Logic.add constructed_declared constructed_parts)
+                          in
+                          match constructed_facts with
+                          | [] -> base
+                          | _ -> Logic.( ==> ) (Logic.conjunction constructed_facts) base
+                        in
+                        Query.add_theorem query ~because:Lemma
+                          (match parameters with
+                          | [] -> equation
+                          | _ -> Logic.forall ~trigger:[ constructed_held ] (parameters, equation)))
+                      variants;
+                    Quantified))
+        | _ -> Quantified
+      in
+      Tables.Type_table.replace stated declared status;
+      status
+
+let state_ground_buffer_potential (top_level : State.frame) declared ty term held =
+  Facts.add_theorem top_level
+    ~because:(match ty with Types.Named { path; _ } -> Proven_by path | _ -> Lemma)
+    Logic.(Validity.make_validity top_level ~assuming:true ty term ==> less_equal (int 0) held);
+  match
+    ( find_potential_clause top_level.environment ty,
+      find_buffer top_level.environment top_level.query ty )
+  with
+  | None, Some { kind; element; model_of } ->
+      let sequence = model_of term in
+      let slack = Intrinsics.make_buffer_slack ty term in
+      let length = Models.make_sequence_length element sequence in
+      (match (ty, kind) with
+      | Types.Named { path; _ }, _ when Well_known.find_builtin_type path = Some Storage ->
+          let capacity = Intrinsics.make_buffer_capacity element term in
+          Facts.add_theorem top_level ~because:(Specifies capacity)
+            (Logic.less_equal (Logic.int 0) capacity);
+          let saved = Logic.subtract (Logic.multiply (Logic.int 2) length) capacity in
+          Facts.define top_level slack
+            (Logic.ite (Logic.greater_equal saved (Logic.int 0)) saved (Logic.int 0))
+      | _, Array -> Facts.define top_level slack (Logic.int 0)
+      | _ ->
+          Facts.add_theorem top_level ~because:(Specifies slack)
+            Logic.(less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length)));
+      let declared_element = find_declared_element declared ~erased:element in
+      let elements =
+        if has_potential top_level.environment top_level.query declared_element then begin
+          ignore (state_potential_type top_level declared_element);
+          sum_element_potentials top_level.query element sequence
+        end
+        else Costs.zero
+      in
+      Facts.define top_level held (Logic.add slack elements)
+  | _ -> ()
+
+let compute_potential (frame : State.frame) (declared : Types.ty) term =
+  if not (has_potential frame.environment frame.query declared) then Costs.zero
+  else begin
+    let ty = Types.erase_views declared in
+    let held = make_held_potential declared term in
+    match Encoding.find_constructors frame.environment ty with
+    | None ->
+        if not (Logic.mentions frame.bound term) then
+          Facts.run_once_at_top_level frame (Potential_of held) (fun top_level ->
+              state_ground_buffer_potential top_level declared ty term held)
+        else ignore (state_potential_type frame declared);
+        held
+    | Some _ ->
+        let status = state_potential_type frame declared in
+        if status = Needs_ground && not (Logic.mentions frame.bound term) then
+          Facts.run_once_at_top_level frame (Potential_of held) begin fun top_level ->
+              match Encoding.find_constructors top_level.environment ty with
+              | Some shape -> (
+                  try
+                    let declared_potential = compute_declared_potential top_level ty term in
+                    let declared_fields =
+                      Option.value ~default:[]
+                        (Encoding.find_declared_fields top_level.environment declared)
+                    in
+                    let parts =
+                      choose_by_variant ty term shape
+                        (sum_selected_parts top_level.environment top_level.query declared term
+                           declared_fields)
+                    in
+                    Facts.define top_level held (Logic.add declared_potential parts)
+                  with Facts.Unsupported _ -> ())
+              | None -> ()
+            end;
+        held
+  end
+
+let rec has_elements_potential (environment : State.environment) (query : Query.t) ~seen
+    (declared : Types.ty) =
+  let cache = (Query.read_state query state).holds_elements_potential in
+  match Tables.Type_table.find_opt cache declared with
+  | Some holds -> holds
+  | None ->
+      let holds =
+        if
+          (not (has_potential environment query declared))
+          || List.exists (Types.equal declared) seen
+        then false
+        else
+          let ty = Types.erase_views declared in
+          match Encoding.find_constructors environment ty with
+          | Some [ (None, fields) ] ->
+              let declared_fields =
+                Option.value ~default:[] (Encoding.find_declared_fields environment declared)
+              in
+              List.exists
+                (fun (field, erased_field_type) ->
+                  let field_type =
+                    Option.value ~default:erased_field_type
+                      (List.assoc_opt (None, field) declared_fields)
+                  in
+                  has_elements_potential environment query ~seen:(declared :: seen) field_type)
+                fields
+          | Some _ -> false
+          | None -> (
+              match (find_potential_clause environment ty, find_buffer environment query ty) with
+              | None, Some { element; _ } ->
+                  has_potential environment query (find_declared_element declared ~erased:element)
+              | _ -> false)
+      in
+      if holds || seen = [] then Tables.Type_table.replace cache declared holds;
+      holds
+
 let compute_elements_potential (environment : State.environment) (query : Query.t)
     (declared : Types.ty) term =
-  let rec sum_elements ~enclosing (declared : Types.ty) term =
-    if not (has_potential environment query declared) then Costs.zero
-    else
-      let ty = Types.erase_views declared in
-      match Encoding.find_constructors environment ty with
-      | Some shape -> (
-          let declared_fields =
-            Option.value ~default:[] (Encoding.find_declared_fields environment declared)
-          in
-          let sum_fields (variant, fields) =
-            List.fold_left
-              (fun total (field, erased_field_type) ->
-                let field_type =
-                  Option.value ~default:erased_field_type
-                    (List.assoc_opt (variant, field) declared_fields)
-                in
-                if List.exists (Types.equal field_type) (declared :: enclosing) then total
-                else
-                  Logic.add total
-                    (sum_elements ~enclosing:(declared :: enclosing) field_type
-                       (Encoding.select_field environment ty variant field term)))
-              Costs.zero fields
-          in
-          try choose_by_variant ty term shape sum_fields with Facts.Unsupported _ -> Costs.zero)
-      | None -> (
-          match (find_potential_clause environment ty, find_buffer environment query ty) with
-          | None, Some { element; model_of; _ }
-            when has_potential environment query (find_declared_element declared ~erased:element) ->
-              sum_element_potentials query element (model_of term)
-          | _ -> Costs.zero)
-  in
-  sum_elements ~enclosing:[] declared term
+  if not (has_elements_potential environment query ~seen:[] declared) then Costs.zero
+  else
+    let remaining_nodes = ref 32 in
+    let rec sum_elements ~enclosing (declared : Types.ty) term =
+      if !remaining_nodes <= 0 || not (has_elements_potential environment query ~seen:[] declared)
+      then Costs.zero
+      else begin
+        decr remaining_nodes;
+        let ty = Types.erase_views declared in
+        match Encoding.find_constructors environment ty with
+        | Some [ (None, fields) ] -> (
+            let declared_fields =
+              Option.value ~default:[] (Encoding.find_declared_fields environment declared)
+            in
+            try
+              List.fold_left
+                (fun total (field, erased_field_type) ->
+                  let field_type =
+                    Option.value ~default:erased_field_type
+                      (List.assoc_opt (None, field) declared_fields)
+                  in
+                  if List.exists (Types.equal field_type) (declared :: enclosing) then total
+                  else
+                    Logic.add total
+                      (sum_elements ~enclosing:(declared :: enclosing) field_type
+                         (Encoding.select_field environment ty None field term)))
+                Costs.zero fields
+            with Facts.Unsupported _ -> Costs.zero)
+        | Some _ -> Costs.zero
+        | None -> (
+            match (find_potential_clause environment ty, find_buffer environment query ty) with
+            | None, Some { element; model_of; _ }
+              when has_potential environment query (find_declared_element declared ~erased:element)
+              ->
+                sum_element_potentials query element (model_of term)
+            | _ -> Costs.zero)
+      end
+    in
+    let result = sum_elements ~enclosing:[] declared term in
+    if !remaining_nodes <= 0 then Costs.zero else result
 
 let has_declared_potential (environment : State.environment) ty =
   Option.is_some (find_potential_clause environment ty)
@@ -295,18 +536,19 @@ let compute_call_potential_change ~before ~after values ~changed ~result_type ~r
 
 let assume_element_potential_change (frame : State.frame) (sequence : Types.ty) ~before ~after
     ~replaced ~written =
-  match find_buffer frame.environment frame.query sequence with
-  | Some { element; model_of; _ } -> (
-      try
-        if has_potential frame.environment frame.query element then
-          let sum term = sum_element_potentials frame.query element (model_of term) in
-          Facts.assume frame
-            (Logic.equal (sum after)
-               (Logic.add
-                  (Logic.subtract (sum before) (compute_potential frame element replaced))
-                  (compute_potential frame element written)))
-      with Facts.Unsupported _ -> ())
-  | None -> ()
+  if frame.spent <> [] then
+    match find_buffer frame.environment frame.query sequence with
+    | Some { element; model_of; _ } -> (
+        try
+          if has_potential frame.environment frame.query element then
+            let sum term = sum_element_potentials frame.query element (model_of term) in
+            Facts.assume frame
+              (Logic.equal (sum after)
+                 (Logic.add
+                    (Logic.subtract (sum before) (compute_potential frame element replaced))
+                    (compute_potential frame element written)))
+        with Facts.Unsupported _ -> ())
+    | None -> ()
 
 let spend_declared_potential (frame : State.frame) ty term =
   Counters.spend frame (fun (counter : Costs.counter) ->

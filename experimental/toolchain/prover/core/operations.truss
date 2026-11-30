@@ -1,0 +1,1329 @@
+use prover.catalog
+use prover.logic
+use standard_library.intrinsic
+use standard_library.well_known
+use support.big_int
+use support.language
+use support.path
+use type_checker.core
+use type_checker.types
+
+fn is_nan_term(value: logic.Term) -> logic.Term {
+  logic.Term.Operation(operator: logic.Operator.FpIsNan, arguments: [value.copy()])
+}
+
+fn make_float_of_integer(
+  format: FloatFormat,
+  rounding_mode: logic.RoundingMode,
+  integer: logic.Term,
+) -> logic.Term {
+  logic.Term.Operation(
+    operator: logic.Operator.ToFp(
+      exponent: format.exponent,
+      significand: format.significand,
+      rounding_mode: Some(rounding_mode),
+    ),
+    arguments: [
+      logic.Term.Operation(operator: logic.Operator.ToReal, arguments: [integer.copy()]),
+    ],
+  )
+}
+
+fn extract_bits(bits: UInt64, start: UInt64, width: UInt64) -> big_int.BigInt {
+  let shifted: UInt64 = if start >= 64 {
+    0
+  } else {
+    bits >> start
+  }
+  let mask = if width >= 64 {
+    UInt64.maximum_value()
+  } else {
+    (1 << width) - 1
+  }
+  big_int.BigInt.of_uint64(shifted & mask)
+}
+
+fn make_float_literal(format: FloatFormat, value: Float64) -> logic.Term {
+  let bits: UInt64 = if format.exponent == 8 {
+    let f32_value = value.to_float32()
+    UInt64.from(f32_value.to_bits())
+  } else {
+    value.to_bits()
+  }
+  let fraction = format.significand.saturating_subtract(1)
+  let sign_start = format.exponent.saturating_add(fraction)
+  logic.Term.Operation(
+    operator: logic.Operator.Fp,
+    arguments: [
+      logic.Term.Bits(width: 1, value: extract_bits(bits, start: sign_start, width: 1)),
+      logic.Term.Bits(width: format.exponent, value: extract_bits(bits, start: fraction, width: format.exponent)),
+      logic.Term.Bits(width: fraction, value: extract_bits(bits, start: 0, width: fraction)),
+    ],
+  )
+}
+
+fn make_float_equal(left: logic.Term, right: logic.Term) -> logic.Term {
+  logic.or(
+    logic.Term.Operation(operator: logic.Operator.FpEq, arguments: [left.copy(), right.copy()]),
+    right: logic.and(is_nan_term(left), right: is_nan_term(right)),
+  )
+}
+
+fn make_float_less(left: logic.Term, right: logic.Term) -> logic.Term {
+  logic.or(
+    logic.and(logic.not(is_nan_term(left)), right: is_nan_term(right)),
+    right: logic.Term.Operation(operator: logic.Operator.FpLt, arguments: [left.copy(), right.copy()]),
+  )
+}
+
+fn compare_terms(
+  value_type: types.Type,
+  compared: language.Comparison,
+  left: logic.Term,
+  right: logic.Term,
+) -> logic.Term
+  uses RunForever
+{
+  if find_float_format(value_type) is Some(_) {
+    match compared {
+      Equal => make_float_equal(left, right)
+      NotEqual => logic.not(make_float_equal(left, right))
+      Less => make_float_less(left, right)
+      LessEqual => logic.or(make_float_less(left, right), right: make_float_equal(left, right))
+      Greater => make_float_less(right, right: left)
+      GreaterEqual => logic.or(make_float_less(right, right: left), right: make_float_equal(left, right))
+    }
+  } else {
+    match compared {
+      Equal => logic.equal(left, right)
+      NotEqual => logic.not(logic.equal(left, right))
+      Less => logic.less(left, right)
+      LessEqual => logic.less_equal(left, right)
+      Greater => logic.greater(left, right)
+      GreaterEqual => logic.greater_equal(left, right)
+    }
+  }
+}
+
+fn equal_cost(left: types.Cost, right: types.Cost) -> Bool {
+  left.is_amortized == right.is_amortized
+    && left.resource == right.resource
+    && left.bound == right.bound
+}
+
+fn check_widened(
+  location: catalog.Location,
+  is_written: Bool,
+  actual: types.Type,
+  expected: types.Type,
+) -> Result[Unit, ProverAbort] {
+  if !is_written {
+    if actual is Function(actual_fn) && expected is Function(expected_fn) {
+      for expected_cost in expected_fn.costs {
+        var found = false
+        for actual_cost in actual_fn.costs {
+          if equal_cost(actual_cost, right: expected_cost) {
+            found = true
+          }
+        }
+        if !found {
+          return make_unsupported(location, construct: catalog.Construct.FunctionValueCosts)
+        }
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn convert_from_integer(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  term: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let value_type = substitute_type(frame, value_type: site.site_type)
+  oblige(
+    mut query,
+    frame,
+    location: locate(frame, origin: site.origin),
+    obligation: catalog.Obligation.OutOfRange(
+      at: quote_origin(frame.source, origin: site.origin),
+      type_value: value_type.copy(),
+    ),
+    goal: make_in_range(value_type, term),
+  )
+  term.copy()
+}
+
+fn list_impl_packages(environment: ProofEnvironment, value_type: types.Type) -> List[path.Package] {
+  var raw: List[path.Package] = []
+  if value_type is Named(item_path, ..) {
+    mut raw.push(path.locate_package(item_path))
+  }
+  mut raw.push(path.locate_package(environment.current))
+  mut raw.push(path.standard_package())
+  var unique: List[path.Package] = []
+  for package in raw {
+    if !unique.contains(package) {
+      mut unique.push(package.copy())
+    }
+  }
+  unique
+}
+
+fn find_equal_function(
+  query: mut Query,
+  environment: ProofEnvironment,
+  value_type: types.Type,
+  left: logic.Term,
+  right: logic.Term,
+) -> Option[logic.Term]
+  uses Panic, RunForever
+{
+  let equal_info = well_known.locate_method(well_known.Method.EqualEqual)
+  let trait_ref = types.TraitReference(
+    trait_path: well_known.make_path(equal_info.owner),
+    trait_arguments: [],
+    associated: [],
+  )
+  match find_impl(environment, trait_reference: trait_ref, value_type: value_type) {
+    Some(found) => {
+      if found.impl_path is Impl(..) {
+        let evidence = types.Evidence.Impl(
+          impl_path: found.impl_path.copy(),
+          substitution: found.substitution.copy(),
+        )
+        if find_method_contract(
+          mut query,
+          environment,
+          trait_reference: trait_ref,
+          name: equal_info.name,
+          evidence: evidence,
+        ) is Some(contract)
+        {
+          if contract.is_logic_function {
+            let symbol = logic.Symbol.Function(
+              callee: well_known.make_impl_method_path(
+                well_known.Method.EqualEqual,
+                impl_path: found.impl_path.copy(),
+              ),
+              type_arguments: [types.Argument.Type(value: value_type.copy())],
+            )
+            let sort = sort_of(value_type)
+            query_declare(
+              mut query,
+              declaration: logic.Declaration.Function(
+                symbol: symbol.copy(),
+                inputs: [sort.copy(), own sort],
+                output: logic.Sort.Bool,
+              ),
+            )
+            return Some(logic.Term.Apply(symbol: own symbol, arguments: [left.copy(), right.copy()]))
+          }
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+fn make_equality(
+  query: mut Query,
+  frame: Frame,
+  value_type: types.Type,
+  left: logic.Term,
+  right: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  if is_equality_identity(value_type) {
+    logic.equal(left, right)
+  } else if find_float_format(value_type) is Some(_) {
+    make_float_equal(left, right)
+  } else {
+    match find_equal_function(mut query, environment: frame.environment, value_type: value_type, left: left, right: right) {
+      Some(equal_term) => own equal_term
+      None =>
+        logic.Term.Apply(
+          symbol: logic.Symbol.Equal(value_type: value_type.copy()),
+          arguments: [left.copy(), right.copy()],
+        )
+    }
+  }
+}
+
+fn find_integer_width(value_type: types.Type) -> Option[UInt64] {
+  match types.find_integer_bits(value_type) {
+    Some(bits) => Some(bits.bits)
+    None => None
+  }
+}
+
+fn declare_opaque_operation(
+  query: mut Query,
+  frame: Frame,
+  value_type: types.Type,
+  operation: intrinsic.Scalar,
+  arguments: List[logic.Term],
+) -> logic.Term
+  uses Panic, RunForever
+{
+  var sorts: List[logic.Sort] = []
+  for _ in arguments {
+    mut sorts.push(logic.Sort.Int)
+  }
+  let integer = match find_integer_width(value_type) {
+    Some(bits) => {
+      let is_signed = match find_bounds(value_type) {
+        Some(bounds) => bounds.low.sign() < 0
+        None => false
+      }
+      Some(types.IntegerBits(bits: bits, is_signed: is_signed))
+    }
+    None => None
+  }
+  let symbol = logic.Symbol.OpaqueOperation(
+    operation: operation,
+    value_type: value_type.copy(),
+    integer: integer,
+  )
+  query_declare(
+    mut query,
+    declaration: logic.Declaration.Function(
+      symbol: symbol.copy(),
+      inputs: own sorts,
+      output: sort_of(value_type),
+    ),
+  )
+  let term = logic.Term.Apply(symbol: own symbol, arguments: arguments.copy())
+  assume_fact(mut query, frame, term: make_in_range(value_type, term))
+  term
+}
+
+fn translate_arithmetic(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  value_type: types.Type,
+  operation: intrinsic.Scalar,
+  left: logic.Term,
+  right: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let source = frame.source
+  let location = locate(frame, origin: site.origin)
+  let exact = match operation {
+    Add => logic.add(left, right)
+    Subtract => logic.subtract(left, right)
+    Multiply => logic.multiply(left, right)
+    Divide => logic.truncated_divide(left, right)
+    Remainder => logic.truncated_remainder(left, right)
+    _ =>
+      Panic.crash(
+        "Prover: `${intrinsic.show_operation(intrinsic.Operation.Scalar(scalar: operation))}` is not arithmetic",
+      )
+  }
+  let is_division = operation == intrinsic.Scalar.Divide || operation == intrinsic.Scalar.Remainder
+  if is_division {
+    oblige(
+      mut query,
+      frame,
+      location,
+      obligation: catalog.Obligation.DivisorMayBeZero(at: quote_origin(source, origin: site.origin)),
+      goal: logic.not(logic.equal(right, right: logic.int(0))),
+    )
+  }
+  match find_bounds(value_type) {
+    Some(bounds) => {
+      if is_division {
+        if bounds.low.sign() < 0 {
+          oblige(
+            mut query,
+            frame,
+            location,
+            obligation: catalog.Obligation.DivisionOverflow(
+              at: quote_origin(source, origin: site.origin),
+              type_value: value_type.copy(),
+            ),
+            goal: logic.not(
+              logic.and(
+                logic.equal(left, right: logic.Term.Integer(value: bounds.low.copy())),
+                right: logic.equal(right, right: logic.int(-1)),
+              ),
+            ),
+          )
+        }
+      } else {
+        let is_unsigned = bounds.low.sign() == 0 && !types.is_builtin(language.BuiltinType.Character, value_type)
+        let goal = match operation {
+          Add | Multiply =>
+            if is_unsigned {
+              logic.less_equal(exact, right: logic.Term.Integer(value: bounds.high.copy()))
+            } else {
+              make_in_range(value_type, term: exact)
+            }
+          Subtract =>
+            if is_unsigned {
+              logic.less_equal(logic.Term.Integer(value: bounds.low.copy()), right: exact)
+            } else {
+              make_in_range(value_type, term: exact)
+            }
+          _ => make_in_range(value_type, term: exact)
+        }
+        oblige(
+          mut query,
+          frame,
+          location,
+          obligation: catalog.Obligation.Overflow(
+            at: quote_origin(source, origin: site.origin),
+            type_value: value_type.copy(),
+          ),
+          goal: goal,
+        )
+      }
+    }
+    None => {}
+  }
+  exact
+}
+
+fn make_float_fits(source: types.Type, target: types.Type, value: logic.Term) -> logic.Term
+  uses Panic
+{
+  match find_float_format(source) {
+    Some(format) => match find_bounds(target) {
+      Some(bounds) => {
+        let cut = logic.Term.Operation(
+          operator: logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.TowardZero),
+          arguments: [value.copy()],
+        )
+        logic.and(
+          logic.Term.Operation(
+            operator: logic.Operator.FpLeq,
+            arguments: [
+              make_float_of_integer(
+                format,
+                rounding_mode: logic.RoundingMode.TowardPositive,
+                integer: logic.Term.Integer(value: bounds.low.copy()),
+              ),
+              cut.copy(),
+            ],
+          ),
+          right: logic.Term.Operation(
+            operator: logic.Operator.FpLeq,
+            arguments: [
+              own cut,
+              make_float_of_integer(
+                format,
+                rounding_mode: logic.RoundingMode.TowardNegative,
+                integer: logic.Term.Integer(value: bounds.high.copy()),
+              ),
+            ],
+          ),
+        )
+      }
+      None =>
+        Panic.crash(
+          "Prover: a float check from `${types.show(source)}` to `${types.show(target)}` needs a float source and a bounded target",
+        )
+    }
+    None =>
+      Panic.crash(
+        "Prover: a float check from `${types.show(source)}` to `${types.show(target)}` needs a float source and a bounded target",
+      )
+  }
+}
+
+fn make_power_order(base: logic.Term, left: logic.Term, right: logic.Term) -> logic.Term {
+  let pow_left = logic.Term.Apply(symbol: logic.Symbol.IntegerPower, arguments: [base.copy(), left.copy()])
+  let pow_right = logic.Term.Apply(symbol: logic.Symbol.IntegerPower, arguments: [base.copy(), right.copy()])
+  logic.implies(
+    logic.greater_equal(base, right: logic.int(1)),
+    conclusion: logic.and(
+      logic.implies(
+        logic.less_equal(left, right),
+        conclusion: logic.less_equal(pow_left, right: pow_right),
+      ),
+      right: logic.implies(
+        logic.less_equal(right, right: left),
+        conclusion: logic.less_equal(pow_right, right: pow_left),
+      ),
+    ),
+  )
+}
+
+type PowerStep(step: logic.Term, previous: logic.Term)
+
+fn add_power_entry(
+  query: mut Query,
+  frame: Frame,
+  base: logic.Term,
+  exponent: logic.Term,
+) -> Option[PowerStep]
+  uses Panic, RunForever
+{
+  for entry in query.powers {
+    if logic.equal_term(entry.base, right: base) && logic.equal_term(entry.exponent, right: exponent) {
+      return None
+    }
+  }
+  let existing_powers = query.powers.copy()
+  for entry in existing_powers {
+    if logic.equal_term(entry.base, right: base) {
+      add_theorem(
+        mut query,
+        frame,
+        because: TheoremReason.Lemma,
+        theorem_term: make_power_order(base, left: exponent, right: entry.exponent),
+      )
+    }
+  }
+  mut query.powers.push(PowerEntry(base: base.copy(), exponent: exponent.copy()))
+  let pow_exp = logic.Term.Apply(symbol: logic.Symbol.IntegerPower, arguments: [base.copy(), exponent.copy()])
+  let previous = logic.subtract(exponent, right: logic.int(1))
+  let pow_prev = logic.Term.Apply(symbol: logic.Symbol.IntegerPower, arguments: [base.copy(), previous.copy()])
+  add_theorem(
+    mut query,
+    frame,
+    because: TheoremReason.Lemma,
+    theorem_term: logic.implies(
+      logic.equal(exponent, right: logic.int(0)),
+      conclusion: logic.equal(pow_exp, right: logic.int(1)),
+    ),
+  )
+  add_theorem(
+    mut query,
+    frame,
+    because: TheoremReason.Lemma,
+    theorem_term: logic.implies(
+      logic.and(
+        logic.greater_equal(base, right: logic.int(1)),
+        right: logic.greater_equal(exponent, right: logic.int(0)),
+      ),
+      conclusion: logic.greater_equal(pow_exp, right: logic.int(1)),
+    ),
+  )
+  add_theorem(
+    mut query,
+    frame,
+    because: TheoremReason.Lemma,
+    theorem_term: logic.implies(
+      logic.and(
+        logic.greater_equal(base, right: logic.int(2)),
+        right: logic.greater_equal(exponent, right: logic.int(0)),
+      ),
+      conclusion: logic.greater(pow_exp, right: exponent),
+    ),
+  )
+  let step = logic.implies(
+    logic.greater_equal(exponent, right: logic.int(1)),
+    conclusion: logic.equal(pow_exp, right: logic.multiply(base, right: pow_prev)),
+  )
+  Some(PowerStep(step: own step, previous: own previous))
+}
+
+fn make_power(query: mut Query, frame: Frame, base: logic.Term, exponent: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  if !logic.mentions(frame.bound, term: base) && !logic.mentions(frame.bound, term: exponent) {
+    if add_power_entry(mut query, frame, base, exponent) is Some(power_step) {
+      add_theorem(mut query, frame, because: TheoremReason.Lemma, theorem_term: power_step.step)
+      let _ = add_power_entry(mut query, frame, base, exponent: power_step.previous)
+    }
+  }
+  if base is Integer(base_value) && exponent is Integer(exponent_value) {
+    if exponent_value.sign() >= 0 && exponent_value <= big_int.BigInt.of_uint64(256) {
+      if exponent_value.to_uint64() is Some(exp_u64) {
+        define_term(
+          mut query,
+          frame,
+          defined: logic.Term.Apply(
+            symbol: logic.Symbol.IntegerPower,
+            arguments: [base.copy(), exponent.copy()],
+          ),
+          value: logic.Term.Integer(value: base_value.power(exponent: exp_u64)),
+        )
+      }
+    }
+  }
+  logic.Term.Apply(symbol: logic.Symbol.IntegerPower, arguments: [base.copy(), exponent.copy()])
+}
+
+fn compute_exact_wrapping(operation: intrinsic.Scalar, left: logic.Term, right: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  match operation {
+    WrappingAdd | AddOverflows => logic.add(left, right)
+    WrappingSubtract | SubtractOverflows => logic.subtract(left, right)
+    WrappingMultiply | MultiplyOverflows => logic.multiply(left, right)
+    _ =>
+      Panic.crash(
+        "Prover: `${intrinsic.show_operation(intrinsic.Operation.Scalar(scalar: operation))}` has no exact integer result",
+      )
+  }
+}
+
+fn translate_shift(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  amount_origin: Option[core.Origin],
+  operation: intrinsic.Scalar,
+  value_type: types.Type,
+  left: logic.Term,
+  right: logic.Term,
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  let source = frame.source
+  let location = locate(frame, origin: site.origin)
+  match find_integer_width(value_type) {
+    Some(bits) => {
+      let at_amount = match amount_origin {
+        Some(origin) => locate(frame, origin)
+        None => location.copy()
+      }
+      let amount = match amount_origin {
+        Some(origin) => quote_origin(source, origin)
+        None => quote_origin(source, origin: site.origin)
+      }
+      let is_operand = amount_origin is Some(_)
+      oblige(
+        mut query,
+        frame,
+        location: at_amount,
+        obligation: catalog.Obligation.ShiftAmount(
+          amount: own amount,
+          is_operand: is_operand,
+          bits: bits,
+        ),
+        goal: logic.less(right, right: logic.Term.Integer(value: big_int.BigInt.of_uint64(bits))),
+      )
+    }
+    None =>
+      return make_unsupported(location, construct: catalog.Construct.ShiftOf(type_value: value_type.copy()))
+  }
+  let shifted = declare_opaque_operation(mut query, frame, value_type, operation, arguments: [left.copy(), right.copy()])
+  if find_bounds(value_type) is Some(bounds) && find_integer_width(value_type) is Some(bits) {
+    if bounds.low.is_zero() && !logic.mentions(frame.bound, term: right) {
+      let scale = make_power(mut query, frame, base: logic.int(2), exponent: right)
+      assume_fact(
+        mut query,
+        frame,
+        term: logic.implies(
+          logic.and(
+            logic.less_equal(logic.int(0), right),
+            right: logic.less(right, right: logic.Term.Integer(value: big_int.BigInt.of_uint64(bits))),
+          ),
+          conclusion: logic.and(
+            logic.less_equal(logic.int(1), right: scale),
+            right: logic.less_equal(
+              scale,
+              right: logic.Term.Integer(value: big_int.BigInt.one().shift_left(bits - 1)),
+            ),
+          ),
+        ),
+      )
+      let shift_fact = match operation {
+        ShiftLeft =>
+          logic.implies(
+            logic.less_equal(
+              logic.multiply(left, right: scale),
+              right: logic.Term.Integer(value: bounds.high.copy()),
+            ),
+            conclusion: logic.equal(shifted, right: logic.multiply(left, right: scale)),
+          )
+        _ => logic.equal(shifted, right: logic.truncated_divide(left, right: scale))
+      }
+      assume_fact(mut query, frame, term: shift_fact)
+    }
+  }
+  Ok(own shifted)
+}
+
+fn translate_bitwise(
+  query: mut Query,
+  frame: Frame,
+  operation: intrinsic.Scalar,
+  value_type: types.Type,
+  left: logic.Term,
+  right: logic.Term,
+) -> logic.Term
+  uses Panic, RunForever
+{
+  let term = declare_opaque_operation(mut query, frame, value_type, operation, arguments: [left.copy(), right.copy()])
+  if find_bounds(value_type) is Some(bounds) {
+    if bounds.low.sign() < 0 && operation == intrinsic.Scalar.BitAnd {
+      let left_masked = logic.implies(
+        logic.less_equal(logic.int(0), right: left),
+        conclusion: logic.and(
+          logic.less_equal(logic.int(0), right: term),
+          right: logic.less_equal(term, right: left),
+        ),
+      )
+      let right_masked = logic.implies(
+        logic.less_equal(logic.int(0), right),
+        conclusion: logic.and(
+          logic.less_equal(logic.int(0), right: term),
+          right: logic.less_equal(term, right),
+        ),
+      )
+      assume_fact(mut query, frame, term: logic.and(left_masked, right: right_masked))
+    } else if bounds.low.is_zero() {
+      match operation {
+        BitAnd =>
+          assume_fact(
+            mut query,
+            frame,
+            term: logic.and(logic.less_equal(term, right: left), right: logic.less_equal(term, right)),
+          )
+        _ => {
+          let sum = logic.add(left, right)
+          if operation == intrinsic.Scalar.BitOr {
+            assume_fact(
+              mut query,
+              frame,
+              term: logic.and(logic.less_equal(left, right: term), right: logic.less_equal(right, right: term)),
+            )
+          }
+          assume_fact(mut query, frame, term: logic.less_equal(term, right: sum))
+          let exp_sym = make_variable_symbol("exponent")
+          let exp_term = logic.Term.Symbol(symbol: exp_sym.copy())
+          let pow2 = logic.Term.Apply(
+            symbol: logic.Symbol.IntegerPower,
+            arguments: [logic.int(2), exp_term.copy()],
+          )
+          assume_fact(
+            mut query,
+            frame,
+            term: logic.make_forall(
+              [logic.BoundVariable(symbol: own exp_sym, sort: logic.Sort.Int)],
+              trigger: [],
+              body: logic.implies(
+                logic.and(
+                  logic.and(logic.less_equal(logic.int(0), right: exp_term), right: logic.less(left, right: pow2)),
+                  right: logic.less(right, right: pow2),
+                ),
+                conclusion: logic.less(term, right: pow2),
+              ),
+            ),
+          )
+        }
+      }
+    }
+  }
+  term
+}
+
+fn translate_bit_count(
+  query: mut Query,
+  frame: Frame,
+  operation: intrinsic.Scalar,
+  value_type: types.Type,
+  value: logic.Term,
+  fallback: (fn(mut Query) -> logic.Term uses generic Granted),
+) -> logic.Term
+  uses Panic, RunForever, generic Granted
+{
+  let bounds = match find_bounds(value_type) {
+    Some(found) => own found
+    None => return fallback(mut query)
+  }
+  match find_integer_width(value_type) {
+    Some(bits) => {
+      let term = logic.Term.Apply(
+        symbol: logic.Symbol.BitCount(count: operation, width: bits),
+        arguments: [value.copy()],
+      )
+      let width_term = logic.Term.Integer(value: big_int.BigInt.of_uint64(bits))
+      assume_fact(
+        mut query,
+        frame,
+        term: logic.and(logic.less_equal(logic.int(0), right: term), right: logic.less_equal(term, right: width_term)),
+      )
+      if bounds.low.is_zero() {
+        assume_ground_facts(
+          mut query,
+          frame,
+          value,
+          list_facts: fn(inner_query: mut Query) {
+            let leading = logic.Term.Apply(
+              symbol: logic.Symbol.BitCount(count: intrinsic.Scalar.LeadingZeros, width: bits),
+              arguments: [value.copy()],
+            )
+            let trailing = logic.Term.Apply(
+              symbol: logic.Symbol.BitCount(count: intrinsic.Scalar.TrailingZeros, width: bits),
+              arguments: [value.copy()],
+            )
+            let ones = logic.Term.Apply(
+              symbol: logic.Symbol.BitCount(count: intrinsic.Scalar.CountOnes, width: bits),
+              arguments: [value.copy()],
+            )
+            let nonzero = logic.not(logic.equal(value, right: logic.int(0)))
+            let below_highest = logic.subtract(width_term, right: leading)
+            let bits_minus_one = logic.Term.Integer(value: big_int.BigInt.of_uint64(bits - 1))
+            let low_pow = make_power(
+              mut inner_query,
+              frame,
+              base: logic.int(2),
+              exponent: logic.subtract(bits_minus_one, right: leading),
+            )
+            let high_pow = make_power(mut inner_query, frame, base: logic.int(2), exponent: below_highest)
+            [
+              logic.conjunction(
+                [
+                  logic.less_equal(logic.int(0), right: leading),
+                  logic.less_equal(leading, right: width_term),
+                  logic.less_equal(logic.int(0), right: trailing),
+                  logic.less_equal(trailing, right: width_term),
+                  logic.less_equal(logic.int(0), right: ones),
+                  logic.less_equal(ones, right: width_term),
+                ],
+              ),
+              logic.implies(
+                nonzero,
+                conclusion: logic.and(
+                  logic.less_equal(low_pow, right: value),
+                  right: logic.less(value, right: high_pow),
+                ),
+              ),
+              logic.equal(logic.equal(ones, right: logic.int(0)), right: logic.equal(value, right: logic.int(0))),
+              logic.implies(nonzero, conclusion: logic.less_equal(ones, right: below_highest)),
+              logic.implies(
+                logic.and(nonzero, right: logic.equal(logic.add(value, right: logic.int(1)), right: high_pow)),
+                conclusion: logic.equal(ones, right: below_highest),
+              ),
+              logic.implies(
+                nonzero,
+                conclusion: logic.less_equal(logic.add(trailing, right: leading), right: bits_minus_one),
+              ),
+              logic.implies(
+                logic.equal(value, right: logic.int(0)),
+                conclusion: logic.and(
+                  logic.equal(trailing, right: width_term),
+                  right: logic.equal(leading, right: width_term),
+                ),
+              ),
+            ]
+          },
+        )
+      }
+      term
+    }
+    None => fallback(mut query)
+  }
+}
+
+fn translate_conversion(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  operation: intrinsic.Scalar,
+  type_list: List[types.Type],
+  operands: List[logic.Term],
+  fallback: (fn(mut Query) -> logic.Term uses generic Granted),
+) -> logic.Term
+  uses Panic, RunForever, generic Granted
+{
+  if operation != intrinsic.Scalar.Convert || type_list.length() != 2 || operands.length() != 1 {
+    return fallback(mut query)
+  }
+  let source = type_list[0]
+  let target = type_list[1]
+  let value = operands[0]
+  if find_float_format(source) is Some(_) && types.is_builtin(language.BuiltinType.Character, target) {
+    Panic.crash(
+      "Prover: a conversion from `${types.show(source)}` to `Character`, which the language does not have",
+    )
+  }
+  if find_float_format(source) is Some(_) && find_bounds(target) is Some(target_bounds) {
+    oblige(
+      mut query,
+      frame,
+      location: locate(frame, origin: site.origin),
+      obligation: catalog.Obligation.FloatConversion(
+        at: quote_origin(frame.source, origin: site.origin),
+        target: target.copy(),
+      ),
+      goal: make_float_fits(source, target, value),
+    )
+    if find_integer_width(target) is Some(width) {
+      let is_signed = target_bounds.low < big_int.BigInt.zero()
+      let operator = if is_signed {
+        logic.Operator.FpToSbv(width: width, rounding_mode: logic.RoundingMode.TowardZero)
+      } else {
+        logic.Operator.FpToUbv(width: width, rounding_mode: logic.RoundingMode.TowardZero)
+      }
+      return logic.integer_of_bits(
+        is_signed,
+        width,
+        bits: logic.Term.Operation(operator: operator, arguments: [value.copy()]),
+      )
+    }
+    return fallback(mut query)
+  }
+  if find_bounds(source) is Some(_) {
+    if find_float_format(target) is Some(format) {
+      return make_float_of_integer(format, rounding_mode: logic.RoundingMode.NearestTiesToEven, integer: value)
+    }
+  }
+  if find_float_format(source) is Some(_) {
+    if find_float_format(target) is Some(format) {
+      return logic.Term.Operation(
+        operator: logic.Operator.ToFp(
+          exponent: format.exponent,
+          significand: format.significand,
+          rounding_mode: Some(logic.RoundingMode.NearestTiesToEven),
+        ),
+        arguments: [value.copy()],
+      )
+    }
+  }
+  if types.is_builtin(language.BuiltinType.Character, target) {
+    oblige(
+      mut query,
+      frame,
+      location: locate(frame, origin: site.origin),
+      obligation: catalog.Obligation.NotAScalarValue(at: quote_origin(frame.source, origin: site.origin)),
+      goal: make_in_range(target, term: value),
+    )
+    return value.copy()
+  }
+  fallback(mut query)
+}
+
+fn translate_float_or_bit_operation(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  operation: intrinsic.Scalar,
+  type_list: List[types.Type],
+  operands: List[logic.Term],
+  fallback: (fn(mut Query) -> logic.Term uses generic Granted),
+) -> logic.Term
+  uses Panic, RunForever, generic Granted
+{
+  if type_list.is_empty() {
+    return fallback(mut query)
+  }
+  let first_type = type_list[0]
+  match operation {
+    IeeeEqual | IeeeLess =>
+      if find_float_format(first_type) is Some(_) && operands.length() == 2 {
+        logic.Term.Operation(
+          operator: if operation == intrinsic.Scalar.IeeeEqual { logic.Operator.FpEq } else { logic.Operator.FpLt },
+          arguments: [operands[0].copy(), operands[1].copy()],
+        )
+      } else {
+        fallback(mut query)
+      }
+    SquareRoot | Floor | Ceiling | Truncate | RoundToEven =>
+      if find_float_format(first_type) is Some(_) && operands.length() == 1 {
+        let operator = match operation {
+          SquareRoot => logic.Operator.FpSqrt(rounding_mode: logic.RoundingMode.NearestTiesToEven)
+          Floor => logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.TowardNegative)
+          Ceiling => logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.TowardPositive)
+          Truncate => logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.TowardZero)
+          _ => logic.Operator.FpRoundToIntegral(rounding_mode: logic.RoundingMode.NearestTiesToEven)
+        }
+        logic.Term.Operation(operator: operator, arguments: [operands[0].copy()])
+      } else {
+        fallback(mut query)
+      }
+    FusedMultiplyAdd =>
+      if find_float_format(first_type) is Some(_) && operands.length() == 3 {
+        logic.Term.Operation(
+          operator: logic.Operator.FpFma(rounding_mode: logic.RoundingMode.NearestTiesToEven),
+          arguments: [operands[0].copy(), operands[1].copy(), operands[2].copy()],
+        )
+      } else {
+        fallback(mut query)
+      }
+    IsNan =>
+      if find_float_format(first_type) is Some(_) && operands.length() == 1 {
+        is_nan_term(operands[0])
+      } else {
+        fallback(mut query)
+      }
+    FromBits =>
+      if type_list.length() == 2 && operands.length() == 1 && find_bounds(type_list[0]) is Some(_) {
+        if find_float_format(type_list[1]) is Some(format) && find_integer_width(type_list[0]) is Some(width) {
+          logic.Term.Operation(
+            operator: logic.Operator.ToFp(
+              exponent: format.exponent,
+              significand: format.significand,
+              rounding_mode: None,
+            ),
+            arguments: [
+              logic.Term.Operation(
+                operator: logic.Operator.Int2bv(width: width),
+                arguments: [operands[0].copy()],
+              ),
+            ],
+          )
+        } else {
+          fallback(mut query)
+        }
+      } else {
+        fallback(mut query)
+      }
+    ToBits =>
+      if type_list.length() == 2 && operands.length() == 1 && find_bounds(type_list[1]) is Some(_) {
+        let source_type = type_list[0]
+        let bits_type = type_list[1]
+        if find_float_format(source_type) is Some(format) && find_integer_width(bits_type) is Some(width) {
+          let symbol = logic.Symbol.OpaqueOperation(
+            operation: intrinsic.Scalar.ToBits,
+            value_type: bits_type.copy(),
+            integer: Some(types.IntegerBits(bits: width, is_signed: false)),
+          )
+          query_declare(
+            mut query,
+            declaration: logic.Declaration.Function(
+              symbol: symbol.copy(),
+              inputs: [sort_of(source_type)],
+              output: sort_of(bits_type),
+            ),
+          )
+          let term = logic.Term.Apply(symbol: own symbol, arguments: [operands[0].copy()])
+          assume_fact(mut query, frame, term: make_in_range(bits_type, term))
+          assume_fact(
+            mut query,
+            frame,
+            term: logic.implies(
+              logic.not(is_nan_term(operands[0])),
+              conclusion: logic.equal(
+                logic.Term.Operation(
+                  operator: logic.Operator.ToFp(
+                    exponent: format.exponent,
+                    significand: format.significand,
+                    rounding_mode: None,
+                  ),
+                  arguments: [
+                    logic.Term.Operation(
+                      operator: logic.Operator.Int2bv(width: width),
+                      arguments: [term.copy()],
+                    ),
+                  ],
+                ),
+                right: operands[0],
+              ),
+            ),
+          )
+          term
+        } else {
+          fallback(mut query)
+        }
+      } else {
+        fallback(mut query)
+      }
+    MultiplyHigh =>
+      if find_bounds(first_type) is Some(_) && operands.length() == 2 {
+        if find_integer_width(first_type) is Some(bits) {
+          logic.Term.Operation(
+            operator: logic.Operator.Div,
+            arguments: [
+              logic.multiply(operands[0], right: operands[1]),
+              logic.Term.Integer(value: big_int.BigInt.one().shift_left(bits)),
+            ],
+          )
+        } else {
+          fallback(mut query)
+        }
+      } else {
+        fallback(mut query)
+      }
+    RotateLeft | RotateRight | SwapBytes =>
+      if find_bounds(first_type) is Some(_) {
+        declare_opaque_operation(mut query, frame, value_type: first_type, operation: operation, arguments: operands)
+      } else {
+        fallback(mut query)
+      }
+    _ => translate_conversion(mut query, frame, site, operation, type_list, operands, fallback)
+  }
+}
+
+fn translate_primitive_operation(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  operation: intrinsic.Scalar,
+  type_list: List[types.Type],
+  operands: List[logic.Term],
+  arguments: List[Option[core.Origin]],
+  fallback: (fn(mut Query) -> logic.Term uses generic Granted),
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever, generic Granted
+{
+  let source = frame.source
+  let location = locate(frame, origin: site.origin)
+  for ty in type_list {
+    if ty is Parameter(_) || ty is Projection(..) {
+      return make_unsupported(
+        location,
+        construct: catalog.Construct.IntrinsicAtParameter(
+          operation: intrinsic.Operation.Scalar(scalar: operation),
+          parameter: ty.copy(),
+        ),
+      )
+    }
+  }
+  let is_float = !type_list.is_empty() && find_float_format(type_list[0]) is Some(_)
+  if !type_list.is_empty() {
+    let first_type = type_list[0]
+    match operation {
+      Add =>
+        if operands.length() == 2 {
+          if is_float {
+            return Ok(
+              logic.Term.Operation(
+                operator: logic.Operator.FpAdd(rounding_mode: logic.RoundingMode.NearestTiesToEven),
+                arguments: [operands[0].copy(), operands[1].copy()],
+              ),
+            )
+          }
+          let result = translate_arithmetic(mut query, frame, site, value_type: first_type, operation: operation, left: operands[0], right: operands[1])
+          if find_bounds(first_type) is Some(_) {
+            assume_fact(mut query, frame, term: make_in_range(first_type, term: result))
+          }
+          return Ok(own result)
+        }
+      Subtract =>
+        if operands.length() == 2 {
+          if is_float {
+            return Ok(
+              logic.Term.Operation(
+                operator: logic.Operator.FpSub(rounding_mode: logic.RoundingMode.NearestTiesToEven),
+                arguments: [operands[0].copy(), operands[1].copy()],
+              ),
+            )
+          }
+          let result = translate_arithmetic(mut query, frame, site, value_type: first_type, operation: operation, left: operands[0], right: operands[1])
+          if find_bounds(first_type) is Some(_) {
+            assume_fact(mut query, frame, term: make_in_range(first_type, term: result))
+          }
+          return Ok(own result)
+        }
+      Multiply =>
+        if operands.length() == 2 {
+          if is_float {
+            return Ok(
+              logic.Term.Operation(
+                operator: logic.Operator.FpMul(rounding_mode: logic.RoundingMode.NearestTiesToEven),
+                arguments: [operands[0].copy(), operands[1].copy()],
+              ),
+            )
+          }
+          let result = translate_arithmetic(mut query, frame, site, value_type: first_type, operation: operation, left: operands[0], right: operands[1])
+          if find_bounds(first_type) is Some(_) {
+            assume_fact(mut query, frame, term: make_in_range(first_type, term: result))
+          }
+          return Ok(own result)
+        }
+      Divide | Remainder =>
+        if operands.length() == 2 {
+          if is_float && operation == intrinsic.Scalar.Divide {
+            return Ok(
+              logic.Term.Operation(
+                operator: logic.Operator.FpDiv(rounding_mode: logic.RoundingMode.NearestTiesToEven),
+                arguments: [operands[0].copy(), operands[1].copy()],
+              ),
+            )
+          }
+          if !is_float {
+            let result = translate_arithmetic(mut query, frame, site, value_type: first_type, operation: operation, left: operands[0], right: operands[1])
+            if find_bounds(first_type) is Some(_) {
+              assume_fact(mut query, frame, term: make_in_range(first_type, term: result))
+            }
+            return Ok(own result)
+          }
+        }
+      Negate =>
+        if operands.length() == 1 {
+          if is_float {
+            return Ok(logic.Term.Operation(operator: logic.Operator.FpNeg, arguments: [operands[0].copy()]))
+          }
+          let negated = logic.negate(operands[0])
+          if find_bounds(first_type) is Some(_) {
+            oblige(
+              mut query,
+              frame,
+              location,
+              obligation: catalog.Obligation.Overflow(
+                at: quote_origin(source, origin: site.origin),
+                type_value: first_type.copy(),
+              ),
+              goal: make_in_range(first_type, term: negated),
+            )
+          } else if !(first_type is Integer) {
+            return make_unsupported(location, construct: catalog.Construct.NegationOf(type_value: first_type.copy()))
+          }
+          return Ok(own negated)
+        }
+      Complement =>
+        if operands.length() == 1 {
+          return Ok(
+            declare_opaque_operation(
+              mut query,
+              frame,
+              value_type: first_type,
+              operation: intrinsic.Scalar.Complement,
+              arguments: [operands[0].copy()],
+            ),
+          )
+        }
+      ShiftLeft | ShiftRight =>
+        if operands.length() == 2 {
+          let amount_origin = if arguments.length() > 1 { arguments[1].copy() } else { None }
+          return translate_shift(
+            mut query,
+            frame,
+            site,
+            amount_origin,
+            operation,
+            value_type: first_type,
+            left: operands[0],
+            right: operands[1],
+          )
+        }
+      BitAnd | BitOr | BitXor =>
+        if operands.length() == 2 {
+          return Ok(
+            translate_bitwise(
+              mut query,
+              frame,
+              operation,
+              value_type: first_type,
+              left: operands[0],
+              right: operands[1],
+            ),
+          )
+        }
+      WrappingAdd | WrappingSubtract | WrappingMultiply =>
+        if operands.length() == 2 {
+          if find_bounds(first_type) is Some(bounds) {
+            let modulus = bounds.high.subtract(bounds.low).succ()
+            return Ok(
+              logic.add(
+                logic.Term.Integer(value: bounds.low.copy()),
+                right: logic.Term.Operation(
+                  operator: logic.Operator.Mod,
+                  arguments: [
+                    logic.subtract(
+                      compute_exact_wrapping(operation, left: operands[0], right: operands[1]),
+                      right: logic.Term.Integer(value: bounds.low.copy()),
+                    ),
+                    logic.Term.Integer(value: own modulus),
+                  ],
+                ),
+              ),
+            )
+          }
+        }
+      AddOverflows | SubtractOverflows | MultiplyOverflows =>
+        if operands.length() == 2 && find_bounds(first_type) is Some(_) {
+          return Ok(
+            logic.not(
+              make_in_range(
+                first_type,
+                term: compute_exact_wrapping(operation, left: operands[0], right: operands[1]),
+              ),
+            ),
+          )
+        }
+      Equal =>
+        if operands.length() == 2 {
+          if is_float {
+            return Ok(make_float_equal(operands[0], right: operands[1]))
+          }
+          if find_bounds(first_type) is Some(_) {
+            return Ok(logic.equal(operands[0], right: operands[1]))
+          }
+        }
+      Less =>
+        if operands.length() == 2 {
+          if is_float {
+            return Ok(make_float_less(operands[0], right: operands[1]))
+          }
+          if find_bounds(first_type) is Some(_) {
+            return Ok(logic.less(operands[0], right: operands[1]))
+          }
+        }
+      Fits =>
+        if type_list.length() == 2 && operands.length() == 1 {
+          if find_bounds(type_list[0]) is Some(_) && find_bounds(type_list[1]) is Some(_) {
+            return Ok(make_in_range(type_list[1], term: operands[0]))
+          }
+          if find_float_format(type_list[0]) is Some(_) && find_bounds(type_list[1]) is Some(_) {
+            return Ok(make_float_fits(source: type_list[0], target: type_list[1], value: operands[0]))
+          }
+        }
+      Convert =>
+        if type_list.length() == 2 && operands.length() == 1 {
+          if find_bounds(type_list[0]) is Some(_)
+            && find_bounds(type_list[1]) is Some(_)
+            && !types.is_builtin(language.BuiltinType.Character, type_list[1])
+          {
+            let opaque_term = declare_opaque_operation(
+              mut query,
+              frame,
+              value_type: type_list[1],
+              operation: intrinsic.Scalar.Convert,
+              arguments: [operands[0].copy()],
+            )
+            return Ok(
+              logic.ite(
+                make_in_range(type_list[1], term: operands[0]),
+                then_branch: operands[0],
+                else_branch: opaque_term,
+              ),
+            )
+          }
+        }
+      LeadingZeros | TrailingZeros | CountOnes =>
+        if operands.length() == 1 && find_bounds(first_type) is Some(_) {
+          return Ok(
+            translate_bit_count(
+              mut query,
+              frame,
+              operation,
+              value_type: first_type,
+              value: operands[0],
+              fallback: fallback,
+            ),
+          )
+        }
+      Discriminant =>
+        if operands.length() == 1 {
+          if find_constructors(frame.environment, value_type: first_type) is None {
+            return make_unsupported(
+              location,
+              construct: catalog.Construct.HiddenVariantOf(type_value: first_type.copy()),
+            )
+          }
+          return Ok(
+            logic.Term.Apply(
+              symbol: logic.Symbol.Discriminant(value_type: first_type.copy()),
+              arguments: [operands[0].copy()],
+            ),
+          )
+        }
+      _ => {}
+    }
+  }
+  Ok(
+    translate_float_or_bit_operation(
+      mut query,
+      frame,
+      site,
+      operation,
+      type_list,
+      operands,
+      fallback,
+    ),
+  )
+}

@@ -1,0 +1,1005 @@
+use mir.call_edges
+use mir.mir
+use prover.catalog
+use prover.logic
+use support.language
+use support.path
+use type_checker.core
+use type_checker.types
+
+type LambdaExecution(
+  called: logic.Term,
+  arguments: List[logic.Term],
+  start: QueryMark,
+  end_mark: QueryMark,
+  premises: List[logic.Term],
+  shown: List[logic.Term],
+  ended: List[FrameWithValue],
+)
+
+type MutParameterInfo(index: UInt64, local: core.Local, input_type: types.Type)
+
+type RenamedBinder(old_symbol: logic.Symbol, new_symbol: logic.Symbol)
+
+type RangeClauseData(value_type: types.Type, domain: logic.Term)
+
+fn symbol_of_term(term: logic.Term) -> Option[logic.Symbol] {
+  match term {
+    Symbol(name) | Apply(symbol: name, ..) => Some(name.copy())
+    _ => None
+  }
+}
+
+type LiftedLambda(
+  replaced: SymbolTable[logic.Term],
+  lifted_functions: SymbolTable[logic.Symbol],
+  variables: List[logic.Term],
+)
+
+fn lift_lambda_term(
+  query: mut Query,
+  frame: Frame,
+  execution: LambdaExecution,
+  parameters: List[logic.BoundVariable],
+) -> LiftedLambda
+  uses Panic, RunForever
+{
+  let declared_here = query_list_declarations_since(query, mark: execution.start)
+  var variables: List[logic.Term] = []
+  var param_sorts: List[logic.Sort] = []
+  for param in parameters {
+    mut variables.push(logic.Term.Symbol(symbol: param.symbol.copy()))
+    mut param_sorts.push(param.sort.copy())
+  }
+  var replaced: SymbolTable[logic.Term] = symbol_table_new()
+  if symbol_of_term(execution.called) is Some(name) {
+    symbol_table_replace(mut replaced, key: own name, value: logic.Term.Boolean(value: true))
+  }
+  for index in 0..execution.arguments.length() {
+    if index < variables.length() {
+      if symbol_of_term(execution.arguments[index]) is Some(name) {
+        symbol_table_replace(mut replaced, key: own name, value: variables[index].copy())
+      }
+    }
+  }
+  var lifted_functions: SymbolTable[logic.Symbol] = symbol_table_new()
+  for declaration in declared_here {
+    match declaration {
+      Constant(symbol: name, sort: sort) => {
+        let is_fresh = match query_is_made_between(query, since: execution.start, until: execution.end_mark, name: name) {
+          Some(flag) => flag
+          None => match name {
+            Lambda(definition, ..) => query_mentions_fresh_since(query, since: execution.start, term: definition)
+            _ => false
+          }
+        }
+        if !symbol_table_contains(replaced, key: name) && is_fresh {
+          let lifted = logic.Symbol.Lifted(symbol: name.copy())
+          query_declare(
+            mut query,
+            declaration: logic.Declaration.Function(
+              symbol: lifted.copy(),
+              inputs: param_sorts.copy(),
+              output: sort.copy(),
+            ),
+          )
+          symbol_table_replace(
+            mut replaced,
+            key: name.copy(),
+            value: logic.Term.Apply(symbol: own lifted, arguments: variables.copy()),
+          )
+        }
+      }
+      Function(symbol: name, inputs: inputs, output: sort) => {
+        let is_fresh = match query_is_made_between(query, since: execution.start, until: execution.end_mark, name: name) {
+          Some(flag) => flag
+          None => match name {
+            Lambda(definition, ..) => query_mentions_fresh_since(query, since: execution.start, term: definition)
+            _ => false
+          }
+        }
+        if !frame.binders.is_empty() && !symbol_table_contains(replaced, key: name) && is_fresh {
+          let lifted = logic.Symbol.Lifted(symbol: name.copy())
+          var combined_inputs = inputs.copy()
+          for s in param_sorts {
+            mut combined_inputs.push(s.copy())
+          }
+          query_declare(
+            mut query,
+            declaration: logic.Declaration.Function(
+              symbol: lifted.copy(),
+              inputs: own combined_inputs,
+              output: sort.copy(),
+            ),
+          )
+          symbol_table_replace(mut lifted_functions, key: name.copy(), value: own lifted)
+        }
+      }
+      Definition(..) | Datatype(..) => {}
+    }
+  }
+  LiftedLambda(
+    replaced: own replaced,
+    lifted_functions: own lifted_functions,
+    variables: own variables,
+  )
+}
+
+fn apply_lifting(
+  replaced: SymbolTable[logic.Term],
+  lifted_functions: SymbolTable[logic.Symbol],
+  variables: List[logic.Term],
+  term: logic.Term,
+) -> logic.Term
+  uses RunForever
+{
+  logic.map_bottom_up(
+    term,
+    transform: fn(node: logic.Term) {
+      match node {
+        Symbol(name) => match symbol_table_find(replaced, key: name) {
+          Some(replacement) => own replacement
+          None => node.copy()
+        }
+        Apply(symbol: name, arguments: applied_arguments) => match symbol_table_find(replaced, key: name) {
+          Some(replacement) => own replacement
+          None => match symbol_table_find(lifted_functions, key: name) {
+            Some(lifted) => {
+              var all_args = applied_arguments.copy()
+              for v in variables {
+                mut all_args.push(v.copy())
+              }
+              logic.Term.Apply(symbol: own lifted, arguments: own all_args)
+            }
+            None => node.copy()
+          }
+        }
+        _ => node.copy()
+      }
+    },
+  )
+}
+
+fn add_quantified_theorem(
+  query: mut Query,
+  frame: Frame,
+  capture_free: Bool,
+  because: TheoremReason,
+  stated: logic.Term,
+)
+  uses Panic, RunForever
+{
+  if frame.bound.is_empty() || capture_free {
+    query_add_theorem(mut query, because, theorem_term: stated)
+  } else if close_over_binders(frame, term: stated) is Some(closed) {
+    query_add_theorem(mut query, because, theorem_term: closed)
+  }
+}
+
+fn generalize_lambda(
+  query: mut Query,
+  frame: Frame,
+  capture_free: Bool,
+  function_type: types.FunctionType,
+  term: logic.Term,
+  execution: LambdaExecution,
+  states_application: Bool,
+  mut_parameters: List[MutParameterInfo],
+)
+  uses Panic, RunForever
+{
+  let vars = make_relation_variables(
+    function_type,
+    label: "lambda",
+    numbers: [query_take_fresh_number(mut query)],
+  )
+  var parameters = vars.inputs.copy()
+  if !states_application {
+    for entry in vars.changed {
+      mut parameters.push(entry.variable.copy())
+    }
+    for ret in vars.returned {
+      mut parameters.push(ret.copy())
+    }
+  }
+  let lifted = lift_lambda_term(mut query, frame, execution, parameters)
+  let replaced = lifted.replaced
+  let lifted_functions = lifted.lifted_functions
+  let variables = lifted.variables
+  let premise = apply_lifting(replaced, lifted_functions, variables, term: logic.conjunction(execution.premises))
+  var statements: List[logic.Term] = []
+  for shown in execution.shown {
+    mut statements.push(apply_lifting(replaced, lifted_functions, variables, term: shown))
+  }
+  if states_application {
+    let applied = apply_function(function_type, callee: term, arguments: vars.entries)
+    for exit_entry in execution.ended {
+      if exit_entry.value is Some(value) {
+        let lifted_cond = apply_lifting(replaced, lifted_functions, variables, term: exit_entry.frame.condition)
+        let lifted_val = apply_lifting(replaced, lifted_functions, variables, term: value)
+        mut statements.push(logic.implies(lifted_cond, conclusion: logic.equal(applied, right: lifted_val)))
+      }
+    }
+    for statement in statements {
+      add_quantified_theorem(
+        mut query,
+        frame,
+        capture_free,
+        because: TheoremReason.GeneralizesAnExecution,
+        stated: logic.make_forall(
+          parameters,
+          trigger: [],
+          body: logic.implies(premise, conclusion: statement),
+        ),
+      )
+    }
+  } else {
+    let holds = make_callback_ensures(
+      function_type,
+      callee: term,
+      entries: vars.entries,
+      exits: vars.exits,
+      result_term: vars.result,
+    )
+    var exit_conditions: List[logic.Term] = []
+    for exit_entry in execution.ended {
+      let lifted_cond = apply_lifting(replaced, lifted_functions, variables, term: exit_entry.frame.condition)
+      mut exit_conditions.push(lifted_cond.copy())
+      var conjuncts: List[logic.Term] = []
+      for changed_var in vars.changed {
+        for mut_param in mut_parameters {
+          if mut_param.index == changed_var.index {
+            if exit_entry.frame.locals.get(LocalKey.CoreLocal(local: mut_param.local.copy())) is Some(final_val) {
+              mut conjuncts.push(
+                logic.equal(
+                  logic.Term.Symbol(symbol: changed_var.variable.symbol.copy()),
+                  right: apply_lifting(replaced, lifted_functions, variables, term: final_val),
+                ),
+              )
+            }
+          }
+        }
+      }
+      if vars.returned.length() == 1 {
+        if exit_entry.value is Some(value) {
+          mut conjuncts.push(
+            logic.equal(
+              logic.Term.Symbol(symbol: vars.returned[0].symbol.copy()),
+              right: apply_lifting(replaced, lifted_functions, variables, term: value),
+            ),
+          )
+        }
+      }
+      mut statements.push(logic.implies(lifted_cond, conclusion: logic.conjunction(conjuncts)))
+    }
+    mut statements.push(logic.disjunction(exit_conditions))
+    for statement in statements {
+      add_quantified_theorem(
+        mut query,
+        frame,
+        capture_free,
+        because: TheoremReason.GeneralizesAnExecution,
+        stated: logic.make_forall(
+          parameters,
+          trigger: [holds.copy()],
+          body: logic.implies(holds, conclusion: logic.implies(premise, conclusion: statement)),
+        ),
+      )
+    }
+  }
+}
+
+fn bind_lambda_parameters(frame: Frame, code: mir.Body, terms: List[logic.Term]) -> Frame
+  uses Panic, RunForever
+{
+  var inside = frame.copy()
+  let count = if code.parameters.length() < terms.length() {
+    code.parameters.length()
+  } else {
+    terms.length()
+  }
+  for index in 0..count {
+    let parameter = code.parameters[index]
+    let info = read_local_info(code.locals, local: parameter)
+    inside = bind_local(
+      inside,
+      key: make_local_key(code.locals, local: parameter),
+      value_type: substitute_type(inside, value_type: info.local_type),
+      term: terms[index],
+    )
+  }
+  inside
+}
+
+fn run_lambda_body(
+  query: mut Query,
+  frame: Frame,
+  lambdas: List[mir.Body],
+  body: mir.Body,
+  value_type: types.Type,
+  is_ghost: Option[Bool] = None,
+  parameter_terms: Option[List[logic.Term]] = None,
+) -> Result[Option[FrameTerm], ProverAbort]
+  uses Panic, RunForever
+{
+  var inside = enter_body(
+    frame,
+    remove_temporaries: true,
+    is_ghost: is_ghost,
+    available: Some(types.no_capabilities()),
+  )
+  if parameter_terms is Some(terms) {
+    inside = bind_lambda_parameters(inside, code: body, terms: terms)
+  }
+  let exits = tag_foreign_unsupported(frame, outcome: read_body(mut query, start: inside, lambdas: lambdas, body: body))?
+  var reversed_returns: List[FrameWithValue] = []
+  var index = exits.returns.length()
+  while index > 0
+    invariant index <= exits.returns.length()
+  {
+    index -= 1
+    let exit_entry = exits.returns[index]
+    mut reversed_returns.push(
+      FrameWithValue(frame: exit_entry.frame.copy(), value: exit_entry.returned.copy()),
+    )
+  }
+  match join_frames_with_values(mut query, frames: reversed_returns, value_type: Some(value_type.copy()))? {
+    Some(joined) => match joined.value {
+      Some(term) => Ok(Some(FrameTerm(frame: copy_costs(from_frame: joined.frame, frame: frame), term: term.copy())))
+      None => Ok(None)
+    }
+    None => Ok(None)
+  }
+}
+
+fn run_code(
+  query: mut Query,
+  frame: Frame,
+  code: mir.Tree,
+  value_type: types.Type,
+) -> Result[FrameTerm, ProverAbort]
+  uses Panic, RunForever
+{
+  match run_lambda_body(mut query, frame, lambdas: code.lambdas, body: code.body, value_type: value_type)? {
+    Some(returned) => Ok(own returned)
+    None =>
+      Ok(
+        FrameTerm(
+          frame: frame.copy(),
+          term: arrive(mut query, frame, prefix: "unfinished", value_type: value_type),
+        ),
+      )
+  }
+}
+
+fn list_captured_locals(written: LambdaCode) -> List[core.Local]
+  uses Panic
+{
+  var captured: List[core.Local] = []
+  for capture in written.code.captures {
+    if read_local_info(written.code.locals, local: capture).kind is Source(local, ..) {
+      mut captured.push(local.copy())
+    }
+  }
+  captured
+}
+
+fn find_renamed_symbol(renamed: List[RenamedBinder], symbol: logic.Symbol) -> Option[logic.Symbol]
+  uses RunForever
+{
+  var index = renamed.length()
+  while index > 0
+    invariant index <= renamed.length()
+  {
+    index -= 1
+    if logic.equal_symbol(renamed[index].old_symbol, right: symbol) {
+      return Some(renamed[index].new_symbol.copy())
+    }
+  }
+  None
+}
+
+fn canonicalize_walk(
+  count: mut UInt64,
+  renamed: List[RenamedBinder],
+  term: logic.Term,
+) -> logic.Term
+  uses RunForever
+{
+  match term {
+    Symbol(name) => match find_renamed_symbol(renamed, symbol: name) {
+      Some(other) => logic.Term.Symbol(symbol: own other)
+      None => logic.Term.Symbol(symbol: name.copy())
+    }
+    Forall(variables, triggers, body) => {
+      var next_renamed = renamed.copy()
+      var new_vars: List[logic.BoundVariable] = []
+      var index = variables.length()
+      var reversed_vars: List[logic.BoundVariable] = []
+      while index > 0
+        invariant index <= variables.length()
+      {
+        index -= 1
+        count = count.saturating_add(1)
+        let other = make_variable_symbol("binder", numbers: [count])
+        mut reversed_vars.push(logic.BoundVariable(symbol: other.copy(), sort: variables[index].sort.copy()))
+        mut next_renamed.push(
+          RenamedBinder(old_symbol: variables[index].symbol.copy(), new_symbol: own other),
+        )
+      }
+      var rev_idx = reversed_vars.length()
+      while rev_idx > 0
+        invariant rev_idx <= reversed_vars.length()
+      {
+        rev_idx -= 1
+        mut new_vars.push(reversed_vars[rev_idx].copy())
+      }
+      var new_triggers: List[logic.Term] = []
+      for trig in triggers {
+        mut new_triggers.push(canonicalize_walk(mut count, renamed: next_renamed, term: trig))
+      }
+      logic.Term.Forall(
+        variables: own new_vars,
+        triggers: own new_triggers,
+        body: canonicalize_walk(mut count, renamed: next_renamed, term: body),
+      )
+    }
+    Exists(variables, body) => {
+      var next_renamed = renamed.copy()
+      var new_vars: List[logic.BoundVariable] = []
+      var index = variables.length()
+      var reversed_vars: List[logic.BoundVariable] = []
+      while index > 0
+        invariant index <= variables.length()
+      {
+        index -= 1
+        count = count.saturating_add(1)
+        let other = make_variable_symbol("binder", numbers: [count])
+        mut reversed_vars.push(logic.BoundVariable(symbol: other.copy(), sort: variables[index].sort.copy()))
+        mut next_renamed.push(
+          RenamedBinder(old_symbol: variables[index].symbol.copy(), new_symbol: own other),
+        )
+      }
+      var rev_idx = reversed_vars.length()
+      while rev_idx > 0
+        invariant rev_idx <= reversed_vars.length()
+      {
+        rev_idx -= 1
+        mut new_vars.push(reversed_vars[rev_idx].copy())
+      }
+      logic.Term.Exists(
+        variables: own new_vars,
+        body: canonicalize_walk(mut count, renamed: next_renamed, term: body),
+      )
+    }
+    Apply(symbol, arguments) => {
+      var mapped: List[logic.Term] = []
+      for argument in arguments {
+        mut mapped.push(canonicalize_walk(mut count, renamed, term: argument))
+      }
+      logic.Term.Apply(symbol: symbol.copy(), arguments: own mapped)
+    }
+    Operation(operator, arguments) => {
+      var mapped: List[logic.Term] = []
+      for argument in arguments {
+        mut mapped.push(canonicalize_walk(mut count, renamed, term: argument))
+      }
+      logic.Term.Operation(operator: operator, arguments: own mapped)
+    }
+    Is(constructor, argument) =>
+      logic.Term.Is(
+        constructor: constructor.copy(),
+        argument: canonicalize_walk(mut count, renamed, term: argument),
+      )
+    Integer(_) | Boolean(_) | Bits(..) => term.copy()
+  }
+}
+
+fn compute_range_clause(
+  query: mut Query,
+  frame: Frame,
+  function_type: types.FunctionType,
+  stated: Option[FoundCallback],
+  bound_names: List[logic.Symbol],
+  entries: List[logic.Term],
+  value_type: types.Type,
+) -> Result[Option[RangeClauseData], ProverAbort]
+  uses Panic, RunForever
+{
+  let substituted = substitute_type(frame, value_type)
+  if types.list_value_ranges(substituted).is_empty() {
+    return Ok(None)
+  }
+  let inner = without_obligations(with_bound(frame, bound: bound_names))
+  let inner_stated = match stated {
+    Some(found) =>
+      Some(
+        FoundCallback(
+          source: found.source.copy(),
+          frame: with_bound(found.frame, bound: bound_names),
+          callback: found.callback.copy(),
+        ),
+      )
+    None => None
+  }
+  let mark = query_mark(query)
+  query_push_scope(mut query, symbols: bound_names)
+  let outcome: Result[logic.Term, ProverAbort] = {
+    var valid_parts: List[logic.Term] = []
+    for index in 0..function_type.inputs.length() {
+      if index >= entries.length() {
+        break
+      }
+      let input_type = substitute_type(inner, value_type: function_type.inputs[index].value)
+      let valid = make_validity(
+        mut query,
+        frame: inner,
+        assuming: true,
+        includes_ranges: true,
+        value_type: input_type,
+        term: entries[index],
+      )?
+      mut valid_parts.push(own valid)
+    }
+    let reqs = read_parameter_requires(mut query, stated: inner_stated, arguments: entries)?
+    Ok(logic.and(logic.conjunction(valid_parts), right: conjoin_quoted_terms(reqs)))
+  }
+  let _ = query_pop_scope(mut query)
+  let domain = outcome?
+  if query_mentions_fresh_since(query, since: mark, term: domain) {
+    return Ok(None)
+  }
+  Ok(Some(RangeClauseData(value_type: own substituted, domain: own domain)))
+}
+
+fn find_lambda_definition(
+  query: mut Query,
+  frame: Frame,
+  function_type: types.FunctionType,
+  written: LambdaCode,
+  stated: Option[FoundCallback],
+) -> Result[Option[logic.Term], ProverAbort]
+  uses Panic, RunForever
+{
+  if !written.code.is_functional {
+    return Ok(None)
+  }
+  let bound = make_input_variables(function_type, label: "parameter", numbers: [frame.bound.length()])
+  var bound_names: List[logic.Symbol] = []
+  var entries: List[logic.Term] = []
+  for variable in bound {
+    mut bound_names.push(variable.symbol.copy())
+    mut entries.push(logic.Term.Symbol(symbol: variable.symbol.copy()))
+  }
+  let supposed = suppose(mut query, frame, label: "explored")
+  let mark = query_mark(query)
+  let eval_frame = without_obligations(
+    with_bound(with_result(stop_counting(supposed.frame), result_term: None), bound: bound_names),
+  )
+  let evaluated = match
+    run_lambda_body(
+      mut query,
+      frame: eval_frame,
+      lambdas: written.lambdas,
+      body: written.code,
+      value_type: substitute_type(frame, value_type: function_type.output),
+      parameter_terms: Some(entries.copy()),
+    )
+  {
+    Ok(result) => own result
+    Err(Unsupported(_)) => None
+    Err(BlocksCreditedPotential(blocked)) =>
+      return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: own blocked))
+  }
+  let quantified = list_binder_names(frame)
+  var enclosing_parameters: List[logic.Symbol] = []
+  for sym in frame.bound {
+    if !contains_symbol(quantified, target: sym) {
+      mut enclosing_parameters.push(sym.copy())
+    }
+  }
+  match evaluated {
+    Some(eval_result) => {
+      if query_mentions_fresh_since(query, since: mark, term: eval_result.term)
+        || logic.mentions(enclosing_parameters, term: eval_result.term)
+      {
+        return Ok(None)
+      }
+      let defined = logic.replace(
+        from: supposed.hypothesis,
+        into: logic.Term.Boolean(value: true),
+        term: eval_result.term,
+      )
+      let range_clause = match written.code.value_type {
+        Some(val_type) => {
+          let sub_type = substitute_type(frame, value_type: val_type)
+          if types.list_value_ranges(sub_type).is_empty() {
+            None
+          } else {
+            match compute_range_clause(mut query, frame, function_type, stated, bound_names, entries, value_type: val_type)? {
+              Some(clause) => Some(own clause)
+              None => return Ok(None)
+            }
+          }
+        }
+        None => None
+      }
+      var named_by_position: List[logic.BoundVariable] = []
+      var param_renaming: List[RenamedBinder] = []
+      var named_terms: List[logic.Term] = []
+      var bound_sorts: List[logic.Sort] = []
+      for index in 0..bound.length() {
+        let by_pos = make_variable_symbol("parameter", numbers: [index])
+        mut named_by_position.push(
+          logic.BoundVariable(symbol: by_pos.copy(), sort: bound[index].sort.copy()),
+        )
+        mut param_renaming.push(
+          RenamedBinder(old_symbol: bound[index].symbol.copy(), new_symbol: by_pos.copy()),
+        )
+        mut named_terms.push(logic.Term.Symbol(symbol: own by_pos))
+        mut bound_sorts.push(bound[index].sort.copy())
+      }
+      var count: UInt64 = 0
+      let defined_by_position = canonicalize_walk(mut count, renamed: param_renaming, term: defined)
+      let symbol = logic.Symbol.Lambda(
+        sorts: own bound_sorts,
+        definition: defined_by_position.copy(),
+      )
+      let filtered = filter_binders(
+        frame,
+        keep: fn(entry: BinderEntry) {
+          logic.mentions([entry.symbol.copy()], term: defined_by_position)
+        },
+      )
+      let term = declare_value_symbol(
+        mut query,
+        frame: filtered,
+        name: symbol,
+        sort: sort_of(types.Type.Function(function_type: function_type.copy())),
+      )
+      add_theorem(
+        mut query,
+        frame,
+        because: TheoremReason.Defines(subject: term.copy()),
+        theorem_term: logic.make_forall(
+          named_by_position,
+          trigger: [],
+          body: logic.equal(
+            apply_function(function_type, callee: term, arguments: named_terms),
+            right: defined_by_position,
+          ),
+        ),
+      )
+      if range_clause is Some(clause) {
+        let application = apply_function(function_type, callee: term, arguments: entries)
+        assume_fact(
+          mut query,
+          frame,
+          term: logic.make_forall(
+            bound,
+            trigger: [],
+            body: logic.implies(
+              clause.domain,
+              conclusion: make_in_range(clause.value_type, term: application),
+            ),
+          ),
+        )
+      }
+      Ok(Some(own term))
+    }
+    None => Ok(None)
+  }
+}
+
+fn read_lambda(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  written: LambdaCode,
+  stated: Option[FoundCallback],
+  capture_free: Bool = false,
+) -> Result[FrameTerm, ProverAbort]
+  uses Panic, RunForever
+{
+  let location = locate(frame, origin: site.origin)
+  let ty = substitute_type(frame, value_type: site.site_type)
+  let function_type = match ty {
+    Function(fn_type) => fn_type.copy()
+    _ => Panic.crash("Prover: a lambda of type ${types.show(ty)}")
+  }
+  if written.code.parameters.length() != function_type.inputs.length() {
+    Panic.crash("Prover: a lambda whose parameters do not match ${types.show(ty)}")
+  }
+  let may_abort = call_edges.body_may_abort(
+    frame.environment.context.call_context,
+    instance: frame.substitution,
+    lambdas: written.lambdas,
+    body: written.code,
+    may_abort: fn(target: path.ItemPath) {
+      context_may_abort(frame.environment.context, item_path: target)
+    },
+  )
+  if frame.makes_obligations && types.states_no_allocation(function_type.costs) && may_abort {
+    oblige(
+      mut query,
+      frame,
+      location,
+      obligation: catalog.Obligation.MayNotReturnUnderNoAllocation(
+        returning: catalog.Returning.ThisLambda,
+      ),
+      goal: logic.Term.Boolean(value: false),
+    )
+  }
+  let states_application = is_callback_in_the_logic(function_type) && !may_abort
+  if !frame.makes_obligations && frame.spent.is_empty() && states_application {
+    if find_lambda_definition(mut query, frame, function_type, written, stated)? is Some(term) {
+      if find_logic_link(function_type, term) is Some(link) {
+        add_quantified_theorem(mut query, frame, capture_free, because: TheoremReason.Lemma, stated: link)
+      }
+      return Ok(FrameTerm(frame: frame.copy(), term: own term))
+    }
+  }
+  let supposed = suppose(mut query, frame, label: "called")
+  let inside_base = with_result(supposed.frame, result_term: None)
+  let start_mark = query_mark(query)
+  let arguments = declare_callback_arguments(mut query, frame: inside_base, inputs: function_type.inputs)?
+  for req in read_parameter_requires(mut query, stated, arguments)? {
+    assume_fact(mut query, frame: inside_base, term: req.term)
+  }
+  let entered_counters = enter_lambda_counters(mut query, inside: inside_base, function_type: function_type, body: written.code)?
+  let counters = entered_counters.counters
+  let inside = entered_counters.frame
+  var mut_parameters: List[MutParameterInfo] = []
+  for index in 0..written.code.parameters.length() {
+    let parameter = written.code.parameters[index]
+    let input = function_type.inputs[index]
+    if input.mode == language.Mode.Mut {
+      if read_local_info(written.code.locals, local: parameter).kind is Source(local, ..) {
+        mut mut_parameters.push(
+          MutParameterInfo(
+            index: index,
+            local: local.copy(),
+            input_type: substitute_type(frame, value_type: input.value),
+          ),
+        )
+      }
+    }
+  }
+  let body_mark = query_mark(query)
+  let premises = query_list_facts_since(query, mark: start_mark)
+  let available = decide_available_capabilities(
+    frame.environment.context,
+    current: frame.environment.current,
+    condition: frame.environment.condition,
+    uses_set: function_type.used_capabilities,
+  )
+  let terminates = !types.may_use(
+    types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever),
+    available,
+  )
+  let body_frame = bind_lambda_parameters(
+    enter_body(
+      inside,
+      remove_temporaries: true,
+      available: Some(own available),
+      terminates: Some(terminates),
+    ),
+    code: written.code,
+    terms: arguments,
+  )
+  let body_exits = read_body(mut query, start: body_frame, lambdas: written.lambdas, body: written.code)?
+  var exits: List[Frame] = []
+  var ended: List[FrameWithValue] = []
+  for ret in body_exits.returns {
+    mut exits.push(ret.frame.copy())
+    mut ended.push(FrameWithValue(frame: ret.frame.copy(), value: ret.returned.copy()))
+  }
+  let output_type = substitute_type(frame, value_type: function_type.output)
+  for entry in ended {
+    if entry.value is Some(ret_term) {
+      check_valid(
+        mut query,
+        frame: entry.frame,
+        location: location,
+        value_type: output_type,
+        term: ret_term,
+        deep: true,
+        moment: catalog.InvariantMoment.LambdaResult,
+      )?
+    }
+    for mut_param in mut_parameters {
+      if entry.frame.locals.get(LocalKey.CoreLocal(local: mut_param.local.copy())) is Some(term) {
+        check_valid(
+          mut query,
+          frame: entry.frame,
+          location: location,
+          value_type: mut_param.input_type,
+          term: term,
+          deep: true,
+          moment: catalog.InvariantMoment.LambdaMutParameter,
+        )?
+      }
+    }
+    var exit_values: List[logic.Term] = []
+    for index in 0..arguments.length() {
+      var found_final: Option[logic.Term] = None
+      for mut_param in mut_parameters {
+        if mut_param.index == index {
+          if entry.frame.locals.get(LocalKey.CoreLocal(local: mut_param.local.copy())) is Some(term) {
+            found_final = Some(term.copy())
+          }
+        }
+      }
+      match found_final {
+        Some(final_val) => mut exit_values.push(final_val.copy())
+        None => mut exit_values.push(arguments[index].copy())
+      }
+    }
+    let result_opt = match entry.value {
+      Some(res) => Some(res.copy())
+      None =>
+        if !function_returns_value(function_type) {
+          Some(logic.Term.Apply(symbol: logic.Symbol.Unit, arguments: []))
+        } else {
+          None
+        }
+    }
+    if result_opt is Some(result_term) {
+      for ens in read_parameter_ensures(mut query, stated, entries: arguments, exits: exit_values, result_term: result_term)? {
+        oblige(
+          mut query,
+          frame: entry.frame,
+          location: location,
+          obligation: catalog.Obligation.LambdaPromise(promise: ens.quoted.copy()),
+          goal: ens.term,
+        )
+      }
+    }
+  }
+  let inferred_bounds = check_lambda_exits(
+    mut query,
+    counters,
+    exits,
+    location,
+    lambda_type: ty,
+    mark: body_mark,
+  )
+  let end_mark = query_mark(query)
+  let shown = query_list_facts_since(query, mark: body_mark)
+  let execution = LambdaExecution(
+    called: supposed.hypothesis.copy(),
+    arguments: own arguments,
+    start: start_mark,
+    end_mark: end_mark,
+    premises: own premises,
+    shown: own shown,
+    ended: own ended,
+  )
+  let captures = list_captured_locals(written)
+  let defined_opt = if states_application && (frame.makes_obligations || !frame.spent.is_empty()) {
+    find_lambda_definition(mut query, frame, function_type, written, stated)?
+  } else {
+    None
+  }
+  let term = match defined_opt {
+    Some(def_term) =>
+      if !(frame.makes_obligations && has_another_lambda_cost(query, term: def_term, captures: captures, bounds: inferred_bounds)) {
+        def_term.copy()
+      } else {
+        let arrived = arrive(mut query, frame, prefix: "lambda", value_type: ty)
+        generalize_lambda(
+          mut query,
+          frame,
+          capture_free,
+          function_type,
+          term: arrived,
+          execution: execution,
+          states_application: states_application,
+          mut_parameters: mut_parameters,
+        )
+        own arrived
+      }
+    None => {
+      let arrived = arrive(mut query, frame, prefix: "lambda", value_type: ty)
+      generalize_lambda(
+        mut query,
+        frame,
+        capture_free,
+        function_type,
+        term: arrived,
+        execution: execution,
+        states_application: states_application,
+        mut_parameters: mut_parameters,
+      )
+      own arrived
+    }
+  }
+  if states_application {
+    if find_logic_link(function_type, term) is Some(link) {
+      add_quantified_theorem(mut query, frame, capture_free, because: TheoremReason.Lemma, stated: link)
+    }
+  }
+  note_lambda_record(mut query, frame, counters, term, captures, bounds: inferred_bounds)
+  Ok(FrameTerm(frame: frame.copy(), term: own term))
+}
+
+fn translate_lambda(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  written: LambdaCode,
+  stated: Option[FoundCallback],
+) -> Result[FrameTerm, ProverAbort]
+  uses Panic, RunForever
+{
+  if !frame.bound.is_empty() {
+    var all_capture_free = true
+    for capture in list_captured_locals(written) {
+      match frame.locals.get(LocalKey.CoreLocal(local: capture.copy())) {
+        Some(term) => {
+          if logic.mentions(frame.bound, term) {
+            all_capture_free = false
+          }
+        }
+        None => {
+          all_capture_free = false
+        }
+      }
+    }
+    if all_capture_free {
+      let result = read_lambda(
+        mut query,
+        frame: outside_binders(frame, clear_binders: true),
+        site: site,
+        written: written,
+        stated: stated,
+        capture_free: true,
+      )?
+      return Ok(FrameTerm(frame: frame.copy(), term: result.term.copy()))
+    }
+  }
+  read_lambda(mut query, frame, site, written, stated)
+}
+
+fn make_passed_values(
+  query: mut Query,
+  frame: Frame,
+  at: core.Origin,
+  callee: Callee,
+  arguments: List[CallArgument],
+) -> Result[List[Passed], ProverAbort]
+  uses Panic, RunForever
+{
+  var known: List[PositionTerm] = []
+  for argument in arguments {
+    if argument is ValueArgument(passed) {
+      mut known.push(PositionTerm(position: passed.position, term: passed.term.copy()))
+    }
+  }
+  var passed_list: List[Passed] = []
+  for argument in arguments {
+    match argument {
+      ValueArgument(passed) => {
+        check_passed_callback(mut query, frame, at, callee, passed, arguments: known)?
+        mut passed_list.push(passed.copy())
+      }
+      LambdaArgument(position, mode, site, lambda) => {
+        let stated = find_callee_callback(mut query, frame, callee, position, known)
+        let translated = translate_lambda(mut query, frame, site, written: lambda, stated: stated)?
+        mut known.push(PositionTerm(position: position, term: translated.term.copy()))
+        mut passed_list.push(
+          Passed(
+            position: position,
+            mode: mode,
+            origin: Some(site.origin.copy()),
+            passed_place: None,
+            value_type: substitute_type(frame, value_type: site.site_type),
+            declared_type: substitute_declared_type(frame, value_type: site.site_type),
+            term: translated.term.copy(),
+          ),
+        )
+      }
+    }
+  }
+  Ok(own passed_list)
+}

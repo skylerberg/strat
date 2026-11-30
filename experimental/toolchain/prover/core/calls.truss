@@ -1,0 +1,1270 @@
+use mir.mir
+use prover.catalog
+use prover.logic
+use standard_library.intrinsic
+use standard_library.well_known
+use support.big_int
+use support.language
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type AppliedCall(frame: Frame, result: logic.Term, end_lend: Option[EndLend])
+
+type HavocMutResult(
+  after: Frame,
+  written: List[PositionTerm],
+  pending_checks: List[ChangedElementCheck],
+)
+
+type ModelledCall =
+  | ByContract(applied: AppliedCall)
+  | WithoutContract(returned: Option[FrameTerm])
+  | LentWithoutContract(applied: AppliedCall)
+
+fn name_call_term(query: mut Query, value_type: types.Type, term: logic.Term) -> logic.Term
+  uses Panic, RunForever
+{
+  let holds_call = logic.exists_subterm(
+    term,
+    predicate: fn(subterm: logic.Term) {
+      match subterm {
+        Apply(symbol: Function(..) | Limited(..), ..) => true
+        _ => false
+      }
+    },
+  )
+  if !holds_call {
+    return term.copy()
+  }
+  let symbol = logic.Symbol.NamedTerm(term: term.copy())
+  let named = logic.Term.Symbol(symbol: symbol.copy())
+  if query_begin_once(mut query, stated: Stated.ValueOf(symbol: symbol.copy())) {
+    query_declare(
+      mut query,
+      declaration: logic.Declaration.Constant(symbol: own symbol, sort: sort_of(value_type)),
+    )
+    query_define(mut query, defined: named, value: term)
+  }
+  named
+}
+
+fn find_written_value(written: List[PositionTerm], passed: Passed) -> logic.Term {
+  match find_position_term(written, position: passed.position) {
+    Some(term) => term.copy()
+    None => passed.term.copy()
+  }
+}
+
+fn havoc_mut_arguments(
+  query: mut Query,
+  frame: Frame,
+  values: List[Passed],
+  list_modified: (fn(mut Query, UInt64) -> Option[List[types.Modified]] uses generic Granted),
+) -> Result[HavocMutResult, ProverAbort]
+  uses Panic, RunForever, generic Granted
+{
+  var current = frame.copy()
+  var written: List[PositionTerm] = []
+  var pending_checks: List[ChangedElementCheck] = []
+  for passed in values {
+    if passed.mode == language.Mode.Mut {
+      if passed.passed_place is Some(place_info) {
+        let changed = match list_modified(mut query, passed.position) {
+          Some(parts) => havoc_modified_parts(mut query, frame: current, value_type: passed.value_type, before: passed.term, parts: parts)?
+          None => None
+        }
+        let term = match changed {
+          Some(modified_term) => modified_term.copy()
+          None => arrive(mut query, frame: current, prefix: "changed", value_type: passed.value_type)
+        }
+        let write_result = write_passed_place(mut query, frame: current, place_info: place_info, new_value: term)?
+        current = write_result.frame.copy()
+        mut written.push(PositionTerm(position: passed.position, term: own term))
+        for check in write_result.pending_checks {
+          mut pending_checks.push(check.copy())
+        }
+      }
+    }
+  }
+  Ok(
+    HavocMutResult(
+      after: own current,
+      written: own written,
+      pending_checks: own pending_checks,
+    ),
+  )
+}
+
+fn flush_element_checks(
+  query: mut Query,
+  after: Frame,
+  checks: List[ChangedElementCheck],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  for check in checks {
+    check_changed_element(
+      mut query,
+      frame: restrict_frame(after, condition: check.condition),
+      origin: check.origin,
+      element_type: check.element_type,
+      element: check.element,
+    )?
+  }
+  Ok(Unit)
+}
+
+fn find_lacked_capability(
+  available: types.CapabilitySet,
+  callee: Callee,
+  substitution: types.Substitution,
+  conditional: mir.ConditionalUse,
+) -> Option[types.Capability]
+  uses RunForever
+{
+  let substituted = types.substitute_capabilities(
+    substitution,
+    capabilities: types.make_capability_set([conditional.target_capability.copy()]),
+  )
+  for raw in types.list_capabilities(substituted) {
+    let cap = types.find_base(raw)
+    if !types.may_use(cap, available) && !types.has_capability(cap, callee.uses_capabilities) {
+      return Some(own cap)
+    }
+  }
+  None
+}
+
+fn list_passed_arguments(values: List[Passed]) -> List[PositionTerm] {
+  var result: List[PositionTerm] = []
+  for passed in values {
+    mut result.push(PositionTerm(position: passed.position, term: passed.term.copy()))
+  }
+  result
+}
+
+fn read_entry_frame_for_call(
+  definition: CalleeDefinition,
+  values: List[Passed],
+  base: Frame,
+  clauses: Clauses,
+) -> Frame
+  uses Panic, RunForever
+{
+  make_entry_frame(
+    base,
+    clauses,
+    arguments: list_passed_arguments(values),
+    substitution: apply_clause_substitution(definition.substitutions, clauses),
+  )
+}
+
+fn oblige_preconditions(
+  query: mut Query,
+  frame: Frame,
+  callee: Callee,
+  definition: CalleeDefinition,
+  contract: Contract,
+  values: List[Passed],
+  location: catalog.Location,
+  origin: core.Origin,
+  recursive_callee: Option[path.ItemPath],
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  if recursive_callee is Some(recursive) {
+    let callee_entry = read_entry_frame_for_call(definition, values, base: frame, clauses: contract.callee_clauses)
+    check_recursive_call(
+      mut query,
+      frame,
+      location,
+      origin,
+      item_path: definition.item_path,
+      clauses: contract.callee_clauses,
+      is_self_call: path.equal(recursive, right: frame.environment.node),
+      callee_entry: callee_entry,
+    )?
+  }
+  let call_info = catalog.Call(at: location.copy(), callee: Some(definition.item_path.copy()))
+  let precondition_clauses = select_precondition_clauses(contract)
+  let required = if contains_path(frame.callees_whose_requires_are_read, target: definition.item_path) {
+    logic.Term.Boolean(value: true)
+  } else {
+    let entry = guard_requires(
+      read_entry_frame_for_call(definition, values, base: frame, clauses: precondition_clauses),
+      item_path: definition.item_path,
+    )
+    var req_terms: List[logic.Term] = []
+    for requirement in precondition_clauses.preconditions {
+      let clause = requirement.clause
+      let evaluated = read_specification(mut query, frame: entry, formula: clause)?
+      let quoted = quote_origin(precondition_clauses.callee, origin: clause.origin)
+      oblige(
+        mut query,
+        frame,
+        location,
+        obligation: catalog.Obligation.PreconditionMayFail(
+          clause: quoted.copy(),
+          call: call_info.copy(),
+        ),
+        goal: evaluated.term,
+        cited: Some(own quoted),
+        holds_when: Some(clause.holds_when),
+      )
+      mut req_terms.push(evaluated.term.copy())
+    }
+    logic.conjunction(req_terms)
+  }
+  let callee_sub = apply_clause_substitution(definition.substitutions, clauses: contract.callee_clauses)
+  for conditional in contract.callee_clauses.conditional_uses {
+    if find_lacked_capability(frame.available, callee, substitution: callee_sub, conditional: conditional) is Some(cap) {
+      let entry = read_entry_frame_for_call(definition, values, base: frame, clauses: contract.callee_clauses)
+      for requirement in conditional.unless_requirements {
+        let clause = requirement.clause
+        let evaluated = read_specification(mut query, frame: entry, formula: clause)?
+        let quoted = quote_origin(contract.callee_clauses.callee, origin: clause.origin)
+        oblige(
+          mut query,
+          frame,
+          location,
+          obligation: catalog.Obligation.PreconditionMayUse(
+            capability_value: cap.copy(),
+            clause: quoted.copy(),
+            call: call_info.copy(),
+          ),
+          goal: evaluated.term,
+          cited: Some(own quoted),
+        )
+      }
+    }
+  }
+  Ok(own required)
+}
+
+fn apply_logic_function(
+  query: mut Query,
+  after: Frame,
+  call: CallRecord,
+) -> Option[LogicApplication]
+  uses Panic, RunForever
+{
+  let parameters = call.contract.callee_clauses.parameters
+  var passed: List[Passed] = []
+  for index in 0..parameters.length() {
+    var matched: Option[Passed] = None
+    for candidate in call.values {
+      if candidate.position == index {
+        matched = Some(candidate.copy())
+      }
+    }
+    match matched {
+      Some(found) => mut passed.push(found.copy())
+      None => return None
+    }
+  }
+  var sorts: List[logic.Sort] = []
+  var arguments: List[logic.Term] = []
+  var is_on_bound_values = false
+  for entry in passed {
+    mut sorts.push(sort_of(entry.value_type))
+    mut arguments.push(entry.term.copy())
+    if logic.mentions(call.at_call_bound, term: entry.term) {
+      is_on_bound_values = true
+    }
+  }
+  let function_symbol = declare_contract_function(
+    mut query,
+    item_path: call.definition.item_path,
+    type_arguments: call.definition.type_arguments,
+    sorts: sorts,
+    result_type: call.result_type,
+  )
+  if call.definition.item_path is Method(owner: impl_path, name) {
+    if impl_path is Impl(trait_reference: impl_trait, ..) && parameters.length() == 1 {
+      let self_param = parameters[0]
+      if self_param.local is SelfLocal
+        && well_known.is_method(
+          well_known.Method.ModelModel,
+          path.ItemPath.Method(owner: impl_trait.path.copy(), name: name.copy()),
+        )
+      {
+        let sub = apply_clause_substitution(call.definition.substitutions, clauses: call.contract.callee_clauses)
+        let substituted = types.substitute(sub, type_value: self_param.parameter_type)
+        let normalized = match
+          interface.normalize(
+            after.environment.context.call_context.interface_table,
+            after.environment.context.call_context.names_table,
+            bounds: after.environment.bounds,
+            type_value: substituted,
+          )
+        {
+          Ok(n) => own n
+          Err(_) => own substituted
+        }
+        rank_model(
+          mut query,
+          environment: after.environment,
+          value_type: types.erase_views(normalized),
+          model: call.result_type,
+          impl_path: impl_path,
+          symbol: function_symbol,
+        )
+      }
+    }
+  }
+  let application = apply_contract_function(
+    mut query,
+    frame: after,
+    item_path: call.definition.item_path,
+    type_arguments: call.definition.type_arguments,
+    sorts: sorts,
+    result_type: call.result_type,
+    arguments: arguments,
+    is_on_bound_values: is_on_bound_values,
+  )
+  Some(
+    LogicApplication(
+      application: own application,
+      arguments: own arguments,
+      is_on_bound_values: is_on_bound_values,
+    ),
+  )
+}
+
+fn assume_changed_validity(
+  query: mut Query,
+  after: Frame,
+  values: List[Passed],
+  changed: List[PositionTerm],
+  left_valid: Option[logic.Term],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  for passed in values {
+    if passed.mode == language.Mode.Mut {
+      if find_position_term(changed, position: passed.position) is Some(term) {
+        let valid = make_validity(mut query, frame: after, assuming: true, value_type: passed.value_type, term: term)?
+        let fact = match left_valid {
+          Some(left) => logic.implies(left, conclusion: valid)
+          None => own valid
+        }
+        assume_fact(mut query, frame: after, term: fact)
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn count_type_nodes(value_type: types.Type) -> UInt64
+  uses RunForever
+{
+  match value_type {
+    Named(arguments, ..) => {
+      var total: UInt64 = 1
+      for argument in arguments {
+        if argument is Type(inner) {
+          total = total.saturating_add(count_type_nodes(inner))
+        }
+      }
+      total
+    }
+    Function(function_type) => {
+      var total = count_type_nodes(function_type.output).saturating_add(1)
+      for input in function_type.inputs {
+        total = total.saturating_add(count_type_nodes(input.value))
+      }
+      total
+    }
+    Projection(base, ..) => count_type_nodes(base).saturating_add(1)
+    _ => 1
+  }
+}
+
+fn is_abstracted_trait_call(
+  query: Query,
+  frame: Frame,
+  definition: CalleeDefinition,
+) -> Bool
+  uses Panic, RunForever
+{
+  if frame.environment.proven_laws is Some(proven)
+    && definition.trait_method is Some(trait_method)
+    && !frame.bound.is_empty()
+  {
+    let is_same_type = types.equal(trait_method.self_type, right: proven.for_type)
+    let is_ordering = match trait_method.self_type {
+      Named(item_path, ..) => well_known.is_item(well_known.Item.Ordering, item_path)
+      _ => false
+    }
+    var has_equal_supertrait = false
+    for required in interface.list_bound_closure(
+      frame.environment.context.call_context.interface_table,
+      self_type: proven.for_type,
+      bound: proven.trait_reference,
+    ) {
+      if well_known.is_item(well_known.Item.Equal, required.trait_path) {
+        has_equal_supertrait = true
+      }
+    }
+    let is_supertrait_equal = is_assuming_law(query)
+      && well_known.is_item(well_known.Item.Equal, trait_method.trait_reference.trait_path)
+      && !is_ordering
+      && !well_known.is_item(well_known.Item.Equal, proven.trait_reference.trait_path)
+      && has_equal_supertrait
+    let matches_trait = (path.equal(
+      trait_method.trait_reference.trait_path,
+      right: proven.trait_reference.trait_path,
+    ) && !is_same_type) || is_supertrait_equal
+    matches_trait && can_assume_laws(frame, trait_reference: trait_method.trait_reference, value_type: trait_method.self_type)
+  } else {
+    false
+  }
+}
+
+fn compute_instantiation_size(
+  query: Query,
+  frame: Frame,
+  instantiating: List[InstantiationGuard],
+  definition: CalleeDefinition,
+) -> Option[UInt64]
+  uses Panic, RunForever
+{
+  if is_abstracted_trait_call(query, frame, definition) {
+    return None
+  }
+  var size: UInt64 = 0
+  for argument in definition.type_arguments {
+    if argument is Type(arg_type) {
+      size = size.saturating_add(count_type_nodes(arg_type))
+    }
+  }
+  for guard in instantiating {
+    if path.equal(definition.item_path, right: guard.item_path) && !(size < guard.size) {
+      return None
+    }
+  }
+  Some(size)
+}
+
+fn state_call_axiom(
+  query: mut Query,
+  after: Frame,
+  call: CallRecord,
+  applied: Option[LogicApplication],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let environment = after.environment
+  if !call.may_abort
+    && !may_use_for_every_value(
+      environment.context,
+      current: environment.current,
+      condition: environment.condition,
+      capability_value: types.Capability.BuiltIn(builtin: language.BuiltinCapability.Panic),
+      uses_set: call.callee.uses_capabilities,
+    )
+  {
+    if applied is Some(logic_app) {
+      state_contract_axiom(
+        mut query,
+        outer: after,
+        application: logic_app.application,
+        contract: call.contract,
+        substitutions: call.definition.substitutions,
+        result_type: call.result_type,
+        group_member: call.callee.group_member,
+        is_on_bound_values: logic_app.is_on_bound_values,
+      )?
+    }
+  }
+  Ok(Unit)
+}
+
+fn assume_call_ensures(
+  query: mut Query,
+  call: CallRecord,
+  after: Frame,
+  changed: List[PositionTerm],
+  applied: Option[LogicApplication],
+  result_term: logic.Term,
+  final_value: Option[logic.Term],
+  is_kept: (fn(mir.Formula) -> Bool uses generic Granted),
+) -> Result[Option[logic.Term], ProverAbort]
+  uses Panic, RunForever, generic Granted
+{
+  let arguments = list_passed_arguments(call.values)
+  let callee_sub = apply_clause_substitution(call.definition.substitutions, clauses: call.contract.callee_clauses)
+  var proves_domain = true
+  for conditional in call.contract.callee_clauses.conditional_uses {
+    if find_lacked_capability(call.at_call_available, callee: call.callee, substitution: callee_sub, conditional: conditional) is None {
+      proves_domain = false
+    }
+  }
+  var exits: List[PositionTerm] = []
+  for entry in arguments {
+    let exit_term = match find_position_term(changed, position: entry.position) {
+      Some(updated) => own updated
+      None => entry.term.copy()
+    }
+    mut exits.push(PositionTerm(position: entry.position, term: own exit_term))
+  }
+  var defining_term: Option[logic.Term] = None
+  for clauses in list_clause_sets(call.contract) {
+    var ensures_frame = make_exit_frame(
+      after,
+      clauses,
+      entries: arguments,
+      exits: exits,
+      result_term: Some(result_term.copy()),
+      substitution: apply_clause_substitution(call.definition.substitutions, clauses),
+    )
+    if final_value is Some(final_term) {
+      ensures_frame = with_final_result(ensures_frame, final_value: final_term)
+    }
+    for clause in clauses.postconditions {
+      let in_axiom = match applied {
+        Some(logic_app) =>
+          logic_app.application.is_limited
+            || (proves_domain && contract_axiom_states(query, application: logic_app.application, clauses: clauses, clause: clause))
+        None => false
+      }
+      if is_kept(clause) && !in_axiom {
+        match read_specification(mut query, frame: ensures_frame, formula: clause) {
+          Ok(evaluated) => {
+            assume_fact(mut query, frame: after, term: logic.implies(call.required, conclusion: evaluated.term))
+            if defining_term is None {
+              if applied is Some(logic_app) {
+                defining_term = find_contract_definition(logic_app.application, term: evaluated.term)
+              }
+            }
+          }
+          Err(Unsupported(_)) => {}
+          Err(BlocksCreditedPotential(blocked)) =>
+            return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: own blocked))
+        }
+      }
+    }
+  }
+  Ok(own defining_term)
+}
+
+fn end_lend_action(
+  query: mut Query,
+  ended: Frame,
+  end_lend: EndLend,
+  final_value: logic.Term,
+) -> Result[Frame, ProverAbort]
+  uses Panic, RunForever
+{
+  match end_lend {
+    EndContractLend(call, applied, result, where_lent) => {
+      var receiver_values: List[Passed] = []
+      for passed in call.values {
+        if passed.position == 0 {
+          mut receiver_values.push(passed.copy())
+        }
+      }
+      let havoc = havoc_mut_arguments(
+        mut query,
+        frame: ended,
+        values: receiver_values,
+        list_modified: fn(inner_query: mut Query, position: UInt64) {
+          list_callee_modified_parts(
+            mut inner_query,
+            environment: ended.environment,
+            item_path: call.definition.item_path,
+            position: position,
+          )
+        },
+      )?
+      var changed = havoc.written.copy()
+      for entry in where_lent {
+        mut changed.push(entry.copy())
+      }
+      let left_valid = make_validity(
+        mut query,
+        frame: havoc.after.copy(),
+        assuming: false,
+        deep: true,
+        value_type: call.result_type,
+        term: final_value,
+      )?
+      assume_changed_validity(
+        mut query,
+        after: havoc.after,
+        values: call.values,
+        changed: havoc.written,
+        left_valid: Some(own left_valid),
+      )?
+      check_valid(
+        mut query,
+        frame: havoc.after.copy(),
+        location: locate_source(ended.environment, source: call.at_call_source, origin: call.site.origin),
+        value_type: call.result_type,
+        term: final_value,
+        deep: true,
+        moment: catalog.InvariantMoment.WhenLendEnds,
+      )?
+      if compute_instantiation_size(query, frame: havoc.after, instantiating: call.at_call_instantiating, definition: call.definition) is Some(size) {
+        let _ = assume_call_ensures(
+          mut query,
+          call,
+          after: guard_instantiation(havoc.after, item_path: call.definition.item_path, size: size),
+          changed: changed,
+          applied: applied,
+          result_term: result,
+          final_value: Some(final_value.copy()),
+          is_kept: fn(clause: mir.Formula) {
+            !holds_where_lent(clause)
+          },
+        )?
+      }
+      let after = spend_contract_call(
+        mut query,
+        before: ended,
+        after: havoc.after,
+        site: call.site,
+        callee: call.callee,
+        definition: call.definition,
+        contract: call.contract,
+        values: call.values,
+        changed: changed,
+        result_term: result,
+        result_type: call.declared_result_type,
+        final_value: Some(final_value.copy()),
+        is_recursive: call.is_recursive,
+      )?
+      flush_element_checks(mut query, after, checks: havoc.pending_checks)?
+      Ok(own after)
+    }
+    EndUncontractedLend(location, callee, definition, values, result_type) => {
+      check_valid(
+        mut query,
+        frame: ended,
+        location: location,
+        value_type: result_type,
+        term: final_value,
+        deep: true,
+        moment: catalog.InvariantMoment.WhenLendEnds,
+      )?
+      let havoc = havoc_mut_arguments(
+        mut query,
+        frame: ended,
+        values: values,
+        list_modified: fn(inner_query: mut Query, position: UInt64) {
+          list_callee_modified_parts(
+            mut inner_query,
+            environment: ended.environment,
+            item_path: definition.item_path,
+            position: position,
+          )
+        },
+      )?
+      let after = spend_call_without_a_contract(mut query, frame: havoc.after, callee: callee, values: values)?
+      flush_element_checks(mut query, after, checks: havoc.pending_checks)?
+      Ok(own after)
+    }
+  }
+}
+
+fn call_contract(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  callee: Callee,
+  definition: CalleeDefinition,
+  contract: Contract,
+  raw_values: List[Passed],
+  recursive_callee: Option[path.ItemPath],
+) -> Result[AppliedCall, ProverAbort]
+  uses Panic, RunForever
+{
+  let is_logic_call = contract.is_logic_function
+    && types.equal_capability_set(remove_panic(callee.uses_capabilities), right: types.no_capabilities())
+  var values: List[Passed] = []
+  for passed in raw_values {
+    if is_logic_call && passed.mode != language.Mode.Mut && !logic.mentions(frame.bound, term: passed.term) {
+      var named_passed = passed.copy()
+      named_passed.term = name_call_term(mut query, value_type: passed.value_type, term: passed.term)
+      mut values.push(own named_passed)
+    } else {
+      mut values.push(passed.copy())
+    }
+  }
+  let required = oblige_preconditions(
+    mut query,
+    frame,
+    callee,
+    definition,
+    contract,
+    values,
+    location: locate(frame, origin: site.origin),
+    origin: site.origin,
+    recursive_callee: recursive_callee,
+  )?
+  let declared_result_type = substitute_declared_type(frame, value_type: site.site_type)
+  let call = CallRecord(
+    at_call_source: frame.source.copy(),
+    at_call_bound: frame.bound.copy(),
+    at_call_instantiating: frame.instantiating.copy(),
+    at_call_available: frame.available.copy(),
+    site: site.copy(),
+    callee: callee.copy(),
+    definition: definition.copy(),
+    contract: contract.copy(),
+    values: values.copy(),
+    required: own required,
+    declared_result_type: declared_result_type.copy(),
+    result_type: types.erase_views(declared_result_type),
+    may_abort: callee_may_abort(mut query, environment: frame.environment, definition: definition),
+    is_recursive: recursive_callee is Some(_),
+  )
+  let is_unspecified_application = call.may_abort && frame.is_ghost
+  let havoc = havoc_mut_arguments(
+    mut query,
+    frame,
+    values,
+    list_modified: fn(inner_query: mut Query, position: UInt64) {
+      list_callee_modified_parts(
+        mut inner_query,
+        environment: frame.environment,
+        item_path: definition.item_path,
+        position: position,
+      )
+    },
+  )?
+  let applied = if is_logic_call {
+    apply_logic_function(mut query, after: havoc.after, call: call)
+  } else {
+    None
+  }
+  let result = match applied {
+    Some(logic_app) => logic_app.application.term.copy()
+    None => arrive(mut query, frame: havoc.after, prefix: "result", value_type: call.result_type)
+  }
+  if is_unspecified_application {
+    if result is Apply(symbol, ..) {
+      query_note_withheld(mut query, symbol, callee: definition.item_path)
+    }
+  } else {
+    assume_valid(
+      mut query,
+      frame: restrict_unless_proven(havoc.after, precondition: call.required),
+      value_type: call.result_type,
+      term: result,
+    )?
+  }
+  assume_changed_validity(mut query, after: havoc.after, values: values, changed: havoc.written, left_valid: None)?
+  let defining_term = match compute_instantiation_size(query, frame, instantiating: frame.instantiating, definition: definition) {
+    Some(size) => {
+      let guarded = guard_instantiation(havoc.after, item_path: definition.item_path, size: size)
+      state_call_axiom(mut query, after: guarded, call: call, applied: applied)?
+      if is_unspecified_application {
+        None
+      } else {
+        match contract.result_kind {
+          LendsResult => {
+            let where_lent = assume_call_ensures(
+              mut query,
+              call,
+              after: guarded,
+              changed: havoc.written,
+              applied: applied,
+              result_term: result,
+              final_value: Some(result.copy()),
+              is_kept: fn(clause: mir.Formula) {
+                holds_where_lent(clause)
+              },
+            )?
+            let at_lend_end = assume_call_ensures(
+              mut query,
+              call,
+              after: guarded,
+              changed: havoc.written,
+              applied: applied,
+              result_term: result,
+              final_value: Some(result.copy()),
+              is_kept: fn(clause: mir.Formula) {
+                !holds_where_lent(clause)
+              },
+            )?
+            match where_lent {
+              Some(term) => Some(term.copy())
+              None => own at_lend_end
+            }
+          }
+          ReturnsResult =>
+            assume_call_ensures(
+              mut query,
+              call,
+              after: guarded,
+              changed: havoc.written,
+              applied: applied,
+              result_term: result,
+              final_value: None,
+              is_kept: fn(unused_clause: mir.Formula) {
+                true
+              },
+            )?
+        }
+      }
+    }
+    None => None
+  }
+  if !is_unspecified_application {
+    if applied is Some(logic_app) {
+      assume_can_call(mut query, frame: havoc.after, application: logic_app.application, arguments: logic_app.arguments)
+    }
+  }
+  let returned = match defining_term {
+    Some(term) => term.copy()
+    None => result.copy()
+  }
+  if contract.result_kind == ResultKind.LendsResult && callee.lent_mode == Some(language.Mode.Mut) {
+    flush_element_checks(mut query, after: havoc.after, checks: havoc.pending_checks)?
+    var where_lent_changed: List[PositionTerm] = []
+    for entry in havoc.written {
+      if entry.position != 0 {
+        mut where_lent_changed.push(entry.copy())
+      }
+    }
+    Ok(
+      AppliedCall(
+        frame: havoc.after.copy(),
+        result: own returned,
+        end_lend: Some(
+          EndLend.EndContractLend(
+            call: own call,
+            applied: own applied,
+            result: own result,
+            where_lent: own where_lent_changed,
+          ),
+        ),
+      ),
+    )
+  } else {
+    let after = spend_contract_call(
+      mut query,
+      before: frame,
+      after: havoc.after,
+      site: site,
+      callee: callee,
+      definition: definition,
+      contract: contract,
+      values: values,
+      changed: havoc.written,
+      result_term: result,
+      result_type: call.declared_result_type,
+      final_value: None,
+      is_recursive: call.is_recursive,
+    )?
+    flush_element_checks(mut query, after, checks: havoc.pending_checks)?
+    Ok(AppliedCall(frame: own after, result: own returned, end_lend: None))
+  }
+}
+
+fn call_definition_without_a_contract(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  callee: Callee,
+  definition: CalleeDefinition,
+  values: List[Passed],
+  result_type: types.Type,
+) -> Result[ModelledCall, ProverAbort]
+  uses Panic, RunForever
+{
+  let havoc = havoc_mut_arguments(
+    mut query,
+    frame,
+    values,
+    list_modified: fn(inner_query: mut Query, position: UInt64) {
+      list_callee_modified_parts(
+        mut inner_query,
+        environment: frame.environment,
+        item_path: definition.item_path,
+        position: position,
+      )
+    },
+  )?
+  if callee.lent_mode == Some(language.Mode.Mut) {
+    let result = arrive(mut query, frame: havoc.after, prefix: "result", value_type: result_type)
+    Ok(
+      ModelledCall.LentWithoutContract(
+        applied: AppliedCall(
+          frame: havoc.after.copy(),
+          result: own result,
+          end_lend: Some(
+            EndLend.EndUncontractedLend(
+              location: location.copy(),
+              callee: callee.copy(),
+              definition: definition.copy(),
+              values: values.copy(),
+              result_type: result_type.copy(),
+            ),
+          ),
+        ),
+      ),
+    )
+  } else {
+    let after = spend_call_without_a_contract(mut query, frame: havoc.after, callee: callee, values: values)?
+    flush_element_checks(mut query, after, checks: havoc.pending_checks)?
+    let result = arrive(mut query, frame: after, prefix: "result", value_type: result_type)
+    Ok(ModelledCall.WithoutContract(returned: Some(FrameTerm(frame: own after, term: own result))))
+  }
+}
+
+fn find_compiler_given_result(
+  frame: Frame,
+  trait_method: TraitMethodInfo,
+  values: List[Passed],
+) -> Option[ModelledCall]
+  uses RunForever
+{
+  let method_kind = well_known.find_method(
+    path.ItemPath.Method(
+      owner: trait_method.trait_reference.trait_path.copy(),
+      name: trait_method.name.copy(),
+    ),
+  )
+  match method_kind {
+    Some(FixedWidthIntegerMinimumValue | FixedWidthIntegerMaximumValue | FixedWidthIntegerBitWidth) => {
+      if values.is_empty() && types.find_integer_bits(trait_method.self_type) is Some(bits) {
+        let returned = match method_kind {
+          Some(FixedWidthIntegerMinimumValue) => match types.find_integer_range(trait_method.self_type) {
+            Some(range) => Some(FrameTerm(frame: frame.copy(), term: logic.Term.Integer(value: range.low.copy())))
+            None => None
+          }
+          Some(FixedWidthIntegerMaximumValue) => match types.find_integer_range(trait_method.self_type) {
+            Some(range) => Some(FrameTerm(frame: frame.copy(), term: logic.Term.Integer(value: range.high.copy())))
+            None => None
+          }
+          Some(FixedWidthIntegerBitWidth) =>
+            Some(
+              FrameTerm(
+                frame: frame.copy(),
+                term: logic.Term.Integer(value: big_int.BigInt.of_uint64(bits.bits)),
+              ),
+            )
+          _ => None
+        }
+        return Some(ModelledCall.WithoutContract(returned: own returned))
+      }
+      None
+    }
+    Some(EqualEqual) =>
+      if values.length() == 2 && is_equality_identity(trait_method.self_type) {
+        Some(
+          ModelledCall.WithoutContract(
+            returned: Some(
+              FrameTerm(
+                frame: frame.copy(),
+                term: logic.equal(values[0].term, right: values[1].term),
+              ),
+            ),
+          ),
+        )
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+fn call_function_value(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  through: Option[TypedTerm],
+  values: List[Passed],
+  result_type: types.Type,
+  declared_result_type: types.Type,
+) -> Result[FrameTerm, ProverAbort]
+  uses Panic, RunForever
+{
+  let function_type = match through {
+    Some(typed) => match typed.value_type {
+      Function(fn_type) => fn_type.copy()
+      _ => Panic.crash("Prover: a call through a value that is not a function")
+    }
+    None => Panic.crash("Prover: a call through a value that is not a function")
+  }
+  let called = match through {
+    Some(typed) => typed.term.copy()
+    None => Panic.crash("Prover: a call through a value that is not a function")
+  }
+  let location = locate(frame, origin: site.origin)
+  var entries: List[logic.Term] = []
+  for passed in values {
+    mut entries.push(passed.term.copy())
+  }
+  let is_defined = oblige_callback_requires(mut query, frame, site, called, arguments: entries)?
+  let havoc = havoc_mut_arguments(
+    mut query,
+    frame,
+    values,
+    list_modified: fn(unused_inner_query: mut Query, position: UInt64) {
+      types.list_function_modified_parts(function_type, position)
+    },
+  )?
+  let result = if is_callback_in_the_logic(function_type) {
+    let term = apply_function(function_type, callee: called, arguments: entries)
+    assume_fact(
+      mut query,
+      frame: restrict_unless_proven(havoc.after, precondition: is_defined),
+      term: make_in_range(result_type, term),
+    )
+    own term
+  } else {
+    arrive(mut query, frame: havoc.after, prefix: "result", value_type: result_type)
+  }
+  let is_unspecified_application = frame.is_ghost && !types.states_no_allocation(function_type.costs)
+  if !is_unspecified_application {
+    assume_valid(
+      mut query,
+      frame: restrict_unless_proven(havoc.after, precondition: is_defined),
+      value_type: result_type,
+      term: result,
+    )?
+  }
+  let after = spend_indirect_call(
+    mut query,
+    before: frame,
+    after: havoc.after,
+    location: location,
+    function_type: function_type,
+    called: called,
+    values: values,
+    changed: havoc.written,
+    result_type: declared_result_type,
+    result_term: result,
+  )?
+  if !is_unspecified_application {
+    var exits: List[logic.Term] = []
+    for passed in values {
+      mut exits.push(find_written_value(havoc.written, passed))
+    }
+    assume_callback_returned(
+      mut query,
+      frame: restrict_unless_proven(after, precondition: is_defined),
+      function_type: function_type,
+      called: called,
+      entries: entries,
+      exits: exits,
+      result_term: result,
+    )?
+  }
+  for passed in values {
+    if find_position_term(havoc.written, position: passed.position) is Some(written_term) {
+      assume_valid(mut query, frame: after, value_type: passed.value_type, term: written_term)?
+    }
+  }
+  flush_element_checks(mut query, after, checks: havoc.pending_checks)?
+  Ok(FrameTerm(frame: own after, term: own result))
+}
+
+fn call_intrinsic(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  operation: intrinsic.Operation,
+  type_arguments: List[types.Argument],
+  values: List[Passed],
+  result_type: types.Type,
+  declared_result_type: types.Type,
+) -> Result[FrameTerm, ProverAbort]
+  uses Panic, RunForever
+{
+  let havoc = match operation {
+    Lend(_) => HavocMutResult(after: frame.copy(), written: [], pending_checks: [])
+    Scalar(_) | Buffer(_) | Runtime(_) =>
+      havoc_mut_arguments(
+        mut query,
+        frame,
+        values,
+        list_modified: fn(unused_inner_query: mut Query, unused_position: UInt64) {
+          None
+        },
+      )?
+  }
+  var changed: List[logic.Term] = []
+  for passed in values {
+    mut changed.push(find_written_value(havoc.written, passed))
+  }
+  var type_list: List[types.Type] = []
+  for argument in type_arguments {
+    if argument is Type(arg_type) {
+      mut type_list.push(substitute_type(havoc.after, value_type: arg_type))
+    }
+  }
+  let result = translate_intrinsic(
+    mut query,
+    frame: havoc.after,
+    site: site,
+    operation: operation,
+    type_list: type_list,
+    values: values,
+    changed: changed,
+    result_type: result_type,
+  )?
+  let after = spend_intrinsic(
+    mut query,
+    frame: havoc.after,
+    operation: operation,
+    values: values,
+    changed: havoc.written,
+    result_type: declared_result_type,
+    result_term: result,
+  )?
+  flush_element_checks(mut query, after, checks: havoc.pending_checks)?
+  Ok(FrameTerm(frame: own after, term: own result))
+}
+
+fn apply_lend(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  callee: Callee,
+  through: Option[TypedTerm],
+  values: List[Passed],
+) -> Result[Option[AppliedCall], ProverAbort]
+  uses Panic, RunForever
+{
+  let location = locate(frame, origin: site.origin)
+  check_ruled_out_uses(mut query, frame, origin: site.origin, uses_set: callee.uses_capabilities)
+  let declared_result_type = substitute_declared_type(frame, value_type: site.site_type)
+  let result_type = types.erase_views(declared_result_type)
+  match callee.target {
+    IntrinsicTarget(..) => {}
+    DefinitionTarget(_) | FunctionValueTarget => {
+      for passed in values {
+        check_valid(
+          mut query,
+          frame,
+          location,
+          value_type: passed.value_type,
+          term: passed.term,
+          deep: true,
+          moment: catalog.InvariantMoment.WhenPassed(
+            call: catalog.Call(at: location.copy(), callee: None),
+          ),
+        )?
+      }
+    }
+  }
+  let recursive_callee = find_recursive_callee(mut query, frame, location, group_member: callee.group_member)
+  let modelled = match callee.target {
+    DefinitionTarget(definition) => {
+      if definition.trait_method is Some(trait_method) {
+        let call_result = if find_compiler_given_result(frame, trait_method, values) is Some(given_result) {
+          own given_result
+        } else {
+          match definition.contract {
+            Some(contract) =>
+              ModelledCall.ByContract(
+                applied: call_contract(
+                  mut query,
+                  frame,
+                  site,
+                  callee,
+                  definition,
+                  contract,
+                  raw_values: values,
+                  recursive_callee: recursive_callee,
+                )?,
+              )
+            None =>
+              call_definition_without_a_contract(mut query, frame, location, callee, definition, values, result_type)?
+          }
+        }
+        assume_laws(
+          mut query,
+          frame,
+          trait_reference: trait_method.trait_reference,
+          value_type: trait_method.self_type,
+          method_name: trait_method.name,
+        )?
+        own call_result
+      } else {
+        match definition.contract {
+          Some(contract) =>
+            ModelledCall.ByContract(
+              applied: call_contract(
+                mut query,
+                frame,
+                site,
+                callee,
+                definition,
+                contract,
+                raw_values: values,
+                recursive_callee: recursive_callee,
+              )?,
+            )
+          None =>
+            call_definition_without_a_contract(mut query, frame, location, callee, definition, values, result_type)?
+        }
+      }
+    }
+    FunctionValueTarget =>
+      ModelledCall.WithoutContract(
+        returned: Some(
+          call_function_value(
+            mut query,
+            frame,
+            site,
+            through,
+            values,
+            result_type,
+            declared_result_type,
+          )?,
+        ),
+      )
+    IntrinsicTarget(operation, type_arguments) =>
+      ModelledCall.WithoutContract(
+        returned: Some(
+          call_intrinsic(
+            mut query,
+            frame,
+            site,
+            operation,
+            type_arguments,
+            values,
+            result_type,
+            declared_result_type,
+          )?,
+        ),
+      )
+  }
+  match modelled {
+    ByContract(applied) => Ok(Some(applied.copy()))
+    WithoutContract(returned) => {
+      reject_uncompared_recursion(mut query, frame, location, recursive_callee)
+      match returned {
+        Some(ft) => Ok(Some(AppliedCall(frame: ft.frame.copy(), result: ft.term.copy(), end_lend: None)))
+        None => Ok(None)
+      }
+    }
+    LentWithoutContract(applied) => {
+      reject_uncompared_recursion(mut query, frame, location, recursive_callee)
+      Ok(Some(applied.copy()))
+    }
+  }
+}
+
+fn apply_call(
+  query: mut Query,
+  frame: Frame,
+  site: InvocationSite,
+  callee: Callee,
+  through: Option[TypedTerm],
+  values: List[Passed],
+) -> Result[Option[FrameTerm], ProverAbort]
+  uses Panic, RunForever
+{
+  match apply_lend(mut query, frame, site, callee, through, values)? {
+    Some(applied) => Ok(Some(FrameTerm(frame: applied.frame.copy(), term: applied.result.copy())))
+    None => Ok(None)
+  }
+}

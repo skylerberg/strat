@@ -1,0 +1,1251 @@
+use mir.call_edges
+use mir.mir
+use prover.catalog
+use prover.logic
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type SourcedTypeClauses(source: Source, clauses: mir.TypeClauses)
+
+type SourcedInvariants(source: Source, invariants: List[mir.Formula])
+
+fn list_valid_at(query: Query, term: logic.Term) -> List[ValidEntry]
+  uses RunForever
+{
+  match term_table_find(query.valid_values, key: term) {
+    Some(entries) => own entries
+    None => []
+  }
+}
+
+fn is_known_valid(query: Query, frame: Frame, value_type: types.Type, term: logic.Term) -> Bool
+  uses RunForever
+{
+  for entry in list_valid_at(query, term) {
+    if types.equal(entry.value_type, right: value_type) {
+      let holds = match entry.condition {
+        Boolean(value: true) => true
+        _ => condition_encloses(entry.condition, inner: frame.condition)
+      }
+      if holds {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn note_valid(query: mut Query, frame: Frame, value_type: types.Type, term: logic.Term)
+  uses RunForever
+{
+  if !logic.mentions(frame.bound, term) && !logic.mentions(frame.bound, term: frame.condition) {
+    var existing = list_valid_at(query, term)
+    mut existing.push(ValidEntry(value_type: value_type.copy(), condition: frame.condition.copy()))
+    term_table_replace(mut query.valid_values, key: term.copy(), value: own existing)
+  }
+}
+
+fn combine_conditions(left: logic.Term, right: logic.Term) -> Option[logic.Term]
+  uses RunForever
+{
+  if logic.equal_term(left, right) {
+    return Some(left.copy())
+  }
+  if condition_encloses(left, inner: right) {
+    return Some(right.copy())
+  }
+  if condition_encloses(right, inner: left) {
+    return Some(left.copy())
+  }
+  let left_parts = logic.list_conjuncts(left)
+  let right_parts = logic.list_conjuncts(right)
+  let false_term = logic.Term.Boolean(value: false)
+  if contains_term(right_parts, target: false_term) {
+    return None
+  }
+  for part in left_parts {
+    if logic.equal_term(part, right: false_term) || contains_term(right_parts, target: logic.not(part)) {
+      return None
+    }
+  }
+  Some(logic.and(left, right))
+}
+
+fn shift_place_value(offset: logic.Term, value: PlaceValue) -> PlaceValue {
+  match value {
+    OneIndex(index) => PlaceValue.OneIndex(index: logic.add(offset, right: index))
+    RunRange(start, stop) =>
+      PlaceValue.RunRange(
+        start: logic.add(offset, right: start),
+        stop: logic.add(offset, right: stop),
+      )
+  }
+}
+
+fn list_selected_places_from(
+  noted_places: List[NotedPlaceEntry],
+  innermost_entry: Option[NotedPlace],
+  selection: List[UInt64],
+  position: UInt64,
+  offset: logic.Term,
+  condition: logic.Term,
+) -> List[NotedPlace]
+  uses Panic, RunForever
+{
+  if position >= selection.length() {
+    Panic.crash("Prover: a selection of no range or element")
+  }
+  let node = selection[position]
+  if position + 1 == selection.length() {
+    var candidates: List[NotedPlace] = []
+    match innermost_entry {
+      Some(entry) => mut candidates.push(entry.copy())
+      None => {
+        for recorded in noted_places {
+          if recorded.node == node {
+            mut candidates.push(recorded.entry.copy())
+          }
+        }
+      }
+    }
+    var results: List[NotedPlace] = []
+    for entry in candidates {
+      if combine_conditions(condition, right: entry.condition) is Some(combined) {
+        mut results.push(
+          NotedPlace(
+            origin: entry.origin.copy(),
+            condition: own combined,
+            value: shift_place_value(offset, value: entry.value),
+          ),
+        )
+      }
+    }
+    results
+  } else {
+    var results: List[NotedPlace] = []
+    for recorded in noted_places {
+      if recorded.node == node {
+        if combine_conditions(condition, right: recorded.entry.condition) is Some(combined) {
+          match recorded.entry.value {
+            RunRange(start, ..) => {
+              let nested = list_selected_places_from(
+                noted_places,
+                innermost_entry,
+                selection,
+                position: position + 1,
+                offset: logic.add(offset, right: start),
+                condition: combined,
+              )
+              for item in nested {
+                mut results.push(item.copy())
+              }
+            }
+            OneIndex(_) => Panic.crash("Prover: a selection that selects inside an element")
+          }
+        }
+      }
+    }
+    results
+  }
+}
+
+fn read_innermost_node(selection: List[UInt64]) -> UInt64
+  uses Panic
+{
+  if selection.is_empty() {
+    Panic.crash("Prover: a selection of no range or element")
+  }
+  selection[selection.length() - 1]
+}
+
+fn mentions_bound_in_place(bound: List[logic.Symbol], value: PlaceValue) -> Bool
+  uses RunForever
+{
+  match value {
+    OneIndex(index) => logic.mentions(bound, term: index)
+    RunRange(start, stop) => logic.mentions(bound, term: start) || logic.mentions(bound, term: stop)
+  }
+}
+
+fn equal_place_value(left: PlaceValue, right: PlaceValue) -> Bool
+  uses RunForever
+{
+  match left {
+    OneIndex(left_index) => match right {
+      OneIndex(right_index) => logic.equal_term(left_index, right: right_index)
+      RunRange(..) => false
+    }
+    RunRange(start: left_start, stop: left_stop) => match right {
+      RunRange(start: right_start, stop: right_stop) =>
+        logic.equal_term(left_start, right: right_start)
+          && logic.equal_term(left_stop, right: right_stop)
+      OneIndex(_) => false
+    }
+  }
+}
+
+fn make_apart(left: PlaceValue, right: PlaceValue) -> logic.Term
+  uses RunForever
+{
+  match left {
+    OneIndex(left_index) => match right {
+      OneIndex(right_index) => logic.not(logic.equal(left_index, right: right_index))
+      RunRange(start, stop) =>
+        logic.or(
+          logic.less(left_index, right: start),
+          right: logic.less_equal(stop, right: left_index),
+        )
+    }
+    RunRange(start, stop) => match right {
+      OneIndex(index) =>
+        logic.or(
+          logic.less(index, right: start),
+          right: logic.less_equal(stop, right: index),
+        )
+      RunRange(start: other_start, stop: other_stop) =>
+        logic.disjunction(
+          [
+            logic.less_equal(stop, right: other_start),
+            logic.less_equal(other_stop, right: start),
+            logic.less_equal(stop, right: start),
+            logic.less_equal(other_stop, right: other_start),
+          ],
+        )
+    }
+  }
+}
+
+fn contains_node(nodes: List[UInt64], target: UInt64) -> Bool {
+  for node in nodes {
+    if node == target {
+      return true
+    }
+  }
+  false
+}
+
+fn note_place(
+  query: mut Query,
+  frame: Frame,
+  node: UInt64,
+  origin: core.Origin,
+  value: PlaceValue,
+)
+  uses Panic, RunForever
+{
+  if !frame.makes_obligations
+    || !is_home(frame)
+    || mentions_bound_in_place(frame.bound, value)
+    || logic.mentions(frame.bound, term: frame.condition)
+  {
+    return
+  }
+  var mentions = false
+  for pair in frame.environment.disjoint {
+    if contains_node(pair.first, target: node) || contains_node(pair.second, target: node) {
+      mentions = true
+    }
+  }
+  if !mentions {
+    return
+  }
+  let entry = NotedPlace(
+    origin: origin.copy(),
+    condition: frame.condition.copy(),
+    value: value.copy(),
+  )
+  for existing in query.noted_places {
+    if existing.node == node
+      && existing.entry.origin == entry.origin
+      && logic.equal_term(existing.entry.condition, right: entry.condition)
+      && equal_place_value(existing.entry.value, right: entry.value)
+    {
+      return
+    }
+  }
+  let existing_places = query.noted_places.copy()
+  mut query.noted_places.push(NotedPlaceEntry(node: node, entry: entry.copy()))
+  for pair in frame.environment.disjoint {
+    let left_places = if read_innermost_node(pair.first) == node {
+      list_selected_places_from(
+        existing_places,
+        innermost_entry: Some(entry.copy()),
+        selection: pair.first,
+        position: 0,
+        offset: logic.int(0),
+        condition: logic.Term.Boolean(value: true),
+      )
+    } else if read_innermost_node(pair.second) == node {
+      list_selected_places_from(
+        existing_places,
+        innermost_entry: None,
+        selection: pair.first,
+        position: 0,
+        offset: logic.int(0),
+        condition: logic.Term.Boolean(value: true),
+      )
+    } else {
+      []
+    }
+    let right_places = if read_innermost_node(pair.first) == node {
+      list_selected_places_from(
+        existing_places,
+        innermost_entry: None,
+        selection: pair.second,
+        position: 0,
+        offset: logic.int(0),
+        condition: logic.Term.Boolean(value: true),
+      )
+    } else if read_innermost_node(pair.second) == node {
+      list_selected_places_from(
+        existing_places,
+        innermost_entry: Some(entry.copy()),
+        selection: pair.second,
+        position: 0,
+        offset: logic.int(0),
+        condition: logic.Term.Boolean(value: true),
+      )
+    } else {
+      []
+    }
+    for left in left_places {
+      for right in right_places {
+        if combine_conditions(left.condition, right: right.condition) is Some(combined) {
+          oblige(
+            mut query,
+            frame,
+            location: locate(frame, origin),
+            obligation: catalog.Obligation.MayAlias(
+              first: quote_origin(frame.source, origin: left.origin),
+              second: quote_origin(frame.source, origin: right.origin),
+            ),
+            goal: make_apart(left.value, right: right.value),
+            under: Some(own combined),
+          )
+        }
+      }
+    }
+  }
+}
+
+fn read_specification(
+  query: mut Query,
+  frame: Frame,
+  formula: mir.Formula,
+  holds_when: Option[List[types.BoundCondition]] = None,
+) -> Result[FrameTerm, ProverAbort]
+  uses Panic, RunForever
+{
+  let spec_frame = enter_specification_frame(frame, holds_when: holds_when)
+  let result = read_formula(mut query, frame: spec_frame, formula: formula, arguments: [])?
+  Ok(FrameTerm(frame: leave_specification_frame(outer: frame, after: result.frame), term: result.term.copy()))
+}
+
+fn check_formula_defined(
+  query: mut Query,
+  frame: Frame,
+  holds_when: List[types.BoundCondition],
+  formula: mir.Formula,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let _ = read_specification(mut query, frame, formula, holds_when: Some(holds_when))?
+  Ok(Unit)
+}
+
+fn make_type_frame(frame: Frame, source: Source, value_type: types.Type, self_term: logic.Term) -> Frame
+  uses Panic
+{
+  let substitution = match find_visible_type(frame.environment, value_type) {
+    Some(visible) => visible.substitution
+    None => types.no_substitution()
+  }
+  let key = LocalKey.CoreLocal(local: core.Local.SelfLocal)
+  var locals: Map[LocalKey, logic.Term] = [:]
+  mut locals.insert(key.copy(), value: self_term.copy())
+  var local_types: Map[LocalKey, types.Type] = [:]
+  mut local_types.insert(own key, value: value_type.copy())
+  make_clause_frame(frame, source, locals, local_types, substitution: substitution)
+}
+
+fn find_type_clauses(
+  query: mut Query,
+  environment: ProofEnvironment,
+  value_type: types.Type,
+) -> Option[SourcedTypeClauses]
+  uses Panic
+{
+  match value_type {
+    Named(item_path, ..) => {
+      let path_id = path.show(item_path)
+      let memo = match query.type_declarations.get(path_id) {
+        Some(cached) => cached.copy()
+        None => {
+          let computed = match
+            interface.find_interface(environment.context.call_context.interface_table, item_path)
+          {
+            Some(TypeInterface(_)) => match find_source(environment.context, item_path) {
+              Some(found_source) => {
+                let clauses = match read_type_clauses_for_path(environment.context, item_path) {
+                  Some(sourced) => Some(sourced.form.copy())
+                  None => None
+                }
+                Some(TypeDeclarationMemo(source: found_source.source.copy(), clauses: own clauses))
+              }
+              None => None
+            }
+            _ => None
+          }
+          mut query.type_declarations.insert(own path_id, value: computed.copy())
+          computed
+        }
+      }
+      match memo {
+        Some(entry) => match entry.clauses {
+          Some(clauses) => Some(SourcedTypeClauses(source: entry.source.copy(), clauses: clauses.copy()))
+          None => None
+        }
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn list_loop_invariants(clauses: List[mir.LoopClause]) -> List[mir.Formula] {
+  var result: List[mir.Formula] = []
+  for clause in clauses {
+    if clause is Invariant(value) {
+      mut result.push(value.copy())
+    }
+  }
+  result
+}
+
+fn find_type_invariants(
+  query: mut Query,
+  environment: ProofEnvironment,
+  value_type: types.Type,
+) -> Option[SourcedInvariants]
+  uses Panic
+{
+  match find_type_clauses(mut query, environment, value_type) {
+    Some(found) =>
+      if !found.clauses.invariants.is_empty() {
+        Some(
+          SourcedInvariants(
+            source: found.source.copy(),
+            invariants: list_requirement_clauses(found.clauses.invariants),
+          ),
+        )
+      } else {
+        None
+      }
+    None => None
+  }
+}
+
+fn find_module_of_path(environment: ProofEnvironment, item_path: path.ItemPath) -> Option[path.ModulePath] {
+  match environment.context.call_context.names_table.find_key(item_path) {
+    Some(key) => Some(key.module_path.copy())
+    None => None
+  }
+}
+
+fn is_private_to_another_module(
+  environment: ProofEnvironment,
+  current: Option[path.ModulePath],
+  item_path: path.ItemPath,
+) -> Bool
+  uses Panic
+{
+  match environment.context.call_context.names_table.find_key(item_path) {
+    Some(key) => is_private_key(environment.context, key) && Some(key.module_path.copy()) != current
+    None => false
+  }
+}
+
+fn names_private_definition(
+  environment: ProofEnvironment,
+  current: Option[path.ModulePath],
+  clause: mir.Formula,
+) -> Bool
+  uses Panic, RunForever
+{
+  var is_hidden = false
+  mir.iter_formula(
+    mut is_hidden,
+    formula: clause,
+    visit: fn(hidden: mut Bool, statement: mir.Statement) {
+      let edges = call_edges.list_statement_edges(
+        environment.context.call_context.interface_table,
+        environment.context.call_context.names_table,
+        instance: types.no_substitution(),
+        statement: statement,
+      )
+      for edge in edges {
+        let paths = match edge {
+          Calls(target) => [target.copy()]
+          Passes(code, ..) => code.copy()
+        }
+        for target_path in paths {
+          if is_private_to_another_module(environment, current, item_path: target_path) {
+            hidden = true
+          }
+        }
+      }
+    },
+  )
+  is_hidden
+}
+
+fn list_type_parts(environment: ProofEnvironment, value_type: types.Type) -> List[ConstructorShape]
+  uses Panic, RunForever
+{
+  match find_constructors(environment, value_type) {
+    Some(shapes) => own shapes
+    None => []
+  }
+}
+
+fn type_reaches(
+  environment: ProofEnvironment,
+  target: types.Type,
+  seen: List[types.Type],
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  if types.equal(value_type, right: target) {
+    return true
+  }
+  if is_type_in_list(value_type, list: seen) {
+    return false
+  }
+  var next_seen = [value_type.copy()]
+  for item in seen {
+    mut next_seen.push(item.copy())
+  }
+  for shape in list_type_parts(environment, value_type) {
+    for field in shape.fields {
+      if type_reaches(environment, target, seen: next_seen, value_type: field.field_type) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn is_recursive_part(environment: ProofEnvironment, whole: types.Type, field_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  type_reaches(environment, target: whole, seen: [], value_type: field_type)
+}
+
+fn exists_in_parts(
+  environment: ProofEnvironment,
+  seen: List[types.Type],
+  holds: (fn(types.Type) -> Bool uses generic Granted),
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever, generic Granted
+{
+  match find_constructors(environment, value_type) {
+    None => false
+    Some(shapes) => {
+      if holds(value_type) {
+        return true
+      }
+      var next_seen = [value_type.copy()]
+      for item in seen {
+        mut next_seen.push(item.copy())
+      }
+      for shape in shapes {
+        for field in shape.fields {
+          if !is_type_in_list(field.field_type, list: next_seen)
+            && exists_in_parts(environment, seen: next_seen, holds: holds, value_type: field.field_type)
+          {
+            return true
+          }
+        }
+      }
+      false
+    }
+  }
+}
+
+fn exists_in_parts_with_query(
+  query: mut Query,
+  environment: ProofEnvironment,
+  seen: List[types.Type],
+  holds: (fn(mut Query, types.Type) -> Bool uses generic Granted),
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever, generic Granted
+{
+  match find_constructors(environment, value_type) {
+    None => false
+    Some(shapes) => {
+      if holds(mut query, value_type) {
+        return true
+      }
+      var next_seen = [value_type.copy()]
+      for item in seen {
+        mut next_seen.push(item.copy())
+      }
+      for shape in shapes {
+        for field in shape.fields {
+          if !is_type_in_list(field.field_type, list: next_seen)
+            && exists_in_parts_with_query(mut query, environment, seen: next_seen, holds: holds, value_type: field.field_type)
+          {
+            return true
+          }
+        }
+      }
+      false
+    }
+  }
+}
+
+fn has_invariants(query: mut Query, environment: ProofEnvironment, value_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  exists_in_parts_with_query(
+    mut query,
+    environment,
+    seen: [],
+    holds: fn(inner_query: mut Query, part: types.Type) {
+      find_type_invariants(mut inner_query, environment, value_type: part) is Some(_)
+    },
+    value_type: value_type,
+  )
+}
+
+fn has_bounded_scalar(environment: ProofEnvironment, value_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  exists_in_parts(
+    environment,
+    seen: [],
+    holds: fn(part: types.Type) {
+      for shape in list_type_parts(environment, value_type: part) {
+        for field in shape.fields {
+          if find_bounds(field.field_type) is Some(_) {
+            return true
+          }
+        }
+      }
+      false
+    },
+    value_type: value_type,
+  )
+}
+
+fn is_recursive_type(environment: ProofEnvironment, value_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  for shape in list_type_parts(environment, value_type) {
+    for field in shape.fields {
+      if is_recursive_part(environment, whole: value_type, field_type: field.field_type) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn needs_validity_predicate(query: mut Query, environment: ProofEnvironment, value_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  has_invariants(mut query, environment, value_type)
+    || (is_recursive_type(environment, value_type) && has_bounded_scalar(environment, value_type))
+}
+
+fn read_type_invariants(
+  query: mut Query,
+  frame: Frame,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  match find_type_invariants(mut query, environment: frame.environment, value_type: value_type) {
+    None => Ok(logic.Term.Boolean(value: true))
+    Some(found) => {
+      let current = find_module_of_path(frame.environment, item_path: frame.environment.current)
+      var has_hidden = false
+      var shown: List[mir.Formula] = []
+      for invariant_clause in found.invariants {
+        if names_private_definition(frame.environment, current, clause: invariant_clause) {
+          has_hidden = true
+        } else {
+          mut shown.push(invariant_clause.copy())
+        }
+      }
+      let inner = make_type_frame(guard_validating(frame, value_type), source: found.source, value_type: value_type, self_term: term)
+      var conjuncts: List[logic.Term] = []
+      if has_hidden {
+        mut conjuncts.push(
+          logic.Term.Apply(
+            symbol: logic.Symbol.HiddenInvariants(value_type: value_type.copy()),
+            arguments: [term.copy()],
+          ),
+        )
+      }
+      for invariant_clause in shown {
+        let result = read_specification(mut query, frame: inner, formula: invariant_clause)?
+        mut conjuncts.push(result.term.copy())
+      }
+      Ok(logic.conjunction(conjuncts))
+    }
+  }
+}
+
+fn guard_variant(
+  value_type: types.Type,
+  variant: Option[String],
+  term: logic.Term,
+  part: logic.Term,
+) -> logic.Term {
+  match part {
+    Boolean(value: true) => part.copy()
+    _ => match variant {
+      Some(_) =>
+        logic.implies(
+          logic.Term.Is(
+            constructor: make_constructor_symbol(value_type, variant),
+            argument: term.copy(),
+          ),
+          conclusion: part,
+        )
+      None => part.copy()
+    }
+  }
+}
+
+fn map_type_parts(
+  query: mut Query,
+  environment: ProofEnvironment,
+  value_type: types.Type,
+  term: logic.Term,
+  make_part: (fn(mut Query, types.Type, logic.Term) -> Result[logic.Term, ProverAbort] uses generic Granted),
+) -> Result[List[logic.Term], ProverAbort]
+  uses Panic, RunForever, generic Granted
+{
+  var results: List[logic.Term] = []
+  for shape in list_type_parts(environment, value_type) {
+    let is_possible = match term {
+      Apply(symbol: Constructor(value_type: built_type, variant: built_variant), ..) =>
+        if types.equal(built_type, right: value_type) {
+          built_variant == shape.variant
+        } else {
+          true
+        }
+      _ => true
+    }
+    if is_possible {
+      for field in shape.fields {
+        let selected = select_field(
+          environment,
+          value_type,
+          variant: shape.variant,
+          field: field.name,
+          term: term,
+        )
+        let part_term = make_part(mut query, field.field_type, selected)?
+        mut results.push(guard_variant(value_type, variant: shape.variant, term: term, part: part_term))
+      }
+    }
+  }
+  Ok(own results)
+}
+
+fn is_built_in_place(value_type: types.Type, term: logic.Term) -> Bool
+  uses RunForever
+{
+  match term {
+    Apply(symbol: Constructor(value_type: built_type, ..), ..) =>
+      types.equal(built_type, right: value_type)
+    Operation(operator: Ite, arguments) =>
+      if arguments.length() == 3 {
+        is_built_in_place(value_type, term: arguments[1])
+          || is_built_in_place(value_type, term: arguments[2])
+      } else {
+        false
+      }
+    _ => false
+  }
+}
+
+fn has_validity_predicate(
+  query: mut Query,
+  frame: Frame,
+  value_type: types.Type,
+) -> Result[Bool, ProverAbort]
+  uses Panic, RunForever
+{
+  match type_table_find(query.has_predicate, key: value_type) {
+    Some(has) => Ok(has)
+    None => {
+      let has = needs_validity_predicate(mut query, environment: frame.environment, value_type: value_type)
+      type_table_replace(mut query.has_predicate, key: value_type.copy(), value: has)
+      if has {
+        state_validity_predicate(mut query, frame, value_type)?
+      }
+      Ok(has)
+    }
+  }
+}
+
+fn state_validity_predicate(
+  query: mut Query,
+  frame: Frame,
+  value_type: types.Type,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let environment = frame.environment
+  let symbol = query_make_fresh_name(mut query, label: "valid")
+  let value = logic.Term.Symbol(symbol: symbol.copy())
+  let sort = sort_of(value_type)
+  let valid_of_value = logic.Term.Apply(
+    symbol: logic.Symbol.Valid(value_type: value_type.copy()),
+    arguments: [value.copy()],
+  )
+  let outside = guard_validating(enter_top_level(frame, bound: [symbol.copy()]), value_type)
+  let mark = query_mark(query)
+  query_push_scope(mut query, symbols: [symbol.copy()])
+  let invariants_outcome = read_type_invariants(
+    mut query,
+    frame: guard_validating(enter_top_level(frame, bound: [symbol.copy()]), value_type),
+    value_type: value_type,
+    term: value,
+  )
+  let scope_facts = query_pop_scope(mut query)
+  let invariants = match invariants_outcome {
+    Ok(inv) =>
+      if !query_mentions_fresh_since(query, since: mark, term: inv) {
+        Some(inv.copy())
+      } else {
+        None
+      }
+    Err(Unsupported(_)) => None
+    Err(BlocksCreditedPotential(blocked)) =>
+      return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: blocked.copy()))
+  }
+  var all_facts: List[logic.Term] = []
+  if invariants is Some(inv) {
+    mut all_facts.push(inv.copy())
+  }
+  for fact in scope_facts {
+    if !query_mentions_fresh_since(query, since: mark, term: fact) {
+      mut all_facts.push(fact.copy())
+    }
+  }
+  let consequences = logic.nest_under_conditions(all_facts)
+  match consequences {
+    Boolean(value: true) => {}
+    _ => {
+      query_add_theorem(
+        mut query,
+        because: TheoremReason.Lemma,
+        theorem_term: logic.make_forall(
+          [logic.BoundVariable(symbol: symbol.copy(), sort: sort.copy())],
+          trigger: [valid_of_value.copy()],
+          body: logic.implies(valid_of_value, conclusion: consequences),
+        ),
+      )
+    }
+  }
+  for shape in list_type_parts(environment, value_type) {
+    for field in shape.fields {
+      let selection = select_field(
+        environment,
+        value_type,
+        variant: shape.variant,
+        field: field.name,
+        term: value,
+      )
+      let is_rec_pred = is_recursive_part(environment, whole: value_type, field_type: field.field_type)
+        && has_validity_predicate(mut query, frame: outside, value_type: field.field_type)?
+      if is_rec_pred {
+        let valid_field = logic.Term.Apply(
+          symbol: logic.Symbol.Valid(value_type: field.field_type.copy()),
+          arguments: [selection.copy()],
+        )
+        query_add_theorem(
+          mut query,
+          because: TheoremReason.Lemma,
+          theorem_term: logic.make_forall(
+            [logic.BoundVariable(symbol: symbol.copy(), sort: sort.copy())],
+            trigger: [valid_field.copy()],
+            body: logic.implies(
+              valid_of_value,
+              conclusion: guard_variant(value_type, variant: shape.variant, term: value, part: valid_field),
+            ),
+          ),
+        )
+      } else {
+        let valid_field = make_typed_validity(
+          mut query,
+          frame: outside,
+          includes_ranges: false,
+          value_type: field.field_type,
+          term: selection,
+        )?
+        match valid_field {
+          Boolean(value: true) => {}
+          _ => {
+            query_add_theorem(
+              mut query,
+              because: TheoremReason.Lemma,
+              theorem_term: logic.make_forall(
+                [logic.BoundVariable(symbol: symbol.copy(), sort: sort.copy())],
+                trigger: [valid_of_value.copy(), selection.copy()],
+                body: logic.implies(
+                  valid_of_value,
+                  conclusion: guard_variant(value_type, variant: shape.variant, term: value, part: valid_field),
+                ),
+              ),
+            )
+          }
+        }
+      }
+    }
+    var parts: List[logic.BoundVariable] = []
+    var part_terms: List[logic.Term] = []
+    for index in 0..shape.fields.length() {
+      let part_name = make_variable_symbol(
+        "part",
+        numbers: [query_take_fresh_number(mut query), index],
+      )
+      mut parts.push(
+        logic.BoundVariable(
+          symbol: part_name.copy(),
+          sort: sort_of(shape.fields[index].field_type),
+        ),
+      )
+      mut part_terms.push(logic.Term.Symbol(symbol: own part_name))
+    }
+    let constructed = logic.Term.Apply(
+      symbol: make_constructor_symbol(value_type, variant: shape.variant),
+      arguments: own part_terms,
+    )
+    let valid_constructed = logic.Term.Apply(
+      symbol: logic.Symbol.Valid(value_type: value_type.copy()),
+      arguments: [constructed.copy()],
+    )
+    var has_rec_pred = false
+    for field in shape.fields {
+      if is_recursive_part(environment, whole: value_type, field_type: field.field_type)
+        && has_validity_predicate(mut query, frame: outside, value_type: field.field_type)?
+      {
+        has_rec_pred = true
+      }
+    }
+    let stated = match invariants {
+      Some(inv) => {
+        var conjuncts: List[logic.Term] = [
+          logic.substitute(
+            [logic.SubstitutionEntry(symbol: symbol.copy(), replacement: constructed.copy())],
+            term: inv,
+          ),
+        ]
+        for index in 0..shape.fields.length() {
+          if index >= parts.length() {
+            break
+          }
+          let field_type = shape.fields[index].field_type
+          let part_term = logic.Term.Symbol(symbol: parts[index].symbol.copy())
+          let is_rec = is_recursive_part(environment, whole: value_type, field_type: field_type)
+            && has_validity_predicate(mut query, frame: outside, value_type: field_type)?
+          let part_valid = if is_rec {
+            logic.Term.Apply(
+              symbol: logic.Symbol.Valid(value_type: field_type.copy()),
+              arguments: [part_term.copy()],
+            )
+          } else {
+            make_typed_validity(mut query, frame: outside, includes_ranges: true, value_type: field_type, term: part_term)?
+          }
+          mut conjuncts.push(own part_valid)
+        }
+        let body_conj = logic.conjunction(conjuncts)
+        if has_rec_pred {
+          logic.implies(valid_constructed, conclusion: body_conj)
+        } else {
+          logic.equal(valid_constructed, right: body_conj)
+        }
+      }
+      None => {
+        var conjuncts: List[logic.Term] = []
+        for index in 0..shape.fields.length() {
+          if index >= parts.length() {
+            break
+          }
+          let field_type = shape.fields[index].field_type
+          let part_term = logic.Term.Symbol(symbol: parts[index].symbol.copy())
+          let is_rec = is_recursive_part(environment, whole: value_type, field_type: field_type)
+            && has_validity_predicate(mut query, frame: outside, value_type: field_type)?
+          let part_valid = if is_rec {
+            logic.Term.Apply(
+              symbol: logic.Symbol.Valid(value_type: field_type.copy()),
+              arguments: [part_term.copy()],
+            )
+          } else {
+            make_typed_validity(mut query, frame: outside, includes_ranges: false, value_type: field_type, term: part_term)?
+          }
+          mut conjuncts.push(own part_valid)
+        }
+        logic.implies(valid_constructed, conclusion: logic.conjunction(conjuncts))
+      }
+    }
+    match stated {
+      Boolean(value: true) => {}
+      _ => {
+        let theorem_term = if parts.is_empty() {
+          own stated
+        } else {
+          logic.make_forall(parts, trigger: [valid_constructed.copy()], body: stated)
+        }
+        query_add_theorem(mut query, because: TheoremReason.Lemma, theorem_term: theorem_term)
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn make_typed_validity(
+  query: mut Query,
+  frame: Frame,
+  includes_ranges: Bool,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  if find_constructors(frame.environment, value_type) is None {
+    if includes_ranges {
+      return Ok(make_in_range(value_type, term))
+    } else {
+      return Ok(logic.Term.Boolean(value: true))
+    }
+  }
+  if is_type_in_list(value_type, list: frame.validating) {
+    return Ok(logic.Term.Boolean(value: true))
+  }
+  match term {
+    Operation(operator: Ite, arguments) => {
+      if arguments.length() == 3 && is_built_in_place(value_type, term) {
+        let valid_chosen = make_typed_validity(
+          mut query,
+          frame,
+          includes_ranges,
+          value_type,
+          term: arguments[1],
+        )?
+        let valid_other = make_typed_validity(
+          mut query,
+          frame,
+          includes_ranges,
+          value_type,
+          term: arguments[2],
+        )?
+        if valid_chosen is Boolean(value: true) && valid_other is Boolean(value: true) {
+          return Ok(logic.Term.Boolean(value: true))
+        }
+        return Ok(logic.ite(arguments[0], then_branch: valid_chosen, else_branch: valid_other))
+      }
+    }
+    Apply(symbol: Constructor(..), ..) => {
+      if is_built_in_place(value_type, term) && has_validity_predicate(mut query, frame, value_type)? {
+        match read_type_invariants(mut query, frame, value_type, term) {
+          Ok(invariants) => {
+            let parts = map_type_parts(
+              mut query,
+              environment: frame.environment,
+              value_type: value_type,
+              term: term,
+              make_part: fn(inner_query: mut Query, field_type: types.Type, selected: logic.Term) {
+                make_typed_validity(mut inner_query, frame, includes_ranges, value_type: field_type, term: selected)
+              },
+            )?
+            return Ok(logic.and(invariants, right: logic.conjunction(parts)))
+          }
+          Err(Unsupported(_)) =>
+            return Ok(
+              logic.Term.Apply(
+                symbol: logic.Symbol.Valid(value_type: value_type.copy()),
+                arguments: [term.copy()],
+              ),
+            )
+          Err(BlocksCreditedPotential(blocked)) =>
+            return Err(ProverAbort.BlocksCreditedPotential(blocked_holders: blocked.copy()))
+        }
+      }
+    }
+    _ => {}
+  }
+  if has_validity_predicate(mut query, frame, value_type)? {
+    return Ok(
+      logic.Term.Apply(
+        symbol: logic.Symbol.Valid(value_type: value_type.copy()),
+        arguments: [term.copy()],
+      ),
+    )
+  }
+  if includes_ranges && has_bounded_scalar(frame.environment, value_type) {
+    let guarded = guard_validating(frame, value_type)
+    let parts = map_type_parts(
+      mut query,
+      environment: frame.environment,
+      value_type: value_type,
+      term: term,
+      make_part: fn(inner_query: mut Query, field_type: types.Type, selected: logic.Term) {
+        make_typed_validity(mut inner_query, frame: guarded, includes_ranges: includes_ranges, value_type: field_type, term: selected)
+      },
+    )?
+    return Ok(logic.conjunction(parts))
+  }
+  Ok(logic.Term.Boolean(value: true))
+}
+
+fn make_checked_validity(
+  query: mut Query,
+  frame: Frame,
+  deep: Bool,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  if find_constructors(frame.environment, value_type) is None {
+    return Ok(logic.Term.Boolean(value: true))
+  }
+  if is_type_in_list(value_type, list: frame.validating) {
+    return Ok(logic.Term.Boolean(value: true))
+  }
+  match term {
+    Operation(operator: Ite, arguments) => {
+      if arguments.length() == 3 {
+        let valid_chosen = make_checked_validity(mut query, frame, deep, value_type, term: arguments[1])?
+        let valid_other = make_checked_validity(mut query, frame, deep, value_type, term: arguments[2])?
+        return Ok(logic.ite(arguments[0], then_branch: valid_chosen, else_branch: valid_other))
+      }
+    }
+    _ => {}
+  }
+  let invariants = read_type_invariants(mut query, frame, value_type, term)?
+  let parts_term = if deep {
+    let parts = map_type_parts(
+      mut query,
+      environment: frame.environment,
+      value_type: value_type,
+      term: term,
+      make_part: fn(inner_query: mut Query, field_type: types.Type, part: logic.Term) {
+        if !has_invariants(mut inner_query, environment: frame.environment, value_type: field_type) {
+          Ok(logic.Term.Boolean(value: true))
+        } else if is_built_in_place(field_type, term: part) {
+          make_checked_validity(mut inner_query, frame, deep, value_type: field_type, term: part)
+        } else {
+          make_typed_validity(mut inner_query, frame, includes_ranges: false, value_type: field_type, term: part)
+        }
+      },
+    )?
+    logic.conjunction(parts)
+  } else {
+    logic.Term.Boolean(value: true)
+  }
+  Ok(logic.and(invariants, right: parts_term))
+}
+
+fn make_validity(
+  query: mut Query,
+  frame: Frame,
+  assuming: Bool,
+  value_type: types.Type,
+  term: logic.Term,
+  deep: Bool = true,
+  includes_ranges: Bool = false,
+) -> Result[logic.Term, ProverAbort]
+  uses Panic, RunForever
+{
+  if assuming {
+    make_typed_validity(mut query, frame, includes_ranges, value_type, term)
+  } else {
+    make_checked_validity(mut query, frame, deep, value_type, term)
+  }
+}
+
+fn assume_valid(
+  query: mut Query,
+  frame: Frame,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let valid = make_validity(mut query, frame, assuming: true, value_type: value_type, term: term)?
+  assume_fact(mut query, frame, term: valid)
+  note_valid(mut query, frame, value_type, term)
+  Ok(Unit)
+}
+
+fn assume_parts_valid(
+  query: mut Query,
+  frame: Frame,
+  value_type: types.Type,
+  term: logic.Term,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let parts = map_type_parts(
+    mut query,
+    environment: frame.environment,
+    value_type: value_type,
+    term: term,
+    make_part: fn(inner_query: mut Query, field_type: types.Type, part: logic.Term) {
+      make_typed_validity(mut inner_query, frame, includes_ranges: false, value_type: field_type, term: part)
+    },
+  )?
+  assume_fact(mut query, frame, term: logic.conjunction(parts))
+  Ok(Unit)
+}
+
+fn check_valid(
+  query: mut Query,
+  frame: Frame,
+  location: catalog.Location,
+  value_type: types.Type,
+  term: logic.Term,
+  deep: Bool,
+  moment: catalog.InvariantMoment,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  if frame.makes_obligations && !is_known_valid(query, frame, value_type, term) {
+    let valid = make_validity(mut query, frame, assuming: false, deep: deep, value_type: value_type, term: term)?
+    match valid {
+      Boolean(value: true) => {}
+      _ => {
+        oblige(
+          mut query,
+          frame,
+          location,
+          obligation: catalog.Obligation.InvariantMayFail(
+            type_value: value_type.copy(),
+            moment: moment.copy(),
+          ),
+          goal: valid,
+        )
+      }
+    }
+    if deep {
+      let typed = make_typed_validity(mut query, frame, includes_ranges: false, value_type: value_type, term: term)?
+      assume_fact(mut query, frame, term: typed)
+      note_valid(mut query, frame, value_type, term)
+    }
+  }
+  Ok(Unit)
+}

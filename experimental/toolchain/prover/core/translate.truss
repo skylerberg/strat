@@ -1,0 +1,1624 @@
+use mir.call_edges
+use mir.mir
+use prover.catalog
+use prover.logic
+use prover.size_change
+use support.language
+use support.path
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+type TranslatedRun(outcome: Outcome, skipped: List[List[types.BoundCondition]])
+
+type FunctionRunConfig(
+  environment: ProofEnvironment,
+  signature: Option[types.Signature],
+  is_specification_only: Bool,
+  available: types.CapabilitySet,
+)
+
+type BoundInheritedClauses(clauses: Clauses, inside: Frame)
+
+type ClauseSubstitutionEntry(key: path.Key, substitution: types.Substitution)
+
+type FunctionCase(
+  clauses: Clauses,
+  costs: List[CostPromise],
+  substitution: Option[types.Substitution],
+)
+
+type EnteredFunction(
+  start: Frame,
+  entry: Frame,
+  cases: List[FunctionCase],
+  code: mir.Tree,
+  parameters: List[mir.Parameter],
+  output: Option[types.Type],
+)
+
+type EntryBinding(start: Frame, output: Option[types.Type])
+
+type ResolvedClauseSets(
+  own_clauses: Clauses,
+  inherited: Option[InheritedClauses],
+  added: List[InheritedClauses],
+  clause_sets: List[Clauses],
+)
+
+fn make_environment(
+  context: ProverContext,
+  home: path.Key,
+  current: path.ItemPath,
+  terminates: Bool,
+  measures: List[mir.Formula],
+  inherits_precondition: Bool,
+  node: Option[path.ItemPath] = None,
+  condition: List[types.BoundCondition] = [],
+  keeps: KeptCapabilities = KeptCapabilities.EveryCapability,
+  ruled_out: Option[RuledOut] = None,
+  blocked_holders: List[String] = [],
+  proven_laws: Option[ProvenLaws] = None,
+) -> ProofEnvironment
+  uses Panic, RunForever
+{
+  let resolved_node = match node {
+    Some(target) => target.copy()
+    None => current.copy()
+  }
+  let inductive_heads = list_inductive_heads(context, node: resolved_node)
+  let recursion_group = list_recursion_group(context, item_path: resolved_node)
+  ProofEnvironment(
+    context: context.copy(),
+    current: current.copy(),
+    node: resolved_node.copy(),
+    home: home.copy(),
+    condition: condition.copy(),
+    bounds: list_definition_bounds(context, current, condition),
+    disjoint: list_must_be_disjoint(context, key: home),
+    inherits_precondition,
+    ranking: (terminates && measures.is_empty() && !recursion_group.is_empty())
+      || !inductive_heads.is_empty(),
+    terminates,
+    measures: measures.copy(),
+    termination: find_termination(context, item_path: resolved_node),
+    blocked_holders: blocked_holders.copy(),
+    proven_laws: proven_laws.copy(),
+    inductive_heads: own inductive_heads,
+    policy: ObligationPolicy(keeps: keeps.copy(), ruled_out: ruled_out.copy()),
+  )
+}
+
+fn make_outcome(query: Query) -> Outcome {
+  Outcome(
+    obligations: query_list_obligations(query),
+    holes: query_list_holes(query),
+    evaluated_constants: [],
+  )
+}
+
+fn merge_outcomes(outcomes: List[Outcome]) -> Outcome {
+  var obligations: List[Obligation] = []
+  var holes: List[Hole] = []
+  var evaluated_constants: List[path.ItemPath] = []
+  for outcome in outcomes {
+    for obligation in outcome.obligations {
+      mut obligations.push(obligation.copy())
+    }
+    for hole in outcome.holes {
+      if !holes.contains(hole) {
+        mut holes.push(hole.copy())
+      }
+    }
+    for constant_path in outcome.evaluated_constants {
+      mut evaluated_constants.push(constant_path.copy())
+    }
+  }
+  Outcome(
+    obligations: own obligations,
+    holes: own holes,
+    evaluated_constants: own evaluated_constants,
+  )
+}
+
+fn start_proof(
+  context: ProverContext,
+  source: Source,
+  current: path.ItemPath,
+  blocked_holders: List[String] = [],
+  proven_laws: Option[ProvenLaws] = None,
+) -> Frame
+  uses Panic, RunForever
+{
+  let environment = make_environment(
+    context,
+    home: source.key,
+    current: current,
+    terminates: false,
+    measures: [],
+    inherits_precondition: false,
+    blocked_holders: blocked_holders,
+    proven_laws: proven_laws,
+  )
+  make_empty_frame(environment, source)
+}
+
+fn is_capability_implementation(context: ProverContext, item_path: path.ItemPath) -> Bool
+  uses Panic
+{
+  match item_path {
+    Method(owner, ..) => match interface.find_impl_interface(context.call_context.interface_table, item_path: owner) {
+      Some(impl_info) => interface.read_trait_interface(context.call_context.interface_table, item_path: impl_info.implements.trait_path).is_capability
+      None => false
+    }
+    _ => false
+  }
+}
+
+fn bind_parameters(
+  query: mut Query,
+  empty: Frame,
+  parameters: List[mir.Parameter],
+) -> Result[Frame, ProverAbort]
+  uses Panic, RunForever
+{
+  var frame = empty.copy()
+  for parameter in parameters {
+    let value_type = substitute_type(frame, value_type: parameter.parameter_type)
+    let prefix = match parameter.local {
+      SelfLocal => "self"
+      _ => "parameter.${read_parameter_name(parameter)}"
+    }
+    let term = arrive(mut query, frame, prefix, value_type)
+    assume_valid(mut query, frame, value_type, term)?
+    frame = bind_local(frame, key: LocalKey.CoreLocal(local: parameter.local.copy()), value_type: value_type, term: term)
+  }
+  Ok(snapshot_entry(frame))
+}
+
+fn read_parameter_value(parameter: mir.Parameter, at: Frame) -> logic.Term
+  uses Panic
+{
+  match at.locals.get(LocalKey.CoreLocal(local: parameter.local.copy())) {
+    Some(term) => term.copy()
+    None =>
+      Panic.crash(
+        "Prover: the parameter `${read_parameter_name(parameter)}` of `${names.show_key(at.source.key)}` has no value",
+      )
+  }
+}
+
+fn list_parameter_values(parameters: List[mir.Parameter], at: Frame) -> List[logic.Term]
+  uses Panic
+{
+  var values: List[logic.Term] = []
+  for parameter in parameters {
+    mut values.push(read_parameter_value(parameter, at))
+  }
+  values
+}
+
+fn pair_up_parameters(
+  parameters: List[mir.Parameter],
+  clauses: Clauses,
+  terms: List[logic.Term],
+) -> List[logic.Term] {
+  if !parameters.is_empty() && parameters[0].local is SelfLocal && !terms.is_empty() {
+    var has_self = false
+    for clause_param in clauses.parameters {
+      if clause_param.local is SelfLocal {
+        has_self = true
+      }
+    }
+    if !has_self {
+      var rest: List[logic.Term] = []
+      for index in 1..terms.length() {
+        mut rest.push(terms[index].copy())
+      }
+      return rest
+    }
+  }
+  terms.copy()
+}
+
+fn bind_case_values(
+  entry: Frame,
+  parameters: List[mir.Parameter],
+  function_case: FunctionCase,
+  at: Frame,
+  override_result: Option[Option[logic.Term]] = None,
+) -> Frame
+  uses Panic, RunForever
+{
+  match function_case.substitution {
+    Some(substitution) => {
+      let entry_terms = pair_up_parameters(parameters, clauses: function_case.clauses, terms: list_parameter_values(parameters, at: entry))
+      let exit_terms = pair_up_parameters(parameters, clauses: function_case.clauses, terms: list_parameter_values(parameters, at))
+      var entries: List[PositionTerm] = []
+      for position in 0..entry_terms.length() {
+        mut entries.push(PositionTerm(position, term: entry_terms[position].copy()))
+      }
+      var exits: List[PositionTerm] = []
+      for position in 0..exit_terms.length() {
+        mut exits.push(PositionTerm(position, term: exit_terms[position].copy()))
+      }
+      let result = match override_result {
+        Some(explicit) => explicit.copy()
+        None => at.result.copy()
+      }
+      let inside = make_exit_frame(
+        at,
+        clauses: function_case.clauses,
+        entries: entries,
+        exits: exits,
+        result_term: result,
+        substitution: substitution,
+      )
+      match at.final_result {
+        Some(final_value) => with_final_result(inside, final_value)
+        None => own inside
+      }
+    }
+    None => match override_result {
+      Some(result) => with_result(at, result)
+      None => at.copy()
+    }
+  }
+}
+
+fn assume_own_preconditions(
+  query: mut Query,
+  start: Frame,
+  declared_requires: List[mir.Formula],
+) -> Result[Frame, ProverAbort]
+  uses Panic, RunForever
+{
+  var current = start.copy()
+  for requirement in declared_requires {
+    let evaluated = read_specification(
+      mut query,
+      frame: current,
+      formula: requirement,
+      holds_when: Some(requirement.holds_when),
+    )?
+    assume_fact(mut query, frame: evaluated.frame, term: evaluated.term)
+    current = evaluated.frame.copy()
+  }
+  Ok(own current)
+}
+
+fn assume_precondition(
+  query: mut Query,
+  start: Frame,
+  source: Source,
+  own_clauses: Clauses,
+  inherited: Option[BoundInheritedClauses],
+  trait_requires: logic.Term,
+) -> Result[Frame, ProverAbort]
+  uses Panic, RunForever
+{
+  let declared_requires = list_requirement_clauses(own_clauses.preconditions)
+  match inherited {
+    Some(inherited_info) =>
+      if start.environment.inherits_precondition {
+        if declared_requires.is_empty() {
+          assume_fact(mut query, frame: start, term: trait_requires)
+          Ok(start.copy())
+        } else {
+          let restated = declared_requires[0]
+          var restricted = restrict_frame(start, condition: trait_requires)
+          for requirement in declared_requires {
+            let evaluated = read_specification(
+              mut query,
+              frame: restricted,
+              formula: requirement,
+              holds_when: Some(requirement.holds_when),
+            )?
+            oblige(
+              mut query,
+              frame: evaluated.frame,
+              location: locate(evaluated.frame, origin: requirement.origin),
+              obligation: catalog.Obligation.ImplPrecondition(
+                clause: quote_origin(source, origin: requirement.origin),
+              ),
+              goal: evaluated.term,
+              holds_when: Some(requirement.holds_when),
+            )
+            restricted = evaluated.frame.copy()
+          }
+          let assumed = assume_own_preconditions(mut query, start, declared_requires)?
+          for requirement in list_requirement_clauses(inherited_info.clauses.preconditions) {
+            let evaluated = read_specification(mut query, frame: inherited_info.inside, formula: requirement)?
+            oblige(
+              mut query,
+              frame: assumed,
+              location: locate(assumed, origin: restated.origin),
+              obligation: catalog.Obligation.TraitPrecondition(
+                clause: quote_origin(inherited_info.clauses.callee, origin: requirement.origin),
+              ),
+              goal: evaluated.term,
+            )
+          }
+          Ok(own assumed)
+        }
+      } else {
+        assume_own_preconditions(mut query, start, declared_requires)
+      }
+    None => assume_own_preconditions(mut query, start, declared_requires)
+  }
+}
+
+fn list_capability_conditions(
+  capability_item: types.Capability,
+  conditional_uses: List[mir.ConditionalUse],
+  substitution: types.Substitution = types.no_substitution(),
+) -> List[mir.Requirement]
+  uses RunForever
+{
+  var requirements: List[mir.Requirement] = []
+  for conditional in conditional_uses {
+    let substituted = types.substitute_capabilities(
+      substitution,
+      types.make_capability_set([conditional.target_capability.copy()]),
+    )
+    if types.may_use(capability_item, substituted) {
+      for requirement in conditional.unless_requirements {
+        mut requirements.push(requirement.copy())
+      }
+    }
+  }
+  requirements
+}
+
+fn check_capability_conditions_against_trait(
+  query: mut Query,
+  start: Frame,
+  source: Source,
+  own_clauses: Clauses,
+  inherited: Option[BoundInheritedClauses],
+  trait_requires: logic.Term,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  if inherited is Some(inherited_info) {
+    for conditional in own_clauses.conditional_uses {
+      let trait_conditions = list_capability_conditions(
+        capability_item: conditional.target_capability,
+        conditional_uses: inherited_info.clauses.conditional_uses,
+      )
+      if !trait_conditions.is_empty() {
+        var trait_terms: List[logic.Term] = []
+        for requirement in trait_conditions {
+          let evaluated = read_specification(mut query, frame: inherited_info.inside, formula: requirement.clause)?
+          mut trait_terms.push(evaluated.term.copy())
+        }
+        let trait_condition = logic.conjunction(trait_terms)
+        var current = restrict_frame(restrict_frame(start, condition: trait_requires), condition: trait_condition)
+        for requirement in conditional.unless_requirements {
+          let evaluated = read_specification(mut query, frame: current, formula: requirement.clause)?
+          oblige(
+            mut query,
+            frame: evaluated.frame,
+            location: locate(evaluated.frame, origin: requirement.clause.origin),
+            obligation: catalog.Obligation.ImplCapabilityCondition(
+              capability_value: conditional.target_capability.copy(),
+              clause: quote_origin(source, origin: requirement.clause.origin),
+            ),
+            goal: evaluated.term,
+          )
+          current = evaluated.frame.copy()
+        }
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn bind_inherited_callbacks(
+  start: Frame,
+  parameters: List[mir.Parameter],
+  own_clauses: Clauses,
+  inherited: Option[BoundInheritedClauses],
+) -> Frame
+  uses Panic, RunForever
+{
+  if inherited is Some(inherited_info) && start.environment.inherits_precondition {
+    var bindings: List[OwnCallbackEntry] = []
+    for callback_entry in inherited_info.clauses.callbacks {
+      var has_own = false
+      for own_entry in own_clauses.callbacks {
+        if own_entry.position == callback_entry.position {
+          has_own = true
+        }
+      }
+      if !has_own && callback_entry.position < parameters.length() {
+        let parameter = parameters[callback_entry.position]
+        mut bindings.push(
+          OwnCallbackEntry(
+            local: parameter.local.copy(),
+            name: read_parameter_name(parameter),
+            callback: callback_entry.callback.copy(),
+            inherited: Some(inherited_info.inside.copy()),
+          ),
+        )
+      }
+    }
+    bind_own_callbacks(start, bindings)
+  } else {
+    start.copy()
+  }
+}
+
+fn check_callback_contracts_against_trait(
+  query: mut Query,
+  start: Frame,
+  parameters: List[mir.Parameter],
+  own_clauses: Clauses,
+  inherited: Option[BoundInheritedClauses],
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  if inherited is Some(inherited_info) && start.environment.inherits_precondition {
+    for own_entry in own_clauses.callbacks {
+      if own_entry.position < parameters.length() {
+        let parameter = parameters[own_entry.position]
+        if substitute_type(start, value_type: parameter.parameter_type) is Function(function_type) {
+          var trait_callback: Option[FoundCallback] = None
+          for inherited_entry in inherited_info.clauses.callbacks {
+            if inherited_entry.position == own_entry.position {
+              trait_callback = Some(
+                FoundCallback(
+                  source: inherited_info.clauses.callee.copy(),
+                  frame: inherited_info.inside.copy(),
+                  callback: inherited_entry.callback.copy(),
+                ),
+              )
+            }
+          }
+          check_impl_callback_contract(
+            mut query,
+            start,
+            parameter: read_parameter_name(parameter),
+            function_type: function_type,
+            own_callback: own_entry.callback,
+            trait_contract: trait_callback,
+          )?
+        }
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn make_function_run_config(
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+  contract: mir.Contract,
+  substitution: types.Substitution,
+  condition: List[types.BoundCondition],
+  ruled_out_capability: Option[types.Capability] = None,
+  blocked_holders: List[String] = [],
+) -> FunctionRunConfig
+  uses Panic, RunForever
+{
+  let signature = match interface.read_signature(
+    context.call_context.interface_table,
+    context.call_context.names_table,
+    item_path,
+  ) {
+    Ok(Some(raw_sig)) =>
+      Some(
+        types.map_signature(
+          transform: fn(value_type: types.Type) {
+            types.substitute_erased(substitution, value_type)
+          },
+          signature: raw_sig,
+        ),
+      )
+    _ => None
+  }
+  let is_specification_only = match signature {
+    Some(sig) => sig.is_specification_only
+    None => false
+  }
+  let uses_set = match signature {
+    Some(sig) => sig.used_capabilities.copy()
+    None => types.make_capability_set([types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)])
+  }
+  let available_raw = decide_available_capabilities(context, current: item_path, condition: condition, uses_set: uses_set)
+  var filtered_capabilities: List[types.Capability] = []
+  for capability_item in types.list_capabilities(available_raw) {
+    let is_ruled_out = match ruled_out_capability {
+      Some(ruled) => types.equal_capability(types.find_base(capability_item), right: ruled)
+      None => false
+    }
+    if !is_ruled_out {
+      mut filtered_capabilities.push(capability_item.copy())
+    }
+  }
+  let available = types.make_capability_set(filtered_capabilities)
+  let terminates = is_specification_only
+    || !types.may_use(types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever), available)
+  let keeps = match ruled_out_capability {
+    Some(capability_item) => KeptCapabilities.Capabilities(capabilities: [capability_item.copy()])
+    None =>
+      if condition.is_empty() {
+        KeptCapabilities.EveryCapability
+      } else {
+        var matched: List[types.Capability] = []
+        for cap_use in types.list_capabilities(uses_set) {
+          if cap_use is CapabilityUnless(target: capability_item, condition: unless_clauses)
+            && equal_bound_conditions(unless_clauses, right: condition)
+          {
+            mut matched.push(capability_item.copy())
+          }
+        }
+        KeptCapabilities.Capabilities(capabilities: own matched)
+      }
+  }
+  let ruled_out = match ruled_out_capability {
+    Some(capability_item) => {
+      var quoted_conditions: List[catalog.Quoted] = []
+      for requirement in list_capability_conditions(capability_item, conditional_uses: contract.conditional_uses, substitution: substitution) {
+        mut quoted_conditions.push(quote_origin(source, origin: requirement.clause.origin))
+      }
+      Some(RuledOut(capability_value: capability_item.copy(), condition: own quoted_conditions))
+    }
+    None => None
+  }
+  var measures: List[mir.Formula] = []
+  for measure in contract.decreases_clauses {
+    if condition_implies(context, current: item_path, premise: condition, conclusion: measure.holds_when) {
+      mut measures.push(measure.copy())
+    }
+  }
+  let resolved_node = call_edges.resolve_node(context.call_context, item_path, substitution)
+  let environment = make_environment(
+    context,
+    home: source.key,
+    current: item_path,
+    terminates: terminates,
+    measures: measures,
+    inherits_precondition: interface.find_implemented_method(context.call_context.interface_table, item_path) is Some(_),
+    node: Some(own resolved_node),
+    condition: condition,
+    keeps: keeps,
+    ruled_out: ruled_out,
+    blocked_holders: blocked_holders,
+  )
+  FunctionRunConfig(
+    environment: own environment,
+    signature: own signature,
+    is_specification_only,
+    available: own available,
+  )
+}
+
+fn resolve_clause_sets(
+  query: mut Query,
+  environment: ProofEnvironment,
+  source: Source,
+  item_path: path.ItemPath,
+  contract: mir.Contract,
+) -> ResolvedClauseSets
+  uses Panic, RunForever
+{
+  for measure in contract.decreases_clauses {
+    let _ = decide_condition(
+      mut query,
+      environment,
+      substitution: types.no_substitution(),
+      holds_when: measure.holds_when,
+    )
+  }
+  let inherited = match find_inherited_clauses(mut query, environment, item_path) {
+    Some(entry) =>
+      Some(
+        InheritedClauses(
+          clauses: keep_holding_clauses(
+            mut query,
+            environment,
+            substitution: entry.substitution,
+            clauses: entry.clauses,
+          ),
+          substitution: entry.substitution.copy(),
+        ),
+      )
+    None => None
+  }
+  var added: List[InheritedClauses] = []
+  for entry in list_added_clauses(mut query, environment, item_path) {
+    mut added.push(
+      InheritedClauses(
+        clauses: keep_holding_clauses(
+          mut query,
+          environment,
+          substitution: entry.substitution,
+          clauses: entry.clauses,
+        ),
+        substitution: entry.substitution.copy(),
+      ),
+    )
+  }
+  match find_function_contract(mut query, environment, item_path) {
+    Some(resolved) => {
+      let own_clauses = keep_holding_clauses(
+        mut query,
+        environment,
+        substitution: types.no_substitution(),
+        clauses: Clauses(
+          callee: source.copy(),
+          parameters: resolved.callee_clauses.parameters.copy(),
+          bindings: resolved.callee_clauses.bindings.copy(),
+          preconditions: resolved.callee_clauses.preconditions.copy(),
+          postconditions: resolved.callee_clauses.postconditions.copy(),
+          decreases_clauses: resolved.callee_clauses.decreases_clauses.copy(),
+          costs: resolved.callee_clauses.costs.copy(),
+          conditional_uses: resolved.callee_clauses.conditional_uses.copy(),
+          callbacks: resolved.callee_clauses.callbacks.copy(),
+          inherited: resolved.callee_clauses.inherited,
+        ),
+      )
+      var restated_list: List[Clauses] = []
+      for entry in added {
+        mut restated_list.push(entry.clauses.copy())
+      }
+      let trait_clauses = match inherited {
+        Some(entry) => Some(entry.clauses.copy())
+        None => None
+      }
+      let clause_sets = list_clause_sets(
+        Contract(
+          callee_clauses: own_clauses.copy(),
+          trait_clauses: own trait_clauses,
+          restated_clauses: own restated_list,
+          is_logic_function: resolved.is_logic_function,
+          result_kind: resolved.result_kind,
+        ),
+      )
+      ResolvedClauseSets(
+        own_clauses: own own_clauses,
+        inherited: own inherited,
+        added: own added,
+        clause_sets: own clause_sets,
+      )
+    }
+    None => Panic.crash("Prover: `${names.show_key(source.key)}` has no contract")
+  }
+}
+
+fn bind_function_entry(
+  query: mut Query,
+  run: FunctionRunConfig,
+  source: Source,
+  item_path: path.ItemPath,
+  substitution: types.Substitution,
+  condition: List[types.BoundCondition],
+  contract: mir.Contract,
+) -> Result[EntryBinding, ProverAbort]
+  uses Panic, RunForever
+{
+  let parameters = contract.parameters
+  let raw_output = match run.signature {
+    Some(sig) => match sig.output {
+      Returns(output_type) => Some(output_type.copy())
+      Lends(..) => None
+    }
+    None => None
+  }
+  let empty = make_empty_frame(
+    run.environment,
+    source,
+    substitution,
+    is_ghost: run.is_specification_only,
+    available: run.available,
+  )
+  var start = bind_parameters(mut query, empty, parameters)?
+  var own_callbacks: List[OwnCallbackEntry] = []
+  for entry in contract.callbacks {
+    if entry.position < parameters.length() {
+      let parameter = parameters[entry.position]
+      mut own_callbacks.push(
+        OwnCallbackEntry(
+          local: parameter.local.copy(),
+          name: read_parameter_name(parameter),
+          callback: entry.callback.copy(),
+          inherited: None,
+        ),
+      )
+    }
+  }
+  start = bind_own_callbacks(start, own_callbacks: own_callbacks)
+  start = enter_definition_termination(mut query, start: start, parameters: parameters)?
+  let trait_declaration = match interface.find_implemented_method(run.environment.context.call_context.interface_table, item_path) {
+    Some(implemented) => Some(implemented.declaration.copy())
+    None => match item_path {
+      Method(owner, name) =>
+        if interface.find_trait_method(run.environment.context.call_context.interface_table, owner, name: name) is Some(_) {
+          Some(item_path.copy())
+        } else {
+          None
+        }
+      _ => None
+    }
+  }
+  if trait_declaration is Some(decl_path) {
+    if interface.read_signature(
+      run.environment.context.call_context.interface_table,
+      run.environment.context.call_context.names_table,
+      item_path: decl_path,
+    ) is Ok(Some(declared)) {
+      if condition.is_empty()
+        && context_may_abort(run.environment.context, item_path: run.environment.node)
+        && types.states_no_allocation(declared.costs)
+      {
+        oblige(
+          mut query,
+          frame: start,
+          location: catalog.Location.WholeDefinition,
+          obligation: catalog.Obligation.MayNotReturnUnderNoAllocation(
+            returning: catalog.Returning.ThisMethod,
+          ),
+          goal: logic.Term.Boolean(value: false),
+        )
+      }
+    }
+  }
+  let output = match raw_output {
+    Some(output_type) => Some(substitute_type(start, value_type: output_type))
+    None => None
+  }
+  if run.signature is Some(sig) && sig.output is Lends(value: part_type, ..) {
+    start = with_lent_part_type(start, value_type: substitute_type(start, value_type: part_type))
+  }
+  Ok(EntryBinding(start: own start, output: own output))
+}
+
+fn enter_function(
+  query: mut Query,
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+  substitution: types.Substitution,
+  condition: List[types.BoundCondition],
+  ruled_out: Option[types.Capability] = None,
+  blocked_holders: List[String] = [],
+) -> Result[EnteredFunction, ProverAbort]
+  uses Panic, RunForever
+{
+  let contract = match read_contract_for_path(context, item_path) {
+    Some(sourced) => sourced.form
+    None => Panic.crash("Prover: `${names.show_key(source.key)}` has no MIR of its contract")
+  }
+  let parameters = contract.parameters
+  let run = make_function_run_config(
+    context,
+    source,
+    item_path,
+    contract,
+    substitution,
+    condition,
+    ruled_out_capability: ruled_out,
+    blocked_holders: blocked_holders,
+  )
+  let environment = run.environment
+  let resolved_clauses = resolve_clause_sets(mut query, environment, source, item_path, contract)
+  let binding = bind_function_entry(
+    mut query,
+    run,
+    source,
+    item_path,
+    substitution,
+    condition,
+    contract,
+  )?
+  var start = binding.start.copy()
+  let entry = start.copy()
+  var substitution_entries: List[ClauseSubstitutionEntry] = []
+  if resolved_clauses.inherited is Some(inherited_entry) {
+    mut substitution_entries.push(
+      ClauseSubstitutionEntry(
+        key: inherited_entry.clauses.callee.key.copy(),
+        substitution: inherited_entry.substitution.copy(),
+      ),
+    )
+  }
+  for added_entry in resolved_clauses.added {
+    mut substitution_entries.push(
+      ClauseSubstitutionEntry(
+        key: added_entry.clauses.callee.key.copy(),
+        substitution: added_entry.substitution.copy(),
+      ),
+    )
+  }
+  let find_case_substitution = fn(callee_key: path.Key) {
+    for sub_entry in substitution_entries {
+      if sub_entry.key == callee_key {
+        return Some(sub_entry.substitution.copy())
+      }
+    }
+    None
+  }
+  let inherited = match resolved_clauses.inherited {
+    Some(inherited_entry) => {
+      let temp_case = FunctionCase(
+        clauses: inherited_entry.clauses.copy(),
+        costs: [],
+        substitution: find_case_substitution(inherited_entry.clauses.callee.key),
+      )
+      Some(
+        BoundInheritedClauses(
+          clauses: inherited_entry.clauses.copy(),
+          inside: bind_case_values(entry, parameters, function_case: temp_case, at: entry),
+        ),
+      )
+    }
+    None => None
+  }
+  start = bind_inherited_callbacks(start, parameters, own_clauses: resolved_clauses.own_clauses, inherited: inherited)
+  let trait_requires = match inherited {
+    Some(inherited_info) => {
+      var terms: List[logic.Term] = []
+      for requirement in list_requirement_clauses(inherited_info.clauses.preconditions) {
+        let evaluated = read_specification(mut query, frame: inherited_info.inside, formula: requirement)?
+        mut terms.push(evaluated.term.copy())
+      }
+      logic.conjunction(terms)
+    }
+    None => logic.Term.Boolean(value: true)
+  }
+  let mir_code = match read_code_for_path(context, item_path) {
+    Some(sourced) => sourced.form
+    None => Panic.crash("Prover: `${names.show_key(source.key)}` has a body and no MIR")
+  }
+  let counts_provider_potential = is_capability_implementation(context, item_path)
+  var cases: List[FunctionCase] = []
+  var promised: List[CostPromise] = []
+  for clause_set in resolved_clauses.clause_sets {
+    let case_sub = find_case_substitution(clause_set.callee.key)
+    let temp_case = FunctionCase(clauses: clause_set.copy(), costs: [], substitution: case_sub.copy())
+    let entry_locals = bind_case_values(entry, parameters, function_case: temp_case, at: entry).locals
+    let case_costs = list_cost_promises(
+      mut query,
+      environment,
+      source: clause_set.callee,
+      locals: entry_locals,
+      costs: clause_set.costs,
+      inherited: clause_set.inherited,
+      counts_provider_potential: counts_provider_potential,
+    )?
+    for cost_promise in case_costs {
+      mut promised.push(cost_promise.copy())
+    }
+    mut cases.push(
+      FunctionCase(
+        clauses: clause_set.copy(),
+        costs: own case_costs,
+        substitution: own case_sub,
+      ),
+    )
+  }
+  start = enter_definition_costs(mut query, start, promised, body: Some(mir_code.body.copy()))?
+  check_capability_conditions_against_trait(
+    mut query,
+    start,
+    source,
+    own_clauses: resolved_clauses.own_clauses,
+    inherited: inherited,
+    trait_requires: trait_requires,
+  )?
+  start = assume_precondition(
+    mut query,
+    start,
+    source,
+    own_clauses: resolved_clauses.own_clauses,
+    inherited: inherited,
+    trait_requires: trait_requires,
+  )?
+  check_callback_contracts_against_trait(
+    mut query,
+    start,
+    parameters,
+    own_clauses: resolved_clauses.own_clauses,
+    inherited: inherited,
+  )?
+  if ruled_out is Some(capability_item) {
+    for requirement in list_capability_conditions(
+      capability_item,
+      conditional_uses: resolved_clauses.own_clauses.conditional_uses,
+      substitution: substitution,
+    ) {
+      let evaluated = read_specification(mut query, frame: start, formula: requirement.clause)?
+      assume_fact(mut query, frame: evaluated.frame, term: evaluated.term)
+      start = evaluated.frame.copy()
+    }
+  }
+  check_promise_amounts(mut query, start, promised, output: binding.output)?
+  for measure in environment.measures {
+    check_formula_defined(mut query, frame: start, holds_when: measure.holds_when, formula: measure)?
+  }
+  Ok(
+    EnteredFunction(
+      start: own start,
+      entry: own entry,
+      cases: own cases,
+      code: own mir_code,
+      parameters: parameters.copy(),
+      output: binding.output.copy(),
+    ),
+  )
+}
+
+fn check_ensures(
+  query: mut Query,
+  entered: EnteredFunction,
+  frame: Frame,
+  location: catalog.Location,
+  check_where_lent_only: Bool,
+  skip_where_lent: Bool,
+  moment: catalog.PostconditionMoment,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  for function_case in entered.cases {
+    let inside = bind_case_values(entered.entry, entered.parameters, function_case, at: frame)
+    for ensured in function_case.clauses.postconditions {
+      let where_lent = holds_where_lent(ensured)
+      let should_check = if check_where_lent_only {
+        where_lent
+      } else if skip_where_lent {
+        !where_lent
+      } else {
+        true
+      }
+      if should_check {
+        let evaluated = read_specification(
+          mut query,
+          frame: inside,
+          formula: ensured,
+          holds_when: Some(ensured.holds_when),
+        )?
+        let promiser = if function_case.clauses.inherited {
+          Some(find_promiser(function_case.clauses.callee))
+        } else {
+          None
+        }
+        oblige(
+          mut query,
+          frame,
+          location,
+          obligation: catalog.Obligation.Postcondition(
+            clause: quote_origin(function_case.clauses.callee, origin: ensured.origin),
+            promiser: own promiser,
+            moment,
+          ),
+          goal: evaluated.term,
+          holds_when: Some(ensured.holds_when),
+          cited: Some(quote_origin(function_case.clauses.callee, origin: ensured.origin)),
+        )
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_lent_part(
+  query: mut Query,
+  entered: EnteredFunction,
+  lent: LentPart,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  check_ensures(
+    mut query,
+    entered,
+    frame: lent.lent_frame,
+    location: locate(lent.lent_frame, origin: lent.lent_origin),
+    check_where_lent_only: true,
+    skip_where_lent: false,
+    moment: catalog.PostconditionMoment.WhereLent,
+  )
+}
+
+fn bind_returned_exit(entered: EnteredFunction, exit: FunctionExit) -> FunctionExit {
+  if entered.start.lent_part_type is Some(_) {
+    exit.copy()
+  } else {
+    FunctionExit(
+      frame: with_result(exit.frame, result_term: exit.returned),
+      returned: exit.returned.copy(),
+      return_origin: exit.return_origin.copy(),
+    )
+  }
+}
+
+fn check_returned_values(
+  query: mut Query,
+  entered: EnteredFunction,
+  exit: FunctionExit,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let exit_location = locate(exit.frame, origin: exit.return_origin)
+  if exit.returned is Some(term) && entered.output is Some(output) {
+    check_valid(
+      mut query,
+      frame: exit.frame,
+      location: exit_location,
+      value_type: output,
+      term: term,
+      deep: true,
+      moment: catalog.InvariantMoment.ReturnedValue,
+    )?
+  }
+  for parameter in entered.parameters {
+    if parameter.mode == language.Mode.Mut {
+      if find_root(exit.frame, root: LocalKey.CoreLocal(local: parameter.local.copy())) is Some(binding) {
+        let moment = match parameter.local {
+          SelfLocal => catalog.InvariantMoment.SelfAtReturn
+          _ => catalog.InvariantMoment.MutParameterAtReturn(name: read_parameter_name(parameter))
+        }
+        check_valid(
+          mut query,
+          frame: exit.frame,
+          location: exit_location,
+          value_type: binding.value_type,
+          term: binding.term,
+          deep: true,
+          moment: moment,
+        )?
+      }
+    }
+  }
+  Ok(Unit)
+}
+
+fn check_return_exit(
+  query: mut Query,
+  entered: EnteredFunction,
+  exit: FunctionExit,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let lent_mode = entered.start.lent_part_type is Some(_)
+  let exit_location = locate(exit.frame, origin: exit.return_origin)
+  check_ensures(
+    mut query,
+    entered,
+    frame: exit.frame,
+    location: exit_location,
+    check_where_lent_only: false,
+    skip_where_lent: lent_mode,
+    moment: if lent_mode {
+      catalog.PostconditionMoment.AtLendEnd
+    } else {
+      catalog.PostconditionMoment.AtReturn
+    },
+  )?
+  for function_case in entered.cases {
+    let inside = bind_case_values(
+      entered.entry,
+      entered.parameters,
+      function_case,
+      at: exit.frame,
+      override_result: Some(exit.returned.copy()),
+    )
+    for promise in function_case.costs {
+      check_cost_promise(
+        mut query,
+        frame: exit.frame,
+        promise: promise,
+        at: at_entry(inside),
+        location: exit_location,
+        cited: Some(quote_origin(promise.written_in, origin: promise.clause.origin)),
+      )?
+    }
+  }
+  Ok(Unit)
+}
+
+fn translate_run(
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+  substitution: types.Substitution,
+  condition: List[types.BoundCondition],
+  ruled_out: Option[types.Capability] = None,
+) -> Result[TranslatedRun, ProverAbort]
+  uses Panic, RunForever
+{
+  var blocked_holders: List[String] = []
+  while true {
+    var query = query_create()
+    let attempt = translate_run_once(
+      mut query,
+      context,
+      source,
+      item_path,
+      substitution,
+      condition,
+      ruled_out,
+      blocked_holders,
+    )
+    match own attempt {
+      Ok(result) => return Ok(own result)
+      Err(BlocksCreditedPotential(next_blocked)) => blocked_holders = own next_blocked
+      Err(Unsupported(error)) => return Err(ProverAbort.Unsupported(error: own error))
+    }
+  }
+  Panic.crash("Prover: unreachable")
+}
+
+fn translate_run_once(
+  query: mut Query,
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+  substitution: types.Substitution,
+  condition: List[types.BoundCondition],
+  ruled_out: Option[types.Capability],
+  blocked_holders: List[String],
+) -> Result[TranslatedRun, ProverAbort]
+  uses Panic, RunForever
+{
+  let entered = enter_function(
+    mut query,
+    context,
+    source,
+    item_path,
+    substitution,
+    condition,
+    ruled_out,
+    blocked_holders,
+  )?
+  let exits = read_body(mut query, start: entered.start, lambdas: entered.code.lambdas, body: entered.code.body)?
+  reject_unreached_calls_without_decrease(mut query, frame: entered.start)
+  var lend_offset: UInt64 = 0
+  while lend_offset < exits.lent_mode.length() {
+    let lent = exits.lent_mode[exits.lent_mode.length() - 1 - lend_offset]
+    check_lent_part(mut query, entered, lent)?
+    lend_offset += 1
+  }
+  var return_offset: UInt64 = 0
+  while return_offset < exits.returns.length() {
+    let raw_return = exits.returns[exits.returns.length() - 1 - return_offset]
+    let returned = bind_returned_exit(entered, exit: raw_return)
+    check_returned_values(mut query, entered, exit: returned)?
+    check_return_exit(mut query, entered, exit: returned)?
+    return_offset += 1
+  }
+  Ok(TranslatedRun(outcome: make_outcome(query), skipped: list_undecided_conditions(query)))
+}
+
+fn find_circular_proof(
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+) -> Option[Outcome]
+  uses Panic, RunForever
+{
+  var query = query_create()
+  let start = start_proof(context, source, current: item_path)
+  let circular = list_circular_proofs(start)
+  if circular.is_empty() {
+    None
+  } else {
+    for cycle in circular {
+      reject_circular_proof(mut query, frame: start, circular: cycle)
+    }
+    Some(make_outcome(query))
+  }
+}
+
+fn equal_bound_conditions(
+  left: List[types.BoundCondition],
+  right: List[types.BoundCondition],
+) -> Bool
+  uses RunForever
+{
+  if left.length() != right.length() {
+    return false
+  }
+  for index in 0..left.length() {
+    if !types.equal(left[index].subject, right: right[index].subject)
+      || !types.equal_trait_reference(left[index].bound, right: right[index].bound)
+    {
+      return false
+    }
+  }
+  true
+}
+
+fn contains_condition_list(
+  conditions: List[List[types.BoundCondition]],
+  target: List[types.BoundCondition],
+) -> Bool
+  uses RunForever
+{
+  for entry in conditions {
+    if equal_bound_conditions(entry, right: target) {
+      return true
+    }
+  }
+  false
+}
+
+fn translate_function(
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+  substitution: types.Substitution = types.no_substitution(),
+) -> Result[Outcome, ProverAbort]
+  uses Panic, RunForever
+{
+  let base_run = translate_run(context, source, item_path, substitution, condition: [])?
+  let uses_list = match interface.read_signature(
+    context.call_context.interface_table,
+    context.call_context.names_table,
+    item_path,
+  ) {
+    Ok(Some(signature)) => types.list_capabilities(types.substitute_capabilities(substitution, signature.used_capabilities))
+    _ => []
+  }
+  var outcomes: List[Outcome] = [base_run.outcome.copy()]
+  for capability_use in uses_list {
+    if capability_use is CapabilityUnlessValues(capability_item) {
+      let ruled_run = translate_run(
+        context,
+        source,
+        item_path,
+        substitution,
+        condition: [],
+        ruled_out: Some(capability_item.copy()),
+      )?
+      mut outcomes.push(ruled_run.outcome.copy())
+    }
+  }
+  var conditions: List[List[types.BoundCondition]] = []
+  for capability_use in uses_list {
+    if capability_use is CapabilityUnless(condition: unless_clauses, ..) {
+      if !contains_condition_list(conditions, target: unless_clauses) {
+        mut conditions.push(unless_clauses.copy())
+      }
+    }
+  }
+  for skipped_condition in base_run.skipped {
+    if !contains_condition_list(conditions, target: skipped_condition) {
+      mut conditions.push(skipped_condition.copy())
+    }
+  }
+  for condition in conditions {
+    let cond_run = translate_run(context, source, item_path, substitution, condition)?
+    var tagged_obligations: List[Obligation] = []
+    for obligation in cond_run.outcome.obligations {
+      mut tagged_obligations.push(
+        Obligation(
+          location: obligation.location.copy(),
+          instance: catalog.Instance(
+            builtins: obligation.instance.builtins.copy(),
+            condition: condition.copy(),
+          ),
+          obligation: obligation.obligation.copy(),
+          query: obligation.query.copy(),
+          refutation: obligation.refutation.copy(),
+          has_untriggered_written_fact: obligation.has_untriggered_written_fact,
+          withheld: obligation.withheld.copy(),
+          cited: obligation.cited.copy(),
+        ),
+      )
+    }
+    mut outcomes.push(
+      Outcome(
+        obligations: own tagged_obligations,
+        holes: cond_run.outcome.holes.copy(),
+        evaluated_constants: cond_run.outcome.evaluated_constants.copy(),
+      ),
+    )
+  }
+  Ok(merge_outcomes(outcomes))
+}
+
+fn prove_law(
+  query: mut Query,
+  start_frame: Frame,
+  substitution: types.Substitution,
+  trait_ref: types.TraitReference,
+  for_type: types.Type,
+  proofs: List[LawProofEntry],
+  at: catalog.Location,
+  law_entry: SourcedLaw,
+) -> Result[Unit, ProverAbort]
+  uses Panic, RunForever
+{
+  let context = start_frame.environment.context
+  let parameter_types = list_law_parameter_types(substitution, law_item: law_entry.law_item)
+  for param_type in parameter_types {
+    if types.is_error(param_type) {
+      return Ok(Unit)
+    }
+  }
+  var terms: List[logic.Term] = []
+  for param_type in parameter_types {
+    let term = arrive(mut query, frame: start_frame, prefix: "law", value_type: param_type)
+    assume_valid(mut query, frame: start_frame, value_type: param_type, term: term)?
+    mut terms.push(own term)
+  }
+  var start = if start_frame.environment.inductive_heads.is_empty() {
+    start_frame.copy()
+  } else {
+    var arguments: List[RankedValue] = []
+    for position in 0..parameter_types.length() {
+      if position >= terms.length() {
+        break
+      }
+      mut arguments.push(
+        RankedValue(
+          position,
+          value_type: parameter_types[position].copy(),
+          value: terms[position].copy(),
+        ),
+      )
+    }
+    let bound = find_induction_bound(mut query, frame: start_frame, values: arguments)
+    with_definition_entry(
+      start_frame,
+      entry: DefinitionEntry(entry_measures: [], entry_ranks: [], induction_bound: own bound),
+    )
+  }
+  let inside = bind_law_parameters(start, source: law_entry.source, substitution: substitution, law_item: law_entry.law_item, terms: terms)
+  for clause in law_entry.law_item.preconditions {
+    let evaluated = read_specification(mut query, frame: inside, formula: clause)?
+    assume_fact(mut query, frame: start, term: evaluated.term)
+  }
+  for proof_entry in proofs {
+    if proof_entry.law_name == law_entry.law_item.name {
+      let proof_code = match mir.find_code(read_body_part_at_key(context, key: proof_entry.source.key)) {
+        Some(found) => own found
+        None => Panic.crash("Prover: the proof `${names.show_key(proof_entry.source.key)}` has no MIR")
+      }
+      var locals = start.locals.copy()
+      var local_types = start.types.copy()
+      for index in 0..proof_code.body.parameters.length() {
+        if index >= terms.length() {
+          break
+        }
+        let param_local = proof_code.body.parameters[index]
+        let info = read_local_info(proof_code.body.locals, local: param_local)
+        match info.kind {
+          Source(local: source_local, ..) => {
+            let key = LocalKey.CoreLocal(local: source_local.copy())
+            mut locals.insert(key.copy(), value: terms[index].copy())
+            mut local_types.insert(key.copy(), value: types.substitute_erased(proof_entry.renaming, info.local_type))
+          }
+          Temporary | Lent(_) =>
+            Panic.crash(
+              "Prover: a parameter of the proof `${names.show_key(proof_entry.source.key)}` is a temporary",
+            )
+        }
+      }
+      let proof_frame = make_clause_frame(
+        start,
+        source: proof_entry.source,
+        locals: locals,
+        local_types: local_types,
+        substitution: proof_entry.renaming,
+      )
+      let ran = run_ghost_code(mut query, frame: proof_frame, code: proof_code)?
+      start = restrict_frame(start, condition: logic.not(ran))
+    }
+  }
+  let evaluated = read_specification(mut query, frame: inside, formula: law_entry.law_item.states)?
+  oblige(
+    mut query,
+    frame: start,
+    location: at,
+    obligation: catalog.Obligation.LawMayFail(
+      trait_reference: trait_ref.copy(),
+      law_name: law_entry.law_item.name.copy(),
+      for_type: for_type.copy(),
+    ),
+    goal: evaluated.term,
+  )
+  Ok(Unit)
+}
+
+fn translate_laws(
+  context: ProverContext,
+  source: Source,
+  impl_path: path.ItemPath,
+  trait_ref: types.TraitReference,
+  for_type: types.Type,
+  proofs: List[LawProofEntry],
+  at: catalog.Location,
+) -> Result[Outcome, ProverAbort]
+  uses Panic, RunForever
+{
+  let proven = Some(ProvenLaws(trait_reference: trait_ref.copy(), for_type: for_type.copy()))
+  let first_start = start_proof(context, source, current: impl_path, proven_laws: proven)
+  let substitution = make_trait_substitution(context, trait_ref, for_type)
+  let laws = list_laws(first_start.environment, trait_path: trait_ref.trait_path)
+  var outcomes: List[Outcome] = []
+  for index in 0..laws.length() {
+    var query = query_create()
+    let start = if index == 0 {
+      first_start.copy()
+    } else {
+      start_proof(context, source, current: impl_path, proven_laws: proven)
+    }
+    prove_law(mut query, start_frame: start, substitution: substitution, trait_ref: trait_ref, for_type: for_type, proofs: proofs, at: at, law_entry: laws[index])?
+    mut outcomes.push(make_outcome(query))
+  }
+  Ok(merge_outcomes(outcomes))
+}
+
+fn is_generic_owner(context: ProverContext, owner: path.ItemPath) -> Bool
+  uses Panic, RunForever
+{
+  match interface.find_interface(context.call_context.interface_table, item_path: owner) {
+    Some(TypeInterface(type_interface)) => !type_interface.type_generics.is_empty()
+    _ => {
+      let in_trait = match owner {
+        Method(owner: container, ..) => interface.find_interface(context.call_context.interface_table, item_path: container) is Some(TraitInterface(_))
+        _ => false
+      }
+      if in_trait {
+        true
+      } else {
+        match interface.read_signature(
+          context.call_context.interface_table,
+          context.call_context.names_table,
+          item_path: owner,
+        ) {
+          Ok(Some(signature)) => !signature.generics.is_empty() || !signature.capability_parameters.is_empty()
+          _ => true
+        }
+      }
+    }
+  }
+}
+
+fn prove_defaults(
+  query: mut Query,
+  frame: Frame,
+  owner: path.ItemPath,
+) -> Result[List[path.ItemPath], ProverAbort]
+  uses Panic, RunForever
+{
+  let context = frame.environment.context
+  let is_generic = is_generic_owner(context, owner)
+  let defaults = match read_defaults_for_path(context, item_path: owner) {
+    Some(sourced) => sourced.form
+    None => []
+  }
+  var evaluated: List[path.ItemPath] = []
+  for default_entry in defaults {
+    let default_path = path.ItemPath.Default(
+      owner: owner.copy(),
+      variant: default_entry.variant.copy(),
+      name: default_entry.name.copy(),
+    )
+    let default_type = substitute_type(frame, value_type: interface.read_constant_type(context.call_context.interface_table, item_path: default_path))
+    let _ = run_code(mut query, frame, code: default_entry.value.tree, value_type: default_type)?
+    if !is_generic && is_evaluated_constant(frame.environment, item_path: default_path, code: default_entry.value.tree) {
+      mut evaluated.push(own default_path)
+    }
+  }
+  Ok(own evaluated)
+}
+
+fn translate_defaults(
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+) -> Result[Outcome, ProverAbort]
+  uses Panic, RunForever
+{
+  var query = query_create()
+  let start = start_proof(context, source, current: item_path)
+  if read_code_for_path(context, item_path) is Some(sourced) {
+    reject_constant_cycle(mut query, frame: start, is_constant: false, code: sourced.form)
+  }
+  let evaluated_constants = prove_defaults(mut query, frame: start, owner: item_path)?
+  let outcome = make_outcome(query)
+  Ok(
+    Outcome(
+      obligations: outcome.obligations.copy(),
+      holes: outcome.holes.copy(),
+      evaluated_constants: own evaluated_constants,
+    ),
+  )
+}
+
+fn translate_type(
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+) -> Result[Outcome, ProverAbort]
+  uses Panic, RunForever
+{
+  var query = query_create()
+  let start = start_proof(context, source, current: item_path)
+  let evaluated_constants = match read_type_clauses_for_path(context, item_path) {
+    Some(sourced) => {
+      let value_type = match interface.find_interface(context.call_context.interface_table, item_path) {
+        Some(TypeInterface(type_interface)) =>
+          types.Type.Named(
+            item_path: item_path.copy(),
+            arguments: types.list_generic_arguments(type_interface.type_generics),
+          )
+        _ => Panic.crash("Prover: ${path.show(item_path)} is not a type")
+      }
+      let evaluated = prove_defaults(mut query, frame: start, owner: item_path)?
+      let circular = list_circular_clauses(start, value_type)
+      if !circular.is_empty() {
+        for cycle in circular {
+          reject_circular_proof(mut query, frame: start, circular: cycle)
+        }
+      } else {
+        let value_term = arrive(mut query, frame: start, prefix: "value", value_type: value_type)
+        assume_parts_valid(mut query, frame: start, value_type: value_type, term: value_term)?
+        let at_value = snapshot_entry(
+          bind_local(start, key: LocalKey.CoreLocal(local: core.Local.SelfLocal), value_type: value_type, term: value_term),
+        )
+        for invariant_entry in sourced.form.invariants {
+          let evaluated_inv = read_specification(mut query, frame: at_value, formula: invariant_entry.clause)?
+          assume_fact(mut query, frame: evaluated_inv.frame, term: evaluated_inv.term)
+        }
+        if sourced.form.potential is Some(written) {
+          let evaluated_pot = read_specification(mut query, frame: at_value, formula: written)?
+          oblige(
+            mut query,
+            frame: at_value,
+            location: locate(at_value, origin: written.origin),
+            obligation: catalog.Obligation.NegativePotential(type_value: value_type.copy()),
+            goal: logic.less_equal(logic.int(0), right: evaluated_pot.term),
+          )
+        }
+      }
+      own evaluated
+    }
+    None => []
+  }
+  let outcome = make_outcome(query)
+  Ok(
+    Outcome(
+      obligations: outcome.obligations.copy(),
+      holes: outcome.holes.copy(),
+      evaluated_constants: own evaluated_constants,
+    ),
+  )
+}
+
+fn translate_constant(
+  context: ProverContext,
+  source: Source,
+  item_path: path.ItemPath,
+) -> Result[Outcome, ProverAbort]
+  uses Panic, RunForever
+{
+  var query = query_create()
+  let start = start_proof(context, source, current: item_path)
+  match read_initializer_for_path(context, item_path) {
+    Some(sourced) => {
+      reject_constant_cycle(mut query, frame: start, is_constant: true, code: sourced.form)
+      let constant_type = interface.read_constant_type(context.call_context.interface_table, item_path)
+      let _ = run_code(mut query, frame: start, code: sourced.form, value_type: constant_type)?
+      let evaluated_constants = if is_evaluated_constant(start.environment, item_path, code: sourced.form) {
+        [item_path.copy()]
+      } else {
+        []
+      }
+      let outcome = make_outcome(query)
+      Ok(
+        Outcome(
+          obligations: outcome.obligations.copy(),
+          holes: outcome.holes.copy(),
+          evaluated_constants: own evaluated_constants,
+        ),
+      )
+    }
+    None => Panic.crash("Prover: the constant `${path.show(item_path)}` has no MIR")
+  }
+}
