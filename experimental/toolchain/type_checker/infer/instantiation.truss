@@ -1,0 +1,517 @@
+use standard_library.intrinsic
+use standard_library.well_known
+use support.big_int
+use support.diagnostic
+use support.path
+use syntax
+use type_checker.catalog_inference
+use type_checker.catalog_interface
+use type_checker.core
+use type_checker.interface
+use type_checker.intrinsic_signatures
+use type_checker.names
+use type_checker.types
+
+fn check_evidence_grants(
+  state: mut InferenceState,
+  origin: core.Origin,
+  evidence: interface.Solution,
+)
+  uses Panic, RunForever
+{
+  let bounds = lookup_bounds(state)
+  let impls = match interface.list_evidence_uses(
+    state.interface_table,
+    state.names_table,
+    bounds,
+    evidence: evidence,
+  ) {
+    Ok(found) => found
+    Err(diagnostic_item) => {
+      let _ = record_interface_diagnostic(mut state, item: diagnostic_item)
+      []
+    }
+  }
+  for entry in impls {
+    mut state.evidence_packages.push(path.locate_package(entry.impl_path))
+  }
+  let missing = interface.list_missing_in_impls(
+    state.interface_table,
+    package: state.package,
+    impls: impls,
+  )
+  for item in missing {
+    let _ = record_interface_diagnostic(
+      mut state,
+      item: catalog_interface.InterfaceDiagnostic.NotGranted(
+        origin: origin_node_id(origin),
+        granted: catalog_interface.Granted.ImplementedMethod(
+          implements: item.impl_interface.implements.copy(),
+          for_type: item.impl_interface.for_type.copy(),
+        ),
+        package: item.package.copy(),
+        capability_path: item.capability_path.copy(),
+      ),
+    )
+  }
+}
+
+type StaticTarget =
+  | StaticType(value_type: types.Type)
+  | StaticTrait(trait_path: path.ItemPath, arguments: Option[List[types.Argument]])
+  | StaticCapability(capability_path: path.ItemPath)
+
+fn check_grants_when_final(
+  state: mut InferenceState,
+  origin: core.Origin,
+  subject: types.Type,
+  trait_reference: types.TraitReference,
+) {
+  let bare_trait = types.TraitReference(
+    trait_path: trait_reference.trait_path.copy(),
+    trait_arguments: trait_reference.trait_arguments.copy(),
+    associated: [],
+  )
+  check_when_final(
+    mut state,
+    kind: FinalCheckKind.CheckInstantiation(
+      origin: origin,
+      value_type: subject.copy(),
+      trait_reference: own bare_trait,
+    ),
+  )
+}
+
+fn require_bounds(
+  state: mut InferenceState,
+  origin: core.Origin,
+  generics: List[types.Generic],
+  substitution: types.Substitution,
+  of_type: Option[types.Type] = None,
+)
+  uses Panic, RunForever
+{
+  let required_bounds = interface.list_required_bounds_of_parameters(
+    generics,
+    substitution: substitution,
+  )
+  for required in required_bounds {
+    require_trait(
+      mut state,
+      cause: Cause.Bound(origin: origin, of_type: of_type.copy()),
+      subject: required.argument,
+      trait_reference: required.bound,
+    )
+    check_grants_when_final(
+      mut state,
+      origin: origin,
+      subject: required.argument,
+      trait_reference: required.bound,
+    )
+  }
+}
+
+fn read_type_generics(state: InferenceState, item_path: path.ItemPath) -> List[types.Generic] {
+  match interface.find_type_interface(state.interface_table, item_path: item_path) {
+    Some(type_interface) => type_interface.type_generics.copy()
+    None => []
+  }
+}
+
+fn make_fresh_trait_reference(
+  state: mut InferenceState,
+  trait_path: path.ItemPath,
+) -> types.TraitReference {
+  var arguments: List[types.Argument] = []
+  if interface.find_trait_interface(state.interface_table, item_path: trait_path)
+    is Some(trait_interface)
+  {
+    for generic_parameter in trait_interface.trait_generics {
+      mut arguments.push(
+        make_fresh_argument(mut state.unifier, generic_parameter: generic_parameter),
+      )
+    }
+  }
+  types.make_trait_reference(trait_path, arguments: own arguments)
+}
+
+fn require_type_bounds(
+  state: mut InferenceState,
+  origin: core.Origin,
+  item_path: path.ItemPath,
+  arguments: List[types.Argument],
+)
+  uses Panic, RunForever
+{
+  if interface.find_type_interface(state.interface_table, item_path: item_path)
+    is Some(type_interface)
+  {
+    let substitution = types.make_substitution(type_interface.type_generics, arguments: arguments)
+    require_bounds(
+      mut state,
+      origin: origin,
+      generics: type_interface.type_generics,
+      substitution: substitution,
+      of_type: Some(
+        types.Type.Named(item_path: item_path.copy(), arguments: arguments.copy()),
+      ),
+    )
+  }
+}
+
+fn instantiate_type(
+  state: mut InferenceState,
+  written: UInt64,
+  item_path: path.ItemPath,
+) -> List[types.Argument]
+  uses Panic, RunForever
+{
+  let generics = read_type_generics(state, item_path: item_path)
+  let arguments = state_make_fresh_generic_arguments(
+    mut state,
+    generics: generics,
+    written: written,
+    declared_on: item_path,
+  )
+  require_type_bounds(
+    mut state,
+    origin: core.Origin.Written(node_id: written),
+    item_path: item_path,
+    arguments: arguments,
+  )
+  arguments
+}
+
+fn find_static(state: mut InferenceState, value: syntax.Expression) -> Option[StaticTarget]
+  uses Panic, RunForever
+{
+  if value.kind is SelfTypeValue {
+    return match read_context(state).find_self_type() {
+      Some(self_type) => Some(StaticTarget.StaticType(value_type: own self_type))
+      None => None
+    }
+  }
+  match find_expression_head(state, value: value) {
+    Some(head) => match head.target {
+      Definition(kind: Type, item_path) => Some(
+        StaticTarget.StaticType(
+          value_type: check_named_type(
+            mut state,
+            value: value,
+            item_path: item_path,
+            type_arguments: head.type_arguments,
+          ),
+        ),
+      )
+      TypeParameter(parameter) => match head.type_arguments {
+        Some(_) => Some(
+          StaticTarget.StaticType(
+            value_type: make_error_type(
+              mut state,
+              item: catalog_inference.InferenceDiagnostic.ParameterWithArguments(
+                origin: value.id,
+                name: head.name.text.copy(),
+              ),
+            ),
+          ),
+        )
+        None => Some(StaticTarget.StaticType(value_type: types.Type.Parameter(parameter: parameter.copy())))
+      }
+      Definition(kind: Trait, item_path) => match head.type_arguments {
+        None => Some(StaticTarget.StaticTrait(trait_path: item_path.copy(), arguments: None))
+        Some(items) => match check_written_arguments(mut state, items: items) {
+          Ok(arguments) => Some(
+            StaticTarget.StaticTrait(trait_path: item_path.copy(), arguments: Some(own arguments)),
+          )
+          Err(error_type) => Some(StaticTarget.StaticType(value_type: own error_type))
+        }
+      }
+      Definition(kind: Capability, item_path) =>
+        Some(StaticTarget.StaticCapability(capability_path: item_path.copy()))
+      _ => None
+    }
+    None => match value.kind {
+      Parenthesized(inner) => find_static(mut state, value: inner)
+      _ => None
+    }
+  }
+}
+
+fn make_named_or_builtin_type(
+  item_path: path.ItemPath,
+  arguments: List[types.Argument],
+) -> types.Type {
+  match well_known.find_builtin_type(item_path) {
+    Some(Never) => types.Type.Never
+    Some(Integer) => types.Type.Integer
+    _ => types.Type.Named(item_path: item_path.copy(), arguments: arguments.copy())
+  }
+}
+
+fn check_named_type(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  item_path: path.ItemPath,
+  type_arguments: Option[List[syntax.BracketItem]],
+) -> types.Type
+  uses Panic, RunForever
+{
+  match type_arguments {
+    None => {
+      let arguments = instantiate_type(mut state, written: value.id, item_path: item_path)
+      make_named_or_builtin_type(item_path, arguments: arguments)
+    }
+    Some(items) => match check_written_arguments(mut state, items: items) {
+      Err(error_type) => error_type
+      Ok(arguments) => match names.find_generics(state.names_table, item_path: item_path) {
+        Some(expected) => if expected.length() != arguments.length() {
+          make_error_type(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.TypeArity(
+              origin: value.id,
+              type_path: item_path.copy(),
+              expected: expected.length(),
+              supplied: arguments.length(),
+            ),
+          )
+        } else {
+          require_type_bounds(
+            mut state,
+            origin: core.Origin.Written(node_id: value.id),
+            item_path: item_path,
+            arguments: arguments,
+          )
+          make_named_or_builtin_type(item_path, arguments: arguments)
+        }
+        None => {
+          require_type_bounds(
+            mut state,
+            origin: core.Origin.Written(node_id: value.id),
+            item_path: item_path,
+            arguments: arguments,
+          )
+          make_named_or_builtin_type(item_path, arguments: arguments)
+        }
+      }
+    }
+  }
+}
+
+fn check_written_arguments(
+  state: mut InferenceState,
+  items: List[syntax.BracketItem],
+) -> Result[List[types.Argument], types.Type]
+  uses Panic, RunForever
+{
+  var arguments: List[types.Argument] = []
+  var first_error: Option[types.Type] = None
+  for item in items {
+    match item {
+      Item(expression) => mut arguments.push(check_type_argument(mut state, value: expression))
+      ItemType(written) => {
+        var context = read_context(state)
+        let elaborated = interface.elaborate_type(
+          state.interface_table,
+          state.names_table,
+          state.resolutions,
+          context: mut context,
+          written: written,
+        )
+        for diagnostic_item in context.list_diagnostics() {
+          let _ = record_interface_diagnostic(mut state, item: diagnostic_item)
+        }
+        mut arguments.push(types.Argument.Type(value: own elaborated))
+      }
+      ItemConstraint(name, ..) => {
+        let reported = record_interface_diagnostic(
+          mut state,
+          item: catalog_interface.InterfaceDiagnostic.ConstraintInTypeArguments(origin: name.id),
+        )
+        if first_error is None {
+          first_error = Some(types.Type.Error(reported: reported))
+        }
+      }
+    }
+  }
+  match first_error {
+    Some(err) => Err(err.copy())
+    None => Ok(own arguments)
+  }
+}
+
+fn check_type_argument(
+  state: mut InferenceState,
+  value: syntax.Expression,
+) -> types.Argument
+  uses Panic, RunForever
+{
+  if value.kind is Integer(digits) {
+    let parsed = match big_int.BigInt.of_string(digits) {
+      Some(number) => number
+      None => big_int.BigInt.zero()
+    }
+    return types.Argument.Value(value: types.Value.Known(value: own parsed))
+  }
+  if find_expression_head(state, value: value) is Some(head) {
+    match head.target {
+      ValueParameter(parameter) =>
+        return types.Argument.Value(value: types.Value.ValueParameter(parameter: parameter.copy()))
+      Definition(kind: Constant, item_path) => {
+        return match interface.evaluate_count(
+          state.interface_table,
+          state.names_table,
+          state.resolutions,
+          item_path: item_path,
+        ) {
+          Count(count_value) => types.Argument.Value(value: types.Value.Known(value: own count_value))
+          InvalidCount(error) => {
+            let reported = record_interface_diagnostic(
+              mut state,
+              item: catalog_interface.InterfaceDiagnostic.CountFailure(
+                origin: value.id,
+                error: error,
+              ),
+            )
+            types.Argument.Value(value: types.Value.ValueError(reported: reported))
+          }
+          UnevaluatedCount => types.Argument.Value(
+            value: types.Value.ValueError(reported: diagnostic.reported_elsewhere),
+          )
+        }
+      }
+      _ => {}
+    }
+  }
+  match find_static(mut state, value: value) {
+    Some(StaticType(value_type)) => types.Argument.Type(value: own value_type)
+    Some(StaticTrait(..)) | Some(StaticCapability(_)) => types.Argument.Type(
+      value: make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.NotATypeArgument(origin: value.id),
+      ),
+    )
+    None => {
+      var context = read_context(state)
+      let associated = interface.elaborate_associated_expression(
+        state.interface_table,
+        context: mut context,
+        written: value,
+      )
+      for diagnostic_item in context.list_diagnostics() {
+        let _ = record_interface_diagnostic(mut state, item: diagnostic_item)
+      }
+      match own associated {
+        Some(value_type) => types.Argument.Type(value: own value_type)
+        None => types.Argument.Type(
+          value: make_error_type(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.NotATypeArgument(origin: value.id),
+          ),
+        )
+      }
+    }
+  }
+}
+
+type SignatureInstance(
+  declared: types.Signature,
+  signature: types.Signature,
+  substitution: types.Substitution,
+  instantiation: types.Instantiation,
+  origin: core.Origin,
+)
+
+fn instantiate_signature(
+  state: mut InferenceState,
+  written: UInt64,
+  declared_on: path.ItemPath,
+  signature: types.Signature,
+  extra: types.Substitution = types.no_substitution(),
+) -> SignatureInstance
+  uses Panic, RunForever
+{
+  let origin = core.Origin.Written(node_id: written)
+  let type_arguments = state_make_fresh_generic_arguments(
+    mut state,
+    generics: signature.generics,
+    written: written,
+    declared_on: declared_on,
+  )
+  var capability_arguments: List[types.CapabilityArgument] = []
+  for parameter in signature.capability_parameters {
+    mut capability_arguments.push(
+      types.CapabilityArgument(
+        name: parameter.name.copy(),
+        capabilities: make_fresh_capability_variable(mut state.unifier),
+      ),
+    )
+  }
+  let instantiation = types.Instantiation(
+    type_arguments: own type_arguments,
+    capability_arguments: own capability_arguments,
+  )
+  let substitution = types.combine_substitutions(
+    types.make_signature_substitution(signature, instantiation: instantiation),
+    right: extra,
+  )
+  require_bounds(
+    mut state,
+    origin: origin,
+    generics: signature.generics,
+    substitution: substitution,
+  )
+  let substituted = types.substitute_signature(substitution, signature: signature)
+  let flattened_output = match substituted.output {
+    Returns(output) => types.Output.Returns(
+      value: flatten_type(
+        mut state,
+        cause: Cause.Bound(origin: origin, of_type: None),
+        value_type: output,
+      ),
+    )
+    Lends(mode, value: part) => types.Output.Lends(
+      mode: mode,
+      value: flatten_type(
+        mut state,
+        cause: Cause.Bound(origin: origin, of_type: None),
+        value_type: part,
+      ),
+    )
+  }
+  let final_signature = types.Signature(
+    generics: substituted.generics.copy(),
+    capability_parameters: substituted.capability_parameters.copy(),
+    receiver: substituted.receiver.copy(),
+    parameters: substituted.parameters.copy(),
+    output: own flattened_output,
+    used_capabilities: substituted.used_capabilities.copy(),
+    costs: substituted.costs.copy(),
+    modified_parts: substituted.modified_parts.copy(),
+    is_specification_only: substituted.is_specification_only,
+    capture_free_parameters: substituted.capture_free_parameters.copy(),
+  )
+  SignatureInstance(
+    declared: signature.copy(),
+    signature: own final_signature,
+    substitution: own substitution,
+    instantiation: own instantiation,
+    origin: origin,
+  )
+}
+
+fn find_function_signature(
+  state: mut InferenceState,
+  item_path: path.ItemPath,
+) -> Option[types.Signature]
+  uses Panic, RunForever
+{
+  match intrinsic.find_operation(item_path) {
+    Some(operation) => Some(intrinsic_signatures.make_signature(operation))
+    None => read_cached_signature(
+      mut state.signatures,
+      state.interface_table,
+      state.names_table,
+      item_path: item_path,
+    )
+  }
+}

@@ -1,0 +1,1978 @@
+use standard_library.well_known
+use support.diagnostic
+use support.language
+use type_checker.catalog_inference
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type GoalFailure =
+  | Unmet
+  | UnmetAssociated(mismatch: AssociatedMismatch)
+  | Refused(root: UInt64)
+
+type GoalDecision =
+  | Holds
+  | Waits
+  | Fails(failure: GoalFailure)
+  | Becomes(conditions: List[Goal])
+
+fn read_cause_origin(cause: Cause) -> core.Origin
+  uses Panic
+{
+  match cause {
+    Bound(origin, ..) | Operator(origin, ..) | MethodCall(origin) | Loop(origin) | Quantifier(origin) =>
+      origin
+    Excluded(_) => Panic.crash("Infer: a requirement of a set has no origin of its own")
+  }
+}
+
+fn list_goal_arguments(goal: Goal) -> List[types.Argument] {
+  var arguments: List[types.Argument] = [types.Argument.Type(value: goal.subject.copy())]
+  if goal.requirement is Implements(trait_reference) {
+    for argument in trait_reference.trait_arguments {
+      mut arguments.push(argument.copy())
+    }
+  }
+  arguments
+}
+
+fn fail_goal(state: mut InferenceState, goal: Goal, failure: GoalFailure) -> diagnostic.Reported
+  uses Panic, RunForever
+{
+  let reported = match failure {
+    Unmet => report_failure(mut state, goal: goal, subject: goal.subject)
+    UnmetAssociated(mismatch) => report_failure(
+      mut state,
+      goal: goal,
+      subject: goal.subject,
+      associated: Some(mismatch.copy()),
+    )
+    Refused(root) => report_decided_in_specification(
+      mut state,
+      origin: read_cause_origin(goal.cause),
+      root: root,
+    )
+  }
+  for output in goal.outputs {
+    let _ = state_unify(
+      mut state,
+      left: output.output_type,
+      right: types.Type.Error(reported: reported),
+    )
+  }
+  for argument in list_goal_arguments(goal) {
+    if argument is Type(value_type) {
+      for pair in list_class_pairs(
+        state,
+        pair: TypePair(side: value_type.copy(), wanted: value_type.copy()),
+      ) {
+        poison_unknown(
+          mut state.unifier,
+          unknown: Unknown.UnknownType(id: pair.root),
+          reported: reported,
+        )
+      }
+    }
+  }
+  reported
+}
+
+fn fail_unification(state: InferenceState) -> GoalDecision {
+  match state.unifier.refused_code_unknown {
+    Some(root) => GoalDecision.Fails(failure: GoalFailure.Refused(root: root))
+    None => GoalDecision.Fails(failure: GoalFailure.Unmet)
+  }
+}
+
+fn make_goal(
+  state: mut InferenceState,
+  subject: types.Type,
+  requirement: Requirement,
+  outputs: List[GoalOutput],
+  cause: Cause,
+) -> Goal {
+  let id = state.next_goal_id
+  state.next_goal_id = state.next_goal_id.wrapping_add(1)
+  Goal(
+    id: id,
+    subject: subject.copy(),
+    requirement: requirement.copy(),
+    outputs: outputs.copy(),
+    cause: cause.copy(),
+    mode: state.unifier.mode.copy(),
+    depth: 0,
+    needed_by: NeededBy.NoParent,
+  )
+}
+
+fn has_unknowns(state: InferenceState, arguments: List[types.Argument]) -> Bool
+  uses RunForever
+{
+  for argument in arguments {
+    if !list_argument_unknowns(state.unifier, argument: argument).is_empty() {
+      return true
+    }
+  }
+  false
+}
+
+type ProjectionCacheEntry(projection: types.Type, output: types.Type)
+
+fn find_cached_projection(
+  cache: List[ProjectionCacheEntry],
+  projection: types.Type,
+) -> Option[types.Type] {
+  for entry in cache {
+    if types.equal(entry.projection, right: projection) {
+      return Some(entry.output.copy())
+    }
+  }
+  None
+}
+
+fn flatten_type_into(
+  state: mut InferenceState,
+  cause: Cause,
+  projections: mut List[ProjectionCacheEntry],
+  collected_goals: mut List[Goal],
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  match value_type {
+    Projection(base, trait_reference, name) => {
+      if has_unknowns(state, arguments: [types.Argument.Type(value: value_type.copy())]) {
+        if find_cached_projection(projections, projection: value_type) is Some(output) {
+          return output
+        }
+        let output = make_fresh_type(mut state.unifier)
+        mut projections.push(
+          ProjectionCacheEntry(projection: value_type.copy(), output: output.copy()),
+        )
+        let flat_base = flatten_type_into(
+          mut state,
+          cause: cause,
+          projections: mut projections,
+          collected_goals: mut collected_goals,
+          value_type: base,
+        )
+        let flat_trait = flatten_trait_into(
+          mut state,
+          cause: cause,
+          projections: mut projections,
+          collected_goals: mut collected_goals,
+          trait_reference: trait_reference,
+        )
+        let goal = make_goal(
+          mut state,
+          subject: flat_base,
+          requirement: Requirement.Implements(trait_reference: own flat_trait),
+          outputs: [GoalOutput(name: name.copy(), output_type: output.copy())],
+          cause: cause,
+        )
+        mut collected_goals.push(own goal)
+        output
+      } else {
+        types.Type.Projection(
+          base: flatten_type_into(
+            mut state,
+            cause: cause,
+            projections: mut projections,
+            collected_goals: mut collected_goals,
+            value_type: base,
+          ),
+          trait_reference: flatten_trait_into(
+            mut state,
+            cause: cause,
+            projections: mut projections,
+            collected_goals: mut collected_goals,
+            trait_reference: trait_reference,
+          ),
+          name: name.copy(),
+        )
+      }
+    }
+    Named(item_path, arguments) => {
+      var flat_args: List[types.Argument] = []
+      for argument in arguments {
+        match argument {
+          Type(child) => mut flat_args.push(
+            types.Argument.Type(
+              value: flatten_type_into(
+                mut state,
+                cause: cause,
+                projections: mut projections,
+                collected_goals: mut collected_goals,
+                value_type: child,
+              ),
+            ),
+          )
+          Value(_) => mut flat_args.push(argument.copy())
+        }
+      }
+      types.Type.Named(item_path: item_path.copy(), arguments: own flat_args)
+    }
+    Function(function_type) => {
+      var flat_inputs: List[types.FunctionInput] = []
+      for input in function_type.inputs {
+        mut flat_inputs.push(
+          types.FunctionInput(
+            mode: input.mode,
+            value: flatten_type_into(
+              mut state,
+              cause: cause,
+              projections: mut projections,
+              collected_goals: mut collected_goals,
+              value_type: input.value,
+            ),
+          ),
+        )
+      }
+      let flat_output = flatten_type_into(
+        mut state,
+        cause: cause,
+        projections: mut projections,
+        collected_goals: mut collected_goals,
+        value_type: function_type.output,
+      )
+      types.Type.Function(
+        function_type: types.FunctionType(
+          inputs: own flat_inputs,
+          output: own flat_output,
+          used_capabilities: function_type.used_capabilities.copy(),
+          costs: function_type.costs.copy(),
+          modified_parts: function_type.modified_parts.copy(),
+        ),
+      )
+    }
+    _ => value_type.copy()
+  }
+}
+
+fn flatten_trait_into(
+  state: mut InferenceState,
+  cause: Cause,
+  projections: mut List[ProjectionCacheEntry],
+  collected_goals: mut List[Goal],
+  trait_reference: types.TraitReference,
+) -> types.TraitReference
+  uses Panic, RunForever
+{
+  var flat_args: List[types.Argument] = []
+  for argument in trait_reference.trait_arguments {
+    match argument {
+      Type(child) => mut flat_args.push(
+        types.Argument.Type(
+          value: flatten_type_into(
+            mut state,
+            cause: cause,
+            projections: mut projections,
+            collected_goals: mut collected_goals,
+            value_type: child,
+          ),
+        ),
+      )
+      Value(_) => mut flat_args.push(argument.copy())
+    }
+  }
+  var flat_assoc: List[types.AssociatedTypeBinding] = []
+  for binding in trait_reference.associated {
+    mut flat_assoc.push(
+      types.AssociatedTypeBinding(
+        name: binding.name.copy(),
+        value: flatten_type_into(
+          mut state,
+          cause: cause,
+          projections: mut projections,
+          collected_goals: mut collected_goals,
+          value_type: binding.value,
+        ),
+      ),
+    )
+  }
+  types.TraitReference(
+    trait_path: trait_reference.trait_path.copy(),
+    trait_arguments: own flat_args,
+    associated: own flat_assoc,
+  )
+}
+
+fn project_associated(
+  state: mut InferenceState,
+  subject: types.Type,
+  wanted: types.TraitReference,
+  name: String,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  let bounds = lookup_bounds(state)
+  let zonked_wanted = zonk_trait(state.unifier, trait_reference: wanted)
+  match interface.project_associated_type(
+    state.interface_table,
+    state.names_table,
+    bounds,
+    subject,
+    trait_reference: zonked_wanted,
+    name: name,
+  ) {
+    Ok(projected) => projected
+    Err(diagnostic_item) => {
+      let reported = record_interface_diagnostic(mut state, item: diagnostic_item)
+      Some(types.Type.Error(reported: reported))
+    }
+  }
+}
+
+fn unify_associated_with_constant(
+  state: mut InferenceState,
+  goal: Goal,
+  trait_reference: types.TraitReference,
+  constant_type: types.Type,
+) -> GoalDecision
+  uses Panic, RunForever
+{
+  for binding in trait_reference.associated {
+    if !state_unify(mut state, left: constant_type, right: binding.value) {
+      return GoalDecision.Fails(
+        failure: GoalFailure.UnmetAssociated(
+          mismatch: AssociatedMismatch(
+            name: binding.name.copy(),
+            actual: constant_type.copy(),
+            wanted: binding.value.copy(),
+          ),
+        ),
+      )
+    }
+  }
+  for output in goal.outputs {
+    if !state_unify(mut state, left: constant_type, right: output.output_type) {
+      return GoalDecision.Fails(
+        failure: GoalFailure.UnmetAssociated(
+          mismatch: AssociatedMismatch(
+            name: output.name.copy(),
+            actual: constant_type.copy(),
+            wanted: output.output_type.copy(),
+          ),
+        ),
+      )
+    }
+  }
+  GoalDecision.Holds
+}
+
+fn unify_associated_by_projection(
+  state: mut InferenceState,
+  goal: Goal,
+  trait_reference: types.TraitReference,
+  subject: types.Type,
+  wanted: types.TraitReference,
+) -> GoalDecision
+  uses Panic, RunForever
+{
+  for binding in trait_reference.associated {
+    if project_associated(mut state, subject: subject, wanted: wanted, name: binding.name)
+      is Some(actual)
+    {
+      if !state_unify(mut state, left: actual, right: binding.value) {
+        return GoalDecision.Fails(
+          failure: GoalFailure.UnmetAssociated(
+            mismatch: AssociatedMismatch(
+              name: binding.name.copy(),
+              actual: actual.copy(),
+              wanted: binding.value.copy(),
+            ),
+          ),
+        )
+      }
+    }
+  }
+  for output in goal.outputs {
+    if project_associated(mut state, subject: subject, wanted: wanted, name: output.name)
+      is Some(actual)
+    {
+      if !state_unify(mut state, left: actual, right: output.output_type) {
+        return GoalDecision.Fails(
+          failure: GoalFailure.UnmetAssociated(
+            mismatch: AssociatedMismatch(
+              name: output.name.copy(),
+              actual: actual.copy(),
+              wanted: output.output_type.copy(),
+            ),
+          ),
+        )
+      }
+    }
+  }
+  GoalDecision.Holds
+}
+
+fn find_associated_in_bindings(
+  bindings: List[types.AssociatedTypeBinding],
+  name: String,
+) -> Option[types.Type] {
+  for binding in bindings {
+    if binding.name == name {
+      return Some(binding.value.copy())
+    }
+  }
+  None
+}
+
+fn narrow_variable(
+  state: mut InferenceState,
+  goal: Goal,
+  variable: types.Type,
+  allowed: List[language.BuiltinType],
+) -> GoalDecision
+  uses Panic, RunForever
+{
+  match variable {
+    Variable(member) => {
+      let fresh_number = make_fresh_number(mut state.unifier, domain: allowed)
+      if unify_types(state.interface_table, mut state.unifier, left: variable, right: fresh_number) {
+        record_narrowing(
+          mut state,
+          member: member,
+          allowed: allowed,
+          exclusion_kind: ExclusionKind.NarrowedGoal(goal: goal.copy()),
+        )
+        GoalDecision.Holds
+      } else {
+        GoalDecision.Fails(failure: GoalFailure.Unmet)
+      }
+    }
+    _ => GoalDecision.Fails(failure: GoalFailure.Unmet)
+  }
+}
+
+fn decide_within(
+  state: mut InferenceState,
+  goal: Goal,
+  allowed: List[language.BuiltinType],
+) -> GoalDecision
+  uses Panic, RunForever
+{
+  match state_normalize(mut state, value_type: goal.subject) {
+    Error(_) | Hole => GoalDecision.Holds
+    Variable(index) => {
+      let variable = types.Type.Variable(id: index)
+      if state_find_domain(state, value_type: variable) is None {
+        GoalDecision.Waits
+      } else {
+        narrow_variable(mut state, goal: goal, variable: variable, allowed: allowed)
+      }
+    }
+    resolved => if state_is_within(mut state, value_type: resolved, allowed: allowed) {
+      GoalDecision.Holds
+    } else {
+      GoalDecision.Fails(failure: GoalFailure.Unmet)
+    }
+  }
+}
+
+fn equal_argument_lists(left: List[types.Argument], right: List[types.Argument]) -> Bool {
+  if left.length() != right.length() {
+    return false
+  }
+  for index in 0..left.length() {
+    if !types.equal_argument(left[index], right: right[index]) {
+      return false
+    }
+  }
+  true
+}
+
+fn decide_by_bounds(
+  state: mut InferenceState,
+  goal: Goal,
+  trait_reference: types.TraitReference,
+  subject: types.Type,
+  wanted: types.TraitReference,
+) -> GoalDecision
+  uses Panic, RunForever
+{
+  let bounds = lookup_bounds(state)
+  let matching = match interface.list_matching_bounds(
+    state.interface_table,
+    state.names_table,
+    bounds,
+    type_value: subject,
+    wanted: wanted,
+  ) {
+    Ok(items) => items
+    Err(diagnostic_item) => {
+      let _ = record_interface_diagnostic(mut state, item: diagnostic_item)
+      []
+    }
+  }
+  if has_unknowns(state, arguments: wanted.trait_arguments) {
+    var unique_arg_lists: List[List[types.Argument]] = []
+    for bound in matching {
+      var seen = false
+      for existing in unique_arg_lists {
+        if equal_argument_lists(existing, right: bound.trait_arguments) {
+          seen = true
+          break
+        }
+      }
+      if !seen {
+        mut unique_arg_lists.push(bound.trait_arguments.copy())
+      }
+    }
+    if unique_arg_lists.length() == 1 {
+      let arguments = unique_arg_lists[0].copy()
+      if unify_arguments(
+        state.interface_table,
+        mut state.unifier,
+        left: wanted.trait_arguments,
+        right: arguments,
+      ) {
+        unify_associated_by_projection(
+          mut state,
+          goal: goal,
+          trait_reference: trait_reference,
+          subject: subject,
+          wanted: wanted,
+        )
+      } else {
+        fail_unification(state)
+      }
+    } else {
+      GoalDecision.Waits
+    }
+  } else if !matching.is_empty() {
+    unify_associated_by_projection(
+      mut state,
+      goal: goal,
+      trait_reference: trait_reference,
+      subject: subject,
+      wanted: wanted,
+    )
+  } else {
+    GoalDecision.Fails(failure: GoalFailure.Unmet)
+  }
+}
+
+fn domain_covers(
+  domain: List[language.BuiltinType],
+  implementors: List[language.BuiltinType],
+) -> Bool {
+  for member in domain {
+    if !contains_builtin_type(implementors, target: member) {
+      return false
+    }
+  }
+  true
+}
+
+fn domain_intersects(
+  domain: List[language.BuiltinType],
+  implementors: List[language.BuiltinType],
+) -> Bool {
+  for member in domain {
+    if contains_builtin_type(implementors, target: member) {
+      return true
+    }
+  }
+  false
+}
+
+fn is_general_variable(state: InferenceState, value_type: types.Type) -> Bool
+  uses RunForever
+{
+  match state_resolve(state, value_type: value_type) {
+    Variable(_) => state_find_domain(state, value_type: value_type) is None
+    _ => false
+  }
+}
+
+fn argument_joins_without_narrowing(
+  state: InferenceState,
+  bound: types.Argument,
+  argument: types.Argument,
+) -> Bool
+  uses RunForever
+{
+  match bound {
+    Type(bound_type) => match argument {
+      Type(arg_type) =>
+        is_general_variable(state, value_type: bound_type)
+          || is_general_variable(state, value_type: arg_type)
+          || types.equal(
+            state_zonk(state, value_type: bound_type),
+            right: state_zonk(state, value_type: arg_type),
+          )
+      Value(_) => false
+    }
+    Value(_) => types.equal_argument(bound, right: argument)
+  }
+}
+
+fn arguments_join_without_narrowing(
+  state: InferenceState,
+  left: List[types.Argument],
+  right: List[types.Argument],
+) -> Bool
+  uses RunForever
+{
+  if left.length() != right.length() {
+    return false
+  }
+  for index in 0..left.length() {
+    if !argument_joins_without_narrowing(state, bound: left[index], argument: right[index]) {
+      return false
+    }
+  }
+  true
+}
+
+fn decide_number(
+  state: mut InferenceState,
+  goal: Goal,
+  trait_reference: types.TraitReference,
+  subject: types.Type,
+  wanted: types.TraitReference,
+  initial_domain: List[language.BuiltinType],
+) -> GoalDecision
+  uses Panic, RunForever
+{
+  let narrowing = match types.find_sealed_implementors(wanted.trait_path) {
+    Some(implementors) => {
+      if domain_intersects(initial_domain, implementors: implementors)
+        && !domain_covers(initial_domain, implementors: implementors)
+      {
+        narrow_variable(mut state, goal: goal, variable: subject, allowed: implementors)
+      } else {
+        GoalDecision.Holds
+      }
+    }
+    None => GoalDecision.Holds
+  }
+  if narrowing is Fails(_) {
+    return narrowing
+  }
+  let domain = match state_find_domain(state, value_type: subject) {
+    Some(updated) => updated
+    None => initial_domain.copy()
+  }
+  var covering_bounds: List[types.TraitReference] = []
+  for sealed in types.sealed_traits() {
+    let sealed_path = well_known.make_path(sealed)
+    if types.find_sealed_implementors(sealed_path) is Some(implementors) {
+      if domain_covers(domain, implementors: implementors) {
+        let sealed_trait = types.make_trait_reference(sealed_path, arguments: [])
+        let closure = interface.list_bound_closure(
+          state.interface_table,
+          self_type: subject,
+          bound: sealed_trait,
+        )
+        for bound in closure {
+          if bound.trait_path == wanted.trait_path {
+            var seen = false
+            for existing in covering_bounds {
+              if types.equal_trait_reference(existing, right: bound) {
+                seen = true
+                break
+              }
+            }
+            if !seen {
+              mut covering_bounds.push(bound.copy())
+            }
+          }
+        }
+      }
+    }
+  }
+  if covering_bounds.length() == 1 {
+    let bound = covering_bounds[0].copy()
+    var all_associated_present = true
+    for binding in trait_reference.associated {
+      if find_associated_in_bindings(bound.associated, name: binding.name) is None {
+        all_associated_present = false
+        break
+      }
+    }
+    if all_associated_present {
+      for output in goal.outputs {
+        if find_associated_in_bindings(bound.associated, name: output.name) is None {
+          all_associated_present = false
+          break
+        }
+      }
+    }
+    if all_associated_present
+      && arguments_join_without_narrowing(
+        state,
+        left: bound.trait_arguments,
+        right: wanted.trait_arguments,
+      )
+    {
+      if unify_arguments(
+        state.interface_table,
+        mut state.unifier,
+        left: bound.trait_arguments,
+        right: wanted.trait_arguments,
+      ) {
+        for binding in trait_reference.associated {
+          if find_associated_in_bindings(bound.associated, name: binding.name) is Some(actual) {
+            if !state_unify(mut state, left: actual, right: binding.value) {
+              return GoalDecision.Fails(
+                failure: GoalFailure.UnmetAssociated(
+                  mismatch: AssociatedMismatch(
+                    name: binding.name.copy(),
+                    actual: own actual,
+                    wanted: binding.value.copy(),
+                  ),
+                ),
+              )
+            }
+          }
+        }
+        for output in goal.outputs {
+          if find_associated_in_bindings(bound.associated, name: output.name) is Some(actual) {
+            if !state_unify(mut state, left: actual, right: output.output_type) {
+              return GoalDecision.Fails(
+                failure: GoalFailure.UnmetAssociated(
+                  mismatch: AssociatedMismatch(
+                    name: output.name.copy(),
+                    actual: own actual,
+                    wanted: output.output_type.copy(),
+                  ),
+                ),
+              )
+            }
+          }
+        }
+        return GoalDecision.Holds
+      } else {
+        return fail_unification(state)
+      }
+    }
+  }
+  GoalDecision.Waits
+}
+
+fn select_impl(
+  state: mut InferenceState,
+  goal: Goal,
+  trait_reference: types.TraitReference,
+  subject: types.Type,
+  wanted: types.TraitReference,
+) -> GoalDecision
+  uses Panic, RunForever
+{
+  if interface.check_recursion_depth(goal.depth, type_value: subject, trait_reference: wanted)
+    is Err(diagnostic_item)
+  {
+    let reported = record_interface_diagnostic(mut state, item: diagnostic_item)
+    return unify_associated_with_constant(
+      mut state,
+      goal: goal,
+      trait_reference: trait_reference,
+      constant_type: types.Type.Error(reported: reported),
+    )
+  }
+  let matching = interface.list_matching_impls(
+    state.interface_table,
+    state.names_table,
+    type_value: subject,
+    wanted: wanted,
+  )
+  if matching.is_empty() {
+    return GoalDecision.Fails(failure: GoalFailure.Unmet)
+  }
+  let matched = matching[0].copy()
+  let impl_interface = matched.impl_interface
+  var unbound: List[types.Generic] = []
+  for generic_parameter in impl_interface.impl_generics {
+    if types.find_argument(generic_parameter.generic, substitution: matched.substitution) is None {
+      mut unbound.push(generic_parameter.copy())
+    }
+  }
+  var fresh_unbound: List[types.Argument] = []
+  for generic_parameter in unbound {
+    mut fresh_unbound.push(make_fresh_argument(mut state.unifier, generic_parameter: generic_parameter))
+  }
+  let substitution = types.combine_substitutions(
+    matched.substitution,
+    right: types.make_substitution(unbound, arguments: fresh_unbound),
+  )
+  let substituted_implements = types.substitute_trait(substitution, trait_reference: impl_interface.implements)
+  let substituted_for_type = types.substitute(substitution, type_value: impl_interface.for_type)
+  if !unify_arguments(
+    state.interface_table,
+    mut state.unifier,
+    left: substituted_implements.trait_arguments,
+    right: wanted.trait_arguments,
+  ) || !state_unify(mut state, left: substituted_for_type, right: subject)
+  {
+    return fail_unification(state)
+  }
+  var conditions: List[Goal] = []
+  let parent_goal = match goal.needed_by {
+    NoParent => NeededBy.ParentGoal(goal: goal.copy())
+    ParentGoal(existing) => NeededBy.ParentGoal(goal: existing.copy())
+  }
+  let cause = Cause.Bound(origin: read_cause_origin(goal.cause), of_type: None)
+  var projections: List[ProjectionCacheEntry] = []
+  var raw_goals: List[Goal] = []
+  let required_bounds = interface.list_required_bounds_of_parameters(
+    impl_interface.impl_generics,
+    substitution: substitution,
+  )
+  for required in required_bounds {
+    let flat_arg = flatten_type_into(
+      mut state,
+      cause: cause,
+      projections: mut projections,
+      collected_goals: mut raw_goals,
+      value_type: required.argument,
+    )
+    let flat_bound = flatten_trait_into(
+      mut state,
+      cause: cause,
+      projections: mut projections,
+      collected_goals: mut raw_goals,
+      trait_reference: required.bound,
+    )
+    let subgoal = make_goal(
+      mut state,
+      subject: flat_arg,
+      requirement: Requirement.Implements(trait_reference: own flat_bound),
+      outputs: [],
+      cause: cause,
+    )
+    mut raw_goals.push(own subgoal)
+  }
+  for binding in trait_reference.associated {
+    let actual_opt = match find_associated_in_bindings(
+      impl_interface.implements.associated,
+      name: binding.name,
+    ) {
+      Some(chosen) => Some(
+        flatten_type_into(
+          mut state,
+          cause: cause,
+          projections: mut projections,
+          collected_goals: mut raw_goals,
+          value_type: types.substitute(substitution, type_value: chosen),
+        ),
+      )
+      None => project_associated(mut state, subject: subject, wanted: wanted, name: binding.name)
+    }
+    if actual_opt is Some(actual) {
+      if !state_unify(mut state, left: actual, right: binding.value) {
+        return GoalDecision.Fails(
+          failure: GoalFailure.UnmetAssociated(
+            mismatch: AssociatedMismatch(
+              name: binding.name.copy(),
+              actual: actual.copy(),
+              wanted: binding.value.copy(),
+            ),
+          ),
+        )
+      }
+    }
+  }
+  for output in goal.outputs {
+    let actual_opt = match find_associated_in_bindings(
+      impl_interface.implements.associated,
+      name: output.name,
+    ) {
+      Some(chosen) => Some(
+        flatten_type_into(
+          mut state,
+          cause: cause,
+          projections: mut projections,
+          collected_goals: mut raw_goals,
+          value_type: types.substitute(substitution, type_value: chosen),
+        ),
+      )
+      None => project_associated(mut state, subject: subject, wanted: wanted, name: output.name)
+    }
+    if actual_opt is Some(actual) {
+      if !state_unify(mut state, left: actual, right: output.output_type) {
+        return GoalDecision.Fails(
+          failure: GoalFailure.UnmetAssociated(
+            mismatch: AssociatedMismatch(
+              name: output.name.copy(),
+              actual: actual.copy(),
+              wanted: output.output_type.copy(),
+            ),
+          ),
+        )
+      }
+    }
+  }
+  for raw in raw_goals {
+    mut conditions.push(
+      Goal(
+        id: raw.id,
+        subject: raw.subject.copy(),
+        requirement: raw.requirement.copy(),
+        outputs: raw.outputs.copy(),
+        cause: raw.cause.copy(),
+        mode: raw.mode.copy(),
+        depth: goal.depth.wrapping_add(1),
+        needed_by: parent_goal.copy(),
+      ),
+    )
+  }
+  GoalDecision.Becomes(conditions: own conditions)
+}
+
+fn decide_implements(
+  state: mut InferenceState,
+  goal: Goal,
+  trait_reference: types.TraitReference,
+) -> GoalDecision
+  uses Panic, RunForever
+{
+  let subject = state_normalize(mut state, value_type: goal.subject)
+  let bare_trait = types.TraitReference(
+    trait_path: trait_reference.trait_path.copy(),
+    trait_arguments: trait_reference.trait_arguments.copy(),
+    associated: [],
+  )
+  let wanted = state_normalize_trait(mut state, trait_reference: bare_trait)
+  var error_type: Option[types.Type] = None
+  if types.is_error(subject) {
+    error_type = Some(subject.copy())
+  } else {
+    for argument in wanted.trait_arguments {
+      if argument is Type(arg_type) && types.is_error(arg_type) {
+        error_type = Some(arg_type.copy())
+        break
+      }
+    }
+  }
+  if subject is Hole {
+    return unify_associated_with_constant(
+      mut state,
+      goal: goal,
+      trait_reference: trait_reference,
+      constant_type: subject,
+    )
+  }
+  if error_type is Some(err) {
+    return unify_associated_with_constant(
+      mut state,
+      goal: goal,
+      trait_reference: trait_reference,
+      constant_type: err,
+    )
+  }
+  if state.interface_table.find_interface(wanted.trait_path) is Some(ErrorInterface(reported)) {
+    return unify_associated_with_constant(
+      mut state,
+      goal: goal,
+      trait_reference: trait_reference,
+      constant_type: types.Type.Error(reported: reported),
+    )
+  }
+  let bounds = lookup_bounds(state)
+  let property_decision = match interface.decide_property_trait(
+    state.interface_table,
+    state.names_table,
+    bounds,
+    trait_path: wanted.trait_path,
+    type_value: subject,
+  ) {
+    Ok(decision) => decision
+    Err(diagnostic_item) => {
+      let _ = record_interface_diagnostic(mut state, item: diagnostic_item)
+      Some(interface.Decision.Fails)
+    }
+  }
+  if property_decision is Some(decision) {
+    return match decision {
+      Holds => GoalDecision.Holds
+      DependsOn(Error(_)) | DependsOn(Hole) => GoalDecision.Holds
+      Fails => GoalDecision.Fails(failure: GoalFailure.Unmet)
+      DependsOn(_) => GoalDecision.Waits
+    }
+  }
+  match subject {
+    Variable(_) => match state_find_domain(state, value_type: subject) {
+      None => GoalDecision.Waits
+      Some(domain) => decide_number(
+        mut state,
+        goal: goal,
+        trait_reference: trait_reference,
+        subject: subject,
+        wanted: wanted,
+        initial_domain: domain,
+      )
+    }
+    Named(..) => {
+      if has_unknowns(state, arguments: wanted.trait_arguments) {
+        GoalDecision.Waits
+      } else {
+        match types.find_viewed(subject) {
+          Some(viewed) => match state_find_evidence(mut state, value_type: subject, trait_reference: wanted) {
+            Some(_) => {
+              let normalized_viewed = state_normalize(mut state, value_type: viewed)
+              select_impl(
+                mut state,
+                goal: goal,
+                trait_reference: trait_reference,
+                subject: normalized_viewed,
+                wanted: wanted,
+              )
+            }
+            None => if has_unknowns(state, arguments: [types.Argument.Type(value: subject.copy())]) {
+              GoalDecision.Waits
+            } else {
+              GoalDecision.Fails(failure: GoalFailure.Unmet)
+            }
+          }
+          None => select_impl(
+            mut state,
+            goal: goal,
+            trait_reference: trait_reference,
+            subject: subject,
+            wanted: wanted,
+          )
+        }
+      }
+    }
+    Parameter(_) | Projection(..) => decide_by_bounds(
+      mut state,
+      goal: goal,
+      trait_reference: trait_reference,
+      subject: subject,
+      wanted: wanted,
+    )
+    Function(_) | Never | Integer | Error(_) | Hole => GoalDecision.Fails(failure: GoalFailure.Unmet)
+  }
+}
+
+fn decide_goal(state: mut InferenceState, goal: Goal) -> GoalDecision
+  uses Panic, RunForever
+{
+  match goal.requirement {
+    Within(allowed) => decide_within(mut state, goal: goal, allowed: allowed)
+    Implements(trait_reference) => decide_implements(
+      mut state,
+      goal: goal,
+      trait_reference: trait_reference,
+    )
+  }
+}
+
+fn add_goal(state: mut InferenceState, goal: Goal) -> Option[diagnostic.Reported]
+  uses Panic, RunForever
+{
+  match decide_goal(mut state, goal: goal) {
+    Holds => None
+    Waits => {
+      mut state.goals.push(goal.copy())
+      None
+    }
+    Fails(failure) => Some(fail_goal(mut state, goal: goal, failure: failure))
+    Becomes(conditions) => {
+      for condition in conditions {
+        let _ = add_goal(mut state, goal: condition)
+      }
+      None
+    }
+  }
+}
+
+fn flatten_type(
+  state: mut InferenceState,
+  cause: Cause,
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  var projections: List[ProjectionCacheEntry] = []
+  var goals: List[Goal] = []
+  let result = flatten_type_into(
+    mut state,
+    cause: cause,
+    projections: mut projections,
+    collected_goals: mut goals,
+    value_type: value_type,
+  )
+  for goal in goals {
+    let _ = add_goal(mut state, goal: goal)
+  }
+  result
+}
+
+fn require_trait(
+  state: mut InferenceState,
+  cause: Cause,
+  subject: types.Type,
+  trait_reference: types.TraitReference,
+  outputs: List[GoalOutput] = [],
+)
+  uses Panic, RunForever
+{
+  var projections: List[ProjectionCacheEntry] = []
+  var goals: List[Goal] = []
+  let flat_subject = flatten_type_into(
+    mut state,
+    cause: cause,
+    projections: mut projections,
+    collected_goals: mut goals,
+    value_type: subject,
+  )
+  let flat_trait = flatten_trait_into(
+    mut state,
+    cause: cause,
+    projections: mut projections,
+    collected_goals: mut goals,
+    trait_reference: trait_reference,
+  )
+  for subgoal in goals {
+    let _ = add_goal(mut state, goal: subgoal)
+  }
+  let goal = make_goal(
+    mut state,
+    subject: flat_subject,
+    requirement: Requirement.Implements(trait_reference: own flat_trait),
+    outputs: outputs,
+    cause: cause,
+  )
+  let _ = add_goal(mut state, goal: goal)
+}
+
+fn resolve_associated_type(
+  state: mut InferenceState,
+  value_type: types.Type,
+  trait_reference: types.TraitReference,
+  associated: well_known.Associated,
+  origin: core.Origin,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let name = well_known.show_associated(associated)
+  let projected = types.Type.Projection(
+    base: value_type.copy(),
+    trait_reference: trait_reference.copy(),
+    name: name.copy(),
+  )
+  let flattened = flatten_type(
+    mut state,
+    cause: Cause.Bound(origin: origin, of_type: None),
+    value_type: projected,
+  )
+  let normalized = state_normalize(mut state, value_type: flattened)
+  match normalized {
+    Projection(base: Parameter(_), ..) | Projection(base: Projection(..), ..) => normalized.copy()
+    Projection(base, ..) => Panic.crash(
+      "Infer: `${types.show(base)}` gives no `${name}` as a `${types.show_trait(trait_reference)}`, and its evidence was found",
+    )
+    resolved => resolved.copy()
+  }
+}
+
+fn require_within(
+  state: mut InferenceState,
+  subject: types.Type,
+  allowed: List[language.BuiltinType],
+  exclusion: ExclusionKind,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let goal = make_goal(
+    mut state,
+    subject: subject,
+    requirement: Requirement.Within(allowed: allowed.copy()),
+    outputs: [],
+    cause: Cause.Excluded(exclusion: exclusion.copy()),
+  )
+  match add_goal(mut state, goal: goal) {
+    Some(reported) => types.Type.Error(reported: reported)
+    None => subject.copy()
+  }
+}
+
+fn solve_selected_goals(
+  state: mut InferenceState,
+  selected_ids: Option[Set[UInt64]],
+)
+  uses Panic, RunForever
+{
+  while true {
+    let pending = state.goals.copy()
+    let count = count_solutions(state.unifier)
+    state.goals = []
+    var retained: List[Goal] = []
+    for goal in pending {
+      let is_selected = match selected_ids {
+        None => true
+        Some(ids) => ids.contains(goal.id)
+      }
+      if !is_selected {
+        mut retained.push(goal.copy())
+      } else {
+        let previous = push_mode(mut state, mode: goal.mode)
+        let decision = decide_goal(mut state, goal: goal)
+        match decision {
+          Waits => mut retained.push(goal.copy())
+          Holds => {}
+          Fails(failure) => {
+            let _ = fail_goal(mut state, goal: goal, failure: failure)
+          }
+          Becomes(conditions) => {
+            for condition in conditions {
+              let _ = add_goal(mut state, goal: condition)
+            }
+          }
+        }
+        restore_mode(mut state, previous: previous)
+      }
+    }
+    var combined: List[Goal] = []
+    for goal in retained {
+      mut combined.push(goal.copy())
+    }
+    for goal in state.goals {
+      mut combined.push(goal.copy())
+    }
+    let retained_count = retained.length()
+    let pending_count = pending.length()
+    state.goals = own combined
+    if !(retained_count < pending_count || count_solutions(state.unifier) != count) {
+      break
+    }
+  }
+}
+
+fn solve_all(state: mut InferenceState)
+  uses Panic, RunForever
+{
+  solve_selected_goals(mut state, selected_ids: None)
+}
+
+fn list_goal_inputs(state: InferenceState, goal: Goal) -> List[Unknown]
+  uses RunForever
+{
+  var collected: List[Unknown] = []
+  for argument in list_goal_arguments(goal) {
+    for unknown in list_argument_unknowns(state.unifier, argument: argument) {
+      mut collected.push(unknown)
+    }
+  }
+  collected
+}
+
+fn goal_gives(state: InferenceState, index: UInt64, goal: Goal) -> Bool
+  uses RunForever
+{
+  for output in goal.outputs {
+    if state_resolve(state, value_type: output.output_type) is Variable(output_id)
+      && output_id == index
+    {
+      return true
+    }
+  }
+  false
+}
+
+type WalkedGivers(giver_ids: Set[UInt64], waited: List[types.Type])
+
+fn walk_givers(state: InferenceState, initial: List[Unknown]) -> WalkedGivers
+  uses RunForever
+{
+  var giver_ids: Set[UInt64] = Set.with_capacity(4)
+  var waited: List[types.Type] = []
+  var worklist: List[Unknown] = initial.copy()
+  var cursor: UInt64 = 0
+  while cursor < worklist.length() {
+    let current = worklist[cursor]
+    cursor = cursor.wrapping_add(1)
+    if current is UnknownType(index) {
+      var matching: List[Goal] = []
+      for goal in state.goals {
+        if goal_gives(state, index: index, goal: goal) {
+          mut matching.push(goal.copy())
+        }
+      }
+      if matching.is_empty() {
+        if may_decide(state.unifier, index: index) {
+          mut waited.push(types.Type.Variable(id: index))
+        }
+      } else {
+        for goal in matching {
+          if !giver_ids.contains(goal.id) {
+            mut giver_ids.insert(goal.id)
+            for input_unknown in list_goal_inputs(state, goal: goal) {
+              mut worklist.push(input_unknown)
+            }
+          }
+        }
+      }
+    }
+  }
+  WalkedGivers(giver_ids: own giver_ids, waited: own waited)
+}
+
+fn make_default_type(domain: List[language.BuiltinType]) -> types.Type
+  uses Panic
+{
+  let defaults: List[language.BuiltinType] = [
+    language.BuiltinType.Integer,
+    language.BuiltinType.Int64,
+    language.BuiltinType.UInt64,
+    language.BuiltinType.Float64,
+  ]
+  for candidate in defaults {
+    if contains_builtin_type(domain, target: candidate) {
+      if candidate == language.BuiltinType.Integer {
+        return types.Type.Integer
+      } else {
+        return types.make_builtin(candidate)
+      }
+    }
+  }
+  Panic.crash("Infer: a number has no default type")
+}
+
+fn default_quietly(state: mut InferenceState, value_type: types.Type)
+  uses Panic, RunForever
+{
+  if state_find_domain(state, value_type: value_type) is Some(domain) {
+    let default_type = make_default_type(domain)
+    let _ = unify_types(
+      state.interface_table,
+      mut state.unifier,
+      left: value_type,
+      right: default_type,
+    )
+  }
+}
+
+fn record_decisions(state: mut InferenceState, origin: core.Origin)
+  uses RunForever
+{
+  var roots: List[UInt64] = []
+  for number in state.unifier.decided_numbers {
+    let root = read_root(state.unifier, index: number)
+    var seen = false
+    for existing in roots {
+      if existing == root {
+        seen = true
+        break
+      }
+    }
+    if !seen {
+      mut roots.push(root)
+    }
+  }
+  for root in roots {
+    match state_resolve(state, value_type: types.Type.Variable(id: root)) {
+      Variable(_) | Error(_) => {}
+      decided_type => record_decided(
+        mut state,
+        member: root,
+        site: catalog_inference.DecisionSite.Use,
+        decided_type: decided_type,
+        decided_at: origin,
+      )
+    }
+  }
+  state.unifier.decided_numbers = []
+}
+
+fn decide_default(
+  state: mut InferenceState,
+  site: catalog_inference.DecisionSite,
+  origin: core.Origin,
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  match state_resolve(state, value_type: value_type) {
+    Variable(root) => match state_find_domain(state, value_type: value_type) {
+      Some(domain) => {
+        let default_type = make_default_type(domain)
+        let frame_index = read_current_frame_index(state)
+        let frame_origin = match state.frames.get(frame_index) {
+          Some(current_frame) => current_frame.origin
+          None => Panic.crash("Infer: missing frame")
+        }
+        record_decisions(mut state, origin: frame_origin)
+        let _ = unify_types(
+          state.interface_table,
+          mut state.unifier,
+          left: value_type,
+          right: default_type,
+        )
+        state.unifier.decided_numbers = []
+        match find_refused_class(
+          state,
+          sides: [TypePair(side: value_type.copy(), wanted: default_type.copy())],
+        ) {
+          Some(refused) => types.Type.Error(
+            reported: report_decided_in_specification(mut state, origin: origin, root: refused),
+          )
+          None => {
+            record_decided(
+              mut state,
+              member: root,
+              site: site,
+              decided_type: default_type,
+              decided_at: origin,
+            )
+            default_type
+          }
+        }
+      }
+      None => value_type.copy()
+    }
+    _ => value_type.copy()
+  }
+}
+
+fn solve_head(
+  state: mut InferenceState,
+  index: UInt64,
+  default_at: Option[core.Origin] = None,
+)
+  uses Panic, RunForever
+{
+  let walked = walk_givers(state, initial: [Unknown.UnknownType(id: index)])
+  if !walked.giver_ids.is_empty() {
+    solve_selected_goals(mut state, selected_ids: Some(walked.giver_ids.copy()))
+  }
+  if default_at is Some(origin) {
+    let second = walk_givers(state, initial: [Unknown.UnknownType(id: index)])
+    if !second.giver_ids.is_empty() {
+      let count = count_solutions(state.unifier)
+      for input in second.waited {
+        let _ = decide_default(
+          mut state,
+          site: catalog_inference.DecisionSite.ActualHead,
+          origin: origin,
+          value_type: input,
+        )
+      }
+      if count_solutions(state.unifier) != count {
+        let third = walk_givers(state, initial: [Unknown.UnknownType(id: index)])
+        if !third.giver_ids.is_empty() {
+          solve_selected_goals(mut state, selected_ids: Some(third.giver_ids.copy()))
+        }
+      }
+    }
+  }
+}
+
+fn constrain_capability_equalities(state: mut InferenceState, frame_origin: core.Origin) {
+  let deferred = state.unifier.deferred_capability_equalities.copy()
+  state.unifier.deferred_capability_equalities = []
+  for equality in deferred {
+    let report_kind = MissingCapabilitiesKind.DeferredEqualitySite(
+      origin: frame_origin,
+      left: equality.left.copy(),
+      right: equality.right.copy(),
+    )
+    mut state.capability_constraints.push(
+      SubsetConstraint(
+        subset: equality.left.copy(),
+        restriction: None,
+        superset: equality.right.copy(),
+        report_kind: report_kind.copy(),
+      ),
+    )
+    mut state.capability_constraints.push(
+      SubsetConstraint(
+        subset: equality.right.copy(),
+        restriction: None,
+        superset: equality.left.copy(),
+        report_kind: own report_kind,
+      ),
+    )
+  }
+}
+
+fn is_owned_by_frame(state: InferenceState, first_variable: UInt64, unknown: Unknown) -> Bool {
+  match unknown {
+    UnknownType(index) | UnknownValue(index) =>
+      index >= first_variable && find_domain(state.unifier, index: index) is None
+  }
+}
+
+fn list_output_unknowns(state: InferenceState, goal: Goal) -> List[Unknown]
+  uses RunForever
+{
+  var collected: List[Unknown] = []
+  for output in goal.outputs {
+    for unknown in list_unknowns(state.unifier, type_value: output.output_type) {
+      mut collected.push(unknown)
+    }
+  }
+  collected
+}
+
+fn force_statement_inputs(
+  state: mut InferenceState,
+  first_variable: UInt64,
+  frame_origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  var owned_outputs: List[Unknown] = []
+  for goal in state.goals {
+    for unknown in list_output_unknowns(state, goal: goal) {
+      if is_owned_by_frame(state, first_variable: first_variable, unknown: unknown) {
+        mut owned_outputs.push(unknown)
+      }
+    }
+  }
+  let walked = walk_givers(state, initial: owned_outputs)
+  for input in walked.waited {
+    let _ = decide_default(
+      mut state,
+      site: catalog_inference.DecisionSite.StatementEnd,
+      origin: frame_origin,
+      value_type: input,
+    )
+  }
+}
+
+fn give_goal_inputs_defaults(state: mut InferenceState)
+  uses Panic, RunForever
+{
+  while true {
+    let count = count_solutions(state.unifier)
+    var inputs: List[Unknown] = []
+    for goal in state.goals {
+      for unknown in list_goal_inputs(state, goal: goal) {
+        mut inputs.push(unknown)
+      }
+    }
+    let walked = walk_givers(state, initial: inputs)
+    for input in walked.waited {
+      default_quietly(mut state, value_type: input)
+    }
+    if count_solutions(state.unifier) == count {
+      break
+    }
+    solve_all(mut state)
+  }
+}
+
+fn give_definition_defaults(state: mut InferenceState)
+  uses Panic, RunForever
+{
+  give_goal_inputs_defaults(mut state)
+  var domain_keys: List[UInt64] = []
+  for index in 1..state.unifier.next.wrapping_add(1) {
+    if state.unifier.domains.get(index) is Some(_) {
+      mut domain_keys.push(index)
+    }
+  }
+  for index in domain_keys {
+    default_quietly(mut state, value_type: types.Type.Variable(id: index))
+  }
+}
+
+fn list_node_unknowns(state: InferenceState, id: UInt64) -> List[Unknown]
+  uses RunForever
+{
+  var collected: List[Unknown] = []
+  for argument in list_arguments_at(state.tables, id: id) {
+    for unknown in list_argument_unknowns(state.unifier, argument: argument) {
+      mut collected.push(unknown)
+    }
+  }
+  collected
+}
+
+fn list_frame_unknowns(state: InferenceState, frame: Frame) -> List[Unknown]
+  uses RunForever
+{
+  var collected: List[Unknown] = []
+  for id in frame.recorded_expressions {
+    for unknown in list_node_unknowns(state, id: id) {
+      mut collected.push(unknown)
+    }
+  }
+  for id in frame.bindings {
+    for unknown in list_node_unknowns(state, id: id) {
+      mut collected.push(unknown)
+    }
+  }
+  collected
+}
+
+fn list_goal_unknowns(state: InferenceState, goal: Goal) -> List[Unknown]
+  uses RunForever
+{
+  var collected = list_goal_inputs(state, goal: goal)
+  for unknown in list_output_unknowns(state, goal: goal) {
+    mut collected.push(unknown)
+  }
+  collected
+}
+
+fn contains_unknown(list: List[Unknown], target: Unknown) -> Bool {
+  for item in list {
+    if item == target {
+      return true
+    }
+  }
+  false
+}
+
+fn report_undetermined(
+  state: mut InferenceState,
+  frame: Frame,
+  unsolved: List[Unknown],
+) -> diagnostic.Reported
+  uses RunForever
+{
+  for binding in frame.bindings {
+    if state.annotatable.contains(binding) {
+      var holds = false
+      for unknown in list_node_unknowns(state, id: binding) {
+        if contains_unknown(unsolved, target: unknown) {
+          holds = true
+          break
+        }
+      }
+      if holds {
+        return add_diagnostic(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.Undetermined(
+            origin: binding,
+            undetermined: catalog_inference.Undetermined.BindingType,
+          ),
+        )
+      }
+    }
+  }
+  var best_origin: Option[OriginMatch] = None
+  for unknown in unsolved {
+    let index = match unknown {
+      UnknownType(id) | UnknownValue(id) => id
+    }
+    if find_class_origin(state, index: index) is Some(candidate) {
+      match best_origin {
+        None => best_origin = Some(own candidate)
+        Some(current) => if candidate.member < current.member {
+          best_origin = Some(own candidate)
+        }
+      }
+    }
+  }
+  match best_origin {
+    Some(origin_match) => match origin_match.origin {
+      GenericArgument(written, parameter, declared_on) => {
+        let is_type = match parameter.kind {
+          TypeGeneric(_) => true
+          ValueGeneric => false
+        }
+        add_diagnostic(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.Undetermined(
+            origin: written,
+            undetermined: catalog_inference.Undetermined.GenericArgument(
+              parameter: parameter.generic.name.copy(),
+              is_type: is_type,
+              declared_on: declared_on.copy(),
+            ),
+          ),
+        )
+      }
+      ListLiteral(literal) => add_diagnostic(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.Undetermined(
+          origin: literal,
+          undetermined: catalog_inference.Undetermined.ListElement,
+        ),
+      )
+      MapLiteral(literal) => add_diagnostic(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.Undetermined(
+          origin: literal,
+          undetermined: catalog_inference.Undetermined.MapEntries,
+        ),
+      )
+    }
+    None => add_diagnostic(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.TypesUndetermined(
+        origin: origin_node_id(frame.origin),
+      ),
+    )
+  }
+}
+
+fn report_unsolved(state: mut InferenceState, frame: Frame)
+  uses Panic, RunForever
+{
+  var unsolved: List[Unknown] = []
+  for unknown in list_frame_unknowns(state, frame: frame) {
+    if is_owned_by_frame(state, first_variable: frame.first_variable, unknown: unknown) {
+      mut unsolved.push(unknown)
+    }
+  }
+  for goal in state.goals {
+    for unknown in list_goal_unknowns(state, goal: goal) {
+      if is_owned_by_frame(state, first_variable: frame.first_variable, unknown: unknown) {
+        mut unsolved.push(unknown)
+      }
+    }
+  }
+  if unsolved.is_empty() {
+    return
+  }
+  var first_trait_report: Option[diagnostic.Reported] = None
+  var explained: List[Unknown] = []
+  let goals_snapshot = state.goals.copy()
+  for goal in goals_snapshot {
+    if goal.cause is MethodCall(origin) {
+      if goal.requirement is Implements(trait_reference) {
+        let zonked_subject = state_zonk(state, value_type: goal.subject)
+        if !types.contains_unsolved(zonked_subject) {
+          var trait_unknowns: List[Unknown] = []
+          for argument in trait_reference.trait_arguments {
+            for unknown in list_argument_unknowns(state.unifier, argument: argument) {
+              mut trait_unknowns.push(unknown)
+            }
+          }
+          var touches_unsolved = false
+          for unknown in trait_unknowns {
+            if contains_unknown(unsolved, target: unknown) {
+              touches_unsolved = true
+              break
+            }
+          }
+          if touches_unsolved {
+            let reported = add_diagnostic(
+              mut state,
+              item: catalog_inference.InferenceDiagnostic.TraitArgumentsUndetermined(
+                origin: origin_node_id(origin),
+                trait_path: trait_reference.trait_path.copy(),
+              ),
+            )
+            if first_trait_report is None {
+              first_trait_report = Some(reported)
+            }
+            for unknown in trait_unknowns {
+              mut explained.push(unknown)
+            }
+          }
+        }
+      }
+    }
+  }
+  var all_explained = first_trait_report is Some(_)
+  if all_explained {
+    for unknown in unsolved {
+      if !contains_unknown(explained, target: unknown) {
+        all_explained = false
+        break
+      }
+    }
+  }
+  let reported = match first_trait_report {
+    Some(first) => if all_explained {
+      first
+    } else {
+      report_undetermined(mut state, frame: frame, unsolved: unsolved)
+    }
+    None => report_undetermined(mut state, frame: frame, unsolved: unsolved)
+  }
+  if state.unsolved is None {
+    state.unsolved = Some(reported)
+  }
+  var reported_goal_ids: Set[UInt64] = Set.with_capacity(4)
+  for goal in state.goals {
+    for unknown in list_goal_unknowns(state, goal: goal) {
+      if contains_unknown(unsolved, target: unknown) {
+        mut reported_goal_ids.insert(goal.id)
+        break
+      }
+    }
+  }
+  for unknown in unsolved {
+    poison_unknown(mut state.unifier, unknown: unknown, reported: reported)
+  }
+  solve_all(mut state)
+  var remaining_goals: List[Goal] = []
+  for goal in state.goals {
+    if !reported_goal_ids.contains(goal.id) {
+      mut remaining_goals.push(goal.copy())
+    }
+  }
+  state.goals = own remaining_goals
+}
+
+fn is_settled_in_table(
+  state: InferenceState,
+  first_variable: UInt64,
+  entries: List[Option[types.Type]],
+  id: UInt64,
+) -> Bool
+  uses RunForever
+{
+  match entries.get(id) {
+    Some(Some(value_type)) => {
+      for unknown in list_unknowns(state.unifier, type_value: value_type) {
+        if !is_owned_by_frame(state, first_variable: first_variable, unknown: unknown) {
+          return false
+        }
+      }
+      true
+    }
+    _ => true
+  }
+}
+
+fn hand_open_parts_to_parent(
+  state: mut InferenceState,
+  frame: Frame,
+  parent_index: Option[UInt64],
+)
+  uses Panic, RunForever
+{
+  if parent_index is Some(p_index) && p_index < state.frames.length() {
+    for id in frame.recorded_expressions {
+      var has_open = false
+      for unknown in list_node_unknowns(state, id: id) {
+        if !is_owned_by_frame(state, first_variable: frame.first_variable, unknown: unknown) {
+          has_open = true
+          break
+        }
+      }
+      if has_open && p_index < state.frames.length() {
+        mut state.frames[p_index].recorded_expressions.push(id)
+      }
+    }
+    for id in frame.bindings {
+      var has_open = false
+      for unknown in list_node_unknowns(state, id: id) {
+        if !is_owned_by_frame(state, first_variable: frame.first_variable, unknown: unknown) {
+          has_open = true
+          break
+        }
+      }
+      if has_open && p_index < state.frames.length() {
+        mut state.frames[p_index].bindings.push(id)
+      }
+    }
+  }
+  var settled_bindings: List[UInt64] = []
+  var open_bindings: List[UInt64] = []
+  for id in frame.compiled_bindings {
+    if is_settled_in_table(
+      state,
+      first_variable: frame.first_variable,
+      entries: state.tables.local_types,
+      id: id,
+    ) {
+      mut settled_bindings.push(id)
+    } else {
+      mut open_bindings.push(id)
+    }
+  }
+  var settled_expressions: List[UInt64] = []
+  var open_expressions: List[UInt64] = []
+  for id in frame.compiled_expressions {
+    if is_settled_in_table(
+      state,
+      first_variable: frame.first_variable,
+      entries: state.tables.types,
+      id: id,
+    ) {
+      mut settled_expressions.push(id)
+    } else {
+      mut open_expressions.push(id)
+    }
+  }
+  if parent_index is Some(p_index) {
+    for id in open_bindings {
+      if p_index < state.frames.length() {
+        mut state.frames[p_index].compiled_bindings.push(id)
+      }
+    }
+    for id in open_expressions {
+      if p_index < state.frames.length() {
+        mut state.frames[p_index].compiled_expressions.push(id)
+      }
+    }
+  }
+  for id in settled_bindings {
+    check_compiled_binding(mut state, id: id)
+  }
+  mut settled_expressions.sort_by_stable(fn(left, right) {
+    compare_in_source_order(state, left: left, right: right)
+  })
+  for id in settled_expressions {
+    check_compiled_expression(mut state, id: id)
+  }
+}
+
+fn push_statement_frame(
+  state: mut InferenceState,
+  env: Env,
+  origin: core.Origin,
+) -> UnifyMode {
+  let frame = Frame(
+    first_variable: state.unifier.next.wrapping_add(1),
+    recorded_expressions: [],
+    bindings: [],
+    reported_unmet_bounds: [],
+    compiled_expressions: [],
+    compiled_bindings: [],
+    specification_only_report: None,
+    origin: origin,
+  )
+  mut state.frames.push(own frame)
+  let next_mode = UnifyMode(
+    context: state.unifier.mode.context.copy(),
+    checks_specification: env.specification,
+  )
+  push_mode(mut state, mode: next_mode)
+}
+
+fn pop_and_settle_statement_frame(state: mut InferenceState, previous_mode: UnifyMode)
+  uses Panic, RunForever
+{
+  let frame_index = read_current_frame_index(state)
+  let frame = match state.frames.get(frame_index) {
+    Some(current_frame) => current_frame.copy()
+    None => Panic.crash("Infer: missing frame")
+  }
+  let has_parent = state.frames.length() >= 2
+  let parent_index = if has_parent { Some(state.frames.length() - 2) } else { None }
+  constrain_capability_equalities(mut state, frame_origin: frame.origin)
+  solve_all(mut state)
+  if has_parent {
+    force_statement_inputs(
+      mut state,
+      first_variable: frame.first_variable,
+      frame_origin: frame.origin,
+    )
+  } else {
+    give_definition_defaults(mut state)
+  }
+  solve_all(mut state)
+  let updated_frame = match state.frames.get(frame_index) {
+    Some(current_frame) => current_frame.copy()
+    None => Panic.crash("Infer: missing frame")
+  }
+  report_unsolved(mut state, frame: updated_frame)
+  if has_parent {
+    record_decisions(mut state, origin: updated_frame.origin)
+  } else {
+    state.unifier.decided_numbers = []
+  }
+  let final_frame = match state.frames.get(frame_index) {
+    Some(current_frame) => current_frame.copy()
+    None => Panic.crash("Infer: missing frame")
+  }
+  hand_open_parts_to_parent(mut state, frame: final_frame, parent_index: parent_index)
+  if !has_parent && !state.goals.is_empty() {
+    Panic.crash("Infer: a goal is pending at the end of the definition")
+  }
+  restore_mode(mut state, previous: previous_mode)
+  let _ = mut state.frames.pop()
+}

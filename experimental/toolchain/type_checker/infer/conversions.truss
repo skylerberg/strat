@@ -1,0 +1,392 @@
+use standard_library.well_known
+use support.language
+use syntax
+use type_checker.catalog_inference
+use type_checker.core
+use type_checker.types
+
+fn read_head(
+  state: mut InferenceState,
+  value_type: types.Type,
+  default_at: Option[core.Origin] = None,
+) -> types.Type
+  uses Panic, RunForever
+{
+  match state_normalize(mut state, value_type: value_type) {
+    Variable(root) => {
+      solve_head(mut state, index: root, default_at: default_at)
+      state_normalize(mut state, value_type: value_type)
+    }
+    head => head
+  }
+}
+
+fn read_expected_head(state: mut InferenceState, value_type: types.Type) -> types.Type
+  uses Panic, RunForever
+{
+  read_head(mut state, value_type: value_type)
+}
+
+fn read_actual_head(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  read_head(
+    mut state,
+    value_type: value_type,
+    default_at: Some(core.Origin.Written(node_id: value.id)),
+  )
+}
+
+fn read_checked_head(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let checked = check_expression(mut state, env: env, value: value)
+  read_actual_head(mut state, value: value, value_type: checked)
+}
+
+fn holds_view_for_owner(
+  state: mut InferenceState,
+  view_type: types.Type,
+  owner: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  let is_copyable = state_decide_property(mut state, property: types.Property.Copyable, value_type: owner)
+    is Holds
+  let normalized_view = state_normalize(mut state, value_type: view_type)
+  let is_view_of_owner = match types.find_viewed(normalized_view) {
+    Some(viewed) => state_unify(mut state, left: viewed, right: owner, modulo_views: true)
+    None => false
+  }
+  if is_copyable && is_view_of_owner {
+    false
+  } else {
+    let actual_zonked = state_zonk(state, value_type: view_type)
+    let wanted_zonked = state_zonk(state, value_type: owner)
+    !types.equal(actual_zonked, right: wanted_zonked)
+      && types.equal(types.erase_views(actual_zonked), right: wanted_zonked)
+  }
+}
+
+fn record_conversions(
+  state: mut InferenceState,
+  expression: Option[syntax.Expression],
+  steps: List[ConversionStep],
+) {
+  if expression is Some(written) {
+    let id = written.id
+    if id < state.tables.conversions.length() {
+      var updated = state.tables.conversions[id].copy()
+      for step in steps {
+        mut updated.push(step.copy())
+      }
+      state.tables.conversions[id] = own updated
+    }
+  }
+}
+
+fn refuse_conversion(
+  state: mut InferenceState,
+  origin: core.Origin,
+  argument: Option[language.Mode],
+  expression: Option[syntax.Expression],
+  actual: types.Type,
+  expected: types.Type,
+  actual_type: types.Type,
+  wanted: types.Type,
+)
+  uses Panic, RunForever
+{
+  let is_view_of_wanted = match types.find_viewed(actual_type) {
+    Some(viewed) => state_unify(mut state, left: viewed, right: wanted, modulo_views: true)
+    None => false
+  }
+  if argument == Some(language.Mode.Mut) && is_view_of_wanted {
+    report(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.ViewPassedMut(origin: origin_node_id(origin)),
+    )
+  } else {
+    let holds_view = expression is Some(_)
+      && holds_view_for_owner(mut state, view_type: actual_type, owner: wanted)
+    report_mismatch(
+      mut state,
+      origin: origin,
+      expected: expected,
+      actual: actual,
+      holds_view: holds_view,
+    )
+  }
+}
+
+fn convert_scalar_or_function(
+  state: mut InferenceState,
+  env: Env,
+  origin: core.Origin,
+  argument: Option[language.Mode],
+  expression: Option[syntax.Expression],
+  is_read: Bool,
+  actual: types.Type,
+  expected: types.Type,
+  actual_type: types.Type,
+  wanted: types.Type,
+) -> Option[ConversionStep]
+  uses Panic, RunForever
+{
+  if actual_type is Never {
+    return Some(ConversionStep(conversion: Conversion.FromNever, expected: expected.copy()))
+  }
+  if actual_type is Integer
+    && expression is Some(_)
+    && argument is Some(_)
+    && env.specification
+    && state_is_within(mut state, value_type: wanted, allowed: types.integer_types())
+  {
+    return Some(ConversionStep(conversion: Conversion.FromInteger, expected: expected.copy()))
+  }
+  if wanted is Integer
+    && env.specification
+    && state_is_within(mut state, value_type: actual_type, allowed: types.integer_types())
+  {
+    return Some(ConversionStep(conversion: Conversion.ToInteger, expected: expected.copy()))
+  }
+  if actual_type is Function(actual_function) && wanted is Function(wanted_function) {
+    if !types.has_same_clauses(actual_function, right: wanted_function) {
+      let unlisted = types.compute_missing_capabilities(
+        implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+        required: actual_function.used_capabilities,
+        available: wanted_function.used_capabilities,
+      )
+      let has_unknown = types.has_unsolved_capabilities(actual_function.used_capabilities)
+        || types.has_unsolved_capabilities(wanted_function.used_capabilities)
+      let proven = types.costs_imply(provided: actual_function.costs, required: wanted_function.costs)
+        && types.modifies_imply(
+          provided: actual_function.modified_parts,
+          required: wanted_function.modified_parts,
+        )
+      let widened = types.Type.Function(
+        function_type: types.FunctionType(
+          inputs: actual_function.inputs.copy(),
+          output: actual_function.output.copy(),
+          used_capabilities: wanted_function.used_capabilities.copy(),
+          costs: wanted_function.costs.copy(),
+          modified_parts: wanted_function.modified_parts.copy(),
+        ),
+      )
+      if unify_types(state.interface_table, mut state.unifier, left: wanted, right: widened)
+        && (types.equal_capability_set(unlisted, right: types.no_capabilities()) || has_unknown)
+        && proven
+      {
+        if !types.equal_capability_set(unlisted, right: types.no_capabilities()) {
+          mut state.capability_constraints.push(
+            SubsetConstraint(
+              subset: actual_function.used_capabilities.copy(),
+              restriction: None,
+              superset: wanted_function.used_capabilities.copy(),
+              report_kind: MissingCapabilitiesKind.FunctionWideningSite(
+                origin: origin,
+                expected: expected.copy(),
+                actual: actual.copy(),
+              ),
+            ),
+          )
+        }
+        return Some(ConversionStep(conversion: Conversion.FunctionWidening, expected: expected.copy()))
+      } else {
+        refuse_conversion(
+          mut state,
+          origin: origin,
+          argument: argument,
+          expression: expression,
+          actual: actual,
+          expected: expected,
+          actual_type: actual_type,
+          wanted: wanted,
+        )
+        return None
+      }
+    }
+  }
+  if !state_unify(mut state, left: wanted, right: actual_type, modulo_views: is_read) {
+    refuse_conversion(
+      mut state,
+      origin: origin,
+      argument: argument,
+      expression: expression,
+      actual: actual,
+      expected: expected,
+      actual_type: actual_type,
+      wanted: wanted,
+    )
+  }
+  None
+}
+
+fn is_known_non_never(value_type: types.Type) -> Bool {
+  match value_type {
+    Variable(_) | Error(_) | Hole | Never => false
+    Named(..) | Parameter(_) | Projection(..) | Function(_) | Integer => true
+  }
+}
+
+fn find_list_of_array_for(
+  state: mut InferenceState,
+  actual_type: types.Type,
+  wanted_list: types.Type,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  match types.find_list_of_array(actual_type) {
+    Some(list_type) => {
+      let head = read_expected_head(mut state, value_type: wanted_list)
+      if types.is_well_known(well_known.Item.List, type_value: head) {
+        Some(own list_type)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+fn convert_type(
+  state: mut InferenceState,
+  env: Env,
+  origin: core.Origin,
+  actual: types.Type,
+  expected: types.Type,
+  argument: Option[language.Mode] = None,
+  expression: Option[syntax.Expression] = None,
+)
+  uses Panic, RunForever
+{
+  let actual_type = read_head(mut state, value_type: actual, default_at: Some(origin))
+  let wanted = read_expected_head(mut state, value_type: expected)
+  let is_read = argument == Some(language.Mode.Read)
+  if types.find_viewed(wanted) is Some(viewed)
+    && is_known_non_never(actual_type)
+    && !types.is_view(actual_type)
+  {
+    match find_list_of_array_for(mut state, actual_type: actual_type, wanted_list: viewed) {
+      Some(list_type) => {
+        if state_unify(mut state, left: viewed, right: list_type, modulo_views: true) {
+          record_conversions(
+            mut state,
+            expression: expression,
+            steps: [
+              ConversionStep(conversion: Conversion.ArrayAsList, expected: own list_type),
+              ConversionStep(conversion: Conversion.ToView, expected: expected.copy()),
+            ],
+          )
+        } else {
+          refuse_conversion(
+            mut state,
+            origin: origin,
+            argument: argument,
+            expression: expression,
+            actual: actual,
+            expected: expected,
+            actual_type: actual_type,
+            wanted: wanted,
+          )
+        }
+      }
+      None => {
+        if state_unify(mut state, left: viewed, right: actual_type, modulo_views: true) {
+          record_conversions(
+            mut state,
+            expression: expression,
+            steps: [ConversionStep(conversion: Conversion.ToView, expected: expected.copy())],
+          )
+        } else {
+          refuse_conversion(
+            mut state,
+            origin: origin,
+            argument: argument,
+            expression: expression,
+            actual: actual,
+            expected: expected,
+            actual_type: actual_type,
+            wanted: wanted,
+          )
+        }
+      }
+    }
+    return
+  }
+  let array_list = match argument {
+    Some(Read) | Some(Mut) => find_list_of_array_for(
+      mut state,
+      actual_type: actual_type,
+      wanted_list: wanted,
+    )
+    Some(Own) | None => None
+  }
+  match array_list {
+    Some(list_type) => {
+      if state_unify(mut state, left: wanted, right: list_type, modulo_views: is_read) {
+        record_conversions(
+          mut state,
+          expression: expression,
+          steps: [ConversionStep(conversion: Conversion.ArrayAsList, expected: expected.copy())],
+        )
+      } else {
+        refuse_conversion(
+          mut state,
+          origin: origin,
+          argument: argument,
+          expression: expression,
+          actual: actual,
+          expected: expected,
+          actual_type: actual_type,
+          wanted: wanted,
+        )
+      }
+    }
+    None => {
+      if convert_scalar_or_function(
+        mut state,
+        env: env,
+        origin: origin,
+        argument: argument,
+        expression: expression,
+        is_read: is_read,
+        actual: actual,
+        expected: expected,
+        actual_type: actual_type,
+        wanted: wanted,
+      ) is Some(step) {
+        record_conversions(mut state, expression: expression, steps: [own step])
+      }
+    }
+  }
+}
+
+fn coerce_expression(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  actual: types.Type,
+  expected: types.Type,
+  argument: Option[language.Mode] = None,
+)
+  uses Panic, RunForever
+{
+  convert_type(
+    mut state,
+    env: env,
+    origin: core.Origin.Written(node_id: value.id),
+    actual: actual,
+    expected: expected,
+    argument: argument,
+    expression: Some(value.copy()),
+  )
+}

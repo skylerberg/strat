@@ -1,0 +1,800 @@
+use support.diagnostic
+use support.language
+use type_checker.interface
+use type_checker.types
+
+type UnifyMode(context: interface.Elaborator, checks_specification: Bool)
+
+type CapabilityEquality(left: types.CapabilitySet, right: types.CapabilitySet)
+
+type Unknown =
+  | UnknownType(id: UInt64)
+  | UnknownValue(id: UInt64)
+  derives Equal, Hash, Ordered
+
+type Unifier(
+  next: UInt64,
+  type_solutions: Map[UInt64, types.Type],
+  value_solutions: Map[UInt64, types.Value],
+  capability_variable_count: UInt64,
+  deferred_capability_equalities: List[CapabilityEquality],
+  domains: Map[UInt64, List[language.BuiltinType]],
+  mode: UnifyMode,
+  specification_unknowns: Set[UInt64],
+  refused_code_unknown: Option[UInt64],
+  decided_numbers: List[UInt64],
+)
+
+fn create_unifier(context: interface.Elaborator) -> Unifier {
+  Unifier(
+    next: 0,
+    type_solutions: Map.with_capacity(16),
+    value_solutions: Map.with_capacity(4),
+    capability_variable_count: 0,
+    deferred_capability_equalities: [],
+    domains: Map.with_capacity(8),
+    mode: UnifyMode(context: context.copy(), checks_specification: false),
+    specification_unknowns: Set.with_capacity(8),
+    refused_code_unknown: None,
+    decided_numbers: [],
+  )
+}
+
+fn allocate_unknown(unifier: mut Unifier) -> UInt64 {
+  unifier.next = unifier.next.wrapping_add(1)
+  if unifier.mode.checks_specification {
+    mut unifier.specification_unknowns.insert(unifier.next)
+  }
+  unifier.next
+}
+
+fn make_fresh_type(unifier: mut Unifier) -> types.Type {
+  types.Type.Variable(id: allocate_unknown(mut unifier))
+}
+
+fn make_fresh_number(unifier: mut Unifier, domain: List[language.BuiltinType]) -> types.Type {
+  let number = make_fresh_type(mut unifier)
+  mut unifier.domains.insert(unifier.next, value: domain.copy())
+  number
+}
+
+fn make_fresh_value(unifier: mut Unifier) -> types.Value {
+  types.Value.ValueVariable(id: allocate_unknown(mut unifier))
+}
+
+fn make_fresh_argument(unifier: mut Unifier, generic_parameter: types.Generic) -> types.Argument {
+  match generic_parameter.kind {
+    ValueGeneric => types.Argument.Value(value: make_fresh_value(mut unifier))
+    TypeGeneric(_) => types.Argument.Type(value: make_fresh_type(mut unifier))
+  }
+}
+
+fn make_fresh_capability_variable(unifier: mut Unifier) -> types.CapabilitySet {
+  unifier.capability_variable_count = unifier.capability_variable_count.wrapping_add(1)
+  types.make_capability_set([types.Capability.CapabilityVariable(id: unifier.capability_variable_count)])
+}
+
+fn unify_capabilities(
+  unifier: mut Unifier,
+  left: types.CapabilitySet,
+  right: types.CapabilitySet,
+) -> Bool {
+  if types.equal_capability_set(left, right: right) {
+    true
+  } else if types.has_unsolved_capabilities(left) || types.has_unsolved_capabilities(right) {
+    mut unifier.deferred_capability_equalities.push(
+      CapabilityEquality(left: left.copy(), right: right.copy()),
+    )
+    true
+  } else {
+    false
+  }
+}
+
+fn resolve_type(unifier: Unifier, type_value: types.Type) -> types.Type
+  uses RunForever
+{
+  match type_value {
+    Variable(index) => match unifier.type_solutions.get(index) {
+      Some(bound) => resolve_type(unifier, type_value: bound)
+      None => type_value.copy()
+    }
+    _ => type_value.copy()
+  }
+}
+
+fn read_root(unifier: Unifier, index: UInt64) -> UInt64
+  uses RunForever
+{
+  match unifier.type_solutions.get(index) {
+    Some(Variable(next)) => read_root(unifier, index: next)
+    _ => match unifier.value_solutions.get(index) {
+      Some(ValueVariable(next)) => read_root(unifier, index: next)
+      _ => index
+    }
+  }
+}
+
+fn resolve_value(unifier: Unifier, value: types.Value) -> types.Value
+  uses RunForever
+{
+  match value {
+    ValueVariable(index) => match unifier.value_solutions.get(index) {
+      Some(bound) => resolve_value(unifier, value: bound)
+      None => value.copy()
+    }
+    _ => value.copy()
+  }
+}
+
+fn zonk_type(unifier: Unifier, type_value: types.Type) -> types.Type
+  uses RunForever
+{
+  match resolve_type(unifier, type_value: type_value) {
+    Named(item_path, arguments) => {
+      var zonked: List[types.Argument] = []
+      for index in 0..arguments.length() {
+        mut zonked.push(zonk_argument(unifier, argument: arguments[index]))
+      }
+      types.Type.Named(item_path: item_path.copy(), arguments: own zonked)
+    }
+    Projection(base, trait_reference, name) => types.Type.Projection(
+      base: zonk_type(unifier, type_value: base),
+      trait_reference: zonk_trait(unifier, trait_reference: trait_reference),
+      name: name.copy(),
+    )
+    Function(function_type) => types.Type.Function(
+      function_type: zonk_function(unifier, function_type: function_type),
+    )
+    other => other
+  }
+}
+
+fn zonk_argument(unifier: Unifier, argument: types.Argument) -> types.Argument
+  uses RunForever
+{
+  match argument {
+    Type(type_value) => types.Argument.Type(value: zonk_type(unifier, type_value: type_value))
+    Value(value) => types.Argument.Value(value: resolve_value(unifier, value: value))
+  }
+}
+
+fn zonk_capabilities(unifier: Unifier, capabilities: types.CapabilitySet) -> types.CapabilitySet
+  uses RunForever
+{
+  let mapped_conditions = types.map_conditions(
+    transform: fn(condition) {
+      types.map_condition_types(
+        map_type: fn(item) { zonk_type(unifier, type_value: item) },
+        map_trait_reference: fn(reference) { zonk_trait(unifier, trait_reference: reference) },
+        condition: condition,
+      )
+    },
+    capabilities: capabilities,
+  )
+  types.replace_capabilities(
+    find_replacement: fn(entry) {
+      match entry {
+        CapabilityProjection(base, trait_reference, name) => Some(
+          types.make_capability_set(
+            [
+              types.Capability.CapabilityProjection(
+                base: zonk_type(unifier, type_value: base),
+                trait_reference: zonk_trait(unifier, trait_reference: trait_reference),
+                name: name.copy(),
+              ),
+            ],
+          ),
+        )
+        _ => None
+      }
+    },
+    capabilities: mapped_conditions,
+  )
+}
+
+fn zonk_trait(unifier: Unifier, trait_reference: types.TraitReference) -> types.TraitReference
+  uses RunForever
+{
+  var trait_arguments: List[types.Argument] = []
+  for index in 0..trait_reference.trait_arguments.length() {
+    mut trait_arguments.push(zonk_argument(unifier, argument: trait_reference.trait_arguments[index]))
+  }
+  var associated: List[types.AssociatedTypeBinding] = []
+  for index in 0..trait_reference.associated.length() {
+    let binding = trait_reference.associated[index]
+    mut associated.push(
+      types.AssociatedTypeBinding(
+        name: binding.name.copy(),
+        value: zonk_type(unifier, type_value: binding.value),
+      ),
+    )
+  }
+  types.TraitReference(
+    trait_path: trait_reference.trait_path.copy(),
+    trait_arguments: own trait_arguments,
+    associated: own associated,
+  )
+}
+
+fn zonk_function(unifier: Unifier, function_type: types.FunctionType) -> types.FunctionType
+  uses RunForever
+{
+  var inputs: List[types.FunctionInput] = []
+  for index in 0..function_type.inputs.length() {
+    let input = function_type.inputs[index]
+    mut inputs.push(
+      types.FunctionInput(mode: input.mode, value: zonk_type(unifier, type_value: input.value)),
+    )
+  }
+  types.FunctionType(
+    inputs: own inputs,
+    output: zonk_type(unifier, type_value: function_type.output),
+    used_capabilities: zonk_capabilities(unifier, capabilities: function_type.used_capabilities),
+    costs: function_type.costs.copy(),
+    modified_parts: function_type.modified_parts.copy(),
+  )
+}
+
+fn occurs(unifier: Unifier, index: UInt64, type_value: types.Type) -> Bool
+  uses RunForever
+{
+  types.type_exists_with_resolve(
+    resolve: fn(candidate) { resolve_type(unifier, type_value: candidate) },
+    predicate: fn(candidate) {
+      match candidate {
+        Variable(other) => other == index
+        _ => false
+      }
+    },
+    type_value: type_value,
+  )
+}
+
+fn find_domain(unifier: Unifier, index: UInt64) -> Option[List[language.BuiltinType]] {
+  match unifier.domains.get(index) {
+    Some(domain) => Some(domain.copy())
+    None => None
+  }
+}
+
+fn contains_builtin_type(
+  members: List[language.BuiltinType],
+  target: language.BuiltinType,
+) -> Bool {
+  for member in members {
+    if member == target {
+      return true
+    }
+  }
+  false
+}
+
+fn list_rigid_members(
+  interface_table: interface.InterfaceTable,
+  context: interface.Elaborator,
+  type_value: types.Type,
+) -> List[language.BuiltinType]
+  uses Panic
+{
+  let known_bounds = context.list_known_bounds(interface_table)
+  let bounds = interface.list_known_bounds(interface_table, bounds: known_bounds, type_value: type_value)
+  var members: Option[List[language.BuiltinType]] = None
+  for bound in bounds {
+    if types.find_sealed_implementors(bound.trait_path) is Some(implementors) {
+      match members {
+        None => members = Some(own implementors)
+        Some(current) => {
+          var filtered: List[language.BuiltinType] = []
+          for member in current {
+            if contains_builtin_type(implementors, target: member) {
+              mut filtered.push(member)
+            }
+          }
+          members = Some(own filtered)
+        }
+      }
+    }
+  }
+  match own members {
+    Some(result) => result
+    None => []
+  }
+}
+
+fn list_possible_members(
+  interface_table: interface.InterfaceTable,
+  unifier: Unifier,
+  type_value: types.Type,
+) -> List[language.BuiltinType]
+  uses Panic, RunForever
+{
+  match resolve_type(unifier, type_value: type_value) {
+    Variable(index) => match find_domain(unifier, index: index) {
+      Some(domain) => domain
+      None => []
+    }
+    Parameter(_) | Projection(..) => list_rigid_members(
+      interface_table,
+      context: unifier.mode.context,
+      type_value: resolve_type(unifier, type_value: type_value),
+    )
+    resolved => types.list_scalar_members(resolved)
+  }
+}
+
+fn is_within_domain(
+  interface_table: interface.InterfaceTable,
+  unifier: Unifier,
+  type_value: types.Type,
+  allowed: List[language.BuiltinType],
+) -> Bool
+  uses Panic, RunForever
+{
+  let members = list_possible_members(interface_table, unifier: unifier, type_value: type_value)
+  if members.is_empty() {
+    return false
+  }
+  for member in members {
+    if !contains_builtin_type(allowed, target: member) {
+      return false
+    }
+  }
+  true
+}
+
+fn may_decide(unifier: Unifier, index: UInt64) -> Bool {
+  !unifier.mode.checks_specification || unifier.specification_unknowns.contains(index)
+}
+
+fn refuses_to_decide(unifier: mut Unifier, index: UInt64) -> Bool {
+  if !may_decide(unifier, index: index) {
+    unifier.refused_code_unknown = Some(index)
+    true
+  } else {
+    false
+  }
+}
+
+fn bind_type(unifier: mut Unifier, index: UInt64, type_value: types.Type) -> Bool
+  uses RunForever
+{
+  if occurs(unifier, index: index, type_value: type_value) || refuses_to_decide(mut unifier, index: index) {
+    false
+  } else {
+    mut unifier.type_solutions.insert(index, value: type_value.copy())
+    if unifier.domains.get(index) is Some(_) {
+      mut unifier.decided_numbers.push(index)
+    }
+    true
+  }
+}
+
+fn count_solutions(unifier: Unifier) -> UInt64 {
+  unifier.type_solutions.length()
+}
+
+fn equal_builtin_lists(
+  left: List[language.BuiltinType],
+  right: List[language.BuiltinType],
+) -> Bool {
+  if left.length() != right.length() {
+    return false
+  }
+  for index in 0..left.length() {
+    if left[index] != right[index] {
+      return false
+    }
+  }
+  true
+}
+
+fn equal_optional_domains(
+  left: Option[List[language.BuiltinType]],
+  right: Option[List[language.BuiltinType]],
+) -> Bool {
+  match left {
+    None => right is None
+    Some(left_list) => match right {
+      Some(right_list) => equal_builtin_lists(left_list, right: right_list)
+      None => false
+    }
+  }
+}
+
+fn join_variables(unifier: mut Unifier, left: UInt64, right: UInt64) -> Bool
+  uses RunForever
+{
+  let older = left.min(right)
+  let younger = left.max(right)
+  let older_domain = find_domain(unifier, index: older)
+  let younger_domain = find_domain(unifier, index: younger)
+  let merged_domain = match older_domain {
+    Some(older_list) => match younger_domain {
+      Some(younger_list) => {
+        var intersection: List[language.BuiltinType] = []
+        for member in older_list {
+          if contains_builtin_type(younger_list, target: member) {
+            mut intersection.push(member)
+          }
+        }
+        Some(own intersection)
+      }
+      None => Some(older_list.copy())
+    }
+    None => younger_domain.copy()
+  }
+  if merged_domain is Some(list) && list.is_empty() {
+    return false
+  }
+  if !equal_optional_domains(merged_domain, right: older_domain) && refuses_to_decide(mut unifier, index: older) {
+    return false
+  }
+  if !bind_type(mut unifier, index: younger, type_value: types.Type.Variable(id: older)) {
+    return false
+  }
+  if merged_domain is Some(domain) {
+    mut unifier.domains.insert(older, value: domain.copy())
+  }
+  true
+}
+
+fn poison_unknown(unifier: mut Unifier, unknown: Unknown, reported: diagnostic.Reported)
+  uses RunForever
+{
+  match unknown {
+    UnknownType(index) => {
+      let root = read_root(unifier, index: index)
+      mut unifier.type_solutions.insert(root, value: types.Type.Error(reported: reported))
+    }
+    UnknownValue(index) => {
+      let root = read_root(unifier, index: index)
+      mut unifier.value_solutions.insert(root, value: types.Value.ValueError(reported: reported))
+    }
+  }
+}
+
+fn collect_unknowns_into(unifier: Unifier, type_value: types.Type, output: mut List[Unknown])
+  uses RunForever
+{
+  match resolve_type(unifier, type_value: type_value) {
+    Variable(index) => mut output.push(Unknown.UnknownType(id: index))
+    Named(arguments, ..) => {
+      for index in 0..arguments.length() {
+        collect_argument_unknowns_into(unifier, argument: arguments[index], output: mut output)
+      }
+    }
+    Projection(base, trait_reference, ..) => {
+      collect_unknowns_into(unifier, type_value: base, output: mut output)
+      collect_trait_unknowns_into(unifier, trait_reference: trait_reference, output: mut output)
+    }
+    Function(function_type) => {
+      for index in 0..function_type.inputs.length() {
+        collect_unknowns_into(unifier, type_value: function_type.inputs[index].value, output: mut output)
+      }
+      collect_unknowns_into(unifier, type_value: function_type.output, output: mut output)
+    }
+    Parameter(_) | Never | Integer | Hole | Error(_) => {}
+  }
+}
+
+fn collect_argument_unknowns_into(
+  unifier: Unifier,
+  argument: types.Argument,
+  output: mut List[Unknown],
+)
+  uses RunForever
+{
+  match argument {
+    Type(type_value) => collect_unknowns_into(unifier, type_value: type_value, output: mut output)
+    Value(value) => match resolve_value(unifier, value: value) {
+      ValueVariable(index) => mut output.push(Unknown.UnknownValue(id: index))
+      _ => {}
+    }
+  }
+}
+
+fn collect_trait_unknowns_into(
+  unifier: Unifier,
+  trait_reference: types.TraitReference,
+  output: mut List[Unknown],
+)
+  uses RunForever
+{
+  for index in 0..trait_reference.trait_arguments.length() {
+    collect_argument_unknowns_into(
+      unifier,
+      argument: trait_reference.trait_arguments[index],
+      output: mut output,
+    )
+  }
+  for index in 0..trait_reference.associated.length() {
+    collect_unknowns_into(
+      unifier,
+      type_value: trait_reference.associated[index].value,
+      output: mut output,
+    )
+  }
+}
+
+fn deduplicate_unknowns(items: List[Unknown]) -> List[Unknown] {
+  var unique: List[Unknown] = []
+  for item in items {
+    var seen = false
+    for existing in unique {
+      if existing == item {
+        seen = true
+        break
+      }
+    }
+    if !seen {
+      mut unique.push(item)
+    }
+  }
+  unique
+}
+
+fn list_unknowns(unifier: Unifier, type_value: types.Type) -> List[Unknown]
+  uses RunForever
+{
+  var collected: List[Unknown] = []
+  collect_unknowns_into(unifier, type_value: type_value, output: mut collected)
+  deduplicate_unknowns(collected)
+}
+
+fn list_argument_unknowns(unifier: Unifier, argument: types.Argument) -> List[Unknown]
+  uses RunForever
+{
+  match argument {
+    Type(type_value) => list_unknowns(unifier, type_value: type_value)
+    Value(value) => match resolve_value(unifier, value: value) {
+      ValueVariable(index) => [Unknown.UnknownValue(id: index)]
+      _ => []
+    }
+  }
+}
+
+fn is_known_type(type_value: types.Type) -> Bool {
+  match type_value {
+    Variable(_) | Error(_) | Hole => false
+    Named(..) | Parameter(_) | Projection(..) | Function(_) | Never | Integer => true
+  }
+}
+
+fn unify_types(
+  interface_table: interface.InterfaceTable,
+  unifier: mut Unifier,
+  left: types.Type,
+  right: types.Type,
+  modulo_views: Bool = false,
+) -> Bool
+  uses Panic, RunForever
+{
+  unifier.refused_code_unknown = None
+  var resolved_left = resolve_type(unifier, type_value: left)
+  var resolved_right = resolve_type(unifier, type_value: right)
+  var active_modulo_views = modulo_views
+  match types.find_viewed(resolved_left) {
+    Some(viewed_left) => match types.find_viewed(resolved_right) {
+      Some(viewed_right) => {
+        resolved_left = resolve_type(unifier, type_value: viewed_left)
+        resolved_right = resolve_type(unifier, type_value: viewed_right)
+        active_modulo_views = true
+      }
+      None => if active_modulo_views && is_known_type(resolved_right) {
+        resolved_left = resolve_type(unifier, type_value: viewed_left)
+        active_modulo_views = true
+      }
+    }
+    None => match types.find_viewed(resolved_right) {
+      Some(viewed_right) => if active_modulo_views && is_known_type(resolved_left) {
+        resolved_right = resolve_type(unifier, type_value: viewed_right)
+        active_modulo_views = true
+      }
+      None => {}
+    }
+  }
+  match resolved_left {
+    Variable(index) => match resolved_right {
+      Error(_) | Hole => {
+        mut unifier.type_solutions.insert(index, value: own resolved_right)
+        true
+      }
+      Variable(right_index) => index == right_index || join_variables(mut unifier, left: index, right: right_index)
+      other => {
+        let domain_ok = match find_domain(unifier, index: index) {
+          None => true
+          Some(domain) => is_within_domain(interface_table, unifier: unifier, type_value: other, allowed: domain)
+        }
+        domain_ok && bind_type(mut unifier, index: index, type_value: other)
+      }
+    }
+    Error(_) | Hole => match resolved_right {
+      Variable(index) => {
+        mut unifier.type_solutions.insert(index, value: own resolved_left)
+        true
+      }
+      other => {
+        for unknown in list_unknowns(unifier, type_value: other) {
+          if unknown is UnknownType(index) {
+            mut unifier.type_solutions.insert(index, value: resolved_left.copy())
+          }
+        }
+        true
+      }
+    }
+    other_left => match resolved_right {
+      Error(_) | Hole => {
+        for unknown in list_unknowns(unifier, type_value: other_left) {
+          if unknown is UnknownType(index) {
+            mut unifier.type_solutions.insert(index, value: resolved_right.copy())
+          }
+        }
+        true
+      }
+      Variable(index) => {
+        let domain_ok = match find_domain(unifier, index: index) {
+          None => true
+          Some(domain) => is_within_domain(interface_table, unifier: unifier, type_value: other_left, allowed: domain)
+        }
+        domain_ok && bind_type(mut unifier, index: index, type_value: other_left)
+      }
+      Named(item_path: right_path, arguments: right_arguments) => match other_left {
+        Named(item_path: left_path, arguments: left_arguments) =>
+          left_path == right_path
+            && unify_arguments(
+              interface_table,
+              mut unifier,
+              left: left_arguments,
+              right: right_arguments,
+              modulo_views: active_modulo_views,
+            )
+        _ => false
+      }
+      Parameter(right_parameter) => match other_left {
+        Parameter(left_parameter) => left_parameter == right_parameter
+        _ => false
+      }
+      Function(right_function) => match other_left {
+        Function(left_function) => {
+          if !types.has_same_clauses(left_function, right: right_function) {
+            return false
+          }
+          if left_function.inputs.length() != right_function.inputs.length() {
+            return false
+          }
+          for index in 0..left_function.inputs.length() {
+            let left_input = left_function.inputs[index]
+            let right_input = right_function.inputs[index]
+            if left_input.mode != right_input.mode {
+              return false
+            }
+            if !unify_types(
+              interface_table,
+              mut unifier,
+              left: left_input.value,
+              right: right_input.value,
+            ) {
+              return false
+            }
+          }
+          unify_types(
+            interface_table,
+            mut unifier,
+            left: left_function.output,
+            right: right_function.output,
+          )
+            && unify_capabilities(
+              mut unifier,
+              left: left_function.used_capabilities,
+              right: right_function.used_capabilities,
+            )
+        }
+        _ => false
+      }
+      Projection(base: right_base, trait_reference: right_trait, name: right_name) => match other_left {
+        Projection(base: left_base, trait_reference: left_trait, name: left_name) =>
+          left_name == right_name
+            && left_trait.trait_path == right_trait.trait_path
+            && unify_arguments(
+              interface_table,
+              mut unifier,
+              left: left_trait.trait_arguments,
+              right: right_trait.trait_arguments,
+            )
+            && unify_types(interface_table, mut unifier, left: left_base, right: right_base)
+        _ => false
+      }
+      Never => other_left is Never
+      Integer => other_left is Integer
+    }
+  }
+}
+
+fn unify_arguments(
+  interface_table: interface.InterfaceTable,
+  unifier: mut Unifier,
+  left: List[types.Argument],
+  right: List[types.Argument],
+  modulo_views: Bool = false,
+) -> Bool
+  uses Panic, RunForever
+{
+  unifier.refused_code_unknown = None
+  if left.length() != right.length() {
+    return false
+  }
+  for index in 0..left.length() {
+    let left_argument = left[index]
+    let right_argument = right[index]
+    let matched = match left_argument {
+      Type(Error(_)) => true
+      Type(left_type) => match right_argument {
+        Type(right_type) => unify_types(
+          interface_table,
+          mut unifier,
+          left: left_type,
+          right: right_type,
+          modulo_views: modulo_views,
+        )
+        Value(_) => false
+      }
+      Value(left_value) => match right_argument {
+        Value(right_value) => unify_value(mut unifier, left: left_value, right: right_value)
+        Type(Error(_)) => true
+        Type(_) => false
+      }
+    }
+    if !matched {
+      return false
+    }
+  }
+  true
+}
+
+fn unify_value(unifier: mut Unifier, left: types.Value, right: types.Value) -> Bool
+  uses RunForever
+{
+  let resolved_left = resolve_value(unifier, value: left)
+  let resolved_right = resolve_value(unifier, value: right)
+  match resolved_left {
+    ValueVariable(left_index) => match resolved_right {
+      ValueVariable(right_index) => {
+        if left_index == right_index {
+          true
+        } else {
+          let younger = left_index.max(right_index)
+          let older = left_index.min(right_index)
+          if refuses_to_decide(mut unifier, index: younger) {
+            false
+          } else {
+            mut unifier.value_solutions.insert(younger, value: types.Value.ValueVariable(id: older))
+            true
+          }
+        }
+      }
+      ValueError(_) => true
+      other => {
+        if refuses_to_decide(mut unifier, index: left_index) {
+          false
+        } else {
+          mut unifier.value_solutions.insert(left_index, value: other.copy())
+          true
+        }
+      }
+    }
+    ValueError(_) => true
+    other_left => match resolved_right {
+      ValueVariable(index) => {
+        if refuses_to_decide(mut unifier, index: index) {
+          false
+        } else {
+          mut unifier.value_solutions.insert(index, value: other_left.copy())
+          true
+        }
+      }
+      ValueError(_) => true
+      other_right => other_left == other_right
+    }
+  }
+}

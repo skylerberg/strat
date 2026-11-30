@@ -1,0 +1,1866 @@
+use standard_library.intrinsic
+use standard_library.well_known
+use support.language
+use support.path
+use type_checker.catalog_inference
+use type_checker.catalog_interface
+use type_checker.core
+use type_checker.core_walk
+use type_checker.interface
+use type_checker.names
+use type_checker.types
+
+fn tasks_capability() -> types.Capability {
+  types.Capability.Capability(item_path: well_known.make_path(well_known.Item.Tasks))
+}
+
+type RecordedUse(
+  used: types.CapabilitySet,
+  restrictions: List[types.CapabilitySet],
+  provided: types.CapabilitySet,
+)
+
+type ProvideCheck(
+  available: types.CapabilitySet,
+  implementations: List[core.Implementation],
+  body: core.Block,
+)
+
+type CapabilityChecking(
+  provides: List[ProvideCheck],
+  recorded_uses: List[RecordedUse],
+)
+
+type FunctionBodyScope(
+  item_path: path.ItemPath,
+  implementation: Option[interface.Implementation],
+)
+
+type ScopeKind =
+  | FunctionBody(body_scope: FunctionBodyScope)
+  | indirect LambdaBody(origin: core.Origin, enclosing: CapabilityScope)
+  | indirect Restricted(
+    restriction: catalog_inference.Restriction,
+    enclosing: Option[CapabilityScope],
+  )
+
+type CapabilityScope(
+  allowed: types.CapabilitySet,
+  provided: types.CapabilitySet,
+  kind: ScopeKind,
+)
+
+fn capability_implies(
+  state: InferenceState,
+  left: List[types.BoundCondition],
+  right: List[types.BoundCondition],
+) -> Bool
+  uses Panic, RunForever
+{
+  let bounds = lookup_bounds(state)
+  match interface.implies_condition(
+    state.interface_table,
+    state.names_table,
+    bounds,
+    premise: left,
+    conclusion: right,
+  ) {
+    Ok(result) => result
+    Err(_) => false
+  }
+}
+
+fn make_capability_scope(allowed: types.CapabilitySet, kind: ScopeKind) -> CapabilityScope {
+  CapabilityScope(allowed: allowed.copy(), provided: types.no_capabilities(), kind: kind.copy())
+}
+
+fn compute_available(scope: CapabilityScope) -> types.CapabilitySet {
+  types.union_capabilities(scope.allowed, right: scope.provided)
+}
+
+fn find_implemented_capability(scope: CapabilityScope) -> Option[types.Capability] {
+  match scope.kind {
+    FunctionBody(body_scope) => match body_scope.implementation {
+      Some(implementation) => if implementation.trait_interface.is_capability {
+        Some(types.Capability.Capability(item_path: implementation.impl_interface.implements.trait_path.copy()))
+      } else {
+        None
+      }
+      None => None
+    }
+    LambdaBody(..) | Restricted(..) => None
+  }
+}
+
+fn make_restricted_scope(
+  allowed: types.CapabilitySet,
+  restriction: catalog_inference.Restriction,
+  enclosing: Option[CapabilityScope] = None,
+) -> CapabilityScope {
+  make_capability_scope(
+    allowed: allowed,
+    kind: ScopeKind.Restricted(restriction: restriction, enclosing: enclosing.copy()),
+  )
+}
+
+fn make_parallel_scope(
+  enclosing: CapabilityScope,
+  restriction: catalog_inference.Restriction,
+) -> CapabilityScope {
+  make_restricted_scope(
+    allowed: types.make_capability_set(
+      [
+        types.Capability.BuiltIn(builtin: language.BuiltinCapability.Panic),
+        types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever),
+      ],
+    ),
+    restriction: restriction,
+    enclosing: Some(enclosing.copy()),
+  )
+}
+
+fn make_no_capabilities_scope(restriction: catalog_inference.Restriction) -> CapabilityScope {
+  make_restricted_scope(allowed: types.no_capabilities(), restriction: restriction)
+}
+
+fn make_constant_expression_scope() -> CapabilityScope {
+  make_no_capabilities_scope(catalog_inference.Restriction.ConstantExpression)
+}
+
+fn make_quantifier_scope(enclosing: CapabilityScope) -> CapabilityScope {
+  make_restricted_scope(
+    allowed: types.make_capability_set(
+      [types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)],
+    ),
+    restriction: catalog_inference.Restriction.QuantifierBody,
+    enclosing: Some(enclosing.copy()),
+  )
+}
+
+fn check_grant(
+  state: mut InferenceState,
+  origin: core.Origin,
+  granted: catalog_interface.Granted,
+  package: path.Package,
+  used_capabilities: types.CapabilitySet,
+)
+  uses Panic
+{
+  let missing = interface.list_missing_grants(
+    state.interface_table,
+    package: state.package,
+    dependency: package,
+    used_capabilities: used_capabilities,
+  )
+  for capability_path in missing {
+    let _ = record_interface_diagnostic(
+      mut state,
+      item: catalog_interface.InterfaceDiagnostic.NotGranted(
+        origin: origin_node_id(origin),
+        granted: granted.copy(),
+        package: package.copy(),
+        capability_path: capability_path.copy(),
+      ),
+    )
+  }
+}
+
+fn check_callee_grants(
+  state: mut InferenceState,
+  origin: core.Origin,
+  callee: core.Target[core.Operand],
+)
+  uses Panic, RunForever
+{
+  match callee {
+    Function(item_path, ..) => {
+      let dependency = path.locate_package(item_path)
+      if interface.needs_grant(package: state.package, dependency: dependency) {
+        if read_cached_signature(
+          mut state.signatures,
+          state.interface_table,
+          state.names_table,
+          item_path: item_path,
+        ) is Some(signature) {
+          check_grant(
+            mut state,
+            origin: origin,
+            granted: catalog_interface.Granted.Function(item_path: item_path.copy()),
+            package: dependency,
+            used_capabilities: signature.used_capabilities,
+          )
+        }
+      }
+    }
+    TraitMethod(trait_reference, name, evidence, ..) => {
+      let trait_package = path.locate_package(trait_reference.trait_path)
+      if interface.needs_grant(package: state.package, dependency: trait_package) {
+        let method_path = path.ItemPath.Method(
+          owner: trait_reference.trait_path.copy(),
+          name: name.copy(),
+        )
+        if read_cached_signature(
+          mut state.signatures,
+          state.interface_table,
+          state.names_table,
+          item_path: method_path,
+        ) is Some(signature) {
+          check_grant(
+            mut state,
+            origin: origin,
+            granted: catalog_interface.Granted.TraitMethod(
+              trait_path: trait_reference.trait_path.copy(),
+              name: name.copy(),
+            ),
+            package: trait_package,
+            used_capabilities: signature.used_capabilities,
+          )
+        }
+      }
+      let impl_path_opt = match evidence {
+        Impl(impl_path, ..) => Some(impl_path.copy())
+        DerivedForView(viewed, ..) => Some(viewed.copy())
+        Bound => None
+      }
+      if impl_path_opt is Some(impl_path) {
+        let impl_package = path.locate_package(impl_path)
+        if interface.needs_grant(package: state.package, dependency: impl_package) {
+          if interface.find_impl_interface(state.interface_table, item_path: impl_path)
+            is Some(impl_interface)
+          {
+            var implements_method = false
+            for method_name in impl_interface.impl_methods {
+              if method_name == name {
+                implements_method = true
+                break
+              }
+            }
+            if implements_method {
+              let method_path = path.ItemPath.Method(
+                owner: impl_path.copy(),
+                name: name.copy(),
+              )
+              if read_cached_signature(
+                mut state.signatures,
+                state.interface_table,
+                state.names_table,
+                item_path: method_path,
+              ) is Some(signature) {
+                check_grant(
+                  mut state,
+                  origin: origin,
+                  granted: catalog_interface.Granted.ImplementedMethod(
+                    implements: impl_interface.implements.copy(),
+                    for_type: impl_interface.for_type.copy(),
+                  ),
+                  package: impl_package,
+                  used_capabilities: signature.used_capabilities,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+    CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => {}
+  }
+}
+
+fn record_capability_use(
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  used: types.CapabilitySet,
+  restrictions: List[types.CapabilitySet] = [],
+)
+  uses RunForever
+{
+  if types.equal_capability_set(used, right: types.no_capabilities()) {
+    return
+  }
+  match scope.kind {
+    FunctionBody(_) => mut checking.recorded_uses.push(
+      RecordedUse(
+        used: used.copy(),
+        restrictions: restrictions.copy(),
+        provided: scope.provided.copy(),
+      ),
+    )
+    Restricted(enclosing: Some(enclosing), ..) => {
+      var next_restrictions = restrictions.copy()
+      mut next_restrictions.push(scope.allowed.copy())
+      record_capability_use(
+        mut checking,
+        scope: enclosing,
+        used: used,
+        restrictions: next_restrictions,
+      )
+    }
+    LambdaBody(..) | Restricted(enclosing: None, ..) => {}
+  }
+}
+
+fn require_available_capabilities(
+  state: mut InferenceState,
+  scope: CapabilityScope,
+  origin: core.Origin,
+  subject: catalog_inference.Subject,
+  required: types.CapabilitySet,
+  alternative: Option[catalog_inference.Alternative] = None,
+  indirect_call: Bool = false,
+  restriction: Option[types.CapabilitySet] = None,
+)
+  uses Panic, RunForever
+{
+  if types.equal_capability_set(required, right: types.no_capabilities()) {
+    return
+  }
+  let available = compute_available(scope)
+  let superset = if indirect_call {
+    match find_implemented_capability(scope) {
+      Some(implemented) => types.union_capabilities(
+        available,
+        right: types.make_capability_set([own implemented]),
+      )
+      None => available
+    }
+  } else {
+    available
+  }
+  let report_kind = match scope.kind {
+    LambdaBody(origin: lambda_origin, ..) => MissingCapabilitiesKind.CapabilityUseSite(
+      origin: origin,
+      subject: subject.copy(),
+      restriction: None,
+      declaration: None,
+      alternative: alternative.copy(),
+      lambda_origin: Some(origin_node_id(lambda_origin)),
+      allowed_in_restriction: [],
+    )
+    Restricted(restriction: scope_restriction, ..) => MissingCapabilitiesKind.CapabilityUseSite(
+      origin: origin,
+      subject: subject.copy(),
+      restriction: Some(scope_restriction),
+      declaration: None,
+      alternative: alternative.copy(),
+      lambda_origin: None,
+      allowed_in_restriction: types.list_capabilities(scope.allowed),
+    )
+    FunctionBody(_) => MissingCapabilitiesKind.CapabilityUseSite(
+      origin: origin,
+      subject: subject.copy(),
+      restriction: None,
+      declaration: None,
+      alternative: alternative.copy(),
+      lambda_origin: None,
+      allowed_in_restriction: [],
+    )
+  }
+  mut state.capability_constraints.push(
+    SubsetConstraint(
+      subset: required.copy(),
+      restriction: restriction.copy(),
+      superset: own superset,
+      report_kind: own report_kind,
+    ),
+  )
+  if scope.kind is Restricted(enclosing: Some(enclosing), ..) {
+    let passed = scope.allowed.copy()
+    let next_restriction = match restriction {
+      Some(existing) => types.intersect_capabilities(
+        implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+        sets: [existing.copy(), passed.copy()],
+      )
+      None => passed
+    }
+    require_available_capabilities(
+      mut state,
+      scope: enclosing,
+      origin: origin,
+      subject: subject,
+      required: required,
+      alternative: alternative,
+      indirect_call: indirect_call,
+      restriction: Some(own next_restriction),
+    )
+  }
+}
+
+fn use_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  origin: core.Origin,
+  subject: catalog_inference.Subject,
+  used: types.CapabilitySet,
+  alternative: Option[catalog_inference.Alternative] = None,
+  indirect_call: Bool = false,
+)
+  uses Panic, RunForever
+{
+  record_capability_use(mut checking, scope: scope, used: used)
+  let stripped = types.replace_capabilities(
+    find_replacement: fn(entry) {
+      match entry {
+        CapabilityUnlessValues(_) => Some(types.no_capabilities())
+        _ => None
+      }
+    },
+    capabilities: used,
+  )
+  require_available_capabilities(
+    mut state,
+    scope: scope,
+    origin: origin,
+    subject: subject,
+    required: stripped,
+    alternative: alternative,
+    indirect_call: indirect_call,
+  )
+}
+
+fn compute_callee_uses_in_scope(
+  state: InferenceState,
+  scope: CapabilityScope,
+  callee: core.Callee,
+) -> types.CapabilitySet
+  uses Panic, RunForever
+{
+  match callee.target {
+    Intrinsic(..) => match find_implemented_capability(scope) {
+      Some(_) => types.subtract_capabilities(
+        left: callee.used_capabilities,
+        right: types.make_capability_set([tasks_capability()]),
+        implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+      )
+      None => callee.used_capabilities.copy()
+    }
+    _ => callee.used_capabilities.copy()
+  }
+}
+
+fn require_callee_uses(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  origin: core.Origin,
+  callee: core.Callee,
+)
+  uses Panic, RunForever
+{
+  check_callee_grants(mut state, origin: origin, callee: callee.target)
+  let used = compute_callee_uses_in_scope(state, scope: scope, callee: callee)
+  use_capabilities(
+    mut state,
+    mut checking,
+    scope: scope,
+    origin: origin,
+    subject: catalog_inference.Subject.Call(origin: origin_node_id(origin)),
+    used: used,
+    indirect_call: callee.target is Indirect(_),
+  )
+}
+
+fn find_available_panic(scope: CapabilityScope) -> Option[types.Capability] {
+  for item in types.list_capabilities(compute_available(scope)) {
+    if types.equal_capability(
+      types.find_base(item),
+      right: types.Capability.BuiltIn(builtin: language.BuiltinCapability.Panic),
+    ) {
+      return Some(item.copy())
+    }
+  }
+  None
+}
+
+type PanicSource(scope: CapabilityScope, panic_capability: types.Capability)
+
+fn find_panic_source(scope: CapabilityScope) -> Option[PanicSource]
+  uses RunForever
+{
+  if find_available_panic(scope) is Some(panic_cap) {
+    return Some(PanicSource(scope: scope.copy(), panic_capability: own panic_cap))
+  }
+  if scope.kind is LambdaBody(enclosing, ..) && types.contains_capability_variable(scope.allowed) {
+    return find_panic_source(enclosing)
+  }
+  None
+}
+
+fn scalar_can_fail(operation: intrinsic.Scalar, value_type: types.Type) -> Bool {
+  if !types.is_integer_type(value_type) {
+    return false
+  }
+  match operation {
+    Add | Subtract | Multiply | Divide | Remainder | Negate | ShiftLeft | ShiftRight => true
+    _ => false
+  }
+}
+
+fn require_panic_of_failing_operation(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  if scope.kind is LambdaBody(enclosing, ..)
+    && find_available_panic(scope) is None
+    && types.contains_capability_variable(scope.allowed)
+  {
+    if find_panic_source(enclosing) is Some(source) {
+      require_available_capabilities(
+        mut state,
+        scope: scope,
+        origin: origin,
+        subject: catalog_inference.Subject.FailingOperation,
+        required: types.make_capability_set([source.panic_capability.copy()]),
+      )
+    }
+  }
+  if find_panic_source(scope) is Some(source) {
+    record_capability_use(
+      mut checking,
+      scope: source.scope,
+      used: types.make_capability_set(
+        [
+          types.Capability.CapabilityUnlessValues(
+            target: types.Capability.BuiltIn(builtin: language.BuiltinCapability.Panic),
+          ),
+        ],
+      ),
+    )
+  }
+}
+
+fn record_todo_uses(checking: mut CapabilityChecking, scope: CapabilityScope)
+  uses RunForever
+{
+  record_capability_use(mut checking, scope: scope, used: scope.allowed)
+  if scope.kind is LambdaBody(enclosing, ..) && types.contains_capability_variable(scope.allowed) {
+    record_todo_uses(mut checking, scope: enclosing)
+  }
+}
+
+fn check_core_place_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  place: core.Place,
+)
+  uses Panic, RunForever
+{
+  match place {
+    Local(..) | Constant(..) => {}
+    Field(base, ..) => check_core_place_capabilities(mut state, mut checking, scope: scope, place: base)
+    Element(base, index, ..) => {
+      check_core_place_capabilities(mut state, mut checking, scope: scope, place: base)
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: index)
+    }
+    Range(base, start, stop, ..) => {
+      check_core_place_capabilities(mut state, mut checking, scope: scope, place: base)
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: start)
+      if stop is Some(stop_expr) {
+        check_core_expression_capabilities(mut state, mut checking, scope: scope, node: stop_expr)
+      }
+    }
+    Lent(expr) | Temporary(expr) =>
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: expr)
+  }
+}
+
+fn check_core_operand_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  operand: core.Operand,
+)
+  uses Panic, RunForever
+{
+  match operand {
+    Place(place) => check_core_place_capabilities(mut state, mut checking, scope: scope, place: place)
+    Value(expr) => check_core_expression_capabilities(mut state, mut checking, scope: scope, node: expr)
+  }
+}
+
+fn check_core_pattern_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  pattern: core.Pattern,
+)
+  uses Panic, RunForever
+{
+  match pattern.kind {
+    Wildcard | Bind(..) | Literal(_) | Range(..) => {}
+    Variant(fields, ..) | Record(fields) => {
+      for field in fields {
+        check_core_pattern_capabilities(mut state, mut checking, scope: scope, pattern: field.pattern)
+      }
+    }
+    EqualTo(equal, ..) => require_callee_uses(
+      mut state,
+      mut checking,
+      scope: scope,
+      origin: pattern.origin,
+      callee: equal,
+    )
+    Alternatives(patterns) => {
+      for alternative in patterns {
+        check_core_pattern_capabilities(mut state, mut checking, scope: scope, pattern: alternative)
+      }
+    }
+  }
+}
+
+fn check_core_expression_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  node: core.Expression,
+)
+  uses Panic, RunForever
+{
+  match node.kind {
+    Lambda(body, ..) => {
+      let allowed = match node.expression_type {
+        Function(function_type) => function_type.used_capabilities.copy()
+        _ => types.no_capabilities()
+      }
+      let lambda_scope = make_capability_scope(
+        allowed: allowed,
+        kind: ScopeKind.LambdaBody(origin: node.origin, enclosing: scope.copy()),
+      )
+      check_core_block_capabilities(mut state, mut checking, scope: lambda_scope, body: body)
+    }
+    Operator(operation, arguments) => {
+      if scalar_can_fail(operation, value_type: node.expression_type) {
+        require_panic_of_failing_operation(mut state, mut checking, scope: scope, origin: node.origin)
+      }
+      for argument in arguments {
+        check_core_expression_capabilities(mut state, mut checking, scope: scope, node: argument)
+      }
+    }
+    Call(call) => {
+      if call.callee.target is Intrinsic(operation: Scalar(operation), ..) {
+        if scalar_can_fail(operation, value_type: node.expression_type) {
+          require_panic_of_failing_operation(mut state, mut checking, scope: scope, origin: node.origin)
+        }
+      }
+      if call.callee.target is Indirect(function_value) {
+        check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: function_value)
+      }
+      for order_index in call.evaluation_order {
+        if order_index < call.arguments.length() {
+          check_core_operand_capabilities(
+            mut state,
+            mut checking,
+            scope: scope,
+            operand: call.arguments[order_index].value,
+          )
+        }
+      }
+      require_callee_uses(mut state, mut checking, scope: scope, origin: node.origin, callee: call.callee)
+    }
+    Provide(implementations, body) =>
+      check_core_provide_capabilities(mut state, mut checking, scope: scope, implementations: implementations, body: body)
+    Todo => record_todo_uses(mut checking, scope: scope)
+    Quantified(binder, body, ..) => {
+      let quantifier_scope = make_quantifier_scope(enclosing: scope)
+      match binder {
+        OverType(..) => {}
+        OverRange(pattern, start, stop, ..) => {
+          check_core_expression_capabilities(mut state, mut checking, scope: quantifier_scope, node: start)
+          check_core_expression_capabilities(mut state, mut checking, scope: quantifier_scope, node: stop)
+          check_core_pattern_capabilities(mut state, mut checking, scope: quantifier_scope, pattern: pattern)
+        }
+        OverElements(pattern, elements) => {
+          check_core_expression_capabilities(mut state, mut checking, scope: quantifier_scope, node: elements.count)
+          check_core_pattern_capabilities(mut state, mut checking, scope: quantifier_scope, pattern: elements.position)
+          check_core_place_capabilities(mut state, mut checking, scope: quantifier_scope, place: elements.element)
+          check_core_pattern_capabilities(mut state, mut checking, scope: quantifier_scope, pattern: pattern)
+        }
+      }
+      check_core_expression_capabilities(mut state, mut checking, scope: quantifier_scope, node: body)
+    }
+    FunctionValue(item_path, ..) => check_callee_grants(
+      mut state,
+      origin: node.origin,
+      callee: core.Target.Function(
+        item_path: item_path.copy(),
+        instantiation: types.no_instantiation(),
+      ),
+    )
+    Use(place) => check_core_place_capabilities(mut state, mut checking, scope: scope, place: place)
+    Copy(operand) => check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: operand)
+    Construct(fields, ..) => {
+      for field in fields {
+        check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: field.value)
+      }
+    }
+    CollectionLiteral(elements, ..) => {
+      for element in elements {
+        check_core_expression_capabilities(mut state, mut checking, scope: scope, node: element)
+      }
+    }
+    MapLiteral(entries) => {
+      for entry in entries {
+        check_core_expression_capabilities(mut state, mut checking, scope: scope, node: entry.key)
+        check_core_expression_capabilities(mut state, mut checking, scope: scope, node: entry.value)
+      }
+    }
+    RecordUpdate(base, updates) => {
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: base)
+      for update in updates {
+        check_core_expression_capabilities(mut state, mut checking, scope: scope, node: update.value)
+      }
+    }
+    SpecificationFunction(arguments, ..) => {
+      for argument in arguments {
+        check_core_expression_capabilities(mut state, mut checking, scope: scope, node: argument)
+      }
+    }
+    Compare(left, right, ..) | Connective(left, right, ..) | Identical(left, right) => {
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: left)
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: right)
+    }
+    Not(inner) | Echo(inner) | Old(inner) | Convert(value: inner, ..) =>
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: inner)
+    Matches(value, pattern) => {
+      check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: value)
+      check_core_pattern_capabilities(mut state, mut checking, scope: scope, pattern: pattern)
+    }
+    If(condition, then_branch, else_branch) => {
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: condition)
+      check_core_block_capabilities(mut state, mut checking, scope: scope, body: then_branch)
+      if else_branch is Some(else_body) {
+        check_core_block_capabilities(mut state, mut checking, scope: scope, body: else_body)
+      }
+    }
+    Match(scrutinees, arms) => {
+      for scrutinee in scrutinees {
+        check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: scrutinee)
+      }
+      for arm in arms {
+        for pattern in arm.patterns {
+          check_core_pattern_capabilities(mut state, mut checking, scope: scope, pattern: pattern)
+        }
+        if arm.guard is Some(guard) {
+          check_core_expression_capabilities(mut state, mut checking, scope: scope, node: guard)
+        }
+        check_core_block_capabilities(mut state, mut checking, scope: scope, body: arm.body)
+      }
+    }
+    Block(body) => check_core_block_capabilities(mut state, mut checking, scope: scope, body: body)
+    Return(value) => {
+      if value is Some(returned) {
+        check_core_expression_capabilities(mut state, mut checking, scope: scope, node: returned)
+      }
+    }
+    Integer(_)
+    | Float(_)
+    | Boolean(_)
+    | Literal(_)
+    | ValueParameter(_)
+    | Break
+    | Continue
+    | Unreachable
+    | Result
+    | CurrentTarget
+    | Visited
+    | FinalResult
+    | MethodCost(..) => {}
+  }
+}
+
+fn check_core_block_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  body: core.Block,
+)
+  uses Panic, RunForever
+{
+  for statement in body.statements {
+    check_core_statement_capabilities(mut state, mut checking, scope: scope, statement: statement)
+  }
+  if body.value is Some(value) {
+    check_core_expression_capabilities(mut state, mut checking, scope: scope, node: value)
+  }
+}
+
+fn check_core_loop_clauses_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  clauses: List[core.Conditional[core.LoopClause]],
+)
+  uses Panic, RunForever
+{
+  let spec_scope = make_no_capabilities_scope(catalog_inference.Restriction.Specification)
+  for conditional in clauses {
+    match conditional.clause {
+      Invariant(expr) =>
+        check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: expr)
+      Decreases(exprs) => {
+        for expr in exprs {
+          check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: expr)
+        }
+      }
+      Cost(cost_clause) => match cost_clause.bound {
+        OrderOf(expr) | AtMost(expr) | Exactly(expr) =>
+          check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: expr)
+      }
+    }
+  }
+}
+
+fn find_loop_measure_condition(
+  clauses: List[core.Conditional[core.LoopClause]],
+) -> Option[List[types.BoundCondition]] {
+  var found_condition: Option[List[types.BoundCondition]] = None
+  for conditional in clauses {
+    if conditional.clause is Decreases(_) {
+      if conditional.holds_when.is_empty() {
+        return Some([])
+      }
+      if found_condition is None {
+        found_condition = Some(conditional.holds_when.copy())
+      }
+    }
+  }
+  found_condition
+}
+
+fn check_core_statement_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  statement: core.Statement,
+)
+  uses Panic, RunForever
+{
+  match statement.kind {
+    Parallel(branches) => {
+      let parallel_scope = make_parallel_scope(
+        enclosing: scope,
+        restriction: catalog_inference.Restriction.ParallelBranch,
+      )
+      for branch in branches {
+        check_core_statement_capabilities(mut state, mut checking, scope: parallel_scope, statement: branch)
+      }
+    }
+    Concurrent(branches) => {
+      use_capabilities(
+        mut state,
+        mut checking,
+        scope: scope,
+        origin: statement.origin,
+        subject: catalog_inference.Subject.ConcurrentBlock,
+        used: types.make_capability_set([tasks_capability()]),
+      )
+      for branch in branches {
+        check_core_statement_capabilities(mut state, mut checking, scope: scope, statement: branch)
+      }
+    }
+    For(pattern, iteration, clauses, body, mode) => {
+      match iteration {
+        IntegerRange(start, stop, ..) => {
+          check_core_expression_capabilities(mut state, mut checking, scope: scope, node: start)
+          check_core_expression_capabilities(mut state, mut checking, scope: scope, node: stop)
+        }
+        Elements(elements) => {
+          check_core_expression_capabilities(mut state, mut checking, scope: scope, node: elements.count)
+          check_core_pattern_capabilities(mut state, mut checking, scope: scope, pattern: elements.position)
+          check_core_place_capabilities(mut state, mut checking, scope: scope, place: elements.element)
+        }
+        Cursor(cursor, next, next_origin) => {
+          check_core_place_capabilities(mut state, mut checking, scope: scope, place: cursor)
+          require_callee_uses(mut state, mut checking, scope: scope, origin: next_origin, callee: next)
+        }
+      }
+      match find_loop_measure_condition(clauses) {
+        None => if iteration is Cursor(cursor, ..) {
+          let cursor_type = finalize_type(mut state, value_type: core_walk.compute_place_type(cursor))
+          let alternative = match cursor_type {
+            Parameter(_) | Projection(..) =>
+              catalog_inference.Alternative.AddDecreasesOrBound(type_value: own cursor_type)
+            _ => catalog_inference.Alternative.AddDecreasesOrImplement(type_value: own cursor_type)
+          }
+          use_capabilities(
+            mut state,
+            mut checking,
+            scope: scope,
+            origin: statement.origin,
+            subject: catalog_inference.Subject.UnmeasuredLoop,
+            used: types.make_capability_set(
+              [types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)],
+            ),
+            alternative: Some(own alternative),
+          )
+        }
+        Some(condition) => if !condition.is_empty() {
+          if types.make_unless(
+            types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever),
+            condition: condition,
+          ) is Some(unless_cap) {
+            use_capabilities(
+              mut state,
+              mut checking,
+              scope: scope,
+              origin: statement.origin,
+              subject: catalog_inference.Subject.ConditionallyMeasuredLoop(condition: condition.copy()),
+              used: types.make_capability_set([own unless_cap]),
+            )
+          }
+        }
+      }
+      check_core_pattern_capabilities(mut state, mut checking, scope: scope, pattern: pattern)
+      check_core_loop_clauses_capabilities(mut state, mut checking, clauses: clauses)
+      let body_scope = match mode {
+        Parallel => make_parallel_scope(
+          enclosing: scope,
+          restriction: catalog_inference.Restriction.ParallelFor,
+        )
+        Sequential => scope.copy()
+        Concurrent => {
+          use_capabilities(
+            mut state,
+            mut checking,
+            scope: scope,
+            origin: statement.origin,
+            subject: catalog_inference.Subject.ConcurrentForLoop,
+            used: types.make_capability_set([tasks_capability()]),
+          )
+          scope.copy()
+        }
+      }
+      check_core_block_capabilities(mut state, mut checking, scope: body_scope, body: body)
+    }
+    While(condition, clauses, body) => {
+      match find_loop_measure_condition(clauses) {
+        Some(measured_when) => if !measured_when.is_empty() {
+          if core_walk.has_implicit_measure(condition) {
+            record_capability_use(
+              mut checking,
+              scope: scope,
+              used: types.make_capability_set(
+                [types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)],
+              ),
+            )
+          } else if types.make_unless(
+            types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever),
+            condition: measured_when,
+          ) is Some(unless_cap) {
+            use_capabilities(
+              mut state,
+              mut checking,
+              scope: scope,
+              origin: statement.origin,
+              subject: catalog_inference.Subject.ConditionallyMeasuredLoop(
+                condition: measured_when.copy(),
+              ),
+              used: types.make_capability_set([own unless_cap]),
+            )
+          }
+        }
+        None => if core_walk.has_implicit_measure(condition) {
+          record_capability_use(
+            mut checking,
+            scope: scope,
+            used: types.make_capability_set(
+              [types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)],
+            ),
+          )
+        } else {
+          use_capabilities(
+            mut state,
+            mut checking,
+            scope: scope,
+            origin: statement.origin,
+            subject: catalog_inference.Subject.UnmeasuredLoop,
+            used: types.make_capability_set(
+              [types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever)],
+            ),
+            alternative: Some(catalog_inference.Alternative.AddDecreases),
+          )
+        }
+      }
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: condition)
+      check_core_loop_clauses_capabilities(mut state, mut checking, clauses: clauses)
+      check_core_block_capabilities(mut state, mut checking, scope: scope, body: body)
+    }
+    Proof(body) => check_core_block_capabilities(
+      mut state,
+      mut checking,
+      scope: make_no_capabilities_scope(catalog_inference.Restriction.Proof),
+      body: body,
+    )
+    Assert(condition, proof_method: Some(Evaluation)) => check_core_expression_capabilities(
+      mut state,
+      mut checking,
+      scope: make_constant_expression_scope(),
+      node: condition.value,
+    )
+    Assert(condition, ..) => check_core_expression_capabilities(
+      mut state,
+      mut checking,
+      scope: scope,
+      node: condition.value,
+    )
+    Let(pattern, value, else_branch) => {
+      check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: value)
+      check_core_pattern_capabilities(mut state, mut checking, scope: scope, pattern: pattern)
+      if else_branch is Some(else_body) {
+        check_core_block_capabilities(mut state, mut checking, scope: scope, body: else_body)
+      }
+    }
+    Evaluate(expr) =>
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: expr)
+    Assign(target, value) => {
+      check_core_place_capabilities(mut state, mut checking, scope: scope, place: target)
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: value)
+    }
+    CompoundAssign(target, operand, value, ..) => {
+      check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: operand)
+      check_core_place_capabilities(mut state, mut checking, scope: scope, place: target)
+      check_core_expression_capabilities(mut state, mut checking, scope: scope, node: value)
+    }
+    Yield(part, ..) =>
+      check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: part)
+  }
+}
+
+type CapabilityImplMatch(provided: core.Provided, impl_interface: types.ImplInterface)
+
+fn list_capability_impls(
+  interface_table: interface.InterfaceTable,
+  names_table: names.NamesTable,
+  bounds: interface.Bounds,
+  package: path.Package,
+  value_type: types.Type,
+) -> List[CapabilityImplMatch] {
+  let _ = bounds
+  let head_path = match interface.find_head(value_type) {
+    Some(item_path) => item_path
+    None => return []
+  }
+  let matches = interface.list_impls_for_type(names_table, type_path: head_path, package: package)
+  var collected: List[CapabilityImplMatch] = []
+  for entry in matches {
+    let impl_path = entry.impl_path
+    if interface.find_impl_interface(interface_table, item_path: impl_path) is Some(impl_interface) {
+      let trait_path = impl_interface.implements.trait_path
+      if interface.find_trait_interface(interface_table, item_path: trait_path) is Some(trait_interface) {
+        if trait_interface.is_capability {
+          var variables: List[path.Parameter] = []
+          for generic_parameter in impl_interface.impl_generics {
+            mut variables.push(generic_parameter.generic.copy())
+          }
+          if interface.match_type(
+            variables: variables,
+            substitution: types.no_substitution(),
+            pattern: impl_interface.for_type,
+            type_value: value_type,
+          ) is Some(substitution) {
+            mut collected.push(
+              CapabilityImplMatch(
+                provided: core.Provided(
+                  capability_path: trait_path.copy(),
+                  impl_path: impl_path.copy(),
+                  arguments: own substitution,
+                ),
+                impl_interface: own impl_interface,
+              ),
+            )
+          }
+        }
+      }
+    }
+  }
+  collected
+}
+
+fn check_core_provide_capabilities(
+  state: mut InferenceState,
+  checking: mut CapabilityChecking,
+  scope: CapabilityScope,
+  implementations: List[core.Implementation],
+  body: core.Block,
+)
+  uses Panic, RunForever
+{
+  var provided = types.no_capabilities()
+  let bounds = lookup_bounds(state)
+  for implementation in implementations {
+    check_core_operand_capabilities(mut state, mut checking, scope: scope, operand: implementation.value)
+    let impls = list_capability_impls(
+      state.interface_table,
+      state.names_table,
+      bounds,
+      package: state.package,
+      value_type: implementation.value_type,
+    )
+    if impls.is_empty() {
+      report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.NotAnImplementation(
+          implementation: origin_node_id(implementation.origin),
+          type_value: implementation.value_type.copy(),
+        ),
+      )
+    }
+    var mutates = false
+    for entry in impls {
+      for method_name in entry.impl_interface.impl_methods {
+        let method_path = path.ItemPath.Method(
+          owner: entry.provided.impl_path.copy(),
+          name: method_name.copy(),
+        )
+        if read_cached_signature(
+          mut state.signatures,
+          state.interface_table,
+          state.names_table,
+          item_path: method_path,
+        ) is Some(signature) {
+          if signature.receiver is Some(receiver) && receiver.mode == language.Mode.Mut {
+            mutates = true
+            break
+          }
+        }
+      }
+      if mutates {
+        break
+      }
+    }
+    let provided_mut = implementation.mode == language.Mode.Mut
+    let is_place = implementation.value is Place(_)
+    if is_place && mutates && !provided_mut {
+      report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.ProvideMissingMut(
+          implementation: origin_node_id(implementation.origin),
+        ),
+      )
+    } else if provided_mut && !mutates {
+      report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.ProvideNeedlessMut(
+          implementation: origin_node_id(implementation.origin),
+        ),
+      )
+    }
+    var added_caps: List[types.Capability] = []
+    for entry in impls {
+      check_grant(
+        mut state,
+        origin: implementation.origin,
+        granted: catalog_interface.Granted.ProvidedImplementation(
+          capability_path: entry.provided.capability_path.copy(),
+          for_type: entry.impl_interface.for_type.copy(),
+        ),
+        package: path.locate_package(entry.provided.impl_path),
+        used_capabilities: entry.impl_interface.impl_uses,
+      )
+      use_capabilities(
+        mut state,
+        mut checking,
+        scope: scope,
+        origin: implementation.origin,
+        subject: catalog_inference.Subject.Implementation,
+        used: entry.impl_interface.impl_uses,
+      )
+      mut added_caps.push(
+        types.Capability.Capability(item_path: entry.provided.capability_path.copy()),
+      )
+    }
+    provided = types.union_capabilities(provided, right: types.make_capability_set(added_caps))
+  }
+  mut checking.provides.push(
+    ProvideCheck(
+      available: compute_available(scope),
+      implementations: implementations.copy(),
+      body: body.copy(),
+    ),
+  )
+  let next_scope = CapabilityScope(
+    allowed: scope.allowed.copy(),
+    provided: types.union_capabilities(scope.provided, right: provided),
+    kind: scope.kind.copy(),
+  )
+  check_core_block_capabilities(mut state, mut checking, scope: next_scope, body: body)
+}
+
+fn report_missing_capabilities(
+  state: mut InferenceState,
+  report_kind: MissingCapabilitiesKind,
+  missing: types.CapabilitySet,
+)
+  uses Panic, RunForever
+{
+  match report_kind {
+    DeferredEqualitySite(origin, left, right) => {
+      let resolved_left = state_resolve_capabilities(state, capabilities: left)
+      let resolved_right = state_resolve_capabilities(state, capabilities: right)
+      report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.CapabilityMismatch(
+          origin: origin_node_id(origin),
+          left: own resolved_left,
+          right: own resolved_right,
+        ),
+      )
+    }
+    FunctionWideningSite(origin, expected, actual) => {
+      let resolved_expected = finalize_type(mut state, value_type: expected)
+      let resolved_actual = finalize_type(mut state, value_type: actual)
+      report_mismatch(
+        mut state,
+        origin: origin,
+        expected: resolved_expected,
+        actual: resolved_actual,
+      )
+    }
+    CapabilityUseSite(
+      origin,
+      subject,
+      restriction,
+      alternative,
+      lambda_origin,
+      allowed_in_restriction,
+      ..,
+    ) => {
+      for cap in types.list_capabilities(missing) {
+        if lambda_origin is Some(lambda_id) {
+          let use_info = if alternative is Some(_) {
+            Some(
+              catalog_inference.CapabilityUse(
+                origin: origin_node_id(origin),
+                subject: subject.copy(),
+              ),
+            )
+          } else {
+            None
+          }
+          report(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.LambdaUses(
+              lambda: lambda_id,
+              needed_capability: cap.copy(),
+              capability_use: own use_info,
+            ),
+          )
+        } else if restriction is Some(scope_restriction) {
+          if types.equal_capability(
+            cap,
+            right: types.Capability.BuiltIn(builtin: language.BuiltinCapability.RunForever),
+          ) {
+            report(
+              mut state,
+              item: catalog_inference.InferenceDiagnostic.MustTerminate(
+                origin: origin_node_id(origin),
+                subject: subject.copy(),
+                restriction: scope_restriction,
+                alternative: alternative.copy(),
+              ),
+            )
+          } else {
+            report(
+              mut state,
+              item: catalog_inference.InferenceDiagnostic.NotInRestriction(
+                origin: origin_node_id(origin),
+                subject: subject.copy(),
+                needed_capability: cap.copy(),
+                restriction: scope_restriction,
+                allowed: allowed_in_restriction.copy(),
+              ),
+            )
+          }
+        } else {
+          let can_provide = match types.find_base(cap) {
+            Capability(_) => true
+            BuiltIn(_) | CapabilityParameter(_) | CapabilityProjection(..) | CapabilityVariable(_) =>
+              false
+            CapabilityError(_) => Panic.crash("Infer: a capability with an error is missing")
+            CapabilityUnless(..) | CapabilityUnlessValues(_) =>
+              Panic.crash("Infer: a capability's base has a condition")
+          }
+          let declaration = match interface.find_capability_declaration(
+            state.interface_table,
+            state.names_table,
+            item_path: state.key.path,
+            target_capability: cap,
+          ) {
+            Ok(decl) => decl
+            Err(diagnostic_item) => {
+              let _ = record_interface_diagnostic(mut state, item: diagnostic_item)
+              None
+            }
+          }
+          report(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.NotAvailable(
+              origin: origin_node_id(origin),
+              subject: subject.copy(),
+              needed_capability: cap.copy(),
+              declaration: own declaration,
+              can_provide: can_provide,
+              alternative: alternative.copy(),
+            ),
+          )
+        }
+      }
+    }
+  }
+}
+
+fn solve_capability_constraints(state: mut InferenceState)
+  uses Panic, RunForever
+{
+  var finalized_constraints: List[SubsetConstraint] = []
+  let raw_constraints = state.capability_constraints.copy()
+  for constraint_item in raw_constraints {
+    let subset = finalize_capabilities(mut state, capabilities: constraint_item.subset)
+    let restriction = match constraint_item.restriction {
+      Some(rest) => Some(finalize_capabilities(mut state, capabilities: rest))
+      None => None
+    }
+    let superset = finalize_capabilities(mut state, capabilities: constraint_item.superset)
+    mut finalized_constraints.push(
+      SubsetConstraint(
+        subset: own subset,
+        restriction: own restriction,
+        superset: own superset,
+        report_kind: constraint_item.report_kind.copy(),
+      ),
+    )
+  }
+  state.capability_constraints = own finalized_constraints
+  var solution: Map[UInt64, types.CapabilitySet] = Map.with_capacity(8)
+  while true {
+    var changed = false
+    for constraint_item in state.capability_constraints {
+      let sub_subset = types.replace_capabilities(
+        find_replacement: fn(entry) {
+          match entry {
+            CapabilityVariable(variable) => match solution.get(variable) {
+              Some(resolved) => Some(resolved.copy())
+              None => Some(types.no_capabilities())
+            }
+            _ => None
+          }
+        },
+        capabilities: constraint_item.subset,
+      )
+      let sub_superset = types.replace_capabilities(
+        find_replacement: fn(entry) {
+          match entry {
+            CapabilityVariable(variable) => match solution.get(variable) {
+              Some(resolved) => Some(resolved.copy())
+              None => Some(types.no_capabilities())
+            }
+            _ => None
+          }
+        },
+        capabilities: constraint_item.superset,
+      )
+      let base_missing = types.compute_missing_capabilities(
+        implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+        required: sub_subset,
+        available: sub_superset,
+      )
+      let missing = match constraint_item.restriction {
+        Some(rest) => {
+          let sub_rest = types.replace_capabilities(
+            find_replacement: fn(entry) {
+              match entry {
+                CapabilityVariable(variable) => match solution.get(variable) {
+                  Some(resolved) => Some(resolved.copy())
+                  None => Some(types.no_capabilities())
+                }
+                _ => None
+              }
+            },
+            capabilities: rest,
+          )
+          types.intersect_capabilities(
+            implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+            sets: [own base_missing, own sub_rest],
+          )
+        }
+        None => base_missing
+      }
+      if !types.equal_capability_set(missing, right: types.no_capabilities()) {
+        for cap in types.list_capabilities(constraint_item.superset) {
+          if cap is CapabilityVariable(variable) {
+            let current = match solution.get(variable) {
+              Some(existing) => existing.copy()
+              None => types.no_capabilities()
+            }
+            let grown = types.union_capabilities(missing, right: current)
+            if !types.equal_capability_set(grown, right: current) {
+              mut solution.insert(variable, value: own grown)
+              changed = true
+            }
+          }
+        }
+      }
+    }
+    if !changed {
+      break
+    }
+  }
+  state.capability_solution = Some(solution.copy())
+  let constraints_to_check = state.capability_constraints.copy()
+  for constraint_item in constraints_to_check {
+    let sub_subset = state_resolve_capabilities(state, capabilities: constraint_item.subset)
+    let sub_superset = state_resolve_capabilities(state, capabilities: constraint_item.superset)
+    let base_missing = types.compute_missing_capabilities(
+      implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+      required: sub_subset,
+      available: sub_superset,
+    )
+    let missing = match constraint_item.restriction {
+      Some(rest) => {
+        let sub_rest = state_resolve_capabilities(state, capabilities: rest)
+        types.intersect_capabilities(
+          implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+          sets: [own base_missing, own sub_rest],
+        )
+      }
+      None => base_missing
+    }
+    if !types.equal_capability_set(missing, right: types.no_capabilities()) {
+      report_missing_capabilities(
+        mut state,
+        report_kind: constraint_item.report_kind,
+        missing: missing,
+      )
+    }
+  }
+}
+
+fn can_call_capability_code(
+  state: mut InferenceState,
+  bounds: interface.Bounds,
+  seen: List[path.ItemPath],
+  value_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  match value_type {
+    Function(function_type) => {
+      for cap in types.list_capabilities(function_type.used_capabilities) {
+        match types.find_base(cap) {
+          BuiltIn(_) => {}
+          _ => return true
+        }
+      }
+      for input in function_type.inputs {
+        if can_call_capability_code(mut state, bounds: bounds, seen: seen, value_type: input.value) {
+          return true
+        }
+      }
+      can_call_capability_code(mut state, bounds: bounds, seen: seen, value_type: function_type.output)
+    }
+    Parameter(parameter) => {
+      for bound in bounds.list(parameter) {
+        if interface.find_trait_interface(state.interface_table, item_path: bound.trait_path)
+          is Some(trait_interface)
+        {
+          for method_info in trait_interface.methods {
+            let signature = read_method_signature(
+              mut state.signatures,
+              state.interface_table,
+              state.names_table,
+              owner: bound.trait_path,
+              name: method_info.method_name,
+            )
+            for cap in types.list_capabilities(signature.used_capabilities) {
+              match types.find_base(cap) {
+                BuiltIn(_) => {}
+                _ => return true
+              }
+            }
+          }
+        }
+      }
+      false
+    }
+    Named(item_path, arguments) => {
+      for argument in arguments {
+        if argument is Type(arg_type) {
+          if can_call_capability_code(mut state, bounds: bounds, seen: seen, value_type: arg_type) {
+            return true
+          }
+        }
+      }
+      for existing in seen {
+        if existing == item_path {
+          return false
+        }
+      }
+      var next_seen = seen.copy()
+      mut next_seen.push(item_path.copy())
+      if find_fields(state.interface_table, item_path: item_path, arguments: arguments) is Some(fields) {
+        for field in fields {
+          if can_call_capability_code(mut state, bounds: bounds, seen: next_seen, value_type: field.field_type) {
+            return true
+          }
+        }
+      }
+      if find_variants(state.interface_table, item_path: item_path, arguments: arguments) is Some(variants) {
+        for variant in variants {
+          if variant.fields is Some(fields) {
+            for field in fields {
+              if can_call_capability_code(mut state, bounds: bounds, seen: next_seen, value_type: field.field_type) {
+                return true
+              }
+            }
+          }
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn check_monitor_lock(
+  state: mut InferenceState,
+  available: types.CapabilitySet,
+  implementations: List[core.Implementation],
+)
+  uses Panic
+{
+  let resolved_available = state_resolve_capabilities(state, capabilities: available)
+  let bounds = lookup_bounds(state)
+  var any_provides_tasks = false
+  for implementation in implementations {
+    for entry in list_capability_impls(
+      state.interface_table,
+      state.names_table,
+      bounds,
+      package: state.package,
+      value_type: implementation.value_type,
+    ) {
+      if entry.provided.capability_path == well_known.make_path(well_known.Item.Tasks) {
+        any_provides_tasks = true
+        break
+      }
+    }
+    if any_provides_tasks {
+      break
+    }
+  }
+  if types.has_capability(tasks_capability(), capabilities: resolved_available) || any_provides_tasks {
+    return
+  }
+  for implementation in implementations {
+    if implementation.mode == language.Mode.Mut {
+      var provides_tasks = false
+      for entry in list_capability_impls(
+        state.interface_table,
+        state.names_table,
+        bounds,
+        package: state.package,
+        value_type: implementation.value_type,
+      ) {
+        if entry.provided.capability_path == well_known.make_path(well_known.Item.Tasks) {
+          provides_tasks = true
+          break
+        }
+      }
+      if !provides_tasks {
+        report(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.MonitorNeedsTasks(
+            implementation: origin_node_id(implementation.origin),
+            type_value: implementation.value_type.copy(),
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn check_monitor_callbacks(
+  state: mut InferenceState,
+  implementations: List[core.Implementation],
+)
+  uses Panic, RunForever
+{
+  let bounds = lookup_bounds(state)
+  for implementation in implementations {
+    if implementation.mode == language.Mode.Mut {
+      for entry in list_capability_impls(
+        state.interface_table,
+        state.names_table,
+        bounds,
+        package: state.package,
+        value_type: implementation.value_type,
+      ) {
+        if interface.find_trait_interface(
+          state.interface_table,
+          item_path: entry.provided.capability_path,
+        ) is Some(cap_interface) {
+          for method_info in cap_interface.methods {
+            let signature = read_method_signature(
+              mut state.signatures,
+              state.interface_table,
+              state.names_table,
+              owner: entry.provided.capability_path,
+              name: method_info.method_name,
+            )
+            let method_bounds = interface.Bounds.close(
+              state.interface_table,
+              generics: signature.generics,
+            )
+            for parameter in signature.parameters {
+              if can_call_capability_code(
+                mut state,
+                bounds: method_bounds,
+                seen: [],
+                value_type: parameter.parameter_type,
+              ) {
+                report(
+                  mut state,
+                  item: catalog_inference.InferenceDiagnostic.CallbackMayDeadlock(
+                    implementation: origin_node_id(implementation.origin),
+                    capability_path: entry.provided.capability_path.copy(),
+                    method_name: method_info.method_name.copy(),
+                    parameter: parameter.name.copy(),
+                  ),
+                )
+                break
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn collect_checked_uses(
+  state: mut InferenceState,
+  checking: CapabilityChecking,
+) -> types.CapabilitySet
+  uses Panic, RunForever
+{
+  var total = types.no_capabilities()
+  for recorded in checking.recorded_uses {
+    let finalized = finalize_capabilities(mut state, capabilities: recorded.used)
+    var kept: List[types.Capability] = []
+    for cap in types.list_capabilities(finalized) {
+      var allowed = true
+      for restriction in recorded.restrictions {
+        if !types.is_capability_subset(
+          implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+          smaller: types.make_capability_set([cap.copy()]),
+          larger: restriction,
+        ) {
+          allowed = false
+          break
+        }
+      }
+      if allowed {
+        mut kept.push(cap.copy())
+      }
+    }
+    let remaining = types.subtract_capabilities(
+      left: types.make_capability_set(kept),
+      right: recorded.provided,
+      implies: fn(left, right) { capability_implies(state, left: left, right: right) },
+    )
+    total = types.union_capabilities(total, right: remaining)
+  }
+  total
+}
+
+fn check_definition_capabilities(
+  state: mut InferenceState,
+  elaborated: interface.ElaboratedInterface,
+  form: core.Definition,
+) -> types.CapabilitySet
+  uses Panic, RunForever
+{
+  var checking = CapabilityChecking(provides: [], recorded_uses: [])
+  let spec_scope = make_no_capabilities_scope(catalog_inference.Restriction.Specification)
+  let const_scope = make_constant_expression_scope()
+  match form.kind {
+    Function(parameters, contract, ..) => {
+      for parameter in parameters {
+        if parameter.default_value is Some(default_expr) {
+          check_core_expression_capabilities(mut state, mut checking, scope: const_scope, node: default_expr)
+        }
+        if parameter.callback_contract is Some(cb_contract) {
+          for req in cb_contract.preconditions {
+            check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: req)
+          }
+        }
+      }
+      for conditional in contract.conditional_uses {
+        for unless_expr in conditional.unless_conditions {
+          check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: unless_expr)
+        }
+      }
+      for req in contract.preconditions {
+        check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: req.clause.value)
+      }
+      for promise in contract.postconditions {
+        check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: promise.clause)
+      }
+      for measure in contract.decreases_clauses {
+        check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: measure.clause)
+      }
+      for cost_clause in contract.costs {
+        match cost_clause.clause.bound {
+          OrderOf(expr) | AtMost(expr) | Exactly(expr) =>
+            check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: expr)
+        }
+      }
+    }
+    Type(defaults, invariants, potential) => {
+      for default_entry in defaults {
+        check_core_expression_capabilities(mut state, mut checking, scope: const_scope, node: default_entry.value)
+      }
+      for inv in invariants {
+        check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: inv.value)
+      }
+      if potential is Some(pot_expr) {
+        check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: pot_expr)
+      }
+    }
+    Trait(laws) => {
+      let law_scope = make_no_capabilities_scope(catalog_inference.Restriction.Law)
+      for law_entry in laws {
+        for req in law_entry.preconditions {
+          check_core_expression_capabilities(mut state, mut checking, scope: spec_scope, node: req)
+        }
+        check_core_block_capabilities(mut state, mut checking, scope: law_scope, body: law_entry.body)
+      }
+    }
+    Constant(_) | Test(_) | LawProof(..) | Empty => {}
+  }
+  match form.kind {
+    Function(body: Some(body), ..) => {
+      if state.definition.kind is Theorem(..) {
+        check_core_block_capabilities(
+          mut state,
+          mut checking,
+          scope: make_no_capabilities_scope(catalog_inference.Restriction.Proof),
+          body: body,
+        )
+      } else if elaborated.interface is FunctionInterface(_) {
+        let signature = match read_cached_signature(
+          mut state.signatures,
+          state.interface_table,
+          state.names_table,
+          item_path: state.key.path,
+        ) {
+          Some(sig) => sig
+          None => Panic.crash("Infer: a checked function has no signature")
+        }
+        let bounds = lookup_bounds(state)
+        let allowed = match interface.normalize_capabilities(
+          state.interface_table,
+          state.names_table,
+          bounds,
+          capabilities: signature.used_capabilities,
+        ) {
+          Ok(norm) => norm
+          Err(_) => signature.used_capabilities.copy()
+        }
+        let impl_opt = match state.key.path {
+          Method(owner, ..) => match owner {
+            Impl(..) => interface.find_implementation(state.interface_table, impl_path: owner)
+            _ => None
+          }
+          _ => None
+        }
+        let body_scope = make_capability_scope(
+          allowed: allowed,
+          kind: ScopeKind.FunctionBody(
+            body_scope: FunctionBodyScope(
+              item_path: state.key.path.copy(),
+              implementation: own impl_opt,
+            ),
+          ),
+        )
+        check_core_block_capabilities(mut state, mut checking, scope: body_scope, body: body)
+      }
+    }
+    Test(Some(body)) => if elaborated.interface is TestInterface(_) {
+      let signature = match read_cached_signature(
+        mut state.signatures,
+        state.interface_table,
+        state.names_table,
+        item_path: state.key.path,
+      ) {
+        Some(sig) => sig
+        None => Panic.crash("Infer: a checked test has no signature")
+      }
+      let bounds = lookup_bounds(state)
+      let allowed = match interface.normalize_capabilities(
+        state.interface_table,
+        state.names_table,
+        bounds,
+        capabilities: signature.used_capabilities,
+      ) {
+        Ok(norm) => norm
+        Err(_) => signature.used_capabilities.copy()
+      }
+      let body_scope = make_capability_scope(
+        allowed: allowed,
+        kind: ScopeKind.FunctionBody(
+          body_scope: FunctionBodyScope(
+            item_path: state.key.path.copy(),
+            implementation: None,
+          ),
+        ),
+      )
+      check_core_block_capabilities(mut state, mut checking, scope: body_scope, body: body)
+    }
+    LawProof(body: Some(body), ..) => check_core_block_capabilities(
+      mut state,
+      mut checking,
+      scope: make_no_capabilities_scope(catalog_inference.Restriction.Proof),
+      body: body,
+    )
+    Constant(Some(value)) => check_core_expression_capabilities(
+      mut state,
+      mut checking,
+      scope: const_scope,
+      node: value,
+    )
+    _ => {}
+  }
+  solve_capability_constraints(mut state)
+  for provide_check in checking.provides {
+    let usage = core_walk.compute_tasks_use_with_solved(
+      body: provide_check.body,
+      read_solved: fn(variable) {
+        match state.capability_solution {
+          Some(solution) => match solution.get(variable) {
+            Some(resolved) => resolved.copy()
+            None => types.no_capabilities()
+          }
+          None => types.no_capabilities()
+        }
+      },
+    )
+    match usage {
+      NoTasks => {}
+      ThroughParameter => check_monitor_callbacks(mut state, implementations: provide_check.implementations)
+      UsesTasks => {
+        check_monitor_callbacks(mut state, implementations: provide_check.implementations)
+        check_monitor_lock(
+          mut state,
+          available: provide_check.available,
+          implementations: provide_check.implementations,
+        )
+      }
+    }
+  }
+  collect_checked_uses(mut state, checking: checking)
+}

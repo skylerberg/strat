@@ -1,0 +1,1165 @@
+use standard_library.well_known
+use support.language
+use support.path
+use syntax
+use type_checker.catalog_inference
+use type_checker.core
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+type ResolvedMethod =
+  | TypeMethod(item_path: path.ItemPath)
+  | ListMethod(item_path: path.ItemPath)
+  | TraitMethodResolved(trait_reference: types.TraitReference, method_info: types.TraitMethod)
+
+fn make_method_owner(
+  state: mut InferenceState,
+  value_type: types.Type,
+) -> catalog_inference.MethodOwner
+  uses Panic, RunForever
+{
+  let normalized = state_normalize(mut state, value_type: value_type)
+  let list_type = match types.find_list_of_array(normalized) {
+    Some(list_value) => Some(normalize_known(mut state, value_type: list_value))
+    None => None
+  }
+  let shown_type = normalize_known(mut state, value_type: value_type)
+  catalog_inference.MethodOwner.TypeOwner(type_value: own shown_type, list_type: own list_type)
+}
+
+fn record_resolution(state: mut InferenceState, id: UInt64, resolution: Resolution) {
+  if id < state.tables.resolutions.length() {
+    state.tables.resolutions[id] = Some(resolution.copy())
+  }
+}
+
+fn check_name(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  resolution: resolve.Head,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let text = resolution.name.text
+  match resolution.target {
+    Local(id) => {
+      mut state.locals_read.push(id)
+      record_resolution(mut state, id: value.id, resolution: Resolution.LocalValue(local: id))
+      match state.locals.get(id) {
+        Some(local_info) => local_info.value_type.copy()
+        None => Panic.crash("Infer: the local `${text}` has no type")
+      }
+    }
+    LawParameter(index) => match state.law_parameters.get(index) {
+      Some(entry) => entry.value_type.copy()
+      None => Panic.crash("Infer: the law has no parameter `${text}`")
+    }
+    ValueParameter(parameter) => {
+      record_resolution(
+        mut state,
+        id: value.id,
+        resolution: Resolution.ValueParameter(parameter: parameter.copy()),
+      )
+      types.make_builtin(language.BuiltinType.UInt64)
+    }
+    TypeParameter(_) | CapabilityParameter(_) => make_error_type(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.TypeParameterAsValue(
+        origin: value.id,
+        name: text.copy(),
+      ),
+    )
+    Definition(kind: Theorem, ..) => make_error_type(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.TheoremAsValue(
+        origin: value.id,
+        name: text.copy(),
+      ),
+    )
+    Definition(kind: Function, item_path) => match find_function_signature(mut state, item_path: item_path) {
+      Some(signature) => {
+        let instance = instantiate_signature(
+          mut state,
+          written: value.id,
+          declared_on: item_path,
+          signature: signature,
+        )
+        if resolution.type_arguments is Some(items) {
+          if check_explicit_type_arguments(
+            mut state,
+            value: value,
+            instance: instance,
+            items: items,
+          ) is Err(error_type) {
+            return error_type
+          }
+        }
+        record_resolution(
+          mut state,
+          id: value.id,
+          resolution: Resolution.Global(
+            item_path: item_path.copy(),
+            instantiation: instance.instantiation.copy(),
+          ),
+        )
+        check_function_value(mut state, value: value, instance: instance)
+      }
+      None => Panic.crash("Infer: `${path.show(item_path)}` has no signature")
+    }
+    Definition(kind: Constant, item_path) => {
+      record_resolution(
+        mut state,
+        id: value.id,
+        resolution: Resolution.Global(
+          item_path: item_path.copy(),
+          instantiation: types.no_instantiation(),
+        ),
+      )
+      interface.read_constant_type(state.interface_table, item_path: item_path)
+    }
+    Definition(kind: Type, item_path) => {
+      if well_known.find_builtin_type(item_path) == Some(language.BuiltinType.Unit) {
+        record_resolution(
+          mut state,
+          id: value.id,
+          resolution: Resolution.VariantValue(
+            owner_type: types.unit_type(),
+            variant: language.BuiltinType.Unit.show().copy(),
+          ),
+        )
+        types.unit_type()
+      } else {
+        make_error_type(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.TypeAsValue(
+            origin: value.id,
+            name: text.copy(),
+          ),
+        )
+      }
+    }
+    Definition(kind: Trait, ..) | Definition(kind: Capability, ..) => make_error_type(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.TraitAsValue(
+        origin: value.id,
+        name: text.copy(),
+      ),
+    )
+    Variant(type_path, variant) => {
+      let arguments = instantiate_type(mut state, written: value.id, item_path: type_path)
+      check_variant_value(
+        mut state,
+        value: value,
+        type_path: type_path,
+        variant: variant,
+        arguments: arguments,
+      )
+    }
+    Field(field_name) => match env.self_type {
+      Some(Named(item_path: self_path, arguments)) => {
+        match find_fields(state.interface_table, item_path: self_path, arguments: arguments) {
+          Some(fields) => {
+            for written in fields {
+              if written.field_name == field_name {
+                return written.field_type.copy()
+              }
+            }
+            Panic.crash("Infer: the field `${field_name}` is not in its record")
+          }
+          None => Panic.crash("Infer: the field `${field_name}` is not in a record")
+        }
+      }
+      _ => Panic.crash("Infer: the field `${field_name}` is named outside its type")
+    }
+    ResultValue => {
+      record_resolution(mut state, id: value.id, resolution: Resolution.SpecificationValue)
+      match env.output {
+        Some(output) => types.extract_result_type(output)
+        None => Panic.crash("Infer: `result` is named where nothing is returned")
+      }
+    }
+    Old | Identical | Final | SpecificationFunction(_) => {
+      record_resolution(mut state, id: value.id, resolution: Resolution.SpecificationValue)
+      make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.SpecificationFunctionAsValue(
+          origin: value.id,
+          name: text.copy(),
+        ),
+      )
+    }
+    Visited => {
+      record_resolution(mut state, id: value.id, resolution: Resolution.SpecificationValue)
+      match env.loop_element {
+        Some(element) => types.Type.Named(
+          item_path: well_known.make_path(well_known.Item.Sequence),
+          arguments: [types.Argument.Type(value: element.copy())],
+        )
+        None => Panic.crash("Infer: `visited` is named outside a loop's clauses")
+      }
+    }
+    Binding | Module(_) => Panic.crash("Infer: the name `${text}` is not resolved")
+  }
+}
+
+fn check_variant_value(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  type_path: path.ItemPath,
+  variant: String,
+  arguments: List[types.Argument],
+) -> types.Type
+  uses Panic, RunForever
+{
+  let owner_type = types.Type.Named(item_path: type_path.copy(), arguments: arguments.copy())
+  record_resolution(
+    mut state,
+    id: value.id,
+    resolution: Resolution.VariantValue(owner_type: owner_type.copy(), variant: variant.copy()),
+  )
+  match find_variants(state.interface_table, item_path: type_path, arguments: arguments) {
+    Some(variants) => {
+      for written in variants {
+        if written.variant_name == variant {
+          return match written.fields {
+            None => owner_type
+            Some(fields) => if fields.length() == 1 {
+              let fn_type = types.Type.Function(
+                function_type: types.FunctionType(
+                  inputs: [
+                    types.FunctionInput(mode: language.Mode.Own, value: fields[0].field_type.copy()),
+                  ],
+                  output: own owner_type,
+                  used_capabilities: types.no_capabilities(),
+                  costs: [
+                    types.Cost(
+                      is_amortized: false,
+                      resource: types.Resource.Metric(metric: language.Metric.Time),
+                      bound: types.CostBound.OrderOf,
+                    ),
+                  ],
+                  modified_parts: [],
+                ),
+              )
+              flatten_type(
+                mut state,
+                cause: Cause.Bound(origin: core.Origin.Written(node_id: value.id), of_type: None),
+                value_type: fn_type,
+              )
+            } else {
+              var field_names: List[String] = []
+              for field in fields {
+                mut field_names.push(field.field_name.copy())
+              }
+              make_error_type(
+                mut state,
+                item: catalog_inference.InferenceDiagnostic.VariantWithFieldsAsFunction(
+                  origin: value.id,
+                  variant: variant.copy(),
+                  fields: own field_names,
+                ),
+              )
+            }
+          }
+        }
+      }
+      make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.UnknownVariant(
+          origin: value.id,
+          type_value: own owner_type,
+          variant: variant.copy(),
+        ),
+      )
+    }
+    None => make_error_type(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.NoVariants(
+        origin: value.id,
+        type_value: own owner_type,
+      ),
+    )
+  }
+}
+
+fn check_field(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  base_type: types.Type,
+  member: syntax.Name,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let stripped = types.strip_view(base_type)
+  if stripped is Named(item_path, arguments) {
+    if find_fields(state.interface_table, item_path: item_path, arguments: arguments) is Some(fields) {
+      for written in fields {
+        if written.field_name == member.text {
+          if !are_fields_visible(state.interface_table, package: state.package, item_path: item_path) {
+            let shown = normalize_known(mut state, value_type: stripped)
+            return make_error_type(
+              mut state,
+              item: catalog_inference.InferenceDiagnostic.OpaqueFieldRead(
+                origin: member.id,
+                type_value: own shown,
+              ),
+            )
+          }
+          record_resolution(
+            mut state,
+            id: value.id,
+            resolution: Resolution.FieldAccess(receiver_type: stripped.copy(), field: member.text.copy()),
+          )
+          return flatten_type(
+            mut state,
+            cause: Cause.Bound(origin: core.Origin.Written(node_id: member.id), of_type: None),
+            value_type: written.field_type,
+          )
+        }
+      }
+    }
+    if has_visible_method(state, owner: item_path, name: member.text) {
+      return make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.MethodAsField(
+          origin: member.id,
+          name: member.text.copy(),
+        ),
+      )
+    }
+  }
+  let shown = make_shown(mut state, value_type: base_type)
+  make_error_type(
+    mut state,
+    item: catalog_inference.InferenceDiagnostic.UnknownField(
+      origin: member.id,
+      base: own shown,
+      name: member.text.copy(),
+    ),
+  )
+}
+
+fn check_function_value(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  instance: SignatureInstance,
+) -> types.Type
+  uses Panic, RunForever
+{
+  match types.make_function_type(instance.signature) {
+    Some(function_type) => flatten_type(
+      mut state,
+      cause: Cause.Bound(origin: instance.origin, of_type: None),
+      value_type: types.Type.Function(function_type: own function_type),
+    )
+    None => make_error_type(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.LendingFunctionValue(origin: value.id),
+    )
+  }
+}
+
+fn check_static_member(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  value_type: types.Type,
+  member: syntax.Name,
+) -> types.Type
+  uses Panic, RunForever
+{
+  match value_type {
+    Named(item_path, arguments) => {
+      if member.case == syntax.Case.Upper {
+        return check_variant_value(
+          mut state,
+          value: value,
+          type_path: item_path,
+          variant: member.text,
+          arguments: arguments,
+        )
+      }
+      let constant = lookup_member(
+        state,
+        member: path.ItemPath.MemberConstant(owner: item_path.copy(), name: member.text.copy()),
+      )
+      if constant is Visible(constant_path) {
+        record_resolution(
+          mut state,
+          id: value.id,
+          resolution: Resolution.Global(
+            item_path: constant_path.copy(),
+            instantiation: types.no_instantiation(),
+          ),
+        )
+        return interface.read_constant_type(state.interface_table, item_path: constant_path)
+      }
+      resolve_static_member_method(
+        mut state,
+        value: value,
+        value_type: value_type,
+        member: member,
+        constant_lookup: constant,
+      )
+    }
+    Parameter(_) | Projection(..) => resolve_static_member_method(
+      mut state,
+      value: value,
+      value_type: value_type,
+      member: member,
+      constant_lookup: names.Lookup.Absent,
+    )
+    Error(_) | Hole => value_type.copy()
+    _ => {
+      let shown = normalize_known(mut state, value_type: value_type)
+      make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.NoMember(
+          origin: member.id,
+          type_value: own shown,
+          name: member.text.copy(),
+          list_name: None,
+        ),
+      )
+    }
+  }
+}
+
+fn resolve_static_member_method(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  value_type: types.Type,
+  member: syntax.Name,
+  constant_lookup: names.Lookup[path.ItemPath],
+) -> types.Type
+  uses Panic, RunForever
+{
+  match resolve_method(mut state, self_type: value_type, name: member.text) {
+    Err(traits) => {
+      let shown = normalize_known(mut state, value_type: value_type)
+      make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.AmbiguousStaticMethod(
+          origin: member.id,
+          type_value: own shown,
+          name: member.text.copy(),
+          traits: own traits,
+        ),
+      )
+    }
+    Ok(Visible(TypeMethod(method_path))) => {
+      match find_function_signature(mut state, item_path: method_path) {
+        Some(signature) => {
+          let instance = instantiate_signature(
+            mut state,
+            written: value.id,
+            declared_on: method_path,
+            signature: signature,
+          )
+          if instance.signature.receiver is Some(receiver) {
+            let _ = state_unify(mut state, left: receiver.value, right: value_type)
+          }
+          record_resolution(
+            mut state,
+            id: value.id,
+            resolution: Resolution.Global(
+              item_path: method_path.copy(),
+              instantiation: instance.instantiation.copy(),
+            ),
+          )
+          check_function_value(mut state, value: value, instance: instance)
+        }
+        None => Panic.crash("Infer: the method `${path.show(method_path)}` has no signature")
+      }
+    }
+    Ok(Visible(TraitMethodResolved(trait_reference, method_info))) =>
+      check_trait_method_value(
+        mut state,
+        value: value,
+        self_type: value_type,
+        trait_reference: trait_reference,
+        method_info: method_info,
+      )
+    Ok(Visible(ListMethod(method_path))) => {
+      let list_name = match method_path {
+        Method(owner: Top(name, ..), ..) => Some(name.copy())
+        _ => None
+      }
+      let shown = normalize_known(mut state, value_type: value_type)
+      make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.NoMember(
+          origin: member.id,
+          type_value: own shown,
+          name: member.text.copy(),
+          list_name: own list_name,
+        ),
+      )
+    }
+    Ok(Hidden(item_path: hidden_path, visibility)) =>
+      make_hidden_error(
+        mut state,
+        origin: core.Origin.Written(node_id: member.id),
+        hidden: hidden_path,
+        visibility: visibility,
+      )
+    Ok(Absent) => match constant_lookup {
+      Hidden(item_path: hidden_path, visibility) => make_hidden_error(
+        mut state,
+        origin: core.Origin.Written(node_id: member.id),
+        hidden: hidden_path,
+        visibility: visibility,
+      )
+      _ => {
+        let shown = normalize_known(mut state, value_type: value_type)
+        make_error_type(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.NoMember(
+            origin: member.id,
+            type_value: own shown,
+            name: member.text.copy(),
+            list_name: None,
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn check_trait_value_in_full(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  trait_path: path.ItemPath,
+  trait_arguments: Option[List[types.Argument]],
+  member: syntax.Name,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let fresh = make_fresh_trait_reference(mut state, trait_path: trait_path)
+  let reference = match trait_arguments {
+    Some(arguments) => types.TraitReference(
+      trait_path: fresh.trait_path.copy(),
+      trait_arguments: arguments.copy(),
+      associated: fresh.associated.copy(),
+    )
+    None => fresh
+  }
+  match interface.find_trait_method(state.interface_table, trait_path: trait_path, name: member.text) {
+    None => make_error_type(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.NoMethod(
+        origin: member.id,
+        owner: catalog_inference.MethodOwner.PathOwner(item_path: trait_path.copy()),
+        name: member.text.copy(),
+      ),
+    )
+    Some(method_info) => {
+      let self_type = make_fresh_type(mut state.unifier)
+      check_trait_method_value(
+        mut state,
+        value: value,
+        self_type: self_type,
+        trait_reference: reference,
+        method_info: method_info,
+      )
+    }
+  }
+}
+
+fn check_trait_method_value(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  self_type: types.Type,
+  trait_reference: types.TraitReference,
+  method_info: types.TraitMethod,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let instantiated = instantiate_trait_method(
+    mut state,
+    written: value.id,
+    self_type: self_type,
+    trait_reference: trait_reference,
+    method_info: method_info,
+  )
+  require_trait(
+    mut state,
+    cause: Cause.MethodCall(origin: core.Origin.Written(node_id: value.id)),
+    subject: self_type,
+    trait_reference: trait_reference,
+  )
+  record_resolution(
+    mut state,
+    id: value.id,
+    resolution: Resolution.TraitMethodValue(method_info: instantiated.trait_method.copy()),
+  )
+  check_function_value(mut state, value: value, instance: instantiated.instance)
+}
+
+fn check_explicit_type_arguments(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  instance: SignatureInstance,
+  items: List[syntax.BracketItem],
+  head: UInt64 = 0,
+) -> Result[Bool, types.Type]
+  uses Panic, RunForever
+{
+  if items.is_empty() {
+    return Ok(true)
+  }
+  let written = match check_written_arguments(mut state, items: items) {
+    Ok(arguments) => arguments.copy()
+    Err(error_type) => return Err(error_type.copy())
+  }
+  var own_args: List[types.Argument] = []
+  let total = instance.instantiation.type_arguments.length()
+  if head < total {
+    for index in head..total {
+      mut own_args.push(instance.instantiation.type_arguments[index].copy())
+    }
+  }
+  if written.length() != own_args.length() {
+    return Err(
+      make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.TypeArgumentCount(
+          origin: value.id,
+          expected: own_args.length(),
+          supplied: written.length(),
+        ),
+      ),
+    )
+  }
+  var first_error: Option[types.Type] = None
+  for index in 0..written.length() {
+    let left_arg = written[index]
+    let right_arg = own_args[index]
+    match left_arg {
+      Type(written_type) => match right_arg {
+        Type(own_type) => {
+          let _ = state_unify(mut state, left: written_type, right: own_type)
+        }
+        Value(_) => {
+          let err = if types.is_error(written_type) {
+            written_type.copy()
+          } else {
+            make_error_type(
+              mut state,
+              item: catalog_inference.InferenceDiagnostic.TypeForValueArgument(origin: value.id),
+            )
+          }
+          if first_error is None {
+            first_error = Some(own err)
+          }
+        }
+      }
+      Value(written_value) => match right_arg {
+        Value(own_value) => {
+          let _ = unify_value(mut state.unifier, left: written_value, right: own_value)
+        }
+        Type(_) => {
+          let err = make_error_type(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.ValueForTypeArgument(origin: value.id),
+          )
+          if first_error is None {
+            first_error = Some(own err)
+          }
+        }
+      }
+    }
+  }
+  match first_error {
+    Some(err) => Err(err.copy())
+    None => Ok(true)
+  }
+}
+
+fn reject_specification_call(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  item_path: path.ItemPath,
+  signature: types.Signature,
+) -> Option[types.Type]
+  uses Panic
+{
+  if !signature.is_specification_only || env.specification {
+    return None
+  }
+  var spec_type = types.find_specification_only_type(types.extract_result_type(signature.output))
+  if spec_type is None {
+    for parameter in signature.parameters {
+      if types.find_specification_only_type(parameter.parameter_type) is Some(found_spec) {
+        spec_type = Some(own found_spec)
+        break
+      }
+    }
+  }
+  let call_kind = match state.interface_table.find_interface(item_path) {
+    Some(TheoremInterface(_)) => catalog_inference.SpecificationCall.TheoremCall
+    _ => match spec_type {
+      Some(found_spec) => catalog_inference.SpecificationCall.Mentions(
+        specification_type: found_spec.copy(),
+      )
+      None => catalog_inference.SpecificationCall.SpecificationFunctionCall
+    }
+  }
+  Some(
+    types.Type.Error(
+      reported: report_specification_only(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.SpecificationCallInCode(
+          origin: value.id,
+          callee: item_path.copy(),
+          call: own call_kind,
+        ),
+      ),
+    ),
+  )
+}
+
+fn finish_call(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  item_path: path.ItemPath,
+  callee: Callee,
+  instance: SignatureInstance,
+  arguments: List[CallArgument],
+  left_out: List[String],
+) -> types.Type
+  uses Panic
+{
+  let result_type = types.extract_result_type(instance.signature.output)
+  elaborate(
+    mut state,
+    id: value.id,
+    elaboration: Elaboration.Call(
+      call: Call(
+        callee: callee.copy(),
+        arguments: arguments.copy(),
+        omitted_defaults: left_out.copy(),
+        callee_result: result_type.copy(),
+        lent_mode: types.find_lent_mode(instance.signature.output),
+      ),
+    ),
+  )
+  match reject_specification_call(
+    mut state,
+    env: env,
+    value: value,
+    item_path: item_path,
+    signature: instance.signature,
+  ) {
+    Some(error_type) => error_type
+    None => result_type
+  }
+}
+
+fn list_implemented_trait_lookups(
+  state: mut InferenceState,
+  self_type: types.Type,
+  name: String,
+  checks_conditions: Bool = true,
+) -> List[names.Lookup[types.TraitReference]]
+  uses Panic, RunForever
+{
+  let visible = read_visible_packages(mut state)
+  let lookups = names.list_declaring_trait_lookups(
+    state.names_table,
+    visible_packages: visible,
+    from: state.key.module_path,
+    name: name,
+  )
+  var results: List[names.Lookup[types.TraitReference]] = []
+  for lookup in lookups {
+    match lookup {
+      Visible(trait_path) => {
+        let reference = make_fresh_trait_reference(mut state, trait_path: trait_path)
+        if state_find_evidence(
+          mut state,
+          value_type: self_type,
+          trait_reference: reference,
+          checks_conditions: checks_conditions,
+        ) is Some(_) {
+          mut results.push(names.Lookup.Visible(value: own reference))
+        }
+      }
+      Hidden(item_path: trait_path, visibility) => {
+        let reference = make_fresh_trait_reference(mut state, trait_path: trait_path)
+        if state_find_evidence(
+          mut state,
+          value_type: self_type,
+          trait_reference: reference,
+          checks_conditions: checks_conditions,
+        ) is Some(_) {
+          mut results.push(names.Lookup.Hidden(item_path: trait_path.copy(), visibility: visibility))
+        }
+      }
+      Absent => {}
+    }
+  }
+  results
+}
+
+type TraitMethodCandidate(
+  trait_reference: types.TraitReference,
+  method_info: types.TraitMethod,
+)
+
+fn lookup_trait_method(
+  state: InferenceState,
+  name: String,
+  candidate: names.Lookup[types.TraitReference],
+) -> names.Lookup[TraitMethodCandidate] {
+  match candidate {
+    Visible(trait_reference) => match interface.find_trait_method(
+      state.interface_table,
+      trait_path: trait_reference.trait_path,
+      name: name,
+    ) {
+      Some(method_info) => names.Lookup.Visible(
+        value: TraitMethodCandidate(
+          trait_reference: trait_reference.copy(),
+          method_info: own method_info,
+        ),
+      )
+      None => names.Lookup.Absent
+    }
+    Hidden(item_path: trait_path, visibility) => match interface.find_trait_method(
+      state.interface_table,
+      trait_path: trait_path,
+      name: name,
+    ) {
+      Some(_) => names.Lookup.Hidden(
+        item_path: path.ItemPath.Method(owner: trait_path.copy(), name: name.copy()),
+        visibility: visibility,
+      )
+      None => names.Lookup.Absent
+    }
+    Absent => names.Lookup.Absent
+  }
+}
+
+fn find_method_of_unmet_impl(
+  state: mut InferenceState,
+  receiver_type: types.Type,
+  name: String,
+) -> Option[TraitMethodCandidate]
+  uses Panic, RunForever
+{
+  let lookups = list_implemented_trait_lookups(
+    mut state,
+    self_type: receiver_type,
+    name: name,
+    checks_conditions: false,
+  )
+  var visible_candidates: List[TraitMethodCandidate] = []
+  for lookup in lookups {
+    if lookup_trait_method(state, name: name, candidate: lookup) is Visible(candidate) {
+      mut visible_candidates.push(own candidate)
+    }
+  }
+  if visible_candidates.length() == 1 {
+    Some(visible_candidates[0].copy())
+  } else {
+    None
+  }
+}
+
+type SealedClosure(
+  sealed_trait: types.TraitReference,
+  closure: List[types.TraitReference],
+)
+
+fn list_meeting_closures(
+  state: InferenceState,
+  receiver_type: types.Type,
+) -> List[SealedClosure]
+  uses Panic, RunForever
+{
+  match state_find_domain(state, value_type: receiver_type) {
+    Some(domain) => {
+      var closures: List[SealedClosure] = []
+      for sealed in types.sealed_traits() {
+        let sealed_path = well_known.make_path(sealed)
+        if types.find_sealed_implementors(sealed_path) is Some(implementors) {
+          if domain_intersects(domain, implementors: implementors) {
+            let sealed_trait = types.make_trait_reference(sealed_path, arguments: [])
+            let closure = interface.list_bound_closure(
+              state.interface_table,
+              self_type: receiver_type,
+              bound: sealed_trait,
+            )
+            mut closures.push(
+              SealedClosure(sealed_trait: own sealed_trait, closure: own closure),
+            )
+          }
+        }
+      }
+      closures
+    }
+    None => []
+  }
+}
+
+fn find_sealed_provider(
+  state: InferenceState,
+  receiver_type: types.Type,
+  trait_reference: types.TraitReference,
+) -> Option[types.TraitReference]
+  uses Panic, RunForever
+{
+  for entry in list_meeting_closures(state, receiver_type: receiver_type) {
+    for bound in entry.closure {
+      if bound.trait_path == trait_reference.trait_path {
+        return Some(entry.sealed_trait.copy())
+      }
+    }
+  }
+  None
+}
+
+fn has_sealed_method(
+  state: mut InferenceState,
+  receiver_type: types.Type,
+  name: String,
+) -> Bool
+  uses Panic, RunForever
+{
+  if state_find_domain(state, value_type: receiver_type) is None {
+    return false
+  }
+  match resolve_method(mut state, self_type: receiver_type, name: name) {
+    Ok(Visible(_)) => true
+    _ => false
+  }
+}
+
+fn merge_bounds_by_trait(
+  state: mut InferenceState,
+  bounds: List[types.TraitReference],
+) -> List[types.TraitReference] {
+  var merged: List[types.TraitReference] = []
+  var handled: Set[String] = Set.with_capacity(bounds.length())
+  for index in 0..bounds.length() {
+    let bound = bounds[index]
+    let key = path.show(bound.trait_path)
+    if !handled.contains(key) {
+      mut handled.insert(own key)
+      var all_same_args = true
+      for other_index in (index + 1)..bounds.length() {
+        let other = bounds[other_index]
+        if other.trait_path == bound.trait_path {
+          if !equal_argument_lists(other.trait_arguments, right: bound.trait_arguments) {
+            all_same_args = false
+            break
+          }
+        }
+      }
+      if all_same_args {
+        mut merged.push(bound.copy())
+      } else {
+        mut merged.push(make_fresh_trait_reference(mut state, trait_path: bound.trait_path))
+      }
+    }
+  }
+  merged
+}
+
+fn list_trait_candidates(
+  state: mut InferenceState,
+  self_type: types.Type,
+  name: String,
+) -> List[names.Lookup[types.TraitReference]]
+  uses Panic, RunForever
+{
+  match self_type {
+    Parameter(_) | Projection(..) => {
+      let known_bounds = lookup_bounds(state)
+      let bounds = interface.list_known_bounds(
+        state.interface_table,
+        bounds: known_bounds,
+        type_value: self_type,
+      )
+      var candidates: List[names.Lookup[types.TraitReference]] = []
+      for bound in merge_bounds_by_trait(mut state, bounds: bounds) {
+        mut candidates.push(names.Lookup.Visible(value: bound.copy()))
+      }
+      candidates
+    }
+    _ => {
+      let closures = list_meeting_closures(state, receiver_type: self_type)
+      if !closures.is_empty() {
+        var all_bounds: List[types.TraitReference] = []
+        for entry in closures {
+          for bound in entry.closure {
+            mut all_bounds.push(bound.copy())
+          }
+        }
+        var candidates: List[names.Lookup[types.TraitReference]] = []
+        for bound in merge_bounds_by_trait(mut state, bounds: all_bounds) {
+          mut candidates.push(names.Lookup.Visible(value: bound.copy()))
+        }
+        candidates
+      } else {
+        list_implemented_trait_lookups(mut state, self_type: self_type, name: name)
+      }
+    }
+  }
+}
+
+fn resolve_method(
+  state: mut InferenceState,
+  self_type: types.Type,
+  name: String,
+  dot: Bool = false,
+) -> Result[names.Lookup[ResolvedMethod], List[types.TraitReference]]
+  uses Panic, RunForever
+{
+  let inherent: names.Lookup[ResolvedMethod] = match self_type {
+    Named(item_path, ..) => match lookup_method(state, owner: item_path, name: name) {
+      Visible(method_path) => names.Lookup.Visible(
+        value: ResolvedMethod.TypeMethod(item_path: own method_path),
+      )
+      Hidden(item_path: hidden_path, visibility) =>
+        names.Lookup.Hidden(item_path: own hidden_path, visibility: visibility)
+      Absent => names.Lookup.Absent
+    }
+    _ => names.Lookup.Absent
+  }
+  let candidates = list_trait_candidates(mut state, self_type: self_type, name: name)
+  var trait_lookups: List[names.Lookup[TraitMethodCandidate]] = []
+  for candidate in candidates {
+    mut trait_lookups.push(lookup_trait_method(state, name: name, candidate: candidate))
+  }
+  var all_visible: List[TraitMethodCandidate] = []
+  for lookup in trait_lookups {
+    if lookup is Visible(candidate) {
+      mut all_visible.push(candidate.copy())
+    }
+  }
+  let visible_traits = if !dot {
+    all_visible
+  } else {
+    var instance_methods: List[TraitMethodCandidate] = []
+    for candidate in all_visible {
+      if candidate.method_info.method_receiver is Some(_) {
+        mut instance_methods.push(candidate.copy())
+      }
+    }
+    if !instance_methods.is_empty() {
+      own instance_methods
+    } else {
+      all_visible.copy()
+    }
+  }
+  if inherent is Visible(_) {
+    return Ok(own inherent)
+  }
+  if visible_traits.length() >= 2 {
+    var ambiguous: List[types.TraitReference] = []
+    for candidate in visible_traits {
+      mut ambiguous.push(candidate.trait_reference.copy())
+    }
+    return Err(own ambiguous)
+  }
+  if visible_traits.length() == 1 {
+    let single = visible_traits[0].copy()
+    return Ok(
+      names.Lookup.Visible(
+        value: ResolvedMethod.TraitMethodResolved(
+          trait_reference: own single.trait_reference,
+          method_info: own single.method_info,
+        ),
+      ),
+    )
+  }
+  let forwarded: names.Lookup[ResolvedMethod] = match types.find_list_of_array(self_type) {
+    Some(Named(item_path: list_path, ..)) => match lookup_method(state, owner: list_path, name: name) {
+      Visible(method_path) => match find_function_signature(mut state, item_path: method_path) {
+        Some(signature) => match signature.receiver {
+          Some(receiver) => if receiver.mode == language.Mode.Read || receiver.mode == language.Mode.Mut {
+            names.Lookup.Visible(value: ResolvedMethod.ListMethod(item_path: own method_path))
+          } else {
+            names.Lookup.Absent
+          }
+          None => names.Lookup.Absent
+        }
+        None => names.Lookup.Absent
+      }
+      Hidden(item_path: hidden_path, visibility) =>
+        names.Lookup.Hidden(item_path: own hidden_path, visibility: visibility)
+      Absent => names.Lookup.Absent
+    }
+    _ => names.Lookup.Absent
+  }
+  if forwarded is Visible(_) {
+    return Ok(own forwarded)
+  }
+  if inherent is Hidden(item_path: hidden_path, visibility) {
+    return Ok(names.Lookup.Hidden(item_path: hidden_path.copy(), visibility: visibility))
+  }
+  for lookup in trait_lookups {
+    if lookup is Hidden(item_path: hidden_path, visibility) {
+      return Ok(names.Lookup.Hidden(item_path: hidden_path.copy(), visibility: visibility))
+    }
+  }
+  if forwarded is Hidden(item_path: hidden_path, visibility) {
+    return Ok(names.Lookup.Hidden(item_path: hidden_path.copy(), visibility: visibility))
+  }
+  Ok(names.Lookup.Absent)
+}
+
+type InstantiatedTraitMethod(
+  instance: SignatureInstance,
+  trait_method: TraitMethod,
+)
+
+fn instantiate_trait_method(
+  state: mut InferenceState,
+  written: UInt64,
+  self_type: types.Type,
+  trait_reference: types.TraitReference,
+  method_info: types.TraitMethod,
+) -> InstantiatedTraitMethod
+  uses Panic, RunForever
+{
+  let signature = read_trait_method_signature(
+    mut state.signatures,
+    state.interface_table,
+    state.names_table,
+    trait_path: trait_reference.trait_path,
+    name: method_info.method_name,
+  )
+  let trait_generics = list_trait_generics(
+    state.interface_table,
+    trait_path: trait_reference.trait_path,
+  )
+  let extra = types.make_trait_substitution(
+    trait_generics,
+    self_type: self_type,
+    trait_reference: trait_reference,
+  )
+  let instance = instantiate_signature(
+    mut state,
+    written: written,
+    declared_on: path.ItemPath.Method(
+      owner: trait_reference.trait_path.copy(),
+      name: method_info.method_name.copy(),
+    ),
+    signature: signature,
+    extra: extra,
+  )
+  let trait_method = TraitMethod(
+    trait_reference: trait_reference.copy(),
+    name: method_info.method_name.copy(),
+    self_type: self_type.copy(),
+    instantiation: instance.instantiation.copy(),
+  )
+  InstantiatedTraitMethod(instance: own instance, trait_method: own trait_method)
+}

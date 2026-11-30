@@ -1,0 +1,632 @@
+use standard_library.well_known
+use support.language
+use support.path
+use syntax
+use type_checker.catalog_inference
+use type_checker.types
+
+type ImmutableReason =
+  | ReadOnly(name: String)
+  | Captured(name: String)
+  | LentReadOnly
+  | NotAPlace
+
+type ModeKeywordInfo(
+  mode: syntax.Mode,
+  operand: syntax.Expression,
+  classification: KeywordOperand,
+)
+
+fn find_mode_keyword(
+  state: InferenceState,
+  value: syntax.Expression,
+) -> Option[ModeKeywordInfo]
+  uses RunForever
+{
+  match value.kind {
+    Mode(mode, inner: operand) => Some(
+      ModeKeywordInfo(
+        mode: mode,
+        operand: operand.copy(),
+        classification: classify_keyword_operand(state.resolved, tables: state.tables, operand: operand),
+      ),
+    )
+    _ => None
+  }
+}
+
+fn syntax_mode_to_language(mode: syntax.Mode) -> language.Mode {
+  match mode {
+    Mut => language.Mode.Mut
+    Own => language.Mode.Own
+  }
+}
+
+fn find_immutable_name(state: InferenceState, name: syntax.Name) -> Option[ImmutableReason]
+  uses Panic
+{
+  match find_target(state, name: name) {
+    Some(Local(id)) => {
+      let captured = if !state.lambdas.is_empty() {
+        let innermost = state.lambdas[state.lambdas.length() - 1]
+        !order_contains(state, outer: innermost, inner: id)
+      } else {
+        false
+      }
+      if captured {
+        Some(ImmutableReason.Captured(name: name.text.copy()))
+      } else {
+        match state.locals.get(id) {
+          Some(local_info) => if local_info.binding == Binding.Var || local_info.mode == language.Mode.Mut {
+            None
+          } else {
+            Some(ImmutableReason.ReadOnly(name: name.text.copy()))
+          }
+          None => None
+        }
+      }
+    }
+    Some(Definition(..)) | Some(LawParameter(_)) =>
+      Some(ImmutableReason.ReadOnly(name: name.text.copy()))
+    _ => None
+  }
+}
+
+fn find_immutable(
+  state: InferenceState,
+  env: Env,
+  value: syntax.Expression,
+) -> Option[ImmutableReason]
+  uses Panic, RunForever
+{
+  match value.kind {
+    Name(name) => find_immutable_name(state, name: name)
+    Member(base, name) => {
+      if find_target(state, name: name) is Some(_) {
+        find_immutable_name(state, name: name)
+      } else {
+        find_immutable(state, env: env, value: base)
+      }
+    }
+    SelfValue => {
+      if !state.lambdas.is_empty() {
+        Some(ImmutableReason.Captured(name: "self"))
+      } else if env.self_mode == language.Mode.Mut {
+        None
+      } else {
+        Some(ImmutableReason.ReadOnly(name: "self"))
+      }
+    }
+    Bracket(base, ..) | Parenthesized(base) => find_immutable(state, env: env, value: base)
+    Mode(mode: Mut, inner) => {
+      if find_keyword_operation(inner) is Some(_) {
+        find_immutable(state, env: env, value: inner)
+      } else {
+        Some(ImmutableReason.NotAPlace)
+      }
+    }
+    Call(..) => match find_lent_mode(state.resolved, tables: state.tables, value: value) {
+      Some(Mut) => None
+      Some(_) => Some(ImmutableReason.LentReadOnly)
+      None => Some(ImmutableReason.NotAPlace)
+    }
+    _ => Some(ImmutableReason.NotAPlace)
+  }
+}
+
+fn use_mutable_index(
+  state: mut InferenceState,
+  report_with: Option[catalog_inference.Mutation],
+  value: syntax.Expression,
+)
+  uses Panic, RunForever
+{
+  if find_call(state.tables, id: value.id) is Some(call) {
+    if call.callee is TraitMethod(method_info) {
+      let method_path = path.ItemPath.Method(
+        owner: method_info.trait_reference.trait_path.copy(),
+        name: method_info.name.copy(),
+      )
+      if well_known.is_method(well_known.Method.IndexAt, item_path: method_path) {
+        let index_mut_at_mut = well_known.locate_method(well_known.Method.IndexMutAtMut)
+        let index_mut = types.make_trait_reference(
+          well_known.make_path(index_mut_at_mut.owner),
+          arguments: [],
+        )
+        if state_find_evidence(mut state, value_type: method_info.self_type, trait_reference: index_mut)
+          is Some(_)
+        {
+          var updated_args: List[CallArgument] = []
+          for argument in call.arguments {
+            if argument.core_argument_index == 0 {
+              mut updated_args.push(
+                CallArgument(
+                  expression: argument.expression.copy(),
+                  core_argument_index: argument.core_argument_index,
+                  mode: language.Mode.Mut,
+                ),
+              )
+            } else {
+              mut updated_args.push(argument.copy())
+            }
+          }
+          elaborate(
+            mut state,
+            id: value.id,
+            elaboration: Elaboration.Call(
+              call: Call(
+                callee: Callee.TraitMethod(
+                  method_info: TraitMethod(
+                    trait_reference: own index_mut,
+                    name: index_mut_at_mut.name.copy(),
+                    self_type: method_info.self_type.copy(),
+                    instantiation: method_info.instantiation.copy(),
+                  ),
+                ),
+                arguments: own updated_args,
+                omitted_defaults: call.omitted_defaults.copy(),
+                callee_result: call.callee_result.copy(),
+                lent_mode: Some(language.Mode.Mut),
+              ),
+            ),
+          )
+        } else if report_with is Some(mutation) {
+          let index_assign = types.make_trait_reference(
+            well_known.make_path(well_known.Item.IndexAssign),
+            arguments: [],
+          )
+          let assigns = state_find_evidence(
+            mut state,
+            value_type: method_info.self_type,
+            trait_reference: index_assign,
+          ) is Some(_)
+          let normalized_self = normalize_known(mut state, value_type: method_info.self_type)
+          report(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.IndexNotMutable(
+              origin: value.id,
+              mutation: mutation,
+              self_type: own normalized_self,
+              assigns: assigns,
+            ),
+          )
+        }
+      }
+    }
+  }
+}
+
+fn use_mutable_indexes(
+  state: mut InferenceState,
+  report_with: Option[catalog_inference.Mutation],
+  value: syntax.Expression,
+)
+  uses RunForever
+{
+  match value.kind {
+    Member(base, ..) | Parenthesized(base) | Mode(inner: base, ..) =>
+      use_mutable_indexes(mut state, report_with: report_with, value: base)
+    Bracket(base, ..) => {
+      check_when_final(
+        mut state,
+        kind: FinalCheckKind.MutableIndex(expression: value.copy(), report_with: report_with),
+      )
+      use_mutable_indexes(mut state, report_with: report_with, value: base)
+    }
+    _ => {}
+  }
+}
+
+fn find_viewing_base(
+  state: mut InferenceState,
+  place: syntax.Expression,
+) -> Option[syntax.Expression]
+  uses Panic, RunForever
+{
+  match place.kind {
+    Parenthesized(inner) | Mode(inner, ..) => find_viewing_base(mut state, place: inner)
+    Member(base, ..) | Bracket(base, ..) => {
+      let base_type = match state.tables.types.get(base.id) {
+        Some(Some(value_type)) => Some(value_type.copy())
+        _ => None
+      }
+      if base_type is Some(value_type) {
+        let normalized = state_normalize(mut state, value_type: value_type)
+        if types.is_view(normalized) {
+          return Some(base.copy())
+        }
+      }
+      find_viewing_base(mut state, place: base)
+    }
+    _ => None
+  }
+}
+
+fn check_view_writes(
+  state: mut InferenceState,
+  mutation: catalog_inference.Mutation,
+  value: syntax.Expression,
+) {
+  check_when_final(
+    mut state,
+    kind: FinalCheckKind.CheckViewWrite(expression: value.copy(), mutation: mutation),
+  )
+}
+
+fn mutate_place(
+  state: mut InferenceState,
+  env: Env,
+  mutation: catalog_inference.Mutation,
+  value: syntax.Expression,
+)
+  uses Panic, RunForever
+{
+  let immutable = find_immutable(state, env: env, value: value)
+  if is_formula(env) {
+    report(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.MutationInFormula(
+        origin: value.id,
+        mutation: mutation,
+      ),
+    )
+  } else {
+    match immutable {
+      None => {}
+      Some(Captured(name)) => report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.CapturedMutation(
+          origin: value.id,
+          mutation: mutation,
+          name: name.copy(),
+        ),
+      )
+      Some(ReadOnly(name)) => report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.ReadOnlyMutation(
+          origin: value.id,
+          mutation: mutation,
+          name: name.copy(),
+        ),
+      )
+      Some(LentReadOnly) => {
+        if mutation == catalog_inference.Mutation.Assignment {
+          report(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.LentReadOnlyAssigned(origin: value.id),
+          )
+        }
+      }
+      Some(NotAPlace) => {
+        if mutation == catalog_inference.Mutation.Assignment {
+          match find_mode_keyword(state, value: value) {
+            Some(info) => match info.classification {
+              PlaceOperand => report(
+                mut state,
+                item: catalog_inference.InferenceDiagnostic.ModeOnAssignmentTarget(
+                  origin: value.id,
+                  inner: info.operand.id,
+                  keyword: syntax_mode_to_language(info.mode),
+                ),
+              )
+              TemporaryOperand => {}
+              Operation(_) => report(
+                mut state,
+                item: catalog_inference.InferenceDiagnostic.NotAssignablePlace(origin: value.id),
+              )
+            }
+            None => report(
+              mut state,
+              item: catalog_inference.InferenceDiagnostic.NotAssignablePlace(origin: value.id),
+            )
+          }
+        }
+      }
+    }
+  }
+  let can_report = immutable is None && !is_formula(env)
+  if can_report {
+    check_view_writes(mut state, mutation: mutation, value: value)
+  }
+  use_mutable_indexes(
+    mut state,
+    report_with: if can_report { Some(mutation) } else { None },
+    value: value,
+  )
+}
+
+fn strip_parentheses(value: syntax.Expression) -> syntax.Expression
+  uses RunForever
+{
+  match value.kind {
+    Parenthesized(inner) => strip_parentheses(inner)
+    _ => value.copy()
+  }
+}
+
+fn check_keyword_operand(
+  state: mut InferenceState,
+  env: Env,
+  keyword: syntax.Expression,
+  mutates: Bool,
+  operand: syntax.Expression,
+)
+  uses Panic, RunForever
+{
+  match classify_keyword_operand(state.resolved, tables: state.tables, operand: operand) {
+    Operation(receiver) => mut state.mode_keywords.push(
+      ModeKeyword(expression_id: strip_parentheses(receiver).id, keyword_id: keyword.id),
+    )
+    PlaceOperand => {
+      mut state.mode_keywords.push(
+        ModeKeyword(expression_id: strip_parentheses(operand).id, keyword_id: keyword.id),
+      )
+      if mutates {
+        mutate_place(
+          mut state,
+          env: env,
+          mutation: catalog_inference.Mutation.PassedMut,
+          value: operand,
+        )
+      }
+    }
+    TemporaryOperand => report(
+      mut state,
+      item: catalog_inference.InferenceDiagnostic.NotAPlace(origin: keyword.id),
+    )
+  }
+}
+
+fn note_place_without_keyword(
+  state: mut InferenceState,
+  env: Env,
+  place: syntax.Expression,
+  needs: language.Mode,
+)
+  uses RunForever
+{
+  match place.kind {
+    Parenthesized(inner) => note_place_without_keyword(mut state, env: env, place: inner, needs: needs)
+    _ => {
+      if env_runs(env) {
+        mut state.places_without_keyword.push(PlaceWithoutKeyword(node_id: place.id, mode: needs))
+      }
+    }
+  }
+}
+
+type ArgumentForm =
+  | WithMode(mode: language.Mode, inner: syntax.Expression)
+  | KeywordOnTemporary
+  | PlaceForm
+  | LentForm(mode: language.Mode)
+  | TemporaryForm
+
+fn classify_argument(state: InferenceState, value: syntax.Expression) -> ArgumentForm
+  uses RunForever
+{
+  if find_mode_keyword(state, value: value) is Some(info) {
+    match info.classification {
+      PlaceOperand => return ArgumentForm.WithMode(
+        mode: syntax_mode_to_language(info.mode),
+        inner: info.operand.copy(),
+      )
+      TemporaryOperand => return ArgumentForm.KeywordOnTemporary
+      Operation(_) => {}
+    }
+  }
+  match find_lent_mode(state.resolved, tables: state.tables, value: value) {
+    Some(mode) => ArgumentForm.LentForm(mode: mode)
+    None => if is_place(state.resolved, tables: state.tables, value: value) {
+      ArgumentForm.PlaceForm
+    } else {
+      ArgumentForm.TemporaryForm
+    }
+  }
+}
+
+fn is_known_not_plain(state: mut InferenceState, value_type: types.Type) -> Bool
+  uses Panic, RunForever
+{
+  state_decide_property(mut state, property: types.Property.Plain, value_type: value_type) is Fails
+}
+
+fn find_lent_field_mode(
+  state: mut InferenceState,
+  value: syntax.Expression,
+  value_type: types.Type,
+) -> Option[language.Mode]
+  uses Panic, RunForever
+{
+  let yielded_mode = state.yielded.get(value.id)
+  let form = classify_argument(state, value: value)
+  match yielded_mode {
+    Some(Read) => match form {
+      WithMode(mode: Mut, ..) => Some(language.Mode.Read)
+      PlaceForm | LentForm(_) => if is_known_not_plain(mut state, value_type: value_type) {
+        Some(language.Mode.Read)
+      } else {
+        None
+      }
+      _ => None
+    }
+    Some(Mut) => match form {
+      WithMode(mode: Mut, ..) => Some(language.Mode.Mut)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn check_mode(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  recipient: catalog_inference.Recipient,
+  mode: language.Mode,
+  value_type: types.Type,
+)
+  uses Panic, RunForever
+{
+  let form = classify_argument(state, value: value)
+  match mode {
+    Read => {
+      if form is WithMode(..) {
+        report(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.ModeOnReadArgument(
+            origin: value.id,
+            recipient: recipient.copy(),
+          ),
+        )
+      }
+    }
+    Mut => match form {
+      WithMode(mode: Mut, inner) => mutate_place(
+        mut state,
+        env: env,
+        mutation: catalog_inference.Mutation.PassedMut,
+        value: inner,
+      )
+      PlaceForm => report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.MissingMutArgument(
+          origin: value.id,
+          recipient: recipient.copy(),
+        ),
+      )
+      LentForm(Mut) => mutate_place(
+        mut state,
+        env: env,
+        mutation: catalog_inference.Mutation.PassedMut,
+        value: value,
+      )
+      LentForm(_) => report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.LentReadOnlyArgument(
+          origin: value.id,
+          recipient: recipient.copy(),
+        ),
+      )
+      TemporaryForm | WithMode(mode: Own, ..) => report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.TemporaryPassedMut(
+          origin: value.id,
+          recipient: recipient.copy(),
+        ),
+      )
+      WithMode(mode: Read, ..) | KeywordOnTemporary => {}
+    }
+    Own => match form {
+      WithMode(mode: Own, ..) => {
+        if !state.order.is_synthetic {
+          check_when_final(
+            mut state,
+            kind: FinalCheckKind.CheckRedundantOwn(
+              expression_id: value.id,
+              value_type: value_type.copy(),
+            ),
+          )
+        }
+      }
+      PlaceForm => {
+        if state.yielded.get(value.id) == Some(language.Mode.Mut) {
+          note_place_without_keyword(mut state, env: env, place: value, needs: language.Mode.Mut)
+        } else {
+          note_place_without_keyword(mut state, env: env, place: value, needs: language.Mode.Own)
+        }
+      }
+      WithMode(mode: Mut, ..) => report(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.MutForOwn(
+          origin: value.id,
+          recipient: recipient.copy(),
+        ),
+      )
+      TemporaryForm | LentForm(_) | WithMode(mode: Read, ..) | KeywordOnTemporary => {}
+    }
+  }
+}
+
+fn find_view_of_borrowed_place(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  actual: types.Type,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  if !env_runs(env) {
+    return None
+  }
+  let form = classify_argument(state, value: value)
+  let yielded_mode = state.yielded.get(value.id)
+  let is_borrowed_form = match form {
+    PlaceForm | LentForm(Read) => true
+    _ => false
+  }
+  let is_read_yielded = match yielded_mode {
+    None | Some(Read) => true
+    _ => false
+  }
+  if is_borrowed_form && is_read_yielded {
+    let normalized = state_normalize(mut state, value_type: actual)
+    if types.is_viewable(normalized) {
+      return Some(types.make_view(normalized))
+    }
+  }
+  None
+}
+
+fn view_satisfies_goals(
+  state: mut InferenceState,
+  undecided: UInt64,
+  view_type: types.Type,
+) -> Bool
+  uses Panic, RunForever
+{
+  let goals_snapshot = state.goals.copy()
+  for goal in goals_snapshot {
+    let subject = state_normalize(mut state, value_type: goal.subject)
+    if subject is Variable(subject_id) && subject_id == undecided {
+      match goal.requirement {
+        Implements(bound) => {
+          if state_find_evidence(mut state, value_type: view_type, trait_reference: bound) is None {
+            return false
+          }
+        }
+        Within(_) => return false
+      }
+    }
+  }
+  true
+}
+
+fn infer_view_of_borrowed_place(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  actual: types.Type,
+  expected: types.Type,
+)
+  uses Panic, RunForever
+{
+  let expected_head = read_expected_head(mut state, value_type: expected)
+  if expected_head is Variable(undecided) {
+    if find_view_of_borrowed_place(mut state, env: env, value: value, actual: actual)
+      is Some(view_type)
+    {
+      if view_satisfies_goals(mut state, undecided: undecided, view_type: view_type) {
+        let _ = state_unify(mut state, left: expected, right: view_type)
+      }
+    }
+  }
+}
+
+fn note_owned_value(state: mut InferenceState, env: Env, value: syntax.Expression)
+  uses RunForever
+{
+  if classify_argument(state, value: value) is PlaceForm {
+    note_place_without_keyword(mut state, env: env, place: value, needs: language.Mode.Own)
+  }
+}

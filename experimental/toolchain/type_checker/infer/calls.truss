@@ -1,0 +1,1122 @@
+use standard_library.intrinsic
+use support.language
+use support.path
+use syntax
+use type_checker.catalog_inference
+use type_checker.core
+use type_checker.interface
+use type_checker.types
+
+type MatchedArgument(argument: syntax.Argument, index: UInt64)
+
+type ArgumentMatchResult(
+  matched: List[MatchedArgument],
+  unmatched: List[syntax.Argument],
+  left_out: List[String],
+  error: Option[types.Type],
+)
+
+fn check_arguments_alone(
+  state: mut InferenceState,
+  env: Env,
+  arguments: List[syntax.Argument],
+  unknown: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  if !(unknown is Error(_) || unknown is Hole) {
+    Panic.crash("Infer: arguments without parameters checked against `${types.show(unknown)}`")
+  }
+  for argument in arguments {
+    if argument.value.kind is Lambda(..) {
+      let _ = check_expression(
+        mut state,
+        env: env,
+        value: argument.value,
+        expected: Some(unknown.copy()),
+      )
+    } else {
+      let checked = check_expression(mut state, env: env, value: argument.value)
+      let _ = state_unify(mut state, left: checked, right: unknown)
+    }
+  }
+  unknown.copy()
+}
+
+fn make_arity_error(
+  state: mut InferenceState,
+  site: ArgumentSite,
+  has_receiver: Bool,
+  value: syntax.Expression,
+  parameter_count: UInt64,
+  argument_count: UInt64,
+) -> types.Type {
+  let callee = match find_site_owner(site) {
+    Some(owner) => catalog_inference.CountedCallee.FieldsOf(owner: own owner)
+    None => if has_receiver {
+      catalog_inference.CountedCallee.MethodBesidesSelf
+    } else {
+      catalog_inference.CountedCallee.PlainFunction
+    }
+  }
+  make_error_type(
+    mut state,
+    item: catalog_inference.InferenceDiagnostic.ArgumentCount(
+      origin: value.id,
+      callee: own callee,
+      expected: parameter_count,
+      supplied: argument_count,
+    ),
+  )
+}
+
+fn check_function_value_call(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  callee: syntax.Expression,
+  arguments: List[syntax.Argument],
+) -> types.Type
+  uses Panic, RunForever
+{
+  let callee_type = read_checked_head(mut state, env: env, value: callee)
+  match callee_type {
+    Function(function_type) => {
+      if function_type.inputs.length() != arguments.length() {
+        let error_type = make_arity_error(
+          mut state,
+          site: ArgumentSite.CallSite,
+          has_receiver: false,
+          value: value,
+          parameter_count: function_type.inputs.length(),
+          argument_count: arguments.length(),
+        )
+        return check_arguments_alone(mut state, env: env, arguments: arguments, unknown: error_type)
+      }
+      var first_label_error: Option[types.Type] = None
+      for argument in arguments {
+        if argument.label is Some(label) {
+          let err = make_error_type(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.LabelInIndirectCall(label: label.id),
+          )
+          if first_label_error is None {
+            first_label_error = Some(own err)
+          }
+        }
+      }
+      var checked: List[CallArgument] = []
+      for index in 0..arguments.length() {
+        let argument = arguments[index]
+        let input = function_type.inputs[index]
+        let mode = check_passed(
+          mut state,
+          env: env,
+          value: argument.value,
+          recipient: catalog_inference.Recipient.FunctionValue,
+          mode: input.mode,
+          expected_type: input.value,
+        )
+        mut checked.push(
+          CallArgument(
+            expression: argument.value.copy(),
+            core_argument_index: index,
+            mode: mode,
+          ),
+        )
+      }
+      match first_label_error {
+        Some(err) => err.copy()
+        None => {
+          let result_type = function_type.output.copy()
+          elaborate(
+            mut state,
+            id: value.id,
+            elaboration: Elaboration.Call(
+              call: Call(
+                callee: Callee.Indirect,
+                arguments: own checked,
+                omitted_defaults: [],
+                callee_result: result_type.copy(),
+                lent_mode: None,
+              ),
+            ),
+          )
+          result_type
+        }
+      }
+    }
+    Error(_) | Hole => check_arguments_alone(mut state, env: env, arguments: arguments, unknown: callee_type)
+    _ => {
+      let shown = make_shown(mut state, value_type: callee_type)
+      let error_type = make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.NotCallable(
+          origin: callee.id,
+          callee: own shown,
+        ),
+      )
+      check_arguments_alone(mut state, env: env, arguments: arguments, unknown: error_type)
+    }
+  }
+}
+
+fn check_argument(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  parameter: types.ParameterInfo,
+) -> language.Mode
+  uses Panic, RunForever
+{
+  check_passed(
+    mut state,
+    env: env,
+    value: value,
+    recipient: catalog_inference.Recipient.NamedParameter(name: parameter.name.copy()),
+    mode: parameter.mode,
+    expected_type: parameter.parameter_type,
+  )
+}
+
+fn satisfies_type_bounds(
+  state: mut InferenceState,
+  item_path: path.ItemPath,
+  arguments: List[types.Argument],
+) -> Bool
+  uses Panic, RunForever
+{
+  let generics = read_type_generics(state, item_path: item_path)
+  if generics.length() != arguments.length() {
+    return true
+  }
+  let substitution = types.make_substitution(generics, arguments: arguments)
+  let required = interface.list_required_bounds_of_parameters(generics, substitution: substitution)
+  for item in required {
+    if state_find_evidence(mut state, value_type: item.argument, trait_reference: item.bound) is None {
+      return false
+    }
+  }
+  true
+}
+
+fn view_parts(state: mut InferenceState, value_type: types.Type) -> types.Type
+  uses Panic, RunForever
+{
+  let normalized = state_normalize(mut state, value_type: value_type)
+  if normalized is Named(item_path, arguments) && !types.is_view(normalized) {
+    var updated: List[types.Argument] = arguments.copy()
+    let argument_count = updated.length()
+    for index in 0..argument_count {
+      let original = match updated.get(index) {
+        Some(entry) => entry.copy()
+        None => continue
+      }
+      let viewed = match original {
+        Type(inner) => {
+          let inner_viewed = view_parts(mut state, value_type: inner)
+          let wrapped = if types.is_viewable(inner_viewed) {
+            types.make_view(inner_viewed)
+          } else {
+            inner_viewed
+          }
+          types.Argument.Type(value: own wrapped)
+        }
+        Value(_) => original.copy()
+      }
+      if !types.equal_argument(viewed, right: original) {
+        var candidate = updated.copy()
+        if index < candidate.length() {
+          candidate[index] = viewed.copy()
+        }
+        if satisfies_type_bounds(mut state, item_path: item_path, arguments: candidate) {
+          updated = own candidate
+        }
+      }
+    }
+    types.Type.Named(item_path: item_path.copy(), arguments: own updated)
+  } else {
+    normalized
+  }
+}
+
+fn collect_tail_expressions(written: syntax.Expression, output: mut List[syntax.Expression])
+  uses RunForever
+{
+  match written.kind {
+    Parenthesized(inner) => collect_tail_expressions(inner, output: mut output)
+    Block(body) => collect_block_tail_expressions(body, output: mut output)
+    If(then_block, else_branch: Some(Else(else_block)), ..) => {
+      collect_block_tail_expressions(then_block, output: mut output)
+      collect_block_tail_expressions(else_block, output: mut output)
+    }
+    If(then_block, else_branch: Some(ElseIf(branch)), ..) => {
+      collect_block_tail_expressions(then_block, output: mut output)
+      collect_tail_expressions(branch, output: mut output)
+    }
+    Match(arms, ..) => {
+      for arm in arms {
+        if arm.body.kind is Expression(expr) {
+          collect_tail_expressions(expr, output: mut output)
+        }
+      }
+    }
+    _ => mut output.push(written.copy())
+  }
+}
+
+fn collect_block_tail_expressions(body: syntax.Block, output: mut List[syntax.Expression])
+  uses RunForever
+{
+  if !body.statements.is_empty() {
+    let last_index = body.statements.length() - 1
+    if body.statements[last_index].kind is Expression(expr) {
+      collect_tail_expressions(expr, output: mut output)
+    }
+  }
+}
+
+fn is_branching_expression(written: syntax.Expression) -> Bool
+  uses RunForever
+{
+  match written.kind {
+    If(..) | Match(..) | Block(_) => true
+    Parenthesized(inner) => is_branching_expression(inner)
+    _ => false
+  }
+}
+
+fn is_value_construction(written: syntax.Expression) -> Bool {
+  match written.kind {
+    List(_) | Map(_) => true
+    Call(callee, ..) => match callee.kind {
+      Name(name) => name.case == syntax.Case.Upper
+      Member(name: member_name, ..) => member_name.case == syntax.Case.Upper
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn is_dataless_variant(written: syntax.Expression) -> Bool {
+  match written.kind {
+    Name(name) => name.case == syntax.Case.Upper
+    Member(name: member_name, ..) => member_name.case == syntax.Case.Upper
+    _ => false
+  }
+}
+
+fn is_diverging_tail(written: syntax.Expression) -> Bool {
+  match written.kind {
+    Return(_) | Break | Continue | Unreachable | Todo => true
+    _ => false
+  }
+}
+
+fn check_passed(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  recipient: catalog_inference.Recipient,
+  mode: language.Mode,
+  expected_type: types.Type,
+) -> language.Mode
+  uses Panic, RunForever
+{
+  let inner = match value.kind {
+    Mode(inner: operand, ..) => if find_keyword_operation(operand) is None {
+      operand.copy()
+    } else {
+      value.copy()
+    }
+    _ => value.copy()
+  }
+  let expected = match mode {
+    Read => {
+      let head = read_expected_head(mut state, value_type: expected_type)
+      var all_tails: List[syntax.Expression] = []
+      collect_tail_expressions(inner, output: mut all_tails)
+      var live_tails: List[syntax.Expression] = []
+      for tail in all_tails {
+        if !is_diverging_tail(tail) {
+          mut live_tails.push(tail.copy())
+        }
+      }
+      var has_construction = false
+      var all_construction_or_variant = true
+      for tail in live_tails {
+        if is_value_construction(tail) {
+          has_construction = true
+        } else if !is_dataless_variant(tail) {
+          all_construction_or_variant = false
+        }
+      }
+      if types.is_viewable(head) {
+        if is_branching_expression(inner) {
+          let viewed = if has_construction {
+            view_parts(mut state, value_type: expected_type)
+          } else {
+            expected_type.copy()
+          }
+          types.make_view(viewed)
+        } else if has_construction {
+          view_parts(mut state, value_type: expected_type)
+        } else {
+          expected_type.copy()
+        }
+      } else if has_construction && all_construction_or_variant {
+        view_parts(mut state, value_type: expected_type)
+      } else {
+        expected_type.copy()
+      }
+    }
+    Mut | Own => expected_type.copy()
+  }
+  let actual = check_expression(mut state, env: env, value: inner, expected: Some(own expected))
+  if inner.id != value.id {
+    record_expression_type(mut state, value: value, value_type: actual)
+    check_keyword_operand(mut state, env: env, keyword: value, mutates: false, operand: inner)
+  }
+  let effective_mode = match find_lent_field_mode(mut state, value: value, value_type: actual) {
+    Some(lent_mode) => lent_mode
+    None => mode
+  }
+  if effective_mode == language.Mode.Own {
+    infer_view_of_borrowed_place(
+      mut state,
+      env: env,
+      value: value,
+      actual: actual,
+      expected: expected_type,
+    )
+  }
+  coerce_expression(
+    mut state,
+    env: env,
+    value: value,
+    actual: actual,
+    expected: expected_type,
+    argument: Some(effective_mode),
+  )
+  check_mode(
+    mut state,
+    env: env,
+    value: value,
+    recipient: recipient,
+    mode: effective_mode,
+    value_type: actual,
+  )
+  effective_mode
+}
+
+fn find_punned_expression_name(expression: syntax.Expression) -> Option[String]
+  uses RunForever
+{
+  match expression.kind {
+    Name(last) => Some(last.text.copy())
+    Mode(inner, ..) => find_punned_expression_name(inner)
+    _ => None
+  }
+}
+
+fn match_arguments(
+  state: mut InferenceState,
+  site: ArgumentSite,
+  value: syntax.Expression,
+  parameters: List[types.ParameterInfo],
+  arguments: List[syntax.Argument],
+) -> ArgumentMatchResult
+  uses Panic, RunForever
+{
+  var parameter_names: List[String] = []
+  for parameter in parameters {
+    mut parameter_names.push(parameter.name.copy())
+  }
+  var entries: List[ArgumentEntry] = []
+  for argument in arguments {
+    mut entries.push(
+      ArgumentEntry(
+        label: argument.label.copy(),
+        punned: find_punned_expression_name(argument.value),
+        origin: core.Origin.Written(node_id: argument.value.id),
+      ),
+    )
+  }
+  let indexes = list_argument_indexes(
+    mut state,
+    site: site,
+    parameter_names: parameter_names,
+    entries: entries,
+  )
+  var matched: List[MatchedArgument] = []
+  var unmatched: List[syntax.Argument] = []
+  var given_set: Set[UInt64] = Set.with_capacity(arguments.length())
+  var argument_error: Option[types.Type] = None
+  let count = arguments.length().min(indexes.length())
+  for index in 0..count {
+    match indexes[index] {
+      Ok(param_index) => {
+        mut given_set.insert(param_index)
+        mut matched.push(MatchedArgument(argument: arguments[index].copy(), index: param_index))
+      }
+      Err(err) => {
+        mut unmatched.push(arguments[index].copy())
+        if argument_error is None {
+          argument_error = Some(err.copy())
+        }
+      }
+    }
+  }
+  var first_missing_error: Option[types.Type] = None
+  var left_out: List[String] = []
+  for index in 0..parameters.length() {
+    let parameter = parameters[index]
+    if !given_set.contains(index) {
+      if parameter.has_default {
+        mut left_out.push(parameter.name.copy())
+      } else if argument_error is None {
+        let err = make_error_type(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.MissingParameter(
+            origin: value.id,
+            parameter: parameter.name.copy(),
+          ),
+        )
+        if first_missing_error is None {
+          first_missing_error = Some(own err)
+        }
+      }
+    }
+  }
+  let error = match argument_error {
+    Some(err) => Some(err.copy())
+    None => first_missing_error
+  }
+  ArgumentMatchResult(
+    matched: own matched,
+    unmatched: own unmatched,
+    left_out: own left_out,
+    error: own error,
+  )
+}
+
+type CheckedArgumentsResult(
+  arguments: List[CallArgument],
+  left_out: List[String],
+)
+
+fn check_arguments(
+  state: mut InferenceState,
+  env: Env,
+  site: ArgumentSite,
+  value: syntax.Expression,
+  parameters: List[types.ParameterInfo],
+  declared: List[types.ParameterInfo],
+  flatten_origin: core.Origin,
+  arguments: List[syntax.Argument],
+  has_receiver: Bool,
+) -> Result[CheckedArgumentsResult, types.Type]
+  uses Panic, RunForever
+{
+  if arguments.length() > parameters.length() {
+    let arity_error = make_arity_error(
+      mut state,
+      site: site,
+      has_receiver: has_receiver,
+      value: value,
+      parameter_count: parameters.length(),
+      argument_count: arguments.length(),
+    )
+    return Err(check_arguments_alone(mut state, env: env, arguments: arguments, unknown: arity_error))
+  }
+  let match_result = match_arguments(
+    mut state,
+    site: site,
+    value: value,
+    parameters: parameters,
+    arguments: arguments,
+  )
+  var others: List[MatchedArgument] = []
+  var late: List[MatchedArgument] = []
+  var lambdas: List[MatchedArgument] = []
+  for pair in match_result.matched {
+    if pair.argument.value.kind is Lambda(..) {
+      mut lambdas.push(pair.copy())
+    } else {
+      let is_late = match declared.get(pair.index) {
+        Some(decl_param) => match decl_param.parameter_type {
+          Projection(..) => true
+          Parameter(_) => match parameters.get(pair.index) {
+            Some(param) => param.mode == language.Mode.Read
+            None => false
+          }
+          _ => false
+        }
+        None => false
+      }
+      if is_late {
+        mut late.push(pair.copy())
+      } else {
+        mut others.push(pair.copy())
+      }
+    }
+  }
+  var checked_all: List[CallArgument] = []
+  let ordered_groups: List[List[MatchedArgument]] = [own others, own late, own lambdas]
+  for group in ordered_groups {
+    for pair in group {
+      if parameters.get(pair.index) is Some(parameter) {
+        let flat_type = flatten_type(
+          mut state,
+          cause: Cause.Bound(origin: flatten_origin, of_type: None),
+          value_type: parameter.parameter_type,
+        )
+        let flat_param = types.ParameterInfo(
+          name: parameter.name.copy(),
+          mode: parameter.mode,
+          parameter_type: own flat_type,
+          has_default: parameter.has_default,
+        )
+        let mode = check_argument(mut state, env: env, value: pair.argument.value, parameter: flat_param)
+        let core_index = if has_receiver { pair.index.wrapping_add(1) } else { pair.index }
+        mut checked_all.push(
+          CallArgument(
+            expression: pair.argument.value.copy(),
+            core_argument_index: core_index,
+            mode: mode,
+          ),
+        )
+      }
+    }
+  }
+  if match_result.error is Some(err) {
+    return Err(check_arguments_alone(mut state, env: env, arguments: match_result.unmatched, unknown: err))
+  }
+  if !match_result.unmatched.is_empty() {
+    Panic.crash("Infer: an argument has no parameter, and no diagnostic says why")
+  }
+  var reordered: List[CallArgument] = []
+  for pair in match_result.matched {
+    let target_id = pair.argument.value.id
+    for item in checked_all {
+      if item.expression.id == target_id {
+        mut reordered.push(item.copy())
+        break
+      }
+    }
+  }
+  Ok(CheckedArgumentsResult(arguments: own reordered, left_out: match_result.left_out.copy()))
+}
+
+fn check_named_call(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  item_path: path.ItemPath,
+  signature: types.Signature,
+  type_arguments: List[syntax.BracketItem],
+  arguments: List[syntax.Argument],
+  expected: Option[types.Type] = None,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let instance = instantiate_signature(
+    mut state,
+    written: value.id,
+    declared_on: item_path,
+    signature: signature,
+  )
+  if check_explicit_type_arguments(
+    mut state,
+    value: value,
+    instance: instance,
+    items: type_arguments,
+  ) is Err(error_type) {
+    return check_arguments_alone(mut state, env: env, arguments: arguments, unknown: error_type)
+  }
+  if expected is Some(expected_type) {
+    if instance.signature.output is Returns(output) {
+      unify_as_hint(mut state, actual: output, expected: expected_type)
+    }
+  }
+  match check_arguments(
+    mut state,
+    env: env,
+    site: ArgumentSite.CallSite,
+    value: value,
+    parameters: instance.signature.parameters,
+    declared: instance.declared.parameters,
+    flatten_origin: instance.origin,
+    arguments: arguments,
+    has_receiver: false,
+  ) {
+    Err(error_type) => error_type
+    Ok(checked) => {
+      let callee = match intrinsic.find_operation(item_path) {
+        Some(operation) => Callee.Intrinsic(
+          operation: operation,
+          type_arguments: instance.instantiation.type_arguments.copy(),
+        )
+        None => Callee.Function(
+          item_path: item_path.copy(),
+          instantiation: instance.instantiation.copy(),
+        )
+      }
+      finish_call(
+        mut state,
+        env: env,
+        value: value,
+        item_path: item_path,
+        callee: callee,
+        instance: instance,
+        arguments: checked.arguments,
+        left_out: checked.left_out,
+      )
+    }
+  }
+}
+
+type RecordFieldsMatch(item_path: path.ItemPath, fields: List[types.Field])
+
+fn find_record_fields(
+  state: mut InferenceState,
+  origin: core.Origin,
+  value_type: types.Type,
+) -> Result[RecordFieldsMatch, types.Type]
+  uses Panic, RunForever
+{
+  let normalized = state_normalize(mut state, value_type: value_type)
+  match normalized {
+    Named(item_path, arguments) => match find_fields(state.interface_table, item_path: item_path, arguments: arguments) {
+      Some(fields) => Ok(RecordFieldsMatch(item_path: item_path.copy(), fields: own fields))
+      None => {
+        let shown = normalize_known(mut state, value_type: normalized)
+        Err(
+          make_error_type(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.NotARecordConstruction(
+              origin: origin_node_id(origin),
+              type_value: own shown,
+            ),
+          ),
+        )
+      }
+    }
+    Error(_) | Hole => Err(own normalized)
+    _ => {
+      let shown = normalize_known(mut state, value_type: normalized)
+      Err(
+        make_error_type(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.NotARecordConstruction(
+            origin: origin_node_id(origin),
+            type_value: own shown,
+          ),
+        ),
+      )
+    }
+  }
+}
+
+fn find_opaque_error(
+  state: mut InferenceState,
+  origin: core.Origin,
+  type_path: path.ItemPath,
+  value_type: types.Type,
+) -> Option[types.Type]
+  uses Panic, RunForever
+{
+  if are_fields_visible(state.interface_table, package: state.package, item_path: type_path) {
+    None
+  } else {
+    let shown = normalize_known(mut state, value_type: value_type)
+    Some(
+      make_error_type(
+        mut state,
+        item: catalog_inference.InferenceDiagnostic.OpaqueConstruction(
+          origin: origin_node_id(origin),
+          type_value: own shown,
+        ),
+      ),
+    )
+  }
+}
+
+fn make_field_parameters(
+  keeps_unlisted: Bool,
+  fields: List[types.Field],
+) -> List[types.ParameterInfo] {
+  var parameters: List[types.ParameterInfo] = []
+  for field in fields {
+    mut parameters.push(
+      types.ParameterInfo(
+        name: field.field_name.copy(),
+        mode: language.Mode.Own,
+        parameter_type: field.field_type.copy(),
+        has_default: keeps_unlisted || field.field_has_default,
+      ),
+    )
+  }
+  parameters
+}
+
+fn construct_value(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  type_path: path.ItemPath,
+  variant: Option[String],
+  arguments: List[syntax.Argument],
+  expected: Option[types.Type] = None,
+  type_arguments: Option[List[types.Argument]] = None,
+) -> types.Type
+  uses Panic, RunForever
+{
+  let resolved_type_args = match type_arguments {
+    Some(written) => written.copy()
+    None => instantiate_type(mut state, written: value.id, item_path: type_path)
+  }
+  let owner_type = types.Type.Named(
+    item_path: type_path.copy(),
+    arguments: resolved_type_args.copy(),
+  )
+  if expected is Some(expected_type) {
+    unify_as_hint(mut state, actual: owner_type, expected: expected_type)
+  }
+  let fields_result: Result[List[types.Field], types.Type] = match variant {
+    None => match find_record_fields(
+      mut state,
+      origin: core.Origin.Written(node_id: value.id),
+      value_type: owner_type,
+    ) {
+      Ok(found_record) => Ok(own found_record.fields)
+      Err(err) => Err(own err)
+    }
+    Some(variant_name) => match find_variants(
+      state.interface_table,
+      item_path: type_path,
+      arguments: resolved_type_args,
+    ) {
+      Some(variants) => {
+        var matched_variant: Option[types.Variant] = None
+        for written in variants {
+          if written.variant_name == variant_name {
+            matched_variant = Some(written.copy())
+            break
+          }
+        }
+        match matched_variant {
+          Some(found_variant) => match found_variant.fields {
+            Some(field_list) => Ok(field_list.copy())
+            None => Err(
+              make_error_type(
+                mut state,
+                item: catalog_inference.InferenceDiagnostic.VariantWithoutFields(
+                  origin: value.id,
+                  variant: variant_name.copy(),
+                ),
+              ),
+            )
+          }
+          None => {
+            let shown = normalize_known(mut state, value_type: owner_type)
+            Err(
+              make_error_type(
+                mut state,
+                item: catalog_inference.InferenceDiagnostic.UnknownVariant(
+                  origin: value.id,
+                  type_value: own shown,
+                  variant: variant_name.copy(),
+                ),
+              ),
+            )
+          }
+        }
+      }
+      None => {
+        let shown = normalize_known(mut state, value_type: owner_type)
+        Err(
+          make_error_type(
+            mut state,
+            item: catalog_inference.InferenceDiagnostic.UnknownVariant(
+              origin: value.id,
+              type_value: own shown,
+              variant: variant_name.copy(),
+            ),
+          ),
+        )
+      }
+    }
+  }
+  let opaque_error = find_opaque_error(
+    mut state,
+    origin: core.Origin.Written(node_id: value.id),
+    type_path: type_path,
+    value_type: owner_type,
+  )
+  match fields_result {
+    Err(err) => check_arguments_alone(mut state, env: env, arguments: arguments, unknown: err)
+    Ok(fields) => {
+      let parameters = make_field_parameters(keeps_unlisted: false, fields: fields)
+      if state.yielded.get(value.id) is Some(yielded_mode) {
+        for argument in arguments {
+          mut state.yielded.insert(argument.value.id, value: yielded_mode)
+        }
+      }
+      let bare_named = types.Type.Named(item_path: type_path.copy(), arguments: [])
+      let site = match variant {
+        None => if is_tuple_type(state.interface_table, item_path: type_path) {
+          ArgumentSite.TupleConstructionSite(
+            owner: catalog_inference.Owner.TypeNamed(type_value: own bare_named),
+          )
+        } else {
+          ArgumentSite.ConstructionSite(
+            owner: catalog_inference.Owner.TypeNamed(type_value: own bare_named),
+          )
+        }
+        Some(variant_name) => ArgumentSite.ConstructionSite(
+          owner: catalog_inference.Owner.VariantName(name: variant_name.copy()),
+        )
+      }
+      match check_arguments(
+        mut state,
+        env: env,
+        site: site,
+        value: value,
+        parameters: parameters,
+        declared: parameters,
+        flatten_origin: core.Origin.Written(node_id: value.id),
+        arguments: arguments,
+        has_receiver: false,
+      ) {
+        Err(err) => err
+        Ok(checked) => match opaque_error {
+          Some(err) => err.copy()
+          None => {
+            elaborate(
+              mut state,
+              id: value.id,
+              elaboration: Elaboration.Call(
+                call: Call(
+                  callee: Callee.Constructor(
+                    type_path: type_path.copy(),
+                    variant: variant.copy(),
+                    type_arguments: own resolved_type_args,
+                  ),
+                  arguments: own checked.arguments,
+                  omitted_defaults: own checked.left_out,
+                  callee_result: owner_type.copy(),
+                  lent_mode: None,
+                ),
+              ),
+            )
+            owner_type
+          }
+        }
+      }
+    }
+  }
+}
+
+type UpdateEntry(field_path: List[syntax.Name], value: syntax.Expression)
+
+type GroupedUpdate(argument: syntax.Argument, nested: List[UpdateEntry])
+
+fn make_update_argument(entry: UpdateEntry) -> syntax.Argument {
+  let label = match entry.field_path.get(0) {
+    Some(first) => Some(first.copy())
+    None => None
+  }
+  syntax.Argument(label: own label, value: entry.value.copy())
+}
+
+fn group_updates(updates: List[UpdateEntry]) -> List[GroupedUpdate] {
+  var groups: List[GroupedUpdate] = []
+  var consumed: Set[UInt64] = Set.with_capacity(0)
+  for index in 0..updates.length() {
+    if !consumed.contains(index) {
+      let first = updates[index]
+      if first.field_path.length() <= 1 {
+        mut consumed.insert(index)
+        mut groups.push(GroupedUpdate(argument: make_update_argument(first), nested: []))
+      } else {
+        let head_name = first.field_path[0].text
+        var nested: List[UpdateEntry] = []
+        for other_index in index..updates.length() {
+          if !consumed.contains(other_index) {
+            let candidate = updates[other_index]
+            if candidate.field_path.length() >= 2 && candidate.field_path[0].text == head_name {
+              mut consumed.insert(other_index)
+              var tail_path: List[syntax.Name] = []
+              for part_index in 1..candidate.field_path.length() {
+                mut tail_path.push(candidate.field_path[part_index].copy())
+              }
+              mut nested.push(
+                UpdateEntry(field_path: own tail_path, value: candidate.value.copy()),
+              )
+            }
+          }
+        }
+        mut groups.push(GroupedUpdate(argument: make_update_argument(first), nested: own nested))
+      }
+    }
+  }
+  groups
+}
+
+fn check_updates(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  origin: core.Origin,
+  record_type: types.Type,
+  updates: List[UpdateEntry],
+) -> List[FieldPathEntry]
+  uses Panic, RunForever
+{
+  let actual_head = read_actual_head(mut state, value: value, value_type: record_type)
+  match find_record_fields(mut state, origin: origin, value_type: actual_head) {
+    Err(unknown) => {
+      var args: List[syntax.Argument] = []
+      for entry in updates {
+        mut args.push(make_update_argument(entry))
+      }
+      let _ = check_arguments_alone(mut state, env: env, arguments: args, unknown: unknown)
+      []
+    }
+    Ok(found_record) => {
+      let _ = find_opaque_error(
+        mut state,
+        origin: origin,
+        type_path: found_record.item_path,
+        value_type: record_type,
+      )
+      let parameters = make_field_parameters(keeps_unlisted: true, fields: found_record.fields)
+      let groups = group_updates(updates)
+      var group_args: List[syntax.Argument] = []
+      for group in groups {
+        mut group_args.push(group.argument.copy())
+      }
+      let zonked = state_zonk(state, value_type: record_type)
+      let match_result = match_arguments(
+        mut state,
+        site: ArgumentSite.ConstructionSite(
+          owner: catalog_inference.Owner.TypeNamed(type_value: own zonked),
+        ),
+        value: value,
+        parameters: parameters,
+        arguments: group_args,
+      )
+      if match_result.error is Some(err) {
+        let _ = check_arguments_alone(mut state, env: env, arguments: match_result.unmatched, unknown: err)
+      }
+      var paths: List[FieldPathEntry] = []
+      for pair in match_result.matched {
+        if parameters.get(pair.index) is Some(declared) {
+          let flat_type = flatten_type(
+            mut state,
+            cause: Cause.Bound(origin: origin, of_type: None),
+            value_type: declared.parameter_type,
+          )
+          let parameter = types.ParameterInfo(
+            name: declared.name.copy(),
+            mode: declared.mode,
+            parameter_type: own flat_type,
+            has_default: declared.has_default,
+          )
+          var nested_entries: List[UpdateEntry] = []
+          for group in groups {
+            if group.argument.value.id == pair.argument.value.id {
+              nested_entries = group.nested.copy()
+              break
+            }
+          }
+          if nested_entries.is_empty() {
+            let _ = check_argument(mut state, env: env, value: pair.argument.value, parameter: parameter)
+            mut paths.push(
+              FieldPathEntry(node_id: pair.argument.value.id, field_path: [parameter.name.copy()]),
+            )
+          } else {
+            let nested_origin = match pair.argument.label {
+              Some(label) => core.Origin.Written(node_id: label.id)
+              None => origin
+            }
+            let sub_paths = check_updates(
+              mut state,
+              env: env,
+              value: value,
+              origin: nested_origin,
+              record_type: parameter.parameter_type,
+              updates: nested_entries,
+            )
+            for sub in sub_paths {
+              var full_path: List[String] = [parameter.name.copy()]
+              for segment in sub.field_path {
+                mut full_path.push(segment.copy())
+              }
+              mut paths.push(FieldPathEntry(node_id: sub.node_id, field_path: own full_path))
+            }
+          }
+        }
+      }
+      paths
+    }
+  }
+}
+
+fn find_keyword_mode(state: InferenceState, call_id: UInt64) -> Option[language.Mode] {
+  var found_mode: Option[language.Mode] = None
+  for entry in state.keyword_modes {
+    if entry.node_id == call_id {
+      found_mode = Some(entry.mode)
+    }
+  }
+  found_mode
+}
+
+fn check_record_update(
+  state: mut InferenceState,
+  env: Env,
+  value: syntax.Expression,
+  base: syntax.Expression,
+  updates: List[syntax.Update],
+) -> types.Type
+  uses Panic, RunForever
+{
+  let base_type = read_checked_head(mut state, env: env, value: base)
+  match find_keyword_mode(state, call_id: value.id) {
+    None => note_owned_value(mut state, env: env, value: base)
+    Some(Mut) => {
+      if is_place(state.resolved, tables: state.tables, value: base) {
+        report(
+          mut state,
+          item: catalog_inference.InferenceDiagnostic.MutBaseOfWith(origin: base.id),
+        )
+      }
+    }
+    Some(Own) => {}
+    Some(Read) => Panic.crash("Infer: a mode keyword recorded as `Read`")
+  }
+  var written: List[UpdateEntry] = []
+  for update in updates {
+    if update.kind is FieldUpdate(path: field_path, value: update_value) {
+      mut written.push(
+        UpdateEntry(field_path: field_path.copy(), value: update_value.copy()),
+      )
+    }
+  }
+  let paths = check_updates(
+    mut state,
+    env: env,
+    value: value,
+    origin: core.Origin.Written(node_id: value.id),
+    record_type: base_type,
+    updates: written,
+  )
+  elaborate(
+    mut state,
+    id: value.id,
+    elaboration: Elaboration.RecordUpdate(paths: own paths),
+  )
+  base_type
+}
