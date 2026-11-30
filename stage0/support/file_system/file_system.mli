@@ -9,4 +9,5 @@ val write_directory_atomically : string -> (string * string) list -> unit
 val join_path : string -> string -> string
 val find_relative_path : root:string -> string -> string option
 val is_inside : directory:string -> string -> bool
+val normalize : string -> string
 val find_parent : string -> string option

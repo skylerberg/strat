@@ -51,6 +51,11 @@ let list_input_files =
     ~enters_directory:(fun ~entry ~full:_ -> not (is_skipped entry))
     ~keeps_file:(fun ~relative:_ ~entry -> is_input entry)
 
+let list_package_inputs =
+  walk
+    ~enters_directory:(fun ~entry ~full -> not (is_skipped entry || is_other_package full))
+    ~keeps_file:(fun ~relative:_ ~entry -> is_input entry && entry <> "truss.lock")
+
 let list_all_files =
   walk
     ~enters_directory:(fun ~entry:_ ~full:_ -> true)

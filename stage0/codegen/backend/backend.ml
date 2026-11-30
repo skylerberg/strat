@@ -165,27 +165,66 @@ let make_run (record : Test_report.record) =
   | Crashed -> Stopped (end_with Crashed)
 
 let unit_texts_read = Atomic.make 0
+let batch_size = 64
 
-let make_stored_source backend item ~text_hash : C_compiler.source =
-  {
-    name = Lowered.Item.to_string item;
-    text_hash;
-    read_text =
-      (fun () ->
-        Atomic.incr unit_texts_read;
-        backend.lookups.read_unit_text backend.profile item);
-  }
+let split_batches size items =
+  let rec partition batches current count = function
+    | [] -> List.rev (if current = [] then batches else List.rev current :: batches)
+    | item :: rest ->
+        if count = size then partition (List.rev current :: batches) [ item ] 1 rest
+        else partition batches (item :: current) (count + 1) rest
+  in
+  partition [] [] 0 items
+
+let make_batch_source backend index items : C_compiler.source =
+  match items with
+  | [ (item, text_hash) ] ->
+      {
+        name = Lowered.Item.to_string item;
+        text_hash;
+        read_text =
+          (fun () ->
+            Atomic.incr unit_texts_read;
+            backend.lookups.read_unit_text backend.profile item);
+      }
+  | _ ->
+      let text_hash = C_compiler.hash_text (String.concat "" ("batch-v1:" :: List.map snd items)) in
+      {
+        name = Printf.sprintf "batch %d (%d items)" index (List.length items);
+        text_hash;
+        read_text =
+          (fun () ->
+            Atomic.incr unit_texts_read;
+            let fragments = List.map (fun (item, _) -> compile_fragment backend item) items in
+            Emit_c.render_units (make_env backend) backend.profile
+              ~resolve_position:(resolve_position backend)
+              ~is_worked_on:backend.lookups.is_worked_on
+              ~find_fragment:(fun called ->
+                match backend.lookups.find_lowered called with
+                | Some (Ok (Compiled copy | Folded (_, copy))) -> Some copy
+                | Some (Ok (Evaluate _) | Error _) | None -> None)
+              fragments);
+      }
 
 let rec build ?report_progress ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   let linked = list_linked backend roots in
+  let sorted_units =
+    List.sort
+      (fun (left_item, _, _) (right_item, _, _) ->
+        String.compare (Emit_c.make_symbol left_item) (Emit_c.make_symbol right_item))
+      linked
+  in
+  let batches =
+    split_batches batch_size (List.map (fun (item, text_hash, _) -> (item, text_hash)) sorted_units)
+  in
   let sources =
     C_compiler.make_source ~name:"the runtime" (Startup.render_runtime ~tests)
-    :: List.map fst linked
+    :: List.mapi (make_batch_source backend) batches
     @ [
         C_compiler.make_source ~name:"startup" startup;
         C_compiler.make_source ~name:"sites"
           (Emit_c.render_sites_file ~resolve_position:(resolve_position backend)
-             (List.concat_map snd linked));
+             (List.concat_map (fun (_, _, sites) -> sites) linked));
       ]
   in
   match
@@ -211,8 +250,7 @@ and list_linked backend roots =
   | [] ->
       List.map
         (function
-          | Lowering.Unit { item; text_hash; sites } ->
-              (make_stored_source backend item ~text_hash, sites)
+          | Lowering.Unit { item; text_hash; sites } -> (item, text_hash, sites)
           | Evaluated { item; evaluator } -> (
               match find_run backend evaluator with
               | Some (Unfinished stop | Stopped stop) ->
