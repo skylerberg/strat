@@ -111,6 +111,10 @@ let () =
       | actual when List.mem "patterns.not_covered" actual ->
           Harness.fail "found [%s]" (String.concat "; " actual)
       | _ -> ());
+  Harness.test "a let whose type reaches an unresolved field type reports nothing more" (fun () ->
+      match list_codes Fixtures.Patterns.let_on_a_type_that_reaches_an_unresolved_field with
+      | [ "resolve.unknown_name" ] -> ()
+      | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test "code that builds a type that failed to parse reports nothing more" (fun () ->
       List.iter
         (fun argument ->
@@ -165,9 +169,10 @@ let mutually_recursive_types count =
   ^ "fn count(node: Node0) -> UInt64 {\n\
     \  match node {\n\
     \    (child1, ..) => child1.length()\n\
+    \    _ => 0\n\
     \  }\n\
      }\n"
 
 let () =
-  Harness.test "a match over many mutually recursive types visits each type once" (fun () ->
-      expect_fine (mutually_recursive_types 12))
+  Harness.test "an unreachable arm over many mutually recursive types visits each type once"
+    (fun () -> expect_one_diagnostic (mutually_recursive_types 12) "patterns.unreachable_arm")
