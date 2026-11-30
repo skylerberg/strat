@@ -128,6 +128,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
   records each fact where it has it, and no stage finds a loop in the
   control-flow graph. A stage that needs a value in another state runs the
   MIR's statements in that state.
+- **An error in a synthesized definition is a compiler bug.** The interface
+  check reports each derive that cannot be built, such as one over a field
+  that lacks the trait, on the type that derives it. A derived method's
+  type parameter has a name that a program cannot write, such as
+  `Derived_Source`, so it shadows no name of the module. A diagnostic in a
+  derived definition therefore means that the derive built wrong code. The
+  database raises it as a compiler bug, because dropping it would leave the
+  definition failed with no error to report.
 - **The values of a type have one definition.** `Types.list_value_ranges`
   gives the ranges of an integer type and of `Character`, whose two ranges
   leave out the surrogates. The pattern checker splits them, the prover
