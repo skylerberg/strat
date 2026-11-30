@@ -863,25 +863,16 @@ and walk_condition walk state (block : Mir.block) =
 
 and walk_connective walk state (connective : Language.Connective.t) left right =
   let left_true, left_false = walk_condition walk state left in
+  let enter_right = match connective with And | Implies -> left_true | Or -> left_false in
+  let right_true, right_false =
+    match enter_right with
+    | Some after_left -> walk_condition walk after_left right
+    | None -> (None, None)
+  in
   match connective with
-  | And -> (
-      match left_true with
-      | Some after_left ->
-          let right_true, right_false = walk_condition walk after_left right in
-          (right_true, join left_false right_false)
-      | None -> (None, left_false))
-  | Or -> (
-      match left_false with
-      | Some after_left ->
-          let right_true, right_false = walk_condition walk after_left right in
-          (join left_true right_true, right_false)
-      | None -> (left_true, None))
-  | Implies -> (
-      match left_true with
-      | Some after_left ->
-          let right_true, right_false = walk_condition walk after_left right in
-          (join left_false right_true, right_false)
-      | None -> (left_false, None))
+  | And -> (right_true, join left_false right_false)
+  | Or -> (join left_true right_true, right_false)
+  | Implies -> (join left_false right_true, right_false)
 
 and walk_lambda walk state body (captures : Mir.capture list) =
   let lambda = walk.lambdas.(body) in
@@ -1036,13 +1027,10 @@ and walk_statement walk state (statement : Mir.statement) =
            cases)
   | Choose { target; choice = Conditional { condition; then_; else_ } } ->
       let when_true, when_false = walk_condition walk state condition in
-      let then_end =
-        match when_true with Some tested -> [ walk_block walk tested then_ ] | None -> []
-      in
-      let else_end =
-        match when_false with Some tested -> [ walk_block walk tested else_ ] | None -> []
-      in
-      assign_choice target (then_end @ else_end)
+      assign_choice target
+        (List.filter_map
+           (fun (tested, branch) -> Option.map (fun tested -> walk_block walk tested branch) tested)
+           [ (when_true, then_); (when_false, else_) ])
   | Fork { branches; _ } ->
       List.fold_left
         (fun joined branch -> join joined (fst (walk_block walk state branch)))
