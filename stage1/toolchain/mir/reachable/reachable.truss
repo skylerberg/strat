@@ -1,0 +1,507 @@
+use mir.call_edges
+use mir.mir_builder
+use support.language
+use support.path
+use support.strongly_connected
+use type_checker.catalog_inference
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+public type InferenceFailure(
+  key: path.Key,
+  diagnostics: List[catalog_inference.InferenceDiagnostic],
+)
+
+public type DependencyGraph(
+  nodes: List[path.ItemPath],
+  node_indices: Map[path.ItemPath, UInt64],
+  references: List[List[UInt64]],
+  assumes: List[List[UInt64]],
+  runs: List[List[UInt64]],
+  has_abort_site: List[Bool],
+  is_specification_only: List[Bool],
+)
+
+type NodeEdges(
+  references: List[path.ItemPath],
+  assumes: List[path.ItemPath],
+  discovered: List[path.ItemPath],
+)
+
+fn lower_checked_key(
+  context: mut call_edges.Context,
+  inferences: infer.InferenceTable,
+  key: path.Key,
+)
+  uses Panic, RunForever
+{
+  if inferences.find_checked(key) is Some(checked) {
+    let body_part = mir_builder.build_body_part(
+      interfaces: context.interface_table,
+      item_path: key.path,
+      definition: checked.form,
+    )
+    let contract_part = mir_builder.build_contract_part(
+      interfaces: context.interface_table,
+      item_path: key.path,
+      definition: checked.form,
+    )
+    mut context.mir_table.insert_body_part(key, part: own body_part)
+    mut context.mir_table.insert_contract_part(key, part: own contract_part)
+  }
+}
+
+public fn lower_contract(
+  context: mut call_edges.Context,
+  resolutions: resolve.ResolutionTable,
+  key: path.Key,
+) -> Result[Unit, InferenceFailure]
+  uses Panic, RunForever
+{
+  if context.mir_table.find_contract_part(key) is Some(_) {
+    return Ok(Unit)
+  }
+  let checked = match infer.check_contract(context.names_table, resolutions, context.interface_table, key) {
+    Ok(outcome) => own outcome.checked
+    Err(diagnostics) => return Err(InferenceFailure(key: key.copy(), diagnostics: own diagnostics))
+  }
+  let contract_part = mir_builder.build_contract_part(
+    interfaces: context.interface_table,
+    item_path: key.path,
+    definition: checked.form,
+  )
+  mut context.mir_table.insert_contract_part(key, part: own contract_part)
+  if names.is_constant(context.names_table.read_declaration(key).kind) {
+    if context.mir_table.find_body_part(key) is None {
+      let body_part = mir_builder.build_body_part(
+        interfaces: context.interface_table,
+        item_path: key.path,
+        definition: checked.form,
+      )
+      mut context.mir_table.insert_body_part(key, part: own body_part)
+    }
+  }
+  Ok(Unit)
+}
+
+public fn lower_body(
+  context: mut call_edges.Context,
+  resolutions: resolve.ResolutionTable,
+  key: path.Key,
+) -> Result[Unit, InferenceFailure]
+  uses Panic, RunForever
+{
+  let has_body_part = context.mir_table.find_body_part(key) is Some(_)
+  let has_contract_part = context.mir_table.find_contract_part(key) is Some(_)
+  if has_body_part && has_contract_part {
+    return Ok(Unit)
+  }
+  let checked = match infer.check_body(context.names_table, resolutions, context.interface_table, key) {
+    Ok(outcome) => own outcome.checked
+    Err(diagnostics) => return Err(InferenceFailure(key: key.copy(), diagnostics: own diagnostics))
+  }
+  if !has_body_part {
+    let body_part = mir_builder.build_body_part(
+      interfaces: context.interface_table,
+      item_path: key.path,
+      definition: checked.form,
+    )
+    mut context.mir_table.insert_body_part(key, part: own body_part)
+  }
+  if !has_contract_part {
+    let contract_part = mir_builder.build_contract_part(
+      interfaces: context.interface_table,
+      item_path: key.path,
+      definition: checked.form,
+    )
+    mut context.mir_table.insert_contract_part(key, part: own contract_part)
+  }
+  Ok(Unit)
+}
+
+fn is_body_proven(context: call_edges.Context, key: path.Key) -> Bool
+  uses Panic
+{
+  let declaration_kind = context.names_table.read_declaration(key).kind
+  if names.is_constant(declaration_kind) || declaration_kind == language.DefinitionKind.LawProof {
+    return true
+  }
+  match interface.find_interface(context.interface_table, key.path) {
+    Some(item_interface) => interface.is_specification(item_interface)
+    None => false
+  }
+}
+
+fn lower_node(
+  context: mut call_edges.Context,
+  resolutions: resolve.ResolutionTable,
+  item_path: path.ItemPath,
+) -> Result[Unit, InferenceFailure]
+  uses Panic, RunForever
+{
+  let origin_path = match item_path {
+    Default(owner, ..) => owner.copy()
+    _ => item_path.copy()
+  }
+  match interface.find_form_origin(context.interface_table, context.names_table, origin_path) {
+    Some(origin_match) => match origin_match.origin {
+      Written(key) =>
+        if is_body_proven(context, key) {
+          lower_body(mut context, resolutions, key)
+        } else {
+          lower_contract(mut context, resolutions, key)
+        }
+      Inherited(key) => lower_body(mut context, resolutions, key)
+    }
+    None => Ok(Unit)
+  }
+}
+
+fn collect_argument_type_paths(argument: types.Argument, paths: mut List[path.ItemPath])
+  uses RunForever
+{
+  match argument {
+    Type(value) => collect_type_paths(value, mut paths)
+    Value(_) => {}
+  }
+}
+
+fn collect_type_paths(type_value: types.Type, paths: mut List[path.ItemPath])
+  uses RunForever
+{
+  match type_value {
+    Named(item_path, arguments) => {
+      mut paths.push(item_path.copy())
+      for argument in arguments {
+        collect_argument_type_paths(argument, mut paths)
+      }
+    }
+    Function(function_type) => {
+      for input in function_type.inputs {
+        collect_type_paths(input.value, mut paths)
+      }
+      collect_type_paths(function_type.output, mut paths)
+    }
+    Projection(base, trait_reference, ..) => {
+      collect_type_paths(base, mut paths)
+      mut paths.push(trait_reference.trait_path.copy())
+      for argument in trait_reference.trait_arguments {
+        collect_argument_type_paths(argument, mut paths)
+      }
+    }
+    _ => {}
+  }
+}
+
+fn collect_field_type_paths(
+  interface_table: interface.InterfaceTable,
+  type_path: path.ItemPath,
+  paths: mut List[path.ItemPath],
+)
+  uses RunForever
+{
+  if interface.find_type_interface(interface_table, type_path) is Some(type_interface) {
+    match type_interface.shape {
+      Record(fields) => {
+        for field in fields {
+          collect_type_paths(field.field_type, mut paths)
+        }
+      }
+      Sum(variants) => {
+        for variant in variants {
+          if variant.fields is Some(fields) {
+            for field in fields {
+              collect_type_paths(field.field_type, mut paths)
+            }
+          }
+        }
+      }
+      TodoType | BuiltinType(_) => {}
+    }
+  }
+}
+
+fn extract_node_edges(context: call_edges.Context, item_path: path.ItemPath) -> NodeEdges
+  uses Panic, RunForever
+{
+  var discovered: List[path.ItemPath] = []
+  match item_path {
+    Default(owner, ..) => {
+      if context.mir_table.find_initializer(item_path) is Some(initializer) {
+        let instance = call_edges.find_instance(context, item_path: owner)
+        for dependency in call_edges.list_dependencies(context, instance, code: initializer.form.tree) {
+          mut discovered.push(dependency.item_path.copy())
+        }
+      }
+    }
+    Method(owner, ..) => {
+      if owner is Impl(..) {
+        if interface.find_implemented_method(context.interface_table, item_path) is Some(implemented) {
+          mut discovered.push(implemented.declaration.copy())
+        }
+        if interface.find_impl_interface(context.interface_table, item_path: owner) is Some(impl_interface) {
+          mut discovered.push(impl_interface.implements.trait_path.copy())
+        }
+      }
+    }
+    Impl(..) => {
+      if interface.find_impl_interface(context.interface_table, item_path) is Some(impl_interface) {
+        mut discovered.push(impl_interface.implements.trait_path.copy())
+      }
+    }
+    _ => {}
+  }
+  collect_field_type_paths(context.interface_table, item_path, mut discovered)
+  for assumed_law in call_edges.list_assumed_laws(context, item_path) {
+    mut discovered.push(assumed_law.impl_path.copy())
+    mut discovered.push(assumed_law.trait_reference.trait_path.copy())
+  }
+  for instance_use in call_edges.list_instance_uses(context, item_path) {
+    collect_type_paths(instance_use.used.type_value, mut discovered)
+  }
+  NodeEdges(
+    references: call_edges.list_path_edges(context, item_path),
+    assumes: call_edges.list_assumed_paths(context, item_path),
+    discovered: own discovered,
+  )
+}
+
+type Nodes(
+  paths: List[path.ItemPath],
+  indices: Map[path.ItemPath, UInt64],
+  frontier: List[path.ItemPath],
+)
+
+fn Nodes.visit(mut self, item_path: path.ItemPath) {
+  if !self.indices.contains(item_path) {
+    mut self.indices.insert(item_path.copy(), self.paths.length())
+    mut self.paths.push(item_path.copy())
+    mut self.frontier.push(item_path.copy())
+  }
+}
+
+fn Nodes.visit_targets(mut self, node_edges: NodeEdges) {
+  for target in node_edges.references {
+    mut self.visit(target)
+  }
+  for target in node_edges.assumes {
+    mut self.visit(target)
+  }
+  for target in node_edges.discovered {
+    mut self.visit(target)
+  }
+}
+
+fn list_indices(nodes: Nodes, targets: List[path.ItemPath]) -> List[UInt64] {
+  var indices: List[UInt64] = List.with_capacity(targets.length())
+  for target in targets {
+    if nodes.indices.get(target) is Some(index) {
+      mut indices.push(index)
+    }
+  }
+  indices
+}
+
+fn build_graph(context: call_edges.Context, nodes: own Nodes, scanned: List[NodeEdges]) -> DependencyGraph
+  uses Panic, RunForever
+{
+  var references: List[List[UInt64]] = List.with_capacity(scanned.length())
+  var assumes: List[List[UInt64]] = List.with_capacity(scanned.length())
+  for node_edges in scanned {
+    mut references.push(list_indices(nodes, targets: node_edges.references))
+    mut assumes.push(list_indices(nodes, targets: node_edges.assumes))
+  }
+  var runs: List[List[UInt64]] = List.with_capacity(nodes.paths.length())
+  var has_abort_site: List[Bool] = List.with_capacity(nodes.paths.length())
+  var is_specification_only: List[Bool] = List.with_capacity(nodes.paths.length())
+  for item_path in nodes.paths {
+    let is_ghost = call_edges.is_specification_only(context, item_path)
+    mut is_specification_only.push(is_ghost)
+    if is_ghost {
+      mut runs.push([])
+      mut has_abort_site.push(false)
+    } else {
+      mut runs.push(list_indices(nodes, targets: call_edges.list_callees_that_run(context, item_path)))
+      mut has_abort_site.push(call_edges.has_abort_site(context, item_path))
+    }
+  }
+  DependencyGraph(
+    nodes: own nodes.paths,
+    node_indices: own nodes.indices,
+    references: own references,
+    assumes: own assumes,
+    runs: own runs,
+    has_abort_site: own has_abort_site,
+    is_specification_only: own is_specification_only,
+  )
+}
+
+public fn lower_reachable(
+  context: mut call_edges.Context,
+  resolutions: resolve.ResolutionTable,
+  inferences: infer.InferenceTable,
+  checked_keys: List[path.Key],
+  roots: List[path.ItemPath],
+) -> Result[DependencyGraph, InferenceFailure]
+  uses Panic, RunForever
+{
+  for key in checked_keys {
+    lower_checked_key(mut context, inferences, key)
+  }
+  var nodes = Nodes(paths: [], indices: Map.with_capacity(roots.length()), frontier: [])
+  for root in roots {
+    mut nodes.visit(root)
+  }
+  var scanned: List[NodeEdges] = []
+  var is_closed = false
+  while !is_closed {
+    while !nodes.frontier.is_empty() {
+      let frontier = nodes.frontier.copy()
+      nodes.frontier = []
+      for item_path in frontier {
+        lower_node(mut context, resolutions, item_path)?
+      }
+      for item_path in frontier {
+        mut nodes.visit_targets(extract_node_edges(context, item_path))
+      }
+    }
+    scanned = List.with_capacity(nodes.paths.length())
+    for item_path in nodes.paths.copy() {
+      let node_edges = extract_node_edges(context, item_path)
+      mut nodes.visit_targets(node_edges)
+      mut scanned.push(own node_edges)
+    }
+    is_closed = nodes.frontier.is_empty()
+  }
+  Ok(build_graph(context, own nodes, scanned))
+}
+
+fn list_component_paths(graph: DependencyGraph, component: List[UInt64]) -> List[path.ItemPath] {
+  var members: List[path.ItemPath] = List.with_capacity(component.length())
+  for index in component {
+    if graph.nodes.get(index) is Some(member) {
+      if !members.contains(member) {
+        mut members.push(member.copy())
+      }
+    }
+  }
+  mut members.sort_by_stable(fn(left, right) { path.compare(left, right) })
+  members
+}
+
+fn list_cyclic_groups(
+  graph: DependencyGraph,
+  successors: List[List[UInt64]],
+) -> Map[path.ItemPath, List[path.ItemPath]]
+  uses RunForever
+{
+  var roots: List[UInt64] = List.with_capacity(graph.nodes.length())
+  for index in 0..graph.nodes.length() {
+    mut roots.push(index)
+  }
+  let components = strongly_connected.list_components(
+    roots,
+    list_successors: fn(node: UInt64) {
+      match successors.get(node) {
+        Some(targets) => targets.copy()
+        None => []
+      }
+    },
+  )
+  var groups: Map[path.ItemPath, List[path.ItemPath]] = [:]
+  for component in components {
+    let is_cyclic = if component.length() > 1 {
+      true
+    } else {
+      match component.get(0) {
+        Some(single) => match successors.get(single) {
+          Some(targets) => targets.contains(single)
+          None => false
+        }
+        None => false
+      }
+    }
+    if is_cyclic {
+      let members = list_component_paths(graph, component)
+      for index in component {
+        if graph.nodes.get(index) is Some(member) {
+          mut groups.insert(member.copy(), members.copy())
+        }
+      }
+    }
+  }
+  groups
+}
+
+public fn list_recursion_groups(graph: DependencyGraph) -> Map[path.ItemPath, List[path.ItemPath]]
+  uses RunForever
+{
+  list_cyclic_groups(graph, successors: graph.references)
+}
+
+public fn list_proof_groups(graph: DependencyGraph) -> Map[path.ItemPath, List[path.ItemPath]]
+  uses RunForever
+{
+  var successors: List[List[UInt64]] = List.with_capacity(graph.nodes.length())
+  for index in 0..graph.nodes.length() {
+    var targets: List[UInt64] = []
+    if graph.references.get(index) is Some(references) {
+      for target in references {
+        mut targets.push(target)
+      }
+    }
+    if graph.assumes.get(index) is Some(assumes) {
+      for target in assumes {
+        mut targets.push(target)
+      }
+    }
+    mut successors.push(own targets)
+  }
+  list_cyclic_groups(graph, successors: successors)
+}
+
+public fn list_aborting_paths(graph: DependencyGraph) -> Set[path.ItemPath]
+  uses RunForever
+{
+  var is_aborting: List[Bool] = graph.has_abort_site.copy()
+  var is_changed = true
+  while is_changed {
+    is_changed = false
+    for index in 0..graph.nodes.length() {
+      let is_ghost = match graph.is_specification_only.get(index) {
+        Some(value) => value
+        None => true
+      }
+      let is_known = match is_aborting.get(index) {
+        Some(value) => value
+        None => true
+      }
+      if !is_ghost && !is_known {
+        var calls_aborting = false
+        if graph.runs.get(index) is Some(callees) {
+          for callee in callees {
+            if is_aborting.get(callee) is Some(true) {
+              calls_aborting = true
+            }
+          }
+        }
+        if calls_aborting && index < is_aborting.length() {
+          is_aborting[index] = true
+          is_changed = true
+        }
+      }
+    }
+  }
+  var aborting: Set[path.ItemPath] = []
+  for index in 0..graph.nodes.length() {
+    if is_aborting.get(index) is Some(true) {
+      if graph.nodes.get(index) is Some(item_path) {
+        mut aborting.insert(item_path.copy())
+      }
+    }
+  }
+  aborting
+}
