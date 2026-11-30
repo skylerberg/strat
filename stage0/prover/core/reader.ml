@@ -4,7 +4,7 @@ type exit =
   | Returns of State.function_exit
   | Breaks of State.frame
   | Continues of State.frame
-  | Leaves_iteration of { loop : Shared_types.id; frame : State.frame }
+  | Leaves_iteration of { loop : Mir.node; frame : State.frame }
   | Leaves_branch of { task : Mir.task; exit : Forks.exit }
   | Lends of State.lent_part
 

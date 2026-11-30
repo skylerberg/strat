@@ -1,6 +1,6 @@
 type place_value = One of Logic.term | Run of Logic.term * Logic.term
 
-val note_place : State.frame -> node:Shared_types.id -> origin:Source.origin -> place_value -> unit
+val note_place : State.frame -> node:Mir.node -> origin:Source.origin -> place_value -> unit
 
 val run_as_specification :
   State.frame -> (State.frame -> State.frame * 'value) -> State.frame * 'value

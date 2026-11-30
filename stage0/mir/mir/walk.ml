@@ -54,7 +54,7 @@ and visit_operand visit : Tree.operand -> unit = function
       visit_place visit origin place
   | Immediate _ -> ()
 
-let visit_target visit : Tree.operand Shared_types.target -> unit = function
+let visit_target visit : Tree.operand Tree.target -> unit = function
   | Indirect function_value -> visit_operand visit function_value
   | Function _ | Trait_method _ | Capability_method _ | Intrinsic _ -> ()
 

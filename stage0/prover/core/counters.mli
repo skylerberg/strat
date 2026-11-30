@@ -6,7 +6,7 @@ val count_recursive_costs_assumed : Query.t -> int
 val note_recursive_cost_assumed : Query.t -> unit
 val note_unbounded_method_cost : Query.t -> Logic.symbol -> Path.t -> self_type:Types.ty -> unit
 val list_unbounded_method_costs : Query.t -> Logic.term -> (Path.t * Types.ty) list
-val find_lambda_captures : Query.t -> Logic.term -> Shared_types.local list option
+val find_lambda_captures : Query.t -> Logic.term -> Mir.source_local list option
 val assumes_recursive_costs : Query.t -> Logic.term -> bool
 val read_lambda_cost : Query.t -> Logic.term -> Language.Metric.t -> Logic.term option
 val lookup_spent : State.frame -> Costs.counter -> Logic.term
@@ -57,7 +57,7 @@ val check_lambda_exits :
 val has_another_cost :
   Query.t ->
   Logic.term ->
-  captures:Shared_types.local list ->
+  captures:Mir.source_local list ->
   bounds:(Language.Metric.t * lambda_bound) list ->
   bool
 
@@ -65,6 +65,6 @@ val note_lambda :
   State.frame ->
   lambda_counters ->
   Logic.term ->
-  captures:Shared_types.local list ->
+  captures:Mir.source_local list ->
   bounds:(Language.Metric.t * lambda_bound) list ->
   unit

@@ -38,7 +38,7 @@ val make_text_match :
 val apply_specification_function :
   State.frame ->
   location:Obligation.location ->
-  Shared_types.specification_function ->
+  Mir.specification_function ->
   Logic.term list ->
   unconverted:Types.ty list ->
   types:Types.ty list ->

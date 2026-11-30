@@ -22,7 +22,7 @@ let provide (state : Lowering.state) (provided : Mir.provided list) ~can_use_tas
         ( implementation.mode,
           Targets.lower_provided_evidence state ~implementation:pointer ~site
             (List.map
-               (fun (provided : Shared_types.provided) ->
+               (fun (provided : Mir.provided_capability) ->
                  (provided.capability, provided.impl, provided.arguments))
                implementation.provides) ))
       provided

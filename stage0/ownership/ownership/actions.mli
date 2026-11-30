@@ -21,9 +21,9 @@ type action =
   | Move_out_of_lent
   | Mutate of { place : Place.t; modified : Place.t list }
   | Assign of Place.t
-  | Bind of Shared_types.local list
+  | Bind of Mir.source_local list
   | Yield_point of { views : view list; parts : Place.t list; forwarded : view list }
-  | Bind_views of { locals : Shared_types.local list; views : view list }
+  | Bind_views of { locals : Mir.source_local list; views : view list }
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list
   | Drop of dropped_owner list
@@ -44,7 +44,7 @@ type fork_join_block = { schedule : Language.Loop_mode.t; branches : position li
 type fork_join_loop = {
   schedule : Language.Loop_mode.t;
   body : position list;
-  pattern_locals : Shared_types.local list;
+  pattern_locals : Mir.source_local list;
   temporaries : Mir.local list;
 }
 

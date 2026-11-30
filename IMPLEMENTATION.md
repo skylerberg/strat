@@ -112,7 +112,9 @@ develop as well as make it easier to bootstrap the compiler in parts.
   control-flow graph, their traversals, and the parts that the database
   stores, and it depends on no interface lookup and not on `core`. The
   types that the core form and the MIR both hold, such as a local, a call
-  target, and a provided capability, are in `shared_types`. `mir_builder`
+  target, and a provided capability, are in `shared_types`, and `mir` names
+  the ones that its readers use, such as `Mir.source_local` and
+  `Mir.target`, so a reader of the MIR names `Mir` alone. `mir_builder`
   lowers the core form to the MIR, `call_edges` resolves callees and lists
   the edges of the call graph and the proof graph, and `size_change` decides
   termination. A library that only reads the MIR, such as `moves`, depends

@@ -2,7 +2,7 @@ module Lookups = Lookups
 
 type result = {
   diagnostics : Catalog.diagnostic list;
-  must_be_disjoint : (Shared_types.id list * Shared_types.id list) list;
+  must_be_disjoint : (Mir.node list * Mir.node list) list;
 }
 
 let implements_capability (lookups : Lookups.t) key =

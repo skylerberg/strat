@@ -52,7 +52,7 @@ type environment = {
   home : Names.key;
   condition : Types.condition;
   bounds : Interface.Impls.bounds;
-  disjoint : (Shared_types.id list * Shared_types.id list) list;
+  disjoint : (Mir.node list * Mir.node list) list;
   inherits_precondition : bool;
   ranking : bool;
   terminates : bool;

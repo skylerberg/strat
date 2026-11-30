@@ -7,9 +7,9 @@ type lambda_bound = {
 }
 
 type lambda_record = {
-  captures : Shared_types.local list;
+  captures : Mir.source_local list;
   mutable assumes_recursive_costs : bool;
-  mutable checked_bounds : ((Language.Metric.t * Logic.term) list * Shared_types.local list) option;
+  mutable checked_bounds : ((Language.Metric.t * Logic.term) list * Mir.source_local list) option;
   mutable costs : (Language.Metric.t * lambda_bound) list;
 }
 

@@ -21,9 +21,9 @@ type action =
   | Move_out_of_lent
   | Mutate of { place : Place.t; modified : Place.t list }
   | Assign of Place.t
-  | Bind of Shared_types.local list
+  | Bind of Mir.source_local list
   | Yield_point of { views : view list; parts : Place.t list; forwarded : view list }
-  | Bind_views of { locals : Shared_types.local list; views : view list }
+  | Bind_views of { locals : Mir.source_local list; views : view list }
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list
   | Drop of dropped_owner list
@@ -44,7 +44,7 @@ type fork_join_block = { schedule : Language.Loop_mode.t; branches : position li
 type fork_join_loop = {
   schedule : Language.Loop_mode.t;
   body : position list;
-  pattern_locals : Shared_types.local list;
+  pattern_locals : Mir.source_local list;
   temporaries : Mir.local list;
 }
 
@@ -72,7 +72,7 @@ type builder = {
   context : Context.context;
   moves : Moves.t;
   body : Mir.Graph.body;
-  captured : Shared_types.local list;
+  captured : Mir.source_local list;
   held : (Mir.local, held) Hashtbl.t;
   returned_temporaries : Mir.local list;
   loop_elements : Mir.local list;
@@ -517,8 +517,8 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
              (fun (capture : Mir.capture) -> Borrow_of { root = Local capture.local; steps = [] })
              captures)
 
-let emit_bound_value builder (local : Mir.local) (core : Shared_types.local) (value : Mir.rvalue)
-    origin ~is_var =
+let emit_bound_value builder (local : Mir.local) (source_local : Mir.source_local)
+    (value : Mir.rvalue) origin ~is_var =
   let type_ = (lookup_local_info builder local).type_ in
   let holds_views = Context.is_view builder.context type_ in
   let views =
@@ -558,7 +558,7 @@ let emit_bound_value builder (local : Mir.local) (core : Shared_types.local) (va
     match value with Operand (Borrow { place = { root = Literal _; _ }; _ }) -> true | _ -> false
   in
   if holds_views || aliases_literal || views <> [] then
-    emit builder (Bind_views { locals = [ core ]; views }) origin
+    emit builder (Bind_views { locals = [ source_local ]; views }) origin
 
 let list_returned_temporaries (body : Mir.Graph.body) =
   let returned = ref [] in

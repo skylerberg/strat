@@ -12,4 +12,4 @@ include module type of struct
   include Parts
 end
 
-val find_local_name : Shared_types.local -> string option
+val find_local_name : source_local -> string option

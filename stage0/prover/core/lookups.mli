@@ -1,7 +1,7 @@
 type t = {
   interface : Interface.Lookups.t;
   mir : Mir.lookups;
-  list_must_be_disjoint : Names.key -> (Shared_types.id list * Shared_types.id list) list;
+  list_must_be_disjoint : Names.key -> (Mir.node list * Mir.node list) list;
   list_recursion_group : Path.t -> Path.t list;
   find_termination : Path.t -> Size_change.verdict;
   may_abort : Path.t -> bool;

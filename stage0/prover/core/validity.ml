@@ -3,7 +3,7 @@ type noted_place = { origin : Source.origin; condition : Logic.term; value : pla
 
 type state = {
   valid_values : (Types.ty * Logic.term) list Tables.Term_table.t;
-  mutable noted_places : (Shared_types.id * noted_place) list;
+  mutable noted_places : (Mir.node * noted_place) list;
   has_predicate : bool Tables.Type_table.t;
 }
 

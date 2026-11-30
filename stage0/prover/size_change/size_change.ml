@@ -607,7 +607,7 @@ let record_dictionary walk ~origin signature arguments (dictionary : Call_edges.
         dictionary.assumed_methods
         (List.map strengthen alternatives)
 
-let find_signature_callee interface instance (callee : _ Shared_types.target)
+let find_signature_callee interface instance (callee : _ Mir.target)
     (resolution : Call_edges.resolution) =
   match callee with
   | Trait_method { trait; name; self_type; evidence; _ } -> (
@@ -623,8 +623,8 @@ let rec bind_generics substitution (generics : Types.generic list) arguments =
       bind_generics (Types.bind_argument generic.generic argument substitution) generics arguments
   | _ -> substitution
 
-let make_call_substitution interface instance (signature : Types.signature)
-    (callee : _ Shared_types.target) =
+let make_call_substitution interface instance (signature : Types.signature) (callee : _ Mir.target)
+    =
   let substitute_arguments arguments = List.map (Types.substitute_argument instance) arguments in
   let bind_remaining bound_by_owner arguments =
     bind_generics bound_by_owner

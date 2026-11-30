@@ -1,6 +1,6 @@
-module Local_table : Hashtbl.S with type key = Shared_types.local
+module Local_table : Hashtbl.S with type key = Mir.source_local
 
-type owned_scrutinee = { scrutinee : Shared_types.local; written : Source.origin; is_part : bool }
+type owned_scrutinee = { scrutinee : Mir.source_local; written : Source.origin; is_part : bool }
 
 module Type_table : Hashtbl.S with type key = Types.ty
 
@@ -11,8 +11,8 @@ type context = {
   package : Path.package;
   list_bounds : Interface.Impls.bounds;
   mode_keywords : (Source.node_id, Source.node_id) Hashtbl.t;
-  bare_names : (Shared_types.id, string) Hashtbl.t Lazy.t;
-  places_without_keyword : (Shared_types.id, Language.Mode.t) Hashtbl.t;
+  bare_names : (Mir.node, string) Hashtbl.t Lazy.t;
+  places_without_keyword : (Mir.node, Language.Mode.t) Hashtbl.t;
   names : string Local_table.t;
   origins : Source.origin Local_table.t;
   binding_modes : Language.Mode.t Local_table.t;
@@ -20,12 +20,12 @@ type context = {
   owned_scrutinees : owned_scrutinee Local_table.t;
   types : Types.ty Local_table.t;
   decided_types : decided_type Type_table.t;
-  mutable parameters : Shared_types.local list;
+  mutable parameters : Mir.source_local list;
   implements_capability : bool;
   is_constant : bool;
-  mutable mutable_locals : Shared_types.local list;
+  mutable mutable_locals : Mir.source_local list;
   mutable diagnostics : Catalog.diagnostic list;
-  mutable must_be_disjoint : (Shared_types.id list * Shared_types.id list) list;
+  mutable must_be_disjoint : (Mir.node list * Mir.node list) list;
 }
 
 val is_plain : context -> Types.ty -> bool

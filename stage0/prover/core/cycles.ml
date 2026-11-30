@@ -23,7 +23,7 @@ let find_group_member (frame : State.frame) callee =
   | Some _ | None -> None
 
 let is_constant_expression (code : Mir.t) =
-  let is_made_for_a_literal : Mir.operand Shared_types.target -> bool = function
+  let is_made_for_a_literal : Mir.operand Mir.target -> bool = function
     | Function { path; _ } -> Path.equal path (Well_known.make_method_path List_from_storage)
     | Trait_method { trait; _ } ->
         Path.equal trait.trait (Well_known.make_path From_elements)

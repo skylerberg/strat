@@ -25,13 +25,8 @@ type terminator =
   | Goto of block
   | Branch of { condition : Tree.operand; yes : block; no : block }
   | For of loop_head
-  | Fork of {
-      fork : Shared_types.id;
-      concurrent : bool;
-      branches : branch list;
-      join : block option;
-    }
-  | Join of { fork : Shared_types.id; next : block }
+  | Fork of { fork : Tree.node; concurrent : bool; branches : branch list; join : block option }
+  | Join of { fork : Tree.node; next : block }
   | Iteration_end of { loop : block }
   | Yield of { mode : Language.Mode.t; part : Tree.yielded; resume : block }
   | Return of Tree.operand option

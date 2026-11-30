@@ -25,8 +25,7 @@ val list_dictionary_methods : dictionary -> Path.t list
 val list_impls_of_bounds :
   Interface.Lookups.t -> (Types.ty * Types.trait_reference) list -> Path.t list * assumption list
 
-val resolve_callee :
-  Interface.Lookups.t -> Types.substitution -> 'operand Shared_types.target -> resolution
+val resolve_callee : Interface.Lookups.t -> Types.substitution -> 'operand Mir.target -> resolution
 
 val list_callee_modified_parts :
   read_signature:(Path.t -> Types.signature option) ->

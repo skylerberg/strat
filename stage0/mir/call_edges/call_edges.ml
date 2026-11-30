@@ -223,7 +223,7 @@ type resolution = {
   dictionaries : dictionary list Lazy.t;
 }
 
-let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Shared_types.target) =
+let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Mir.target) =
   match callee with
   | Function { path; instantiation } ->
       {
@@ -355,7 +355,7 @@ let list_statement_edges interface instance (statement : Mir.statement) =
         (List.concat_map
            (fun (implementation : Mir.provided) ->
              List.concat_map
-               (fun (provided : Shared_types.provided) ->
+               (fun (provided : Mir.provided_capability) ->
                  list_methods_of_evidence interface ~trait:provided.capability
                    (Impl { impl = provided.impl; substitution = provided.arguments }))
                implementation.provides)

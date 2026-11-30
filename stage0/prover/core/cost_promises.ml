@@ -6,7 +6,7 @@ type promise = {
 }
 
 type state = {
-  mutable call_targets : (Logic.term * Shared_types.local) list;
+  mutable call_targets : (Logic.term * Mir.source_local) list;
   mutable bounded_counters : Costs.counter list;
 }
 

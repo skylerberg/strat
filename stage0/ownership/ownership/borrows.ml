@@ -21,7 +21,7 @@ let outlives_function context (place : Place.t) =
 type here = {
   views : Dataflow.held_views;
   loans : Actions.loan list;
-  is_live_after : Shared_types.local -> bool;
+  is_live_after : Mir.source_local -> bool;
   is_temporary_live_after : Mir.local -> bool;
   origin : Source.origin;
 }

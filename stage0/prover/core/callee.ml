@@ -83,7 +83,7 @@ let add_restated_clauses (environment : State.environment) (method_ : trait_meth
 let bind_clauses substitution_of (clauses : State.clauses) =
   Types.combine_substitutions (substitution_of clauses) clauses.bindings
 
-let rec resolve_target (frame : State.frame) (written : _ Shared_types.target) =
+let rec resolve_target (frame : State.frame) (written : _ Mir.target) =
   let substitute_instantiation (instantiation : Types.instantiation) : Types.instantiation =
     {
       type_arguments = substitute_arguments frame instantiation.type_arguments;

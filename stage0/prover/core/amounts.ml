@@ -95,10 +95,10 @@ let find_capability_reach (frame : State.frame) ~(uses : Types.capability_set) c
     let providers = list_providers enclosing in
     let find_provider used =
       List.find_opt
-        (fun ((provider : Shared_types.provided), _) -> Path.equal provider.capability used)
+        (fun ((provider : Mir.provided_capability), _) -> Path.equal provider.capability used)
         providers
     in
-    let reach_through ((provider : Shared_types.provided), outer) =
+    let reach_through ((provider : Mir.provided_capability), outer) =
       match
         Interface.Definition.find_impl_interface frame.environment.lookups.interface provider.impl
       with

@@ -1,4 +1,4 @@
-val find_call_target : Query.t -> Logic.term -> Shared_types.local option
+val find_call_target : Query.t -> Logic.term -> Mir.source_local option
 val is_bounded : Query.t -> Costs.counter -> bool
 
 type promise = {
