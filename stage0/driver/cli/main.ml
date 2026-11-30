@@ -148,6 +148,46 @@ let build =
     (make_project_term
        Cmdliner.Term.(const (fun output () -> Program_command.build ~output) $ output))
 
+let install =
+  let path =
+    Cmdliner.Arg.(
+      value
+      & opt (some dir) None
+      & info [ "path" ] ~docv:"DIRECTORY"
+          ~doc:"Install the package from $(docv) instead of the current directory.")
+  in
+  let root =
+    Cmdliner.Arg.(
+      value
+      & opt (some string) None
+      & info [ "root" ] ~docv:"DIRECTORY"
+          ~doc:
+            "Install the program into $(docv)/bin instead of $(b,TRUSS_BIN), $(b,TRUSS_HOME)/bin, \
+             or $(b,~/.truss/bin).")
+  in
+  let name =
+    Cmdliner.Arg.(
+      value
+      & opt (some string) None
+      & info [ "name" ] ~docv:"NAME"
+          ~doc:"Install the program under $(docv) instead of the package's name.")
+  in
+  make_command "install"
+    ~doc:
+      "Check the package, build its program for release, and install it into $(b,~/.truss/bin) (or \
+       $(b,--root)/bin)."
+    ~man:
+      [
+        `S Cmdliner.Manpage.s_description;
+        `P
+          "The install directory is $(b,--root)/bin, else $(b,TRUSS_BIN), else \
+           $(b,TRUSS_HOME)/bin, else $(b,HOME)/.truss/bin.";
+      ]
+    (make_project_term
+       Cmdliner.Term.(
+         const (fun path root name () -> Program_command.install ~path ~root ~name)
+         $ path $ root $ name))
+
 let holes =
   make_command "holes"
     ~doc:
@@ -594,6 +634,7 @@ let truss =
       test;
       run;
       build;
+      install;
       holes;
       show;
       dependents;
