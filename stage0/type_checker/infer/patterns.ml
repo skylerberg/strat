@@ -10,15 +10,7 @@ type constructor =
   | Opaque_range of { start : Core.range_bound; stop : Core.range_bound; is_inclusive : bool }
 
 type space = Wild | Constructed of constructor * space list | Alternatives of space list
-
-type context = {
-  lookups : Lookups.t;
-  module_ : Path.module_;
-  mutable diagnostics : Catalog.diagnostic list;
-}
-
-let report context diagnostic =
-  context.diagnostics <- Catalog.Inference diagnostic :: context.diagnostics
+type context = { lookups : Lookups.t; module_ : Path.module_ }
 
 let read_fields context path arguments =
   Option.bind (Interface.Definition.find_type_interface context.lookups.interface path)
@@ -305,7 +297,7 @@ let read_operand_type : Core.operand -> Types.ty = function
   | Place core_place -> Core_walk.compute_place_type core_place
   | Value value -> value.type_
 
-let has_error context type_ =
+let has_error context types =
   let visited = ref [] in
   let rec contains_error = function
     | Types.Error _ | Types.Hole -> true
@@ -314,22 +306,12 @@ let has_error context type_ =
         || (not (List.exists (Path.equal path) !visited))
            &&
            let () = visited := path :: !visited in
-           let fields_have_error fields =
-             List.exists (fun (field : Types.field) -> contains_error field.field_type) fields
-           in
            match Interface.Definition.find_type_interface context.lookups.interface path with
-           | Some ({ shape = Record _; _ } as interface) ->
-               fields_have_error
-                 (Option.value ~default:[] (Types.instantiate_fields interface arguments))
-           | Some ({ shape = Sum _; _ } as interface) ->
-               List.exists
-                 (fun (variant : Types.variant) ->
-                   fields_have_error (Option.value ~default:[] variant.fields))
-                 (Option.value ~default:[] (Types.instantiate_variants interface arguments))
-           | Some { shape = Builtin_type _ | Todo_type; _ } | None -> false)
+           | Some interface -> List.exists contains_error (Types.list_field_types interface)
+           | None -> false)
     | _ -> false
   in
-  contains_error type_
+  List.exists contains_error types
 
 let rec list_or_patterns (written : Core.pattern) =
   match written.kind with
@@ -431,15 +413,15 @@ let rec names_unevaluated_constant context (written : Core.pattern) =
   | Alternatives alternatives -> List.exists (names_unevaluated_constant context) alternatives
   | Wildcard | Bind _ | Literal _ | Equal_to _ -> false
 
-let check_match context (node : Core.expression) scrutinees (arms : Core.arm list) =
-  let types = List.map read_operand_type scrutinees in
+let check_match context (node : Core.expression) types (arms : Core.arm list) =
   if
-    not
-      (List.exists (has_error context) types
-      || List.exists
-           (fun (arm : Core.arm) -> List.exists (names_unevaluated_constant context) arm.patterns)
-           arms)
-  then begin
+    List.exists
+      (fun (arm : Core.arm) -> List.exists (names_unevaluated_constant context) arm.patterns)
+      arms
+  then []
+  else begin
+    let diagnostics = ref [] in
+    let report (diagnostic : Catalog.Inference.t) = diagnostics := diagnostic :: !diagnostics in
     let rows = ref [] in
     let covering_arms = ref [] in
     List.iter
@@ -450,10 +432,10 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
           if not reachable then
             begin match find_shadowing context types !covering_arms row with
             | Some shadowing ->
-                report context
+                report
                   (Shadowing_arm
                      { arm = arm.origin; name = shadowing.name; constant = shadowing.constant })
-            | None -> report context (Unreachable_arm { arm = arm.origin })
+            | None -> report (Unreachable_arm { arm = arm.origin })
             end
           else
             List.iter
@@ -466,7 +448,7 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
                     let before = List.take index alternatives in
                     let prior = if before = [] then !rows else !rows @ [ build_row_with before ] in
                     if not (is_useful context types prior (build_row_with [ alternative ])) then
-                      report context
+                      report
                         (Unreachable_alternative
                            {
                              alternative = alternative.origin;
@@ -487,54 +469,67 @@ let check_match context (node : Core.expression) scrutinees (arms : Core.arm lis
         | Some witness -> collect_witnesses (rows @ [ witness ]) (witness :: witnesses_so_far)
         | None -> List.rev witnesses_so_far
     in
-    match collect_witnesses !rows [] with
+    (match collect_witnesses !rows [] with
     | [] -> ()
     | first :: others as all ->
-        report context
+        report
           (Not_covered
              {
                match_ = node.origin;
                witness = build_row context types first;
                other_count = List.length others;
                may_have_more = List.length all >= witness_limit;
-             })
+             }));
+    List.rev !diagnostics
   end
 
-let check_irrefutable context (written : Core.pattern) =
-  if not (has_error context written.type_) then
-    match find_witness context [ written.type_ ] [ [ build_space context written ] ] with
-    | Some witness ->
-        report context
-          (Refutable
-             {
-               pattern = written.origin;
-               witness = build_witness context written.type_ (List.hd witness);
-             })
-    | None -> ()
+let check_irrefutable context (written : Core.pattern) : Catalog.Inference.t list =
+  match find_witness context [ written.type_ ] [ [ build_space context written ] ] with
+  | Some witness ->
+      [
+        Refutable
+          {
+            pattern = written.origin;
+            witness = build_witness context written.type_ (List.hd witness);
+          };
+      ]
+  | None -> []
 
 let check_definition context (definition : Core.definition) =
+  let diagnostics = ref [] in
+  let report_unless_error types = function
+    | [] -> ()
+    | site_diagnostics ->
+        if not (has_error context types) then
+          diagnostics := List.rev_append site_diagnostics !diagnostics
+  in
+  let report_refutable (written : Core.pattern) =
+    report_unless_error [ written.type_ ] (check_irrefutable context written)
+  in
   Core_walk.walk_definition
     {
       Core_walk.ignore_all with
       expression =
         (fun (node : Core.expression) ->
           match node.kind with
-          | Match { scrutinees; arms; _ } -> check_match context node scrutinees arms
-          | Lambda { parameters; _ } -> List.iter (check_irrefutable context) parameters
+          | Match { scrutinees; arms; _ } ->
+              let types = List.map read_operand_type scrutinees in
+              report_unless_error types (check_match context node types arms)
+          | Lambda { parameters; _ } -> List.iter report_refutable parameters
           | _ -> ());
       statement =
         (fun (node : Core.statement) ->
           match node.kind with
-          | Let { pattern; else_ = None; _ } | For { pattern; _ } ->
-              check_irrefutable context pattern
+          | Let { pattern; else_ = None; _ } | For { pattern; _ } -> report_refutable pattern
           | Let { else_ = Some _; _ }
           | Evaluate _ | Assign _ | Compound_assign _ | While _ | Parallel _ | Concurrent _
           | Proof _ | Assert _ | Yield _ ->
               ());
     }
-    definition
+    definition;
+  List.rev !diagnostics
 
 let check (lookups : Lookups.t) (key : Names.key) (form : Core.t) =
-  let context = { lookups; module_ = key.module_; diagnostics = [] } in
-  check_definition context form.definition;
-  List.rev context.diagnostics
+  List.map
+    (fun diagnostic -> Catalog.Inference diagnostic)
+    (check_definition { lookups; module_ = key.module_ } form.definition)
