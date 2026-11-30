@@ -25,14 +25,16 @@ develop as well as make it easier to bootstrap the compiler in parts.
   system's SQLite library, which macOS ships and which Debian and Ubuntu
   package as `libsqlite3-dev`.
 - **The code database is a SQLite file,** `.truss/database.sqlite` in a
-  project's root. [CODE_DATABASE.md](CODE_DATABASE.md) describes its tables
-  and stages. `sqlite3 .truss/database.sqlite` reads it while a background
-  process has it open: `SELECT name FROM definition WHERE kind = 0` lists
-  the functions, `SELECT code, message FROM diagnostic` lists every
-  diagnostic, `SELECT code, shows FROM verdict WHERE proven = 0` lists the
-  obligations that the last check did not prove, and
+  project's root. `stage0/driver/database/schema.ml` declares its tables,
+  and `Kind.stages` lists its stages in the order they run.
+  `sqlite3 .truss/database.sqlite` reads it while a background process has
+  it open: `SELECT name FROM definition WHERE kind = 0` lists the
+  functions, `SELECT severity, code FROM diagnostic` lists every
+  diagnostic,
+  `SELECT name, code FROM verdict JOIN definition ON definition.id = verdict.definition WHERE proven = 0`
+  lists the obligations that the last check did not prove, and
   `SELECT stage, COUNT(*) FROM stale GROUP BY stage` counts the units that
-  wait for each stage.
+  wait for each stage, where a stage is its index in `Kind.stages`.
 - **Z3 5.3.3** runs the prover's queries, and the prover refuses any other
   version, since another could answer differently. Install it with
   `brew install z3` on macOS, or from the release's archive, and put it on
