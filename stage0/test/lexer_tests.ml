@@ -209,6 +209,13 @@ let () =
   Harness.test "braces inside an interpolation" (fun () ->
       expect_equal_lists Fun.id "interpolation" [ "{"; "a"; "}" ]
         (list_interpolation_tokens {|"${ {a} }"|} 0));
+  Harness.test "an interpolation ends at the `}` after a closer the lexer inserts" (fun () ->
+      let text = {|"${f(a{b)}" == "c"|} in
+      expect_equal_lists Fun.id "codes" [ "lexer.unclosed_bracket" ] (list_codes text);
+      expect_equal_lists Fun.id "tokens" [ {|"${}"|}; "=="; {|"c"|}; "NL" ] (list_tokens text);
+      expect_equal_lists Fun.id "interpolation"
+        [ "f"; "("; "a"; "{"; "b"; "+}"; ")" ]
+        (list_interpolation_tokens text 0));
   Harness.test "a tag touches its string" (fun () ->
       expect_tokens {|Regex"[a-z]+"|} [ {|Regex"[a-z]+"|}; "NL" ];
       expect_tokens {|Regex "x"|} [ "Regex"; {|"x"|}; "NL" ];
