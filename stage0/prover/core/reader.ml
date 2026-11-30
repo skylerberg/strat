@@ -4,7 +4,7 @@ type exit =
   | Returns of State.function_exit
   | Breaks of State.frame
   | Continues of State.frame
-  | Leaves_iteration of { loop : Core.id; frame : State.frame }
+  | Leaves_iteration of { loop : Mir.node; frame : State.frame }
   | Leaves_branch of { task : Mir.task; exit : Forks.exit }
   | Lends of State.lent_part
 
@@ -366,7 +366,7 @@ let read_operand (frame : State.frame) run (operand : Mir.operand) =
 let compute_operand_type (frame : State.frame) operand =
   Encoding.substitute_type frame (Mir.extract_operand_type operand)
 
-let find_operand_origin : Mir.operand -> Core.origin option = function
+let find_operand_origin : Mir.operand -> Source.origin option = function
   | Use { origin; _ } | Borrow { origin; _ } | Take { origin; _ } -> Some origin
   | Immediate _ -> None
 

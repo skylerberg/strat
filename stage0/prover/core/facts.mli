@@ -22,9 +22,9 @@ val add_theorem : State.frame -> because:Query.reason -> Logic.term -> unit
 val define : State.frame -> Logic.term -> Logic.term -> unit
 val assume : State.frame -> Logic.term -> unit
 val remove_panic : Types.capability_set -> Types.capability_set
-val locate : State.frame -> Core.origin -> Obligation.location
-val locate_source : State.environment -> State.source -> Core.origin -> Obligation.location
-val quote : State.source -> Core.origin -> Catalog.Prover.quoted
+val locate : State.frame -> Source.origin -> Obligation.location
+val locate_source : State.environment -> State.source -> Source.origin -> Obligation.location
+val quote : State.source -> Source.origin -> Catalog.Prover.quoted
 val is_home : State.frame -> bool
 val is_in_home_package : State.frame -> bool
 val empty_costs : State.cost_state

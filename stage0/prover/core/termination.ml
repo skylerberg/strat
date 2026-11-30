@@ -145,7 +145,7 @@ let read_entry (frame : State.frame) =
   | Some entry -> entry
   | None -> Facts.raise_bug "a recursive call is compared before the definition is entered"
 
-let reached_calls : (Core.origin * Path.t) list ref Private_state.key =
+let reached_calls : (Source.origin * Path.t) list ref Private_state.key =
   Private_state.make_key (fun () -> ref [])
 
 let makes_size_change_obligations (frame : State.frame) =

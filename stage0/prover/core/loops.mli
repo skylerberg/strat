@@ -1,5 +1,5 @@
 type while_loop = {
-  while_at : Core.origin;
+  while_at : Source.origin;
   while_clauses : Mir.loop_clause list;
   changed : State.changed_part list;
   bind_parts : State.frame -> State.frame;
@@ -15,11 +15,11 @@ type iterable =
       cursor : State.passed_place;
       cursor_type : Types.ty;
       next : Callee.t;
-      next_origin : Core.origin;
+      next_origin : Source.origin;
     }
 
 type for_loop = {
-  for_at : Core.origin;
+  for_at : Source.origin;
   for_clauses : Mir.loop_clause list;
   iterable : iterable;
   element_type : Types.ty;

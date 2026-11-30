@@ -1,5 +1,5 @@
 module Axiom_clause_table = Hashtbl.Make (Structural_key.Make (struct
-  type t = Logic.symbol * Names.key * Path.t * Core.origin
+  type t = Logic.symbol * Names.key * Path.t * Source.origin
 end))
 
 type open_axiom = {

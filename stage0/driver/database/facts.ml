@@ -173,7 +173,7 @@ let ownership_modes :
   make_body_view Ownership_modes [ "places_without_keyword"; "mode_keywords" ] (fun cells ->
       (Tracker.unmarshal cells.(0), Tracker.unmarshal cells.(1)))
 
-let ownership : (Core.id list * Core.id list) list Tracker.fact =
+let ownership : (Mir.node list * Mir.node list) list Tracker.fact =
   Tracker.make_fact ~stage:Check_ownership ~table:"ownership" ~id_column:"definition" ~fixed:[]
     ~groups:[ (Ownership, [ "must_be_disjoint" ]) ]
     ~encode:(fun pairs -> [ Tracker.marshal pairs ])

@@ -223,7 +223,7 @@ type resolution = {
   dictionaries : dictionary list Lazy.t;
 }
 
-let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Core.target) =
+let resolve_callee (interface : Interface.Lookups.t) instance (callee : _ Mir.target) =
   match callee with
   | Function { path; instantiation } ->
       {
@@ -355,7 +355,7 @@ let list_statement_edges interface instance (statement : Mir.statement) =
         (List.concat_map
            (fun (implementation : Mir.provided) ->
              List.concat_map
-               (fun (provided : Core.provided) ->
+               (fun (provided : Mir.provided_capability) ->
                  list_methods_of_evidence interface ~trait:provided.capability
                    (Impl { impl = provided.impl; substitution = provided.arguments }))
                implementation.provides)
@@ -385,7 +385,7 @@ let locate_call (statement : Mir.statement) =
 type dependency = {
   path : Path.t;
   kind : dependency_kind;
-  origin : Core.origin;
+  origin : Source.origin;
   default : Path.t option;
 }
 
@@ -393,7 +393,7 @@ type assumed_laws = {
   impl : Path.t;
   trait : Types.trait_reference;
   type_ : Types.ty;
-  origin : Core.origin option;
+  origin : Source.origin option;
   is_assumed_by_the_callee : bool;
 }
 
@@ -728,7 +728,7 @@ module Type_table = Hashtbl.Make (Structural_key.Make (struct
   type t = Types.ty
 end))
 
-type type_use = { type_ : Types.ty; origin : Core.origin option }
+type type_use = { type_ : Types.ty; origin : Source.origin option }
 
 let iter_type_parts visit type_ =
   ignore

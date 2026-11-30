@@ -35,7 +35,7 @@ val proof_group : Path.t list Tracker.fact
 val termination : Size_change.verdict Tracker.fact
 val aborts_outside_group : bool Tracker.fact
 val may_abort : bool Tracker.fact
-val ownership : (Core.id list * Core.id list) list Tracker.fact
+val ownership : (Mir.node list * Mir.node list) list Tracker.fact
 val proof : Prover.proof Tracker.fact
 val lowered : (Lowering.lowered, Lowering.unbuildable) result Tracker.fact
 val test_key : (string, Lowering.unbuildable) result Tracker.fact

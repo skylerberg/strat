@@ -13,7 +13,7 @@ val enter_head : State.frame -> t -> iterations:Logic.term option -> State.frame
 val spend_step : State.frame -> State.frame
 
 val check_iterations :
-  Core.origin ->
+  Source.origin ->
   State.frame ->
   t ->
   iterations:Logic.term option ->

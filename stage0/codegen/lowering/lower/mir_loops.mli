@@ -3,5 +3,5 @@ val lower_for_each :
   schedule:Lowering.schedule ->
   iteration:Mir.iteration ->
   each:(Lowered.place -> unit) ->
-  origin:Core.origin ->
+  origin:Source.origin ->
   unit
