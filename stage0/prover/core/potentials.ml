@@ -359,32 +359,75 @@ let rec state_potential_type (frame : State.frame) (declared : Types.ty) =
       Tables.Type_table.replace stated declared status;
       status
 
+let state_ground_buffer_potential (top_level : State.frame) declared ty term held =
+  Facts.add_theorem top_level
+    ~because:(match ty with Types.Named { path; _ } -> Proven_by path | _ -> Lemma)
+    Logic.(Validity.make_validity top_level ~assuming:true ty term ==> less_equal (int 0) held);
+  match
+    ( find_potential_clause top_level.environment ty,
+      find_buffer top_level.environment top_level.query ty )
+  with
+  | None, Some { kind; element; model_of } ->
+      let sequence = model_of term in
+      let slack = Intrinsics.make_buffer_slack ty term in
+      let length = Models.make_sequence_length element sequence in
+      (match (ty, kind) with
+      | Types.Named { path; _ }, _ when Well_known.find_builtin_type path = Some Storage ->
+          let capacity = Intrinsics.make_buffer_capacity element term in
+          Facts.add_theorem top_level ~because:(Specifies capacity)
+            (Logic.less_equal (Logic.int 0) capacity);
+          let saved = Logic.subtract (Logic.multiply (Logic.int 2) length) capacity in
+          Facts.define top_level slack
+            (Logic.ite (Logic.greater_equal saved (Logic.int 0)) saved (Logic.int 0))
+      | _, Array -> Facts.define top_level slack (Logic.int 0)
+      | _ ->
+          Facts.add_theorem top_level ~because:(Specifies slack)
+            Logic.(less_equal (int 0) slack &&& less_equal slack (multiply (int 2) length)));
+      let declared_element = find_declared_element declared ~erased:element in
+      let elements =
+        if has_potential top_level.environment top_level.query declared_element then begin
+          ignore (state_potential_type top_level declared_element);
+          sum_element_potentials top_level.query element sequence
+        end
+        else Costs.zero
+      in
+      Facts.define top_level held (Logic.add slack elements)
+  | _ -> ()
+
 let compute_potential (frame : State.frame) (declared : Types.ty) term =
   if not (has_potential frame.environment frame.query declared) then Costs.zero
   else begin
     let ty = Types.erase_views declared in
     let held = make_held_potential declared term in
-    let status = state_potential_type frame declared in
-    if status = Needs_ground && not (Logic.mentions frame.bound term) then
-      Facts.run_once_at_top_level frame (Potential_of held) begin fun top_level ->
-          match Encoding.find_constructors top_level.environment ty with
-          | Some shape -> (
-              try
-                let declared_potential = compute_declared_potential top_level ty term in
-                let declared_fields =
-                  Option.value ~default:[]
-                    (Encoding.find_declared_fields top_level.environment declared)
-                in
-                let parts =
-                  choose_by_variant ty term shape
-                    (sum_selected_parts top_level.environment top_level.query declared term
-                       declared_fields)
-                in
-                Facts.define top_level held (Logic.add declared_potential parts)
-              with Facts.Unsupported _ -> ())
-          | None -> ()
-        end;
-    held
+    match Encoding.find_constructors frame.environment ty with
+    | None ->
+        if not (Logic.mentions frame.bound term) then
+          Facts.run_once_at_top_level frame (Potential_of held) (fun top_level ->
+              state_ground_buffer_potential top_level declared ty term held)
+        else ignore (state_potential_type frame declared);
+        held
+    | Some _ ->
+        let status = state_potential_type frame declared in
+        if status = Needs_ground && not (Logic.mentions frame.bound term) then
+          Facts.run_once_at_top_level frame (Potential_of held) begin fun top_level ->
+              match Encoding.find_constructors top_level.environment ty with
+              | Some shape -> (
+                  try
+                    let declared_potential = compute_declared_potential top_level ty term in
+                    let declared_fields =
+                      Option.value ~default:[]
+                        (Encoding.find_declared_fields top_level.environment declared)
+                    in
+                    let parts =
+                      choose_by_variant ty term shape
+                        (sum_selected_parts top_level.environment top_level.query declared term
+                           declared_fields)
+                    in
+                    Facts.define top_level held (Logic.add declared_potential parts)
+                  with Facts.Unsupported _ -> ())
+              | None -> ()
+            end;
+        held
   end
 
 let rec has_elements_potential (environment : State.environment) (query : Query.t) ~seen
