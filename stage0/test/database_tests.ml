@@ -1060,6 +1060,49 @@ let () =
         (list_propagated
            ~before:[ ("app.main", write_package ~innermost_body:"missing" 1) ]
            ~after:[ ("app.main", write_package ~innermost_body:"1" 2) ]));
+  Harness.test
+    "a caller is run after a callee that another of its callees made stale, whatever the order of \
+     the units" (fun () ->
+      let prefixes = [ "first"; "second"; "third"; "fourth"; "fifth"; "sixth" ] in
+      let write_package ~leaf_elements ~outer_body =
+        String.concat ""
+          (List.map
+             (fun prefix ->
+               Printf.sprintf
+                 "fn %s_leaf() -> List[Int64] {\n\
+                 \  [%s]\n\
+                  }\n\n\
+                  fn %s_inner() -> List[Int64] {\n\
+                 \  %s_leaf()\n\
+                  }\n\n\
+                  fn %s_outer() -> List[Int64] {\n\
+                 \  %s\n\
+                  }\n\n"
+                 prefix leaf_elements prefix prefix prefix (outer_body prefix))
+             prefixes)
+      in
+      let before =
+        [
+          ( "app.main",
+            write_package ~leaf_elements:"" ~outer_body:(fun prefix ->
+                Printf.sprintf "let _ = %s_inner()\n  %s_leaf()" prefix prefix) );
+        ]
+      in
+      let after =
+        [
+          ( "app.main",
+            write_package ~leaf_elements:"1" ~outer_body:(fun prefix ->
+                Printf.sprintf "let _ = %s_leaf()\n  %s_inner()" prefix prefix) );
+        ]
+      in
+      let hot = build before in
+      ignore (propagate hot ~before ~after);
+      let lookups = Database.For_testing.make_proof_lookups hot in
+      List.iter
+        (fun prefix ->
+          if not (lookups.may_abort (make_main_path (prefix ^ "_outer"))) then
+            Harness.fail "%s_outer is known not to abort" prefix)
+        prefixes);
   Harness.test "a definition does not abort through code that never runs" (fun () ->
       let source =
         "fn doubled(text: String) -> String {\n\
