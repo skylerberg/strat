@@ -77,8 +77,8 @@ let make_command name ~doc ?(man = []) term =
 let check =
   make_command "check"
     ~doc:
-      "Report every diagnostic of the packages and of the project's packages they depend on, the \
-       prover's included."
+      "Report every diagnostic of the packages and of the project's packages they depend on. Once \
+       they have no error, prove them and report the prover's diagnostics."
     (make_project_term Cmdliner.Term.(const (fun () -> Outcome.Exit (Check_command.run ()))))
 
 let test =

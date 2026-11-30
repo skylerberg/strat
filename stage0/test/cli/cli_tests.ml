@@ -799,18 +799,29 @@ let () =
           (String.includes ~affix:"1 passed, 1 panicked" output
           && String.includes ~affix:"arithmetic overflow\n      at main.truss:5:3" output)
       then fail "%s" output);
-  test "check prints type errors before it proves" (fun () ->
+  test "check does not prove code that has a type error" (fun () ->
       let root =
         make_package
           [ ("a.truss", Fixtures.Cli.next_count); ("b.truss", Fixtures.Cli.wrong_boolean_return) ]
       in
       let status, output = run_truss [ "check"; "-C"; root ] in
       if status <> 1 then fail "status %d" status;
-      match
-        (String.find_first ~sub:"b.truss" output, String.find_first ~sub:"prover.overflow" output)
-      with
-      | Some type_error, Some overflow when type_error < overflow -> ()
-      | _ -> fail "%s" output);
+      if
+        (not (String.includes ~affix:"b.truss" output))
+        || String.includes ~affix:"prover.overflow" output
+      then fail "%s" output);
+  test "check proves code whose only diagnostics are warnings" (fun () ->
+      let root =
+        make_package
+          [ ("a.truss", Fixtures.Cli.next_count); ("b.truss", "fn helper() -> Int64 {\n  1\n}\n") ]
+      in
+      let status, output = run_truss [ "check"; "-C"; root ] in
+      if status <> 1 then fail "status %d" status;
+      if
+        not
+          (String.includes ~affix:"usage.unused_function" output
+          && String.includes ~affix:"prover.overflow" output)
+      then fail "%s" output);
   test "build refuses a program that can reach a hole in a proof" (fun () ->
       let root = make_package [ ("main.truss", Fixtures.Cli.main_with_a_todo_proof) ] in
       let status, output = run_truss [ "build"; "-C"; root ] in
