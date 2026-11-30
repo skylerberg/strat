@@ -5,21 +5,36 @@ of the compiler in Truss and comparing the result with stage0. Nothing here
 is part of the compiler, and nothing depends on it.
 
 The first part reimplemented is the front end: stage0's lexer and parser,
-with their diagnostics and fixes.
+with their diagnostics.
 
 | Path | Contents |
 |---|---|
-| `frontend/` | A Truss package: the lexer, the parser with its precedence and context checks, and a printer of the syntax tree in the format of `stage0/test/syntax_print` |
-| `compare/` | An OCaml executable that prints stage0's syntax tree, tokens, and timings in the same formats as `frontend` |
+| `frontend/` | A Truss project: the port of the front end, in the packages below |
+| `compare/` | An OCaml executable that prints stage0's syntax tree, tokens, and timings in the same formats as `port` |
 | `compare.sh` | Builds both and compares their output on every `.truss` file in the repository |
 | `tools/benchmark.py` | The standard benchmark of the two implementations |
-| `tools/` | Generators for the Unicode tables of `frontend` and for mutated copies of the corpus |
+| `tools/` | Generators for the Unicode tables of `lexer` and for mutated copies of the corpus |
+
+Each package of `frontend/` is the directory of its name:
+
+| Package | Contents | Dependencies |
+|---|---|---|
+| `source` | Source text, spans, and diagnostics | None |
+| `token` | Tokens, and the tables of names, numbers, and string literals that they index | `source` |
+| `syntax` | The syntax tree | `source`, `token` |
+| `lexer` | The lexer, with its insertion of line breaks and closing brackets | `source`, `token` |
+| `parser` | The parser, with its precedence and context checks | `source`, `syntax`, `token` |
+| `show` | A printer of the syntax tree in the format of `stage0/test/syntax_print` | `syntax` |
+| `port` | The executable, which `truss build` in `frontend/port/` writes to `frontend/port/port` | `lexer`, `parser`, `show`, `source`, `token` |
+
+The lexer and the parser are independent: `lexer.lex` returns a
+`token.Lexed`, and `parser.parse` takes one.
 
 Both executables take the same commands:
 
 | Command | Output |
 |---|---|
-| `print FILE...` | The syntax tree of each file, then its diagnostics with their notes and fixes |
+| `print FILE...` | The syntax tree of each file, then its diagnostics with their notes |
 | `tokens FILE...` | The tokens of each file, with their spans, then the lexer's diagnostics |
 | `time ROUNDS FILE...` | For each file, the best time in nanoseconds of lexing it and of parsing its tokens over `ROUNDS` runs, then the sums |
 
