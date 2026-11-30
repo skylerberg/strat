@@ -438,7 +438,7 @@ A method cannot return `mut` access to a part of `self`, because `mut`
 access is never stored, and `scores[i] += 1` needs that access. A lending
 method lends the part to the caller instead, for the rest of the caller's
 statement. Indexing a type other than a `List` or an `Array` is
-a lending method of the prelude trait `Index`, so a user's collection gets
+a lending method of the trait `core.Index`, so a user's collection gets
 the syntax of a `List`.
 
 **No code of a lending method runs after the lend.** Swift's `_read` and
@@ -656,7 +656,7 @@ Rules: [Conditions](SPECIFICATION.md#conditions).
 
 **Generic clauses can be conditional on trait bounds.** Whether
 `List.collect` terminates depends on its cursor, so it declares
-`uses RunForever unless Source: FiniteCursor`. Without conditional clauses,
+`uses RunForever unless Source: core.FiniteCursor`. Without conditional clauses,
 every generic function and its callers would need separate terminating and
 potentially diverging versions (the function coloring problem). While
 `uses Source.Uses` forwards capabilities from a type parameter's methods,
@@ -683,7 +683,7 @@ without any other capability, calls using it must be unreachable.
 | A capability method takes no value condition. | `provide` chooses the implementation at run time, so a caller's proof cannot constrain the provider's effects. |
 | `when` takes no value condition. | `requires P ==> Q` and `ensures P ==> Q` already express conditional contracts. |
 | Every function and loop clause takes a `when` condition. | Conditional contracts require conditional loop invariants and measures that call methods from the condition's bounds, such as `source.remaining()`. |
-| Associated capability sets take conditions, as `uses` does. | A cursor adapter whose `next` loops over its source can drop `RunForever` when `Source: FiniteCursor`. |
+| Associated capability sets take conditions, as `uses` does. | A cursor adapter whose `next` loops over its source can drop `RunForever` when `Source: core.FiniteCursor`. |
 | A conditional clause is checked with its bounds; the body is checked without them. | The body runs for every instantiation, while the clause describes only instantiations meeting its bounds. |
 | Conditions follow `when` or `unless`. | `if` starts a statement on a new line, and `where` stays an error because Rust uses it for caller bounds (*LLM habits*). |
 
@@ -943,7 +943,7 @@ Rules: [Ranges](SPECIFICATION.md#ranges),
 |---|---|
 | A range with no start or no end appears only in brackets. | `0..` anywhere else would allow a `for` loop with no end. |
 | Each collection has one literal form, `[a, b, c]` or `[key: value]`, which takes its type from its context. | *One spelling:* a collection that takes a literal has no `new()` and no `of(...)`. A map uses brackets because `{` starts a block. |
-| A type takes a literal by implementing `FromElements` or `FromEntries`. | User collections get the same literal syntax as standard collections, just as indexing, `for`, operators, and tagged templates use prelude traits. |
+| A type takes a literal by implementing `list.FromElements` or `map.FromEntries`. | User collections get the same literal syntax as standard collections, just as indexing, `for`, operators, and tagged templates use traits of the standard library. |
 | Distinct keys are the `requires` of `from_entries`. | A duplicate key is a failed proof for every map type. Letting the last key win would hide a mistake. A repeated element of a set drops nothing, so `from_elements` requires nothing. |
 | A string cannot be indexed. | In UTF-8, byte `i` and character `i` differ, so code says which one it means. |
 
@@ -1599,7 +1599,8 @@ in every file, so `List` or `Result` means one thing everywhere.
 
 | Rule | Reason |
 |---|---|
-| No definition can have a prelude name. | A prelude name always means one thing, so the prelude includes only pervasive types such as `Path` and omits common user names such as `Pair`. |
+| No definition can have a prelude name. | A prelude name always means one thing, so the prelude includes only names that programs write far more often than they define, such as `Result`, and omits common user names such as `Pair`, `Path`, and `Range`. |
+| A trait that gives a type syntax is written with its module, as in `core.Index`, `core.Cursor`, `core.Add`, and `text.FromTemplate`. | Only the author of a collection, number, or tag type names such a trait, and names such as `Index`, `Cursor`, `Model`, and `Template` are ones that programs want for their own types. The compiler finds the trait of `[]`, `for`, an operator, a literal, or a tagged template by its path, so the syntax needs no `use`. |
 | Every prelude name is `UpperCamelCase`. | A prelude name never conflicts with a variable or a function. |
 | The prelude changes only with a language version. | A new prelude name can conflict with a type that a package defines. |
 

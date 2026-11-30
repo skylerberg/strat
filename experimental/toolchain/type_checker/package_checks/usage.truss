@@ -1,0 +1,420 @@
+use standard_library.well_known
+use support.path
+use support.strongly_connected
+use syntax
+use type_checker.catalog_front
+use type_checker.catalog_interface
+use type_checker.core
+use type_checker.core_walk
+use type_checker.names
+use type_checker.types
+
+type InstantiationCollector(
+  owner: path.ItemPath,
+  package: path.Package,
+  edges: List[InstantiationEdge],
+)
+
+type UseCollector(
+  used: List[path.ItemPath],
+)
+
+type IndexedEdge(
+  target_id: UInt64,
+  is_growing: Bool,
+)
+
+fn argument_grows(owner: path.ItemPath, argument: types.Argument) -> Bool {
+  match argument {
+    Type(Named(arguments, ..)) => {
+      for nested in arguments {
+        match nested {
+          Type(nested_type) => {
+            let mentions_owner = types.type_exists(
+              predicate: fn(candidate) {
+                match candidate {
+                  Parameter(parameter) => parameter.owner == owner
+                  _ => false
+                }
+              },
+              type_value: nested_type,
+            )
+            if mentions_owner {
+              return true
+            }
+          }
+          Value(_) => {}
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn any_argument_grows(owner: path.ItemPath, arguments: List[types.Argument]) -> Bool {
+  for argument in arguments {
+    if argument_grows(owner, argument) {
+      return true
+    }
+  }
+  false
+}
+
+impl core_walk.Visitor for InstantiationCollector {
+  fn visit_callee(mut self, callee: core.Callee) {
+    match callee.target {
+      Function(item_path, instantiation) => {
+        if
+          path.locate_package(item_path) == self.package
+            && !instantiation.type_arguments.is_empty()
+        {
+          mut self.edges.push(
+            InstantiationEdge(
+              target: item_path.copy(),
+              grows: any_argument_grows(self.owner, arguments: instantiation.type_arguments),
+            ),
+          )
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+public fn list_instantiations(
+  key: path.Key,
+  definition: core.Definition,
+) -> List[InstantiationEdge] {
+  var collector = InstantiationCollector(
+    owner: key.path.copy(),
+    package: key.module_path.package.copy(),
+    edges: [],
+  )
+  core_walk.walk_definition(mut collector, definition)
+  collector.edges
+}
+
+public fn find_growing_cycles(
+  names_table: names.NamesTable,
+  core_table: CoreTable,
+  declarations: List[names.Declaration],
+) -> List[GrowingCycleEntry]
+  uses RunForever
+{
+  var node_ids: Map[String, UInt64] = Map.with_capacity(64)
+  var node_keys: List[path.Key] = []
+  var declaration_paths: Set[String] = Set.with_capacity(64)
+  var root_ids: List[UInt64] = []
+
+  for declaration in declarations {
+    let encoded_path = encode_item_path(declaration.key.path)
+    mut declaration_paths.insert(encoded_path.copy())
+    match node_ids.get(encoded_path) {
+      Some(existing_id) => mut root_ids.push(existing_id)
+      None => {
+        let next_id = node_keys.length()
+        mut node_ids.insert(own encoded_path, value: next_id)
+        mut node_keys.push(declaration.key.copy())
+        mut root_ids.push(next_id)
+      }
+    }
+  }
+
+  var adjacency: List[List[IndexedEdge]] = []
+  var cursor: UInt64 = 0
+  while cursor < node_keys.length() {
+    let current_key = node_keys[cursor].copy()
+    cursor = cursor + 1
+    var edges: List[IndexedEdge] = []
+    if core_table.find(current_key) is Some(core_definition) {
+      let instantiations = list_instantiations(current_key, definition: core_definition)
+      for edge in instantiations {
+        if names_table.find_key(edge.target) is Some(callee_key) {
+          let encoded_callee = encode_item_path(callee_key.path)
+          let target_id = match node_ids.get(encoded_callee) {
+            Some(existing_id) => existing_id
+            None => {
+              let next_id = node_keys.length()
+              mut node_ids.insert(own encoded_callee, value: next_id)
+              mut node_keys.push(callee_key.copy())
+              next_id
+            }
+          }
+          mut edges.push(IndexedEdge(target_id, is_growing: edge.grows))
+        }
+      }
+    }
+    mut adjacency.push(own edges)
+  }
+
+  let components = strongly_connected.list_components(
+    roots: root_ids,
+    list_successors: fn(node_id) {
+      var successors: List[UInt64] = []
+      if node_id < adjacency.length() {
+        for edge in adjacency[node_id] {
+          mut successors.push(edge.target_id)
+        }
+      }
+      successors
+    },
+  )
+
+  var component_of: Map[UInt64, UInt64] = Map.with_capacity(node_keys.length())
+  for component_index in 0..components.length() {
+    for member_id in components[component_index] {
+      mut component_of.insert(member_id, value: component_index)
+    }
+  }
+
+  var entries: List[GrowingCycleEntry] = []
+  for node_id in 0..node_keys.length() {
+    var grows_on_cycle = false
+    if component_of.get(node_id) is Some(node_component) {
+      if node_id < adjacency.length() {
+        for edge in adjacency[node_id] {
+          if edge.is_growing && component_of.get(edge.target_id) == Some(node_component) {
+            grows_on_cycle = true
+            break
+          }
+        }
+      }
+    }
+    if grows_on_cycle || declaration_paths.contains(encode_item_path(node_keys[node_id].path)) {
+      mut entries.push(
+        GrowingCycleEntry(key: node_keys[node_id].copy(), grows_on_cycle),
+      )
+    }
+  }
+
+  mut entries.sort_by_stable(fn(left, right) { path.compare(left.key.path, right: right.key.path) })
+  entries
+}
+
+fn report_growing_cycle(
+  names_table: names.NamesTable,
+  declaration: names.Declaration,
+) -> List[PlacedDiagnostic]
+  uses Panic
+{
+  [
+    place_package(
+      declaration.key,
+      diagnostic: catalog_interface.PackageDiagnostic.InstantiationCycle(
+        header: find_header(names_table.read_definition(declaration.key)),
+      ),
+    ),
+  ]
+}
+
+fn record_constant(collector: mut UseCollector, constant: core.PatternConstant) {
+  match constant {
+    NamedConstant(item_path) => mut collector.used.push(item_path.copy())
+    BooleanConstant(_) | IntegerConstant(_) | StringConstant(_) => {}
+  }
+}
+
+fn record_bound(collector: mut UseCollector, bound: core.RangeBound) {
+  match bound {
+    ConstantBound(item_path) => mut collector.used.push(item_path.copy())
+    IntegerBound(_) => {}
+  }
+}
+
+impl core_walk.Visitor for UseCollector {
+  fn visit_callee(mut self, callee: core.Callee) {
+    match callee.target {
+      Function(item_path, ..) => mut self.used.push(item_path.copy())
+      TraitMethod(..) | CapabilityMethod(..) | Intrinsic(..) | Indirect(_) => {}
+    }
+  }
+
+  fn visit_expression(mut self, expression: core.Expression) {
+    match expression.kind {
+      FunctionValue(item_path, ..) => mut self.used.push(item_path.copy())
+      _ => {}
+    }
+  }
+
+  fn visit_place(mut self, place: core.Place) {
+    match place {
+      Constant(item_path, ..) => mut self.used.push(item_path.copy())
+      Local(..) | Field(..) | Element(..) | Range(..) | Lent(_) | Temporary(_) => {}
+    }
+  }
+
+  fn visit_pattern(mut self, pattern: core.Pattern) {
+    match pattern.kind {
+      Literal(constant) => record_constant(mut self, constant)
+      EqualTo(value, ..) => record_constant(mut self, constant: value)
+      Range(start, stop, ..) => {
+        record_bound(mut self, bound: start)
+        record_bound(mut self, bound: stop)
+      }
+      Wildcard | Bind(..) | Variant(..) | Record(_) | Alternatives(_) => {}
+    }
+  }
+}
+
+public fn list_uses(definition: core.Definition) -> List[path.ItemPath] {
+  var collector = UseCollector(used: [])
+  core_walk.walk_definition(mut collector, definition)
+  collector.used
+}
+
+fn must_be_used(names_table: names.NamesTable, declaration: names.Declaration) -> Bool {
+  let is_unexported = match declaration.visibility {
+    Private | Internal => true
+    Public | PublicOpaque => false
+  }
+  let is_checked_kind = match declaration.kind {
+    Function | Method | Constant | MemberConstant => true
+    Type | Trait | Capability | Theorem | Impl | Test | LawProof => false
+  }
+  is_unexported
+    && declaration.key.ordinal == 0
+    && names_table.find_container(declaration.key) is None
+    && well_known.of_path(declaration.key.path) is None
+    && !path.is_entry_point(declaration.key.path)
+    && is_checked_kind
+}
+
+fn find_name(definition: syntax.Definition) -> UInt64
+  uses Panic
+{
+  match definition.kind {
+    Function(function_definition) => names.extract_signature_name(function_definition.signature).id
+    MethodDeclaration(signature) => names.extract_signature_name(signature).id
+    Constant(name, ..) => match name {
+      PlainName(plain_name) | MemberName(name: plain_name, ..) => plain_name.id
+    }
+    DefinitionError(name: Some(definition_name), ..) => match definition_name {
+      PlainName(plain_name) | MemberName(name: plain_name, ..) => plain_name.id
+    }
+    _ => Panic.crash("Package_checks: an unused definition that is neither a function nor a constant")
+  }
+}
+
+fn report_unused(
+  names_table: names.NamesTable,
+  declaration: names.Declaration,
+  is_named: Bool,
+) -> PlacedDiagnostic
+  uses Panic
+{
+  let kind = match declaration.kind {
+    Constant | MemberConstant => catalog_front.UnexportedKind.Constant
+    _ => catalog_front.UnexportedKind.Function
+  }
+  PlacedDiagnostic(
+    key: declaration.key.copy(),
+    diagnostic: Diagnostic.Unexported(
+      catalog_front.UnexportedDiagnostic.UnusedDefinition(
+        name: find_name(names_table.read_definition(declaration.key)),
+        definition: declaration.key.path.copy(),
+        kind,
+        is_used_by_unused: is_named,
+      ),
+    ),
+  )
+}
+
+public fn classify_uses(
+  names_table: names.NamesTable,
+  core_table: CoreTable,
+  declarations: List[names.Declaration],
+) -> List[ClassifiedUse]
+  uses RunForever
+{
+  var named_by_another: Set[String] = Set.with_capacity(64)
+  var queue: List[path.ItemPath] = []
+
+  for declaration in declarations {
+    if core_table.find(declaration.key) is Some(core_definition) {
+      let used_paths = list_uses(core_definition)
+      let is_root = !must_be_used(names_table, declaration)
+      for target_path in used_paths {
+        if !(declaration.key.path == target_path && declaration.key.ordinal == 0) {
+          mut named_by_another.insert(encode_item_path(target_path))
+        }
+        if is_root {
+          mut queue.push(target_path.copy())
+        }
+      }
+    }
+  }
+
+  var reachable: Set[String] = Set.with_capacity(64)
+  var cursor: UInt64 = 0
+  while cursor < queue.length() {
+    let current_path = queue[cursor].copy()
+    cursor = cursor + 1
+    let encoded_current = encode_item_path(current_path)
+    if mut reachable.insert_new(own encoded_current) {
+      if names_table.find_key(current_path) is Some(target_key) {
+        if core_table.find(target_key) is Some(target_definition) {
+          for next_path in list_uses(target_definition) {
+            if !reachable.contains(encode_item_path(next_path)) {
+              mut queue.push(next_path.copy())
+            }
+          }
+        }
+      }
+    }
+  }
+
+  var decided: Map[String, ClassifiedUse] = Map.with_capacity(declarations.length())
+  for declaration in declarations {
+    let encoded_path = encode_item_path(declaration.key.path)
+    let use_status = if
+      !must_be_used(names_table, declaration) || reachable.contains(encoded_path)
+    {
+      Use.Used
+    } else {
+      Use.Unused(is_named: named_by_another.contains(encoded_path))
+    }
+    let should_insert = match decided.get(encoded_path) {
+      None => true
+      Some(existing) => declaration.key.ordinal == 0 && existing.declaration.key.ordinal != 0
+    }
+    if should_insert {
+      mut decided.insert(
+        own encoded_path,
+        value: ClassifiedUse(declaration: declaration.copy(), use_status),
+      )
+    }
+  }
+
+  var classified: List[ClassifiedUse] = []
+  var seen: Set[String] = Set.with_capacity(decided.length())
+  for declaration in declarations {
+    let encoded_path = encode_item_path(declaration.key.path)
+    if mut seen.insert_new(encoded_path.copy()) {
+      if decided.get(encoded_path) is Some(entry) {
+        mut classified.push(entry.copy())
+      }
+    }
+  }
+  mut classified.sort_by_stable(fn(left, right) {
+    path.compare(left.declaration.key.path, right: right.declaration.key.path)
+  })
+  classified
+}
+
+fn check_unexported(
+  names_table: names.NamesTable,
+  use_status: Use,
+  declaration: names.Declaration,
+) -> List[PlacedDiagnostic]
+  uses Panic
+{
+  if must_be_used(names_table, declaration) {
+    match use_status {
+      Unused(is_named) => [report_unused(names_table, declaration, is_named)]
+      Used => []
+    }
+  } else {
+    []
+  }
+}

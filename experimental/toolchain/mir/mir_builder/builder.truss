@@ -1,0 +1,4222 @@
+use mir.mir
+use support.big_int
+use support.language
+use type_checker.core
+use type_checker.core_walk
+use type_checker.types
+
+type Scrutinee(place: mir.Place, origin: core.Origin, is_local: Bool)
+
+fn scrutinee_of_operand(place: mir.Place, written: core.Operand) -> Scrutinee {
+  let is_local = match written {
+    Place(Local(..)) => true
+    Place(_) | Value(_) => false
+  }
+  Scrutinee(
+    place: place.copy(),
+    origin: compute_operand_origin(written),
+    is_local: is_local,
+  )
+}
+
+fn scrutinee_of_pattern(place: mir.Place, pattern: core.Pattern) -> Scrutinee {
+  Scrutinee(place: place.copy(), origin: pattern.origin, is_local: false)
+}
+
+type InOrderState(
+  count: UInt64,
+  index: UInt64,
+  loans: List[UInt64],
+  origin: Option[core.Origin],
+)
+
+fn InOrderState.create(count: UInt64) -> InOrderState {
+  InOrderState(count: count, index: 0, loans: [], origin: None)
+}
+
+fn InOrderState.record_origin(mut self, origin: core.Origin) {
+  if self.origin is None {
+    self.origin = Some(origin)
+  }
+}
+
+fn InOrderState.step(
+  mut self,
+  emitter: mut Emitter,
+  value: mir.Operand,
+  value_type: types.Type,
+  origin: core.Origin,
+) -> mir.Operand
+  uses Panic
+{
+  mut self.record_origin(origin)
+  let slot_index = self.index
+  self.index = slot_index + 1
+  if self.count > 1 {
+    let held = mut emitter.hold_operand(value, value_type: value_type, origin: origin)
+    match held {
+      Immediate(..) | Take(..) => {}
+      _ => {
+        if slot_index + 1 < self.count {
+          let loan = mut emitter.start_loan(
+            held,
+            mode: language.Mode.Read,
+            duration: mir.LoanDuration.OperandEvaluation,
+            origin: origin,
+          )
+          mut self.loans.push(loan)
+        }
+      }
+    }
+    held
+  } else {
+    value.copy()
+  }
+}
+
+fn InOrderState.finish(self, emitter: mut Emitter) {
+  match self.origin {
+    Some(origin) => mut emitter.end_loans(self.loans, origin: origin)
+    None => {}
+  }
+}
+
+type FinalReturn = ReturnValue | ReturnUnit | ReturnNone
+  derives Equal
+
+fn emit_final_return(
+  emitter: mut Emitter,
+  mode: FinalReturn,
+  origin: core.Origin,
+  value: mir.Operand,
+)
+  uses Panic
+{
+  match mode {
+    ReturnValue => mut emitter.return_value(Some(value.copy()), origin: origin)
+    ReturnUnit => mut emitter.return_value(Some(unit_value()), origin: origin)
+    ReturnNone => mut emitter.return_value(None, origin: origin)
+  }
+}
+
+fn discard_final_return(mode: FinalReturn) -> FinalReturn {
+  match mode {
+    ReturnValue | ReturnUnit => FinalReturn.ReturnUnit
+    ReturnNone => FinalReturn.ReturnNone
+  }
+}
+
+fn holds_break(block: mir.Block) -> Bool
+  uses RunForever
+{
+  for index in 0..block.statements.length() {
+    let statement = block.statements[index]
+    match statement.kind {
+      Jump(Break) => return true
+      While(..) | For(..) => {}
+      _ => {
+        let nested = mir.list_nested_blocks(statement)
+        for nested_index in 0..nested.length() {
+          if holds_break(nested[nested_index]) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn project_place(place: mir.Place, projection: own mir.Projection) -> mir.Place {
+  var projections = place.projections.copy()
+  mut projections.push(own projection)
+  mir.Place(root: place.root.copy(), projections: own projections)
+}
+
+fn compute_core_operand_type(operand: core.Operand) -> types.Type {
+  match operand {
+    Place(place) => core_walk.compute_place_type(place)
+    Value(expression) => expression.expression_type.copy()
+  }
+}
+
+fn compute_operand_origin(operand: core.Operand) -> core.Origin {
+  match operand {
+    Place(place) => core_walk.compute_place_origin(place)
+    Value(expression) => expression.origin
+  }
+}
+
+fn runs_code(place: core.Place) -> Bool
+  uses RunForever
+{
+  match place {
+    Local(..) | Constant(..) => false
+    Field(base, ..) => runs_code(base)
+    Element(..) | Range(..) | Lent(_) | Temporary(_) => true
+  }
+}
+
+fn is_function_expression(written: core.Expression) -> Bool
+  uses RunForever
+{
+  match written.kind {
+    FunctionValue(..) | Lambda(..) => true
+    Convert(conversion: Widen, value) => is_function_expression(value)
+    _ => false
+  }
+}
+
+fn is_unit_type(value_type: types.Type) -> Bool {
+  types.equal(value_type, right: types.unit_type())
+}
+
+fn diverges(value_type: types.Type) -> Bool {
+  value_type is Never
+}
+
+fn make_field_path(place: mir.Place, fields: List[String]) -> mir.Place {
+  var current = place.copy()
+  for index in 0..fields.length() {
+    current = project_place(current, projection: mir.Projection.Field(name: fields[index].copy()))
+  }
+  current
+}
+
+fn append_uint64_list(target: mut List[UInt64], source: List[UInt64]) {
+  for index in 0..source.length() {
+    mut target.push(source[index])
+  }
+}
+
+fn list_extended_temporaries(value: core.Operand) -> List[UInt64]
+  uses RunForever
+{
+  match value {
+    Place(base) => list_extended_by_base(base)
+    Value(expression) => list_extended_by(expression)
+  }
+}
+
+fn list_extended_by_block(body: core.Block) -> List[UInt64]
+  uses RunForever
+{
+  match body.value {
+    Some(value) => list_extended_by(value)
+    None => []
+  }
+}
+
+fn list_extended_by(value: core.Expression) -> List[UInt64]
+  uses RunForever
+{
+  match value.kind {
+    Use(base) => list_extended_by_base(base)
+    Construct(fields, ..) => {
+      var extended: List[UInt64] = []
+      for index in 0..fields.length() {
+        append_uint64_list(mut extended, source: list_extended_temporaries(fields[index].value))
+      }
+      extended
+    }
+    RecordUpdate(base, updates) => {
+      var extended = list_extended_by(base)
+      for index in 0..updates.length() {
+        append_uint64_list(mut extended, source: list_extended_by(updates[index].value))
+      }
+      extended
+    }
+    CollectionLiteral(elements, construction: Array) => {
+      var extended: List[UInt64] = []
+      for index in 0..elements.length() {
+        append_uint64_list(mut extended, source: list_extended_by(elements[index]))
+      }
+      extended
+    }
+    Convert(conversion: ToView, value: viewed) => match viewed.kind {
+      Use(base) => list_extended_by_base(base)
+      _ => {
+        var extended: List[UInt64] = [viewed.id]
+        append_uint64_list(mut extended, source: list_extended_by(viewed))
+        extended
+      }
+    }
+    If(then_branch, else_branch, ..) => {
+      var extended = list_extended_by_block(then_branch)
+      match else_branch {
+        Some(else_body) => append_uint64_list(mut extended, source: list_extended_by_block(else_body))
+        None => {}
+      }
+      extended
+    }
+    Match(arms, ..) => {
+      var extended: List[UInt64] = []
+      for index in 0..arms.length() {
+        append_uint64_list(mut extended, source: list_extended_by_block(arms[index].body))
+      }
+      extended
+    }
+    Block(body) | Provide(body, ..) => list_extended_by_block(body)
+    Call(called) => {
+      var extended: List[UInt64] = []
+      for index in 0..called.lending_arguments.length() {
+        let lending = called.lending_arguments[index]
+        if lending.position < called.arguments.length() {
+          let argument = called.arguments[lending.position]
+          match argument.value {
+            Value(expression) if lending.extends_value => {
+              mut extended.push(expression.id)
+              append_uint64_list(mut extended, source: list_extended_by(expression))
+            }
+            operand => append_uint64_list(mut extended, source: list_extended_temporaries(operand))
+          }
+        }
+      }
+      extended
+    }
+    _ => []
+  }
+}
+
+fn list_extended_by_base(base: core.Place) -> List[UInt64]
+  uses RunForever
+{
+  match base {
+    Temporary(written) => {
+      var extended: List[UInt64] = [written.id]
+      append_uint64_list(mut extended, source: list_extended_by(written))
+      extended
+    }
+    Field(base: inner, ..) | Element(base: inner, ..) | Range(base: inner, ..) =>
+      list_extended_by_base(inner)
+    Local(..) | Constant(..) | Lent(_) => []
+  }
+}
+
+type LocalNameCollector(locals: List[core.Local])
+
+impl core_walk.Visitor for LocalNameCollector {
+  fn visit_place(mut self, place: core.Place) {
+    match place {
+      Local(local, ..) => mut self.locals.push(local.copy())
+      _ => {}
+    }
+  }
+}
+
+fn list_names(written: core.Expression) -> List[core.Local] {
+  var collector = LocalNameCollector(locals: [])
+  core_walk.walk_expression(mut collector, expression: written)
+  collector.locals
+}
+
+fn make_literal_place(value: language.Literal, literal_type: types.Type) -> mir.Place {
+  mir.Place(
+    root: mir.Root.Literal(value: value.copy(), literal_type: literal_type.copy()),
+    projections: [],
+  )
+}
+
+fn read_literal(
+  value: language.Literal,
+  literal_type: types.Type,
+  origin: core.Origin,
+) -> mir.Operand {
+  mir.Operand.Borrow(
+    place: make_literal_place(value, literal_type: literal_type),
+    operand_type: literal_type.copy(),
+    mode: language.Mode.Read,
+    origin: origin,
+  )
+}
+
+fn lower_pattern_constant(pattern: core.Pattern, value: core.PatternConstant) -> mir.Operand {
+  let value_type = pattern.pattern_type
+  match value {
+    BooleanConstant(boolean) => mir.Operand.Immediate(
+      value: mir.Constant.Boolean(value: boolean),
+      operand_type: value_type.copy(),
+    )
+    IntegerConstant(number) => mir.Operand.Immediate(
+      value: mir.Constant.Integer(value: number.copy()),
+      operand_type: value_type.copy(),
+    )
+    StringConstant(text) => read_literal(
+      language.Literal.Text(text: text.copy()),
+      literal_type: value_type,
+      origin: pattern.origin,
+    )
+    NamedConstant(item_path) => mir.Operand.Use(
+      place: mir.Place(
+        root: mir.Root.Constant(
+          item_path: item_path.copy(),
+          substitution: types.no_substitution(),
+        ),
+        projections: [],
+      ),
+      operand_type: value_type.copy(),
+      origin: pattern.origin,
+    )
+  }
+}
+
+fn lower_range_bound(pattern: core.Pattern, bound: core.RangeBound) -> mir.Operand {
+  let constant = match bound {
+    IntegerBound(value) => core.PatternConstant.IntegerConstant(value: value.copy())
+    ConstantBound(item_path) => core.PatternConstant.NamedConstant(item_path: item_path.copy())
+  }
+  lower_pattern_constant(pattern, value: constant)
+}
+
+fn find_compared(tested: core.Expression, statements: List[mir.Statement]) -> mir.Compared
+  uses Panic, RunForever
+{
+  if statements.is_empty() {
+    Panic.crash("compiler bug in MIR: the comparison that measures a `while` loop is missing from its condition")
+  }
+  let last_index = statements.length() - 1
+  let last = statements[last_index]
+  match tested.kind, last.kind {
+    Compare(..), Basic(Assign(value: Compare(comparison, left, right), ..)) => mir.Compared(
+      statements: statements.copy(),
+      comparison: comparison,
+      left: left.copy(),
+      right: right.copy(),
+    )
+    Connective(connective: And, left: first, ..), Choose(choice: Connective(connective: And, left: first_block, ..), ..) => {
+      var combined: List[mir.Statement] = []
+      for index in 0..last_index {
+        mut combined.push(statements[index].copy())
+      }
+      for index in 0..first_block.statements.length() {
+        mut combined.push(first_block.statements[index].copy())
+      }
+      find_compared(first, statements: combined)
+    }
+    _, _ => Panic.crash(
+      "compiler bug in MIR: the comparison that measures a `while` loop is missing from its condition",
+    )
+  }
+}
+
+fn lower_condition_block_result(emitter: mut Emitter, block: mir.Block) -> Option[mir.Block] {
+  match block.value {
+    Some(_) => Some(block.copy())
+    None => {
+      mut emitter.emit_statements(block.statements)
+      emitter.reaches = false
+      None
+    }
+  }
+}
+
+fn lower_condition_expression(
+  emitter: mut Emitter,
+  scope_id: UInt64,
+  tested: core.Expression,
+) -> Option[mir.Block]
+  uses Panic, RunForever
+{
+  let saved_condition = mut emitter.enter_condition(scope_id)
+  let saved_block = mut emitter.begin_block()
+  let value = lower_expression(mut emitter, node: tested)
+  let block = mut emitter.finish_block(own saved_block, value: value)
+  let result = lower_condition_block_result(mut emitter, block: block)
+  mut emitter.exit_condition(saved_condition)
+  result
+}
+
+type FunctionExpressionResult(operand: mir.Operand, argument: mir.FunctionArgument)
+
+fn lower_function_expression(
+  emitter: mut Emitter,
+  node: core.Expression,
+  is_argument: Bool,
+) -> Option[FunctionExpressionResult]
+  uses Panic, RunForever
+{
+  let origin = node.origin
+  match node.kind {
+    FunctionValue(item_path, instantiation) => {
+      match mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.FunctionValue(
+          item_path: item_path.copy(),
+          instantiation: instantiation.copy(),
+          is_argument: is_argument,
+        ),
+      ) {
+        Some(value) => Some(
+          FunctionExpressionResult(
+            operand: own value,
+            argument: mir.FunctionArgument.FunctionReference(
+              item_path: item_path.copy(),
+              origin: origin,
+            ),
+          ),
+        )
+        None => None
+      }
+    }
+    Lambda(parameters, captures, body, ..) => {
+      let modified_parts = match types.strip_view(node.expression_type) {
+        Function(function_type) => function_type.modified_parts.copy()
+        _ => []
+      }
+      let lambda_index = lower_lambda(
+        mut emitter,
+        origin: origin,
+        modified_parts: modified_parts,
+        parameters: parameters,
+        captures: captures,
+        body: body,
+      )
+      var lowered_captures: List[mir.Capture] = []
+      for index in 0..captures.length() {
+        let capture = captures[index]
+        let source_local = mut emitter.obtain_free_source(
+          capture.local,
+          value_type: capture.value_type,
+          origin: origin,
+        )
+        mut lowered_captures.push(
+          mir.Capture(
+            local: capture.local.copy(),
+            capture_type: capture.value_type.copy(),
+            place: make_local_place(source_local),
+          ),
+        )
+      }
+      match mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Lambda(
+          body: lambda_index,
+          captures: own lowered_captures,
+          is_argument: is_argument,
+        ),
+      ) {
+        Some(value) => Some(
+          FunctionExpressionResult(
+            operand: own value,
+            argument: mir.FunctionArgument.LambdaExpression(
+              body: lambda_index,
+              origin: origin,
+              lambda_type: node.expression_type.copy(),
+            ),
+          ),
+        )
+        None => None
+      }
+    }
+    Convert(conversion: Widen, value: converted) => {
+      match lower_function_expression(mut emitter, node: converted, is_argument: is_argument) {
+        None => None
+        Some(inner_result) => {
+          let converts_function = match converted.kind {
+            FunctionValue(..) | Lambda(..) => true
+            _ => false
+          }
+          match mut emitter.hold(
+            node.expression_type,
+            origin: origin,
+            value: mir.Rvalue.Convert(
+              conversion: core.Conversion.Widen,
+              value: own inner_result.operand,
+              converts_function_expression: converts_function,
+            ),
+          ) {
+            Some(value) => Some(
+              FunctionExpressionResult(operand: own value, argument: own inner_result.argument),
+            )
+            None => None
+          }
+        }
+      }
+    }
+    _ => Panic.crash("compiler bug in MIR: a function expression that is no function and no lambda")
+  }
+}
+
+fn lower_target(
+  emitter: mut Emitter,
+  target: core.Target[core.Operand],
+) -> Option[core.Target[mir.Operand]]
+  uses Panic, RunForever
+{
+  match target {
+    Function(item_path, instantiation) => Some(
+      core.Target.Function(item_path: item_path.copy(), instantiation: instantiation.copy()),
+    )
+    TraitMethod(trait_reference, name, self_type, instantiation, evidence) => Some(
+      core.Target.TraitMethod(
+        trait_reference: trait_reference.copy(),
+        name: name.copy(),
+        self_type: self_type.copy(),
+        instantiation: instantiation.copy(),
+        evidence: evidence.copy(),
+      ),
+    )
+    CapabilityMethod(capability_path, name) => Some(
+      core.Target.CapabilityMethod(capability_path: capability_path.copy(), name: name.copy()),
+    )
+    Intrinsic(operation, type_arguments) => Some(
+      core.Target.Intrinsic(operation: operation, type_arguments: type_arguments.copy()),
+    )
+    Indirect(value) => match lower_operand(mut emitter, mode: language.Mode.Read, passed: value) {
+      Some(lowered) => Some(core.Target.Indirect(value: own lowered))
+      None => None
+    }
+  }
+}
+
+fn lower_callee(emitter: mut Emitter, callee: core.Callee) -> Option[mir.Callee]
+  uses Panic, RunForever
+{
+  match lower_target(mut emitter, target: callee.target) {
+    Some(target) => Some(
+      mir.Callee(target: own target, used_capabilities: callee.used_capabilities.copy()),
+    )
+    None => None
+  }
+}
+
+fn lower_call(
+  emitter: mut Emitter,
+  called: core.Call,
+  node: UInt64,
+  origin: core.Origin,
+) -> Option[mir.Call]
+  uses Panic, RunForever
+{
+  let callee = match lower_callee(mut emitter, callee: called.callee) {
+    Some(lowered) => lowered
+    None => return None
+  }
+  let count = called.evaluation_order.length()
+  var order_state = InOrderState.create(count)
+  var ordered_results: List[Option[mir.Argument]] = []
+  for _ in 0..called.arguments.length() {
+    mut ordered_results.push(None)
+  }
+  for order_index in 0..count {
+    let position = called.evaluation_order[order_index]
+    let argument = called.arguments[position]
+    let arg_type = compute_core_operand_type(argument.value)
+    let arg_origin = compute_operand_origin(argument.value)
+    mut order_state.record_origin(arg_origin)
+    var evaluated_operand: Option[mir.Operand] = None
+    var function_argument: Option[mir.FunctionArgument] = None
+    match argument.value {
+      Value(written) if is_function_expression(written) => {
+        match lower_function_expression(mut emitter, node: written, is_argument: true) {
+          Some(fn_result) => {
+            evaluated_operand = Some(own fn_result.operand)
+            function_argument = Some(own fn_result.argument)
+          }
+          None => {
+            order_state.finish(mut emitter)
+            return None
+          }
+        }
+      }
+      _ => match lower_operand(mut emitter, mode: argument.mode, passed: argument.value) {
+        Some(passed) => evaluated_operand = Some(own passed)
+        None => {
+          order_state.finish(mut emitter)
+          return None
+        }
+      }
+    }
+    let evaluated = match own evaluated_operand {
+      Some(operand) => operand
+      None => Panic.crash("compiler bug in MIR: missing evaluated call argument operand")
+    }
+    let held = mut order_state.step(
+      mut emitter,
+      value: evaluated,
+      value_type: arg_type,
+      origin: arg_origin,
+    )
+    ordered_results[position] = Some(
+      mir.Argument(
+        mode: argument.mode,
+        value: own held,
+        function_argument: own function_argument,
+      ),
+    )
+  }
+  order_state.finish(mut emitter)
+  var arguments: List[mir.Argument] = []
+  for position in 0..ordered_results.length() {
+    match ordered_results[position] {
+      Some(argument) => mut arguments.push(argument.copy())
+      None => Panic.crash("compiler bug in MIR: missing evaluated call argument")
+    }
+  }
+  Some(mir.Call(callee: own callee, arguments: own arguments, node: node, origin: origin))
+}
+
+fn lower_call_value(
+  emitter: mut Emitter,
+  node: core.Expression,
+  called: core.Call,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  let origin = node.origin
+  match called.callee.target {
+    Intrinsic(operation: Scalar(scalar_op), type_arguments) => {
+      let count = called.evaluation_order.length()
+      var order_state = InOrderState.create(count)
+      var ordered_operands: List[Option[mir.Operand]] = []
+      for _ in 0..called.arguments.length() {
+        mut ordered_operands.push(None)
+      }
+      for order_index in 0..count {
+        let position = called.evaluation_order[order_index]
+        let argument = called.arguments[position]
+        let arg_type = compute_core_operand_type(argument.value)
+        let arg_origin = compute_operand_origin(argument.value)
+        mut order_state.record_origin(arg_origin)
+        match lower_operand(mut emitter, mode: argument.mode, passed: argument.value) {
+          Some(operand) => {
+            let held = mut order_state.step(
+              mut emitter,
+              value: operand,
+              value_type: arg_type,
+              origin: arg_origin,
+            )
+            ordered_operands[position] = Some(own held)
+          }
+          None => {
+            order_state.finish(mut emitter)
+            return None
+          }
+        }
+      }
+      order_state.finish(mut emitter)
+      var operands: List[mir.Operand] = []
+      for position in 0..ordered_operands.length() {
+        match ordered_operands[position] {
+          Some(operand) => mut operands.push(operand.copy())
+          None => Panic.crash("compiler bug in MIR: missing evaluated intrinsic operand")
+        }
+      }
+      mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Operation(
+          operation: scalar_op,
+          type_arguments: type_arguments.copy(),
+          operands: own operands,
+        ),
+      )
+    }
+    _ => {
+      let call = match lower_call(mut emitter, called: called, node: node.id, origin: origin) {
+        Some(lowered) => lowered
+        None => return None
+      }
+      if diverges(node.expression_type) {
+        mut emitter.emit(
+          mir.StatementKind.Basic(basic: mir.Basic.Call(destination: None, call: own call)),
+          origin: origin,
+        )
+        mut emitter.jump(mir.Jump.Unreachable, origin: origin)
+        None
+      } else if is_unit_type(node.expression_type) {
+        mut emitter.emit(
+          mir.StatementKind.Basic(basic: mir.Basic.Call(destination: None, call: own call)),
+          origin: origin,
+        )
+        Some(unit_value())
+      } else {
+        let local = mut emitter.allocate_temporary(node.expression_type, origin: origin)
+        mut emitter.emit(
+          mir.StatementKind.Basic(
+            basic: mir.Basic.Call(destination: Some(make_local_place(local)), call: own call),
+          ),
+          origin: origin,
+        )
+        Some(
+          mir.Operand.Use(
+            place: make_local_place(local),
+            operand_type: node.expression_type.copy(),
+            origin: origin,
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn lower_operands(emitter: mut Emitter, nodes: List[core.Expression]) -> Option[List[mir.Operand]]
+  uses Panic, RunForever
+{
+  var order_state = InOrderState.create(nodes.length())
+  var operands: List[mir.Operand] = []
+  for index in 0..nodes.length() {
+    let node = nodes[index]
+    mut order_state.record_origin(node.origin)
+    match lower_expression(mut emitter, node: node) {
+      Some(value) => {
+        let held = mut order_state.step(
+          mut emitter,
+          value: value,
+          value_type: node.expression_type,
+          origin: node.origin,
+        )
+        mut operands.push(own held)
+      }
+      None => {
+        order_state.finish(mut emitter)
+        return None
+      }
+    }
+  }
+  order_state.finish(mut emitter)
+  Some(own operands)
+}
+
+type OperandPair(first: mir.Operand, second: mir.Operand)
+
+fn evaluate_pair(
+  emitter: mut Emitter,
+  first: core.Expression,
+  second: core.Expression,
+) -> Option[OperandPair]
+  uses Panic, RunForever
+{
+  var order_state = InOrderState.create(2)
+  mut order_state.record_origin(first.origin)
+  let first_value = match lower_expression(mut emitter, node: first) {
+    Some(value) => mut order_state.step(
+      mut emitter,
+      value: value,
+      value_type: first.expression_type,
+      origin: first.origin,
+    )
+    None => {
+      order_state.finish(mut emitter)
+      return None
+    }
+  }
+  mut order_state.record_origin(second.origin)
+  let second_value = match lower_expression(mut emitter, node: second) {
+    Some(value) => mut order_state.step(
+      mut emitter,
+      value: value,
+      value_type: second.expression_type,
+      origin: second.origin,
+    )
+    None => {
+      order_state.finish(mut emitter)
+      return None
+    }
+  }
+  order_state.finish(mut emitter)
+  Some(OperandPair(first: own first_value, second: own second_value))
+}
+
+fn construct_fields(
+  emitter: mut Emitter,
+  fields: List[core.FieldValue],
+) -> Option[List[mir.ConstructField]]
+  uses Panic, RunForever
+{
+  var order_state = InOrderState.create(fields.length())
+  var result: List[mir.ConstructField] = []
+  for index in 0..fields.length() {
+    let field = fields[index]
+    let field_type = compute_core_operand_type(field.value)
+    let field_origin = compute_operand_origin(field.value)
+    mut order_state.record_origin(field_origin)
+    let lowered = match field.value {
+      Place(_) => Panic.crash(
+        "compiler bug in MIR: a constructor field that is a place, in a construct that no lending method lends",
+      )
+      Value(value) => match lower_expression(mut emitter, node: value) {
+        Some(operand) => operand
+        None => {
+          order_state.finish(mut emitter)
+          return None
+        }
+      }
+    }
+    let held = mut order_state.step(
+      mut emitter,
+      value: lowered,
+      value_type: field_type,
+      origin: field_origin,
+    )
+    mut result.push(mir.ConstructField(name: field.name.copy(), value: own held))
+  }
+  order_state.finish(mut emitter)
+  Some(own result)
+}
+
+fn operand_lends(part: core.Operand) -> Bool
+  uses RunForever
+{
+  match part {
+    Place(_) => true
+    Value(expression) => match expression.kind {
+      Construct(fields, ..) => {
+        for index in 0..fields.length() {
+          if operand_lends(fields[index].value) {
+            return true
+          }
+        }
+        false
+      }
+      _ => false
+    }
+  }
+}
+
+fn count_yielded_leaves(part: core.Operand) -> UInt64
+  uses RunForever
+{
+  match part {
+    Value(expression) if operand_lends(part) => match expression.kind {
+      Construct(fields, ..) => {
+        var total: UInt64 = 0
+        for index in 0..fields.length() {
+          total = total.saturating_add(count_yielded_leaves(fields[index].value))
+        }
+        total
+      }
+      _ => 1
+    }
+    _ => 1
+  }
+}
+
+fn lower_yielded_part(
+  emitter: mut Emitter,
+  order_state: mut InOrderState,
+  mode: language.Mode,
+  part: core.Operand,
+) -> Option[mir.Yielded]
+  uses Panic, RunForever
+{
+  match part {
+    Value(node) if operand_lends(part) => match node.kind {
+      Construct(variant, fields) => {
+        var lowered_fields: List[mir.YieldedField] = []
+        for index in 0..fields.length() {
+          let field = fields[index]
+          match lower_yielded_part(
+            mut emitter,
+            order_state: mut order_state,
+            mode: mode,
+            part: field.value,
+          ) {
+            Some(built) => mut lowered_fields.push(
+              mir.YieldedField(name: field.name.copy(), value: own built),
+            )
+            None => return None
+          }
+        }
+        Some(
+          mir.Yielded.Built(
+            variant: variant.copy(),
+            fields: own lowered_fields,
+            yielded_type: node.expression_type.copy(),
+          ),
+        )
+      }
+      _ => {
+        let part_type = compute_core_operand_type(part)
+        let part_origin = compute_operand_origin(part)
+        mut order_state.record_origin(part_origin)
+        match lower_operand(mut emitter, mode: mode, passed: part) {
+          Some(operand) => {
+            let held = mut order_state.step(
+              mut emitter,
+              value: operand,
+              value_type: part_type,
+              origin: part_origin,
+            )
+            Some(mir.Yielded.Part(operand: own held))
+          }
+          None => None
+        }
+      }
+    }
+    _ => {
+      let part_type = compute_core_operand_type(part)
+      let part_origin = compute_operand_origin(part)
+      mut order_state.record_origin(part_origin)
+      match lower_operand(mut emitter, mode: mode, passed: part) {
+        Some(operand) => {
+          let held = mut order_state.step(
+            mut emitter,
+            value: operand,
+            value_type: part_type,
+            origin: part_origin,
+          )
+          Some(mir.Yielded.Part(operand: own held))
+        }
+        None => None
+      }
+    }
+  }
+}
+
+fn lower_yielded(
+  emitter: mut Emitter,
+  mode: language.Mode,
+  part: core.Operand,
+) -> Option[mir.Yielded]
+  uses Panic, RunForever
+{
+  match part {
+    Value(node) if operand_lends(part) => match node.kind {
+      Construct(..) => {
+        var order_state = InOrderState.create(count_yielded_leaves(part))
+        let result = lower_yielded_part(mut emitter, order_state: mut order_state, mode: mode, part: part)
+        order_state.finish(mut emitter)
+        result
+      }
+      _ => match lower_operand(mut emitter, mode: mode, passed: part) {
+        Some(operand) => Some(mir.Yielded.Part(operand: own operand))
+        None => None
+      }
+    }
+    _ => match lower_operand(mut emitter, mode: mode, passed: part) {
+      Some(operand) => Some(mir.Yielded.Part(operand: own operand))
+      None => None
+    }
+  }
+}
+
+fn make_borrow(written: core.Place, place: mir.Place, mode: language.Mode) -> mir.Operand {
+  mir.Operand.Borrow(
+    place: place.copy(),
+    operand_type: core_walk.compute_place_type(written),
+    mode: mode,
+    origin: core_walk.compute_place_origin(written),
+  )
+}
+
+fn lower_operand(
+  emitter: mut Emitter,
+  mode: language.Mode,
+  passed: core.Operand,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  match passed {
+    Place(written) => match lower_place(mut emitter, written: written) {
+      Some(place) => Some(make_borrow(written, place: place, mode: mode))
+      None => None
+    }
+    Value(value) => match lower_expression(mut emitter, node: value) {
+      Some(operand) => {
+        if mode == language.Mode.Read {
+          Some(
+            mut emitter.extend_operand(
+              node: value.id,
+              operand: operand,
+              value_type: value.expression_type,
+              origin: value.origin,
+            ),
+          )
+        } else {
+          Some(own operand)
+        }
+      }
+      None => None
+    }
+  }
+}
+
+fn lower_held_expression(emitter: mut Emitter, value: core.Expression) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  match lower_expression(mut emitter, node: value) {
+    Some(operand) => Some(
+      mut emitter.hold_operand(operand, value_type: value.expression_type, origin: value.origin),
+    )
+    None => None
+  }
+}
+
+fn lower_lent(
+  emitter: mut Emitter,
+  lending: core.Expression,
+  duration: mir.LoanDuration,
+) -> Option[mir.Place]
+  uses Panic, RunForever
+{
+  match lending.kind {
+    Call(called) => match called.lent_mode {
+      Some(mode) => {
+        let call = match lower_call(
+          mut emitter,
+          called: called,
+          node: lending.id,
+          origin: lending.origin,
+        ) {
+          Some(lowered) => lowered
+          None => return None
+        }
+        let part = mut emitter.allocate_local(
+          mir.LocalKind.Lent(mode: mode),
+          local_type: lending.expression_type,
+          origin: lending.origin,
+        )
+        mut emitter.add_lent_part(part)
+        let first_argument = if !call.arguments.is_empty() {
+          Some(call.arguments[0].copy())
+        } else {
+          None
+        }
+        mut emitter.emit(
+          mir.StatementKind.Basic(basic: mir.Basic.Lend(part: part, call: own call)),
+          origin: lending.origin,
+        )
+        match first_argument {
+          Some(argument) => match argument.value {
+            Borrow(..) | Use(..) => {
+              let loan_mode = if argument.mode == language.Mode.Mut {
+                language.Mode.Mut
+              } else {
+                language.Mode.Read
+              }
+              let _ = mut emitter.start_loan(
+                argument.value,
+                mode: loan_mode,
+                duration: duration,
+                origin: lending.origin,
+              )
+            }
+            Take(..) | Immediate(..) => {}
+          }
+          None => {}
+        }
+        Some(make_local_place(part))
+      }
+      None => Panic.crash("compiler bug in MIR: a lent place whose call does not lend")
+    }
+    _ => Panic.crash("compiler bug in MIR: a lent place that is not a call")
+  }
+}
+
+fn lower_place(emitter: mut Emitter, written: core.Place) -> Option[mir.Place]
+  uses Panic, RunForever
+{
+  if !emitter.reaches {
+    return None
+  }
+  match written {
+    Local(local, value_type, origin) if emitter.reads_entry(local) => {
+      let entry = mut emitter.allocate_temporary(value_type, origin: origin)
+      let source_local = mut emitter.obtain_free_source(local, value_type: value_type, origin: origin)
+      mut emitter.assign(
+        make_local_place(entry),
+        value: mir.Rvalue.Specification(specification: mir.Specification.Entry(local: source_local)),
+        origin: origin,
+      )
+      Some(make_local_place(entry))
+    }
+    Local(local, value_type, origin) => {
+      let source_local = mut emitter.obtain_free_source(local, value_type: value_type, origin: origin)
+      Some(make_local_place(source_local))
+    }
+    Constant(item_path, substitution, ..) => Some(
+      mir.Place(
+        root: mir.Root.Constant(item_path: item_path.copy(), substitution: substitution.copy()),
+        projections: [],
+      ),
+    )
+    Field(base, field, ..) => match lower_place(mut emitter, written: base) {
+      Some(lowered_base) => Some(
+        project_place(lowered_base, projection: mir.Projection.Field(name: field.copy())),
+      )
+      None => None
+    }
+    Element(id, base: sequence_place, index, origin, ..) => {
+      let lowered_base = match lower_place(mut emitter, written: sequence_place) {
+        Some(place) => place
+        None => return None
+      }
+      let lowered_index = match lower_held_expression(mut emitter, value: index) {
+        Some(operand) => operand
+        None => return None
+      }
+      Some(
+        project_place(
+          lowered_base,
+          projection: mir.Projection.Element(
+            node: id,
+            index: own lowered_index,
+            sequence: core_walk.compute_place_type(sequence_place),
+            origin: origin,
+          ),
+        ),
+      )
+    }
+    Range(id, base: sequence_place, start, stop, origin, ..) => {
+      let lowered_base = match lower_place(mut emitter, written: sequence_place) {
+        Some(place) => place
+        None => return None
+      }
+      let lowered_start = match lower_held_expression(mut emitter, value: start) {
+        Some(operand) => operand
+        None => return None
+      }
+      let lowered_stop = match stop {
+        Some(stop_expr) => match lower_held_expression(mut emitter, value: stop_expr) {
+          Some(operand) => Some(own operand)
+          None => return None
+        }
+        None => None
+      }
+      Some(
+        project_place(
+          lowered_base,
+          projection: mir.Projection.Range(
+            node: id,
+            start: own lowered_start,
+            stop: own lowered_stop,
+            sequence: core_walk.compute_place_type(sequence_place),
+            origin: origin,
+          ),
+        ),
+      )
+    }
+    Lent(lending) => lower_lent(
+      mut emitter,
+      lending: lending,
+      duration: mir.LoanDuration.RestOfStatement,
+    )
+    Temporary(written_expr) => match written_expr.kind {
+      Literal(literal) => Some(make_literal_place(literal, literal_type: written_expr.expression_type))
+      _ => match lower_expression(mut emitter, node: written_expr) {
+        Some(value) => {
+          let local = mut emitter.allocate_place_temporary(
+            node: written_expr.id,
+            value_type: written_expr.expression_type,
+            origin: written_expr.origin,
+          )
+          mut emitter.assign(
+            make_local_place(local),
+            value: mir.Rvalue.Operand(value: own value),
+            origin: written_expr.origin,
+          )
+          Some(make_local_place(local))
+        }
+        None => None
+      }
+    }
+  }
+}
+
+fn lower_choice(
+  emitter: mut Emitter,
+  node: core.Expression,
+  blocks: List[mir.Block],
+  choice: own mir.Choice,
+) -> Option[mir.Operand]
+  uses Panic
+{
+  var has_value = false
+  for index in 0..blocks.length() {
+    if blocks[index].value is Some(_) {
+      has_value = true
+      break
+    }
+  }
+  let choice_type = if has_value && !diverges(node.expression_type) {
+    node.expression_type.copy()
+  } else {
+    types.unit_type()
+  }
+  let held = mut emitter.hold_choice(choice_type, origin: node.origin, choice: own choice)
+  if has_value {
+    held
+  } else {
+    emitter.reaches = false
+    None
+  }
+}
+
+fn allocate_value_local(
+  emitter: mut Emitter,
+  final_return: Option[FinalReturn],
+  node: core.Expression,
+) -> Option[UInt64]
+  uses Panic
+{
+  if (final_return is Some(_)) || is_unit_type(node.expression_type) || diverges(node.expression_type) {
+    None
+  } else {
+    Some(mut emitter.allocate_temporary(node.expression_type, origin: node.origin))
+  }
+}
+
+fn lower_truth(emitter: mut Emitter, node: core.Expression) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  match node.kind {
+    Connective(connective: Implies, left, right) => {
+      let scope_id = mut emitter.make_block_scope()
+      let left_block = match lower_condition_expression(mut emitter, scope_id: scope_id, tested: left) {
+        Some(block) => block
+        None => return None
+      }
+      let saved_block = mut emitter.begin_block()
+      let saved_condition = mut emitter.enter_condition(scope_id)
+      let right_value = lower_expression(mut emitter, node: right)
+      mut emitter.exit_condition(saved_condition)
+      let right_block = mut emitter.finish_block(own saved_block, value: right_value)
+      let result = mut emitter.hold_choice(
+        node.expression_type,
+        origin: node.origin,
+        choice: mir.Choice.Connective(
+          connective: language.Connective.Implies,
+          left: own left_block,
+          right: own right_block,
+        ),
+      )
+      mut emitter.end_scope(scope_id, origin: node.origin)
+      result
+    }
+    Connective(connective, left, right) => {
+      let saved_left = mut emitter.begin_block()
+      let left_value = lower_expression(mut emitter, node: left)
+      let left_raw = mut emitter.finish_block(own saved_left, value: left_value)
+      let left_block = match lower_condition_block_result(mut emitter, block: left_raw) {
+        Some(block) => block
+        None => return None
+      }
+      let saved_right = mut emitter.begin_block()
+      let right_value = lower_expression(mut emitter, node: right)
+      let right_block = mut emitter.finish_block(own saved_right, value: right_value)
+      mut emitter.hold_choice(
+        node.expression_type,
+        origin: node.origin,
+        choice: mir.Choice.Connective(
+          connective: connective,
+          left: own left_block,
+          right: own right_block,
+        ),
+      )
+    }
+    Matches(value, pattern) => {
+      let scrutinee = match lower_scrutinee(mut emitter, matched: value) {
+        Some(place) => place
+        None => return None
+      }
+      let saved_binds = mut emitter.enter_binding_to_statement()
+      let result = match_patterns(
+        mut emitter,
+        patterns: [pattern.copy()],
+        scrutinees: [scrutinee_of_operand(scrutinee, written: value)],
+        origin: node.origin,
+      )
+      mut emitter.exit_binding_to_statement(saved_binds)
+      result
+    }
+    _ => Panic.crash("compiler bug in MIR: a condition that is no short-circuit operator and no `is`")
+  }
+}
+
+type PendingTest(left: mir.Operand, saved: SavedBlock, origin: core.Origin)
+
+fn test_pattern(
+  emitter: mut Emitter,
+  tested: mut List[PendingTest],
+  pattern: core.Pattern,
+  scrutinee: mir.Place,
+)
+  uses Panic, RunForever
+{
+  let origin = pattern.origin
+  let read = mir.Operand.Use(
+    place: scrutinee.copy(),
+    operand_type: pattern.pattern_type.copy(),
+    origin: origin,
+  )
+  match pattern.kind {
+    Wildcard | Bind(..) => {}
+    Variant(variant, fields) => {
+      let check = mut emitter.hold(
+        types.bool_type(),
+        origin: origin,
+        value: mir.Rvalue.IsVariant(place: scrutinee.copy(), variant: variant.copy()),
+      )
+      match own check {
+        Some(left) if emitter.reaches => {
+          mut tested.push(
+            PendingTest(left: own left, saved: mut emitter.suspend_block(), origin: origin),
+          )
+        }
+        _ => {}
+      }
+      for index in 0..fields.length() {
+        let field = fields[index]
+        test_pattern(
+          mut emitter,
+          tested: mut tested,
+          pattern: field.pattern,
+          scrutinee: project_place(
+            scrutinee,
+            projection: mir.Projection.VariantField(
+              variant: variant.copy(),
+              field: field.name.copy(),
+            ),
+          ),
+        )
+      }
+    }
+    Record(fields) => {
+      for index in 0..fields.length() {
+        let field = fields[index]
+        test_pattern(
+          mut emitter,
+          tested: mut tested,
+          pattern: field.pattern,
+          scrutinee: project_place(
+            scrutinee,
+            projection: mir.Projection.Field(name: field.name.copy()),
+          ),
+        )
+      }
+    }
+    Literal(value) => {
+      let check = mut emitter.hold(
+        types.bool_type(),
+        origin: origin,
+        value: mir.Rvalue.Compare(
+          comparison: language.Comparison.Equal,
+          left: read.copy(),
+          right: lower_pattern_constant(pattern, value: value),
+        ),
+      )
+      match own check {
+        Some(left) if emitter.reaches => {
+          mut tested.push(
+            PendingTest(left: own left, saved: mut emitter.suspend_block(), origin: origin),
+          )
+        }
+        _ => {}
+      }
+    }
+    Range(start, stop, is_inclusive) => {
+      let low_check = mut emitter.hold(
+        types.bool_type(),
+        origin: origin,
+        value: mir.Rvalue.Compare(
+          comparison: language.Comparison.GreaterEqual,
+          left: read.copy(),
+          right: lower_range_bound(pattern, bound: start),
+        ),
+      )
+      match own low_check {
+        Some(left) if emitter.reaches => {
+          mut tested.push(
+            PendingTest(left: own left, saved: mut emitter.suspend_block(), origin: origin),
+          )
+        }
+        _ => {}
+      }
+      let high_comparison = if is_inclusive {
+        language.Comparison.LessEqual
+      } else {
+        language.Comparison.Less
+      }
+      let high_check = mut emitter.hold(
+        types.bool_type(),
+        origin: origin,
+        value: mir.Rvalue.Compare(
+          comparison: high_comparison,
+          left: read.copy(),
+          right: lower_range_bound(pattern, bound: stop),
+        ),
+      )
+      match own high_check {
+        Some(left) if emitter.reaches => {
+          mut tested.push(
+            PendingTest(left: own left, saved: mut emitter.suspend_block(), origin: origin),
+          )
+        }
+        _ => {}
+      }
+    }
+    EqualTo(value, equal) => match lower_callee(mut emitter, callee: equal) {
+      Some(callee) if emitter.reaches => {
+        let local = mut emitter.allocate_temporary(types.bool_type(), origin: origin)
+        mut emitter.emit(
+          mir.StatementKind.Basic(
+            basic: mir.Basic.Call(
+              destination: Some(make_local_place(local)),
+              call: mir.Call(
+                callee: own callee,
+                arguments: [
+                  mir.Argument(
+                    mode: language.Mode.Read,
+                    value: mir.Operand.Borrow(
+                      place: scrutinee.copy(),
+                      operand_type: pattern.pattern_type.copy(),
+                      mode: language.Mode.Read,
+                      origin: origin,
+                    ),
+                    function_argument: None,
+                  ),
+                  mir.Argument(
+                    mode: language.Mode.Read,
+                    value: lower_pattern_constant(pattern, value: value),
+                    function_argument: None,
+                  ),
+                ],
+                node: pattern.id,
+                origin: origin,
+              ),
+            ),
+          ),
+          origin: origin,
+        )
+        let left = mir.Operand.Use(
+          place: make_local_place(local),
+          operand_type: types.bool_type(),
+          origin: origin,
+        )
+        if emitter.reaches {
+          mut tested.push(
+            PendingTest(left: own left, saved: mut emitter.suspend_block(), origin: origin),
+          )
+        }
+      }
+      _ => {}
+    }
+    Alternatives(_) =>
+      Panic.crash("compiler bug in MIR: alternatives are expanded before they are tested")
+  }
+}
+
+fn bind_pattern(
+  emitter: mut Emitter,
+  pattern: core.Pattern,
+  scrutinee: mir.Place,
+  scrutinee_origin: core.Origin,
+  is_owned: Bool = false,
+  is_local_scrutinee: Bool = false,
+)
+  uses Panic, RunForever
+{
+  match pattern.kind {
+    Wildcard if mir.is_in_sequence(scrutinee) => {
+      let _ = mut emitter.hold_operand(
+        mir.Operand.Borrow(
+          place: scrutinee.copy(),
+          operand_type: pattern.pattern_type.copy(),
+          mode: language.Mode.Read,
+          origin: scrutinee_origin,
+        ),
+        value_type: pattern.pattern_type,
+        origin: pattern.origin,
+      )
+    }
+    Wildcard | Literal(_) | Range(..) | EqualTo(..) => {}
+    Bind(local, is_var, mode, may_alias) => {
+      let bound_mode = if is_owned { language.Mode.Own } else { mode }
+      let bound = mut emitter.bind_source(
+        local,
+        mode: bound_mode,
+        value_type: pattern.pattern_type,
+        origin: pattern.origin,
+        is_var: is_var,
+      )
+      if may_alias {
+        mut emitter.note_may_alias(bound)
+      }
+      if is_local_scrutinee {
+        mut emitter.note_bound_from_a_local(bound)
+      }
+      match mode {
+        Read | Mut if !is_owned && emitter.reaches => mut emitter.note_bound_to_place(bound)
+        _ => {}
+      }
+      mut emitter.emit(
+        mir.StatementKind.Basic(basic: mir.Basic.Live(locals: [bound])),
+        origin: pattern.origin,
+      )
+      let assigned_operand = match mode {
+        Own => mir.Operand.Use(
+          place: scrutinee.copy(),
+          operand_type: pattern.pattern_type.copy(),
+          origin: scrutinee_origin,
+        )
+        Read | Mut if is_owned => mir.Operand.Use(
+          place: scrutinee.copy(),
+          operand_type: pattern.pattern_type.copy(),
+          origin: scrutinee_origin,
+        )
+        Read | Mut => mir.Operand.Borrow(
+          place: scrutinee.copy(),
+          operand_type: pattern.pattern_type.copy(),
+          mode: mode,
+          origin: scrutinee_origin,
+        )
+      }
+      mut emitter.assign(
+        make_local_place(bound),
+        value: mir.Rvalue.Operand(value: own assigned_operand),
+        origin: pattern.origin,
+      )
+    }
+    Variant(variant, fields) => {
+      for index in 0..fields.length() {
+        let field = fields[index]
+        bind_pattern(
+          mut emitter,
+          pattern: field.pattern,
+          scrutinee: project_place(
+            scrutinee,
+            projection: mir.Projection.VariantField(
+              variant: variant.copy(),
+              field: field.name.copy(),
+            ),
+          ),
+          scrutinee_origin: scrutinee_origin,
+          is_owned: is_owned,
+          is_local_scrutinee: is_local_scrutinee,
+        )
+      }
+    }
+    Record(fields) => {
+      for index in 0..fields.length() {
+        let field = fields[index]
+        bind_pattern(
+          mut emitter,
+          pattern: field.pattern,
+          scrutinee: project_place(
+            scrutinee,
+            projection: mir.Projection.Field(name: field.name.copy()),
+          ),
+          scrutinee_origin: scrutinee_origin,
+          is_owned: is_owned,
+          is_local_scrutinee: is_local_scrutinee,
+        )
+      }
+    }
+    Alternatives(_) =>
+      Panic.crash("compiler bug in MIR: alternatives are expanded before they are bound")
+  }
+}
+
+fn lower_pattern_tests(
+  emitter: mut Emitter,
+  patterns: List[core.Pattern],
+  scrutinees: List[Scrutinee],
+  is_owned: Bool,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  var tested: List[PendingTest] = []
+  for index in 0..patterns.length() {
+    test_pattern(
+      mut emitter,
+      tested: mut tested,
+      pattern: patterns[index],
+      scrutinee: scrutinees[index].place,
+    )
+  }
+  for index in 0..patterns.length() {
+    let scrutinee = scrutinees[index]
+    bind_pattern(
+      mut emitter,
+      pattern: patterns[index],
+      scrutinee: scrutinee.place,
+      scrutinee_origin: scrutinee.origin,
+      is_owned: is_owned,
+      is_local_scrutinee: scrutinee.is_local,
+    )
+  }
+  var holds: Option[mir.Operand] = Some(
+    mir.Operand.Immediate(
+      value: mir.Constant.Boolean(value: true),
+      operand_type: types.bool_type(),
+    ),
+  )
+  var cursor = tested.length()
+  while cursor > 0 {
+    cursor = cursor - 1
+    let pending = tested[cursor]
+    let statements = mut emitter.resume_block(pending.saved.copy())
+    match holds {
+      None => holds = None
+      Some(Immediate(value: Boolean(true), ..)) if statements.is_empty() => {
+        holds = Some(pending.left.copy())
+      }
+      Some(right_operand) => {
+        holds = mut emitter.hold_choice(
+          types.bool_type(),
+          origin: pending.origin,
+          choice: mir.Choice.Connective(
+            connective: language.Connective.And,
+            left: mir.Block(statements: [], value: Some(pending.left.copy())),
+            right: mir.Block(statements: own statements, value: Some(right_operand.copy())),
+          ),
+        )
+      }
+    }
+  }
+  holds
+}
+
+fn expand_single_pattern(pattern: core.Pattern) -> List[core.Pattern]
+  uses RunForever
+{
+  match pattern.kind {
+    Alternatives(alternatives) => {
+      var result: List[core.Pattern] = []
+      for index in 0..alternatives.length() {
+        let expanded = expand_single_pattern(alternatives[index])
+        for inner_index in 0..expanded.length() {
+          mut result.push(expanded[inner_index].copy())
+        }
+      }
+      result
+    }
+    Variant(variant, fields) => {
+      let expanded_fields = expand_field_patterns(fields)
+      var result: List[core.Pattern] = []
+      for index in 0..expanded_fields.length() {
+        mut result.push(
+          core.Pattern(
+            id: pattern.id,
+            origin: pattern.origin,
+            pattern_type: pattern.pattern_type.copy(),
+            kind: core.PatternKind.Variant(
+              variant: variant.copy(),
+              fields: expanded_fields[index].copy(),
+            ),
+          ),
+        )
+      }
+      result
+    }
+    Record(fields) => {
+      let expanded_fields = expand_field_patterns(fields)
+      var result: List[core.Pattern] = []
+      for index in 0..expanded_fields.length() {
+        mut result.push(
+          core.Pattern(
+            id: pattern.id,
+            origin: pattern.origin,
+            pattern_type: pattern.pattern_type.copy(),
+            kind: core.PatternKind.Record(fields: expanded_fields[index].copy()),
+          ),
+        )
+      }
+      result
+    }
+    _ => [pattern.copy()]
+  }
+}
+
+fn expand_field_patterns(fields: List[core.FieldPattern]) -> List[List[core.FieldPattern]]
+  uses RunForever
+{
+  var combinations: List[List[core.FieldPattern]] = [[]]
+  var cursor = fields.length()
+  while cursor > 0
+    invariant cursor <= fields.length()
+  {
+    cursor = cursor - 1
+    let field = fields[cursor]
+    let expanded_inner = expand_single_pattern(field.pattern)
+    var next_combinations: List[List[core.FieldPattern]] = []
+    for inner_index in 0..expanded_inner.length() {
+      for rest_index in 0..combinations.length() {
+        var entry: List[core.FieldPattern] = [
+          core.FieldPattern(name: field.name.copy(), pattern: expanded_inner[inner_index].copy()),
+        ]
+        let rest = combinations[rest_index]
+        for item_index in 0..rest.length() {
+          mut entry.push(rest[item_index].copy())
+        }
+        mut next_combinations.push(own entry)
+      }
+    }
+    combinations = own next_combinations
+  }
+  combinations
+}
+
+fn expand_patterns(patterns: List[core.Pattern]) -> List[List[core.Pattern]]
+  uses RunForever
+{
+  var combinations: List[List[core.Pattern]] = [[]]
+  var cursor = patterns.length()
+  while cursor > 0
+    invariant cursor <= patterns.length()
+  {
+    cursor = cursor - 1
+    let expanded = expand_single_pattern(patterns[cursor])
+    var next_combinations: List[List[core.Pattern]] = []
+    for inner_index in 0..expanded.length() {
+      for rest_index in 0..combinations.length() {
+        var entry: List[core.Pattern] = [expanded[inner_index].copy()]
+        let rest = combinations[rest_index]
+        for item_index in 0..rest.length() {
+          mut entry.push(rest[item_index].copy())
+        }
+        mut next_combinations.push(own entry)
+      }
+    }
+    combinations = own next_combinations
+  }
+  combinations
+}
+
+fn lower_pattern_alternatives(
+  emitter: mut Emitter,
+  alternatives: List[List[core.Pattern]],
+  start_index: UInt64,
+  scrutinees: List[Scrutinee],
+  covers: Bool,
+  is_owned: Bool,
+  origin: core.Origin,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  if start_index >= alternatives.length() {
+    Panic.crash("compiler bug in MIR: a pattern with no alternative")
+  }
+  let current = alternatives[start_index]
+  if start_index + 1 == alternatives.length() {
+    if covers {
+      for index in 0..current.length() {
+        let scrutinee = scrutinees[index]
+        bind_pattern(
+          mut emitter,
+          pattern: current[index],
+          scrutinee: scrutinee.place,
+          scrutinee_origin: scrutinee.origin,
+          is_owned: is_owned,
+          is_local_scrutinee: scrutinee.is_local,
+        )
+      }
+      Some(
+        mir.Operand.Immediate(
+          value: mir.Constant.Boolean(value: true),
+          operand_type: types.bool_type(),
+        ),
+      )
+    } else {
+      lower_pattern_tests(
+        mut emitter,
+        patterns: current,
+        scrutinees: scrutinees,
+        is_owned: is_owned,
+      )
+    }
+  } else {
+    let saved_left = mut emitter.begin_block()
+    let left_value = lower_pattern_tests(
+      mut emitter,
+      patterns: current,
+      scrutinees: scrutinees,
+      is_owned: is_owned,
+    )
+    let left_raw = mut emitter.finish_block(own saved_left, value: left_value)
+    let left_block = match lower_condition_block_result(mut emitter, block: left_raw) {
+      Some(block) => block
+      None => return None
+    }
+    let saved_right = mut emitter.begin_block()
+    let right_value = lower_pattern_alternatives(
+      mut emitter,
+      alternatives: alternatives,
+      start_index: start_index + 1,
+      scrutinees: scrutinees,
+      covers: covers,
+      is_owned: is_owned,
+      origin: origin,
+    )
+    let right_block = mut emitter.finish_block(own saved_right, value: right_value)
+    mut emitter.hold_choice(
+      types.bool_type(),
+      origin: origin,
+      choice: mir.Choice.Connective(
+        connective: language.Connective.Or,
+        left: own left_block,
+        right: own right_block,
+      ),
+    )
+  }
+}
+
+fn match_patterns(
+  emitter: mut Emitter,
+  patterns: List[core.Pattern],
+  scrutinees: List[Scrutinee],
+  origin: core.Origin,
+  covers: Bool = false,
+  is_owned: Bool = false,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  let expanded = expand_patterns(patterns)
+  lower_pattern_alternatives(
+    mut emitter,
+    alternatives: expanded,
+    start_index: 0,
+    scrutinees: scrutinees,
+    covers: covers,
+    is_owned: is_owned,
+    origin: origin,
+  )
+}
+
+fn lower_scrutinee(emitter: mut Emitter, matched: core.Operand) -> Option[mir.Place]
+  uses Panic, RunForever
+{
+  match matched {
+    Place(written) => lower_place(mut emitter, written: written)
+    Value(value) => match lower_expression(mut emitter, node: value) {
+      Some(operand) => {
+        let local = mut emitter.allocate_temporary(
+          compute_core_operand_type(matched),
+          origin: compute_operand_origin(matched),
+        )
+        mut emitter.assign(
+          make_local_place(local),
+          value: mir.Rvalue.Operand(value: own operand),
+          origin: compute_operand_origin(matched),
+        )
+        Some(make_local_place(local))
+      }
+      None => None
+    }
+  }
+}
+
+fn lower_scrutinee_place(
+  emitter: mut Emitter,
+  value: mir.Operand,
+  value_type: types.Type,
+  origin: core.Origin,
+) -> mir.Place
+  uses Panic
+{
+  match value {
+    Borrow(place, ..) => place.copy()
+    Use(place, ..) => {
+      if place.projections.is_empty() {
+        match place.root {
+          Local(local) if emitter.lookup_local_info(local).kind == mir.LocalKind.Temporary =>
+            return place.copy()
+          _ => {}
+        }
+      }
+      let local = mut emitter.allocate_temporary(value_type, origin: origin)
+      mut emitter.assign(
+        make_local_place(local),
+        value: mir.Rvalue.Operand(value: value.copy()),
+        origin: origin,
+      )
+      make_local_place(local)
+    }
+    Take(..) | Immediate(..) => {
+      let local = mut emitter.allocate_temporary(value_type, origin: origin)
+      mut emitter.assign(
+        make_local_place(local),
+        value: mir.Rvalue.Operand(value: value.copy()),
+        origin: origin,
+      )
+      make_local_place(local)
+    }
+  }
+}
+
+fn lower_match(
+  emitter: mut Emitter,
+  node: core.Expression,
+  scrutinees: List[core.Operand],
+  arms: List[core.Arm],
+  final_return: Option[FinalReturn] = None,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  let origin = node.origin
+  let saved_frame = mut emitter.enter_scrutinee_frame()
+  var order_state = InOrderState.create(scrutinees.length())
+  var evaluated: List[mir.Operand] = []
+  var scrutinee_places: List[Scrutinee] = []
+  var evaluation_succeeded = true
+  for index in 0..scrutinees.length() {
+    let scrutinee = scrutinees[index]
+    let scrutinee_type = compute_core_operand_type(scrutinee)
+    let scrutinee_origin = compute_operand_origin(scrutinee)
+    mut order_state.record_origin(scrutinee_origin)
+    match lower_operand(mut emitter, mode: language.Mode.Read, passed: scrutinee) {
+      Some(value) => {
+        let held = mut order_state.step(
+          mut emitter,
+          value: value,
+          value_type: scrutinee_type,
+          origin: scrutinee_origin,
+        )
+        mut evaluated.push(own held)
+      }
+      None => {
+        evaluation_succeeded = false
+        break
+      }
+    }
+  }
+  order_state.finish(mut emitter)
+  if evaluation_succeeded {
+    for index in 0..scrutinees.length() {
+      let scrutinee = scrutinees[index]
+      let place = lower_scrutinee_place(
+        mut emitter,
+        value: evaluated[index],
+        value_type: compute_core_operand_type(scrutinee),
+        origin: compute_operand_origin(scrutinee),
+      )
+      mut scrutinee_places.push(scrutinee_of_operand(place, written: scrutinee))
+    }
+  }
+  let scrutinee_lends = mut emitter.exit_scrutinee_frame(saved_frame)
+  if !evaluation_succeeded {
+    return None
+  }
+  let result = allocate_value_local(mut emitter, final_return: final_return, node: node)
+  var unmatched_ends: List[mir.Statement] = []
+  var cases: List[mir.Case] = []
+  var case_values: List[mir.Block] = []
+  for arm_index in 0..arms.length() {
+    let arm = arms[arm_index]
+    let arm_scope = mut emitter.make_arm_scope(scrutinee_lends)
+    let saved_cond = mut emitter.enter_condition(arm_scope)
+    let saved_tests = mut emitter.begin_block()
+    mut emitter.emit_statements(unmatched_ends)
+    let tests_value = match_patterns(
+      mut emitter,
+      patterns: arm.patterns,
+      scrutinees: scrutinee_places,
+      origin: arm.origin,
+    )
+    let tests_block = mut emitter.finish_block(own saved_tests, value: tests_value)
+    let guard_block = match arm.guard {
+      Some(guard_expr) => {
+        let saved_guard = mut emitter.begin_block()
+        var guard_loans: List[UInt64] = []
+        for index in 0..evaluated.length() {
+          match evaluated[index] {
+            Immediate(..) => {}
+            operand => {
+              let loan = mut emitter.start_loan(
+                operand,
+                mode: language.Mode.Read,
+                duration: mir.LoanDuration.OperandEvaluation,
+                origin: arm.origin,
+              )
+              mut guard_loans.push(loan)
+            }
+          }
+        }
+        let holds = lower_expression(mut emitter, node: guard_expr)
+        mut emitter.end_loans(guard_loans, origin: arm.origin)
+        Some(mut emitter.finish_block(own saved_guard, value: holds))
+      }
+      None => None
+    }
+    mut emitter.exit_condition(saved_cond)
+    unmatched_ends = emitter.list_unmatched_ends(
+      arm_scope,
+      scrutinee_scope_id: scrutinee_lends,
+      origin: arm.origin,
+    )
+    let saved_value = mut emitter.begin_block()
+    let _ = mut emitter.enter_guarded_block(arm_scope, origin: arm.origin)
+    let branch_value = lower_branch(
+      mut emitter,
+      body: arm.body,
+      enclosing: arm.origin,
+      final_return: final_return,
+    )
+    let arm_result = match own branch_value, result {
+      Some(value), Some(local) => {
+        mut emitter.assign(
+          make_local_place(local),
+          value: mir.Rvalue.Operand(value: own value),
+          origin: arm.origin,
+        )
+        Some(
+          mir.Operand.Use(
+            place: make_local_place(local),
+            operand_type: node.expression_type.copy(),
+            origin: origin,
+          ),
+        )
+      }
+      Some(_), None => Some(unit_value())
+      None, _ => None
+    }
+    mut emitter.exit_guarded_block(arm.origin)
+    let value_block = mut emitter.finish_block(own saved_value, value: arm_result)
+    mut case_values.push(value_block.copy())
+    mut cases.push(
+      mir.Case(tests: own tests_block, guard: own guard_block, value: own value_block),
+    )
+  }
+  lower_choice(mut emitter, node: node, blocks: case_values, choice: mir.Choice.Cases(cases: own cases))
+}
+
+fn lower_expression(
+  emitter: mut Emitter,
+  node: core.Expression,
+  final_return: Option[FinalReturn] = None,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  let origin = node.origin
+  if !emitter.reaches {
+    return None
+  }
+  match node.kind {
+    Integer(value) => Some(
+      mir.Operand.Immediate(
+        value: mir.Constant.Integer(value: value.copy()),
+        operand_type: node.expression_type.copy(),
+      ),
+    )
+    Float(value) => Some(
+      mir.Operand.Immediate(
+        value: mir.Constant.Float(value: value),
+        operand_type: node.expression_type.copy(),
+      ),
+    )
+    Boolean(value) => Some(
+      mir.Operand.Immediate(
+        value: mir.Constant.Boolean(value: value),
+        operand_type: node.expression_type.copy(),
+      ),
+    )
+    Literal(value) => mut emitter.hold(
+      node.expression_type,
+      origin: origin,
+      value: mir.Rvalue.Copy(value: read_literal(value, literal_type: node.expression_type, origin: origin)),
+    )
+    Use(place) => match lower_place(mut emitter, written: place) {
+      Some(lowered_place) => Some(
+        mir.Operand.Use(
+          place: own lowered_place,
+          operand_type: node.expression_type.copy(),
+          origin: origin,
+        ),
+      )
+      None => None
+    }
+    Copy(copied) => match lower_operand(mut emitter, mode: language.Mode.Read, passed: copied) {
+      Some(lowered) => mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Copy(value: own lowered),
+      )
+      None => None
+    }
+    FunctionValue(..) | Lambda(..) => {
+      match lower_function_expression(mut emitter, node: node, is_argument: false) {
+        Some(fn_result) => Some(own fn_result.operand)
+        None => None
+      }
+    }
+    ValueParameter(parameter) => mut emitter.hold(
+      node.expression_type,
+      origin: origin,
+      value: mir.Rvalue.ValueParameter(parameter: parameter.copy()),
+    )
+    Construct(variant, fields) => match construct_fields(mut emitter, fields: fields) {
+      Some(lowered_fields) => mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Construct(
+          variant: variant.copy(),
+          fields: own lowered_fields,
+          constructed_type: node.expression_type.copy(),
+        ),
+      )
+      None => None
+    }
+    CollectionLiteral(elements, ..) => match lower_operands(mut emitter, nodes: elements) {
+      Some(lowered_elements) => mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Array(elements: own lowered_elements),
+      )
+      None => None
+    }
+    RecordUpdate(base, updates) => {
+      var order_state = InOrderState.create(1 + updates.length())
+      mut order_state.record_origin(base.origin)
+      let base_value = match lower_expression(mut emitter, node: base) {
+        Some(value) => mut order_state.step(
+          mut emitter,
+          value: value,
+          value_type: base.expression_type,
+          origin: base.origin,
+        )
+        None => {
+          order_state.finish(mut emitter)
+          return None
+        }
+      }
+      var update_values: List[mir.Operand] = []
+      for index in 0..updates.length() {
+        let update = updates[index]
+        mut order_state.record_origin(update.value.origin)
+        match lower_expression(mut emitter, node: update.value) {
+          Some(value) => {
+            let held = mut order_state.step(
+              mut emitter,
+              value: value,
+              value_type: update.value.expression_type,
+              origin: update.value.origin,
+            )
+            mut update_values.push(own held)
+          }
+          None => {
+            order_state.finish(mut emitter)
+            return None
+          }
+        }
+      }
+      order_state.finish(mut emitter)
+      let local = mut emitter.allocate_temporary(node.expression_type, origin: origin)
+      mut emitter.assign(
+        make_local_place(local),
+        value: mir.Rvalue.Operand(value: own base_value),
+        origin: origin,
+      )
+      for index in 0..updates.length() {
+        let update = updates[index]
+        mut emitter.assign(
+          make_field_path(make_local_place(local), fields: update.field_path),
+          value: mir.Rvalue.Operand(value: update_values[index].copy()),
+          origin: update.value.origin,
+        )
+      }
+      Some(
+        mir.Operand.Use(
+          place: make_local_place(local),
+          operand_type: node.expression_type.copy(),
+          origin: origin,
+        ),
+      )
+    }
+    Call(called) => lower_call_value(mut emitter, node: node, called: called)
+    Operator(operation, arguments) => match lower_operands(mut emitter, nodes: arguments) {
+      Some(operands) => {
+        var type_arguments: List[types.Argument] = []
+        for index in 0..arguments.length() {
+          mut type_arguments.push(types.Argument.Type(value: arguments[index].expression_type.copy()))
+        }
+        mut emitter.hold(
+          node.expression_type,
+          origin: origin,
+          value: mir.Rvalue.Operation(
+            operation: operation,
+            type_arguments: own type_arguments,
+            operands: own operands,
+          ),
+        )
+      }
+      None => None
+    }
+    Compare(comparison, left, right) => match evaluate_pair(mut emitter, first: left, second: right) {
+      Some(pair) => mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Compare(
+          comparison: comparison,
+          left: own pair.first,
+          right: own pair.second,
+        ),
+      )
+      None => None
+    }
+    Not(inner) => match lower_expression(mut emitter, node: inner) {
+      Some(value) => mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Not(value: own value),
+      )
+      None => None
+    }
+    Connective(..) | Matches(..) => lower_truth(mut emitter, node: node)
+    Convert(conversion: Widen, value: converted) if is_function_expression(converted) => {
+      match lower_function_expression(mut emitter, node: node, is_argument: false) {
+        Some(fn_result) => Some(own fn_result.operand)
+        None => None
+      }
+    }
+    Convert(conversion: ToView, value: viewed) => {
+      let viewed_place = match viewed.kind {
+        Use(place) => place.copy()
+        _ => core.Place.Temporary(expression: viewed.copy())
+      }
+      match lower_place(mut emitter, written: viewed_place) {
+        Some(place) => mut emitter.hold(
+          node.expression_type,
+          origin: origin,
+          value: mir.Rvalue.Convert(
+            conversion: core.Conversion.ToView,
+            value: mir.Operand.Borrow(
+              place: own place,
+              operand_type: viewed.expression_type.copy(),
+              mode: language.Mode.Read,
+              origin: viewed.origin,
+            ),
+            converts_function_expression: false,
+          ),
+        )
+        None => None
+      }
+    }
+    Convert(conversion, value: converted) => match lower_expression(mut emitter, node: converted) {
+      Some(value) => mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Convert(
+          conversion: conversion,
+          value: own value,
+          converts_function_expression: false,
+        ),
+      )
+      None => None
+    }
+    If(condition: tested, then_branch, else_branch) => {
+      let saved_extended = if final_return is Some(_) {
+        None
+      } else {
+        Some(mut emitter.enter_extended_to_current_scope(list_extended_by(node)))
+      }
+      let scope_id = mut emitter.make_block_scope()
+      let result = match lower_condition_expression(mut emitter, scope_id: scope_id, tested: tested) {
+        None => None
+        Some(condition_block) => {
+          let result_local = allocate_value_local(
+            mut emitter,
+            final_return: final_return,
+            node: node,
+          )
+          let saved_then = mut emitter.begin_block()
+          let _ = mut emitter.enter_guarded_block(scope_id, origin: tested.origin)
+          let then_raw = lower_branch(
+            mut emitter,
+            body: then_branch,
+            enclosing: origin,
+            final_return: final_return,
+          )
+          let then_value = match own then_raw, result_local {
+            Some(value), Some(local) => {
+              mut emitter.assign(
+                make_local_place(local),
+                value: mir.Rvalue.Operand(value: own value),
+                origin: origin,
+              )
+              Some(
+                mir.Operand.Use(
+                  place: make_local_place(local),
+                  operand_type: node.expression_type.copy(),
+                  origin: origin,
+                ),
+              )
+            }
+            None, _ => None
+            Some(_), None => Some(unit_value())
+          }
+          mut emitter.exit_guarded_block(tested.origin)
+          let then_mir = mut emitter.finish_block(own saved_then, value: then_value)
+
+          let saved_else = mut emitter.begin_block()
+          mut emitter.emit_statements(emitter.list_scope_ends(scope_id, origin: tested.origin))
+          let _ = mut emitter.enter_scope()
+          let else_value = match else_branch {
+            Some(else_body) => {
+              let else_raw = lower_branch(
+                mut emitter,
+                body: else_body,
+                enclosing: origin,
+                final_return: final_return,
+              )
+              match own else_raw, result_local {
+                Some(value), Some(local) => {
+                  mut emitter.assign(
+                    make_local_place(local),
+                    value: mir.Rvalue.Operand(value: own value),
+                    origin: origin,
+                  )
+                  Some(
+                    mir.Operand.Use(
+                      place: make_local_place(local),
+                      operand_type: node.expression_type.copy(),
+                      origin: origin,
+                    ),
+                  )
+                }
+                None, _ => None
+                Some(_), None => Some(unit_value())
+              }
+            }
+            None => Some(unit_value())
+          }
+          mut emitter.exit_scope(origin)
+          let else_mir = mut emitter.finish_block(own saved_else, value: else_value)
+
+          lower_choice(
+            mut emitter,
+            node: node,
+            blocks: [then_mir.copy(), else_mir.copy()],
+            choice: mir.Choice.Conditional(
+              condition: own condition_block,
+              then_branch: own then_mir,
+              else_branch: own else_mir,
+            ),
+          )
+        }
+      }
+      match own saved_extended {
+        Some(previous) => mut emitter.exit_extended(own previous)
+        None => {}
+      }
+      result
+    }
+    Match(scrutinees, arms) => {
+      if final_return is Some(_) {
+        lower_match(
+          mut emitter,
+          node: node,
+          scrutinees: scrutinees,
+          arms: arms,
+          final_return: final_return,
+        )
+      } else {
+        let saved_extended = mut emitter.enter_extended_to_current_scope(list_extended_by(node))
+        let result = lower_match(mut emitter, node: node, scrutinees: scrutinees, arms: arms)
+        mut emitter.exit_extended(own saved_extended)
+        result
+      }
+    }
+    Block(inner) => {
+      if final_return is Some(_) {
+        let _ = mut emitter.enter_scope()
+        let value = lower_branch(
+          mut emitter,
+          body: inner,
+          enclosing: origin,
+          final_return: final_return,
+        )
+        mut emitter.finish_value_scope(value, origin: origin)
+      } else {
+        let saved_extended = mut emitter.enter_extended_to_current_scope(list_extended_by(node))
+        let _ = mut emitter.enter_scope()
+        let value = lower_branch(mut emitter, body: inner, enclosing: origin)
+        let result = mut emitter.finish_value_scope(value, origin: origin)
+        mut emitter.exit_extended(own saved_extended)
+        result
+      }
+    }
+    Provide(implementations, body) => {
+      let saved_extended = mut emitter.enter_extended_to_current_scope(list_extended_by(node))
+      var order_state = InOrderState.create(implementations.length())
+      var provided_list: List[mir.Provided] = []
+      var all_evaluated = true
+      for index in 0..implementations.length() {
+        let implementation = implementations[index]
+        mut order_state.record_origin(implementation.origin)
+        match lower_operand(mut emitter, mode: implementation.mode, passed: implementation.value) {
+          Some(value) => {
+            let held = mut order_state.step(
+              mut emitter,
+              value: value,
+              value_type: implementation.value_type,
+              origin: implementation.origin,
+            )
+            mut provided_list.push(
+              mir.Provided(
+                mode: implementation.mode,
+                value: own held,
+                provided_type: implementation.value_type.copy(),
+                provides: implementation.provides.copy(),
+                origin: implementation.origin,
+              ),
+            )
+          }
+          None => {
+            all_evaluated = false
+            break
+          }
+        }
+      }
+      order_state.finish(mut emitter)
+      let result = if !all_evaluated {
+        None
+      } else {
+        let saved_block = mut emitter.begin_block()
+        let _ = mut emitter.enter_scope()
+        for index in 0..provided_list.length() {
+          let provided_item = provided_list[index]
+          match provided_item.value {
+            Borrow(..) => {
+              let loan_mode = if provided_item.mode == language.Mode.Mut {
+                language.Mode.Mut
+              } else {
+                language.Mode.Read
+              }
+              let _ = mut emitter.start_loan(
+                provided_item.value,
+                mode: loan_mode,
+                duration: mir.LoanDuration.ProvideBody,
+                origin: provided_item.origin,
+              )
+            }
+            _ => {}
+          }
+        }
+        let body_value = lower_block(mut emitter, body: body)
+        let promoted = mut emitter.finish_value_scope(body_value, origin: origin)
+        let body_block = mut emitter.finish_block(own saved_block, value: promoted)
+        let block_reaches = body_block.value is Some(_)
+        let held = if !emitter.reaches {
+          None
+        } else {
+          let local = mut emitter.allocate_temporary(node.expression_type, origin: origin)
+          mut emitter.emit(
+            mir.StatementKind.Provide(
+              target: make_local_place(local),
+              provided: own provided_list,
+              can_use_tasks: core_walk.can_use_tasks(body),
+              body: own body_block,
+            ),
+            origin: origin,
+          )
+          Some(
+            mir.Operand.Use(
+              place: make_local_place(local),
+              operand_type: node.expression_type.copy(),
+              origin: origin,
+            ),
+          )
+        }
+        if !block_reaches {
+          emitter.reaches = false
+          None
+        } else {
+          held
+        }
+      }
+      mut emitter.exit_extended(own saved_extended)
+      result
+    }
+    Return(returned) => {
+      match returned {
+        None => mut emitter.return_value(None, origin: origin)
+        Some(returned_expr) => match lower_expression(mut emitter, node: returned_expr) {
+          Some(value) => mut emitter.return_value(Some(value.copy()), origin: origin)
+          None => {}
+        }
+      }
+      None
+    }
+    Break => {
+      mut emitter.break_loop(origin)
+      None
+    }
+    Continue => {
+      mut emitter.continue_loop(origin)
+      None
+    }
+    Todo => {
+      mut emitter.jump(mir.Jump.Todo, origin: origin)
+      None
+    }
+    Unreachable => {
+      mut emitter.jump(mir.Jump.WrittenUnreachable, origin: origin)
+      None
+    }
+    Echo(inner) => match lower_expression(mut emitter, node: inner) {
+      Some(value) => {
+        let local = mut emitter.allocate_temporary(inner.expression_type, origin: origin)
+        mut emitter.assign(
+          make_local_place(local),
+          value: mir.Rvalue.Operand(value: own value),
+          origin: origin,
+        )
+        mut emitter.emit(
+          mir.StatementKind.Basic(
+            basic: mir.Basic.Echo(
+              value: mir.Operand.Borrow(
+                place: make_local_place(local),
+                operand_type: inner.expression_type.copy(),
+                mode: language.Mode.Read,
+                origin: origin,
+              ),
+            ),
+          ),
+          origin: origin,
+        )
+        Some(
+          mir.Operand.Use(
+            place: make_local_place(local),
+            operand_type: node.expression_type.copy(),
+            origin: origin,
+          ),
+        )
+      }
+      None => None
+    }
+    CurrentTarget => match emitter.compound_target {
+      Some(target) => Some(
+        mir.Operand.Take(
+          place: target.copy(),
+          operand_type: node.expression_type.copy(),
+          origin: origin,
+        ),
+      )
+      None =>
+        Panic.crash("compiler bug in MIR: the old value of a target outside a compound assignment")
+    }
+    Quantified(quantifier, binder, body) if emitter.is_specification => {
+      lower_quantified(mut emitter, node: node, quantifier: quantifier, binder: binder, body: body)
+    }
+    Quantified(quantifier, binder: OverRange(pattern, start, stop, is_inclusive), body) => {
+      lower_quantifier_range_loop(
+        mut emitter,
+        node: node,
+        quantifier: quantifier,
+        pattern: pattern,
+        start: start,
+        stop: stop,
+        is_inclusive: is_inclusive,
+        body: body,
+      )
+    }
+    Quantified(quantifier, binder: OverElements(pattern, elements), body) => {
+      lower_quantifier_elements_loop(
+        mut emitter,
+        node: node,
+        quantifier: quantifier,
+        pattern: pattern,
+        elements: elements,
+        body: body,
+      )
+    }
+    Quantified(..) =>
+      Panic.crash("compiler bug in MIR: a quantifier over a type or a collection in code that runs")
+    MapLiteral(entries) => {
+      var order_state = InOrderState.create(entries.length() * 2)
+      var lowered_entries: List[mir.MapEntry] = []
+      for index in 0..entries.length() {
+        let entry = entries[index]
+        mut order_state.record_origin(entry.key.origin)
+        let key_value = match lower_expression(mut emitter, node: entry.key) {
+          Some(value) => mut order_state.step(
+            mut emitter,
+            value: value,
+            value_type: entry.key.expression_type,
+            origin: entry.key.origin,
+          )
+          None => {
+            order_state.finish(mut emitter)
+            return None
+          }
+        }
+        mut order_state.record_origin(entry.value.origin)
+        let entry_value = match lower_expression(mut emitter, node: entry.value) {
+          Some(value) => mut order_state.step(
+            mut emitter,
+            value: value,
+            value_type: entry.value.expression_type,
+            origin: entry.value.origin,
+          )
+          None => {
+            order_state.finish(mut emitter)
+            return None
+          }
+        }
+        mut lowered_entries.push(mir.MapEntry(key: own key_value, value: own entry_value))
+      }
+      order_state.finish(mut emitter)
+      mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Specification(specification: mir.Specification.Map(entries: own lowered_entries)),
+      )
+    }
+    Result => mut emitter.hold(
+      node.expression_type,
+      origin: origin,
+      value: mir.Rvalue.Specification(specification: mir.Specification.Result),
+    )
+    Visited => mut emitter.hold(
+      node.expression_type,
+      origin: origin,
+      value: mir.Rvalue.Specification(specification: mir.Specification.Visited),
+    )
+    FinalResult => mut emitter.hold(
+      node.expression_type,
+      origin: origin,
+      value: mir.Rvalue.Specification(specification: mir.Specification.FinalResult),
+    )
+    Old(inner) => {
+      let saved_old = mut emitter.enter_old()
+      let result = lower_expression(mut emitter, node: inner)
+      mut emitter.exit_old(saved_old)
+      result
+    }
+    Identical(left, right) => match evaluate_pair(mut emitter, first: left, second: right) {
+      Some(pair) => mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Specification(
+          specification: mir.Specification.Identical(left: own pair.first, right: own pair.second),
+        ),
+      )
+      None => None
+    }
+    SpecificationFunction(function, arguments) => {
+      var unconverted: List[types.Type] = []
+      for index in 0..arguments.length() {
+        mut unconverted.push(compute_unconverted_type(arguments[index]))
+      }
+      match lower_operands(mut emitter, nodes: arguments) {
+        Some(lowered_args) => mut emitter.hold(
+          node.expression_type,
+          origin: origin,
+          value: mir.Rvalue.Specification(
+            specification: mir.Specification.Applied(
+              specification_function: function,
+              arguments: own lowered_args,
+              unconverted: own unconverted,
+            ),
+          ),
+        )
+        None => None
+      }
+    }
+    MethodCost(metric, method) => match lower_target(mut emitter, target: method) {
+      Some(lowered_method) => mut emitter.hold(
+        node.expression_type,
+        origin: origin,
+        value: mir.Rvalue.Specification(
+          specification: mir.Specification.MethodCost(
+            metric: metric,
+            method_target: own lowered_method,
+          ),
+        ),
+      )
+      None => None
+    }
+  }
+}
+
+fn compute_unconverted_type(argument: core.Expression) -> types.Type
+  uses RunForever
+{
+  match argument.kind {
+    Convert(conversion: ToInteger, value) => compute_unconverted_type(value)
+    _ => argument.expression_type.copy()
+  }
+}
+
+fn lower_block(emitter: mut Emitter, body: core.Block) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  for index in 0..body.statements.length() {
+    lower_statement(mut emitter, node: body.statements[index])
+  }
+  match body.value {
+    Some(value) => lower_expression(mut emitter, node: value)
+    None => if emitter.reaches { Some(unit_value()) } else { None }
+  }
+}
+
+fn lower_branch(
+  emitter: mut Emitter,
+  body: core.Block,
+  enclosing: core.Origin,
+  final_return: Option[FinalReturn] = None,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  match final_return {
+    Some(return_mode) => {
+      lower_final_block(mut emitter, body: body, return_mode: return_mode, enclosing: enclosing)
+      None
+    }
+    None => lower_block(mut emitter, body: body)
+  }
+}
+
+fn compute_end_origin(enclosing: core.Origin, body: core.Block) -> core.Origin {
+  match body.value {
+    Some(value) => value.origin
+    None => if !body.statements.is_empty() {
+      body.statements[body.statements.length() - 1].origin
+    } else {
+      enclosing
+    }
+  }
+}
+
+fn lower_final_expression(
+  emitter: mut Emitter,
+  value: core.Expression,
+  return_mode: FinalReturn,
+)
+  uses Panic, RunForever
+{
+  let _ = mut emitter.enter_statement()
+  match lower_expression(mut emitter, node: value, final_return: Some(return_mode)) {
+    Some(operand) => emit_final_return(mut emitter, mode: return_mode, origin: value.origin, value: operand)
+    None => {}
+  }
+  mut emitter.exit_statement(value.origin)
+}
+
+fn lower_final_block(
+  emitter: mut Emitter,
+  body: core.Block,
+  return_mode: FinalReturn,
+  enclosing: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match body.value {
+    Some(value) => {
+      for index in 0..body.statements.length() {
+        lower_statement(mut emitter, node: body.statements[index])
+      }
+      lower_final_expression(mut emitter, value: value, return_mode: return_mode)
+    }
+    None => {
+      if !body.statements.is_empty() {
+        let last_index = body.statements.length() - 1
+        let last = body.statements[last_index]
+        match last.kind {
+          Evaluate(discarded) => match discarded.kind {
+            If(..) | Match(..) | Block(_) => {
+              for index in 0..last_index {
+                lower_statement(mut emitter, node: body.statements[index])
+              }
+              lower_final_expression(
+                mut emitter,
+                value: discarded,
+                return_mode: discard_final_return(return_mode),
+              )
+              return
+            }
+            _ => {}
+          }
+          _ => {}
+        }
+      }
+      for index in 0..body.statements.length() {
+        lower_statement(mut emitter, node: body.statements[index])
+      }
+      if emitter.reaches {
+        emit_final_return(
+          mut emitter,
+          mode: return_mode,
+          origin: compute_end_origin(enclosing, body: body),
+          value: unit_value(),
+        )
+      }
+    }
+  }
+}
+
+fn lower_body(
+  emitter: mut Emitter,
+  body: core.Block,
+  returns_value: Bool,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  let mode = if returns_value { FinalReturn.ReturnValue } else { FinalReturn.ReturnNone }
+  lower_final_block(mut emitter, body: body, return_mode: mode, enclosing: origin)
+}
+
+fn lower_statement(emitter: mut Emitter, node: core.Statement)
+  uses Panic, RunForever
+{
+  let origin = node.origin
+  let _ = mut emitter.enter_statement()
+  match node.kind {
+    Let(pattern, value, else_branch) => {
+      let scrutinee = if core_walk.binds_variable(pattern) {
+        lower_scrutinee(mut emitter, matched: value)
+      } else {
+        let saved_extended = mut emitter.enter_extended_to_binding_scope(
+          list_extended_temporaries(value),
+        )
+        let lowered = lower_scrutinee(mut emitter, matched: value)
+        mut emitter.exit_extended(own saved_extended)
+        lowered
+      }
+      match scrutinee, else_branch {
+        None, _ => {}
+        Some(place), None => {
+          let _ = match_patterns(
+            mut emitter,
+            patterns: [pattern.copy()],
+            scrutinees: [scrutinee_of_operand(place, written: value)],
+            origin: origin,
+            covers: true,
+          )
+        }
+        Some(place), Some(else_body) => {
+          let saved_defer = mut emitter.enter_deferring()
+          let saved_cond = mut emitter.begin_block()
+          let cond_value = match_patterns(
+            mut emitter,
+            patterns: [pattern.copy()],
+            scrutinees: [scrutinee_of_operand(place, written: value)],
+            origin: origin,
+          )
+          let cond_raw = mut emitter.finish_block(own saved_cond, value: cond_value)
+          let matches = lower_condition_block_result(mut emitter, block: cond_raw)
+          let bound = mut emitter.exit_deferring(own saved_defer)
+          match own matches {
+            Some(condition) => {
+              let saved_then = mut emitter.begin_block()
+              let then_block = mut emitter.finish_block(own saved_then, value: Some(unit_value()))
+              let saved_else = mut emitter.begin_block()
+              let _ = mut emitter.enter_scope()
+              let _ = lower_block(mut emitter, body: else_body)
+              mut emitter.exit_scope(origin)
+              mut emitter.jump(mir.Jump.Unreachable, origin: origin)
+              let else_block = mut emitter.finish_block(own saved_else, value: None)
+              let _ = mut emitter.hold_choice(
+                types.unit_type(),
+                origin: origin,
+                choice: mir.Choice.Conditional(
+                  condition: own condition,
+                  then_branch: own then_block,
+                  else_branch: own else_block,
+                ),
+              )
+            }
+            None => {}
+          }
+          for index in 0..bound.length() {
+            mut emitter.register_binding(bound[index])
+          }
+        }
+      }
+    }
+    Evaluate(value) => {
+      let _ = lower_expression(mut emitter, node: value)
+    }
+    Assign(target, value: written) => match lower_expression(mut emitter, node: written) {
+      Some(value) => {
+        let held_value = if runs_code(target) {
+          mut emitter.hold_operand(value, value_type: written.expression_type, origin: origin)
+        } else {
+          own value
+        }
+        var loans: List[UInt64] = []
+        match held_value {
+          Immediate(..) => {}
+          _ => {
+            let loan = mut emitter.start_loan(
+              held_value,
+              mode: language.Mode.Read,
+              duration: mir.LoanDuration.OperandEvaluation,
+              origin: origin,
+            )
+            mut loans.push(loan)
+          }
+        }
+        let target_place = lower_place(mut emitter, written: target)
+        mut emitter.end_loans(loans, origin: origin)
+        match own target_place {
+          Some(place) => mut emitter.assign(
+            place,
+            value: mir.Rvalue.Operand(value: own held_value),
+            origin: origin,
+          )
+          None => {}
+        }
+      }
+      None => {}
+    }
+    CompoundAssign(target, operand: right, bound, value) => {
+      let mode = match right {
+        Place(_) => language.Mode.Read
+        Value(_) => language.Mode.Own
+      }
+      match lower_operand(mut emitter, mode: mode, passed: right) {
+        None => {}
+        Some(right_value) => {
+          let right_type = compute_core_operand_type(right)
+          let local = mut emitter.allocate_local(
+            mir.LocalKind.Source(
+              local: bound.copy(),
+              mode: mode,
+              is_var: false,
+              is_binding: false,
+            ),
+            local_type: right_type,
+            origin: compute_operand_origin(right),
+          )
+          mut emitter.add_source(bound, local: local)
+          mut emitter.add_temporary(local)
+          mut emitter.emit(
+            mir.StatementKind.Basic(basic: mir.Basic.Live(locals: [local])),
+            origin: origin,
+          )
+          mut emitter.assign(
+            make_local_place(local),
+            value: mir.Rvalue.Operand(value: right_value.copy()),
+            origin: origin,
+          )
+          let bound_value = match right_value {
+            Borrow(..) => mir.Operand.Borrow(
+              place: make_local_place(local),
+              operand_type: right_type.copy(),
+              mode: language.Mode.Read,
+              origin: origin,
+            )
+            _ => mir.Operand.Use(
+              place: make_local_place(local),
+              operand_type: right_type.copy(),
+              origin: origin,
+            )
+          }
+          let loan = mut emitter.start_loan(
+            bound_value,
+            mode: language.Mode.Read,
+            duration: mir.LoanDuration.OperandEvaluation,
+            origin: origin,
+          )
+          let target_place = lower_place(mut emitter, written: target)
+          mut emitter.end_loans([loan], origin: origin)
+          match own target_place {
+            None => {}
+            Some(place) => {
+              let saved_target = mut emitter.enter_compound_target(place)
+              let updated = lower_expression(mut emitter, node: value)
+              mut emitter.exit_compound_target(own saved_target)
+              match own updated {
+                Some(updated_value) => mut emitter.assign(
+                  place,
+                  value: mir.Rvalue.Operand(value: own updated_value),
+                  origin: origin,
+                )
+                None => {}
+              }
+            }
+          }
+        }
+      }
+    }
+    For(pattern, iteration, clauses, body, mode) => {
+      let loop_info = mir.Loop(
+        node: node.id,
+        clauses: lower_loop_clauses(emitter, clauses: clauses),
+        schedule: mode,
+        origin: origin,
+        quantified: None,
+      )
+      let action = LoopAction.StatementBody(body: body.copy(), mode: mode, loop_info: own loop_info)
+      match iteration {
+        IntegerRange(start, stop, is_inclusive) => lower_range_loop(
+          mut emitter,
+          origin: origin,
+          pattern: pattern,
+          start: start,
+          stop: stop,
+          is_inclusive: is_inclusive,
+          action: own action,
+        )
+        Elements(elements) => lower_elements_loop(
+          mut emitter,
+          origin: origin,
+          pattern: pattern,
+          elements: elements,
+          action: own action,
+        )
+        Cursor(cursor, next, next_origin) => lower_cursor_loop(
+          mut emitter,
+          origin: origin,
+          pattern: pattern,
+          cursor: cursor,
+          next: next,
+          next_origin: next_origin,
+          action: own action,
+        )
+      }
+    }
+    While(condition: tested, clauses, body) => {
+      let loop_info = mir.Loop(
+        node: node.id,
+        clauses: lower_loop_clauses(emitter, clauses: clauses),
+        schedule: language.LoopMode.Sequential,
+        origin: origin,
+        quantified: None,
+      )
+      let scope_id = mut emitter.make_block_scope()
+      match lower_condition_expression(mut emitter, scope_id: scope_id, tested: tested) {
+        Some(condition_block) => {
+          let compared = if core_walk.has_implicit_measure(tested) {
+            Some(find_compared(tested, statements: condition_block.statements))
+          } else {
+            None
+          }
+          let saved_body = mut emitter.begin_block()
+          mut emitter.enter_loop()
+          let _ = mut emitter.enter_guarded_block(scope_id, origin: tested.origin)
+          let _ = lower_block(mut emitter, body: body)
+          mut emitter.exit_guarded_block(tested.origin)
+          mut emitter.exit_loop()
+          let body_value = if emitter.reaches { Some(unit_value()) } else { None }
+          let body_block = mut emitter.finish_block(own saved_body, value: body_value)
+          let saved_failed = mut emitter.begin_block()
+          mut emitter.emit_statements(emitter.list_scope_ends(scope_id, origin: tested.origin))
+          let failed_block = mut emitter.finish_block(own saved_failed, value: Some(unit_value()))
+          let condition_is_true = match condition_block.value {
+            Some(Immediate(value: Boolean(true), ..)) => true
+            _ => false
+          }
+          let body_breaks = holds_break(body_block)
+          mut emitter.emit(
+            mir.StatementKind.While(
+              loop_info: own loop_info,
+              condition: own condition_block,
+              body: own body_block,
+              failed: own failed_block.statements,
+              compared: own compared,
+            ),
+            origin: origin,
+          )
+          if condition_is_true && !body_breaks {
+            mut emitter.jump(mir.Jump.Unreachable, origin: origin)
+          }
+        }
+        None => {}
+      }
+    }
+    Parallel(branches) | Concurrent(branches) => {
+      let is_concurrent = node.kind is Concurrent(_)
+      var lowered_branches: List[mir.Block] = []
+      var has_diverging_branch = false
+      for branch_index in 0..branches.length() {
+        let saved_branch = mut emitter.begin_block()
+        if is_concurrent {
+          mut emitter.enter_task(mir.Task.Branch(fork: node.id, index: branch_index))
+          lower_statement(mut emitter, node: branches[branch_index])
+          mut emitter.exit_task()
+        } else {
+          lower_statement(mut emitter, node: branches[branch_index])
+        }
+        let branch_value = if emitter.reaches { Some(unit_value()) } else { None }
+        let branch_block = mut emitter.finish_block(own saved_branch, value: branch_value)
+        if branch_block.value is None {
+          has_diverging_branch = true
+        }
+        mut lowered_branches.push(own branch_block)
+      }
+      mut emitter.start_group(node.id, origin: origin)
+      mut emitter.emit(
+        mir.StatementKind.Fork(
+          fork: node.id,
+          is_concurrent: is_concurrent,
+          branches: own lowered_branches,
+        ),
+        origin: origin,
+      )
+      mut emitter.resume_group(node.id, origin: origin)
+      if has_diverging_branch {
+        mut emitter.jump(mir.Jump.Unreachable, origin: origin)
+      }
+    }
+    Proof(proof_block) => {
+      let proof_tree = build_proof(
+        entry_locals: emitter.entry_locals,
+        origin: origin,
+        written: proof_block,
+      )
+      mut emitter.emit(
+        mir.StatementKind.Basic(basic: mir.Basic.Proof(code: own proof_tree)),
+        origin: origin,
+      )
+    }
+    Assert(condition, proof_method: Some(Evaluation)) => {
+      let evaluated_tree = build_expression_tree(condition.value)
+      mut emitter.emit(
+        mir.StatementKind.Basic(basic: mir.Basic.EvaluatedAssert(code: own evaluated_tree)),
+        origin: condition.value.origin,
+      )
+    }
+    Assert(condition, proof_method: None) if condition.is_executable => {
+      match lower_expression(mut emitter, node: condition.value) {
+        Some(cond_operand) => mut emitter.emit(
+          mir.StatementKind.Basic(basic: mir.Basic.Assert(condition: own cond_operand)),
+          origin: condition.value.origin,
+        )
+        None => {}
+      }
+    }
+    Assert(condition, proof_method: Some(BitVector)) if condition.is_executable => {
+      let saved_code = mut emitter.begin_block()
+      let cond_value = lower_expression(mut emitter, node: condition.value)
+      let code_block = mut emitter.finish_block(own saved_code, value: cond_value)
+      match code_block.value {
+        Some(cond_operand) => {
+          let raw_names = list_names(condition.value)
+          var seen: Set[UInt64] = Set.with_capacity(raw_names.length())
+          var names: List[UInt64] = []
+          for index in 0..raw_names.length() {
+            match emitter.find_source(raw_names[index]) {
+              Some(local) if !seen.contains(local) => {
+                mut seen.insert(local)
+                mut names.push(local)
+              }
+              _ => {}
+            }
+          }
+          mut names.sort()
+          mut emitter.emit(
+            mir.StatementKind.AssertByBitVector(
+              condition: cond_operand.copy(),
+              names: own names,
+              code: own code_block,
+            ),
+            origin: condition.value.origin,
+          )
+        }
+        None => {}
+      }
+    }
+    Assert(condition, proof_method) => {
+      let formula = lower_attached_formula(emitter, written: condition.value)
+      mut emitter.emit(
+        mir.StatementKind.Basic(
+          basic: mir.Basic.GhostAssert(
+            condition: own formula,
+            is_by_bit_vector: proof_method is Some(_),
+          ),
+        ),
+        origin: origin,
+      )
+    }
+    Yield(mode, part: written) => match lower_yielded(mut emitter, mode: mode, part: written) {
+      Some(part) => mut emitter.emit(
+        mir.StatementKind.Yield(mode: mode, part: own part),
+        origin: origin,
+      )
+      None => {}
+    }
+  }
+  mut emitter.exit_statement(origin)
+}
+
+type LoopAction =
+  | StatementBody(body: core.Block, mode: language.LoopMode, loop_info: mir.Loop)
+  | QuantifierBody(
+      node_id: UInt64,
+      quantifier: language.Quantifier,
+      body: core.Expression,
+      decides: UInt64,
+    )
+
+type ForElementsExtra(
+  pattern: core.Pattern,
+  element: core.Place,
+  lent_mode: language.Mode,
+  counted: mir.Block,
+)
+
+type LoopElementResult(place: mir.Place, elements: mir.Elements)
+
+fn find_lent_place(emitter: Emitter, part: UInt64) -> Option[mir.Place]
+  uses RunForever
+{
+  var cursor = emitter.statements.length()
+  while cursor > 0 {
+    cursor = cursor - 1
+    match emitter.statements[cursor].kind {
+      Basic(Lend(part: lent, call)) if lent == part && !call.arguments.is_empty() => {
+        match call.arguments[0].value {
+          Borrow(place, ..) | Use(place, ..) => return Some(emitter.borrow_place(place))
+          Take(..) | Immediate(..) => {}
+        }
+      }
+      _ => {}
+    }
+  }
+  None
+}
+
+fn lower_loop_element(
+  emitter: mut Emitter,
+  element: core.Place,
+  lent_mode: language.Mode,
+  count: mir.Block,
+) -> Option[LoopElementResult]
+  uses Panic, RunForever
+{
+  match element {
+    Lent(lending) => {
+      let part = match lower_lent(mut emitter, lending: lending, duration: mir.LoanDuration.LoopBody) {
+        Some(place) => place
+        None => return None
+      }
+      match part.root {
+        Local(local) => match find_lent_place(emitter, part: local) {
+          Some(collection) => Some(
+            LoopElementResult(
+              place: own part,
+              elements: mir.Elements(
+                element: mir.LoopElement.LentByCall(local: local),
+                collection: own collection,
+                count: count.copy(),
+              ),
+            ),
+          )
+          None => Panic.crash("compiler bug in MIR: a loop over elements whose collection no call borrows")
+        }
+        Constant(..) | Literal(..) =>
+          Panic.crash("compiler bug in MIR: a loop over elements that a constant lends")
+      }
+    }
+    Element(id, base, index: position, origin, ..) => {
+      let sequence = match lower_place(mut emitter, written: base) {
+        Some(place) => place
+        None => return None
+      }
+      let index_operand = match lower_expression(mut emitter, node: position) {
+        Some(operand) => operand
+        None => return None
+      }
+      let _ = mut emitter.start_loan(
+        make_borrow(base, place: sequence, mode: lent_mode),
+        mode: lent_mode,
+        duration: mir.LoanDuration.LoopBody,
+        origin: origin,
+      )
+      let place = project_place(
+        sequence,
+        projection: mir.Projection.Element(
+          node: id,
+          index: own index_operand,
+          sequence: core_walk.compute_place_type(base),
+          origin: origin,
+        ),
+      )
+      Some(
+        LoopElementResult(
+          place: place.copy(),
+          elements: mir.Elements(
+            element: mir.LoopElement.SequenceElement(place: own place, mode: lent_mode),
+            collection: own sequence,
+            count: count.copy(),
+          ),
+        ),
+      )
+    }
+    Local(..) | Constant(..) | Field(..) | Range(..) | Temporary(_) => Panic.crash(
+      "compiler bug in MIR: a loop over elements that are neither lent by a call nor elements of a sequence",
+    )
+  }
+}
+
+fn bind_or_match_loop_pattern(
+  emitter: mut Emitter,
+  record_matched: Bool,
+  is_owned: Bool,
+  pattern: core.Pattern,
+  place: mir.Place,
+  origin: core.Origin,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  if record_matched {
+    match_patterns(
+      mut emitter,
+      patterns: [pattern.copy()],
+      scrutinees: [scrutinee_of_pattern(place, pattern: pattern)],
+      origin: origin,
+      is_owned: is_owned,
+    )
+  } else {
+    bind_pattern(
+      mut emitter,
+      pattern: pattern,
+      scrutinee: place,
+      scrutinee_origin: pattern.origin,
+      is_owned: is_owned,
+    )
+    None
+  }
+}
+
+fn lower_for_loop(
+  emitter: mut Emitter,
+  origin: core.Origin,
+  pattern: core.Pattern,
+  iteration: mir.Iteration,
+  action: own LoopAction,
+  cursor_type: Option[types.Type] = None,
+  elements_extra: Option[ForElementsExtra] = None,
+)
+  uses Panic, RunForever
+{
+  let part = mut emitter.allocate_local(
+    mir.LocalKind.Temporary,
+    local_type: pattern.pattern_type,
+    origin: origin,
+  )
+  var bindings_block: Option[mir.Block] = None
+  var iterated_elements: Option[mir.Elements] = None
+  var quantified_info: Option[mir.Quantified] = None
+
+  let saved_body = mut emitter.begin_block()
+  mut emitter.enter_loop()
+  let is_concurrent_statement = match action {
+    StatementBody(mode: Concurrent, ..) => true
+    _ => false
+  }
+  if is_concurrent_statement {
+    match action {
+      StatementBody(loop_info, ..) => mut emitter.enter_task(
+        mir.Task.Iteration(loop_node: loop_info.node),
+      )
+      _ => {}
+    }
+  }
+  let _ = mut emitter.enter_scope()
+
+  let saved_bindings = mut emitter.begin_block()
+  match iteration {
+    Pull(cursor, ..) => {
+      let loan_type = match cursor_type {
+        Some(value_type) => value_type.copy()
+        None => pattern.pattern_type.copy()
+      }
+      let _ = mut emitter.start_loan(
+        mir.Operand.Borrow(
+          place: cursor.copy(),
+          operand_type: own loan_type,
+          mode: language.Mode.Read,
+          origin: origin,
+        ),
+        mode: language.Mode.Read,
+        duration: mir.LoanDuration.LoopBody,
+        origin: origin,
+      )
+    }
+    Range(..) => {}
+  }
+  let is_quantifier = action is QuantifierBody(..)
+  let head_records_match = is_quantifier && (elements_extra is None)
+  let head_is_owned = iteration is Range(..)
+  var matched = bind_or_match_loop_pattern(
+    mut emitter,
+    record_matched: head_records_match,
+    is_owned: head_is_owned,
+    pattern: pattern,
+    place: make_local_place(part),
+    origin: origin,
+  )
+  bindings_block = Some(mut emitter.finish_block(own saved_bindings, value: Some(unit_value())))
+
+  match elements_extra {
+    Some(extra) => {
+      match lower_loop_element(
+        mut emitter,
+        element: extra.element,
+        lent_mode: extra.lent_mode,
+        count: extra.counted,
+      ) {
+        Some(element_result) => {
+          iterated_elements = Some(own element_result.elements)
+          matched = bind_or_match_loop_pattern(
+            mut emitter,
+            record_matched: is_quantifier,
+            is_owned: false,
+            pattern: extra.pattern,
+            place: element_result.place,
+            origin: origin,
+          )
+        }
+        None => {}
+      }
+    }
+    None => {}
+  }
+
+  match action {
+    StatementBody(body, ..) => {
+      let _ = lower_block(mut emitter, body: body)
+    }
+    QuantifierBody(quantifier, body, decides, ..) => {
+      let decision = match matched {
+        Some(Immediate(value: Boolean(true), ..)) => lower_expression(mut emitter, node: body)
+        Some(left) => {
+          let saved_right = mut emitter.begin_block()
+          let right_value = lower_expression(mut emitter, node: body)
+          let right_block = mut emitter.finish_block(own saved_right, value: right_value)
+          let connective = match quantifier {
+            Exists => language.Connective.And
+            Forall => language.Connective.Implies
+          }
+          mut emitter.hold_choice(
+            types.bool_type(),
+            origin: origin,
+            choice: mir.Choice.Connective(
+              connective: connective,
+              left: mir.Block(statements: [], value: Some(left.copy())),
+              right: own right_block,
+            ),
+          )
+        }
+        None => None
+      }
+      match own decision {
+        Some(holds) => {
+          quantified_info = Some(mir.Quantified(quantifier: quantifier, decides: decides))
+          mut emitter.assign(
+            make_local_place(decides),
+            value: mir.Rvalue.Operand(value: own holds),
+            origin: origin,
+          )
+        }
+        None => {}
+      }
+    }
+  }
+
+  mut emitter.exit_scope(origin)
+  if is_concurrent_statement {
+    mut emitter.exit_task()
+  }
+  mut emitter.exit_loop()
+  let body_value = if emitter.reaches { Some(unit_value()) } else { None }
+  let body_block = mut emitter.finish_block(own saved_body, value: body_value)
+
+  let final_bindings = match own bindings_block {
+    Some(block) => block
+    None => Panic.crash("compiler bug in MIR: a loop whose iterations bind no part")
+  }
+  let final_loop_info = match own action {
+    StatementBody(loop_info, ..) => loop_info
+    QuantifierBody(node_id, ..) => mir.Loop(
+      node: node_id,
+      clauses: [],
+      schedule: language.LoopMode.Sequential,
+      origin: origin,
+      quantified: quantified_info,
+    )
+  }
+  let loop_node = final_loop_info.node
+  mut emitter.start_group(loop_node, origin: origin)
+  mut emitter.emit(
+    mir.StatementKind.For(
+      loop_info: own final_loop_info,
+      iteration: iteration.copy(),
+      part: part,
+      elements: own iterated_elements,
+      bindings: own final_bindings,
+      body: own body_block,
+    ),
+    origin: origin,
+  )
+  mut emitter.resume_group(loop_node, origin: origin)
+}
+
+fn lower_range_loop(
+  emitter: mut Emitter,
+  origin: core.Origin,
+  pattern: core.Pattern,
+  start: core.Expression,
+  stop: core.Expression,
+  is_inclusive: Bool,
+  action: own LoopAction,
+)
+  uses Panic, RunForever
+{
+  let start_value = lower_expression(mut emitter, node: start)
+  let stop_value = lower_expression(mut emitter, node: stop)
+  match own start_value, own stop_value {
+    Some(low), Some(high) => {
+      let held_start = mut emitter.hold_operand(low, value_type: start.expression_type, origin: origin)
+      let held_stop = mut emitter.hold_operand(high, value_type: stop.expression_type, origin: origin)
+      lower_for_loop(
+        mut emitter,
+        origin: origin,
+        pattern: pattern,
+        iteration: mir.Iteration.Range(
+          start: own held_start,
+          stop: own held_stop,
+          is_inclusive: is_inclusive,
+        ),
+        action: own action,
+      )
+    }
+    _, _ => {}
+  }
+}
+
+fn lower_elements_loop(
+  emitter: mut Emitter,
+  origin: core.Origin,
+  pattern: core.Pattern,
+  elements: core.Elements,
+  action: own LoopAction,
+)
+  uses Panic, RunForever
+{
+  let saved_count = mut emitter.begin_block()
+  let count_value = match lower_expression(mut emitter, node: elements.count) {
+    Some(stop) => Some(
+      mut emitter.hold_operand(stop, value_type: elements.count.expression_type, origin: origin),
+    )
+    None => None
+  }
+  let counted = mut emitter.finish_block(own saved_count, value: count_value)
+  match counted.value {
+    Some(stop) => {
+      let start = mir.Operand.Immediate(
+        value: mir.Constant.Integer(value: big_int.BigInt.zero()),
+        operand_type: elements.count.expression_type.copy(),
+      )
+      lower_for_loop(
+        mut emitter,
+        origin: origin,
+        pattern: elements.position,
+        iteration: mir.Iteration.Range(start: own start, stop: stop.copy(), is_inclusive: false),
+        action: own action,
+        elements_extra: Some(
+          ForElementsExtra(
+            pattern: pattern.copy(),
+            element: elements.element.copy(),
+            lent_mode: elements.lent_mode,
+            counted: own counted,
+          ),
+        ),
+      )
+    }
+    None => {}
+  }
+}
+
+fn lower_cursor_loop(
+  emitter: mut Emitter,
+  origin: core.Origin,
+  pattern: core.Pattern,
+  cursor: core.Place,
+  next: core.Callee,
+  next_origin: core.Origin,
+  action: own LoopAction,
+)
+  uses Panic, RunForever
+{
+  match lower_place(mut emitter, written: cursor) {
+    None => {}
+    Some(cursor_place) => {
+      let cursor_type = core_walk.compute_place_type(cursor)
+      match lower_callee(mut emitter, callee: next) {
+        Some(lowered_next) => lower_for_loop(
+          mut emitter,
+          origin: origin,
+          pattern: pattern,
+          iteration: mir.Iteration.Pull(
+            cursor: own cursor_place,
+            next: own lowered_next,
+            next_origin: next_origin,
+          ),
+          action: own action,
+          cursor_type: Some(own cursor_type),
+        )
+        None => {}
+      }
+    }
+  }
+}
+
+fn lower_quantifier_range_loop(
+  emitter: mut Emitter,
+  node: core.Expression,
+  quantifier: language.Quantifier,
+  pattern: core.Pattern,
+  start: core.Expression,
+  stop: core.Expression,
+  is_inclusive: Bool,
+  body: core.Expression,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  let origin = node.origin
+  let decides = mut emitter.allocate_temporary(types.bool_type(), origin: origin)
+  mut emitter.assign(
+    make_local_place(decides),
+    value: mir.Rvalue.Operand(
+      value: mir.Operand.Immediate(
+        value: mir.Constant.Boolean(value: quantifier == language.Quantifier.Forall),
+        operand_type: types.bool_type(),
+      ),
+    ),
+    origin: origin,
+  )
+  lower_range_loop(
+    mut emitter,
+    origin: origin,
+    pattern: pattern,
+    start: start,
+    stop: stop,
+    is_inclusive: is_inclusive,
+    action: LoopAction.QuantifierBody(
+      node_id: node.id,
+      quantifier: quantifier,
+      body: body.copy(),
+      decides: decides,
+    ),
+  )
+  Some(
+    mir.Operand.Use(
+      place: make_local_place(decides),
+      operand_type: types.bool_type(),
+      origin: origin,
+    ),
+  )
+}
+
+fn lower_quantifier_elements_loop(
+  emitter: mut Emitter,
+  node: core.Expression,
+  quantifier: language.Quantifier,
+  pattern: core.Pattern,
+  elements: core.Elements,
+  body: core.Expression,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  let origin = node.origin
+  let decides = mut emitter.allocate_temporary(types.bool_type(), origin: origin)
+  mut emitter.assign(
+    make_local_place(decides),
+    value: mir.Rvalue.Operand(
+      value: mir.Operand.Immediate(
+        value: mir.Constant.Boolean(value: quantifier == language.Quantifier.Forall),
+        operand_type: types.bool_type(),
+      ),
+    ),
+    origin: origin,
+  )
+  lower_elements_loop(
+    mut emitter,
+    origin: origin,
+    pattern: pattern,
+    elements: elements,
+    action: LoopAction.QuantifierBody(
+      node_id: node.id,
+      quantifier: quantifier,
+      body: body.copy(),
+      decides: decides,
+    ),
+  )
+  Some(
+    mir.Operand.Use(
+      place: make_local_place(decides),
+      operand_type: types.bool_type(),
+      origin: origin,
+    ),
+  )
+}
+
+fn lower_quantified(
+  emitter: mut Emitter,
+  node: core.Expression,
+  quantifier: language.Quantifier,
+  binder: core.Binder,
+  body: core.Expression,
+) -> Option[mir.Operand]
+  uses Panic, RunForever
+{
+  let origin = node.origin
+  var range_option: Option[mir.QuantifierRange] = None
+  var value_type = types.unit_type()
+  match binder {
+    OverType(value_type: binder_type, ..) => {
+      range_option = Some(mir.QuantifierRange.OverType(target_type: binder_type.copy()))
+      value_type = binder_type.copy()
+    }
+    OverRange(pattern, start, stop, is_inclusive) => {
+      value_type = pattern.pattern_type.copy()
+      match evaluate_pair(mut emitter, first: start, second: stop) {
+        Some(pair) => {
+          range_option = Some(
+            mir.QuantifierRange.OverRange(
+              start: own pair.first,
+              stop: own pair.second,
+              is_inclusive: is_inclusive,
+            ),
+          )
+        }
+        None => return None
+      }
+    }
+    OverElements(elements, ..) => {
+      value_type = elements.count.expression_type.copy()
+      match lower_expression(mut emitter, node: elements.count) {
+        Some(stop) => {
+          range_option = Some(
+            mir.QuantifierRange.OverRange(
+              start: mir.Operand.Immediate(
+                value: mir.Constant.Integer(value: big_int.BigInt.zero()),
+                operand_type: elements.count.expression_type.copy(),
+              ),
+              stop: own stop,
+              is_inclusive: false,
+            ),
+          )
+        }
+        None => return None
+      }
+    }
+  }
+  let range = match own range_option {
+    Some(resolved) => resolved
+    None => return None
+  }
+  var parameter_local: UInt64 = 0
+  var matches_block = mir.Block(
+    statements: [],
+    value: Some(
+      mir.Operand.Immediate(
+        value: mir.Constant.Boolean(value: true),
+        operand_type: types.bool_type(),
+      ),
+    ),
+  )
+  match binder {
+    OverType(local, value_type: binder_type) => {
+      parameter_local = mut emitter.bind_source(
+        local,
+        mode: language.Mode.Own,
+        value_type: binder_type,
+        origin: origin,
+      )
+    }
+    OverRange(pattern, ..) => {
+      parameter_local = mut emitter.allocate_local(
+        mir.LocalKind.Temporary,
+        local_type: value_type,
+        origin: origin,
+      )
+      let saved_matches = mut emitter.begin_block()
+      let matches_value = match_patterns(
+        mut emitter,
+        patterns: [pattern.copy()],
+        scrutinees: [scrutinee_of_pattern(make_local_place(parameter_local), pattern: pattern)],
+        origin: origin,
+      )
+      matches_block = mut emitter.finish_block(own saved_matches, value: matches_value)
+    }
+    OverElements(pattern, elements) => {
+      parameter_local = mut emitter.allocate_local(
+        mir.LocalKind.Temporary,
+        local_type: value_type,
+        origin: origin,
+      )
+      let saved_matches = mut emitter.begin_block()
+      bind_pattern(
+        mut emitter,
+        pattern: elements.position,
+        scrutinee: make_local_place(parameter_local),
+        scrutinee_origin: elements.position.origin,
+        is_owned: true,
+      )
+      let matches_value = match lower_place(mut emitter, written: elements.element) {
+        Some(element_place) => match_patterns(
+          mut emitter,
+          patterns: [pattern.copy()],
+          scrutinees: [scrutinee_of_pattern(element_place, pattern: pattern)],
+          origin: origin,
+        )
+        None => None
+      }
+      matches_block = mut emitter.finish_block(own saved_matches, value: matches_value)
+    }
+  }
+  let saved_body = mut emitter.begin_block()
+  let body_value = lower_expression(mut emitter, node: body)
+  let body_block = mut emitter.finish_block(own saved_body, value: body_value)
+  mut emitter.hold(
+    node.expression_type,
+    origin: origin,
+    value: mir.Rvalue.Specification(
+      specification: mir.Specification.Quantified(
+        quantifier: quantifier,
+        range: own range,
+        parameter: parameter_local,
+        matches: own matches_block,
+        body: own body_block,
+      ),
+    ),
+  )
+}
+
+fn lower_lambda(
+  emitter: mut Emitter,
+  origin: core.Origin,
+  modified_parts: List[types.Modified],
+  parameters: List[core.Pattern],
+  captures: List[core.Capture],
+  body: core.Block,
+) -> UInt64
+  uses Panic, RunForever
+{
+  var inner = emitter.make_lambda_builder()
+  var capture_locals: List[UInt64] = []
+  for index in 0..captures.length() {
+    let capture = captures[index]
+    let is_binding = match emitter.find_source(capture.local) {
+      Some(outer_local) => match emitter.lookup_local_info(outer_local).kind {
+        Source(is_binding: binding_flag, ..) => binding_flag
+        Temporary | Lent(_) => false
+      }
+      None => false
+    }
+    let local = mut inner.allocate_local(
+      mir.LocalKind.Source(
+        local: capture.local.copy(),
+        mode: language.Mode.Read,
+        is_var: false,
+        is_binding: is_binding,
+      ),
+      local_type: capture.value_type,
+      origin: origin,
+    )
+    mut inner.add_source(capture.local, local: local)
+    mut capture_locals.push(local)
+  }
+  var parameter_locals: List[UInt64] = []
+  for index in 0..parameters.length() {
+    let pattern = parameters[index]
+    let local = match pattern.kind {
+      Bind(local: core_local, is_var, mode, ..) => mut inner.bind_source(
+        core_local,
+        mode: mode,
+        value_type: pattern.pattern_type,
+        origin: pattern.origin,
+        is_var: is_var,
+      )
+      _ => mut inner.allocate_local(
+        mir.LocalKind.Temporary,
+        local_type: pattern.pattern_type,
+        origin: pattern.origin,
+      )
+    }
+    mut parameter_locals.push(local)
+  }
+  let end_origin = compute_end_origin(origin, body: body)
+  let _ = mut inner.enter_scope()
+  for index in 0..parameters.length() {
+    let pattern = parameters[index]
+    match pattern.kind {
+      Bind(..) => {}
+      _ => bind_pattern(
+        mut inner,
+        pattern: pattern,
+        scrutinee: make_local_place(parameter_locals[index]),
+        scrutinee_origin: pattern.origin,
+      )
+    }
+  }
+  lower_body(mut inner, body: body, returns_value: true, origin: end_origin)
+  mut inner.exit_scope(end_origin)
+  let value_type = match body.value {
+    Some(value) => Some(compute_unconverted_type(value))
+    None => None
+  }
+  let finished_body = inner.finish(
+    parameters: parameter_locals,
+    captures: capture_locals,
+    is_functional: core_walk.is_functional(body),
+    value_type: value_type,
+    modified_parts: modified_parts,
+  )
+  mut emitter.absorb_lambda_builder(inner.lambdas, lambda_body: own finished_body)
+}
+
+fn compute_block_type(body: core.Block) -> types.Type {
+  match body.value {
+    Some(value) => value.expression_type.copy()
+    None => types.unit_type()
+  }
+}
+
+fn build_proof(
+  entry_locals: List[core.Local],
+  origin: core.Origin,
+  written: core.Block,
+) -> mir.Tree
+  uses Panic, RunForever
+{
+  var emitter = Emitter.create(
+    entry_locals: entry_locals,
+    is_specification: true,
+    takes_free_locals: true,
+  )
+  let end_origin = compute_end_origin(origin, body: written)
+  let _ = mut emitter.enter_scope()
+  lower_body(mut emitter, body: written, returns_value: true, origin: end_origin)
+  mut emitter.exit_scope(end_origin)
+  let body = emitter.finish(parameters: emitter.free)
+  mir.Tree(body: own body, lambdas: emitter.lambdas.copy())
+}
+
+fn build_specification_formula(
+  entry_locals: List[core.Local],
+  written: core.Expression,
+) -> mir.Formula
+  uses Panic, RunForever
+{
+  var emitter = Emitter.create(
+    entry_locals: entry_locals,
+    is_specification: true,
+    takes_free_locals: true,
+  )
+  let _ = mut emitter.enter_scope()
+  let _ = mut emitter.enter_statement()
+  let value = lower_expression(mut emitter, node: written)
+  let parameters = emitter.free.copy()
+  mut emitter.finish_formula(
+    origin: written.origin,
+    formula_type: written.expression_type,
+    parameters: parameters,
+    value: value,
+  )
+}
+
+fn build_law_statement_formula(
+  entry_locals: List[core.Local],
+  origin: core.Origin,
+  written: core.Block,
+) -> mir.Formula
+  uses Panic, RunForever
+{
+  var emitter = Emitter.create(
+    entry_locals: entry_locals,
+    is_specification: true,
+    takes_free_locals: true,
+  )
+  let _ = mut emitter.enter_scope()
+  let _ = mut emitter.enter_statement()
+  let value = lower_block(mut emitter, body: written)
+  let parameters = emitter.free.copy()
+  mut emitter.finish_formula(
+    origin: origin,
+    formula_type: compute_block_type(written),
+    parameters: parameters,
+    value: value,
+  )
+}
+
+fn lower_attached_formula(emitter: Emitter, written: core.Expression) -> mir.Formula
+  uses Panic, RunForever
+{
+  build_specification_formula(entry_locals: emitter.entry_locals, written: written)
+}
+
+fn with_holds_when(formula: own mir.Formula, holds_when: List[types.BoundCondition]) -> mir.Formula {
+  mir.Formula(
+    parameters: own formula.parameters,
+    locals: own formula.locals,
+    value: own formula.value,
+    formula_type: own formula.formula_type,
+    origin: formula.origin,
+    lambdas: own formula.lambdas,
+    holds_when: holds_when.copy(),
+  )
+}
+
+fn lower_loop_clauses(
+  emitter: Emitter,
+  clauses: List[core.Conditional[core.LoopClause]],
+) -> List[mir.LoopClause]
+  uses Panic, RunForever
+{
+  var lowered: List[mir.LoopClause] = []
+  for index in 0..clauses.length() {
+    let entry = clauses[index]
+    match entry.clause {
+      Invariant(loop_invariant) => {
+        let formula = with_holds_when(
+          lower_attached_formula(emitter, written: loop_invariant),
+          holds_when: entry.holds_when,
+        )
+        mut lowered.push(mir.LoopClause.Invariant(clause: own formula))
+      }
+      Decreases(measures) => {
+        var lowered_measures: List[mir.Formula] = []
+        for measure_index in 0..measures.length() {
+          mut lowered_measures.push(
+            with_holds_when(
+              lower_attached_formula(emitter, written: measures[measure_index]),
+              holds_when: entry.holds_when,
+            ),
+          )
+        }
+        mut lowered.push(mir.LoopClause.Decreases(measures: own lowered_measures))
+      }
+      Cost(cost_clause) => {
+        let bound = match cost_clause.bound {
+          OrderOf(amount) =>
+            mir.Bound.OrderOf(formula: lower_attached_formula(emitter, written: amount))
+          AtMost(amount) =>
+            mir.Bound.AtMost(formula: lower_attached_formula(emitter, written: amount))
+          Exactly(amount) =>
+            mir.Bound.Exactly(formula: lower_attached_formula(emitter, written: amount))
+        }
+        mut lowered.push(
+          mir.LoopClause.Cost(
+            clause: mir.Cost(
+              origin: cost_clause.origin,
+              is_amortized: cost_clause.is_amortized,
+              resource: cost_clause.resource.copy(),
+              bound: own bound,
+              holds_when: entry.holds_when.copy(),
+            ),
+          ),
+        )
+      }
+    }
+  }
+  lowered
+}
+
+fn build_expression_tree(written: core.Expression) -> mir.Tree
+  uses Panic, RunForever
+{
+  var emitter = Emitter.create(entry_locals: [])
+  let _ = mut emitter.enter_scope()
+  let _ = mut emitter.enter_statement()
+  match lower_expression(mut emitter, node: written) {
+    Some(value) => mut emitter.return_value(Some(value.copy()), origin: written.origin)
+    None => {}
+  }
+  mut emitter.exit_statement(written.origin)
+  mut emitter.exit_scope(written.origin)
+  let body = emitter.finish(parameters: [])
+  mir.Tree(body: own body, lambdas: emitter.lambdas.copy())
+}
+
+fn compute_parameter_origin(enclosing: core.Origin, parameter: core.Parameter) -> core.Origin {
+  match parameter.local {
+    Declared(origin: name_node, ..) => core.Origin.Written(node_id: name_node)
+    TraitParameter(..) | SelfLocal | Synthetic(_) => enclosing
+  }
+}
+
+fn collect_parameter_locals(parameters: List[core.Parameter]) -> List[core.Local] {
+  var locals: List[core.Local] = []
+  for index in 0..parameters.length() {
+    mut locals.push(parameters[index].local.copy())
+  }
+  locals
+}
+
+fn build_clause_formula(
+  parameters: List[core.Parameter],
+  written: core.Expression,
+  is_executable: Bool = false,
+) -> mir.Formula
+  uses Panic, RunForever
+{
+  var emitter = Emitter.create(
+    entry_locals: collect_parameter_locals(parameters),
+    is_specification: !is_executable,
+  )
+  var locals: List[UInt64] = []
+  for index in 0..parameters.length() {
+    let parameter = parameters[index]
+    let local = mut emitter.bind_source(
+      parameter.local,
+      mode: parameter.mode,
+      value_type: parameter.parameter_type,
+      origin: compute_parameter_origin(written.origin, parameter: parameter),
+    )
+    mut locals.push(local)
+  }
+  let _ = mut emitter.enter_scope()
+  let _ = mut emitter.enter_statement()
+  let value = lower_expression(mut emitter, node: written)
+  mut emitter.finish_formula(
+    origin: written.origin,
+    formula_type: written.expression_type,
+    parameters: locals,
+    value: value,
+  )
+}
+
+fn build_definition_tree(
+  is_specification: Bool,
+  origin: core.Origin,
+  kind: core.DefinitionKind,
+) -> Option[mir.Tree]
+  uses Panic, RunForever
+{
+  var parameters: List[core.Parameter] = []
+  var body_option: Option[core.Block] = None
+  var returns_value = false
+  match kind {
+    Function(parameters: function_parameters, body: Some(body), ..) => {
+      parameters = function_parameters.copy()
+      body_option = Some(body.copy())
+      returns_value = true
+    }
+    Test(body: Some(body)) => {
+      body_option = Some(body.copy())
+      returns_value = false
+    }
+    LawProof(parameters: law_parameters, body: Some(body)) => {
+      parameters = law_parameters.copy()
+      body_option = Some(body.copy())
+      returns_value = false
+    }
+    Function(body: None, ..) | Test(body: None) | LawProof(body: None, ..) | Type(..) | Trait(_)
+    | Constant(_) | Empty => return None
+  }
+  let body = match own body_option {
+    Some(resolved_body) => resolved_body
+    None => return None
+  }
+  var emitter = Emitter.create(
+    entry_locals: collect_parameter_locals(parameters),
+    is_specification: is_specification,
+  )
+  var locals: List[UInt64] = []
+  for index in 0..parameters.length() {
+    let parameter = parameters[index]
+    let local = mut emitter.bind_source(
+      parameter.local,
+      mode: parameter.mode,
+      value_type: parameter.parameter_type,
+      origin: compute_parameter_origin(origin, parameter: parameter),
+    )
+    mut locals.push(local)
+  }
+  let end_origin = compute_end_origin(origin, body: body)
+  let _ = mut emitter.enter_scope()
+  lower_body(mut emitter, body: body, returns_value: returns_value, origin: end_origin)
+  mut emitter.exit_scope(end_origin)
+  let finished_body = emitter.finish(parameters: locals)
+  Some(mir.Tree(body: own finished_body, lambdas: emitter.lambdas.copy()))
+}

@@ -1607,11 +1607,11 @@ let () =
    Harness.test "an element of a type that implements `Index` alone is read" (fun () ->
        expect_fine (readings ^ Fixtures.Infer.elements_of_readings_read));
    Harness.test "an element of a type that implements `Index` alone is not assigned" (fun () ->
-       expect_one_diagnostic ~says:"and not `IndexMut`"
+       expect_one_diagnostic ~says:"and not `core.IndexMut`"
          (readings ^ Fixtures.Infer.assignment_through_an_index_of_readings)
          "types.not_assignable");
    Harness.test "an element of a type that implements `Index` alone is not passed `mut`" (fun () ->
-       expect_one_diagnostic ~says:"and not `IndexMut`"
+       expect_one_diagnostic ~says:"and not `core.IndexMut`"
          (readings ^ Fixtures.Infer.element_of_readings_passed_mut)
          "types.wrong_mode");
    Harness.test "an assignment through an index calls `assign` without `IndexMut`" (fun () ->
@@ -1631,14 +1631,14 @@ let () =
        expect_fine (assign ^ Fixtures.Infer.assignment_through_an_index_of_a_cell_of_a_uint8));
    Harness.test "an element passed `mut` needs `IndexMut` for the element's final type" (fun () ->
        let index_mut = cell ^ Fixtures.Infer.cell_mut_for_tagged_items in
-       expect_one_diagnostic ~says:"and not `IndexMut`"
+       expect_one_diagnostic ~says:"and not `core.IndexMut`"
          (index_mut ^ Fixtures.Infer.element_of_a_cell_of_a_literal_passed_mut)
          "types.wrong_mode";
        expect_fine (index_mut ^ Fixtures.Infer.element_of_a_cell_of_a_uint8_passed_mut));
    Harness.test "a loop over a cursor is measured by `FiniteCursor` of the cursor's final type"
      (fun () ->
        let countdown = tagged ^ Fixtures.Infer.countdown_finite_for_tagged_items in
-       expect_one_diagnostic ~says:"implement `FiniteCursor` for `Countdown[Int64]`"
+       expect_one_diagnostic ~says:"implement `core.FiniteCursor` for `Countdown[Int64]`"
          (countdown ^ Fixtures.Infer.loop_over_a_countdown_of_a_literal)
          "capabilities.not_available";
        expect_fine (countdown ^ Fixtures.Infer.loop_over_a_countdown_of_a_uint8)));
@@ -1691,20 +1691,24 @@ let () =
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.loop_over_a_type_with_its_own_count_and_element
         "types.not_iterable"
-        ~says:"A `for` loop cannot go over `Pair`: it implements neither `Iterable` nor `Cursor`."
+        ~says:
+          "A `for` loop cannot go over `Pair`: it implements neither `core.Iterable` nor \
+           `core.Cursor`."
         ~at:("pair {", 1));
   Harness.test
     "a quantifier over a type with its own `count` and `element` and no `Iterable` is an error"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.quantifier_over_a_type_with_its_own_count_and_element
         "types.not_iterable"
-        ~says:"A quantifier cannot go over `Pair`: it does not implement `Iterable`."
+        ~says:"A quantifier cannot go over `Pair`: it does not implement `core.Iterable`."
         ~at:("pair =>", 1));
   Harness.test "an `own` loop over a type with its own `cursor` and no `IntoCursor` is an error"
     (fun () ->
       expect_one_diagnostic Fixtures.Infer.own_loop_over_a_type_with_its_own_cursor
         "types.not_iterable"
-        ~says:"A `for` loop cannot consume `Deck`: it implements neither `IntoCursor` nor `Cursor`."
+        ~says:
+          "A `for` loop cannot consume `Deck`: it implements neither `core.IntoCursor` nor \
+           `core.Cursor`."
         ~at:("deck {", 1));
   Harness.test
     "loops over type parameters read, mutate, and consume through `Iterable`, `IterableMut`, and \

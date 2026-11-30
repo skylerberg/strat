@@ -1,0 +1,1864 @@
+use mir.mir
+use support.language
+use type_checker.core
+use type_checker.types
+
+public type PlaceProjection =
+  | Field(name: String)
+  | VariantField(variant: String, field: String)
+  derives Equal, Hash, Ordered
+
+public type PlacePath(local: UInt64, projections: List[PlaceProjection])
+  derives Equal, Hash, Ordered
+
+public type Use(
+  place: mir.Place,
+  origin: core.Origin,
+  moves: Bool,
+  operand: Option[mir.Operand],
+  passed: Option[language.Mode],
+)
+
+public type Status = Holds | Empty | Maybe
+  derives Equal, Hash, Ordered
+
+public type FlagChange(path: PlacePath, holds: Bool)
+  derives Equal, Hash
+
+public opaque type State(
+  maybe_holds: List[Bool],
+  maybe_empty: List[Bool],
+  moved_at: List[List[core.Origin]],
+)
+  derives Copyable
+
+type TypeMoveEntry(operand_type: types.Type, moves: Bool)
+
+type TypeMoveCache(entries: List[TypeMoveEntry])
+
+public opaque type Analysis(
+  paths: List[PlacePath],
+  positions: Map[PlacePath, UInt64],
+  of_local: Map[UInt64, List[UInt64]],
+  inside: List[List[UInt64]],
+  parameters: List[UInt64],
+  owners: List[Bool],
+  lent_mut: List[Bool],
+  type_moves: TypeMoveCache,
+  loop_parts: Map[UInt64, List[UInt64]],
+  entries: List[State],
+  flagged: List[UInt64],
+)
+
+public opaque type Liveness(before: List[List[List[Bool]]])
+
+type MovedPlace(place: mir.Place, origin: core.Origin)
+
+type StatementEffects(reads: List[UInt64], writes: List[UInt64])
+
+type LoopEntryEffects(part: UInt64, cursor_reads: List[UInt64])
+
+public fn PlacePath.to_place(self) -> mir.Place {
+  var projections: List[mir.Projection] = []
+  for index in 0..self.projections.length() {
+    match self.projections[index] {
+      Field(name) => mut projections.push(mir.Projection.Field(name: name.copy()))
+      VariantField(variant, field) => mut projections.push(
+        mir.Projection.VariantField(variant: variant.copy(), field: field.copy()),
+      )
+    }
+  }
+  mir.Place(root: mir.Root.Local(local: self.local), projections: own projections)
+}
+
+fn take_selected_projections(projections: List[mir.Projection]) -> List[PlaceProjection] {
+  var selected: List[PlaceProjection] = []
+  for index in 0..projections.length() {
+    match projections[index] {
+      Field(name) => mut selected.push(PlaceProjection.Field(name: name.copy()))
+      VariantField(variant, field) => mut selected.push(
+        PlaceProjection.VariantField(variant: variant.copy(), field: field.copy()),
+      )
+      Element(..) | Range(..) => break
+    }
+  }
+  selected
+}
+
+public fn find_place_path(place: mir.Place) -> Option[PlacePath] {
+  match place.root {
+    Constant(..) | Literal(..) => None
+    Local(local) => Some(
+      PlacePath(local: local, projections: take_selected_projections(place.projections)),
+    )
+  }
+}
+
+fn is_prefix(prefix: List[PlaceProjection], projections: List[PlaceProjection]) -> Bool {
+  if prefix.length() > projections.length() {
+    return false
+  }
+  for index in 0..prefix.length() {
+    if prefix[index] != projections[index] {
+      return false
+    }
+  }
+  true
+}
+
+public fn is_inside(outer: PlacePath, inner: PlacePath) -> Bool {
+  outer.local == inner.local && is_prefix(outer.projections, projections: inner.projections)
+}
+
+fn overlaps(first: PlacePath, second: PlacePath) -> Bool {
+  is_inside(outer: first, inner: second) || is_inside(outer: second, inner: first)
+}
+
+fn lookup_type_moves(cache: TypeMoveCache, operand_type: types.Type) -> Option[Bool] {
+  var low: UInt64 = 0
+  var high = cache.entries.length()
+  while low < high
+    invariant low <= high && high <= cache.entries.length()
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    match types.compare_type(cache.entries[middle].operand_type, right: operand_type) {
+      Less => low = middle + 1
+      Greater => high = middle
+      Equal => return Some(cache.entries[middle].moves)
+    }
+  }
+  None
+}
+
+fn cached_type_moves(cache: TypeMoveCache, operand_type: types.Type) -> Bool {
+  match lookup_type_moves(cache, operand_type: operand_type) {
+    Some(moves) => moves
+    None => true
+  }
+}
+
+fn insert_type_move(cache: mut TypeMoveCache, operand_type: types.Type, moves: Bool) {
+  var low: UInt64 = 0
+  var high = cache.entries.length()
+  while low < high
+    invariant low <= high && high <= cache.entries.length()
+    decreases high - low
+  {
+    let middle = low + (high - low) / 2
+    match types.compare_type(cache.entries[middle].operand_type, right: operand_type) {
+      Less => low = middle + 1
+      Greater => high = middle
+      Equal => return
+    }
+  }
+  var updated: List[TypeMoveEntry] = []
+  for index in 0..low {
+    mut updated.push(cache.entries[index].copy())
+  }
+  mut updated.push(TypeMoveEntry(operand_type: operand_type.copy(), moves: moves))
+  for index in low..cache.entries.length() {
+    mut updated.push(cache.entries[index].copy())
+  }
+  cache.entries = own updated
+}
+
+fn decide_type_moves(
+  cache: mut TypeMoveCache,
+  operand_type: types.Type,
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+) -> Bool
+  uses generic Granted
+{
+  match lookup_type_moves(cache, operand_type: operand_type) {
+    Some(moves) => moves
+    None => {
+      let moves = is_moving(operand_type)
+      insert_type_move(mut cache, operand_type: operand_type, moves: moves)
+      moves
+    }
+  }
+}
+
+fn collect_operand_uses(
+  uses_out: mut List[Use],
+  passed: Option[language.Mode],
+  by_value: Bool,
+  operand: mir.Operand,
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+)
+  uses RunForever, generic Granted
+{
+  match operand {
+    Use(place, operand_type, origin) | Take(place, operand_type, origin) => {
+      let moves = by_value && is_moving(operand_type)
+      mut uses_out.push(
+        Use(
+          place: place.copy(),
+          origin: origin,
+          moves: moves,
+          operand: Some(operand.copy()),
+          passed: passed,
+        ),
+      )
+      collect_index_uses(mut uses_out, place: place, is_moving: is_moving)
+    }
+    Borrow(place, operand_type, origin, ..) => {
+      let moves = by_value && passed is Some(_) && is_moving(operand_type)
+      mut uses_out.push(
+        Use(
+          place: place.copy(),
+          origin: origin,
+          moves: moves,
+          operand: Some(operand.copy()),
+          passed: passed,
+        ),
+      )
+      collect_index_uses(mut uses_out, place: place, is_moving: is_moving)
+    }
+    Immediate(..) => {}
+  }
+}
+
+fn collect_index_uses(
+  uses_out: mut List[Use],
+  place: mir.Place,
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+)
+  uses RunForever, generic Granted
+{
+  for index in 0..place.projections.length() {
+    match place.projections[index] {
+      Element(index: element_index, ..) => collect_operand_uses(
+        mut uses_out,
+        passed: None,
+        by_value: false,
+        operand: element_index,
+        is_moving: is_moving,
+      )
+      Range(start, stop, ..) => {
+        collect_operand_uses(
+          mut uses_out,
+          passed: None,
+          by_value: false,
+          operand: start,
+          is_moving: is_moving,
+        )
+        match stop {
+          Some(stop_operand) => collect_operand_uses(
+            mut uses_out,
+            passed: None,
+            by_value: false,
+            operand: stop_operand,
+            is_moving: is_moving,
+          )
+          None => {}
+        }
+      }
+      Field(_) | VariantField(..) => {}
+    }
+  }
+}
+
+fn make_read(origin: core.Origin, place: mir.Place) -> Use {
+  Use(place: place.copy(), origin: origin, moves: false, operand: None, passed: None)
+}
+
+fn collect_rvalue_uses(
+  uses_out: mut List[Use],
+  origin: core.Origin,
+  rvalue: mir.Rvalue,
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+)
+  uses RunForever, generic Granted
+{
+  match rvalue {
+    Operand(operand) => collect_operand_uses(
+      mut uses_out,
+      passed: None,
+      by_value: true,
+      operand: operand,
+      is_moving: is_moving,
+    )
+    Operation(operands, ..) => {
+      for index in 0..operands.length() {
+        collect_operand_uses(
+          mut uses_out,
+          passed: None,
+          by_value: true,
+          operand: operands[index],
+          is_moving: is_moving,
+        )
+      }
+    }
+    Array(elements) => {
+      for index in 0..elements.length() {
+        collect_operand_uses(
+          mut uses_out,
+          passed: None,
+          by_value: true,
+          operand: elements[index],
+          is_moving: is_moving,
+        )
+      }
+    }
+    Construct(fields, ..) => {
+      for index in 0..fields.length() {
+        collect_operand_uses(
+          mut uses_out,
+          passed: None,
+          by_value: true,
+          operand: fields[index].value,
+          is_moving: is_moving,
+        )
+      }
+    }
+    Compare(left, right, ..) => {
+      collect_operand_uses(
+        mut uses_out,
+        passed: None,
+        by_value: false,
+        operand: left,
+        is_moving: is_moving,
+      )
+      collect_operand_uses(
+        mut uses_out,
+        passed: None,
+        by_value: false,
+        operand: right,
+        is_moving: is_moving,
+      )
+    }
+    Not(operand) | Convert(value: operand, ..) | Copy(value: operand) => collect_operand_uses(
+      mut uses_out,
+      passed: None,
+      by_value: false,
+      operand: operand,
+      is_moving: is_moving,
+    )
+    IsVariant(place, ..) => mut uses_out.push(make_read(origin: origin, place: place))
+    Lambda(captures, ..) => {
+      for index in 0..captures.length() {
+        mut uses_out.push(make_read(origin: origin, place: captures[index].place))
+      }
+    }
+    FunctionValue(..) | ValueParameter(_) | Specification(_) => {}
+  }
+}
+
+fn collect_call_uses(
+  uses_out: mut List[Use],
+  call: mir.Call,
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+)
+  uses RunForever, generic Granted
+{
+  match call.callee.target {
+    Indirect(operand) => collect_operand_uses(
+      mut uses_out,
+      passed: None,
+      by_value: false,
+      operand: operand,
+      is_moving: is_moving,
+    )
+    Function(..) | TraitMethod(..) | CapabilityMethod(..) | Intrinsic(..) => {}
+  }
+  for index in 0..call.arguments.length() {
+    let argument = call.arguments[index]
+    collect_operand_uses(
+      mut uses_out,
+      passed: Some(argument.mode),
+      by_value: argument.mode == language.Mode.Own,
+      operand: argument.value,
+      is_moving: is_moving,
+    )
+  }
+}
+
+fn list_uses_with(
+  statement: mir.GraphStatement,
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+) -> List[Use]
+  uses RunForever, generic Granted
+{
+  var uses_out: List[Use] = []
+  let origin = statement.origin
+  match statement.kind {
+    Basic(Assign(target, value)) => {
+      collect_rvalue_uses(mut uses_out, origin: origin, rvalue: value, is_moving: is_moving)
+      collect_index_uses(mut uses_out, place: target, is_moving: is_moving)
+    }
+    Basic(Call(destination, call)) => {
+      collect_call_uses(mut uses_out, call: call, is_moving: is_moving)
+      match destination {
+        Some(target) => collect_index_uses(mut uses_out, place: target, is_moving: is_moving)
+        None => {}
+      }
+    }
+    Basic(Lend(call, ..)) => collect_call_uses(mut uses_out, call: call, is_moving: is_moving)
+    Basic(Assert(condition: operand) | Echo(value: operand)) => collect_operand_uses(
+      mut uses_out,
+      passed: None,
+      by_value: false,
+      operand: operand,
+      is_moving: is_moving,
+    )
+    ProvideStart(provided, ..) => {
+      for index in 0..provided.length() {
+        collect_operand_uses(
+          mut uses_out,
+          passed: None,
+          by_value: false,
+          operand: provided[index].value,
+          is_moving: is_moving,
+        )
+      }
+    }
+    Basic(
+      Live(_) | Dead(_) | LoanStart(..) | LoanEnd(_) | GhostAssert(..) | Proof(_)
+        | EvaluatedAssert(_),
+    )
+    | ProvideEnd => {}
+  }
+  uses_out
+}
+
+fn owns_local(owners: List[Bool], local: UInt64) -> Bool {
+  if local < owners.length() {
+    owners[local]
+  } else {
+    false
+  }
+}
+
+fn collect_yielded_uses(
+  uses_out: mut List[Use],
+  yielded: mir.Yielded,
+  owners: List[Bool],
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+)
+  uses RunForever, generic Granted
+{
+  match yielded {
+    Part(operand) => {
+      var handled_owned_borrow = false
+      match operand {
+        Borrow(place, operand_type, origin, ..) => match place.root {
+          Local(local) if place.projections.is_empty() && owns_local(owners, local: local) => {
+            mut uses_out.push(
+              Use(
+                place: place.copy(),
+                origin: origin,
+                moves: is_moving(operand_type),
+                operand: Some(operand.copy()),
+                passed: None,
+              ),
+            )
+            handled_owned_borrow = true
+          }
+          _ => {}
+        }
+        Use(..) | Take(..) | Immediate(..) => {}
+      }
+      if !handled_owned_borrow {
+        collect_operand_uses(
+          mut uses_out,
+          passed: None,
+          by_value: true,
+          operand: operand,
+          is_moving: is_moving,
+        )
+      }
+    }
+    Built(fields, ..) => {
+      for index in 0..fields.length() {
+        collect_yielded_uses(
+          mut uses_out,
+          yielded: fields[index].value,
+          owners: owners,
+          is_moving: is_moving,
+        )
+      }
+    }
+  }
+}
+
+fn list_terminator_uses_with(
+  basic: mir.BasicBlock,
+  owners: List[Bool],
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+) -> List[Use]
+  uses RunForever, generic Granted
+{
+  var uses_out: List[Use] = []
+  let origin = basic.terminator_origin
+  match basic.terminator {
+    Branch(condition, ..) => collect_operand_uses(
+      mut uses_out,
+      passed: None,
+      by_value: false,
+      operand: condition,
+      is_moving: is_moving,
+    )
+    For(head) => match head.iteration {
+      Range(start, stop, ..) => {
+        collect_operand_uses(
+          mut uses_out,
+          passed: None,
+          by_value: false,
+          operand: start,
+          is_moving: is_moving,
+        )
+        collect_operand_uses(
+          mut uses_out,
+          passed: None,
+          by_value: false,
+          operand: stop,
+          is_moving: is_moving,
+        )
+      }
+      Pull(cursor, ..) => mut uses_out.push(make_read(origin: origin, place: cursor))
+    }
+    Yield(part, ..) => collect_yielded_uses(
+      mut uses_out,
+      yielded: part,
+      owners: owners,
+      is_moving: is_moving,
+    )
+    Return(Some(operand)) => collect_operand_uses(
+      mut uses_out,
+      passed: None,
+      by_value: true,
+      operand: operand,
+      is_moving: is_moving,
+    )
+    Cancel(returned: Some(cancel_return), ..) => collect_operand_uses(
+      mut uses_out,
+      passed: None,
+      by_value: true,
+      operand: cancel_return.value,
+      is_moving: is_moving,
+    )
+    Resume(winner, ..) => mut uses_out.push(
+      make_read(
+        origin: origin,
+        place: mir.Place(root: mir.Root.Local(local: winner), projections: []),
+      ),
+    )
+    Goto(_)
+    | Fork(..)
+    | Join(..)
+    | IterationEnd(_)
+    | Return(None)
+    | Cancel(returned: None, ..)
+    | Unreachable
+    | WrittenUnreachable
+    | Todo => {}
+  }
+  uses_out
+}
+
+fn list_moved(place_uses: List[Use]) -> List[MovedPlace] {
+  var moved: List[MovedPlace] = []
+  for index in 0..place_uses.length() {
+    let entry = place_uses[index]
+    if entry.moves && !mir.is_in_sequence(entry.place) {
+      mut moved.push(MovedPlace(place: entry.place.copy(), origin: entry.origin))
+    }
+  }
+  moved
+}
+
+fn list_inits(statement: mir.GraphStatement) -> List[mir.Place] {
+  var raw: List[mir.Place] = []
+  match statement.kind {
+    Basic(Assign(target, ..)) => mut raw.push(target.copy())
+    Basic(Call(destination: Some(target), ..)) => mut raw.push(target.copy())
+    Basic(Lend(part, ..)) => mut raw.push(
+      mir.Place(root: mir.Root.Local(local: part), projections: []),
+    )
+    Basic(
+      Call(destination: None, ..) | Live(_) | Dead(_) | Assert(_) | Echo(_) | LoanStart(..)
+        | LoanEnd(_) | GhostAssert(..) | Proof(_) | EvaluatedAssert(_),
+    )
+    | ProvideStart(..)
+    | ProvideEnd => {}
+  }
+  var initialized: List[mir.Place] = []
+  for index in 0..raw.length() {
+    if !mir.is_in_sequence(raw[index]) {
+      mut initialized.push(raw[index].copy())
+    }
+  }
+  initialized
+}
+
+public fn list_ended(statement: mir.GraphStatement) -> List[UInt64] {
+  match statement.kind {
+    Basic(Dead(locals)) => locals.copy()
+    Basic(_) | ProvideStart(..) | ProvideEnd => []
+  }
+}
+
+public fn list_initialized_by(statement: mir.GraphStatement) -> List[PlacePath] {
+  let inits = list_inits(statement)
+  var paths: List[PlacePath] = []
+  for index in 0..inits.length() {
+    match find_place_path(inits[index]) {
+      Some(path) => mut paths.push(own path)
+      None => {}
+    }
+  }
+  paths
+}
+
+public fn owns(analysis: Analysis, local: UInt64) -> Bool {
+  owns_local(analysis.owners, local: local)
+}
+
+public fn is_lent_mut(analysis: Analysis, local: UInt64) -> Bool {
+  if local < analysis.lent_mut.length() {
+    analysis.lent_mut[local]
+  } else {
+    false
+  }
+}
+
+public fn list_statement_uses(analysis: Analysis, statement: mir.GraphStatement) -> List[Use]
+  uses RunForever
+{
+  list_uses_with(
+    statement,
+    is_moving: fn(operand_type) { cached_type_moves(analysis.type_moves, operand_type: operand_type) },
+  )
+}
+
+public fn list_terminator_uses(analysis: Analysis, basic: mir.BasicBlock) -> List[Use]
+  uses RunForever
+{
+  list_terminator_uses_with(
+    basic,
+    owners: analysis.owners,
+    is_moving: fn(operand_type) { cached_type_moves(analysis.type_moves, operand_type: operand_type) },
+  )
+}
+
+fn find_index(analysis: Analysis, path: PlacePath) -> Option[UInt64] {
+  analysis.positions.get(path)
+}
+
+fn list_affected_in(
+  paths: List[PlacePath],
+  of_local: Map[UInt64, List[UInt64]],
+  place: mir.Place,
+) -> List[UInt64] {
+  match find_place_path(place) {
+    None => []
+    Some(outer) => match of_local.get(outer.local) {
+      None => []
+      Some(local_positions) => {
+        var affected: List[UInt64] = []
+        for index in 0..local_positions.length() {
+          let position = local_positions[index]
+          if position < paths.length() && is_inside(outer: outer, inner: paths[position]) {
+            mut affected.push(position)
+          }
+        }
+        affected
+      }
+    }
+  }
+}
+
+fn list_affected(analysis: Analysis, place: mir.Place) -> List[UInt64] {
+  list_affected_in(analysis.paths, of_local: analysis.of_local, place: place)
+}
+
+fn list_affected_by_local(analysis: Analysis, local: UInt64) -> List[UInt64] {
+  list_affected(analysis, place: mir.Place(root: mir.Root.Local(local: local), projections: []))
+}
+
+public fn copy_state(state: State) -> State {
+  state.copy()
+}
+
+fn set_empty(state: mut State, origin: Option[core.Origin], positions: List[UInt64]) {
+  for index in 0..positions.length() {
+    let position = positions[index]
+    if position < state.maybe_holds.length()
+      && position < state.maybe_empty.length()
+      && position < state.moved_at.length()
+    {
+      state.maybe_holds[position] = false
+      state.maybe_empty[position] = true
+      state.moved_at[position] = match origin {
+        Some(move_origin) => [move_origin]
+        None => []
+      }
+    }
+  }
+}
+
+fn set_holds(state: mut State, positions: List[UInt64]) {
+  for index in 0..positions.length() {
+    let position = positions[index]
+    if position < state.maybe_holds.length()
+      && position < state.maybe_empty.length()
+      && position < state.moved_at.length()
+    {
+      state.maybe_holds[position] = true
+      state.maybe_empty[position] = false
+      state.moved_at[position] = []
+    }
+  }
+}
+
+fn apply_effects(
+  analysis: Analysis,
+  state: mut State,
+  moves: List[MovedPlace],
+  inits: List[mir.Place],
+  ends: List[UInt64],
+) {
+  for index in 0..moves.length() {
+    let moved = moves[index]
+    set_empty(
+      mut state,
+      origin: Some(moved.origin),
+      positions: list_affected(analysis, place: moved.place),
+    )
+  }
+  for index in 0..inits.length() {
+    set_holds(mut state, positions: list_affected(analysis, place: inits[index]))
+  }
+  for index in 0..ends.length() {
+    set_empty(mut state, origin: None, positions: list_affected_by_local(analysis, local: ends[index]))
+  }
+}
+
+public fn apply_moves(analysis: Analysis, state: mut State, statement: mir.GraphStatement)
+  uses RunForever
+{
+  let moves = list_moved(list_statement_uses(analysis, statement: statement))
+  apply_effects(analysis, mut state, moves: moves, inits: [], ends: [])
+}
+
+public fn apply(analysis: Analysis, state: mut State, statement: mir.GraphStatement)
+  uses RunForever
+{
+  let moves = list_moved(list_statement_uses(analysis, statement: statement))
+  apply_effects(
+    analysis,
+    mut state,
+    moves: moves,
+    inits: list_inits(statement),
+    ends: list_ended(statement),
+  )
+}
+
+public fn apply_terminator_moves(analysis: Analysis, state: mut State, basic: mir.BasicBlock)
+  uses RunForever
+{
+  let moves = list_moved(list_terminator_uses(analysis, basic: basic))
+  apply_effects(analysis, mut state, moves: moves, inits: [], ends: [])
+}
+
+public fn move_out(
+  analysis: Analysis,
+  state: mut State,
+  place: mir.Place,
+  origin: core.Origin,
+) {
+  set_empty(mut state, origin: Some(origin), positions: list_affected(analysis, place: place))
+}
+
+public fn list_moved_at(analysis: Analysis, state: State, path: PlacePath) -> List[core.Origin] {
+  match find_index(analysis, path: path) {
+    Some(position) if position < state.moved_at.length() => state.moved_at[position].copy()
+    _ => []
+  }
+}
+
+public fn find_status(analysis: Analysis, state: State, path: PlacePath) -> Option[Status] {
+  match find_index(analysis, path: path) {
+    Some(position) => {
+      if position < state.maybe_holds.length() && position < state.maybe_empty.length() {
+        match state.maybe_holds[position], state.maybe_empty[position] {
+          true, false => Some(Status.Holds)
+          false, _ => Some(Status.Empty)
+          true, true => Some(Status.Maybe)
+        }
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+public fn find_possibly_empty(analysis: Analysis, state: State, path: PlacePath) -> Option[PlacePath] {
+  match analysis.of_local.get(path.local) {
+    None => None
+    Some(local_positions) => {
+      for index in 0..local_positions.length() {
+        let position = local_positions[index]
+        if position < analysis.paths.length() && position < state.maybe_empty.length() {
+          let tracked = analysis.paths[position]
+          if overlaps(tracked, second: path) && state.maybe_empty[position] {
+            return Some(tracked.copy())
+          }
+        }
+      }
+      None
+    }
+  }
+}
+
+public fn list_inside(analysis: Analysis, path: PlacePath) -> List[PlacePath] {
+  match find_index(analysis, path: path) {
+    Some(position) if position < analysis.inside.length() => {
+      let inner_positions = analysis.inside[position]
+      var result: List[PlacePath] = []
+      for index in 0..inner_positions.length() {
+        let inner = inner_positions[index]
+        if inner != position && inner < analysis.paths.length() {
+          mut result.push(analysis.paths[inner].copy())
+        }
+      }
+      result
+    }
+    _ => []
+  }
+}
+
+public fn list_flagged(analysis: Analysis) -> List[PlacePath] {
+  var result: List[PlacePath] = []
+  for index in 0..analysis.flagged.length() {
+    let position = analysis.flagged[index]
+    if position < analysis.paths.length() {
+      mut result.push(analysis.paths[position].copy())
+    }
+  }
+  result
+}
+
+public fn list_changed(analysis: Analysis, before: State, after: State) -> List[FlagChange] {
+  var changes: List[FlagChange] = []
+  for index in 0..analysis.flagged.length() {
+    let position = analysis.flagged[index]
+    if position < analysis.paths.length()
+      && position < before.maybe_holds.length()
+      && position < before.maybe_empty.length()
+      && position < after.maybe_holds.length()
+      && position < after.maybe_empty.length()
+    {
+      if before.maybe_holds[position] != after.maybe_holds[position]
+        || before.maybe_empty[position] != after.maybe_empty[position]
+      {
+        mut changes.push(
+          FlagChange(path: analysis.paths[position].copy(), holds: after.maybe_holds[position]),
+        )
+      }
+    }
+  }
+  changes
+}
+
+fn contains_uint64(items: List[UInt64], target: UInt64) -> Bool {
+  for index in 0..items.length() {
+    if items[index] == target {
+      return true
+    }
+  }
+  false
+}
+
+fn contains_origin(items: List[core.Origin], target: core.Origin) -> Bool {
+  for index in 0..items.length() {
+    if items[index] == target {
+      return true
+    }
+  }
+  false
+}
+
+public fn list_held_at_entry(analysis: Analysis) -> List[PlacePath] {
+  var result: List[PlacePath] = []
+  for index in 0..analysis.flagged.length() {
+    let position = analysis.flagged[index]
+    if position < analysis.paths.length() {
+      let path = analysis.paths[position]
+      if contains_uint64(analysis.parameters, target: path.local) {
+        mut result.push(path.copy())
+      }
+    }
+  }
+  result
+}
+
+public fn copy_entry_state(analysis: Analysis, block: UInt64) -> State
+  uses Panic
+{
+  if block >= analysis.entries.length() {
+    Panic.crash("compiler bug in MIR moves: block ${block} is out of range")
+  }
+  analysis.entries[block].copy()
+}
+
+public fn list_initialized_on_entry(analysis: Analysis, block: UInt64) -> List[PlacePath] {
+  match analysis.loop_parts.get(block) {
+    None => []
+    Some(locals) => {
+      var result: List[PlacePath] = []
+      for local_index in 0..locals.length() {
+        let positions = list_affected_by_local(analysis, local: locals[local_index])
+        for index in 0..positions.length() {
+          let position = positions[index]
+          if position < analysis.paths.length()
+            && contains_uint64(analysis.flagged, target: position)
+          {
+            mut result.push(analysis.paths[position].copy())
+          }
+        }
+      }
+      result
+    }
+  }
+}
+
+fn list_children(paths: List[PlacePath], inside: List[List[UInt64]], position: UInt64) -> List[UInt64] {
+  if position >= inside.length() {
+    return []
+  }
+  let all_inside = inside[position]
+  var descendants: List[UInt64] = []
+  for index in 0..all_inside.length() {
+    if all_inside[index] != position {
+      mut descendants.push(all_inside[index])
+    }
+  }
+  var children: List[UInt64] = []
+  for index in 0..descendants.length() {
+    let inner = descendants[index]
+    if inner < paths.length() {
+      var has_intermediate = false
+      for other_index in 0..descendants.length() {
+        let other = descendants[other_index]
+        if other != inner && other < paths.length()
+          && is_inside(outer: paths[other], inner: paths[inner])
+        {
+          has_intermediate = true
+          break
+        }
+      }
+      if !has_intermediate {
+        mut children.push(inner)
+      }
+    }
+  }
+  children
+}
+
+fn mark_needed_flags(
+  flagged: mut List[UInt64],
+  paths: List[PlacePath],
+  inside: List[List[UInt64]],
+  state: State,
+  position: UInt64,
+)
+  uses RunForever
+{
+  if position < state.maybe_holds.length() && state.maybe_holds[position] {
+    if position < state.maybe_empty.length()
+      && state.maybe_empty[position]
+      && !contains_uint64(flagged, target: position)
+    {
+      mut flagged.push(position)
+    }
+    let children = list_children(paths, inside: inside, position: position)
+    for index in 0..children.length() {
+      mark_needed_flags(
+        mut flagged,
+        paths: paths,
+        inside: inside,
+        state: state,
+        position: children[index],
+      )
+    }
+  }
+}
+
+fn flow_into(
+  analysis: Analysis,
+  state: State,
+  terminator: mir.Terminator,
+  successor: UInt64,
+) -> State {
+  match terminator {
+    For(head) => match head.iteration {
+      Pull(..) if successor == head.body => {
+        var next = state.copy()
+        set_holds(mut next, positions: list_affected_by_local(analysis, local: head.part))
+        next
+      }
+      _ => state.copy()
+    }
+    Resume(exits, ..) => {
+      for index in 0..exits.length() {
+        let exit = exits[index]
+        if exit.resume == successor {
+          match exit.returned {
+            Some(local) => {
+              var next = state.copy()
+              set_holds(mut next, positions: list_affected_by_local(analysis, local: local))
+              return next
+            }
+            None => return state.copy()
+          }
+        }
+      }
+      state.copy()
+    }
+    Goto(_)
+    | Branch(..)
+    | Fork(..)
+    | Join(..)
+    | IterationEnd(_)
+    | Yield(..)
+    | Return(_)
+    | Cancel(..)
+    | Unreachable
+    | WrittenUnreachable
+    | Todo => state.copy()
+  }
+}
+
+fn make_empty_state(count: UInt64) -> State {
+  var maybe_holds: List[Bool] = []
+  var maybe_empty: List[Bool] = []
+  var moved_at: List[List[core.Origin]] = []
+  for _ in 0..count {
+    mut maybe_holds.push(false)
+    mut maybe_empty.push(false)
+    mut moved_at.push([])
+  }
+  State(maybe_holds: own maybe_holds, maybe_empty: own maybe_empty, moved_at: own moved_at)
+}
+
+fn join_state(into: mut State, incoming: State) -> Bool {
+  var has_changed = false
+  let count = into.maybe_holds.length()
+  for position in 0..count {
+    if position < into.maybe_holds.length()
+      && position < incoming.maybe_holds.length()
+      && position < into.maybe_empty.length()
+      && position < incoming.maybe_empty.length()
+      && position < into.moved_at.length()
+      && position < incoming.moved_at.length()
+    {
+      if incoming.maybe_holds[position] && !into.maybe_holds[position] {
+        into.maybe_holds[position] = true
+        has_changed = true
+      }
+      if incoming.maybe_empty[position] && !into.maybe_empty[position] {
+        into.maybe_empty[position] = true
+        has_changed = true
+      }
+      let existing = into.moved_at[position]
+      let incoming_origins = incoming.moved_at[position]
+      var merged = existing.copy()
+      var has_added = false
+      for origin_index in 0..incoming_origins.length() {
+        let origin = incoming_origins[origin_index]
+        if !contains_origin(existing, target: origin) {
+          mut merged.push(origin)
+          has_added = true
+        }
+      }
+      if has_added {
+        into.moved_at[position] = own merged
+        has_changed = true
+      }
+    }
+  }
+  has_changed
+}
+
+fn consider_place(
+  candidates: mut Map[PlacePath, Bool],
+  owners: List[Bool],
+  lent_mut: List[Bool],
+  place: mir.Place,
+) {
+  match find_place_path(place) {
+    Some(path) => {
+      let is_tracked = owns_local(owners, local: path.local)
+        || (path.local < lent_mut.length() && lent_mut[path.local])
+      if is_tracked {
+        var prefix: List[PlaceProjection] = []
+        mut candidates.insert(PlacePath(local: path.local, projections: []), value: true)
+        for index in 0..path.projections.length() {
+          mut prefix.push(path.projections[index].copy())
+          mut candidates.insert(
+            PlacePath(local: path.local, projections: prefix.copy()),
+            value: true,
+          )
+        }
+      }
+    }
+    None => {}
+  }
+}
+
+fn consider_local(
+  candidates: mut Map[PlacePath, Bool],
+  owners: List[Bool],
+  lent_mut: List[Bool],
+  local: UInt64,
+) {
+  consider_place(
+    mut candidates,
+    owners: owners,
+    lent_mut: lent_mut,
+    place: mir.Place(root: mir.Root.Local(local: local), projections: []),
+  )
+}
+
+public fn analyse(
+  body: mir.GraphBody,
+  tracks: (fn(PlacePath) -> Bool uses generic Granted),
+) -> Analysis
+  uses Panic, RunForever, generic Granted
+{
+  analyse_with(
+    body,
+    tracks: tracks,
+    find_passed: fn(_) { None },
+    is_moving: fn(_) { true },
+  )
+}
+
+public fn analyse_with(
+  body: mir.GraphBody,
+  tracks: (fn(PlacePath) -> Bool uses generic Granted),
+  find_passed: (fn(UInt64) -> Option[language.Mode] uses generic Granted),
+  is_moving: (fn(types.Type) -> Bool uses generic Granted),
+) -> Analysis
+  uses Panic, RunForever, generic Granted
+{
+  var loop_part_locals: List[UInt64] = []
+  for block_index in 0..body.blocks.length() {
+    match body.blocks[block_index].terminator {
+      For(head) => mut loop_part_locals.push(head.part)
+      _ => {}
+    }
+  }
+  var owners: List[Bool] = []
+  var lent_mut: List[Bool] = []
+  for local in 0..body.locals.length() {
+    let passed_mode = find_passed(local)
+    let is_captured = contains_uint64(body.captures, target: local)
+    let local_kind = body.locals[local].kind
+    let is_owner = !is_captured && match passed_mode, local_kind {
+      Some(mode), _ => mode == language.Mode.Own
+      None, Temporary | Source(mode: Own, ..) => true
+      None, Source(mode: Read | Mut, ..) | Lent(_) => false
+    }
+    let is_lent = !is_owner
+      && !contains_uint64(loop_part_locals, target: local)
+      && !is_captured
+      && match passed_mode, local_kind {
+        Some(mode), _ => mode == language.Mode.Mut
+        None, Source(mode: Mut, ..) | Lent(Mut) => true
+        None, Source(mode: Read | Own, ..) | Lent(Read | Own) | Temporary => false
+      }
+    mut owners.push(is_owner)
+    mut lent_mut.push(is_lent)
+  }
+  var type_moves = TypeMoveCache(entries: [])
+  var candidates: Map[PlacePath, Bool] = [:]
+  for param_index in 0..body.parameters.length() {
+    consider_local(
+      mut candidates,
+      owners: owners,
+      lent_mut: lent_mut,
+      local: body.parameters[param_index],
+    )
+  }
+  for block_index in 0..body.blocks.length() {
+    let basic = body.blocks[block_index]
+    for stmt_index in 0..basic.statements.length() {
+      let statement = basic.statements[stmt_index]
+      let stmt_uses = list_uses_with(statement, is_moving: fn(_) { true })
+      for use_index in 0..stmt_uses.length() {
+        let entry = stmt_uses[use_index]
+        if entry.moves {
+          let does_move = match entry.operand {
+            Some(operand) => decide_type_moves(
+              mut type_moves,
+              operand_type: mir.extract_operand_type(operand),
+              is_moving: is_moving,
+            )
+            None => true
+          }
+          if does_move && !mir.is_in_sequence(entry.place) {
+            consider_place(
+              mut candidates,
+              owners: owners,
+              lent_mut: lent_mut,
+              place: entry.place,
+            )
+          }
+        }
+      }
+      let inits = list_inits(statement)
+      for init_index in 0..inits.length() {
+        consider_place(
+          mut candidates,
+          owners: owners,
+          lent_mut: lent_mut,
+          place: inits[init_index],
+        )
+      }
+      let ended = list_ended(statement)
+      for end_index in 0..ended.length() {
+        consider_local(
+          mut candidates,
+          owners: owners,
+          lent_mut: lent_mut,
+          local: ended[end_index],
+        )
+      }
+    }
+    let term_uses = list_terminator_uses_with(basic, owners: owners, is_moving: fn(_) { true })
+    for use_index in 0..term_uses.length() {
+      let entry = term_uses[use_index]
+      if entry.moves {
+        let does_move = match entry.operand {
+          Some(operand) => decide_type_moves(
+            mut type_moves,
+            operand_type: mir.extract_operand_type(operand),
+            is_moving: is_moving,
+          )
+          None => true
+        }
+        if does_move && !mir.is_in_sequence(entry.place) {
+          consider_place(
+            mut candidates,
+            owners: owners,
+            lent_mut: lent_mut,
+            place: entry.place,
+          )
+        }
+      }
+    }
+    match basic.terminator {
+      For(head) => match head.iteration {
+        Pull(..) => consider_local(
+          mut candidates,
+          owners: owners,
+          lent_mut: lent_mut,
+          local: head.part,
+        )
+        Range(..) => {}
+      }
+      Resume(exits, ..) => {
+        for exit_index in 0..exits.length() {
+          match exits[exit_index].returned {
+            Some(local) => consider_local(
+              mut candidates,
+              owners: owners,
+              lent_mut: lent_mut,
+              local: local,
+            )
+            None => {}
+          }
+        }
+      }
+      Goto(_)
+      | Branch(..)
+      | Fork(..)
+      | Join(..)
+      | IterationEnd(_)
+      | Yield(..)
+      | Return(_)
+      | Cancel(..)
+      | Unreachable
+      | WrittenUnreachable
+      | Todo => {}
+    }
+  }
+  var paths: List[PlacePath] = []
+  for candidate in candidates.keys() {
+    if tracks(candidate) {
+      mut paths.push(candidate.copy())
+    }
+  }
+  mut paths.sort()
+  var positions: Map[PlacePath, UInt64] = [:]
+  var of_local: Map[UInt64, List[UInt64]] = [:]
+  for position in 0..paths.length() {
+    let path = paths[position]
+    mut positions.insert(path.copy(), value: position)
+    var existing = match of_local.get(path.local) {
+      Some(list) => list.copy()
+      None => []
+    }
+    mut existing.push(position)
+    mut of_local.insert(path.local, value: own existing)
+  }
+  var local_keys: List[UInt64] = []
+  for local in of_local.keys() {
+    mut local_keys.push(local)
+  }
+  for key_index in 0..local_keys.length() {
+    let local = local_keys[key_index]
+    let existing_positions = match of_local.get(local) {
+      Some(local_positions) => Some(local_positions.copy())
+      None => None
+    }
+    match own existing_positions {
+      Some(local_positions) => {
+        var sorted_positions = own local_positions
+        mut sorted_positions.sort_by_key_stable(
+          key: fn(position) {
+            if position < paths.length() {
+              paths[position].projections.length()
+            } else {
+              0
+            }
+          },
+        )
+        mut of_local.insert(local, value: own sorted_positions)
+      }
+      None => {}
+    }
+  }
+  var inside: List[List[UInt64]] = []
+  for outer_index in 0..paths.length() {
+    let outer = paths[outer_index]
+    var inner_positions: List[UInt64] = []
+    match of_local.get(outer.local) {
+      Some(local_positions) => {
+        for index in 0..local_positions.length() {
+          let position = local_positions[index]
+          if position < paths.length() && is_inside(outer: outer, inner: paths[position]) {
+            mut inner_positions.push(position)
+          }
+        }
+      }
+      None => {}
+    }
+    mut inside.push(own inner_positions)
+  }
+  var parameters: List[UInt64] = []
+  for index in 0..body.parameters.length() {
+    let local = body.parameters[index]
+    if owns_local(owners, local: local) || (local < lent_mut.length() && lent_mut[local]) {
+      mut parameters.push(local)
+    }
+  }
+  var loop_parts: Map[UInt64, List[UInt64]] = [:]
+  for block_index in 0..body.blocks.length() {
+    match body.blocks[block_index].terminator {
+      For(head) => match head.iteration {
+        Pull(..) => {
+          var existing = match loop_parts.get(head.body) {
+            Some(list) => list.copy()
+            None => []
+          }
+          mut existing.push(head.part)
+          mut loop_parts.insert(head.body, value: own existing)
+        }
+        Range(..) => {}
+      }
+      _ => {}
+    }
+  }
+  let path_count = paths.length()
+  let block_count = body.blocks.length()
+  var entries: List[State] = []
+  var reached: List[Bool] = []
+  for block in 0..block_count {
+    if block == 0 {
+      var maybe_holds: List[Bool] = []
+      var maybe_empty: List[Bool] = []
+      var moved_at: List[List[core.Origin]] = []
+      for position in 0..path_count {
+        let holds = contains_uint64(parameters, target: paths[position].local)
+        mut maybe_holds.push(holds)
+        mut maybe_empty.push(!holds)
+        mut moved_at.push([])
+      }
+      mut entries.push(
+        State(
+          maybe_holds: own maybe_holds,
+          maybe_empty: own maybe_empty,
+          moved_at: own moved_at,
+        ),
+      )
+      mut reached.push(true)
+    } else {
+      mut entries.push(make_empty_state(path_count))
+      mut reached.push(false)
+    }
+  }
+  var analysis = Analysis(
+    paths: own paths,
+    positions: own positions,
+    of_local: own of_local,
+    inside: own inside,
+    parameters: own parameters,
+    owners: own owners,
+    lent_mut: own lent_mut,
+    type_moves: own type_moves,
+    loop_parts: own loop_parts,
+    entries: own entries,
+    flagged: [],
+  )
+  var has_changed = true
+  while has_changed {
+    has_changed = false
+    for block in 0..block_count {
+      if block < reached.length() && block < analysis.entries.length() && reached[block] {
+        let basic = body.blocks[block]
+        var state = analysis.entries[block].copy()
+        for stmt_index in 0..basic.statements.length() {
+          apply(analysis, mut state, statement: basic.statements[stmt_index])
+        }
+        apply_terminator_moves(analysis, mut state, basic: basic)
+        let successors = mir.list_block_successors(body, block: block)
+        for succ_index in 0..successors.length() {
+          let successor = successors[succ_index]
+          if successor < block_count
+            && successor < reached.length()
+            && successor < analysis.entries.length()
+          {
+            let next_state = match mir.find_iteration_loop(basic.terminator) {
+              Some(loop_block) if loop_block < block_count => flow_into(
+                analysis,
+                state: state,
+                terminator: body.blocks[loop_block].terminator,
+                successor: successor,
+              )
+              _ => flow_into(
+                analysis,
+                state: state,
+                terminator: basic.terminator,
+                successor: successor,
+              )
+            }
+            if !reached[successor] {
+              reached[successor] = true
+              analysis.entries[successor] = own next_state
+              has_changed = true
+            } else {
+              var target_entry = analysis.entries[successor].copy()
+              if join_state(mut target_entry, incoming: next_state) {
+                analysis.entries[successor] = own target_entry
+                has_changed = true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  var flagged: List[UInt64] = []
+  for block in 0..block_count {
+    if block < reached.length() && block < analysis.entries.length() && reached[block] {
+      let basic = body.blocks[block]
+      var state = analysis.entries[block].copy()
+      for stmt_index in 0..basic.statements.length() {
+        let statement = basic.statements[stmt_index]
+        apply_moves(analysis, mut state, statement: statement)
+        let inits = list_inits(statement)
+        for init_index in 0..inits.length() {
+          match find_place_path(inits[init_index]) {
+            Some(path) => match find_index(analysis, path: path) {
+              Some(position) => mark_needed_flags(
+                mut flagged,
+                paths: analysis.paths,
+                inside: analysis.inside,
+                state: state,
+                position: position,
+              )
+              None => {}
+            }
+            None => {}
+          }
+        }
+        let ended = list_ended(statement)
+        for end_index in 0..ended.length() {
+          let local = ended[end_index]
+          if owns(analysis, local: local) {
+            let affected = list_affected_by_local(analysis, local: local)
+            for pos_index in 0..affected.length() {
+              let position = affected[pos_index]
+              if position < analysis.paths.length()
+                && analysis.paths[position].projections.is_empty()
+              {
+                mark_needed_flags(
+                  mut flagged,
+                  paths: analysis.paths,
+                  inside: analysis.inside,
+                  state: state,
+                  position: position,
+                )
+              }
+            }
+          }
+        }
+        apply_effects(analysis, mut state, moves: [], inits: inits, ends: ended)
+      }
+      apply_terminator_moves(analysis, mut state, basic: basic)
+      match basic.terminator {
+        Return(_) => {
+          for param_index in 0..analysis.parameters.length() {
+            let local = analysis.parameters[param_index]
+            if owns(analysis, local: local) {
+              let affected = list_affected_by_local(analysis, local: local)
+              for pos_index in 0..affected.length() {
+                let position = affected[pos_index]
+                if position < analysis.paths.length()
+                  && analysis.paths[position].projections.is_empty()
+                {
+                  mark_needed_flags(
+                    mut flagged,
+                    paths: analysis.paths,
+                    inside: analysis.inside,
+                    state: state,
+                    position: position,
+                  )
+                }
+              }
+            }
+          }
+        }
+        Yield(..) => {
+          for position in 0..analysis.paths.length() {
+            let path = analysis.paths[position]
+            if path.projections.is_empty() && owns(analysis, local: path.local) {
+              mark_needed_flags(
+                mut flagged,
+                paths: analysis.paths,
+                inside: analysis.inside,
+                state: state,
+                position: position,
+              )
+            }
+          }
+        }
+        Goto(_)
+        | Branch(..)
+        | For(_)
+        | Fork(..)
+        | Join(..)
+        | IterationEnd(_)
+        | Cancel(..)
+        | Resume(..)
+        | Unreachable
+        | WrittenUnreachable
+        | Todo => {}
+      }
+    }
+  }
+  mut flagged.sort()
+  var unique_flagged: List[UInt64] = []
+  for index in 0..flagged.length() {
+    let position = flagged[index]
+    if unique_flagged.is_empty() || unique_flagged[unique_flagged.length() - 1] != position {
+      mut unique_flagged.push(position)
+    }
+  }
+  analysis.flagged = own unique_flagged
+  analysis
+}
+
+fn collect_place_locals(locals_out: mut List[UInt64], place: mir.Place) {
+  match place.root {
+    Local(local) => mut locals_out.push(local)
+    Constant(..) | Literal(..) => {}
+  }
+}
+
+fn collect_use_locals(place_uses: List[Use]) -> List[UInt64] {
+  var locals: List[UInt64] = []
+  for index in 0..place_uses.length() {
+    collect_place_locals(mut locals, place: place_uses[index].place)
+  }
+  locals
+}
+
+fn list_reads_and_writes(statement: mir.GraphStatement) -> StatementEffects
+  uses RunForever
+{
+  match statement.kind {
+    Basic(Live(locals)) => StatementEffects(reads: [], writes: locals.copy())
+    Basic(_) | ProvideStart(..) | ProvideEnd => {
+      let inits = list_inits(statement)
+      let stmt_uses = list_uses_with(statement, is_moving: fn(_) { true })
+      var reads = collect_use_locals(stmt_uses)
+      var writes: List[UInt64] = []
+      for index in 0..inits.length() {
+        let place = inits[index]
+        if place.projections.is_empty() {
+          match place.root {
+            Local(local) => mut writes.push(local)
+            Constant(..) | Literal(..) => {}
+          }
+        } else {
+          collect_place_locals(mut reads, place: place)
+        }
+      }
+      StatementEffects(reads: own reads, writes: own writes)
+    }
+  }
+}
+
+fn expand_sources(sources: List[List[UInt64]], locals: List[UInt64]) -> List[UInt64]
+  uses RunForever
+{
+  var seen: List[UInt64] = []
+  var worklist = locals.copy()
+  while !worklist.is_empty() {
+    match mut worklist.pop() {
+      Some(local) => {
+        if !contains_uint64(seen, target: local) {
+          mut seen.push(local)
+          if local < sources.length() {
+            let local_sources = sources[local]
+            for index in 0..local_sources.length() {
+              mut worklist.push(local_sources[index])
+            }
+          }
+        }
+      }
+      None => break
+    }
+  }
+  seen
+}
+
+fn make_false_list(count: UInt64) -> List[Bool] {
+  var result: List[Bool] = []
+  for _ in 0..count {
+    mut result.push(false)
+  }
+  result
+}
+
+fn equal_bool_lists(left: List[Bool], right: List[Bool]) -> Bool {
+  if left.length() != right.length() {
+    return false
+  }
+  for index in 0..left.length() {
+    if left[index] != right[index] {
+      return false
+    }
+  }
+  true
+}
+
+public fn compute_live_after(analysis: Analysis, body: mir.GraphBody) -> Liveness
+  uses Panic, RunForever
+{
+  let local_count = body.locals.length()
+  var sources: List[List[UInt64]] = []
+  for _ in 0..local_count {
+    mut sources.push([])
+  }
+  for block_index in 0..body.blocks.length() {
+    let basic = body.blocks[block_index]
+    for stmt_index in 0..basic.statements.length() {
+      let statement = basic.statements[stmt_index]
+      match statement.kind {
+        Basic(Assign(target, value)) => match target.root {
+          Local(local) if target.projections.is_empty() && !owns(analysis, local: local) => {
+            var rvalue_uses: List[Use] = []
+            collect_rvalue_uses(
+              mut rvalue_uses,
+              origin: statement.origin,
+              rvalue: value,
+              is_moving: fn(_) { true },
+            )
+            var borrow_uses: List[Use] = []
+            for use_index in 0..rvalue_uses.length() {
+              match rvalue_uses[use_index].operand {
+                Some(Borrow(..)) => mut borrow_uses.push(rvalue_uses[use_index].copy())
+                _ => {}
+              }
+            }
+            if local < sources.length() {
+              let bound = collect_use_locals(borrow_uses)
+              var updated = sources[local].copy()
+              for index in 0..bound.length() {
+                mut updated.push(bound[index])
+              }
+              sources[local] = own updated
+            }
+          }
+          _ => {}
+        }
+        Basic(Lend(part, call)) => {
+          var call_uses: List[Use] = []
+          collect_call_uses(mut call_uses, call: call, is_moving: fn(_) { true })
+          if part < sources.length() {
+            let bound = collect_use_locals(call_uses)
+            var updated = sources[part].copy()
+            for index in 0..bound.length() {
+              mut updated.push(bound[index])
+            }
+            sources[part] = own updated
+          }
+        }
+        Basic(_) | ProvideStart(..) | ProvideEnd => {}
+      }
+    }
+  }
+  let block_count = body.blocks.length()
+  var effects: List[List[StatementEffects]] = []
+  for block_index in 0..block_count {
+    let basic = body.blocks[block_index]
+    var block_effects: List[StatementEffects] = []
+    for stmt_index in 0..basic.statements.length() {
+      mut block_effects.push(list_reads_and_writes(basic.statements[stmt_index]))
+    }
+    mut effects.push(own block_effects)
+  }
+  var entered: Map[UInt64, LoopEntryEffects] = [:]
+  for block_index in 0..block_count {
+    match body.blocks[block_index].terminator {
+      For(head) => {
+        let cursor_reads = match head.iteration {
+          Pull(cursor, ..) => {
+            var cursor_locals: List[UInt64] = []
+            collect_place_locals(mut cursor_locals, place: cursor)
+            expand_sources(sources, locals: cursor_locals)
+          }
+          Range(..) => []
+        }
+        mut entered.insert(
+          head.body,
+          value: LoopEntryEffects(part: head.part, cursor_reads: own cursor_reads),
+        )
+      }
+      _ => {}
+    }
+  }
+  var before: List[List[List[Bool]]] = []
+  var entry: List[List[Bool]] = []
+  for block_index in 0..block_count {
+    let step_count = body.blocks[block_index].statements.length() + 2
+    var block_before: List[List[Bool]] = []
+    for _ in 0..step_count {
+      mut block_before.push(make_false_list(local_count))
+    }
+    mut before.push(own block_before)
+    mut entry.push(make_false_list(local_count))
+  }
+  var has_changed = true
+  while has_changed {
+    has_changed = false
+    var block_cursor = block_count
+    while block_cursor > 0
+      invariant block_cursor <= block_count
+    {
+      block_cursor = block_cursor - 1
+      let block = block_cursor
+      let basic = body.blocks[block]
+      let last = basic.statements.length()
+      var current = make_false_list(local_count)
+      let successors = mir.list_block_successors(body, block: block)
+      for succ_index in 0..successors.length() {
+        let successor = successors[succ_index]
+        if successor < entry.length() {
+          let succ_entry = entry[successor]
+          for local in 0..local_count {
+            if local < current.length() && local < succ_entry.length() && succ_entry[local] {
+              current[local] = true
+            }
+          }
+        }
+      }
+      if block < before.length() && block < effects.length() && block < entry.length() {
+        var positions = before[block].copy()
+        if last + 1 < positions.length() {
+          positions[last + 1] = current.copy()
+        }
+        let term_uses = list_terminator_uses_with(
+          basic,
+          owners: analysis.owners,
+          is_moving: fn(_) { true },
+        )
+        let term_reads = expand_sources(sources, locals: collect_use_locals(term_uses))
+        for index in 0..term_reads.length() {
+          let local = term_reads[index]
+          if local < current.length() {
+            current[local] = true
+          }
+        }
+        if last < positions.length() {
+          positions[last] = current.copy()
+        }
+        let block_effects = effects[block]
+        var stmt_cursor = block_effects.length()
+        while stmt_cursor > 0
+          invariant stmt_cursor <= block_effects.length()
+        {
+          stmt_cursor = stmt_cursor - 1
+          let stmt_effect = block_effects[stmt_cursor]
+          for write_index in 0..stmt_effect.writes.length() {
+            let local = stmt_effect.writes[write_index]
+            if local < current.length() {
+              current[local] = false
+            }
+          }
+          let expanded_reads = expand_sources(sources, locals: stmt_effect.reads)
+          for read_index in 0..expanded_reads.length() {
+            let local = expanded_reads[read_index]
+            if local < current.length() {
+              current[local] = true
+            }
+          }
+          if stmt_cursor < positions.length() {
+            positions[stmt_cursor] = current.copy()
+          }
+        }
+        before[block] = own positions
+        match entered.get(block) {
+          Some(loop_entry) => {
+            if loop_entry.part < current.length() {
+              current[loop_entry.part] = false
+            }
+            for read_index in 0..loop_entry.cursor_reads.length() {
+              let local = loop_entry.cursor_reads[read_index]
+              if local < current.length() {
+                current[local] = true
+              }
+            }
+          }
+          None => {}
+        }
+        if !equal_bool_lists(current, right: entry[block]) {
+          entry[block] = own current
+          has_changed = true
+        }
+      }
+    }
+  }
+  Liveness(before: own before)
+}
+
+public fn Liveness.is_live_after(self, block: UInt64, step: UInt64, local: UInt64) -> Bool {
+  if block < self.before.length() {
+    let block_states = self.before[block]
+    if block_states.length() > 0 && step < block_states.length() - 1 {
+      let step_state = block_states[step + 1]
+      if local < step_state.length() {
+        return step_state[local]
+      }
+    }
+  }
+  false
+}

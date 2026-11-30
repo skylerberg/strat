@@ -1,0 +1,884 @@
+use mir.mir
+use support.language
+use type_checker.core
+use type_checker.types
+
+type TaskBlockEntry(task: mir.Task, block: UInt64)
+
+type TaskDepthEntry(task: mir.Task, provides: UInt64)
+
+type JumpTargets(
+  break_target: Option[UInt64],
+  continue_target: Option[mir.Terminator],
+  loop_provides: UInt64,
+  task_ends: List[TaskBlockEntry],
+  task_provides: List[TaskDepthEntry],
+  provides: UInt64,
+)
+
+type OpenBlock(index: UInt64, emitted: List[mir.GraphStatement])
+
+type ExpansionState(blocks: List[Option[mir.BasicBlock]])
+
+fn ExpansionState.take_fresh_number(mut self) -> UInt64 {
+  let index = self.blocks.length()
+  mut self.blocks.push(None)
+  index
+}
+
+fn ExpansionState.list_blocks_since(self, first: UInt64) -> List[UInt64] {
+  var result: List[UInt64] = []
+  for block_index in first..self.blocks.length() {
+    mut result.push(block_index)
+  }
+  result
+}
+
+fn ExpansionState.close(
+  mut self,
+  current: own OpenBlock,
+  terminator: own mir.Terminator,
+  origin: core.Origin,
+) {
+  self.blocks[current.index] = Some(
+    mir.BasicBlock(
+      statements: own current.emitted,
+      terminator: own terminator,
+      terminator_origin: origin,
+    ),
+  )
+}
+
+fn make_graph_assignment(
+  target: mir.Place,
+  value: mir.Operand,
+  origin: core.Origin,
+) -> mir.GraphStatement {
+  mir.GraphStatement(
+    kind: mir.GraphStatementKind.Basic(
+      basic: mir.Basic.Assign(target: target.copy(), value: mir.Rvalue.Operand(value: value.copy())),
+    ),
+    origin: origin,
+  )
+}
+
+fn find_place_local(place: mir.Place) -> Option[UInt64] {
+  if place.projections.is_empty() {
+    match place.root {
+      Local(local) => Some(local)
+      Constant(..) | Literal(..) => None
+    }
+  } else {
+    None
+  }
+}
+
+fn find_whole_local(value: mir.Operand) -> Option[UInt64] {
+  match value {
+    Use(place, ..) => find_place_local(place)
+    Borrow(..) | Take(..) | Immediate(..) => None
+  }
+}
+
+fn is_use_of(target: mir.Place, value: mir.Operand) -> Bool {
+  match find_whole_local(value) {
+    Some(value_local) => find_place_local(target) == Some(value_local)
+    None => false
+  }
+}
+
+fn find_task_block(entries: List[TaskBlockEntry], task: mir.Task) -> Option[UInt64] {
+  for index in 0..entries.length() {
+    if entries[index].task == task {
+      return Some(entries[index].block)
+    }
+  }
+  None
+}
+
+fn find_task_provides(entries: List[TaskDepthEntry], task: mir.Task) -> Option[UInt64] {
+  for index in 0..entries.length() {
+    if entries[index].task == task {
+      return Some(entries[index].provides)
+    }
+  }
+  None
+}
+
+fn prepend_task_block(
+  entries: List[TaskBlockEntry],
+  entry: own TaskBlockEntry,
+) -> List[TaskBlockEntry] {
+  var result: List[TaskBlockEntry] = [own entry]
+  for index in 0..entries.length() {
+    mut result.push(entries[index].copy())
+  }
+  result
+}
+
+fn prepend_task_depth(
+  entries: List[TaskDepthEntry],
+  entry: own TaskDepthEntry,
+) -> List[TaskDepthEntry] {
+  var result: List[TaskDepthEntry] = [own entry]
+  for index in 0..entries.length() {
+    mut result.push(entries[index].copy())
+  }
+  result
+}
+
+fn branch_on(
+  state: mut ExpansionState,
+  current: own OpenBlock,
+  value: mir.Operand,
+  yes: UInt64,
+  no: UInt64,
+  origin: core.Origin,
+) {
+  match value {
+    Immediate(value: Boolean(true), ..) =>
+      mut state.close(own current, terminator: mir.Terminator.Goto(target: yes), origin: origin)
+    Immediate(value: Boolean(false), ..) =>
+      mut state.close(own current, terminator: mir.Terminator.Goto(target: no), origin: origin)
+    _ => mut state.close(
+      own current,
+      terminator: mir.Terminator.Branch(condition: value.copy(), yes: yes, no: no),
+      origin: origin,
+    )
+  }
+}
+
+fn emit_graph_statements(
+  state: mut ExpansionState,
+  targets: JumpTargets,
+  initial: own OpenBlock,
+  statements: List[mir.Statement],
+) -> Option[OpenBlock]
+  uses Panic, RunForever
+{
+  var current = own initial
+  for statement_index in 0..statements.length() {
+    let statement = statements[statement_index]
+    let origin = statement.origin
+    match statement.kind {
+      Choose(target, choice: Connective(connective, left, right)) => {
+        let evaluated = mut state.take_fresh_number()
+        let decided = mut state.take_fresh_number()
+        let joined = mut state.take_fresh_number()
+        let yes = match connective {
+          And | Implies => evaluated
+          Or => decided
+        }
+        let no = match connective {
+          And | Implies => decided
+          Or => evaluated
+        }
+        branch_block(
+          mut state,
+          targets: targets,
+          current: own current,
+          statements: left.statements,
+          value: left.value,
+          yes: yes,
+          no: no,
+          origin: origin,
+        )
+        let _ = expand_arm(
+          mut state,
+          targets: targets,
+          entry: evaluated,
+          block: right,
+          target: target,
+          joined: joined,
+          origin: origin,
+        )
+        mut state.close(
+          OpenBlock(
+            index: decided,
+            emitted: [
+              make_graph_assignment(
+                target: target,
+                value: mir.Operand.Immediate(
+                  value: mir.Constant.Boolean(value: connective != language.Connective.And),
+                  operand_type: types.bool_type(),
+                ),
+                origin: origin,
+              ),
+            ],
+          ),
+          terminator: mir.Terminator.Goto(target: joined),
+          origin: origin,
+        )
+        current = OpenBlock(index: joined, emitted: [])
+      }
+      Choose(target, choice: Conditional(condition, then_branch, else_branch)) => {
+        let yes = mut state.take_fresh_number()
+        let no = mut state.take_fresh_number()
+        let joined = mut state.take_fresh_number()
+        branch_block(
+          mut state,
+          targets: targets,
+          current: own current,
+          statements: condition.statements,
+          value: condition.value,
+          yes: yes,
+          no: no,
+          origin: origin,
+        )
+        let reaches_then = expand_arm(
+          mut state,
+          targets: targets,
+          entry: yes,
+          block: then_branch,
+          target: target,
+          joined: joined,
+          origin: origin,
+        )
+        let reaches_else = expand_arm(
+          mut state,
+          targets: targets,
+          entry: no,
+          block: else_branch,
+          target: target,
+          joined: joined,
+          origin: origin,
+        )
+        if reaches_then || reaches_else {
+          current = OpenBlock(index: joined, emitted: [])
+        } else {
+          return None
+        }
+      }
+      Choose(target, choice: Cases(cases)) => {
+        let joined = mut state.take_fresh_number()
+        var arm_current = own current
+        var reaches = false
+        for case_index in 0..cases.length() {
+          let arm = cases[case_index]
+          let matched = mut state.take_fresh_number()
+          let next = mut state.take_fresh_number()
+          branch_block(
+            mut state,
+            targets: targets,
+            current: own arm_current,
+            statements: arm.tests.statements,
+            value: arm.tests.value,
+            yes: matched,
+            no: next,
+            origin: origin,
+          )
+          let reaches_value = match arm.guard {
+            None => expand_arm(
+              mut state,
+              targets: targets,
+              entry: matched,
+              block: arm.value,
+              target: target,
+              joined: joined,
+              origin: origin,
+            )
+            Some(guard) => {
+              let passed = mut state.take_fresh_number()
+              branch_block(
+                mut state,
+                targets: targets,
+                current: OpenBlock(index: matched, emitted: []),
+                statements: guard.statements,
+                value: guard.value,
+                yes: passed,
+                no: next,
+                origin: origin,
+              )
+              expand_arm(
+                mut state,
+                targets: targets,
+                entry: passed,
+                block: arm.value,
+                target: target,
+                joined: joined,
+                origin: origin,
+              )
+            }
+          }
+          if reaches_value {
+            reaches = true
+          }
+          arm_current = OpenBlock(index: next, emitted: [])
+        }
+        mut state.close(own arm_current, terminator: mir.Terminator.Unreachable, origin: origin)
+        if reaches {
+          current = OpenBlock(index: joined, emitted: [])
+        } else {
+          return None
+        }
+      }
+      AssertByBitVector(condition, code, ..) => {
+        var expanded = expand_block(
+          mut state,
+          targets: targets,
+          current: own current,
+          statements: code.statements,
+        )
+        mut expanded.emitted.push(
+          mir.GraphStatement(
+            kind: mir.GraphStatementKind.Basic(basic: mir.Basic.Assert(condition: condition.copy())),
+            origin: origin,
+          ),
+        )
+        current = own expanded
+      }
+      While(condition, body, failed, ..) => {
+        let header = mut state.take_fresh_number()
+        let inside = mut state.take_fresh_number()
+        let failing = mut state.take_fresh_number()
+        let after = mut state.take_fresh_number()
+        mut state.close(own current, terminator: mir.Terminator.Goto(target: header), origin: origin)
+        branch_block(
+          mut state,
+          targets: targets,
+          current: OpenBlock(index: header, emitted: []),
+          statements: condition.statements,
+          value: condition.value,
+          yes: inside,
+          no: failing,
+          origin: origin,
+        )
+        let in_loop = JumpTargets(
+          break_target: Some(after),
+          continue_target: Some(mir.Terminator.Goto(target: header)),
+          loop_provides: targets.provides,
+          task_ends: targets.task_ends.copy(),
+          task_provides: targets.task_provides.copy(),
+          provides: targets.provides,
+        )
+        match emit_graph_statements(
+          mut state,
+          targets: in_loop,
+          initial: OpenBlock(index: inside, emitted: []),
+          statements: body.statements,
+        ) {
+          Some(ended) =>
+            mut state.close(own ended, terminator: mir.Terminator.Goto(target: header), origin: origin)
+          None => {}
+        }
+        let failed_block = expand_block(
+          mut state,
+          targets: targets,
+          current: OpenBlock(index: failing, emitted: []),
+          statements: failed,
+        )
+        mut state.close(
+          own failed_block,
+          terminator: mir.Terminator.Goto(target: after),
+          origin: origin,
+        )
+        current = OpenBlock(index: after, emitted: [])
+      }
+      For(loop_info, iteration, part, elements, bindings, body) => {
+        let head_block = match elements {
+          Some(loop_elements) => expand_block(
+            mut state,
+            targets: targets,
+            current: own current,
+            statements: loop_elements.count.statements,
+          )
+          None => own current
+        }
+        let head_index = head_block.index
+        let after = mut state.take_fresh_number()
+        let inside = mut state.take_fresh_number()
+        let first = state.blocks.length()
+        let task_provides = match loop_info.schedule {
+          Concurrent => prepend_task_depth(
+            targets.task_provides,
+            entry: TaskDepthEntry(
+              task: mir.Task.Iteration(loop_node: loop_info.node),
+              provides: targets.provides,
+            ),
+          )
+          Sequential | Parallel => targets.task_provides.copy()
+        }
+        let in_loop = JumpTargets(
+          break_target: Some(after),
+          continue_target: Some(mir.Terminator.IterationEnd(loop_block: head_index)),
+          loop_provides: targets.provides,
+          task_ends: targets.task_ends.copy(),
+          task_provides: own task_provides,
+          provides: targets.provides,
+        )
+        var loop_statements: List[mir.Statement] = []
+        for index in 0..bindings.statements.length() {
+          mut loop_statements.push(bindings.statements[index].copy())
+        }
+        for index in 0..body.statements.length() {
+          mut loop_statements.push(body.statements[index].copy())
+        }
+        match emit_graph_statements(
+          mut state,
+          targets: in_loop,
+          initial: OpenBlock(index: inside, emitted: []),
+          statements: loop_statements,
+        ) {
+          Some(ended) => match loop_info.quantified {
+            None => mut state.close(
+              own ended,
+              terminator: mir.Terminator.IterationEnd(loop_block: head_index),
+              origin: origin,
+            )
+            Some(quantified) => {
+              let next_iteration = mut state.take_fresh_number()
+              mut state.close(
+                OpenBlock(index: next_iteration, emitted: []),
+                terminator: mir.Terminator.IterationEnd(loop_block: head_index),
+                origin: origin,
+              )
+              let decision = mir.Operand.Use(
+                place: mir.Place(root: mir.Root.Local(local: quantified.decides), projections: []),
+                operand_type: types.bool_type(),
+                origin: origin,
+              )
+              let yes = match quantified.quantifier {
+                Exists => after
+                Forall => next_iteration
+              }
+              let no = match quantified.quantifier {
+                Exists => next_iteration
+                Forall => after
+              }
+              branch_on(mut state, current: own ended, value: decision, yes: yes, no: no, origin: origin)
+            }
+          }
+          None => {}
+        }
+        var loop_blocks: List[UInt64] = [inside]
+        let added_blocks = state.list_blocks_since(first)
+        for index in 0..added_blocks.length() {
+          mut loop_blocks.push(added_blocks[index])
+        }
+        let cleared_elements = match elements {
+          Some(loop_elements) => Some(
+            mir.Elements(
+              element: loop_elements.element.copy(),
+              collection: loop_elements.collection.copy(),
+              count: mir.Block(statements: [], value: loop_elements.count.value.copy()),
+            ),
+          )
+          None => None
+        }
+        mut state.close(
+          own head_block,
+          terminator: mir.Terminator.For(
+            head: mir.LoopHead(
+              iteration: iteration.copy(),
+              part: part,
+              elements: own cleared_elements,
+              body: inside,
+              blocks: own loop_blocks,
+              after: after,
+              loop_info: loop_info.copy(),
+            ),
+          ),
+          origin: origin,
+        )
+        current = OpenBlock(index: after, emitted: [])
+      }
+      Fork(fork, is_concurrent, branches) => {
+        let join = mut state.take_fresh_number()
+        var entries: List[UInt64] = []
+        for _ in 0..branches.length() {
+          mut entries.push(mut state.take_fresh_number())
+        }
+        var graph_branches: List[mir.GraphBranch] = []
+        for branch_index in 0..branches.length() {
+          let entry = entries[branch_index]
+          let next = if branch_index + 1 == entries.length() {
+            join
+          } else {
+            entries[branch_index + 1]
+          }
+          let first = state.blocks.length()
+          let branch_end = if is_concurrent { Some(mut state.take_fresh_number()) } else { None }
+          let in_branch = match branch_end {
+            Some(end_block) => JumpTargets(
+              break_target: targets.break_target,
+              continue_target: targets.continue_target.copy(),
+              loop_provides: targets.loop_provides,
+              task_ends: prepend_task_block(
+                targets.task_ends,
+                entry: TaskBlockEntry(
+                  task: mir.Task.Branch(fork: fork, index: branch_index),
+                  block: end_block,
+                ),
+              ),
+              task_provides: prepend_task_depth(
+                targets.task_provides,
+                entry: TaskDepthEntry(
+                  task: mir.Task.Branch(fork: fork, index: branch_index),
+                  provides: targets.provides,
+                ),
+              ),
+              provides: targets.provides,
+            )
+            None => targets.copy()
+          }
+          let ended = emit_graph_statements(
+            mut state,
+            targets: in_branch,
+            initial: OpenBlock(index: entry, emitted: []),
+            statements: branches[branch_index].statements,
+          )
+          match branch_end {
+            Some(end_block) => {
+              match own ended {
+                Some(open_block) => mut state.close(
+                  own open_block,
+                  terminator: mir.Terminator.Goto(target: end_block),
+                  origin: origin,
+                )
+                None => {}
+              }
+              mut state.close(
+                OpenBlock(index: end_block, emitted: []),
+                terminator: mir.Terminator.Join(fork: fork, next: next),
+                origin: origin,
+              )
+            }
+            None => match own ended {
+              Some(open_block) => mut state.close(
+                own open_block,
+                terminator: mir.Terminator.Join(fork: fork, next: next),
+                origin: origin,
+              )
+              None => {}
+            }
+          }
+          var branch_blocks: List[UInt64] = [entry]
+          let added_blocks = state.list_blocks_since(first)
+          for index in 0..added_blocks.length() {
+            mut branch_blocks.push(added_blocks[index])
+          }
+          mut graph_branches.push(mir.GraphBranch(entry: entry, blocks: own branch_blocks))
+        }
+        mut state.close(
+          own current,
+          terminator: mir.Terminator.Fork(
+            fork: fork,
+            is_concurrent: is_concurrent,
+            branches: own graph_branches,
+            join: Some(join),
+          ),
+          origin: origin,
+        )
+        current = OpenBlock(index: join, emitted: [])
+      }
+      Provide(target, provided, can_use_tasks, body) => {
+        mut current.emitted.push(
+          mir.GraphStatement(
+            kind: mir.GraphStatementKind.ProvideStart(
+              provided: provided.copy(),
+              can_use_tasks: can_use_tasks,
+            ),
+            origin: origin,
+          ),
+        )
+        let inner_targets = JumpTargets(
+          break_target: targets.break_target,
+          continue_target: targets.continue_target.copy(),
+          loop_provides: targets.loop_provides,
+          task_ends: targets.task_ends.copy(),
+          task_provides: targets.task_provides.copy(),
+          provides: targets.provides + 1,
+        )
+        let ended = emit_graph_statements(
+          mut state,
+          targets: inner_targets,
+          initial: own current,
+          statements: body.statements,
+        )
+        match own ended, body.value {
+          Some(open_block), Some(value) => {
+            var updated = own open_block
+            mut updated.emitted.push(make_graph_assignment(target: target, value: value, origin: origin))
+            mut updated.emitted.push(
+              mir.GraphStatement(kind: mir.GraphStatementKind.ProvideEnd, origin: origin),
+            )
+            current = own updated
+          }
+          None, None => return None
+          _, _ =>
+            Panic.crash("compiler bug in MIR: a `provide` block whose value and whose end disagree")
+        }
+      }
+      Resume(winner, exits) => {
+        let next = mut state.take_fresh_number()
+        var graph_exits: List[mir.GraphEarlyExit] = []
+        for exit_index in 0..exits.length() {
+          let exit = exits[exit_index]
+          let entry = mut state.take_fresh_number()
+          match emit_graph_statements(
+            mut state,
+            targets: targets,
+            initial: OpenBlock(index: entry, emitted: []),
+            statements: exit.resumed.statements,
+          ) {
+            Some(ended) =>
+              mut state.close(own ended, terminator: mir.Terminator.Goto(target: next), origin: origin)
+            None => {}
+          }
+          mut graph_exits.push(mir.GraphEarlyExit(resume: entry, returned: exit.returned))
+        }
+        mut state.close(
+          own current,
+          terminator: mir.Terminator.Resume(winner: winner, exits: own graph_exits, next: next),
+          origin: origin,
+        )
+        current = OpenBlock(index: next, emitted: [])
+      }
+      Yield(mode, part) => {
+        let resume = mut state.take_fresh_number()
+        mut state.close(
+          own current,
+          terminator: mir.Terminator.Yield(mode: mode, part: part.copy(), resume: resume),
+          origin: origin,
+        )
+        current = OpenBlock(index: resume, emitted: [])
+      }
+      Jump(jump) => {
+        var left_provides: UInt64 = 0
+        let terminator = match jump {
+          Return(returned) => {
+            left_provides = targets.provides
+            mir.Terminator.Return(value: returned.copy())
+          }
+          Break => match targets.break_target {
+            Some(after) => {
+              left_provides = targets.provides - targets.loop_provides
+              mir.Terminator.Goto(target: after)
+            }
+            None => Panic.crash("compiler bug in MIR: a `break` outside a loop")
+          }
+          Continue => match targets.continue_target {
+            Some(continue_terminator) => {
+              left_provides = targets.provides - targets.loop_provides
+              continue_terminator.copy()
+            }
+            None => Panic.crash("compiler bug in MIR: a `continue` outside a loop")
+          }
+          Cancel(task, winner, number, returned) => match find_task_provides(targets.task_provides, task: task) {
+            Some(task_provides) => {
+              left_provides = targets.provides - task_provides
+              mir.Terminator.Cancel(
+                task: task,
+                task_end: find_task_block(targets.task_ends, task: task),
+                winner: winner,
+                number: number,
+                returned: returned.copy(),
+              )
+            }
+            None => Panic.crash("compiler bug in MIR: a cancellation outside its task")
+          }
+          Unreachable => mir.Terminator.Unreachable
+          WrittenUnreachable => mir.Terminator.WrittenUnreachable
+          Todo => mir.Terminator.Todo
+        }
+        for _ in 0..left_provides {
+          mut current.emitted.push(
+            mir.GraphStatement(kind: mir.GraphStatementKind.ProvideEnd, origin: origin),
+          )
+        }
+        mut state.close(own current, terminator: own terminator, origin: origin)
+        return None
+      }
+      Basic(basic) => {
+        mut current.emitted.push(
+          mir.GraphStatement(kind: mir.GraphStatementKind.Basic(basic: basic.copy()), origin: origin),
+        )
+      }
+    }
+  }
+  Some(own current)
+}
+
+fn expand_block(
+  state: mut ExpansionState,
+  targets: JumpTargets,
+  current: own OpenBlock,
+  statements: List[mir.Statement],
+) -> OpenBlock
+  uses Panic, RunForever
+{
+  match emit_graph_statements(mut state, targets: targets, initial: own current, statements: statements) {
+    Some(open_block) => open_block
+    None => Panic.crash("compiler bug in MIR: statements that control leaves, where it goes on after them")
+  }
+}
+
+fn slice_statements_prefix(statements: List[mir.Statement], length: UInt64) -> List[mir.Statement] {
+  var prefix: List[mir.Statement] = []
+  for index in 0..length {
+    mut prefix.push(statements[index].copy())
+  }
+  prefix
+}
+
+fn branch_block(
+  state: mut ExpansionState,
+  targets: JumpTargets,
+  current: own OpenBlock,
+  statements: List[mir.Statement],
+  value: Option[mir.Operand],
+  yes: UInt64,
+  no: UInt64,
+  origin: core.Origin,
+)
+  uses Panic, RunForever
+{
+  match value {
+    None => match emit_graph_statements(
+      mut state,
+      targets: targets,
+      initial: own current,
+      statements: statements,
+    ) {
+      None => {}
+      Some(_) => Panic.crash("compiler bug in MIR: statements with no value, whose end control reaches")
+    }
+    Some(condition_value) => {
+      if !statements.is_empty() {
+        let last_index = statements.length() - 1
+        let last = statements[last_index]
+        match last.kind {
+          Choose(target, choice: Connective(connective, left, right)) if is_use_of(target, value: condition_value) => {
+            let evaluated = mut state.take_fresh_number()
+            var combined = slice_statements_prefix(statements, length: last_index)
+            for index in 0..left.statements.length() {
+              mut combined.push(left.statements[index].copy())
+            }
+            let left_yes = match connective {
+              And | Implies => evaluated
+              Or => yes
+            }
+            let left_no = match connective {
+              And => no
+              Or => evaluated
+              Implies => yes
+            }
+            branch_block(
+              mut state,
+              targets: targets,
+              current: own current,
+              statements: combined,
+              value: left.value,
+              yes: left_yes,
+              no: left_no,
+              origin: origin,
+            )
+            branch_block(
+              mut state,
+              targets: targets,
+              current: OpenBlock(index: evaluated, emitted: []),
+              statements: right.statements,
+              value: right.value,
+              yes: yes,
+              no: no,
+              origin: origin,
+            )
+            return
+          }
+          Basic(Assign(target, value: Not(negated))) if is_use_of(target, value: condition_value) => {
+            let before = slice_statements_prefix(statements, length: last_index)
+            branch_block(
+              mut state,
+              targets: targets,
+              current: own current,
+              statements: before,
+              value: Some(negated.copy()),
+              yes: no,
+              no: yes,
+              origin: origin,
+            )
+            return
+          }
+          _ => {}
+        }
+      }
+      let expanded = expand_block(
+        mut state,
+        targets: targets,
+        current: own current,
+        statements: statements,
+      )
+      branch_on(mut state, current: own expanded, value: condition_value, yes: yes, no: no, origin: origin)
+    }
+  }
+}
+
+fn expand_arm(
+  state: mut ExpansionState,
+  targets: JumpTargets,
+  entry: UInt64,
+  block: mir.Block,
+  target: mir.Place,
+  joined: UInt64,
+  origin: core.Origin,
+) -> Bool
+  uses Panic, RunForever
+{
+  let ended = emit_graph_statements(
+    mut state,
+    targets: targets,
+    initial: OpenBlock(index: entry, emitted: []),
+    statements: block.statements,
+  )
+  match own ended, block.value {
+    Some(open_block), Some(value) => {
+      var updated = own open_block
+      mut updated.emitted.push(make_graph_assignment(target: target, value: value, origin: origin))
+      mut state.close(own updated, terminator: mir.Terminator.Goto(target: joined), origin: origin)
+      true
+    }
+    None, None => false
+    _, _ =>
+      Panic.crash("compiler bug in MIR: a block whose value and whose end disagree")
+  }
+}
+
+fn expand_body(body: mir.Body) -> mir.GraphBody
+  uses Panic, RunForever
+{
+  var state = ExpansionState(blocks: [])
+  let entry = mut state.take_fresh_number()
+  let initial_targets = JumpTargets(
+    break_target: None,
+    continue_target: None,
+    loop_provides: 0,
+    task_ends: [],
+    task_provides: [],
+    provides: 0,
+  )
+  match emit_graph_statements(
+    mut state,
+    targets: initial_targets,
+    initial: OpenBlock(index: entry, emitted: []),
+    statements: body.code.statements,
+  ) {
+    None => {}
+    Some(_) => Panic.crash("compiler bug in MIR: a body whose end control reaches")
+  }
+  mir.GraphBody(
+    parameters: body.parameters.copy(),
+    captures: body.captures.copy(),
+    locals: body.locals.copy(),
+    blocks: mir.canonicalize(state.blocks),
+  )
+}
+
+public fn expand(code: mir.Tree) -> mir.Graph
+  uses Panic, RunForever
+{
+  var lambdas: List[mir.GraphBody] = []
+  for index in 0..code.lambdas.length() {
+    mut lambdas.push(expand_body(code.lambdas[index]))
+  }
+  mir.Graph(body: expand_body(code.body), lambdas: own lambdas)
+}

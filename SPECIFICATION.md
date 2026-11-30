@@ -487,12 +487,13 @@ type_argument  = type | INTEGER | LOWER_NAME | UPPER_NAME "=" type ;
 - `Items.Element` names an associated type of a type parameter. It names
   no associated type of an associated type: `Source.Cursor.Element` is
   written through a parameter, as in
-  `[Items: Cursor, Source: IntoCursor[Cursor = Items]]` and `Items.Element`.
+  `[Items: core.Cursor, Source: core.IntoCursor[Cursor = Items]]` and
+  `Items.Element`.
 - An `INTEGER` or `LOWER_NAME` argument is the value of a `UInt64` generic
   parameter, as in `Array[UInt8, 32]`.
 - `UPPER_NAME "=" type` constrains an associated type, as in
-  `Iterable[Element = Int64]`, including one that a required trait
-  declares, as in `IterableMut[Element = Int64]`.
+  `core.Iterable[Element = Int64]`, including one that a required trait
+  declares, as in `core.IterableMut[Element = Int64]`.
 
 ### Generic parameters
 
@@ -860,7 +861,7 @@ argument = [ LOWER_NAME ":" ] expression ;
 ```
 
 ```truss
-fn copy(source: Path, destination: Path)
+fn copy(source: files.Path, destination: files.Path)
   uses FileRead, FileWrite
 fn connect(host: HostName, port: UInt16 = 443, secure: Bool = true) -> Result[Connection, NetworkError]
   uses NetworkClient
@@ -976,9 +977,9 @@ bound_condition  = ( UPPER_NAME | "Self" ) ":" bound ;
 ```
 
 ```truss
-public fn List[Element].collect[Source: Cursor[Element = Element]](source: own Source) -> List[Element]
-  uses Source.Uses, RunForever unless Source: FiniteCursor
-  ensures result.length() <= old(source.remaining()) when Source: FiniteCursor
+public fn List[Element].collect[Source: core.Cursor[Element = Element]](source: own Source) -> List[Element]
+  uses Source.Uses, RunForever unless Source: core.FiniteCursor
+  ensures result.length() <= old(source.remaining()) when Source: core.FiniteCursor
 ```
 
 A *bound condition* states trait bounds on type parameters; a clause with a
@@ -990,32 +991,34 @@ condition applies only to instantiations satisfying it.
 - A condition names a type parameter in scope (from the definition, type, or
   `impl`) or `Self` in a trait or `impl`. Associated types are constrained
   through a type parameter bound to them, such as
-  `[Element, Items: Cursor[Element = Element]]` with `when Element: Display`.
+  `[Element, Items: core.Cursor[Element = Element]]` with
+  `when Element: Display`.
 - A `when` clause applies when its condition holds; an `unless` capability
   is required only when its condition does not hold. All function and loop
   clauses (`requires`, `ensures`, `decreases`, `cost`, `invariant`) accept
   `when`.
 - **Conditional clauses are checked and proven under their condition's
   bounds.** The `ensures` above may call `source.remaining()` from
-  `FiniteCursor`, and the proof assumes the condition's bounds (including
+  `core.FiniteCursor`, and the proof assumes the condition's bounds (including
   trait contracts and callee clauses implied by those bounds). The body
   itself is type-checked without the condition's bounds.
 - **Calls inherit every callee clause whose condition holds.** A condition
   holds when satisfied by an `impl`, the caller's bounds, or the caller's
   clause condition. For example, `List.collect(word.characters())` does not
-  use `RunForever` (since `Characters: FiniteCursor`),
+  use `RunForever` (since `Characters: core.FiniteCursor`),
   `List.collect(channel.messages())` does, and a generic caller over
-  `Items: Cursor` uses `RunForever unless Items: FiniteCursor`.
+  `Items: core.Cursor` uses `RunForever unless Items: core.FiniteCursor`.
 - If a call's type arguments leave a `requires` condition undecided, the
   caller proves the `requires` assuming that condition's bounds.
-- Conditional `impl`s propagate conditions: `Skip[Source]: FiniteCursor`
-  holds when `Source: FiniteCursor` holds via
-  `impl FiniteCursor for Skip[Source: FiniteCursor]`.
+- Conditional `impl`s propagate conditions:
+  `Skip[Source]: core.FiniteCursor` holds when
+  `Source: core.FiniteCursor` holds via
+  `impl core.FiniteCursor for Skip[Source: core.FiniteCursor]`.
 - A conditional capability requirement `X unless C` is satisfied if the
   enclosing `uses` declares `X` unconditionally or `X unless D` where `D`
-  implies `C` (including supertrait implications: `Short: FiniteCursor`
-  means `RunForever unless Items: Short` covers
-  `RunForever unless Items: FiniteCursor`).
+  implies `C` (including supertrait implications:
+  `Short: core.FiniteCursor` means `RunForever unless Items: Short` covers
+  `RunForever unless Items: core.FiniteCursor`).
 - Written function types cannot carry conditions. Naming a function as a
   value retains any conditions undecided by its type arguments.
 - A condition mentioning no type parameter or `Self`, or one that no
@@ -1198,7 +1201,7 @@ fn serve(listener: mut Listener)
   measure.
 - A conditional `decreases ... when C` pairs with `uses RunForever unless C`
   and proves termination when `C` holds (such as
-  `decreases source.remaining() when Source: FiniteCursor`).
+  `decreases source.remaining() when Source: core.FiniteCursor`).
 - **Call-graph edges resolve to the target code each call runs:**
 
   | Callee | Target code |
@@ -1225,7 +1228,8 @@ fn serve(listener: mut Listener)
   from its own arguments, so callbacks and bound methods receive only
   arguments of type `T` or sub-values extracted from arguments containing
   `T`. This also applies to an associated-type projection (such as
-  `Self.Element` in `Iterable.map` or `C.Element` for `C: Iterable`) when
+  `Self.Element` in `core.Iterable.map` or `C.Element` for
+  `C: core.Iterable`) when
   the concrete `impl` defines that associated type as an unconstrained
   generic parameter of the `impl` occurring within `self`'s type. This
   assumption does not apply when the generic function or `impl` can
@@ -1268,7 +1272,7 @@ bound       = "O" "(" expression ")" | ( "<=" | "==" ) expression ;
 ```
 
 ```truss
-public fn load_configs(paths: List[Path]) -> Result[List[Config], ConfigError]
+public fn load_configs(paths: List[files.Path]) -> Result[List[Config], ConfigError]
   uses FileRead
   cost calls(FileRead.read) == paths.length()
   cost time O(paths.length())
@@ -1685,7 +1689,7 @@ fn List[Element].get(self, index: UInt64) lends Option[Element] {
 #### Contracts of lending methods
 
 ```truss
-impl IterableMut for List[Element] {
+impl core.IterableMut for List[Element] {
   fn element_mut(mut self, position: UInt64) lends mut Element
     requires position < self.count()
     ensures identical(result, old(self.model())[position])
@@ -1711,8 +1715,8 @@ impl IterableMut for List[Element] {
 
 ### Cursors
 
-A *cursor* yields owned values one at a time by implementing the prelude
-trait `Cursor`:
+A *cursor* yields owned values one at a time by implementing
+`core.Cursor`:
 
 ```truss
 trait Cursor {
@@ -1724,9 +1728,11 @@ trait Cursor {
 ```
 
 ```truss
+use standard.core
+
 type Countdown(left: UInt64)
 
-impl Cursor for Countdown {
+impl core.Cursor for Countdown {
   type Element = UInt64
 
   fn next(mut self) -> Option[UInt64]
@@ -1745,7 +1751,7 @@ impl Cursor for Countdown {
 - `Uses` declares the capabilities used by `next()`, resolved from the
   providers in scope at each call site.
 
-A terminating cursor implements the prelude trait `FiniteCursor`:
+A terminating cursor implements `core.FiniteCursor`:
 
 ```truss
 trait FiniteCursor: Cursor {
@@ -1756,7 +1762,7 @@ trait FiniteCursor: Cursor {
     ensures (result is Some(_)) ==> self.remaining() < old(self.remaining())
 }
 
-impl FiniteCursor for Countdown {
+impl core.FiniteCursor for Countdown {
   fn remaining(self) -> UInt64
     ensures result == self.left
   {
@@ -1765,11 +1771,11 @@ impl FiniteCursor for Countdown {
 }
 ```
 
-- `FiniteCursor` restates `next` to ensure that returning `Some` strictly
-  decreases `remaining()` ([Traits and laws](#traits-and-laws)).
-- Loops over a `FiniteCursor` terminate without an explicit `decreases`
-  clause ([Loops](#loops)). Potentially infinite cursors (such as a
-  channel's `Messages`) implement only `Cursor`.
+- `core.FiniteCursor` restates `next` to ensure that returning `Some`
+  strictly decreases `remaining()` ([Traits and laws](#traits-and-laws)).
+- Loops over a `core.FiniteCursor` terminate without an explicit
+  `decreases` clause ([Loops](#loops)). Potentially infinite cursors (such
+  as a channel's `Messages`) implement only `core.Cursor`.
 
 ## Statements and blocks
 
@@ -2013,7 +2019,7 @@ let halve = fn(score: UInt8) { score / 2 }
 ### Errors
 
 ```truss
-fn load_config(file: Path) -> Result[Config, ConfigError]
+fn load_config(file: files.Path) -> Result[Config, ConfigError]
   uses FileRead
 {
   let text = FileRead.read_text(file).map_error(ConfigError.Unreadable)?
@@ -2036,29 +2042,29 @@ fn load_config(file: Path) -> Result[Config, ConfigError]
 | `for item in own items { ... }` | Move each element out. |
 | `while low < high { ... }` | Loop while a condition holds. |
 
-- **`for` loops dispatch through prelude traits:**
+- **`for` loops dispatch through traits of `standard.core`:**
 
   | Loop | Required trait | Each iteration |
   |---|---|---|
-  | `for item in items` | `Iterable` | Lent `items.element(position)` |
-  | `for item in mut items` | `IterableMut` | Lent `mut items.element_mut(position)` |
-  | `for item in own items` | `IntoCursor` | Owns the next value from `items.cursor()` |
-  | `for item in cursor` | `Cursor` | Owns the next value from `cursor.next()` |
+  | `for item in items` | `core.Iterable` | Lent `items.element(position)` |
+  | `for item in mut items` | `core.IterableMut` | Lent `mut items.element_mut(position)` |
+  | `for item in own items` | `core.IntoCursor` | Owns the next value from `items.cursor()` |
+  | `for item in cursor` | `core.Cursor` | Owns the next value from `cursor.next()` |
 
   If an iterable does not implement the loop's trait, it falls back to
-  `Cursor`; implementing neither is an error.
+  `core.Cursor`; implementing neither is an error.
 - **Positional `for` loops** evaluate `items.count()` once and lend
   `items.element(position)` (or `mut items.element_mut(position)`) for each
   `position` in `0..count` (`List` and `Array` lend element places
   `items[position]` directly without calling `element` or `element_mut`, and
-  also implement `Iterable`/`IterableMut` for generic code).
+  also implement `core.Iterable` and `core.IterableMut` for generic code).
   `for item in mut items[1..]` lends mutable range elements; views cannot be
   iterated `mut` ([Views](#views)).
 - A `mut` loop mutates elements in place without changing `count` (as
-  ensured by `IterableMut.element_mut`).
-- `Iterable` and `IterableMut` methods are pure, so positional loops use no
-  capabilities and always terminate. Effectful streams use `Cursor` with its
-  `Uses` capability set.
+  ensured by `core.IterableMut.element_mut`).
+- `core.Iterable` and `core.IterableMut` methods are pure, so positional
+  loops use no capabilities and always terminate. Effectful streams use
+  `core.Cursor` with its `Uses` capability set.
 - **Cursor `for` loops** pull `next()` until `None`, giving each iteration
   ownership of the yielded value. A cursor in a variable advances in place
   and can be resumed after `break`.
@@ -2078,9 +2084,9 @@ fn load_config(file: Path) -> Result[Config, ConfigError]
   inside the condition count toward the iteration.
 - A loop with `decreases ... when C` uses `RunForever unless C`.
 - A `for` loop over a `cursor` of type `T` with no written measure defaults
-  to `decreases cursor.remaining() when T: FiniteCursor` (so `ListCursor`
-  terminates automatically, and generic `Items: Cursor` uses
-  `RunForever unless Items: FiniteCursor`).
+  to `decreases cursor.remaining() when T: core.FiniteCursor` (so
+  `ListCursor` terminates automatically, and generic `Items: core.Cursor`
+  uses `RunForever unless Items: core.FiniteCursor`).
 - In a function without `RunForever`, a `while` loop with no written measure
   whose condition is (or starts an `&&` chain with) a pure `<`, `<=`, `>`,
   or `>=` comparison of two integers or characters (such as
@@ -2171,13 +2177,13 @@ map_entry = expression ":" expression ;
 
 | Literal | Value |
 |---|---|
-| `[2, 3, 5, 7]` | A `List`, or when expected an `Array`, `Sequence`, `FiniteSet`, or type implementing `FromElements` |
+| `[2, 3, 5, 7]` | A `List`, or when expected an `Array`, `Sequence`, `FiniteSet`, or type implementing `list.FromElements` |
 | `[]` | Empty collection of the same |
-| `["http": 80, "https": 443]` | A `Map`, or when expected a `FiniteMap` or type implementing `FromEntries` |
+| `["http": 80, "https": 443]` | A `Map`, or when expected a `FiniteMap` or type implementing `map.FromEntries` |
 | `[:]` | Empty map of the same |
 
 ```truss
-impl FromElements for Stack[Element] {
+impl list.FromElements for Stack[Element] {
   type Element = Element
 
   fn from_elements(elements: own List[Element]) -> Stack[Element] {
@@ -2191,9 +2197,8 @@ let pending: Stack[Int64] = [1, 2, 3]
 - An `Array` literal has exactly as many elements as its type says.
 - A non-empty list literal in a function body counts as one allocation, and
   an empty one as none.
-- A type takes a list literal by implementing the prelude trait
-  `FromElements`, and a map literal by implementing the prelude trait
-  `FromEntries`. The literal's elements have the type's `Element`, and a map
+- A type takes a list literal by implementing `list.FromElements`, and a
+  map literal by implementing `map.FromEntries`. The literal's elements have the type's `Element`, and a map
   literal's keys and values its `Key` and its `Value`.
 - Such a literal is a call of `from_elements` with the `List` of its
   elements, or of `from_entries` with a `List` of one `map.Entry` for each
@@ -2225,14 +2230,15 @@ let pending: Stack[Int64] = [1, 2, 3]
 - Indices and slice bounds evaluate before accessing the target (so
   `items[grow(mut items)]` checks against the post-`grow` length) and are
   checked even if the result is discarded (`let _ = items[2]`).
-- Other types support `[]` via the prelude traits `Index` (read-only lend),
-  `IndexMut` (`mut` lend for in-place mutation such as `entries[key] += 1`),
-  and `IndexAssign` (`collection[key] = value` calling `assign`, subject to
-  `accepts_key`). `List` and `Array` implement `Index` and `IndexMut` for
-  generic code. If a type implements `IndexMut` without `IndexAssign`,
-  assignment replaces the `mut`-lent element directly.
-- All methods of `Index`, `IndexMut`, and `IndexAssign` terminate (none may
-  use `RunForever`).
+- Other types support `[]` via the traits `core.Index` (read-only lend),
+  `core.IndexMut` (`mut` lend for in-place mutation such as
+  `entries[key] += 1`), and `core.IndexAssign` (`collection[key] = value`
+  calling `assign`, subject to `accepts_key`). `List` and `Array`
+  implement `core.Index` and `core.IndexMut` for generic code. If a type
+  implements `core.IndexMut` without `core.IndexAssign`, assignment
+  replaces the `mut`-lent element directly.
+- All methods of `core.Index`, `core.IndexMut`, and `core.IndexAssign`
+  terminate (none may use `RunForever`).
 - Strings cannot be indexed.
 
 ## Expressions
@@ -2317,17 +2323,17 @@ other converts to (see [Views](#views)). Functions cannot be compared. `!`
 works on `Bool`, `~` on integers, and negation on signed integers and
 floats.
 
-The arithmetic operators call traits with a type parameter for the right
-side and an associated type for the result:
+The arithmetic operators call traits of `standard.core` with a type
+parameter for the right side and an associated type for the result:
 
 | Operator | Trait | Defined where |
 |---|---|---|
-| `a + b` | `Add[Right]` | `add_is_defined(right)` |
-| `a - b` | `Subtract[Right]` | `subtract_is_defined(right)` |
-| `a * b` | `Multiply[Right]` | `multiply_is_defined(right)` |
-| `a / b` | `Divide[Right]` | `divide_is_defined(right)` |
-| `a % b` | `Remainder[Right]` | `remainder_is_defined(right)` |
-| `-a` | `Negate` | `negate_is_defined()` |
+| `a + b` | `core.Add[Right]` | `add_is_defined(right)` |
+| `a - b` | `core.Subtract[Right]` | `subtract_is_defined(right)` |
+| `a * b` | `core.Multiply[Right]` | `multiply_is_defined(right)` |
+| `a / b` | `core.Divide[Right]` | `divide_is_defined(right)` |
+| `a % b` | `core.Remainder[Right]` | `remainder_is_defined(right)` |
+| `-a` | `core.Negate` | `negate_is_defined()` |
 
 ```truss
 public trait Add[Right] {
@@ -2648,9 +2654,9 @@ let pattern = Regex"[a-z]+@${domain}"
 
 - The tag is a type name without type arguments (optionally module-qualified,
   as in `sql.SqlQuery"select 1"`) and determines the result type.
-- A tag implements the prelude trait `FromTemplate`, whose associated type
+- A tag implements `text.FromTemplate`, whose associated type
   `Interpolation` is the type each interpolated expression converts to, and
-  whose `from_template` receives `Template[Interpolation]` (holding
+  whose `from_template` receives `text.Template[Interpolation]` (holding
   compiler-constructed `text.Literal` chunks and converted interpolations).
 - Interpolated expressions not already of type `Interpolation` convert via
   `Interpolation`'s `From` `impl`. A `List` or `String` place without `own`
@@ -2667,14 +2673,14 @@ let pattern = Regex"[a-z]+@${domain}"
   evaluation is skipped and `from_template`'s `requires` is proven normally.
 
 ```truss
-impl FromTemplate for Regex {
+impl text.FromTemplate for Regex {
   type Interpolation = RegexInterpolation
 
   fn is_valid_template(literals: List[text.Literal]) -> Bool {
     todo
   }
 
-  fn from_template(template: Template[RegexInterpolation]) -> Regex {
+  fn from_template(template: text.Template[RegexInterpolation]) -> Regex {
     todo
   }
 }
@@ -2737,14 +2743,16 @@ trait Ordered: Equal {
   generic calls through a bound use the trait's.
 - **An `impl` method keeps its trait's exact precondition.** It may restate
   `requires` in its own terms (as `List.at` writes `key < self.length()` for
-  `Index`'s `self.contains_key(key)`), provided each implies the other.
+  `core.Index`'s `self.contains_key(key)`), provided each implies the
+  other.
 - An `impl` method without a `cost time` clause inherits its trait's.
 - **Supertraits:** A type must implement all required supertraits before
   implementing a subtrait, and bounds include supertraits. Supertrait
   dependencies cannot form a cycle.
 - **Restating a supertrait method:** A subtrait may restate a supertrait's
   method (same signature, no body) to add `ensures` and `cost` clauses
-  (such as `FiniteCursor` restating `Cursor.next`, [Cursors](#cursors)). The
+  (such as `core.FiniteCursor` restating `core.Cursor.next`,
+  [Cursors](#cursors)). The
   added clauses attach to the type's supertrait `impl` method and are proven
   by that method's body (conditionally under the subtrait `impl`'s bounds,
   if any). Callers through either the subtrait bound or the concrete type
@@ -2803,8 +2811,9 @@ trait IntoCursor {
   (such as `type Items = List[Self.Item]`) or in supertraits, but never
   itself or ones defined later.
 - **Associated-type bounds hold for every `impl`:** given
-  `type Cursor: Cursor`, every `impl`'s chosen `Cursor` implements `Cursor`,
-  so code bounded by `Source: IntoCursor` can call `Cursor` methods on
+  `type Cursor: Cursor` in `core.IntoCursor`, every `impl`'s chosen
+  `Cursor` implements `core.Cursor`, so code bounded by
+  `Source: core.IntoCursor` can call `core.Cursor` methods on
   `Source.Cursor`.
 - **Disambiguation:** `Value.Part` or `Self.Part` must identify a unique
   trait (and trait arguments) among the bounds and supertraits, unless every
@@ -2817,7 +2826,7 @@ trait IntoCursor {
 ### Associated capability sets
 
 ```truss
-impl Cursor for Chain[First: Cursor, Second: Cursor[Element = First.Element]] {
+impl core.Cursor for Chain[First: core.Cursor, Second: core.Cursor[Element = First.Element]] {
   type Element = First.Element
   capability Uses = First.Uses, Second.Uses
   fn next(mut self) -> Option[First.Element]
@@ -2825,7 +2834,7 @@ impl Cursor for Chain[First: Cursor, Second: Cursor[Element = First.Element]] {
   { todo }
 }
 
-fn count[Source: Cursor](source: own Source) -> UInt64
+fn count[Source: core.Cursor](source: own Source) -> UInt64
   uses Source.Uses
 ```
 
@@ -2835,7 +2844,8 @@ fn count[Source: Cursor](source: own Source) -> UInt64
 - `Self.Uses` and `Source.Uses` refer to the set in `uses` clauses, and
   callers require the set resolved for their concrete type arguments.
 - Entries in a capability set accept `unless` conditions just like `uses`,
-  as in `capability Uses = Source.Uses, RunForever unless Source: FiniteCursor`.
+  as in
+  `capability Uses = Source.Uses, RunForever unless Source: core.FiniteCursor`.
 - Bounds cannot constrain capability sets, and `calls(...)` cannot count
   them.
 
@@ -2918,9 +2928,9 @@ test = "test" plain_string [ "uses" capability_list ] block ;
 
 ```truss
 test "config loads with defaults" uses RunForever {
-  var disk = files.MemoryFiles.new().with_text(Path.new("app.toml"), contents: "")
+  var disk = files.MemoryFiles.new().with_text(files.Path.new("app.toml"), contents: "")
   let config = provide mut disk, log.DiscardLog() {
-    load_config(Path.new("app.toml"))
+    load_config(files.Path.new("app.toml"))
   }
   assert config == Ok(Config.default())
 }
@@ -3084,7 +3094,7 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
   allocating unless the trait method or function type declares
   `cost allocations == 0` (`Equal`, `Ordered`, `Hash`, and `Countable`
   declare this). Specifications needing properties of allocating calls
-  reference the call made in code or reason through `Model`.
+  reference the call made in code or reason through `core.Model`.
 - Proof blocks, loop clauses, theorems, and functions mentioning
   specification-only types never run, so they never allocate and theorems
   always expose their `ensures`.
@@ -3131,7 +3141,7 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
 
 The prelude types `Sequence`, `FiniteSet`, and `FiniteMap` exist
 only in specifications, and their equality is identity. A type gives its
-value in their terms with the prelude trait `Model`, whose `model()` can be
+value in their terms with the trait `core.Model`, whose `model()` can be
 called only in specifications:
 
 ```truss
@@ -3226,15 +3236,23 @@ beside the package's manifest are its root module, `weather`.
 The prelude is in scope in every file, and all its names are
 `UpperCamelCase`:
 
-- the built-in types, `Option` and `Result`, and `List`, `Map`, and `Set`
-- the core traits, such as `Equal`, `Ordered`, `From`, `TryFrom`, `Default`,
-  `Copyable`, `Plain`, `Storable`, `Index`, `IndexMut`, `IndexAssign`,
-  `Iterable`, `IterableMut`, `Cursor`, `FiniteCursor`, `IntoCursor`,
-  `FromTemplate`, `FromElements`, `FromEntries`, `Model`, and the arithmetic
-  traits
+- the built-in types, `String`, `Option`, `Result`, `List`, `Map`, `Set`,
+  `Ordering`, and `ExitCode`
+- the traits `Equal`, `Ordered`, `Hash`, `Display`, `Default`, `From`,
+  `TryFrom`, `Copyable`, `Plain`, `Storable`, `FixedWidthInteger`,
+  `SignedInteger`, `UnsignedInteger`, and `FloatingPoint`, and the
+  `Hasher` that `Hash` takes
 - `Integer`, `Sequence`, `FiniteSet`, and `FiniteMap`
-- the standard capabilities, and `Path`, `Instant`, `Duration`, and
-  `SystemError`
+- the standard capabilities, and `Instant`, `Duration`, and `SystemError`
+
+A trait that gives a type syntax is not in the prelude, and a program
+names it with its module: `core.Index`, `core.IndexMut`, and
+`core.IndexAssign` for `[]`; `core.Iterable`, `core.IterableMut`,
+`core.Cursor`, `core.FiniteCursor`, and `core.IntoCursor` for `for`;
+`list.FromElements` and `map.FromEntries` for collection literals;
+`text.FromTemplate` and its `text.Template` for tagged templates; the
+arithmetic traits, such as `core.Add`, for operators; and `core.Model`
+for `model()`. `core.Range` and `files.Path` are not in the prelude either.
 
 No definition can have a prelude name, a project cannot change the prelude,
 and the prelude changes only with a language version.
