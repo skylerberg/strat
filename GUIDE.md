@@ -1187,6 +1187,12 @@ geometry = ["Console"]
   together and can configure `[test] time_limit = 10` and
   `[build] x86_64_level = "v2"` (`"v1"`..`"v4"`, default `"v3"`). A standalone
   package is its own single-package project.
+- **Path packages:** the project's manifest gives the directory of a package
+  outside the project in `[paths]`, relative to the manifest, such as
+  `lexer = "../toolchain/lexer"`. Packages depend on a path package by name,
+  as on a package of the project. `[paths]` lists every package outside the
+  project that the build reaches, a path package's own dependencies included.
+  A path package named `owner.name` replaces the registry's package.
 - **Registry:** `truss add acme.geometry` adds a dependency with `[]` grants
   and writes `truss.lock`; `truss upgrade` updates versions; `truss publish
   1.4.2` publishes once all proofs and deterministic tests pass with no `todo`
