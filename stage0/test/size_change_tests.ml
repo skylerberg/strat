@@ -476,4 +476,106 @@ let () =
         (tree_type
        ^ "fn ping(tree: Tree) -> UInt64 { pong(tree) }\n\
           fn pong(tree: Tree) -> UInt64 { ping(tree) }\n")
-        [ "ping"; "pong" ])
+        [ "ping"; "pong" ]);
+  Harness.test "size-change preserves pattern bindings inside loops" (fun () ->
+      expect_terminates
+        "type Item = Expr(value: Node) | Alt(value: Node) | Empty\n\
+         type Arm(guard: Option[Node])\n\
+         type Node =\n\
+        \  | Leaf\n\
+        \  | Group(items: List[Item])\n\
+        \  | Switch(arms: List[Arm])\n\
+         fn walk(node: Node, flag: Bool) -> Bool {\n\
+        \  match node {\n\
+        \    Leaf => false\n\
+        \    Group(items) => {\n\
+        \      for index in 0..items.length() {\n\
+        \        match items[index] {\n\
+        \          Expr(value) | Alt(value) => if walk(value, flag) { return true }\n\
+        \          Empty => {}\n\
+        \        }\n\
+        \        if flag && items[index] is Expr(value) {\n\
+        \          if walk(value, flag) { return true }\n\
+        \        }\n\
+        \        let Expr(value) = items[index] else { continue }\n\
+        \        if walk(value, flag) { return true }\n\
+        \      }\n\
+        \      false\n\
+        \    }\n\
+        \    Switch(arms) => {\n\
+        \      var index: UInt64 = 0\n\
+        \      while index < arms.length() {\n\
+        \        let arm = arms[index]\n\
+        \        match arm.guard {\n\
+        \          Some(guard) => if walk(guard, flag) { return true }\n\
+        \          None => {}\n\
+        \        }\n\
+        \        index += 1\n\
+        \      }\n\
+        \      false\n\
+        \    }\n\
+        \  }\n\
+         }\n"
+        [ "walk" ];
+      expect_terminates
+        "type Node = Leaf | indirect Wrap(inner: Node)\n\
+         fn unknown() -> Node { Node.Leaf }\n\
+         fn bound_condition(node: own Node, flag: Bool) -> Bool {\n\
+        \  match own node {\n\
+        \    Leaf => false\n\
+        \    Wrap(inner) => {\n\
+        \      var next: Node = unknown()\n\
+        \      let ready = flag && {\n\
+        \        next = own inner\n\
+        \        true\n\
+        \      }\n\
+        \      if ready {\n\
+        \        bound_condition(own next, flag)\n\
+        \      } else {\n\
+        \        false\n\
+        \      }\n\
+        \    }\n\
+        \  }\n\
+         }\n"
+        [ "bound_condition" ]);
+  Harness.test "size-change rejects non-decreasing values across short-circuit connectives"
+    (fun () ->
+      let node_type =
+        "type Node = Leaf | indirect Wrap(inner: Node)\nfn unknown() -> Node { Node.Leaf }\n"
+      in
+      expect_fails_termination
+        (node_type
+       ^ "fn or_partial(node: own Node, flag: Bool) -> Bool {\n\
+         \  var next: Node = unknown()\n\
+         \  if flag || {\n\
+         \    next = own node\n\
+         \    true\n\
+         \  } {\n\
+         \    match own next {\n\
+         \      Leaf => false\n\
+         \      Wrap(inner) => or_partial(own inner, flag)\n\
+         \    }\n\
+         \  } else {\n\
+         \    false\n\
+         \  }\n\
+          }\n")
+        [ "or_partial" ];
+      expect_fails_termination
+        (node_type
+       ^ "fn and_overwrite(node: own Node, flag: Bool) -> Bool {\n\
+         \  match own node {\n\
+         \    Leaf => false\n\
+         \    Wrap(inner) => {\n\
+         \      var next: Node = own inner\n\
+         \      if flag && {\n\
+         \        next = unknown()\n\
+         \        true\n\
+         \      } {\n\
+         \        and_overwrite(own next, flag)\n\
+         \      } else {\n\
+         \        false\n\
+         \      }\n\
+         \    }\n\
+         \  }\n\
+          }\n")
+        [ "and_overwrite" ])
