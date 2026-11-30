@@ -132,39 +132,43 @@ let compile compiler flags ~text ~output =
   | 0, _, _ -> Ok ()
   | _, out, err -> Error (out ^ err)
 
-type job = { source : source; object_path : string; missing_text : string option }
+type job = { source : source; object_path : string; is_missing : bool }
 
 let make_job compiler ~fingerprint source =
   let key = make_object_key ~fingerprint source.text_hash in
   let object_path = make_object_path compiler key in
-  {
-    source;
-    object_path;
-    missing_text = (if Sys.file_exists object_path then None else Some (source.read_text ()));
-  }
+  { source; object_path; is_missing = not (Sys.file_exists object_path) }
 
-let compile_job compiler flags ~on_compiled { source; object_path; missing_text } =
-  match missing_text with
-  | None ->
-      (try Unix.utimes object_path 0. 0. with Unix.Unix_error _ -> ());
-      Ok object_path
-  | Some text ->
-      let base = Printf.sprintf "%s.%d" (Filename.remove_extension object_path) (Unix.getpid ()) in
-      let partial = base ^ ".o" in
-      let result =
-        match compile compiler flags ~text ~output:partial with
-        | Ok () ->
-            Sys.rename partial object_path;
-            if Option.is_some (find_variable kept_source_variable) then
-              File_system.write (Filename.remove_extension object_path ^ ".c") text;
-            Ok object_path
-        | Error message ->
-            let kept = base ^ ".c" in
-            File_system.write kept text;
-            Error (Printf.sprintf "%s does not compile (kept as %s):\n%s" source.name kept message)
-      in
-      on_compiled ();
-      result
+let partial_objects = Atomic.make 0
+
+let compile_job compiler flags ~on_compiled { source; object_path; is_missing } =
+  if not is_missing then begin
+    (try Unix.utimes object_path 0. 0. with Unix.Unix_error _ -> ());
+    Ok object_path
+  end
+  else
+    let text = source.read_text () in
+    let base =
+      Printf.sprintf "%s.%d.%d"
+        (Filename.remove_extension object_path)
+        (Unix.getpid ())
+        (Atomic.fetch_and_add partial_objects 1)
+    in
+    let partial = base ^ ".o" in
+    let result =
+      match compile compiler flags ~text ~output:partial with
+      | Ok () ->
+          Sys.rename partial object_path;
+          if Option.is_some (find_variable kept_source_variable) then
+            File_system.write (Filename.remove_extension object_path ^ ".c") text;
+          Ok object_path
+      | Error message ->
+          let kept = base ^ ".c" in
+          File_system.write kept text;
+          Error (Printf.sprintf "%s does not compile (kept as %s):\n%s" source.name kept message)
+    in
+    on_compiled ();
+    result
 
 let run_parallel jobs run_job =
   let jobs = Array.of_list jobs in
@@ -180,15 +184,33 @@ let run_parallel jobs run_job =
   let domains =
     List.init (workers - 1) (fun worker -> Domain.spawn (fun () -> run_worker (worker + 1)))
   in
-  run_worker 0;
-  List.iter Domain.join domains;
+  let main_result =
+    match run_worker 0 with
+    | () -> Ok ()
+    | exception exn -> Error (exn, Printexc.get_raw_backtrace ())
+  in
+  let worker_error =
+    List.fold_left
+      (fun first_error domain ->
+        match Domain.join domain with
+        | () -> first_error
+        | exception exn -> (
+            match first_error with
+            | Some _ -> first_error
+            | None -> Some (exn, Printexc.get_raw_backtrace ())))
+      None domains
+  in
+  (match (main_result, worker_error) with
+  | Error (exn, backtrace), _ | Ok (), Some (exn, backtrace) ->
+      Printexc.raise_with_backtrace exn backtrace
+  | Ok (), None -> ());
   Array.to_list (Array.map Option.get results)
 
 let compile_objects ?report_progress compiler profile sources =
   File_system.make_directory compiler.objects;
   let fingerprint = make_fingerprint compiler profile in
   let jobs = List.map (make_job compiler ~fingerprint) sources in
-  let missing = List.length (List.filter (fun job -> Option.is_some job.missing_text) jobs) in
+  let missing = List.length (List.filter (fun job -> job.is_missing) jobs) in
   let compiled = Atomic.make 0 in
   let lock = Mutex.create () in
   let report () =
