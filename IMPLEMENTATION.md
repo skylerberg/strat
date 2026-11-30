@@ -731,6 +731,19 @@ develop as well as make it easier to bootstrap the compiler in parts.
   `Query.mark` and reads the facts added since, and a module that
   reads code under a binder takes the facts of that scope from
   `Query.run_in_scope`.
+- **The reader skips a branch that its path condition rules out.**
+  `State.restrict` adds a test to the path condition with
+  `Logic.conjoin_condition`, which gives `false` when the test and the
+  condition together include a conjunct and its negation, and the condition
+  itself when it already includes every conjunct of the test.
+  `Kernel.branch` reads neither side whose condition is `false`, and
+  `Kernel.when_` makes no update under it, so no `if` branch, arm of a
+  `match`, guard or right operand of a connective entered under `false` is
+  read, and a `match` stops at an arm after which no arm can be taken. A
+  postcondition that is a `match`, read again at each return, so reads only
+  the arm that the return's path takes. Without this, each return of a
+  function whose postcondition is a `match` of n arms read all n arms, and
+  the facts of the arms that the path rules out entered every later query.
 - **`Logic.prune` drops a fact that is vacuous under the goal.** A
   definition is read into one `Query.t`, and `Query.make_obligation` passes
   every fact read so far to `Logic.prune`. A fact whose premises, together

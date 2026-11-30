@@ -873,42 +873,48 @@ let rec list_premises = function
       list_conjuncts premise @ list_premises conclusion
   | _ -> []
 
-let make_vacuity_test goal =
-  let goal_premises = list_premises goal in
+type assumptions = { assumed : unit Term_table.t; negations : term list Term_table.t }
+
+let assume_conjuncts conjuncts =
   let assumed = Term_table.create 64 in
-  List.iter (fun premise -> Term_table.add assumed premise ()) goal_premises;
-  let is_assumed conjunct = Term_table.mem assumed conjunct in
-  let is_refuted = function
-    | Operation (Not, [ negated ]) -> List.for_all is_assumed (list_conjuncts negated)
-    | _ -> false
-  in
-  let is_contradictory_goal = List.exists is_refuted goal_premises in
-  let goal_negations = Term_table.create 16 in
+  List.iter (fun conjunct -> Term_table.add assumed conjunct ()) conjuncts;
+  let negations = Term_table.create 16 in
   List.iter
     (function
       | Operation (Not, [ negated ]) -> (
           match
-            List.filter (fun conjunct -> not (is_assumed conjunct)) (list_conjuncts negated)
+            List.filter
+              (fun conjunct -> not (Term_table.mem assumed conjunct))
+              (list_conjuncts negated)
           with
           | [] -> ()
           | first_unassumed :: other_unassumed ->
-              Term_table.add goal_negations first_unassumed other_unassumed)
+              Term_table.add negations first_unassumed other_unassumed)
       | _ -> ())
-    goal_premises;
-  fun fact ->
-    is_contradictory_goal
-    ||
-    let premises = list_premises fact in
-    List.iter (fun premise -> Term_table.add assumed premise ()) premises;
-    let is_vacuous =
-      List.exists
-        (fun premise ->
-          is_refuted premise
-          || List.exists (List.for_all is_assumed) (Term_table.find_all goal_negations premise))
-        premises
-    in
-    List.iter (Term_table.remove assumed) premises;
-    is_vacuous
+    conjuncts;
+  { assumed; negations }
+
+let contradicts { assumed; negations } added =
+  List.iter (fun conjunct -> Term_table.add assumed conjunct ()) added;
+  let is_assumed conjunct = Term_table.mem assumed conjunct in
+  let is_contradictory =
+    List.exists
+      (fun conjunct ->
+        (match conjunct with
+          | Operation (Not, [ negated ]) -> List.for_all is_assumed (list_conjuncts negated)
+          | _ -> false)
+        || List.exists (List.for_all is_assumed) (Term_table.find_all negations conjunct))
+      added
+  in
+  List.iter (Term_table.remove assumed) added;
+  is_contradictory
+
+let conjoin_condition condition added =
+  let assumptions = assume_conjuncts (list_conjuncts condition) in
+  let added_conjuncts = list_conjuncts added in
+  if contradicts assumptions added_conjuncts then Boolean false
+  else if List.for_all (Term_table.mem assumptions.assumed) added_conjuncts then condition
+  else condition &&& added
 
 let prune ~find_signature ~list_axioms query =
   let declared = Symbol_table.create 64 in
@@ -968,7 +974,8 @@ let prune ~find_signature ~list_axioms query =
               List.exists (fun trigger -> List.for_all (Symbol_table.mem reached) trigger) triggers)
     | _ -> fun () -> List.exists (Symbol_table.mem reached) symbols
   in
-  let is_vacuous = make_vacuity_test query.goal in
+  let goal_assumptions = assume_conjuncts (list_premises query.goal) in
+  let is_vacuous fact = contradicts goal_assumptions (list_premises fact) in
   let distinct =
     let alike_by_start = Hashtbl.create 64 in
     List.filter

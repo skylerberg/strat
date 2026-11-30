@@ -154,6 +154,7 @@ val greater : term -> term -> term
 val greater_equal : term -> term -> term
 val conjunction : term list -> term
 val list_conjuncts : term -> term list
+val conjoin_condition : term -> term -> term
 val nest_under_conditions : term list -> term
 val is_matchable : term -> bool
 val disjunction : term list -> term

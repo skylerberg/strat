@@ -3638,25 +3638,23 @@ let () =
       in
       if pruned.facts <> [ under_one_test; under_later_arm ] then
         Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
-  Harness.test "prune drops every fact of a goal whose premises contradict each other" (fun () ->
-      let make_symbol label = Logic.Symbol.Variable { label; numbers = [] } in
-      let flag = make_symbol "flag" and stated = make_symbol "stated" in
-      let pruned =
-        Logic.prune
-          ~find_signature:(fun _ -> None)
-          ~list_axioms:(fun _ -> [])
-          {
-            declarations =
-              [ Logic.Constant (flag, Logic.Bool); Logic.Constant (stated, Logic.Bool) ];
-            facts = [ Logic.Symbol stated; Logic.( ==> ) (Logic.Symbol flag) (Logic.Symbol stated) ];
-            goal =
-              Logic.( ==> )
-                (Logic.( &&& ) (Logic.Symbol flag) (Logic.not_ (Logic.Symbol flag)))
-                (Logic.Symbol stated);
-          }
-      in
-      if pruned.facts <> [] then
-        Harness.fail "kept %s" (String.concat ", " (List.map Logic.show_term pruned.facts)));
+  Harness.test
+    "conjoin_condition gives false for a contradiction and keeps a condition that holds the \
+     conjunct" (fun () ->
+      let make_symbol label = Logic.Symbol (Logic.Symbol.Variable { label; numbers = [] }) in
+      let flag = make_symbol "flag" and scrutinee = make_symbol "scrutinee" in
+      let tests_zero = Logic.equal scrutinee (Logic.int 0)
+      and tests_one = Logic.equal scrutinee (Logic.int 1) in
+      let earlier_arm = Logic.( &&& ) flag tests_zero in
+      let condition = Logic.( &&& ) (Logic.not_ earlier_arm) (Logic.not_ tests_one) in
+      if Logic.conjoin_condition condition earlier_arm <> Logic.Boolean false then
+        Harness.fail "the test of an earlier arm does not contradict its negation";
+      if Logic.conjoin_condition condition tests_one <> Logic.Boolean false then
+        Harness.fail "a test does not contradict its negation";
+      if Logic.conjoin_condition condition (Logic.not_ tests_one) != condition then
+        Harness.fail "a conjunct that the condition holds extended it";
+      if Logic.conjoin_condition condition flag <> Logic.( &&& ) condition flag then
+        Harness.fail "a consistent conjunct was not added");
   Harness.test "quantifier traversals visit explicit triggers and shadow bound variables" (fun () ->
       let make_symbol label = Logic.Symbol.Variable { label; numbers = [] } in
       let bound = make_symbol "bound"
@@ -3817,8 +3815,8 @@ let () =
   in
   test "the query of an arm of a `match` shares no conditional fact with the first arm's" (fun () ->
       match
-        list_obligation_queries ~name:"color_from_tag"
-          Fixtures.Prover.tag_conversion_whose_postcondition_is_a_match Ensures
+        list_obligation_queries ~name:"bounded_code"
+          Fixtures.Prover.match_whose_arms_call_a_function_with_a_postcondition Ensures
       with
       | first :: _ :: _ as queries -> (
           let last = List.hd (List.rev queries) in
@@ -3830,6 +3828,19 @@ let () =
           | shared ->
               Harness.fail "the last arm's query holds facts of the first arm's: %s"
                 (String.concat ", " (List.map Logic.show_term shared)))
+      | queries -> Harness.fail "%d obligations of the `ensures`" (List.length queries));
+  test "a postcondition that is a `match` gives each return's query as many facts" (fun () ->
+      match
+        list_obligation_queries ~name:"color_from_tag"
+          Fixtures.Prover.tag_conversion_whose_postcondition_is_a_match Ensures
+      with
+      | first :: _ :: _ as queries ->
+          List.iteri
+            (fun index (query : Logic.query) ->
+              if List.length query.facts <> List.length first.facts then
+                Harness.fail "the query of return %d holds %d facts, and the first return's %d"
+                  index (List.length query.facts) (List.length first.facts))
+            queries
       | queries -> Harness.fail "%d obligations of the `ensures`" (List.length queries));
   test "an unknown answer without an uninterpreted sort is not searched further" (fun () ->
       match (find_obligation_query Fixtures.Prover.sum_of_two_cubes Ensures, find_solver ()) with

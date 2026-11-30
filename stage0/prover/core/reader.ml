@@ -710,10 +710,12 @@ and read_choice (frame : State.frame) run (choice : Mir.choice) =
             in
             if later = [] then
               let entered = State.restrict after_tests is_taken in
-              Option.map
-                (fun (after, value) ->
-                  (State.collapse_unchanged_condition ~outer:current ~entered after, value))
-                (read_block entered run case.value)
+              if State.is_unreachable entered then None
+              else
+                Option.map
+                  (fun (after, value) ->
+                    (State.collapse_unchanged_condition ~outer:current ~entered after, value))
+                  (read_block entered run case.value)
             else
               Kernel.branch after_tests is_taken
                 ~then_:(fun entered -> read_block entered run case.value)
