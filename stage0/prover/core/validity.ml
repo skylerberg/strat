@@ -345,9 +345,10 @@ let rec make_typed_validity (frame : State.frame) ~includes_ranges ty term =
                (map_parts frame.environment ty term (make_typed_validity frame ~includes_ranges)))
       | exception Facts.Unsupported _ -> Logic.Apply (Logic.Symbol.Valid ty, [ term ]))
   | Some _, _ when has_predicate frame ty -> Logic.Apply (Logic.Symbol.Valid ty, [ term ])
-  | Some _, _ when includes_ranges ->
+  | Some _, _ when includes_ranges && has_bounded_scalar frame.environment ty ->
       Logic.conjunction
-        (map_parts frame.environment ty term (make_typed_validity frame ~includes_ranges))
+        (map_parts frame.environment ty term
+           (make_typed_validity (State.guard_validating frame ty) ~includes_ranges))
   | Some _, _ -> Logic.Boolean true
 
 and has_predicate (frame : State.frame) ty =

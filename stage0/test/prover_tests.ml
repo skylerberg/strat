@@ -4752,4 +4752,20 @@ let () =
       let source =
         "type Token =\n" ^ String.concat "\n" variants ^ "\n  derives Equal, Hash, Ordered\n"
       in
-      expect_proven source)
+      expect_proven source);
+  Harness.test "recursive functions over a recursive type without bounded scalars prove" (fun () ->
+      expect_proven
+        "type Tree =\n\
+        \  | Leaf(name: String)\n\
+        \  | indirect Node(left: Tree, name: String)\n\
+        \  derives Equal, Hash, Ordered\n\n\
+         type Tagged(tag: UInt64, tree: Tree)\n\n\
+         fn holds(tree: Tree) -> Bool {\n\
+        \  match tree {\n\
+        \    Leaf(name: _) => true\n\
+        \    Node(left, name: _) => holds(left)\n\
+        \  }\n\
+         }\n\n\
+         fn check_tagged(tagged: Tagged) -> Bool {\n\
+        \  tagged.tag >= 0 && holds(tagged.tree)\n\
+         }\n")
