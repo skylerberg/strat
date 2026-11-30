@@ -116,6 +116,26 @@ let () =
       | _ -> Harness.fail "no signature")
 
 let () =
+  let box = Types.make_named (app "Box") [ int64 ] in
+  Harness.test "a substitution returns the type itself where it replaces no parameter" (fun () ->
+      let pair = Types.make_named (app "Pair") [ int64; box ] in
+      let substitution =
+        Types.bind_argument
+          { owner = app "Holder"; name = "Element" }
+          (Types.Type int64) Types.no_substitution
+      in
+      if Types.substitute substitution pair != pair then
+        Harness.fail "the substitution copied %s" (Types.show pair));
+  Harness.test "erasing views returns each part that holds no view itself" (fun () ->
+      let pair = Types.make_named (app "Pair") [ int64; box ] in
+      if Types.erase_views pair != pair then Harness.fail "erasing copied %s" (Types.show pair);
+      match Types.erase_views (Types.make_named (app "Pair") [ box; Types.make_view box ]) with
+      | Named { arguments = [ Type first; Type second ]; _ } ->
+          if first != box then Harness.fail "erasing copied the first argument";
+          if not (Types.equal second box) then Harness.fail "erased to %s" (Types.show second)
+      | erased -> Harness.fail "erased to %s" (Types.show erased))
+
+let () =
   Harness.test "two fields with one name are an error" (fun () ->
       expect_one_diagnostic "type Point(x: Int64, x: Int64)\n" "types.duplicate_member");
   Harness.test "deriving needs every field to implement the trait" (fun () ->

@@ -358,31 +358,49 @@ let bind_argument parameter argument substitution =
 let find_argument parameter substitution = List.assoc_opt parameter substitution.arguments
 let list_arguments substitution = substitution.arguments
 
+let rec map_preserving_sharing map list =
+  match list with
+  | [] -> list
+  | head :: tail ->
+      let mapped_head = map head and mapped_tail = map_preserving_sharing map tail in
+      if mapped_head == head && mapped_tail == tail then list else mapped_head :: mapped_tail
+
+let map_second map ((first, second) as pair) =
+  let mapped = map second in
+  if mapped == second then pair else (first, mapped)
+
 let rec substitute substitution type_ =
   if is_empty_substitution substitution then type_
   else
     match type_ with
     | Named { path; arguments } ->
-        Named { path; arguments = List.map (substitute_argument substitution) arguments }
+        let substituted = map_preserving_sharing (substitute_argument substitution) arguments in
+        if substituted == arguments then type_ else Named { path; arguments = substituted }
     | Parameter parameter -> (
         match find_argument parameter substitution with
         | Some (Type replacement) -> replacement
         | Some (Value _) | None -> type_)
     | Projection { base; trait; name } -> (
-        let base = substitute substitution base and trait = substitute_trait substitution trait in
-        match List.assoc_opt name trait.associated with
+        let substituted_base = substitute substitution base
+        and substituted_trait = substitute_trait substitution trait in
+        match List.assoc_opt name substituted_trait.associated with
         | Some fixed -> fixed
-        | None -> Projection { base; trait; name })
+        | None ->
+            if substituted_base == base && substituted_trait == trait then type_
+            else Projection { base = substituted_base; trait = substituted_trait; name })
     | Function function_type -> Function (substitute_function substitution function_type)
     | Never | Integer | Variable _ | Hole | Error _ -> type_
 
-and substitute_argument substitution = function
-  | Type type_ -> Type (substitute substitution type_)
-  | Value (Value_parameter parameter) as value -> (
+and substitute_argument substitution argument =
+  match argument with
+  | Type type_ ->
+      let substituted = substitute substitution type_ in
+      if substituted == type_ then argument else Type substituted
+  | Value (Value_parameter parameter) -> (
       match find_argument parameter substitution with
       | Some (Value _ as replacement) -> replacement
-      | _ -> value)
-  | Value _ as value -> value
+      | _ -> argument)
+  | Value _ -> argument
 
 and substitute_capabilities substitution capabilities =
   replace_capabilities
@@ -413,12 +431,11 @@ and map_condition_types map_type map_trait (condition : condition) =
     condition
 
 and substitute_trait substitution (trait : trait_reference) =
-  {
-    trait = trait.trait;
-    trait_arguments = List.map (substitute_argument substitution) trait.trait_arguments;
-    associated =
-      List.map (fun (name, type_) -> (name, substitute substitution type_)) trait.associated;
-  }
+  let trait_arguments =
+    map_preserving_sharing (substitute_argument substitution) trait.trait_arguments
+  and associated = map_preserving_sharing (map_second (substitute substitution)) trait.associated in
+  if trait_arguments == trait.trait_arguments && associated == trait.associated then trait
+  else { trait = trait.trait; trait_arguments; associated }
 
 and substitute_function substitution (function_type : function_type) =
   {
@@ -458,14 +475,20 @@ let substitute_evidence outer = function
 
 let extract_result_type = function Returns type_ | Lends (_, type_) -> type_
 let find_lent_mode = function Lends (mode, _) -> Some mode | Returns _ -> None
-let map_argument map = function Type type_ -> Type (map type_) | Value _ as value -> value
+
+let map_argument map argument =
+  match argument with
+  | Type type_ ->
+      let mapped = map type_ in
+      if mapped == type_ then argument else Type mapped
+  | Value _ -> argument
 
 let map_trait map (reference : trait_reference) =
-  {
-    reference with
-    trait_arguments = List.map (map_argument map) reference.trait_arguments;
-    associated = List.map (fun (name, type_) -> (name, map type_)) reference.associated;
-  }
+  let trait_arguments = map_preserving_sharing (map_argument map) reference.trait_arguments
+  and associated = map_preserving_sharing (map_second map) reference.associated in
+  if trait_arguments == reference.trait_arguments && associated == reference.associated then
+    reference
+  else { reference with trait_arguments; associated }
 
 let map_capability_types map_type map_trait capabilities =
   replace_capabilities
@@ -482,17 +505,21 @@ let rec map ?(map_capabilities = Fun.id) transform type_ =
       let map = map ~map_capabilities transform in
       match type_ with
       | Named { path; arguments } ->
-          Named { path; arguments = List.map (map_argument map) arguments }
+          let mapped = map_preserving_sharing (map_argument map) arguments in
+          if mapped == arguments then type_ else Named { path; arguments = mapped }
       | Projection { base; trait = reference; name } ->
-          Projection { base = map base; trait = map_trait map reference; name }
+          let mapped_base = map base and mapped_reference = map_trait map reference in
+          if mapped_base == base && mapped_reference == reference then type_
+          else Projection { base = mapped_base; trait = mapped_reference; name }
       | Function function_type ->
-          Function
-            {
-              function_type with
-              inputs = List.map (fun (mode, type_) -> (mode, map type_)) function_type.inputs;
-              output = map function_type.output;
-              uses = map_capabilities function_type.uses;
-            }
+          let inputs = map_preserving_sharing (map_second map) function_type.inputs
+          and output = map function_type.output
+          and uses = map_capabilities function_type.uses in
+          if
+            inputs == function_type.inputs && output == function_type.output
+            && uses == function_type.uses
+          then type_
+          else Function { function_type with inputs; output; uses }
       | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> type_)
 
 let rec erase_views type_ = map (fun type_ -> Option.map erase_views (find_viewed type_)) type_
@@ -543,7 +570,7 @@ let contains_capability_variable capabilities =
     (fun capability -> match find_base capability with Capability_variable _ -> true | _ -> false)
     capabilities
 
-let equal left right = left = right
+let equal left right = compare left right = 0
 let is_error : ty -> bool = function Error _ -> true | _ -> false
 let is_open_type : ty -> bool = function Error _ | Variable _ | Hole -> true | _ -> false
 
