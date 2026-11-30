@@ -49,8 +49,10 @@ develop as well as make it easier to bootstrap the compiler in parts.
   used.
 - **The Unicode tables are generated** from the Unicode character database
   files that `stage0/tools/unicode/sources.txt` lists with their hashes:
-  the compiler's into `stage0/support/unicode/unicode_tables.ml`, and the standard
-  library's into `standard/text/unicode_data/unicode_data.truss`. To move to a new
+  the compiler's into `stage0/support/unicode/unicode_tables.ml`, the standard
+  library's into `standard/text/unicode_data/unicode_data.truss`, and the
+  stage1 lexer's forbidden characters into
+  `stage1/toolchain/lexer/forbidden_characters.truss`. To move to a new
   version of Unicode, change that list and run
   `stage0/tools/unicode/regenerate.sh`.
 - **`dune build`** builds everything, and **`dune fmt`** formats the code
