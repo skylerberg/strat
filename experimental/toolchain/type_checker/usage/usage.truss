@@ -1,0 +1,699 @@
+use support.big_int
+use support.language
+use support.path
+use syntax
+use syntax.walk
+use type_checker.catalog_front
+use type_checker.infer
+use type_checker.interface
+use type_checker.names
+use type_checker.resolve
+use type_checker.types
+
+public type PlacedDiagnostic(
+  key: path.Key,
+  diagnostic: catalog_front.UsageDiagnostic,
+)
+  derives Equal
+
+type BindingSite(is_var: Bool, is_refutable_position: Bool)
+
+type CollectedBinding(
+  name: syntax.Name,
+  removal: catalog_front.BindingRemoval,
+  site: BindingSite,
+)
+
+type BindingCollector(
+  bindings: List[CollectedBinding],
+  assigned: List[UInt64],
+)
+
+fn visit_pattern(
+  bindings: mut List[CollectedBinding],
+  site: BindingSite,
+  written: syntax.Pattern,
+) {
+  match written.kind {
+    Binding(name) => mut bindings.push(
+      CollectedBinding(
+        name: name.copy(),
+        removal: catalog_front.BindingRemoval.Wildcard,
+        site: site.copy(),
+      ),
+    )
+    Variant(fields: Some(fields), ..) | Record(fields) =>
+      visit_pattern_fields(mut bindings, site, fields)
+    Tuple(patterns) | Alternatives(patterns) => {
+      for pattern in patterns {
+        visit_pattern(mut bindings, site, written: pattern)
+      }
+    }
+    _ => {}
+  }
+}
+
+fn visit_pattern_fields(
+  bindings: mut List[CollectedBinding],
+  site: BindingSite,
+  fields: List[syntax.PatternField],
+) {
+  var has_rest = false
+  var has_one_field = false
+  var has_several_fields = false
+  for field in fields {
+    if field.kind is Rest {
+      has_rest = true
+    } else if has_one_field {
+      has_several_fields = true
+    } else {
+      has_one_field = true
+    }
+  }
+  for index in 0..fields.length() {
+    let has_following = index + 1 < fields.length()
+    match fields[index].kind {
+      Field(inner) => match inner.kind {
+        Binding(name) if has_following && has_rest => mut bindings.push(
+          CollectedBinding(
+            name: name.copy(),
+            removal: catalog_front.BindingRemoval.FieldDeletion,
+            site: site.copy(),
+          ),
+        )
+        Binding(name) if has_rest || has_several_fields => mut bindings.push(
+          CollectedBinding(
+            name: name.copy(),
+            removal: catalog_front.BindingRemoval.FieldWildcard,
+            site: site.copy(),
+          ),
+        )
+        _ => visit_pattern(mut bindings, site, written: inner)
+      }
+      NamedField(pattern: inner, ..) => visit_pattern(mut bindings, site, written: inner)
+      Rest => {}
+    }
+  }
+}
+
+impl walk.Visitor for BindingCollector {
+  fn visit_expression(mut self, expression: syntax.Expression) {
+    let refutable = BindingSite(is_var: false, is_refutable_position: true)
+    let irrefutable = BindingSite(is_var: false, is_refutable_position: false)
+    match expression.kind {
+      Is(pattern, ..) => visit_pattern(mut self.bindings, site: refutable, written: pattern)
+      Lambda(parameters, ..) => {
+        for parameter in parameters {
+          visit_pattern(mut self.bindings, site: irrefutable, written: parameter.pattern)
+        }
+      }
+      Match(arms, ..) => {
+        for arm in arms {
+          for pattern in arm.patterns {
+            visit_pattern(mut self.bindings, site: refutable, written: pattern)
+          }
+        }
+      }
+      Quantified(binder: BinderIn(pattern, ..), ..) =>
+        visit_pattern(mut self.bindings, site: irrefutable, written: pattern)
+      _ => {}
+    }
+  }
+
+  fn visit_statement(mut self, statement: syntax.Statement) {
+    let irrefutable = BindingSite(is_var: false, is_refutable_position: false)
+    match statement.kind {
+      Let(is_var, pattern, else_block, ..) => {
+        let site = BindingSite(is_var: is_var, is_refutable_position: else_block is Some(_))
+        visit_pattern(mut self.bindings, site: site, written: pattern)
+      }
+      For(pattern, ..) => visit_pattern(mut self.bindings, site: irrefutable, written: pattern)
+      Assignment(target, operator: Assign, ..) => {
+        if target.kind is Name(last) {
+          mut self.assigned.push(last.id)
+        }
+      }
+      _ => {}
+    }
+  }
+}
+
+fn may_be_constant(occurrence: CollectedBinding) -> Bool {
+  occurrence.site.is_refutable_position
+    && match occurrence.removal {
+      Wildcard => true
+      FieldWildcard | FieldDeletion | EveryAlternative => false
+    }
+}
+
+fn find_shadowed_constant(
+  names_table: names.NamesTable,
+  interface_table: interface.InterfaceTable,
+  module_path: path.ModulePath,
+  tables: infer.PublishedTables,
+  occurrences: List[CollectedBinding],
+) -> Option[path.ItemPath] {
+  if occurrences.is_empty() {
+    return None
+  }
+  for occurrence in occurrences {
+    if !may_be_constant(occurrence) {
+      return None
+    }
+  }
+  let first = occurrences[0]
+  match tables.local_types.get(first.name.id) {
+    Some(Some(expected_type)) =>
+      interface.find_shadowed_constant(
+        interface_table,
+        names_table,
+        module_path: module_path,
+        name: first.name.text,
+        expected_type: expected_type,
+      )
+    _ => None
+  }
+}
+
+fn read_first_alternative(
+  targets: List[Option[resolve.Target]],
+  binding_ids: Set[UInt64],
+  start_id: UInt64,
+) -> UInt64
+  uses RunForever
+{
+  var current = start_id
+  while current < targets.length() && binding_ids.contains(current) {
+    match targets[current] {
+      Some(Local(first)) if first != current => current = first
+      _ => break
+    }
+  }
+  current
+}
+
+fn check_unused(
+  names_table: names.NamesTable,
+  interface_table: interface.InterfaceTable,
+  module_path: path.ModulePath,
+  resolved: resolve.Resolved,
+  tables: infer.PublishedTables,
+  diagnostics: mut List[catalog_front.UsageDiagnostic],
+  definition: syntax.Definition,
+)
+  uses RunForever
+{
+  let targets = resolved.names
+  let count = targets.length()
+  var collector = BindingCollector(bindings: [], assigned: [])
+  walk.walk_definition(mut collector, definition)
+  var binding_ids: Set[UInt64] = Set.with_capacity(collector.bindings.length())
+  var var_ids: Set[UInt64] = Set.with_capacity(0)
+  for binding in collector.bindings {
+    mut binding_ids.insert(binding.name.id)
+    if binding.site.is_var {
+      mut var_ids.insert(binding.name.id)
+    }
+  }
+  var assigned_ids: Set[UInt64] = Set.with_capacity(0)
+  var written_ids: Set[UInt64] = Set.with_capacity(0)
+  for node_id in collector.assigned {
+    if node_id < count {
+      if targets[node_id] is Some(Local(binding_id)) {
+        if var_ids.contains(binding_id) {
+          mut assigned_ids.insert(node_id)
+          mut written_ids.insert(binding_id)
+        }
+      }
+    }
+  }
+  var used_ids: Set[UInt64] = Set.with_capacity(collector.bindings.length())
+  for index in 0..count {
+    if targets[index] is Some(Local(local_id)) {
+      if !(binding_ids.contains(index) || assigned_ids.contains(index)) {
+        mut used_ids.insert(local_id)
+      }
+    }
+  }
+  var later_alternatives: Map[UInt64, List[CollectedBinding]] = Map.with_capacity(8)
+  for binding in collector.bindings {
+    let first = read_first_alternative(targets, binding_ids, start_id: binding.name.id)
+    if first != binding.name.id {
+      var list = match later_alternatives.get(first) {
+        Some(existing) => existing.copy()
+        None => []
+      }
+      mut list.push(binding.copy())
+      mut later_alternatives.insert(first, value: own list)
+    }
+  }
+  for binding in collector.bindings {
+    let name = binding.name
+    if
+      name.id < count
+        && targets[name.id] == Some(resolve.Target.Binding)
+        && !used_ids.contains(name.id)
+    {
+      if written_ids.contains(name.id) {
+        mut diagnostics.push(
+          catalog_front.UsageDiagnostic.UnreadVariable(
+            binding: name.id,
+            name: name.text.copy(),
+          ),
+        )
+      } else {
+        let alternatives = match later_alternatives.get(name.id) {
+          Some(existing) => existing.copy()
+          None => []
+        }
+        let removal = if !alternatives.is_empty() {
+          catalog_front.BindingRemoval.EveryAlternative
+        } else {
+          binding.removal
+        }
+        var occurrences: List[CollectedBinding] = [binding.copy()]
+        for alternative in alternatives {
+          mut occurrences.push(alternative.copy())
+        }
+        let constant = find_shadowed_constant(
+          names_table,
+          interface_table,
+          module_path,
+          tables,
+          occurrences,
+        )
+        mut diagnostics.push(
+          catalog_front.UsageDiagnostic.UnusedVariable(
+            name: name.text.copy(),
+            binding: name.id,
+            removal: removal,
+            constant: own constant,
+          ),
+        )
+      }
+    }
+  }
+}
+
+fn check_block(
+  tables: infer.PublishedTables,
+  diagnostics: mut List[catalog_front.UsageDiagnostic],
+  written: syntax.Block,
+) {
+  let count = written.statements.length()
+  if count < 2 {
+    return
+  }
+  for index in 0..(count - 1) {
+    if infer.statement_diverges(tables, written: written.statements[index]) {
+      mut diagnostics.push(
+        catalog_front.UsageDiagnostic.UnreachableCode(first: written.statements[index + 1].id),
+      )
+      return
+    }
+  }
+}
+
+type UnreachableChecker(
+  tables: infer.PublishedTables,
+  diagnostics: List[catalog_front.UsageDiagnostic],
+)
+
+impl walk.Visitor for UnreachableChecker {
+  fn visit_expression(mut self, expression: syntax.Expression) {
+    match expression.kind {
+      Block(block) | Lambda(body: block, ..) | Provide(body: block, ..) =>
+        check_block(self.tables, mut self.diagnostics, written: block)
+      If(then_block, else_branch, ..) => {
+        check_block(self.tables, mut self.diagnostics, written: then_block)
+        if else_branch is Some(Else(block)) {
+          check_block(self.tables, mut self.diagnostics, written: block)
+        }
+      }
+      _ => {}
+    }
+  }
+
+  fn visit_statement(mut self, statement: syntax.Statement) {
+    match statement.kind {
+      For(body, ..) | While(body, ..) | Proof(body) =>
+        check_block(self.tables, mut self.diagnostics, written: body)
+      Parallel(_) | Concurrent(_) => {}
+      Let(else_block: Some(block), ..) =>
+        check_block(self.tables, mut self.diagnostics, written: block)
+      _ => {}
+    }
+  }
+}
+
+fn check_unreachable(
+  tables: infer.PublishedTables,
+  diagnostics: mut List[catalog_front.UsageDiagnostic],
+  definition: syntax.Definition,
+) {
+  match definition.kind {
+    Function(function_definition) =>
+      check_block(tables, mut diagnostics, written: function_definition.body)
+    Test(body, ..) | Theorem(body, ..) | LawProof(body, ..) =>
+      check_block(tables, mut diagnostics, written: body)
+    Trait(members, ..) => {
+      for member in members {
+        if member.kind is Law(law_definition) {
+          check_block(tables, mut diagnostics, written: law_definition.body)
+        }
+      }
+    }
+    _ => {}
+  }
+  var checker = UnreachableChecker(tables: tables.copy(), diagnostics: [])
+  walk.walk_definition(mut checker, definition)
+  for item in own checker.diagnostics {
+    mut diagnostics.push(own item)
+  }
+}
+
+type Place =
+  | SelfPlace
+  | LocalPlace(node_id: UInt64)
+  | ConstantPlace(item_path: path.ItemPath)
+  | indirect FieldPlace(base: Place, field: String)
+  | indirect IndexPlace(base: Place, key: IndexKey)
+
+type IndexKey =
+  | LiteralKey(value: big_int.BigInt)
+  | indirect PlaceKey(place: Place)
+
+fn find_named_place(
+  resolved: resolve.Resolved,
+  tables: infer.PublishedTables,
+  value: syntax.Expression,
+  name: syntax.Name,
+) -> Option[Place] {
+  if tables.resolutions.get(value.id) is Some(Some(LocalValue(local_id))) {
+    return Some(Place.LocalPlace(node_id: local_id))
+  }
+  if resolved.names.get(name.id) is Some(Some(Definition(kind: Constant, item_path))) {
+    return Some(Place.ConstantPlace(item_path: item_path.copy()))
+  }
+  None
+}
+
+fn find_place(
+  resolved: resolve.Resolved,
+  tables: infer.PublishedTables,
+  value: syntax.Expression,
+) -> Option[Place] {
+  match value.kind {
+    Parenthesized(inner) => find_place(resolved, tables, value: inner)
+    SelfValue => Some(Place.SelfPlace)
+    Name(name) => find_named_place(resolved, tables, value, name)
+    Member(base, name) => {
+      if resolved.names.get(name.id) is Some(Some(_)) {
+        find_named_place(resolved, tables, value, name)
+      } else {
+        match tables.resolutions.get(value.id) {
+          Some(Some(FieldAccess(field, ..))) =>
+            match find_place(resolved, tables, value: base) {
+              Some(place) => Some(Place.FieldPlace(base: own place, field: field.copy()))
+              None => None
+            }
+          _ => None
+        }
+      }
+    }
+    Bracket(base, items) => {
+      if
+        items.length() == 1
+          && resolved.brackets.get(value.id) == Some(Some(resolve.Bracket.Index))
+      {
+        match items[0] {
+          Item(key) => match find_place(resolved, tables, value: base) {
+            Some(place) => match find_index_key(resolved, tables, key) {
+              Some(index) => Some(Place.IndexPlace(base: own place, key: own index))
+              None => None
+            }
+            None => None
+          }
+          _ => None
+        }
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn find_index_key(
+  resolved: resolve.Resolved,
+  tables: infer.PublishedTables,
+  key: syntax.Expression,
+) -> Option[IndexKey] {
+  match key.kind {
+    Integer(digits) => match big_int.BigInt.of_string(digits) {
+      Some(value) => Some(IndexKey.LiteralKey(value: own value))
+      None => None
+    }
+    _ => match find_place(resolved, tables, value: key) {
+      Some(place) => Some(IndexKey.PlaceKey(place: own place))
+      None => None
+    }
+  }
+}
+
+fn is_same_place(left: Place, right: Place) -> Bool {
+  match left {
+    SelfPlace => right is SelfPlace
+    LocalPlace(left_id) => match right {
+      LocalPlace(right_id) => left_id == right_id
+      _ => false
+    }
+    ConstantPlace(left_path) => match right {
+      ConstantPlace(right_path) => left_path == right_path
+      _ => false
+    }
+    FieldPlace(base: left_base, field: left_field) => match right {
+      FieldPlace(base: right_base, field: right_field) =>
+        left_field == right_field && is_same_place(left_base, right_base)
+      _ => false
+    }
+    IndexPlace(base: left_base, key: left_key) => match right {
+      IndexPlace(base: right_base, key: right_key) =>
+        is_same_place(left_base, right_base) && is_same_index_key(left_key, right_key)
+      _ => false
+    }
+  }
+}
+
+fn is_same_index_key(left: IndexKey, right: IndexKey) -> Bool {
+  match left {
+    LiteralKey(left_value) => match right {
+      LiteralKey(right_value) => left_value == right_value
+      _ => false
+    }
+    PlaceKey(left_place) => match right {
+      PlaceKey(right_place) => is_same_place(left_place, right_place)
+      _ => false
+    }
+  }
+}
+
+fn convert_comparison(comparison: syntax.Comparison) -> language.Comparison {
+  match comparison {
+    Equal => language.Comparison.Equal
+    NotEqual => language.Comparison.NotEqual
+    Less => language.Comparison.Less
+    LessEqual => language.Comparison.LessEqual
+    Greater => language.Comparison.Greater
+    GreaterEqual => language.Comparison.GreaterEqual
+  }
+}
+
+fn check_comparison(
+  resolved: resolve.Resolved,
+  tables: infer.PublishedTables,
+  diagnostics: mut List[catalog_front.UsageDiagnostic],
+  value: syntax.Expression,
+  comparison: syntax.Comparison,
+  left: syntax.Expression,
+  right: syntax.Expression,
+) {
+  if find_place(resolved, tables, value: left) is Some(left_place) {
+    if find_place(resolved, tables, value: right) is Some(right_place) {
+      if is_same_place(left_place, right_place) {
+        let is_float = match tables.types.get(left.id) {
+          Some(Some(value_type)) => types.is_float_type(value_type)
+          _ => false
+        }
+        mut diagnostics.push(
+          catalog_front.UsageDiagnostic.SelfComparison(
+            comparison: value.id,
+            operand: left.id,
+            operator: convert_comparison(comparison),
+            is_float: is_float,
+          ),
+        )
+      }
+    }
+  }
+}
+
+type SelfComparisonChecker(
+  resolved: resolve.Resolved,
+  tables: infer.PublishedTables,
+  diagnostics: List[catalog_front.UsageDiagnostic],
+)
+
+impl walk.Visitor for SelfComparisonChecker {
+  capability Uses = RunForever
+
+  fn visit_expression(mut self, expression: syntax.Expression)
+    uses RunForever
+  {
+    if expression.kind is Binary(operator: Comparison(comparison), left, right, ..) {
+      check_comparison(
+        self.resolved,
+        self.tables,
+        mut self.diagnostics,
+        expression,
+        comparison,
+        left,
+        right,
+      )
+    }
+    walk.walk_expression_children(mut self, expression)
+  }
+
+  fn visit_statement(mut self, statement: syntax.Statement)
+    uses RunForever
+  {
+    match statement.kind {
+      For(iterable, body, ..) => {
+        mut self.visit_expression(iterable)
+        walk.walk_block(mut self, block: body)
+      }
+      While(condition, body, ..) => {
+        mut self.visit_expression(condition)
+        walk.walk_block(mut self, block: body)
+      }
+      Proof(_) => {}
+      _ => walk.walk_statement_children(mut self, statement)
+    }
+  }
+}
+
+fn check_self_comparisons(
+  resolved: resolve.Resolved,
+  tables: infer.PublishedTables,
+  diagnostics: mut List[catalog_front.UsageDiagnostic],
+  definition: syntax.Definition,
+)
+  uses RunForever
+{
+  var checker = SelfComparisonChecker(
+    resolved: resolved.copy(),
+    tables: tables.copy(),
+    diagnostics: [],
+  )
+  match definition.kind {
+    Function(function_definition) => walk.walk_block(mut checker, block: function_definition.body)
+    Test(body, ..) => walk.walk_block(mut checker, block: body)
+    _ => {}
+  }
+  for item in own checker.diagnostics {
+    mut diagnostics.push(own item)
+  }
+}
+
+fn read_merged_resolved(
+  resolutions: resolve.ResolutionTable,
+  key: path.Key,
+) -> Option[resolve.Resolved] {
+  var parts: List[resolve.Resolved] = []
+  for section in resolve.sections() {
+    match resolutions.find_section(key, section) {
+      Some(ResolvedSection(resolution)) => mut parts.push(own resolution.resolved)
+      _ => return None
+    }
+  }
+  Some(resolve.merge_resolved(parts))
+}
+
+public fn check(
+  names_table: names.NamesTable,
+  interface_table: interface.InterfaceTable,
+  key: path.Key,
+  definition: syntax.Definition,
+  resolved: resolve.Resolved,
+  tables: infer.PublishedTables,
+  capability_uses: types.CapabilitySet,
+) -> List[catalog_front.UsageDiagnostic]
+  uses Panic, RunForever
+{
+  var diagnostics = find_unused_capabilities(
+    names_table,
+    interface_table,
+    key,
+    definition,
+    resolved,
+    capability_uses,
+  )
+  check_unused(
+    names_table,
+    interface_table,
+    key.module_path,
+    resolved,
+    tables,
+    mut diagnostics,
+    definition,
+  )
+  check_unreachable(tables, mut diagnostics, definition)
+  check_self_comparisons(resolved, tables, mut diagnostics, definition)
+  diagnostics
+}
+
+public fn check_definition(
+  names_table: names.NamesTable,
+  resolutions: resolve.ResolutionTable,
+  interface_table: interface.InterfaceTable,
+  key: path.Key,
+  checked: infer.Checked,
+) -> List[catalog_front.UsageDiagnostic]
+  uses Panic, RunForever
+{
+  let resolved = match read_merged_resolved(resolutions, key) {
+    Some(resolved) => own resolved
+    None => return []
+  }
+  let definition = names_table.read_definition(key).copy()
+  check(
+    names_table,
+    interface_table,
+    key,
+    definition,
+    resolved,
+    tables: checked.tables,
+    capability_uses: checked.capability_uses,
+  )
+}
+
+public fn check_all(
+  names_table: names.NamesTable,
+  resolutions: resolve.ResolutionTable,
+  interface_table: interface.InterfaceTable,
+  inferences: infer.InferenceTable,
+  keys: List[path.Key],
+) -> List[PlacedDiagnostic]
+  uses Panic, RunForever
+{
+  var results: List[PlacedDiagnostic] = []
+  for key in keys {
+    if inferences.find_checked(key) is Some(checked) {
+      let diagnostics = check_definition(names_table, resolutions, interface_table, key, checked)
+      for item in own diagnostics {
+        mut results.push(PlacedDiagnostic(key: key.copy(), diagnostic: own item))
+      }
+    }
+  }
+  results
+}
