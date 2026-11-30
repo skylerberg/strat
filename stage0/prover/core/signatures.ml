@@ -35,13 +35,13 @@ let find_signature : Logic.symbol -> (Logic.sort list * Logic.sort) option = fun
   | Unit | Range_of _ | Opaque_operation _ | Cost_most ->
       None
 
-let list_discriminant_axioms (environment : State.environment) ty symbol =
+let list_discriminant_axioms (environment : State.environment) ty =
   match Encoding.find_visible_type environment ty with
   | Some ({ shape = Sum variants; _ }, _) ->
       let sort = Encoding.sort_of ty in
       let count = List.length variants in
       let value = Logic.Symbol.Variable { label = "discriminant.value"; numbers = [] } in
-      let discriminant term = Logic.Apply (symbol, [ term ]) in
+      let discriminant term = Logic.Apply (Logic.Symbol.Discriminant ty, [ term ]) in
       let discriminant_of_value = discriminant (Logic.Symbol value) in
       let range_axiom =
         Logic.forall ~trigger:[ discriminant_of_value ]
@@ -82,7 +82,7 @@ let list_discriminant_axioms (environment : State.environment) ty symbol =
   | Some _ | None -> []
 
 let list_axioms (environment : State.environment) : Logic.symbol -> Logic.term list = function
-  | Discriminant ty as symbol -> list_discriminant_axioms environment ty symbol
+  | Discriminant ty -> list_discriminant_axioms environment ty
   | Rank ty as symbol ->
       let each = Logic.Symbol.Variable { label = "ranked.value"; numbers = [] } in
       [

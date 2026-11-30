@@ -4838,6 +4838,21 @@ let () =
            }\n"
       in
       expect_proven source);
+  Harness.test "a `match` from each variant to its index plus one is not read as the discriminant"
+    (fun () ->
+      expect_not_proven
+        "type Light = Red | Green | Blue\n\n\
+         fn rank(light: Light) -> UInt32\n\
+        \  ensures result < 3\n\
+         {\n\
+        \  let rank: UInt32 = match light {\n\
+        \    Red => 1\n\
+        \    Green => 2\n\
+        \    Blue => 3\n\
+        \  }\n\
+        \  rank\n\
+         }\n"
+        "prover.ensures");
   Harness.test "recursive functions over a recursive type without bounded scalars prove" (fun () ->
       expect_proven
         "type Tree =\n\
