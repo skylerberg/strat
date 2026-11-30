@@ -3168,6 +3168,11 @@ let () =
      where an earlier branch always returns" (fun () ->
       expect_codes Fixtures.Prover.concurrent_branches_keep_their_own_facts
         [ "prover.ensures"; "prover.ensures" ]);
+  Harness.test
+    "a concurrent block under a condition keeps its facts and the facts after it under that \
+     condition" (fun () ->
+      expect_codes Fixtures.Prover.concurrent_block_under_a_condition
+        [ "prover.ensures"; "prover.ensures"; "prover.ensures" ]);
   Harness.test "a lambda made in a branch is in the range of its type on that branch only"
     (fun () -> expect_codes Fixtures.Prover.lambda_made_in_a_branch [ "prover.ensures" ]);
   Harness.test "a value returned from a concurrent block is the winning branch's" (fun () ->

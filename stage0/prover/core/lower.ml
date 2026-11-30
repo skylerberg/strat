@@ -736,7 +736,12 @@ and lower_fork (state : State.t) ~concurrent ~branches ~exits : State.outcome =
       in
       Option.map
         (fun (seq_state : State.t) ->
-          ({ seq_state with termination = state.termination }, seq_assumes))
+          ( {
+              seq_state with
+              termination = state.termination;
+              condition = Check.conjoin state.condition seq_state.condition;
+            },
+            seq_assumes ))
         seq_opt
   in
   let outcome_state_opt =
@@ -744,7 +749,7 @@ and lower_fork (state : State.t) ~concurrent ~branches ~exits : State.outcome =
     | [] ->
         Option.map
           (fun (normal_state, seq_assumes) ->
-            List.iter (State.assume_raw state) seq_assumes;
+            State.assumes state seq_assumes;
             normal_state)
           normal_result_opt
     | (_, ({ winner = winner_local; _ } : State.cancel_exit)) :: _ ->
@@ -789,7 +794,7 @@ and lower_fork (state : State.t) ~concurrent ~branches ~exits : State.outcome =
           | Some (normal_state, seq_assumes) ->
               let is_winner_zero = Logic.equal winner_sym (Logic.int 0) in
               let normal_cond = Check.conjoin is_winner_zero normal_state.condition in
-              State.assumes { state with condition = is_winner_zero } seq_assumes;
+              State.assumes (State.restrict state is_winner_zero) seq_assumes;
               {
                 (State.bind normal_state winner_key winner_ty winner_sym) with
                 condition = normal_cond;
