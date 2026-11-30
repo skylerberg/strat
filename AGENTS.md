@@ -144,8 +144,10 @@ Before you push, run only:
 3. For a change under `standard/`, the check and the proofs of the modules
    that the change edits, and their tests.
 4. For a change under `stage1/toolchain`, `truss check` of each package
-   that the change edits, run by the stage0 compiler:
+   that the change edits, run by the main checkout's stage0 compiler as
+   "Checking stage1 in a worktree" describes:
    `truss check -C stage1/toolchain/prover` for a change in the prover.
+   A change under `stage1/` alone skips item 1.
 
 Then push. If CI reports a failure, fix it and push again.
 
@@ -177,28 +179,38 @@ both are part of the fingerprint that names an object, so changing them never
 reuses a stale object. Do not set the SDK through `SDKROOT`: the server keeps
 the value it started with, and the fingerprint leaves it out.
 
-## Seeding a worktree's database
+## Checking stage1 in a worktree
+
+A change that does not edit `stage0/` builds no stage0 in its worktree.
+Check it with the main checkout's compiler, and seed the worktree's
+database from the main checkout's database. That compiler wrote that
+database, so the first check starts warm.
 
 `truss` keeps a project's results in `.truss/database.sqlite` under the
-project's root. A new worktree has none, so its first check of
-`stage1/toolchain` starts cold and proves everything again. Before that
-check, copy the database of a worktree whose `stage0/` matches yours, such
-as the one you branched from. With `SOURCE` set to that worktree's root, run
-this from the new worktree's root:
+project's root. The database records a digest of the stage0 sources of the
+compiler that wrote it, and `truss` deletes a database that a compiler with
+another digest wrote. A compiler built in the worktree has a digest of its
+own, so its first check of `stage1/toolchain` starts cold and proves
+everything again.
+
+With `MAIN` set to the main checkout's root, run this from the worktree's
+root:
 
 ```sh
+TRUSS="$MAIN/_build/default/stage0/driver/truss/truss.exe"
 mkdir -p stage1/toolchain/.truss
-sqlite3 "$SOURCE/stage1/toolchain/.truss/database.sqlite" \
+sqlite3 "$MAIN/stage1/toolchain/.truss/database.sqlite" \
   "VACUUM INTO '$PWD/stage1/toolchain/.truss/database.sqlite'"
+"$TRUSS" check -C stage1/toolchain/prover
 ```
 
 - Copy with `VACUUM INTO`, not `cp`. The source's server holds the database
   open in WAL mode, so a copy of the file alone can miss committed pages or
   contain a torn page.
-- A copy is never stale. The database records a digest of stage0's sources,
-  and `truss` deletes a database that a different compiler wrote, so a copy
-  from another stage0 costs only the time to copy it.
-- The copy serves until you rebuild stage0 with a change, since the new
-  compiler's digest differs.
+- The main checkout's compiler can lag `main`'s stage0. A stage1 change
+  does not need it current, since it matches the database it wrote.
+- A change that edits `stage0/`, or that needs a stage0 change the main
+  checkout's compiler lacks, builds its own compiler in the worktree, and
+  its first check starts cold.
 - Nothing else needs copying. The database stores paths relative to the
   project's root, and `truss` writes `.truss/.gitignore` itself.
