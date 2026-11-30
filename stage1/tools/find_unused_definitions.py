@@ -11,15 +11,14 @@ from pathlib import Path
 repository = Path(__file__).resolve().parents[2]
 toolchain = repository / "stage1" / "toolchain"
 compare = repository / "stage1" / "compare"
-checked_kinds = {"Function", "Method", "Constant", "Member_constant"}
-public_visibilities = {"Public", "Public_opaque"}
+run_or_proven_kinds = {"Test", "Theorem", "Law_proof"}
 
 
 @dataclasses.dataclass(frozen=True)
 class Encoding:
     kinds: list
     visibilities: list
-    check_body_stage: int
+    reference_stages: tuple
     definition_target: int
     references_marker: int
 
@@ -33,13 +32,14 @@ class Definition:
     module: str
     file: int | None
     offset: int | None
-    must_be_used: bool
+    is_standalone: bool
 
 
 @dataclasses.dataclass(frozen=True)
 class Database:
     definitions: list
-    uses: list
+    edges: list
+    roots: set
     files: dict
 
 
@@ -90,7 +90,10 @@ def read_encoding(truss):
     return Encoding(
         kinds=read_list(declarations_text, "kinds", declarations_source),
         visibilities=read_list(declarations_text, "visibilities", declarations_source),
-        check_body_stage=find_rank(stages, "Check_body", kind_source),
+        reference_stages=(
+            find_rank(stages, "Resolve", kind_source),
+            find_rank(stages, "Check_body", kind_source),
+        ),
         definition_target=entity_base + find_rank(entities, "Definition", kind_source),
         references_marker=read_number(kind_text, r"\| References -> (\d+)", kind_source),
     )
@@ -113,8 +116,10 @@ def read_database(project, encoding):
     location = project / ".truss" / "database.sqlite"
     connection = sqlite3.connect(f"{location.as_uri()}?mode=ro", uri=True)
     definitions = []
+    roots = set()
     paths_by_id = {}
     paths_by_path_id = defaultdict(list)
+    containers = []
     rows = connection.execute(
         "select d.id, d.path, d.name, d.package, m.name, d.kind, d.visibility, d.ordinal, "
         "d.container, d.file, d.base from definition d left join module m on m.id = d.module"
@@ -130,46 +135,52 @@ def read_database(project, encoding):
                 module=module,
                 file=file,
                 offset=offset,
-                must_be_used=kind_name in checked_kinds
-                and ordinal == 0
-                and container is None
-                and not is_entry_point(path, package, module),
+                is_standalone=ordinal == 0 and container is None,
             )
         )
+        if kind_name in run_or_proven_kinds or is_entry_point(path, package, module):
+            roots.add(path)
+        if container is not None:
+            containers.append((container, definition_id))
         paths_by_id[definition_id] = path
         paths_by_path_id[path_id].append(path)
+    edges = [(paths_by_id[container], paths_by_id[member]) for container, member in containers]
     references = connection.execute(
         "select distinct source, target from edge "
-        "where source_kind = ? and target_kind = ? and (markers & ?) != 0",
-        (encoding.check_body_stage, encoding.definition_target, encoding.references_marker),
+        "where source_kind in (?, ?) and target_kind = ? and (markers & ?) != 0",
+        (*encoding.reference_stages, encoding.definition_target, encoding.references_marker),
     )
-    uses = [
+    edges += [
         (paths_by_id[source], used)
         for source, target in references
         for used in paths_by_path_id.get(target, [])
     ]
+    for impl_path_id, type_path_id in connection.execute("select definition, type from impl"):
+        for impl in paths_by_path_id[impl_path_id]:
+            if type_path_id in paths_by_path_id:
+                edges += [(implementing_type, impl) for implementing_type in paths_by_path_id[type_path_id]]
+            else:
+                roots.add(impl)
     files = {file: (name, text) for file, name, text in connection.execute("select id, name, text from file")}
     connection.close()
-    return Database(definitions=definitions, uses=uses, files=files)
+    return Database(definitions=definitions, edges=edges, roots=roots, files=files)
 
 
 def find_unused(databases):
-    used_by_user = defaultdict(set)
+    successors = defaultdict(set)
     paths = set()
     live = set()
     for database in databases:
-        for user, used in database.uses:
-            used_by_user[user].add(used)
-        for definition in database.definitions:
-            paths.add(definition.path)
-            if not definition.must_be_used:
-                live.add(definition.path)
+        for predecessor, successor in database.edges:
+            successors[predecessor].add(successor)
+        paths.update(definition.path for definition in database.definitions)
+        live |= database.roots
     pending = list(live)
     while pending:
-        for used in used_by_user.get(pending.pop(), ()):
-            if used not in live:
-                live.add(used)
-                pending.append(used)
+        for successor in successors.get(pending.pop(), ()):
+            if successor not in live:
+                live.add(successor)
+                pending.append(successor)
     return paths - live
 
 
@@ -187,17 +198,14 @@ def locate(definition, database, package_directories):
     return source.relative_to(repository), text[: definition.offset].count(b"\n") + 1
 
 
-def print_section(title, located):
-    print(f"{title}: {len(located)}")
-    for (source, line), definition in sorted(located, key=lambda entry: entry[0]):
-        kind = definition.kind.lower().replace("_", " ")
-        print(f"  {source}:{line}  {kind} {definition.path}")
+def describe(constructor):
+    return constructor.lower().replace("_", " ")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="List the functions and constants of stage1/toolchain that no definition in "
-        "stage1/toolchain or stage1/compare uses, public ones included."
+        description="List the definitions of stage1/toolchain that the main functions of "
+        "stage1/toolchain and stage1/compare cannot reach."
     )
     parser.add_argument(
         "--truss",
@@ -213,20 +221,18 @@ def main():
     toolchain_database = read_database(toolchain, encoding)
     unused = find_unused([toolchain_database, read_database(compare, encoding)])
     package_directories = list_package_directories()
-    located = [
-        (locate(definition, toolchain_database, package_directories), definition)
-        for definition in toolchain_database.definitions
-        if definition.path in unused
-    ]
-    print_section(
-        "Unused public functions and constants",
-        [entry for entry in located if entry[1].visibility in public_visibilities],
+    reported_by_position = {}
+    for definition in sorted(toolchain_database.definitions, key=lambda definition: definition.kind == "Impl"):
+        if definition.is_standalone and definition.path in unused:
+            reported_by_position.setdefault((definition.file, definition.offset), definition)
+    located = sorted(
+        ((locate(definition, toolchain_database, package_directories), definition)
+         for definition in reported_by_position.values()),
+        key=lambda entry: entry[0],
     )
-    print()
-    print_section(
-        "Unused private and internal functions and constants",
-        [entry for entry in located if entry[1].visibility not in public_visibilities],
-    )
+    print(f"Unused definitions: {len(located)}")
+    for (source, line), definition in located:
+        print(f"  {source}:{line}  {describe(definition.visibility)} {describe(definition.kind)} {definition.path}")
 
 
 if __name__ == "__main__":
