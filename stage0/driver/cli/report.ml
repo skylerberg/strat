@@ -13,20 +13,44 @@ let make_shown_file snapshot database file diagnostics =
   | diagnostics ->
       Some { file; source = Command_packages.read_source snapshot database file; diagnostics }
 
+let is_error_problem (problem : Project.problem) = Project_catalog.is_error problem.problem
+
 let gather ~proofs database snapshot packages =
   let program_packages = Command_packages.list_program_packages snapshot packages in
   let files = Command_packages.list_files snapshot program_packages in
+  let checked =
+    List.filter_map
+      (fun file ->
+        make_shown_file snapshot database file (Database.list_file_diagnostics database file))
+      files
+  in
+  let problems =
+    Workspace.problems snapshot
+    @ Workspace.list_dependency_problems snapshot database
+    @ List.map
+        (fun (file, package, (problem : Database.manifest_problem)) ->
+          {
+            Project.file;
+            line = None;
+            problem =
+              (match problem with
+              | Not_a_capability { dependency; capability } ->
+                  Ungranted_capability { dependency; capability }
+              | Unused_dependency dependency -> Unused_dependency { package; dependency });
+          })
+        (Command_packages.list_manifest_problems snapshot database packages)
+  in
+  let has_checking_errors =
+    List.exists is_error_problem problems
+    || List.exists (fun file -> List.exists Diagnostic.is_error file.diagnostics) checked
+  in
   let proofs =
-    if proofs then
+    if proofs && not has_checking_errors then
       Some (lazy (Proofs.check database snapshot packages (In_packages program_packages)))
     else None
   in
   {
-    checked =
-      List.filter_map
-        (fun file ->
-          make_shown_file snapshot database file (Database.list_file_diagnostics database file))
-        files;
+    checked;
     proofs;
     proven =
       lazy
@@ -38,28 +62,13 @@ let gather ~proofs database snapshot packages =
                 make_shown_file snapshot database file (Proofs.list_diagnostics proofs file))
               files
         | None -> []);
-    problems =
-      Workspace.problems snapshot
-      @ Workspace.list_dependency_problems snapshot database
-      @ List.map
-          (fun (file, package, (problem : Database.manifest_problem)) ->
-            {
-              Project.file;
-              line = None;
-              problem =
-                (match problem with
-                | Not_a_capability { dependency; capability } ->
-                    Ungranted_capability { dependency; capability }
-                | Unused_dependency dependency -> Unused_dependency { package; dependency });
-            })
-          (Command_packages.list_manifest_problems snapshot database packages);
+    problems;
   }
 
 let of_files files = { checked = files; proofs = None; proven = Lazy.from_val []; problems = [] }
 let force_proofs report = Option.map Lazy.force report.proofs
 let list_files report = report.checked @ Lazy.force report.proven
 let list_diagnostics report = List.concat_map (fun file -> file.diagnostics) (list_files report)
-let is_error_problem (problem : Project.problem) = Project_catalog.is_error problem.problem
 
 let count_errors report =
   List.length (List.filter is_error_problem report.problems)

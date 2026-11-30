@@ -2175,7 +2175,7 @@ From tightest to loosest binding:
 | Command | Effect |
 |---|---|
 | `truss new NAME` | Create package `NAME` in a new directory |
-| `truss check` | Report all diagnostics for the project and dependencies |
+| `truss check` | Report all diagnostics for the project and dependencies; prove the code once it has no errors |
 | `truss test [PATH...]` | Check and run uncached tests (`--match TEXT`, `--rerun`, `--timings`) |
 | `truss run [--release] [ARG...]` | Build and run (use `--` before args starting with `-`) |
 | `truss build [-o PATH]` | Release build; rejects reachable `todo` or `echo` |
