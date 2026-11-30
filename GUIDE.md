@@ -1284,7 +1284,7 @@ test "strings" {
 ### Maps, sets, and `standard.collections`
 
 `Map[Key, Value]` and `Set[Element]` preserve insertion order. Keys and set
-elements require `Hash` and `Ordered` (`derives Equal, Hash, Ordered`).
+elements require `Hash` (`derives Equal, Hash`).
 
 - Empty map literal is `[:]`; non-empty is `["http": 80]`. `ports[key] = v`
   inserts/replaces; `ports[key]` requires proof of membership; `get` returns
@@ -1431,7 +1431,7 @@ test "traits and conditional impl" {
 |---|---|---|
 | `Equal` | `==`, `!=` | `derives` or manual |
 | `Ordered` | `<`, `<=`, `>`, `>=`, `compare`, `max`, `min`, `clamp` | `derives` (requires `Equal`) or manual |
-| `Hash` | `Map` key / `Set` element (with `Ordered`) | `derives` (requires `Equal`) or manual |
+| `Hash` | `Map` key / `Set` element: `hash`, and `tiebreak`, a total order that agrees with `==` | `derives` (requires `Equal`) or manual |
 | `Default` | `Type.default()` | `derives` or manual |
 | `serialization.Serialize`, `Deserialize` | JSON, TOML, and other standard formats | `derives` or manual |
 | `Display` | `"${...}"` via `fn display(self, output: mut String)` | Manual |

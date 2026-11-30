@@ -1799,7 +1799,7 @@ let () =
   Harness.test "a type written in a body must meet its bounds" (fun () ->
       let packages = Support.setup [ ("app.main", point ^ Fixtures.Infer.set_of_points) ] in
       match Support.list_codes (check packages (Support.parse_file "app.main")) with
-      | [ "types.unsatisfied_bound"; "types.unsatisfied_bound" ] -> ()
+      | [ "types.unsatisfied_bound" ] -> ()
       | actual -> Harness.fail "found [%s]" (String.concat "; " actual));
   Harness.test
     "storage_lengthen rejects an element type with a drop, which would free memory that nothing \

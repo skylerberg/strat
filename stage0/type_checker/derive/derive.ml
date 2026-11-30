@@ -397,14 +397,14 @@ let build_hash_body writer shape =
                   statement writer (Expression match_payload);
                 ]))
 
-let build_compare_body ?(uses_then = false) writer shape =
+let build_compare_body ?(uses_then = false) writer ~(trait : Well_known.t) ~method_ shape =
   let ordering variant = well_known_variant writer variant in
   let rec compare_pairs = function
     | [] -> ordering Ordering_equal
     | [ (_, left, right) ] ->
-        call_trait_method writer Ordered "compare" [ argument left; argument right ]
+        call_trait_method writer trait method_ [ argument left; argument right ]
     | (_, left, right) :: rest ->
-        let head = call_trait_method writer Ordered "compare" [ argument left; argument right ] in
+        let head = call_trait_method writer trait method_ [ argument left; argument right ] in
         if uses_then then call writer (member writer head "then") [ argument (compare_pairs rest) ]
         else
           match_on writer head
@@ -819,7 +819,24 @@ let pick_generic_name (generics : Syntax.generic_parameter list) preferred =
   in
   if List.mem preferred used then "Derived" ^ preferred else preferred
 
-let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
+type derived_method =
+  | Equal_equal
+  | Hash_hash
+  | Hash_tiebreak
+  | Ordered_compare
+  | Default_default
+  | Serialize_serialize
+  | Deserialize_deserialize
+
+let list_derived_methods = function
+  | Equal -> [ Equal_equal ]
+  | Hash -> [ Hash_hash; Hash_tiebreak ]
+  | Ordered -> [ Ordered_compare ]
+  | Default -> [ Default_default ]
+  | Serialize -> [ Serialize_serialize ]
+  | Deserialize -> [ Deserialize_deserialize ]
+
+let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_method =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
   let self_parameter ?mode () : Syntax.parameter = node writer (Syntax.Self_parameter mode) in
@@ -841,9 +858,27 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
         };
       ]
   in
+  let make_order_method ~trait ~name =
+    let signature : Syntax.signature =
+      {
+        name = Plain_name (lower_name writer name);
+        generics = [];
+        parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
+        result = Some (Returns (well_known_type writer Ordering));
+        clauses =
+          make_ensures_identical
+            (build_compare_body ~uses_then:true writer ~trait ~method_:name shape);
+      }
+    in
+    let body =
+      if shape = No_body then None
+      else Some (expression_block writer (build_compare_body writer ~trait ~method_:name shape))
+    in
+    (signature, body)
+  in
   let signature, body =
-    match kind with
-    | Equal ->
+    match derived_method with
+    | Equal_equal ->
         let ensures_clause : Syntax.clause list =
           if shape = No_body then []
           else
@@ -877,7 +912,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
           else Some (expression_block writer (build_equal_body writer shape))
         in
         (signature, body)
-    | Hash ->
+    | Hash_hash ->
         let signature : Syntax.signature =
           {
             name = Plain_name (lower_name writer "hash");
@@ -893,22 +928,9 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
           else Some (expression_block writer (build_hash_body writer shape))
         in
         (signature, body)
-    | Ordered ->
-        let signature : Syntax.signature =
-          {
-            name = Plain_name (lower_name writer "compare");
-            generics = [];
-            parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
-            result = Some (Returns (well_known_type writer Ordering));
-            clauses = make_ensures_identical (build_compare_body ~uses_then:true writer shape);
-          }
-        in
-        let body =
-          if shape = No_body then None
-          else Some (expression_block writer (build_compare_body writer shape))
-        in
-        (signature, body)
-    | Default ->
+    | Hash_tiebreak -> make_order_method ~trait:Hash ~name:"tiebreak"
+    | Ordered_compare -> make_order_method ~trait:Ordered ~name:"compare"
+    | Default_default ->
         let signature : Syntax.signature =
           {
             name = Plain_name (lower_name writer "default");
@@ -923,7 +945,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
           else Some (expression_block writer (build_default_body writer ~type_path ~generics shape))
         in
         (signature, body)
-    | Serialize ->
+    | Serialize_serialize ->
         let sink_generic = pick_generic_name generics "Sink" in
         let sink_parameter =
           node writer
@@ -951,7 +973,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind =
         in
         let body = if shape = No_body then None else Some (build_serialize_body writer shape) in
         (signature, body)
-    | Deserialize ->
+    | Deserialize_deserialize ->
         let source_generic = pick_generic_name generics "Source" in
         let source_parameter =
           node writer
@@ -1024,8 +1046,12 @@ let make_impl_top_level ~type_item ~entry_span ~trait_path ~type_path ~generics 
     }
   in
   let definition = finish_item type_item builder impl_definition in
-  let method_item = make_method_item ~type_item ~entry_span ~type_path ~generics ~shape kind in
-  { Syntax.definition; methods = [ method_item ] }
+  let methods =
+    List.map
+      (make_method_item ~type_item ~entry_span ~type_path ~generics ~shape)
+      (list_derived_methods kind)
+  in
+  { Syntax.definition; methods }
 
 type expansion = { impls : Syntax.top_level list; rejections : Catalog.diagnostic list }
 
