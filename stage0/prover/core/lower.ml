@@ -1078,7 +1078,12 @@ and lower_statement (state : State.t) (statement : Mir.statement) : State.outcom
   | Jump Todo ->
       State.note state (Check.Hole (state.source.key, Obligation.Node statement.origin));
       State.terminated
-  | _ -> Env.raise_unsupported Whole_definition Nonreturning_specification_call
+  | While _ | For _ -> Env.raise_bug "a specification that holds a loop"
+  | Jump (Break | Continue) -> Env.raise_bug "a specification that leaves a loop"
+  | Fork _ | Jump (Cancel _) -> Env.raise_bug "a specification that runs tasks"
+  | Provide _ -> Env.raise_bug "a specification that provides a capability"
+  | Yield _ -> Env.raise_bug "a specification that lends a part"
+  | Assert_by_bit_vector _ -> Env.raise_bug "a specification that asserts by bit vector"
 
 and run_formula_block (state : State.t) ~in_axiom (formula : Mir.formula) =
   let symbols = State.symbols state in
