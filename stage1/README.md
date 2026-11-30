@@ -14,15 +14,15 @@ the lexer and the parser, with their diagnostics.
 | `tools/` | Generators of `lexer`'s table of forbidden characters and of mutated copies of the corpus |
 
 The Truss package `compare` is a project of its own. Its `[paths]` gives the
-directories of the front end's packages in `toolchain/`:
+directories of the packages in `toolchain/` that it reaches:
 
 | Package | Contents | Dependencies |
 |---|---|---|
-| `source` | Source text, spans, and diagnostics | None |
-| `token` | Tokens, and the tables of names, numbers, and string literals that they index | `source` |
-| `syntax` | The syntax tree | `source`, `token` |
-| `lexer` | The lexer, with its insertion of line breaks and closing brackets | `source`, `token` |
-| `parser` | The parser, with its precedence and context checks | `source`, `syntax`, `token` |
+| `support` | Source text and spans in `support.source`, diagnostics and their codes in `support.diagnostic`, and the toolchain's other shared modules | None |
+| `token` | Tokens, and the tables of names, numbers, and string literals that they index | `support` |
+| `syntax` | The syntax tree | `support`, `token` |
+| `lexer` | The lexer, with its insertion of line breaks and closing brackets | `support`, `token` |
+| `parser` | The parser, with its precedence and context checks | `support`, `syntax`, `token` |
 
 `compare.syntax_print` prints the syntax tree in the format of
 `stage0/test/syntax_print`. `truss build` in `compare/` writes the program to
