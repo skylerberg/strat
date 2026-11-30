@@ -44,6 +44,27 @@ implementations agree on the whole corpus. To compare them on broken input,
 `tools/mutate_corpus.py` writes mutated copies of the corpus and a list of
 them to pass to both executables.
 
+## Updating state
+
+Truss has no persistent data structures: `copy()` of a `List`, a `Map`, or a
+record that holds them takes time in proportion to their size. Code ported
+from OCaml often updates a value by copying it, so a loop that updates a
+value through such a helper takes quadratic time. Update in place instead:
+
+| Instead of | Write |
+|---|---|
+| `fn f(x: T, ...) -> T` that copies `x` to change it, called as `x = f(x, ...)` | `fn f(x: mut T, ...)`, or `fn f(x: own T, ...) -> T` that returns `own x with (...)` |
+| A map value copied out, changed, and inserted again | `mut map.get_or_insert(key, default: ...).push(...)` |
+| `var e = xs[i].copy()`, changed, then `xs[i] = own e` | `mut xs[i].push(...)` |
+| A list rebuilt to drop elements | `mut xs.retain(...)` |
+| A list rebuilt to insert one element | `mut xs.insert_at(i, item: ...)` |
+| `let saved = s.f.copy()`, then `s.f = []` | `let saved = own s.f`, then `s.f = []` |
+| A visited list copied into each recursive call | A `mut` list, pushed before the call and popped after it |
+| A lookup that returns a copy of a table's entry | `lends T`, or `-> view List[T]` |
+
+Copy where the old value must survive, as when a scope splits into two
+branches; the `.copy()` then shows the cost where it is paid.
+
 ## Benchmark
 
 `python3 -I stage1/tools/benchmark.py remote liquid` copies this
