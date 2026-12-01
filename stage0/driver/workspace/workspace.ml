@@ -61,11 +61,16 @@ let locate_package_database key =
     (Cache.make_package_databases_directory (open_cache ()))
     (Digest.BLAKE128.to_hex (Digest.BLAKE128.string key) ^ ".sqlite")
 
-let obtain_package_database key ~build =
+let obtain_package_database ?building key ~build =
   let path = locate_package_database key in
+  let build_into path =
+    match building with
+    | Some package -> Database.with_building package (fun () -> build ~into:path)
+    | None -> build ~into:path
+  in
   if not (Sys.file_exists path) then
     run_exclusively "package-states.lock" (fun () ->
-        if not (Sys.file_exists path) then build ~into:path);
+        if not (Sys.file_exists path) then build_into path);
   path
 
 let combine_package_databases (loaded : loaded list) =
@@ -102,7 +107,7 @@ let load_package_database (package : Project.package) ~hash ~visible =
           hash;
           key;
           package_database =
-            obtain_package_database key
+            obtain_package_database ~building:package.name key
               ~build:(Database.build_package ~loaded:(combine_package_databases visible) package);
         }
       in
@@ -180,7 +185,9 @@ let load_standard_package () =
           package = standard_package.name;
           hash;
           key;
-          package_database = obtain_package_database key ~build:build_standard_package;
+          package_database =
+            obtain_package_database ~building:standard_package.name key
+              ~build:build_standard_package;
         }
       in
       Hashtbl.replace loaded_package_databases key loaded;

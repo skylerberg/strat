@@ -6,9 +6,10 @@ exception Cancelled
 
 val with_cancellation : (unit -> bool) -> (unit -> 'result) -> 'result
 
-type progress = { stage : Kind.stage; completed : int; total : int }
+type progress = { stage : Kind.stage; completed : int; total : int; building : Path.package option }
 
 val with_progress : (progress option -> unit) -> (unit -> 'result) -> 'result
+val with_building : Path.package -> (unit -> 'result) -> 'result
 val create : ?on_bug:(Compiler_bug.t -> unit) -> ?loaded:string list -> Project.package list -> t
 
 val build_package :

@@ -15,9 +15,11 @@ val printf : ('a, unit, string, unit) format4 -> 'a
 val eprint : string -> unit
 val eprint_line : string -> unit
 val eprintf : ('a, unit, string, unit) format4 -> 'a
-val show_activity : string -> unit
+val show_activity : ?items:int -> string -> unit
 val show_progress : ?details:string list -> string -> completed:int -> total:int -> unit
 val end_stage : unit -> unit
+val end_table : unit -> unit
+val begin_section : string option -> unit
 val read_microseconds : unit -> int
 val show_duration : int -> string
 val is_terminal : unit -> bool
@@ -30,4 +32,6 @@ val show_list : string list -> string
 
 module For_testing : sig
   val cut : string -> int -> string
+  val step_width : int
+  val paint_duration : is_colored:bool -> int -> string
 end

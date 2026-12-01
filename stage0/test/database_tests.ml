@@ -666,7 +666,7 @@ let () =
         (fun () -> ignore (settle [] (Support.setup [ ("app.main", callee_and_caller) ])));
       let reports = List.rev !reports in
       let show = function
-        | Some ({ stage; completed; total } : Database.progress) ->
+        | Some ({ stage; completed; total; _ } : Database.progress) ->
             Printf.sprintf "%s %d/%d" (Database.Kind.show_activity stage) completed total
         | None -> "nothing"
       in
@@ -685,10 +685,29 @@ let () =
           if
             not
               (List.mem
-                 (Some ({ stage = Check_body; completed; total = 2 } : Database.progress))
+                 (Some
+                    ({ stage = Check_body; completed; total = 2; building = None }
+                      : Database.progress))
                  reports)
           then Harness.fail "did not report %d of the 2 checked bodies: %s" completed shown)
         [ 0; 2 ]);
+  Harness.test "a stage that runs while the cache builds a package's database names the package"
+    (fun () ->
+      let reports = ref [] in
+      Database.with_progress
+        (fun progress -> reports := progress :: !reports)
+        (fun () ->
+          Database.with_building Path.standard_package (fun () ->
+              ignore (settle [] (Support.setup [ ("app.main", callee_and_caller) ]))));
+      match
+        List.filter_map
+          (function Some ({ building; _ } : Database.progress) -> Some building | None -> None)
+          !reports
+      with
+      | [] -> Harness.fail "reported no stage"
+      | buildings ->
+          if not (List.for_all (( = ) (Some Path.standard_package)) buildings) then
+            Harness.fail "a stage did not name the standard library");
   Harness.test "a caller's checked body reads the callee's interface and not its body" (fun () ->
       expect_reads
         (check_text
