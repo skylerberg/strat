@@ -103,7 +103,7 @@ type elaboration =
   | Specification_call of specification_call
   | Converted_literal of { elements : literal_elements; call : call }
   | Record_update of { paths : (Syntax.id * string list) list }
-  | Lambda of { captures : (Syntax.id * Core.local) list }
+  | Lambda of { captures : (Syntax.id * Core.local) list; modified : Syntax.id list }
   | Loop of loop
   | Discarded
 
@@ -148,3 +148,4 @@ val map :
 val list_arguments_at : t -> Syntax.id -> Types.argument list
 val exists_type : (Types.ty -> bool) -> t -> bool
 val publish : t -> published
+val union_published : published -> published -> published

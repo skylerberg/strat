@@ -2202,3 +2202,60 @@ let () =
         \  bad(mut s)\n\
          }\n"
         "ownership.undeclared_change")
+
+let () =
+  Harness.test "a lambda cannot modify a variable that another argument of its call uses" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.lambda_modifying_a_variable_another_argument_uses
+        "ownership.conflicting_loan");
+  Harness.test "a variable that a lambda modifies is usable after the call" (fun () ->
+      expect_fine Fixtures.Ownership.lambda_modifying_a_variable_read_after_the_call);
+  Harness.test "a branch cannot read a variable that another branch modifies through a lambda"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.branch_reading_a_variable_another_branch_modifies_through_a_lambda
+        "ownership.data_race");
+  Harness.test "two branches cannot call a function that may modify its captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.capture_modifying_function_called_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "a parallel for cannot call a function that may modify its captures" (fun () ->
+      expect_one_diagnostic ~says:"whose type says that it may modify its captures"
+        Fixtures.Ownership.capture_modifying_function_called_in_a_parallel_for "ownership.data_race";
+      expect_one_diagnostic ~says:"whose type says that it may modify its captures"
+        Fixtures.Ownership.capture_modifying_function_called_in_a_concurrent_for
+        "ownership.data_race");
+  Harness.test "a function that may modify its captures is called and passed on in sequence"
+    (fun () -> expect_fine Fixtures.Ownership.capture_modifying_function_used_in_sequence);
+  Harness.test "a method's modifies clause covers what its lambdas modify" (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.lambda_modifying_a_part_of_self_its_method_does_not_list
+        "ownership.undeclared_change");
+  Harness.test "a lambda reinitializes a variable that it modifies before it returns" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.lambda_moving_out_of_a_variable_it_modifies
+        "ownership.not_reinitialized";
+      expect_fine Fixtures.Ownership.lambda_reinitializing_a_variable_it_moves_out_of);
+  Harness.test "two branches cannot pass a widened function that may modify its captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.widened_capture_modifying_function_passed_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "a call takes a function that may modify its captures through two arguments"
+    (fun () ->
+      expect_fine Fixtures.Ownership.capture_modifying_function_passed_twice_to_one_call;
+      expect_fine Fixtures.Ownership.capture_modifying_function_passed_beside_a_lambda_that_calls_it);
+  Harness.test "two branches cannot call two functions that may modify their captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.two_capture_modifying_functions_called_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "two lambdas of one call modify the same variable" (fun () ->
+      expect_fine Fixtures.Ownership.lambdas_modifying_one_variable_in_one_call);
+  Harness.test "a lambda cannot read a variable that another lambda of the call modifies" (fun () ->
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_reading_a_variable_another_lambda_modifies
+        "ownership.conflicting_loan");
+  Harness.test "a lambda cannot modify a variable that its other captures view" (fun () ->
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_modifying_a_variable_that_a_captured_view_views
+        "ownership.conflicting_loan";
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_modifying_a_variable_that_a_captured_lambda_reads
+        "ownership.conflicting_loan")

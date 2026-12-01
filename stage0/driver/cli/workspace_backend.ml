@@ -9,6 +9,8 @@ let make_debug_prefix_map (directory, package) =
 let show_progress : Backend.progress -> unit = function
   | Compiling { compiled; total } ->
       Output.show_progress "compiling C files" ~completed:compiled ~total
+  | Evaluating { evaluations } ->
+      Output.show_status ("running " ^ Diagnostic.show_count evaluations "evaluation" "evaluations")
   | Running _ | Started _ | Ended _ -> ()
 
 let create ?(report_progress = show_progress) snapshot lookups (profile : Backend.profile) =
