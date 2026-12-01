@@ -86,7 +86,7 @@ and clone_type_expression writer (type_ : Syntax.type_expression) : Syntax.type_
     | Path_type path -> Syntax.Path_type (clone_path_type writer path)
     | Self_type name -> Self_type (Option.map (clone_name writer) name)
     | Associated (base, member) -> Associated (clone_name writer base, clone_name writer member)
-    | Function_type { inputs; output; clauses = _ } ->
+    | Function_type { inputs; output; clauses = _; may_modify_captures = _ } ->
         Function_type
           {
             inputs =
@@ -100,6 +100,7 @@ and clone_type_expression writer (type_ : Syntax.type_expression) : Syntax.type_
                 inputs;
             output = Option.map (clone_type_expression writer) output;
             clauses = [];
+            may_modify_captures = false;
           }
     | View_type inner -> View_type (clone_type_expression writer inner)
     | Type_error -> Type_error)

@@ -319,7 +319,7 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
           | _ -> None)
       | Return (Some value) -> fold_operand value
       | Return None
-      | For _ | Fork _ | Join _ | Iteration_end _ | Yield _ | Cancel _ | Resume _ | Unreachable
+      | For _ | Fork _ | Join _ | Iteration_end _ | Yield _ | Cancel _ | Unreachable
       | Written_unreachable | Todo ->
           None
     end

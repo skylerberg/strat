@@ -27,7 +27,6 @@ type stage =
   | Evaluate
   | Run_test
   | Render of Profile.t
-  | Decide
 
 val stages : stage list
 val rank_stage : stage -> int
@@ -84,6 +83,7 @@ type lookup =
   | Traits_declaring
   | Impls_of_type
   | Impls_of_trait
+  | Impls_of_trait_for_type
   | Law_proofs
   | Tests
 
@@ -102,7 +102,7 @@ val list_read_targets : fact -> fact list
 val lookups_of_definition : lookup list
 val facts_of_definition : fact list
 
-type marker = Reads | References | Calls | Assumes | Instantiates | Grows | Roots
+type marker = Reads | References | Calls | Assumes | Instantiates | Grows | Roots | Asserts
 
 val encode_markers : marker list -> int
 val has_marker : int -> marker -> bool

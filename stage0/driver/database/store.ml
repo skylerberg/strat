@@ -794,11 +794,13 @@ let require_settled ~stage ~unit =
   Printf.sprintf " AND NOT EXISTS (SELECT 1 FROM main.stale s WHERE s.stage = %s AND s.id = %s)"
     stage unit
 
-let select_rooting_stages graph =
-  Printf.sprintf " AND r.source_kind IN (%s)"
-    (String.concat ", " (List.map (fun (stage, _) -> string_of_int stage) graph.rooting_stages))
+let show_rooting_stages graph =
+  String.concat ", " (List.map (fun (stage, _) -> string_of_int stage) graph.rooting_stages)
 
-let select_settled_roots graph ~packages ~parameter =
+let select_rooting_stages graph =
+  Printf.sprintf " AND r.source_kind IN (%s)" (show_rooting_stages graph)
+
+let select_settled_roots graph ~schema ~packages ~parameter =
   let condition = require_settled ~stage:"r.source_kind" ~unit:"r.source" in
   match packages with
   | None -> (condition, [])
@@ -806,30 +808,34 @@ let select_settled_roots graph ~packages ~parameter =
       let select_in_packages (stage, entity) =
         let table, id_column = locate_entity_table entity in
         Printf.sprintf
-          "r.source_kind = %d AND EXISTS (SELECT 1 FROM main.\"%s\" u WHERE u.\"%s\" = r.source \
-           AND +u.package IN (SELECT value FROM json_each(?%d)))"
-          stage table id_column parameter
+          "r.source_kind = %d AND EXISTS (SELECT 1 FROM %s.\"%s\" u WHERE u.\"%s\" = r.source AND \
+           +u.package IN (SELECT value FROM json_each(?%d)))"
+          stage schema table id_column parameter
       in
       ( Printf.sprintf "%s AND (%s)" condition
           (String.concat " OR " (List.map select_in_packages graph.rooting_stages)),
         [ Text (encode_texts packages) ] )
 
 let is_item_live store graph ~item ~over =
-  let reference_condition, root_condition, packages =
+  let reference_condition =
     match over with
-    | Every_edge -> ("", "", [])
-    | Settled_edges { packages } ->
-        let root_condition, packages = select_settled_roots graph ~packages ~parameter:4 in
-        (require_settled ~stage:"?3" ~unit:"e.source", root_condition, packages)
+    | Every_edge -> ""
+    | Settled_edges _ -> require_settled ~stage:"?3" ~unit:"e.source"
   in
-  let has_root node =
+  let has_root_in node schema =
+    let root_condition, packages =
+      match over with
+      | Every_edge -> ("", [])
+      | Settled_edges { packages } -> select_settled_roots graph ~schema ~packages ~parameter:4
+    in
     Sql.has_row store.sql
       (Printf.sprintf
-         "SELECT 1 FROM main.edge r WHERE r.target_kind = ?1 AND r.target = ?2 AND r.name = ''%s \
-          AND (r.markers & ?3) != 0%s LIMIT 1"
-         (select_rooting_stages graph) root_condition)
+         "SELECT 1 FROM %s.edge r WHERE r.target_kind = ?1 AND r.target = ?2 AND r.name = ''%s AND \
+          (r.markers & ?3) != 0%s LIMIT 1"
+         schema (select_rooting_stages graph) root_condition)
       ([ Integer graph.item_kind; Integer node; Integer graph.roots ] @ packages)
   in
+  let has_root node = List.exists (has_root_in node) (list_schema_names store) in
   let find_referrer node ~from =
     Sql.find_row store.sql
       (Printf.sprintf
@@ -863,14 +869,47 @@ let is_item_live store graph ~item ~over =
   has_root item || search [ (item, min_int) ]
 
 let list_roots_among store graph ~items ~packages =
-  let root_condition, packages = select_settled_roots graph ~packages ~parameter:4 in
-  Sql.list_rows store.sql
-    (Printf.sprintf
-       "SELECT DISTINCT r.target FROM json_each(?1) i CROSS JOIN main.edge r ON r.target_kind = ?2 \
-        AND r.target = i.value AND r.name = ''%s WHERE (r.markers & ?3) != 0%s"
-       (select_rooting_stages graph) root_condition)
-    ([ Text (encode_integers items); Integer graph.item_kind; Integer graph.roots ] @ packages)
-    (fun row -> Sql.read_integer row 0)
+  List.sort_uniq Int.compare
+    (List.concat_map
+       (fun schema ->
+         let root_condition, packages = select_settled_roots graph ~schema ~packages ~parameter:4 in
+         Sql.list_rows store.sql
+           (Printf.sprintf
+              "SELECT DISTINCT r.target FROM json_each(?1) i CROSS JOIN %s.edge r ON r.target_kind \
+               = ?2 AND r.target = i.value AND r.name = ''%s WHERE (r.markers & ?3) != 0%s"
+              schema (select_rooting_stages graph) root_condition)
+           ([ Text (encode_integers items); Integer graph.item_kind; Integer graph.roots ]
+           @ packages)
+           (fun row -> Sql.read_integer row 0))
+       (list_schema_names store))
+
+let list_roots store graph ~packages =
+  List.sort_uniq Int.compare
+    (List.concat_map
+       (fun schema ->
+         let root_condition, packages =
+           select_settled_roots graph ~schema ~packages:(Some packages) ~parameter:3
+         in
+         Sql.list_rows store.sql
+           (Printf.sprintf
+              "SELECT DISTINCT r.target FROM %s.edge r WHERE r.target_kind = ?1 AND r.name = ''%s \
+               AND (r.markers & ?2) != 0%s"
+              schema (select_rooting_stages graph) root_condition)
+           ([ Integer graph.item_kind; Integer graph.roots ] @ packages)
+           (fun row -> Sql.read_integer row 0))
+       (list_schema_names store))
+
+let list_loaded_roots store graph =
+  List.concat_map
+    (fun (_, schema) ->
+      Sql.list_rows store.sql
+        (Printf.sprintf
+           "SELECT DISTINCT i.id, i.key FROM %s.edge r CROSS JOIN %s.item i ON i.id = r.target \
+            WHERE r.target_kind = ?1 AND r.name = '' AND (r.markers & ?2) != 0%s"
+           schema schema (select_rooting_stages graph))
+        [ Integer graph.item_kind; Integer graph.roots ]
+        (fun row -> (Sql.read_integer row 0, Sql.read_blob row 1)))
+    store.attached
 
 let merge paths ~into =
   let merged = create_memory () in
@@ -1127,8 +1166,13 @@ let count_differing_rows store ~other =
         | differing -> Some (table, differing))
     (Schema.list_table_names ())
 
-let keep_for_dependents store ~markers =
-  Sql.run store.sql "UPDATE main.edge SET markers = markers & ?1" [ Integer markers ];
+let keep_for_dependents store ~markers ~roots =
+  Sql.run store.sql
+    (Printf.sprintf
+       "UPDATE main.edge SET markers = markers & CASE WHEN target_kind = ?3 AND source_kind IN \
+        (%s) THEN ?1 | ?2 ELSE ?1 END"
+       (show_rooting_stages roots))
+    [ Integer markers; Integer roots.roots; Integer roots.item_kind ];
   Sql.run store.sql "DELETE FROM main.edge WHERE markers = 0" [];
   List.iter
     (fun table -> Sql.run store.sql (Printf.sprintf "DELETE FROM main.\"%s\"" table) [])
@@ -1144,8 +1188,11 @@ let keep_for_dependents store ~markers =
       "unit";
       "unit_text";
       "stale";
-      "item";
-    ]
+    ];
+  Sql.run store.sql
+    "DELETE FROM main.item WHERE id NOT IN (SELECT target FROM main.edge WHERE target_kind = ?1 \
+     AND (markers & ?2) != 0)"
+    [ Integer roots.item_kind; Integer roots.roots ]
 
 let mark_stale store ~stage ~ids =
   match List.sort_uniq Int.compare ids with
@@ -1704,13 +1751,19 @@ type impl = {
   entry : string;
 }
 
-type impl_selection = Impls_of_trait of int | Impls_of_type of int | Impls_of_module of int
+type impl_selection =
+  | Impls_of_trait of int
+  | Impls_of_type of int
+  | Impls_of_trait_for_type of { trait : int; type_ : int }
+  | Impls_of_module of int
 
 let list_impls store schema ~package selection =
   let condition, arguments =
     match selection with
     | Impls_of_trait trait -> ("package = ?1 AND trait = ?2", [ Text package; Integer trait ])
     | Impls_of_type type_ -> ("package = ?1 AND type = ?2", [ Text package; Integer type_ ])
+    | Impls_of_trait_for_type { trait; type_ } ->
+        ("package = ?1 AND type = ?2 AND trait = ?3", [ Text package; Integer type_; Integer trait ])
     | Impls_of_module module_ -> ("package = ?1 AND module = ?2", [ Text package; Integer module_ ])
   in
   Sql.list_rows store.sql

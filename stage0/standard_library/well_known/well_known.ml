@@ -118,6 +118,7 @@ type method_ =
   | From_elements_from_elements
   | From_entries_from_entries
   | Sequence_length
+  | Sequence_range
   | Sequence_sum
   | Finite_set_contains
   | Finite_set_size
@@ -308,6 +309,7 @@ let methods =
     (From_elements_from_elements, From_elements, "from_elements");
     (From_entries_from_entries, From_entries, "from_entries");
     (Sequence_length, Sequence, "length");
+    (Sequence_range, Sequence, "range");
     (Sequence_sum, Sequence, "sum");
     (Finite_set_contains, Finite_set, "contains");
     (Finite_set_size, Finite_set, "size");

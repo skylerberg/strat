@@ -42,3 +42,11 @@ val state_contract :
 val states : Query.t -> application -> State.clauses -> Mir.formula -> bool
 val assume_can_call : State.symbolic_state -> application -> arguments:Logic.term list -> unit
 val find_definition : application -> Logic.term -> Logic.term option
+
+val apply_function :
+  State.symbolic_state ->
+  path:Path.t ->
+  type_arguments:Types.argument list ->
+  result_type:Types.ty ->
+  Logic.term list ->
+  Logic.term

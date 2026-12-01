@@ -11,8 +11,6 @@ type helper =
   | Float32_from_bits
 
 val raise_bug : ('a, unit, string, 'b) format4 -> 'a
-val render_site_symbol : Lowered.site -> string
-val render_capability_symbol : Path.t -> string
 val shared_structs : string
 val render_integer_type : Memory_layout.integer -> string
 val render_unsigned_type : Memory_layout.integer -> string

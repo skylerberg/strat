@@ -30,11 +30,16 @@ type checked = Body.checked = {
   capability_uses : Types.capability_set;
 }
 
+type contract = Body.contract = { checked : checked; counts : Form.counts }
+
 val check_contract :
-  Lookups.t -> Names.key -> (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
+  Lookups.t -> Names.key -> (contract * Catalog.diagnostic list, Catalog.diagnostic list) result
 
 val check_body :
-  Lookups.t -> Names.key -> (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
+  Lookups.t ->
+  Names.key ->
+  contract ->
+  (checked * Catalog.diagnostic list, Catalog.diagnostic list) result
 
 module For_testing : sig
   val is_written_expression : Syntax.expression -> Core.kind -> bool

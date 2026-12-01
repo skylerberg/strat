@@ -89,6 +89,7 @@ type lookups = {
   list_traits_declaring : Path.package -> string -> Path.t list;
   list_impls_of_type : Path.package -> Path.t -> (Path.t * Path.t) list;
   list_impls_of_trait : Path.package -> Path.t -> Path.t list;
+  list_impls_of_trait_for_type : Path.package -> trait:Path.t -> type_:Path.t -> Path.t list;
   list_law_proofs : Path.package -> law_proof_name -> key list;
 }
 

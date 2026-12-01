@@ -39,6 +39,7 @@ let show_expected = function
       "a definition: `fn`, `type`, `trait`, `impl`, `capability`, `let`, `test`, `theorem`, or \
        `proof`"
   | Field_name -> "a field name"
+  | Modified_capture -> "a captured variable's name or `self`"
   | Parenthesized_function_type ->
       "a function type; parentheses in a type only hold a function type with clauses"
   | Generic_parameter -> "a generic parameter"

@@ -430,3 +430,35 @@ let find_definition (application : application) (term : Logic.term) =
   | Operation (Equal, [ left; right ]) when left = application.term && defines right -> Some right
   | Operation (Equal, [ left; right ]) when right = application.term && defines left -> Some left
   | _ -> None
+
+let apply_function (symbolic_state : State.symbolic_state) ~path ~type_arguments ~result_type
+    arguments =
+  let contract =
+    match Contracts.find_function_contract symbolic_state.environment path with
+    | Some contract -> contract
+    | None -> Facts.raise_bug "`%s`, which the prover applies, has no contract" (Path.show path)
+  in
+  let substitution =
+    Contracts.bind_generics symbolic_state.environment path
+      { type_arguments; capability_arguments = [] }
+      ~fixed:Types.no_substitution
+  in
+  let substitution_of (clauses : State.clauses) =
+    Types.combine_substitutions substitution clauses.bindings
+  in
+  let sorts =
+    List.map
+      (fun (parameter : Mir.parameter) ->
+        Encoding.sort_of
+          (Types.substitute_erased (substitution_of contract.callee_clauses) parameter.type_))
+      contract.callee_clauses.parameters
+  in
+  ignore (declare_function symbolic_state.query ~path ~type_arguments ~sorts ~result_type);
+  let is_on_bound_values = List.exists (Logic.mentions symbolic_state.bound) arguments in
+  let application =
+    apply symbolic_state ~path ~type_arguments ~sorts ~result_type ~arguments ~is_on_bound_values
+  in
+  state_contract symbolic_state application contract ~substitution_of ~result_type
+    ~group_member:None ~is_on_bound_values;
+  assume_can_call symbolic_state application ~arguments;
+  application.term
