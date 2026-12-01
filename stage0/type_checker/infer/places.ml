@@ -68,27 +68,33 @@ let rec is_in_sequence (resolved : Resolve.resolved) (value : Syntax.expression)
   | Member (base, _) | Parenthesized base -> is_in_sequence resolved base
   | _ -> false
 
+let holds_view (tables : Tables.t) (value : Syntax.expression) =
+  match tables.types.(value.id) with
+  | Some type_ -> Types.exists Types.is_view type_
+  | None -> false
+
+let rec is_reached_through_view tables (value : Syntax.expression) =
+  holds_view tables value
+  ||
+  match value.kind with
+  | Member (base, _) | Bracket (base, _) | Parenthesized base -> is_reached_through_view tables base
+  | _ -> false
+
+let rec is_part_of_view tables (value : Syntax.expression) =
+  match value.kind with
+  | Member (base, _) | Bracket (base, _) -> is_reached_through_view tables base
+  | Parenthesized inner -> is_part_of_view tables inner
+  | _ -> false
+
 let is_borrowed resolved tables (value : Syntax.expression) =
   is_place resolved tables value || is_plain_string_literal value
   || Option.is_some (find_lent_mode resolved tables value)
-  || is_in_sequence resolved value
+  || is_in_sequence resolved value || is_part_of_view tables value
 
 let classify_scrutinee_mode resolved tables (scrutinee : Syntax.expression) : Language.Mode.t =
   match scrutinee.kind with
   | Mode (Own, inner) when Option.is_none (find_keyword_operation inner) -> Own
   | Mode (Mut, inner) when Option.is_none (find_keyword_operation inner) -> Mut
   | _ ->
-      let holds_view (value : Syntax.expression) =
-        match (tables : Tables.t).types.(value.id) with
-        | Some type_ -> Types.exists Types.is_view type_
-        | None -> false
-      in
-      let rec is_reached_through_view (value : Syntax.expression) =
-        holds_view value
-        ||
-        match value.kind with
-        | Member (base, _) | Bracket (base, _) | Parenthesized base -> is_reached_through_view base
-        | _ -> false
-      in
-      if is_reached_through_view scrutinee || is_borrowed resolved tables scrutinee then Read
+      if is_reached_through_view tables scrutinee || is_borrowed resolved tables scrutinee then Read
       else Own

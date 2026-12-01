@@ -420,3 +420,25 @@ let () =
         \  }\n\
          }\n"
         "test 0 passed\n")
+
+let () =
+  Codegen_support.test "a let of a field of a view that a call returns views the field" (fun () ->
+      Codegen_support.expect_output
+        "type Item(rest: List[Int64])\n\n\
+         type Holder(items: List[Item])\n\n\
+         fn Holder.first(self) -> view Item {\n\
+        \  self.items[0]\n\
+         }\n\n\
+         fn count(holder: Holder) -> UInt64 {\n\
+        \  let rest = holder.first().rest\n\
+        \  var total: UInt64 = 0\n\
+        \  for _ in holder.first().rest {\n\
+        \    total += 1\n\
+        \  }\n\
+        \  rest.length() + total\n\
+         }\n\n\
+         test \"the fields of a returned view are counted twice\" {\n\
+        \  let holder = Holder(items: [Item(rest: [1, 2])])\n\
+        \  assert count(holder) == 4\n\
+         }\n"
+        "test 0 passed\n")
