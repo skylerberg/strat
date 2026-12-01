@@ -1379,6 +1379,14 @@ let () =
       ("`self` inside a lambda", Fixtures.Infer.lambda_pushing_onto_self);
       ("a local that a lambda captures", Fixtures.Infer.lambda_pushing_onto_a_captured_list);
     ];
+  List.iter
+    (fun (construct, text) ->
+      Harness.test ("an owned value cannot be passed `mut` as " ^ construct) (fun () ->
+          expect_one_diagnostic text "types.mismatch" ~at:("mut owned", 1)))
+    [
+      ("a view", Fixtures.Infer.owned_string_passed_mut_as_a_view);
+      ("a wrapper of views", Fixtures.Infer.owned_option_passed_mut_as_a_wrapper_of_views);
+    ];
   Harness.test
     "a `var`, a `mut` parameter, `mut self`, and a `mut` loop variable can be passed `mut`"
     (fun () -> expect_fine Fixtures.Infer.mut_arguments_of_every_kind);
