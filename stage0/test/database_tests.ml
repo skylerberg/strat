@@ -1517,6 +1517,18 @@ let () =
         ]
       in
       ignore (list_propagated ~before:(make_program "rest") ~after:(make_program "chain")));
+  Harness.test "removing a computed constant collects the item of its evaluation" (fun () ->
+      let make_program constant =
+        [
+          ( "app.main",
+            "fn double(value: UInt64) -> UInt64 {\n  value.saturating_add(value)\n}\n" ^ constant );
+        ]
+      in
+      let before = make_program "\nlet four: UInt64 = double(2)\n" in
+      let observed = propagate (build before) ~before ~after:(make_program "") in
+      let evaluated = Lowered.Item.make_constant (make_main_path "four") in
+      if not (List.mem (Database.For_testing.identify_item evaluated) observed.collected) then
+        Harness.fail "%s is not collected" (Lowered.Item.to_string evaluated));
   Harness.test "removing a test collects the items that only it reached" (fun () ->
       let make_program tests =
         [

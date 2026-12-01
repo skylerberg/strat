@@ -41,7 +41,7 @@ type proofs
 type proof_scope = In_packages of Path.package list | In_files of Path.file list
 
 val prove : ?on_bug:(Compiler_bug.t -> unit) -> t -> proof_scope -> proofs
-val list_evaluations : proofs -> Lowered.Item.t list
+val list_evaluations : t -> proof_scope -> Lowered.Item.t list
 val decide : ?on_bug:(Compiler_bug.t -> unit) -> proofs -> Solver.t Lazy.t -> unit
 
 type proof_site = { code : string; span : Source.span; shows : string }
@@ -121,6 +121,7 @@ module For_testing : sig
   val list_unread : t -> string list
   val make_proof_lookups : t -> Prover.Lookups.t
   val find_proof : proofs -> Names.key -> Prover.proof outcome option
+  val list_evaluation_roots : t -> proof_scope -> Lowered.Item.t list
   val block_proof : t -> Names.key -> unit
   val list_queries : proofs -> (proof_site * string) list
   val lower_roots : ?on_bug:(Compiler_bug.t -> unit) -> t -> unit

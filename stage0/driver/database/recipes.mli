@@ -19,8 +19,11 @@ val drain_live_items : Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> string l
 val drain_evaluated_items :
   Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> string list option -> unit
 
+val evaluation_graph : Store.item_graph
+val list_evaluation_roots : Tracker.t -> packages:string list -> Lowered.Item.t list
+val list_loaded_roots : Tracker.t -> int list
+val follow_loaded_roots : Tracker.t -> rooted_before:int list -> unit
 val render_units : Tracker.t -> ?on_bug:(Compiler_bug.t -> unit) -> Profile.t -> int list -> unit
-val make_evaluation_root : Prover.Obligation.evaluation -> Lowered.Item.t
 val ensure_item : Tracker.t -> Lowered.Item.t -> unit
 val supply_lowered : Tracker.t -> Lowered.Item.t -> Lowering.lowered -> unit
 val record_evaluation : Tracker.t -> Lowered.Item.t -> Lowering.evaluation -> unit

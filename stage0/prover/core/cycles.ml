@@ -42,12 +42,14 @@ let is_constant_expression (code : Mir.t) =
     code;
   not !calls_function
 
-let is_evaluated_constant (environment : State.environment) path code =
+let is_computed_constant (interface : Interface.Lookups.t) path code =
   (not (is_constant_expression code))
-  && environment.lookups.list_recursion_group path = []
   && Option.is_none
-       (Types.find_specification_only_type
-          (Interface.Definition.read_constant_type environment.lookups.interface path))
+       (Types.find_specification_only_type (Interface.Definition.read_constant_type interface path))
+
+let is_evaluated_constant (environment : State.environment) path code =
+  is_computed_constant environment.lookups.interface path code
+  && environment.lookups.list_recursion_group path = []
 
 let make_catalog_dependency (environment : State.environment) (dependency : Call_edges.dependency) :
     Catalog.Prover.dependency =

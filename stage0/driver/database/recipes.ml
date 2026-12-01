@@ -425,48 +425,6 @@ let is_checked_for_instantiation (row : Store.definition) =
   row.is_generic && row.ordinal = 0
   && match Declarations.decode_kind row.kind with Function | Method -> true | _ -> false
 
-let run_check_body (database : Tracker.t) (row : Store.definition) =
-  let key = Declarations.decode_key row.key in
-  let package = Ids.of_package key.module_.package in
-  run_fact database Check_body Facts.body row ~id:row.id (fun recorder ->
-      let outcome, diagnostics = check_types Infer.check_body database recorder key in
-      match outcome with
-      | Value checked ->
-          let elaboration = Lookups.make_elaboration database recorder ~is_checked:true in
-          let definition = elaboration.names.read_definition key in
-          List.iter
-            (fun used -> recorder.note References (Entity Package) package (Path.show_package used))
-            checked.used_packages;
-          List.iter
-            (fun path -> recorder.note References (Entity Definition) (Ids.of_path path) "")
-            (Package_checks.list_uses checked.form
-            @ Inspect.References.list_named_members checked.tables definition);
-          if is_checked_for_instantiation row then
-            List.iter
-              (fun (callee, grows) ->
-                let note marker =
-                  recorder.note marker (Entity Definition) (Ids.of_path callee) ""
-                in
-                note Instantiates;
-                if grows then note Grows)
-              (Package_checks.list_instantiations key checked.form);
-          let interface = elaboration.interface.read_interface key in
-          let mir = Mir_builder.make_body_part ~interface checked.form in
-          let usage_diagnostics =
-            try
-              let resolved =
-                Resolve.merge
-                  (List.map (fun section -> elaboration.read_resolved section key) Resolve.sections)
-              in
-              Usage.check elaboration.interface ~elaboration ~names:elaboration.names key
-                ~definition ~resolved ~tables:checked.tables
-                ~capability_uses:checked.capability_uses
-            with Tracker.Reads_failed_fact -> []
-          in
-          (Tracker.Value { Facts.checked; mir }, diagnostics @ usage_diagnostics)
-      | Failed -> (Failed, diagnostics)
-      | Blocked -> (Blocked, diagnostics))
-
 let run_check_ownership database (row : Store.definition) =
   let key = Declarations.decode_key row.key in
   run_fact database Check_ownership Facts.ownership row ~id:row.id (fun recorder ->
@@ -661,11 +619,11 @@ let item_graph : Store.item_graph =
     references = Kind.encode_markers [ References ];
     roots = Kind.encode_markers [ Roots ];
     rooting_stages =
-      [ (Kind.rank_stage Declare, Module_unit); (Kind.rank_stage Prove, Definition_unit) ];
+      [ (Kind.rank_stage Declare, Module_unit); (Kind.rank_stage Check_body, Definition_unit) ];
   }
 
 let evaluation_graph =
-  { item_graph with rooting_stages = [ (Kind.rank_stage Prove, Definition_unit) ] }
+  { item_graph with rooting_stages = [ (Kind.rank_stage Check_body, Definition_unit) ] }
 
 let ensure_item (database : Tracker.t) (item : Lowered.Item.t) =
   let id = Ids.of_item item in
@@ -723,33 +681,89 @@ let make_evaluation_root : Prover.Obligation.evaluation -> Lowered.Item.t = func
   | Constant_value path -> Lowered.Item.make_constant path
   | Assertion { definition; condition } -> Assertion { definition; condition }
 
+let list_owned_roots (database : Tracker.t) recorder (interface : Interface.Lookups.t)
+    (row : Store.definition) (key : Names.key) body =
+  if Result.is_error Libc.host || row.ordinal <> 0 then []
+  else
+    List.map make_evaluation_root
+      (Prover.list_owned_evaluations interface key.path ~body
+         ~defaults:
+           (match Mir.read_defaults (Lookups.make_mir database recorder) key.path with
+           | Some { form = defaults; _ } -> defaults
+           | None -> []))
+
+let check_body database recorder (row : Store.definition) key =
+  let package = Ids.of_package key.Names.module_.package in
+  let outcome, diagnostics = check_types Infer.check_body database recorder key in
+  match outcome with
+  | Value checked ->
+      let elaboration = Lookups.make_elaboration database recorder ~is_checked:true in
+      let definition = elaboration.names.read_definition key in
+      List.iter
+        (fun used -> recorder.note References (Entity Package) package (Path.show_package used))
+        checked.used_packages;
+      List.iter
+        (fun path -> recorder.note References (Entity Definition) (Ids.of_path path) "")
+        (Package_checks.list_uses checked.form
+        @ Inspect.References.list_named_members checked.tables definition);
+      if is_checked_for_instantiation row then
+        List.iter
+          (fun (callee, grows) ->
+            let note marker = recorder.note marker (Entity Definition) (Ids.of_path callee) "" in
+            note Instantiates;
+            if grows then note Grows)
+          (Package_checks.list_instantiations key checked.form);
+      let interface = elaboration.interface.read_interface key in
+      let mir = Mir_builder.make_body_part ~interface checked.form in
+      let usage_diagnostics =
+        try
+          let resolved =
+            Resolve.merge
+              (List.map (fun section -> elaboration.read_resolved section key) Resolve.sections)
+          in
+          Usage.check elaboration.interface ~elaboration ~names:elaboration.names key ~definition
+            ~resolved ~tables:checked.tables ~capability_uses:checked.capability_uses
+        with Tracker.Reads_failed_fact -> []
+      in
+      ( Tracker.Value { Facts.checked; mir },
+        list_owned_roots database recorder elaboration.interface row key mir,
+        diagnostics @ usage_diagnostics )
+  | Failed -> (Failed, [], diagnostics)
+  | Blocked -> (Blocked, [], diagnostics)
+
+let run_check_body (database : Tracker.t) (row : Store.definition) =
+  let key = Declarations.decode_key row.key in
+  let (outcome, roots), changes =
+    Tracker.record_observed database Check_body row.id (fun recorder ->
+        let outcome, roots, diagnostics =
+          try check_body database recorder row key
+          with Tracker.Reads_failed_fact -> (Blocked, [], [])
+        in
+        report_on_definition database recorder row diagnostics;
+        List.iter (fun root -> recorder.note Roots (Entity Item) (Ids.of_item root) "") roots;
+        (outcome, roots))
+  in
+  ignore (Tracker.write database Facts.body ~id:row.id (Some outcome));
+  follow_item_edges database ~items:roots changes
+
 let run_prove (database : Tracker.t) (row : Store.definition) =
   let key = Declarations.decode_key row.key in
-  let (outcome, roots, holes), changes =
-    Tracker.record_observed database Prove row.id (fun recorder ->
-        let lookups = Lookups.make_proof database recorder in
-        match Prover.prove lookups key with
-        | proof -> (
-            let roots =
-              if Result.is_ok Libc.host then
-                List.map make_evaluation_root (Prover.list_evaluations proof)
-              else []
-            in
-            List.iter (fun root -> recorder.note Roots (Entity Item) (Ids.of_item root) "") roots;
+  let outcome, holes =
+    Tracker.record database Prove row.id (fun recorder ->
+        match Prover.prove (Lookups.make_proof database recorder) key with
+        | proof ->
             ( Tracker.Value proof,
-              roots,
               match proof with
               | Obligations outcome ->
                   List.map
                     (fun ((home : Names.key), location) : Store.hole ->
                       { home = Ids.of_key home; location = Marshal.to_string location [] })
                     outcome.holes
-              | Unsupported _ | Not_proven_here -> [] ))
-        | exception Tracker.Reads_failed_fact -> (Blocked, [], []))
+              | Unsupported _ | Not_proven_here -> [] )
+        | exception Tracker.Reads_failed_fact -> (Blocked, []))
   in
   ignore (Tracker.write database Facts.proof ~id:row.id (Some outcome));
-  Store.replace_holes database.store ~definition:row.id holes;
-  follow_item_edges database ~items:roots changes
+  Store.replace_holes database.store ~definition:row.id holes
 
 type posed_unit = { posed : Prover.posed; has_unfinished_run : bool }
 
@@ -1256,7 +1270,7 @@ let list_synthesized_methods (database : Tracker.t) (impl : Store.definition) =
     (Store.list_definitions database.store Main (Of_container impl.id))
 
 let rec forget_definition (database : Tracker.t) (row : Store.definition) =
-  let evaluations = list_item_targets database Prove row.id in
+  let evaluations = list_item_targets database Check_body row.id in
   List.iter
     (fun recipe ->
       if recipe.applies row then Tracker.forget database recipe.stage (identify_unit recipe row))
@@ -1855,6 +1869,17 @@ let drain_live_items database ?on_bug packages =
 
 let drain_evaluated_items database ?on_bug packages =
   drain_items_live_in database ?on_bug ~graph:evaluation_graph packages
+
+let list_evaluation_roots (database : Tracker.t) ~packages =
+  List.map (read_item database) (Store.list_roots database.store evaluation_graph ~packages)
+
+let list_loaded_roots (database : Tracker.t) =
+  List.map fst (Store.list_loaded_roots database.store evaluation_graph)
+
+let follow_loaded_roots (database : Tracker.t) ~rooted_before =
+  let rooted = Store.list_loaded_roots database.store evaluation_graph in
+  List.iter (fun (_, key) -> ensure_item database (Marshal.from_string key 0)) rooted;
+  collect_items database (List.filter (fun id -> not (List.mem_assoc id rooted)) rooted_before)
 
 let render_units (database : Tracker.t) ?on_bug profile items =
   Tracker.track_progress (Render profile) ~total:(List.length items) (fun () ->

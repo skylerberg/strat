@@ -5,8 +5,8 @@ let make_solver () =
 
 type t = { database : Database.t; proofs : Database.proofs; decided : unit Lazy.t }
 
-let evaluate database snapshot packages proofs =
-  match Database.list_evaluations proofs with
+let evaluate database snapshot packages scope =
+  match Database.list_evaluations database scope with
   | [] -> ()
   | evaluated ->
       ignore
@@ -17,14 +17,14 @@ let evaluate database snapshot packages proofs =
            evaluated)
 
 let check database snapshot packages scope =
+  evaluate database snapshot packages scope;
   let proofs = Database.prove database scope in
   {
     database;
     proofs;
     decided =
       lazy
-        (evaluate database snapshot packages proofs;
-         let solver = lazy (make_solver ()) in
+        (let solver = lazy (make_solver ()) in
          Fun.protect
            ~finally:(fun () -> if Lazy.is_val solver then Solver.stop (Lazy.force solver))
            (fun () -> Database.decide proofs solver));

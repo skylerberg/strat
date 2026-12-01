@@ -150,6 +150,37 @@ let list_evaluations = function
             outcome.obligations)
   | Unsupported _ | Not_proven_here -> []
 
+let list_owned_evaluations (interface : Interface.Lookups.t) path ~(body : Mir.body_part)
+    ~(defaults : Mir.code Mir.default list) =
+  let initializer_evaluations =
+    match body with
+    | Initializer code when Cycles.is_computed_constant interface path code.tree ->
+        [ Obligation.Constant_value path ]
+    | Initializer _ | Body _ | No_code -> []
+  in
+  let default_evaluations =
+    if Translate.is_generic_owner interface path then []
+    else
+      List.filter_map
+        (fun (default : Mir.code Mir.default) ->
+          let default_path =
+            Path.Default { owner = path; variant = default.variant; name = default.name }
+          in
+          if Cycles.is_computed_constant interface default_path default.value.tree then
+            Some (Obligation.Constant_value default_path)
+          else None)
+        defaults
+  in
+  let assertion_evaluations =
+    match body with
+    | Body code | Initializer code ->
+        List.map
+          (fun (condition, _) -> Obligation.Assertion { definition = path; condition })
+          code.evaluated_asserts
+    | No_code -> []
+  in
+  initializer_evaluations @ default_evaluations @ assertion_evaluations
+
 type posed_obligation = {
   site : Catalog.Prover.t;
   obligation : Obligation.t;

@@ -13,6 +13,13 @@ type proof =
 val prove : Lookups.t -> Names.key -> proof
 val list_evaluations : proof -> Obligation.evaluation list
 
+val list_owned_evaluations :
+  Interface.Lookups.t ->
+  Path.t ->
+  body:Mir.body_part ->
+  defaults:Mir.code Mir.default list ->
+  Obligation.evaluation list
+
 type proof_state = {
   site : Catalog.Prover.t;
   is_proven : bool;

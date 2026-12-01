@@ -730,24 +730,24 @@ let translate_laws (lookups : Lookups.t) (source : State.source) ~impl ~trait ~f
          make_outcome start.query)
        laws)
 
-let is_generic_owner (lookups : Lookups.t) (owner : Path.t) =
-  match Interface.Definition.find_interface lookups.interface owner with
+let is_generic_owner (interface : Interface.Lookups.t) (owner : Path.t) =
+  match Interface.Definition.find_interface interface owner with
   | Some (Type_interface type_interface) -> type_interface.type_generics <> []
   | _ -> (
       (match owner with
         | Method { owner = container; _ } -> (
-            match Interface.Definition.find_interface lookups.interface container with
+            match Interface.Definition.find_interface interface container with
             | Some (Trait_interface _) -> true
             | _ -> false)
         | _ -> false)
       ||
-      match Interface.Impls.read_signature lookups.interface owner with
+      match Interface.Impls.read_signature interface owner with
       | Some signature -> signature.generics <> [] || signature.capability_parameters <> []
       | None -> true)
 
 let prove_defaults (symbolic_state : State.symbolic_state) owner =
   let lookups = symbolic_state.environment.lookups in
-  let is_generic = is_generic_owner lookups owner in
+  let is_generic = is_generic_owner lookups.interface owner in
   List.filter_map
     (fun (default : Mir.code Mir.default) ->
       let path = Path.Default { owner; variant = default.variant; name = default.name } in
