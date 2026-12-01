@@ -571,6 +571,13 @@ develop as well as make it easier to bootstrap the compiler in parts.
   the group's functions limited, `Contract_axioms.run_limiting`, which the
   unfolding of a definition matches. A rank is never a trigger: it appears
   only in premises.
+
+  A law proven by induction is obliged once for each constructor of its
+  first value, `Translate.list_induction_cases`, as a structural induction
+  has one case for each constructor, and a failure names its case. In one
+  query the solver splits the variants of every value of the law at once,
+  and a type with many variants, such as stage1's `path.ItemPath`, takes it
+  past the step limit.
 - **`Callbacks` holds the rules of a function value.** A function value has
   two terms in the logic: its application, where its type uses no capability
   and has no `mut` input, and the relation that holds of the arguments and
