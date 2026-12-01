@@ -137,6 +137,7 @@ says, and is an ordinary name elsewhere:
 | `old(e)` | The value of `e` when the function was called, inside a specification |
 | `identical(a, b)` | Whether two values of the same type are identical, inside a specification |
 | `visited` | In a `for` loop's clauses, the `Sequence` of values from prior iterations |
+| `captures` | In a function type's `modifies`, the variables that the function passed for it captures |
 | `final(result)` | In a lending method's `ensures`, the lent part as the caller left it |
 | `by`, `bit_vector`, `evaluation` | After an `assert` condition: `assert condition by bit_vector`, `assert condition by evaluation` |
 | `generic` | In a `uses` list, before a capability parameter name |
@@ -739,9 +740,11 @@ var longest: view String = words[0]
   allowing `List[view String]` to be sorted and `Map[view String, Int64]` to
   be keyed by views.
 - **`mut` access is never stored.** It exists only as a `mut` parameter, a
-  `mut` loop variable, or a lambda's `mut` parameter, lasting for that call,
-  iteration, or `provide mut` block. Disjoint ranges of the same `List` or
-  `Array` can be passed `mut` side by side (such as
+  `mut` loop variable, a lambda's `mut` parameter, or a variable that a
+  lambda's `modifies` lists, lasting for that call, iteration, or
+  `provide mut` block. A lambda's `modifies` lends its variables for the call
+  that the lambda is passed to ([Lambdas](#lambdas)). Disjoint ranges of the
+  same `List` or `Array` can be passed `mut` side by side (such as
   `sort(mut items[..middle])` and `sort(mut items[middle..])`) when the
   prover verifies non-overlap.
 - **A range passes `mut` only to a parameter declared `modifies items[..]`**
@@ -1396,14 +1399,16 @@ fn List[Element].push(mut self, item: own Element)
 ```ebnf
 function_type        = "fn" "(" list([ LOWER_NAME ":" ] [ mode ] type) ")" [ "->" type ] ;
 function_type_clause = "uses" capability_list | "cost" cost
-                     | "modifies" modifies_target { "," modifies_target }
+                     | "modifies" function_modified { "," function_modified }
                      | "requires" expression | "ensures" expression ;
+function_modified    = modifies_target | "captures" ;
 ```
 
 ```truss
 fn sort_by(items: mut List[Item], compare: fn(Item, Item) -> Ordering)
 fn serve(handle: (fn(Request) -> Response uses Database, Log))
 fn transform_slice(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifies items[..]))
+fn for_each(items: List[Item], visit: (fn(Item) modifies captures uses generic Granted))
 ```
 
 - A function type without `uses` is pure; its `uses` cannot reference
@@ -1426,6 +1431,26 @@ fn transform_slice(items: mut List[Int64], f: (fn(items: mut List[Int64]) modifi
   ([Callback contracts](#callback-contracts)).
 - A function-typed parameter is non-escaping by default. Declaring it `own`
   allows storing it and restricts callers to non-capturing functions.
+- **`modifies captures` accepts functions that modify the variables they
+  capture,** which are lambdas whose `modifies` lists a variable
+  ([Lambdas](#lambdas)). A function type without it accepts only functions
+  that modify no captured variable.
+- A function type with `modifies captures` accepts every function that its
+  type without the clause accepts. A function whose type has the clause
+  passes only to a parameter whose type has it too.
+- `modifies captures` names no input, so it needs no named inputs. It is
+  written only on the type of a function's parameter, not on a field's,
+  result's, or binding's type.
+- **A function that may modify its captures is called and passed only by its
+  name.** No `let`, `var`, `for`, or `match` binding holds it, and no `if`,
+  `match`, or block yields it, so one name reaches it. Calling it, or passing
+  it to a parameter whose type says `modifies captures`, changes the variables
+  it captured, so:
+  - two branches of a `parallel` or `concurrent` block cannot both call it or
+    pass it on, and the body of a `parallel for` or `concurrent for` cannot
+    ([Parallelism](#parallelism)), which prevents a data race on those
+    variables;
+  - a lambda that calls it or passes it on lists it in its `modifies`.
 
 ### Capability parameters
 
@@ -1545,14 +1570,16 @@ function type, plus the terms `time(visit)`, `allocations(visit)`,
   `transform.ensures(value, output)`).
 - **`visit.ensures` is a relation, not a mathematical function.** Each
   invocation establishes `visit.ensures` for that call alone; for a pure
-  callback with no `mut` inputs, `visit.ensures(value, output)` holds if and
-  only if `output` is its unique result.
+  callback with no `mut` inputs and no `modifies captures`,
+  `visit.ensures(value, output)` holds if and only if `output` is its unique
+  result. A callback whose type says `modifies captures` may give different
+  results for the same inputs.
 - **At a call site, callback contract terms resolve from the passed
   function:**
 
   | Passed function | `time(visit)`, `allocations(visit)`, `allocated_bytes(visit)` | `visit.ensures(...)` |
   |---|---|---|
-  | Lambda | Bound on its body for all inputs | Holds when its body can return that result for those inputs |
+  | Lambda | Bound on its body for all inputs | Holds when its body can return that result for those inputs; never known for a lambda with `modifies` |
   | Named function | Constant for `time O(n)`; `n` for `allocations`/`allocated_bytes` `<= n` or `== n` (literal `n`) | Holds when its `ensures` holds |
   | Caller's parameter | Caller's own cost term | Caller's own `visit.ensures` |
 
@@ -1981,14 +2008,17 @@ fn production(config: own Config) -> Config {
 ### Lambdas
 
 ```ebnf
-lambda           = "fn" "(" list(lambda_parameter) ")" block ;
+lambda           = "fn" "(" list(lambda_parameter) ")"
+                   [ "modifies" lambda_modified { "," lambda_modified } ] block ;
 lambda_parameter = pattern [ ":" [ mode ] type ] ;
+lambda_modified  = LOWER_NAME | "self" ;
 ```
 
 ```truss
 let passing = scores.filter(fn(score) { score >= threshold })
 mut scores.update_each(fn(score) { score = score / 2 })
 let halve = fn(score: UInt8) { score / 2 }
+for_each(scores, fn(score) modifies highest { highest = max(highest, score) })
 ```
 
 - A lambda's parameter modes and types come from the function type it is
@@ -2005,9 +2035,27 @@ let halve = fn(score: UInt8) { score / 2 }
   decides is an error.
 - A lambda declares no result type. Its result type is the type of its
   body's value, converted to the function type's result.
-- A lambda captures local variables by view and cannot mutate them. A
-  lambda that captures a variable is a view; one that captures none can be
-  returned, stored, and moved.
+- A lambda captures local variables by view. A lambda that captures a
+  variable is a view; one that captures none can be returned, stored, and
+  moved.
+- **A lambda mutates a captured variable only if its `modifies` lists it.**
+  Each listed name is a `var`, a `mut` parameter, `mut self`, a variable that
+  an enclosing lambda's `modifies` lists, or a parameter whose type says
+  `modifies captures`. A lambda captures every variable it lists.
+- **A lambda with `modifies` is passed only as an argument written in the
+  call's parentheses, to a parameter whose function type says
+  `modifies captures`** ([Function types](#function-types)). Its listed
+  variables are lent `mut` for that call: no other argument of the call may
+  use them, and no other branch of a `parallel` or `concurrent` block may use
+  them while the call runs. It cannot be bound, stored, or returned.
+- Inside the lambda, a listed variable is lent `mut` as a `mut` parameter is:
+  the lambda may move out of it, and reinitializes it before it returns.
+- **In proofs, a lambda with `modifies` starts each call with an unknown value
+  of each variable it lists,** one that satisfies its type's invariants, and
+  proves that each satisfies them when the call ends. After the call that the
+  lambda is passed to, the caller knows only that each listed variable
+  satisfies its type's invariants. A `for` loop with an `invariant` keeps more
+  facts about a variable it updates.
 - A lambda's capabilities are inferred from its body, `RunForever` among
   them: a lambda uses it when its body holds a loop without a measure or
   calls a function that uses it.
@@ -2573,7 +2621,10 @@ fn total_score(players: List[Player]) -> Int64
   the same time, and ends when all have ended. A `let` in a branch is in
   scope after the block.
 - **Branches cannot race.** Any branch may read any place, and a place that
-  one branch mutates is used by no other branch.
+  one branch mutates is used by no other branch. A call that passes a lambda
+  with `modifies` mutates the variables that it lists, and two branches
+  cannot both call or pass on one function that may modify its captures
+  ([Function types](#function-types)).
 - A branch uses no capability except `Panic` and `RunForever`, and only when
   the enclosing function has it, so a function containing `parallel` stays
   pure.

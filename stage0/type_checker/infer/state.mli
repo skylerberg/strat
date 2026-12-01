@@ -102,6 +102,8 @@ type state = {
   yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
   mutable lambdas : Syntax.id list;
+  modified_captures : (Syntax.id, Syntax.id list) Hashtbl.t;
+  call_arguments : (Syntax.id, unit) Hashtbl.t;
   mutable unsolved : Catalog.reported option;
   mutable capability_constraints : subset_constraint list;
   mutable capability_solution : (int, Types.capability_set) Hashtbl.t option;
@@ -117,6 +119,8 @@ val record_diagnostic : state -> Catalog.diagnostic -> Catalog.reported
 val is_formula : env -> bool
 val reject_in_formula : state -> env -> Core.origin -> Catalog.Inference.formula_construct -> unit
 val contains : state -> outer:Syntax.id -> inner:Syntax.id -> bool
+val lists_modified_capture : state -> lambda:Syntax.id -> Syntax.id -> bool
+val holds_modifying_function : state -> Types.ty -> bool
 val compare_in_source_order : state -> Syntax.id -> Syntax.id -> int
 val raise_bug : ('a, unit, string, 'b) format4 -> 'a
 val make_error_type : state -> Catalog.Inference.t -> Types.ty

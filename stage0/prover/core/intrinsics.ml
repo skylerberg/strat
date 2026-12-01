@@ -231,6 +231,7 @@ let measure_type element : Types.function_type =
     uses = Types.no_capabilities;
     costs = [];
     modifies = [];
+    may_modify_captures = false;
   }
 
 let make_sequence_sum element term measure =

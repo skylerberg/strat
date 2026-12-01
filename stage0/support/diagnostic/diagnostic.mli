@@ -205,6 +205,12 @@ module Code : sig
     | Read_only_part
     | Repeated_part
     | Repeated_derive
+    | Not_a_variable
+    | Unmodifiable_capture
+    | Misplaced_modifying_lambda
+    | Unlisted_capture
+    | Copied_modifying_function
+    | Misplaced_captures_clause
 
   type patterns = Not_covered | Unreachable_arm | Unreachable_alternative | Refutable
 

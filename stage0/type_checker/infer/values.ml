@@ -340,8 +340,41 @@ and check_map_literal state env ?expected (value : Syntax.expression) entries =
         map from_entries From_entries_from_entries;
       map
 
+and check_modified_capture (state : State.state) env (target : Syntax.expression) =
+  let at : Source.origin = Written target.id in
+  let refuse declaration name ~is_captured =
+    State.report state (Unmodifiable_capture { at; name; is_captured });
+    declaration
+  in
+  let is_modifying_function id =
+    match Hashtbl.find_opt state.locals id with
+    | Some local -> Types.may_modify_captures (State.normalize state local.type_)
+    | None -> false
+  in
+  match target.kind with
+  | Name name -> (
+      match (State.find_target state name, Modes.find_immutable_name state name) with
+      | Some (Local id), None -> Some id
+      | Some (Local id), Some (Captured _) -> refuse (Some id) name.text ~is_captured:true
+      | Some (Local id), Some _ when is_modifying_function id -> Some id
+      | Some (Local id), Some _ -> refuse (Some id) name.text ~is_captured:false
+      | _ -> refuse None name.text ~is_captured:false)
+  | Self_value -> (
+      let self = Some state.definition.id in
+      match Modes.find_immutable state env target with
+      | None -> self
+      | Some (Captured _) -> refuse self "self" ~is_captured:true
+      | Some _ -> refuse self "self" ~is_captured:false)
+  | _ ->
+      State.report state (Modified_capture_not_variable { at });
+      None
+
 and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
-    (parameters : Syntax.lambda_parameter list) body =
+    (parameters : Syntax.lambda_parameter list) (modifies : Syntax.expression list) body =
+  let modified =
+    List.sort_uniq compare (List.filter_map (check_modified_capture state env) modifies)
+  in
+  if modified <> [] then Hashtbl.replace state.modified_captures value.id modified;
   let locals_read_before = state.locals_read in
   state.lambdas <- value.id :: state.lambdas;
   let annotations =
@@ -412,9 +445,21 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
             uses = Unify.make_fresh_capability_variable state.unifier;
             costs = [];
             modifies = [];
+            may_modify_captures = false;
           }
   in
   state.lambdas <- List.tl state.lambdas;
+  if modified <> [] then begin
+    let is_passed_to_modifying_parameter =
+      Hashtbl.mem state.call_arguments value.id
+      &&
+      match Option.map (Conversions.read_expected_head state) expected with
+      | Some expected_type -> Types.may_modify_captures expected_type
+      | None -> false
+    in
+    if not is_passed_to_modifying_parameter then
+      State.report state (Misplaced_modifying_lambda { at = Written value.id })
+  end;
   let rec list_newer acc list =
     if list == locals_read_before then acc
     else match list with [] -> acc | id :: rest -> list_newer (id :: acc) rest
@@ -424,7 +469,7 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
   let captures =
     List.fold_left
       (fun acc id -> if is_outer id && not (List.mem id acc) then acc @ [ id ] else acc)
-      [] read
+      [] (read @ modified)
   in
   State.elaborate state value.id
     (Lambda
@@ -438,6 +483,7 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
                  | Some local -> (id, Declared { origin = id; name = local.name })
                  | None -> State.raise_bug "a lambda captures a local that nothing declares")
              captures;
+         modified;
        });
   result
 

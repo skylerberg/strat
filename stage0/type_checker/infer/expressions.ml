@@ -189,7 +189,8 @@ and check_expression_kind state env ?expected (value : Syntax.expression) : Type
       type_
   | List items -> Values.check_list_literal state env ?expected value items
   | Map entries -> Values.check_map_literal state env ?expected value entries
-  | Lambda { parameters; body } -> Values.check_lambda state env ?expected value parameters body
+  | Lambda { parameters; modifies; body } ->
+      Values.check_lambda state env ?expected value parameters modifies body
   | If { condition = test; then_; else_ } -> Values.check_if state env ?expected test then_ else_
   | Match { scrutinees; arms } -> Values.match_ state env ?expected scrutinees arms
   | Provide { implementations; body } ->

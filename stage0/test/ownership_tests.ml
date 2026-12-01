@@ -2202,3 +2202,28 @@ let () =
         \  bad(mut s)\n\
          }\n"
         "ownership.undeclared_change")
+
+let () =
+  Harness.test "a lambda cannot modify a variable that another argument of its call uses" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.lambda_modifying_a_variable_another_argument_uses
+        "ownership.conflicting_loan");
+  Harness.test "a variable that a lambda modifies is usable after the call" (fun () ->
+      expect_fine Fixtures.Ownership.lambda_modifying_a_variable_read_after_the_call);
+  Harness.test "a branch cannot read a variable that another branch modifies through a lambda"
+    (fun () ->
+      expect_one_diagnostic
+        Fixtures.Ownership.branch_reading_a_variable_another_branch_modifies_through_a_lambda
+        "ownership.data_race");
+  Harness.test "two branches cannot call a function that may modify its captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.capture_modifying_function_called_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "a parallel for cannot call a function that may modify its captures" (fun () ->
+      expect_one_diagnostic ~says:"which may modify what it captured"
+        Fixtures.Ownership.capture_modifying_function_called_in_a_parallel_for "ownership.data_race");
+  Harness.test "a function that may modify its captures is called and passed on in sequence"
+    (fun () -> expect_fine Fixtures.Ownership.capture_modifying_function_used_in_sequence);
+  Harness.test "a lambda reinitializes a variable that it modifies before it returns" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.lambda_moving_out_of_a_variable_it_modifies
+        "ownership.not_reinitialized";
+      expect_fine Fixtures.Ownership.lambda_reinitializing_a_variable_it_moves_out_of)

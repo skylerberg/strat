@@ -520,6 +520,11 @@ let describe : Interface.t -> Nodes.description = function
               "`view` applies to a `String` and to a `List`, and this type is `%s`. A value of \
                another type is viewed by a read-only parameter, a `let`, or a lending method."
               (Types.show type_)))
+  | Misplaced_captures_clause { at = origin } ->
+      make Misplaced_captures_clause (Build.at origin)
+        (say
+           "`modifies captures` belongs on the type of a function's parameter. A function of that \
+            type is only called or passed on, never stored or returned.")
   | Indexed_modified_part { at = origin } ->
       make Not_a_field_path (Build.at origin)
         (say

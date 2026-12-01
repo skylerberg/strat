@@ -189,7 +189,7 @@ let check_body context (actions : Actions.t) moves =
       let at = here.origin in
       match step.action with
       | Read place -> ignore (check_use here place)
-      | Mutate { place; modified } ->
+      | Mutate { place; modified; _ } ->
           if not (check_use here place) then check_mutations here modified ~verb:Be_passed_mut
       | Assign place -> check_mutations here [ place ] ~verb:Be_assigned
       | Move { place; type_; is_returned; is_captured } -> (
@@ -416,21 +416,21 @@ let check_body context (actions : Actions.t) moves =
         let list_viewed place = list_viewed_places here [ Copy_of_view_in place ] in
         match step.action with
         | Read place -> uses := (place :: list_viewed place) @ !uses
-        | Mutate { place; modified } ->
+        | Mutate { place; modified; through_function } ->
             uses := (place :: list_viewed place) @ !uses;
             List.iter
               (fun part ->
                 uses := (part :: list_viewed part) @ !uses;
-                mutations := (part, here.origin) :: !mutations)
+                mutations := (part, here.origin, through_function) :: !mutations)
               modified
-        | Assign place -> mutations := (place, here.origin) :: !mutations
+        | Assign place -> mutations := (place, here.origin, false) :: !mutations
         | Move { place; type_; is_returned; is_captured } -> (
             uses := place :: !uses;
             match
               Move_rules.decide_move context place ~origin:here.origin ~type_ ~is_returned
                 ~is_captured
             with
-            | Moves -> mutations := (place, here.origin) :: !mutations
+            | Moves -> mutations := (place, here.origin, false) :: !mutations
             | Reads | Refused _ -> ())
         | Move_out_of_lent | Bind _ | Yield_point _ | Bind_views _ | Store _ | Return_view _
         | Drop _ | Bind_lent_part | Pass_owned_function _ | Start_loan _ | End_loans _ | Arguments _
@@ -447,9 +447,9 @@ let check_body context (actions : Actions.t) moves =
           List.iteri
             (fun other (other_mutations, other_uses) ->
               if other <> index then
-                let used = other_uses @ List.map fst other_mutations in
+                let used = other_uses @ List.map (fun (place, _, _) -> place) other_mutations in
                 List.iter
-                  (fun (place, origin) ->
+                  (fun (place, origin, through_function) ->
                     List.iter
                       (fun used_place ->
                         if not (Hashtbl.mem reported_origins origin) then
@@ -461,6 +461,7 @@ let check_body context (actions : Actions.t) moves =
                                      at = origin;
                                      schedule;
                                      place = Context.find_place context place;
+                                     through_function;
                                    })))
                       used)
                   mutations)
@@ -475,7 +476,7 @@ let check_body context (actions : Actions.t) moves =
           | Bind locals -> iteration_locals := locals @ !iteration_locals
           | _ -> ());
       List.iter
-        (fun ((place : Place.t), origin) ->
+        (fun ((place : Place.t), origin, through_function) ->
           let is_outside_iteration =
             match place.root with
             | Constant _ | Environment | Local Self -> true
@@ -483,7 +484,14 @@ let check_body context (actions : Actions.t) moves =
             | Temporary local -> not (List.mem local temporaries)
           in
           if is_outside_iteration then
-            Context.report context (Iteration_data_race { at = origin; schedule }))
+            Context.report context
+              (Iteration_data_race
+                 {
+                   at = origin;
+                   schedule;
+                   called =
+                     (if through_function then Some (Context.find_place context place) else None);
+                 }))
         (fst (list_effects body)))
     actions.fork_join_loops
 

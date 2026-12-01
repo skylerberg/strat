@@ -19,7 +19,7 @@ type action =
   | Read of Place.t
   | Move of { place : Place.t; type_ : Types.ty; is_returned : bool; is_captured : bool }
   | Move_out_of_lent
-  | Mutate of { place : Place.t; modified : Place.t list }
+  | Mutate of { place : Place.t; modified : Place.t list; through_function : bool }
   | Assign of Place.t
   | Bind of Mir.source_local list
   | Yield_point of { views : view list; parts : Place.t list; forwarded : view list }

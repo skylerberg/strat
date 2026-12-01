@@ -818,3 +818,21 @@ let () =
       Parse_support.expect_statement
         "match event {\n  Click => clicks += 1\n  Done =>\n    finish()\n}"
         "(match (event) (=> Click (+= clicks 1)) (=> Done (call finish)))")
+
+let () =
+  let expect_expression text expected =
+    Parse_support.expect_statement ("let x = " ^ text) ("(let x " ^ expected ^ ")")
+  in
+  let expect_type text expected =
+    Parse_support.expect_definition
+      ("fn f(value: " ^ text ^ ") {}")
+      ("(fn f ((value: " ^ expected ^ ")) (block))")
+  in
+  Harness.test "a lambda lists the captured variables that it modifies" (fun () ->
+      expect_expression "fn(item) modifies total, seen { item }"
+        "(fn (item) (modifies total seen) (block item))");
+  Harness.test "a function type that modifies captures names no input" (fun () ->
+      expect_type "(fn(Item) modifies captures)" "(fn (Item) (modifies captures))");
+  Harness.test "a function type modifies captures and parts of its inputs" (fun () ->
+      expect_type "(fn(items: mut List[Item]) modifies items[..], captures)"
+        "(fn (items: mut List[Item]) (modifies ([] items (.. _ _))) (modifies captures))")

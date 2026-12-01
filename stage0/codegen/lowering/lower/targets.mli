@@ -29,7 +29,7 @@ val lower_nested_function :
   Lowering.state ->
   function_type:Ground.function_type ->
   output:Types.result option ->
-  captures:(Lowered.place * Ground.ty) list ->
+  captures:(Lowered.place * Ground.ty * bool) list ->
   body:
     (Lowering.state ->
     captures:Lowered.place list ->

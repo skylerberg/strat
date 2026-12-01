@@ -880,7 +880,7 @@ and walk_lambda walk state body (captures : Mir.capture list) =
   let start =
     List.fold_left2
       (fun start local (capture : Mir.capture) ->
-        assign start local (relate_place state capture.place))
+        if capture.is_modified then start else assign start local (relate_place state capture.place))
       empty_state lambda.captures captures
   in
   let start =

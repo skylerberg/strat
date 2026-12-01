@@ -49,11 +49,16 @@ type callee = { target : operand target; uses : Types.capability_set }
 
 type function_argument =
   | Function_reference of { path : Path.t; origin : Source.origin }
-  | Lambda_expression of { body : int; origin : Source.origin; type_ : Types.ty }
+  | Lambda_expression of {
+      body : int;
+      origin : Source.origin;
+      type_ : Types.ty;
+      modified_captures : place list;
+    }
 
 type argument = { mode : Language.Mode.t; value : operand; function_ : function_argument option }
 type call = { callee : callee; arguments : argument list; node : node; origin : Source.origin }
-type capture = { local : source_local; type_ : Types.ty; place : place }
+type capture = { local : source_local; type_ : Types.ty; place : place; is_modified : bool }
 
 type yielded =
   | Part of operand

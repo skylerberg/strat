@@ -63,8 +63,17 @@ type t =
     }
   | Lent_owned_part of { at : Source.origin; part : root }
   | Lent_other_parameter of { at : Source.origin; root : root }
-  | Branch_data_race of { at : Source.origin; schedule : Language.Loop_mode.t; place : place }
-  | Iteration_data_race of { at : Source.origin; schedule : Language.Loop_mode.t }
+  | Branch_data_race of {
+      at : Source.origin;
+      schedule : Language.Loop_mode.t;
+      place : place;
+      through_function : bool;
+    }
+  | Iteration_data_race of {
+      at : Source.origin;
+      schedule : Language.Loop_mode.t;
+      called : place option;
+    }
   | Lent_element_race of {
       at : Source.origin;
       schedule : Language.Loop_mode.t;

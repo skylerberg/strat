@@ -103,6 +103,8 @@ type state = {
   yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
   mutable lambdas : Syntax.id list;
+  modified_captures : (Syntax.id, Syntax.id list) Hashtbl.t;
+  call_arguments : (Syntax.id, unit) Hashtbl.t;
   mutable unsolved : Catalog.reported option;
   mutable capability_constraints : subset_constraint list;
   mutable capability_solution : (int, Types.capability_set) Hashtbl.t option;
@@ -125,6 +127,12 @@ let reject_in_formula state env at construct =
 
 let read_context state = state.unifier.mode.context
 let contains state ~outer ~inner = Source.Node_order.contains state.order ~outer ~inner
+
+let lists_modified_capture state ~lambda declaration =
+  match Hashtbl.find_opt state.modified_captures lambda with
+  | Some declarations -> List.mem declaration declarations
+  | None -> false
+
 let compare_in_source_order state left right = Source.Node_order.compare state.order left right
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Infer" format
 let make_error_type state diagnostic = Types.Error (add_diagnostic state diagnostic)
@@ -395,8 +403,15 @@ let rec diverges ~is_never (written : Syntax.statement) =
   | Parallel body | Concurrent body -> List.exists (diverges ~is_never) body.statements
   | _ -> false
 
+let holds_modifying_function state type_ = Types.exists Types.may_modify_captures (zonk state type_)
+
 let declare state (name : Syntax.name) type_ ~binding ~mode =
   Hashtbl.replace state.locals name.id { name = name.text; type_; binding; mode };
+  if binding <> Parameter then
+    check_when_final state (fun () ->
+        if holds_modifying_function state type_ then
+          report state
+            (Copied_modifying_function { at = Written name.id; copy = Bound_copy name.text }));
   state.tables.local_types.(name.id) <- Some type_;
   let frame = read_current_frame state in
   frame.bindings <- name.id :: frame.bindings;

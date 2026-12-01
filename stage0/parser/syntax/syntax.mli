@@ -39,6 +39,7 @@ and function_type = {
   inputs : function_input list;
   output : type_expression option;
   clauses : clause list;
+  may_modify_captures : bool;
 }
 
 and function_input = { name : name option; mode : mode option; type_ : type_expression }
@@ -121,7 +122,7 @@ and expression_kind =
   | Parenthesized of expression
   | List of expression list
   | Map of (expression * expression) list
-  | Lambda of { parameters : lambda_parameter list; body : block }
+  | Lambda of { parameters : lambda_parameter list; modifies : expression list; body : block }
   | If of { condition : expression; then_ : block; else_ : else_branch option }
   | Match of { scrutinees : expression list; arms : arm list }
   | Provide of { implementations : expression list; body : block }

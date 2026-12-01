@@ -19,7 +19,7 @@ type action =
   | Read of Place.t
   | Move of { place : Place.t; type_ : Types.ty; is_returned : bool; is_captured : bool }
   | Move_out_of_lent
-  | Mutate of { place : Place.t; modified : Place.t list }
+  | Mutate of { place : Place.t; modified : Place.t list; through_function : bool }
   | Assign of Place.t
   | Bind of Mir.source_local list
   | Yield_point of { views : view list; parts : Place.t list; forwarded : view list }
@@ -361,11 +361,44 @@ let borrow_mut builder (operand : Mir.operand) =
   Option.iter
     (fun origin ->
       Option.iter
-        (fun place -> emit builder (Mutate { place; modified = [ place ] }) origin)
+        (fun place ->
+          emit builder (Mutate { place; modified = [ place ]; through_function = false }) origin)
         (find_reached_place (access_argument builder Mut operand)))
     (find_operand_origin operand)
 
+let find_modifying_function_place builder (operand : Mir.operand) =
+  match find_operand_type operand with
+  | Some type_ when Types.may_modify_captures type_ -> find_lent_place builder Read operand
+  | Some _ | None -> None
+
+let list_places_modified_by builder ({ value; function_; _ } : Mir.argument) =
+  match function_ with
+  | Some (Lambda_expression { modified_captures; origin; _ }) ->
+      List.map
+        (fun place -> (place, origin, false))
+        (List.filter_map (track_place builder) modified_captures)
+  | Some (Function_reference _) | None -> (
+      match (find_modifying_function_place builder value, find_operand_origin value) with
+      | Some place, Some origin -> [ (place, origin, true) ]
+      | _ -> [])
+
 let emit_call builder (call : Mir.call) origin =
+  (match call.callee.target with
+  | Indirect callee -> (
+      match (find_modifying_function_place builder callee, find_operand_origin callee) with
+      | Some place, Some callee_origin ->
+          emit builder
+            (Mutate { place; modified = [ place ]; through_function = true })
+            callee_origin
+      | _ -> ())
+  | Function _ | Trait_method _ | Capability_method _ | Intrinsic _ -> ());
+  List.iter
+    (fun argument ->
+      List.iter
+        (fun (place, argument_origin, through_function) ->
+          emit builder (Mutate { place; modified = [ place ]; through_function }) argument_origin)
+        (list_places_modified_by builder argument))
+    call.arguments;
   List.iteri
     (fun position ({ mode; value; _ } : Mir.argument) ->
       if mode = Mut then
@@ -378,25 +411,40 @@ let emit_call builder (call : Mir.call) origin =
                   | Some parts -> List.map fst parts
                   | None -> [ place ]
                 in
-                emit builder (Mutate { place; modified }) argument_origin)
+                emit builder (Mutate { place; modified; through_function = false }) argument_origin)
               (find_reached_place (access_argument builder Mut value)))
           (find_operand_origin value))
     call.arguments;
   let borrowed_arguments =
     List.concat
       (List.mapi
-         (fun position ({ mode; value; _ } : Mir.argument) ->
-           match (find_lent_place builder mode value, find_operand_origin value) with
-           | Some place, Some origin ->
-               let modified =
-                 if mode = Mut then
-                   match find_modified_parts builder call.callee position value place with
-                   | Some parts -> List.map fst parts
-                   | None -> [ place ]
-                 else []
-               in
-               [ { place; modified; mode; origin; position } ]
-           | _ -> [])
+         (fun position ({ mode; value; function_ } as argument : Mir.argument) ->
+           let modified_places =
+             List.map (fun (place, _, _) -> place) (list_places_modified_by builder argument)
+           in
+           let passed =
+             match (find_lent_place builder mode value, find_operand_origin value) with
+             | Some place, Some origin ->
+                 let modified =
+                   if mode = Mut then
+                     match find_modified_parts builder call.callee position value place with
+                     | Some parts -> List.map fst parts
+                     | None -> [ place ]
+                   else if List.mem place modified_places then [ place ]
+                   else []
+                 in
+                 [ { place; modified; mode; origin; position } ]
+             | _ -> []
+           in
+           let captured =
+             match function_ with
+             | Some (Lambda_expression { origin; _ }) ->
+                 List.map
+                   (fun place -> { place; modified = [ place ]; mode = Mut; origin; position })
+                   modified_places
+             | Some (Function_reference _) | None -> []
+           in
+           passed @ captured)
          call.arguments)
   in
   let view_arguments =
@@ -513,8 +561,10 @@ let compute_rvalue_held builder (value : Mir.rvalue) : held =
   | Lambda { captures; _ } ->
       make_value
         (Borrow_of { root = Environment; steps = [] }
-        :: List.map
-             (fun (capture : Mir.capture) -> Borrow_of { root = Local capture.local; steps = [] })
+        :: List.filter_map
+             (fun (capture : Mir.capture) ->
+               if capture.is_modified then None
+               else Some (Borrow_of { root = Local capture.local; steps = [] }))
              captures)
 
 let emit_bound_value builder (local : Mir.local) (source_local : Mir.source_local)
@@ -769,7 +819,7 @@ let pull builder (iteration : Mir.iteration) origin =
             | Some parts -> List.map fst parts
             | None -> [ tracked ]
           in
-          emit builder (Mutate { place = tracked; modified }) origin)
+          emit builder (Mutate { place = tracked; modified; through_function = false }) origin)
         (track_place builder cursor)
   | Range _ -> ()
 
@@ -815,7 +865,10 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
         uses;
       let lent = List.concat_map (list_lent_places builder) (list_leaves part) in
       if mode = Mut then begin
-        List.iter (fun place -> emit builder (Mutate { place; modified = [ place ] }) origin) lent;
+        List.iter
+          (fun place ->
+            emit builder (Mutate { place; modified = [ place ]; through_function = false }) origin)
+          lent;
         let borrowed_arguments =
           List.mapi
             (fun position place -> { place; modified = [ place ]; mode; origin; position })
@@ -872,8 +925,8 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
         List.filter_map
           (fun local ->
             match body.locals.(local).kind with
-            | Source { local = core; _ } -> Some core
-            | Temporary | Lent _ -> None)
+            | Source { local = core; mode = Read | Own; _ } -> Some core
+            | Source { mode = Mut; _ } | Temporary | Lent _ -> None)
           body.captures;
       held = Hashtbl.create 32;
       returned_temporaries = list_returned_temporaries body;

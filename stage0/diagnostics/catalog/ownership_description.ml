@@ -263,14 +263,34 @@ let describe : Ownership.t -> Nodes.description = function
               " while the part is lent. A method lends a part of its first parameter, a copy of a \
                `Plain` value, or a whole value that it made.";
           ])
-  | Branch_data_race { at = origin; schedule; place } ->
+  | Branch_data_race { at = origin; schedule; place; through_function = false } ->
       make Data_race (Build.at origin)
         (Description.Text
            (Printf.sprintf "Data race: one branch of this `%s` block mutates "
               (show_schedule schedule))
          :: code_of (show_place place)
         @ [ Text ", and another branch uses it." ])
-  | Iteration_data_race { at = origin; schedule } ->
+  | Branch_data_race { at = origin; schedule; place; through_function = true } ->
+      make Data_race (Build.at origin)
+        (Description.Text
+           (Printf.sprintf "Data race: one branch of this `%s` block calls or passes on "
+              (show_schedule schedule))
+         :: code_of (show_place place)
+        @ [
+            Text
+              ", which may modify what it captured, and another branch uses it. Call it in \
+               sequence instead.";
+          ])
+  | Iteration_data_race { at = origin; schedule; called = Some place } ->
+      make Data_race (Build.at origin)
+        (Description.Text
+           (Printf.sprintf
+              "Data race: the iterations of a `%s for` run at the same time, and each calls or \
+               passes on "
+              (show_schedule schedule))
+         :: code_of (show_place place)
+        @ [ Text ", which may modify what it captured. Use a sequential `for`." ])
+  | Iteration_data_race { at = origin; schedule; called = None } ->
       make Data_race (Build.at origin)
         [
           Text

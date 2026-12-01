@@ -335,7 +335,9 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
         ~captures:
           (List.map
              (fun (capture : Mir.capture) ->
-               (Mir_places.lower_place state capture.place, Lowering.ground state capture.type_))
+               ( Mir_places.lower_place state capture.place,
+                 Lowering.ground state capture.type_,
+                 capture.is_modified ))
              captures)
         ~body:(fun inner ~captures:capture_places parameter_places ->
           inner.frame <-

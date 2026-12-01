@@ -1558,8 +1558,11 @@ sum type via `match`.
   annotate parameters (`let halve = fn(x: Int64) { x / 2 }`). Return types are
   inferred from the body.
 - Lambdas capture variables from their enclosing scope **read-only**
-  (`error[types.not_assignable]` on mutating a capture); a lambda parameter may
-  be `mut` when the expected function type allows it.
+  (`error[types.not_assignable]` on mutating a capture) unless the lambda
+  lists them in `modifies`: `fn(item) modifies total { total += item }`. Such
+  a lambda is passed only to a parameter whose type says `modifies captures`,
+  which the callee calls one call at a time. A lambda parameter may be `mut`
+  when the expected function type allows it.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer
   loops.
@@ -1573,6 +1576,7 @@ sum type via `match`.
 | `(fn(String) uses Console)` | Function using `Console` |
 | `(fn(String) uses RunForever)` | Potentially diverging function |
 | `(fn(Item) uses generic Granted)` | Callback with polymorphic capabilities |
+| `(fn(Item) modifies captures)` | Callback that may modify the variables it captured |
 | `(fn(Int64) -> Bool cost time O(1))` | Constant-time predicate |
 | `(fn(x: E) -> Out requires P ensures Q)` | Callback with contract clauses |
 

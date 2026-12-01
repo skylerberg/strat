@@ -349,6 +349,23 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
         (fun (_, required) -> Facts.assume inside required)
         (Callbacks.read_requires stated arguments);
       let counters, inside = Counters.enter_lambda inside function_type written.code in
+      let modified_captures =
+        List.filter_map
+          (fun capture ->
+            match written.code.locals.(capture).kind with
+            | Source { local; mode = Mut; _ } ->
+                Some (local, Encoding.substitute_type frame written.code.locals.(capture).type_)
+            | Source _ | Temporary | Lent _ -> None)
+          written.code.captures
+      in
+      let inside =
+        List.fold_left
+          (fun inside (local, capture_type) ->
+            let entry = Encoding.arrive inside "capture" capture_type in
+            Validity.assume_valid inside capture_type entry;
+            State.update_local inside (Core_local local) entry)
+          inside modified_captures
+      in
       let mut_parameters =
         List.filter_map Fun.id
           (List.mapi
@@ -400,6 +417,14 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
                     ~moment:Lambda_mut_parameter)
                 (Locals.find_opt (Core_local local) exit_.locals))
             mut_parameters;
+          List.iter
+            (fun (local, capture_type) ->
+              Option.iter
+                (fun term ->
+                  Validity.check_valid exit_ location capture_type term ~deep:true
+                    ~moment:Lambda_modified_capture)
+                (Locals.find_opt (Core_local local) exit_.locals))
+            modified_captures;
           let finals = read_exits exit_ in
           let exit_values =
             List.mapi
@@ -443,7 +468,8 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
         | Some _ | None ->
             let term = Encoding.arrive frame "lambda" ty in
             let mode = if states_application then Application else Relation read_exits in
-            generalize_lambda frame ~capture_free function_type term execution mode;
+            if modified_captures = [] then
+              generalize_lambda frame ~capture_free function_type term execution mode;
             term
       in
       if states_application then link_logic_value term;

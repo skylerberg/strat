@@ -803,9 +803,54 @@ let describe : Inference.t -> Nodes.description = function
       make (code_of_mutation by) (Build.at origin)
         (say
            (Printf.sprintf
-              "A lambda cannot mutate its captures, and `%s` is from outside it. Return the new \
-               value instead, or use a loop."
+              "`%s` is captured from outside this lambda, which can mutate it only if it lists it, \
+               as in `fn(...) modifies %s { ... }`. Such a lambda is passed only to a parameter \
+               whose type says `modifies captures`; otherwise, return the new value or use a loop."
+              name name))
+  | Modified_capture_not_variable { at = origin } ->
+      make Not_a_variable (Build.at origin)
+        (say
+           "A lambda's `modifies` names whole variables that the lambda captures, such as `count` \
+            or `self`.")
+  | Unmodifiable_capture { at = origin; name; is_captured = true } ->
+      make Unmodifiable_capture (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` is captured by the enclosing lambda, which does not list it in its `modifies`. \
+               List `%s` there too."
+              name name))
+  | Unmodifiable_capture { at = origin; name; is_captured = false } ->
+      make Unmodifiable_capture (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` cannot be modified here. A lambda's `modifies` names a `var`, a `mut` \
+               parameter, `mut self`, or a parameter whose type says `modifies captures`."
               name))
+  | Misplaced_modifying_lambda { at = origin } ->
+      make Misplaced_modifying_lambda (Build.at origin)
+        (say
+           "This lambda modifies variables it captures, so it is passed only directly to a \
+            parameter whose function type says `modifies captures`. A parameter of another type \
+            may be called from parallel branches, which would race on those variables.")
+  | Unlisted_modifying_capture { at = origin; name } ->
+      make Unlisted_capture (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` may modify what it captured, so calling or passing it changes state outside \
+               this lambda. List `%s` in the lambda's `modifies`."
+              name name))
+  | Copied_modifying_function { at = origin; copy = Bound_copy name } ->
+      make Copied_modifying_function (Build.at origin)
+        (say
+           (Printf.sprintf
+              "`%s` would hold a function that may modify its captures. Such a function is called \
+               or passed only by its own name, so that no two names can call it at the same time."
+              name))
+  | Copied_modifying_function { at = origin; copy = Computed_copy } ->
+      make Copied_modifying_function (Build.at origin)
+        (say
+           "This expression gives a function that may modify its captures. Call it, or pass it, by \
+            the name of the parameter that holds it.")
   | Read_only_mutation { at = origin; by; name } ->
       make (code_of_mutation by) (Build.at origin)
         (say

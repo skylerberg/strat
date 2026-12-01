@@ -5205,3 +5205,18 @@ let () =
         \  }\n\
         \  from_temporary.saturating_add(from_binding)\n\
          }\n")
+
+let () =
+  Harness.test "a variable that a lambda modifies is unknown after the call" (fun () ->
+      expect_not_proven Fixtures.Prover.variable_a_lambda_modifies_is_unknown_after_the_call
+        "prover.ensures");
+  Harness.test "a variable that a lambda does not list keeps its value across the call" (fun () ->
+      expect_proven Fixtures.Prover.variable_a_lambda_does_not_list_keeps_its_value);
+  Harness.test "a lambda reads an unknown value of a variable that it modifies" (fun () ->
+      expect_not_proven Fixtures.Prover.lambda_reading_a_variable_it_modifies "prover.requires");
+  Harness.test "a callback that may modify its captures gives each call its own result" (fun () ->
+      expect_not_proven Fixtures.Prover.capture_modifying_callback_called_twice "prover.ensures";
+      expect_proven Fixtures.Prover.pure_callback_called_twice);
+  Harness.test "a lambda keeps the invariant of a variable that it modifies" (fun () ->
+      expect_not_proven Fixtures.Prover.lambda_breaking_the_invariant_of_a_variable_it_modifies
+        "prover.invariant")

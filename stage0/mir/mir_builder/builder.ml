@@ -668,27 +668,28 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
         | _ -> []
       in
       let index = lower_lambda builder ~origin ~modifies parameters captures body in
-      let* value =
-        hold
-          (Lambda
-             {
-               is_argument;
-               body = index;
-               captures =
-                 List.map
-                   (fun (capture : Core.capture) ->
-                     {
-                       Mir.local = capture.local;
-                       type_ = capture.type_;
-                       place =
-                         Emitter.make_local_place
-                           (Emitter.obtain_free_source builder capture.local ~type_:capture.type_
-                              ~origin);
-                     })
-                   captures;
-             })
+      let captures =
+        List.map
+          (fun (capture : Core.capture) ->
+            {
+              Mir.local = capture.local;
+              type_ = capture.type_;
+              place =
+                Emitter.make_local_place
+                  (Emitter.obtain_free_source builder capture.local ~type_:capture.type_ ~origin);
+              is_modified = capture.is_modified;
+            })
+          captures
       in
-      Some (value, Mir.Lambda_expression { body = index; origin; type_ = node.type_ })
+      let* value = hold (Lambda { is_argument; body = index; captures }) in
+      let modified_captures =
+        List.filter_map
+          (fun (capture : Mir.capture) -> if capture.is_modified then Some capture.place else None)
+          captures
+      in
+      Some
+        ( value,
+          Mir.Lambda_expression { body = index; origin; type_ = node.type_; modified_captures } )
   | Convert { conversion = Widen as conversion; value = converted } ->
       let* value, function_ = lower_function_expression builder converted ~is_argument in
       let* value =
@@ -1741,9 +1742,10 @@ and lower_lambda builder ~origin ~modifies (parameters : Core.pattern list)
           | Some { kind = Source { is_binding; _ }; _ } -> is_binding
           | _ -> false
         in
+        let mode : Language.Mode.t = if capture.is_modified then Mut else Read in
         let local =
           Emitter.allocate_local inner
-            (Source { local = capture.local; mode = Read; is_var = false; is_binding })
+            (Source { local = capture.local; mode; is_var = false; is_binding })
             capture.type_ origin
         in
         Emitter.add_source inner capture.local local;
