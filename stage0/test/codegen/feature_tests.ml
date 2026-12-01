@@ -327,6 +327,46 @@ let () =
         "test 0 passed\ntest 1 passed\n")
 
 let () =
+  Codegen_support.test "a function named like a string literal's constant builds beside it"
+    (fun () ->
+      Codegen_support.expect_output
+        "fn greet() -> String {\n\
+        \  \"hello\"\n\
+         }\n\n\
+         fn greet_bytes_0() -> Int64 {\n\
+        \  7\n\
+         }\n\n\
+         test \"both run\" {\n\
+        \  assert greet() == \"hello\"\n\
+        \  assert greet_bytes_0() == 7\n\
+         }\n"
+        "test 0 passed\n");
+  Codegen_support.test "functions of one name in modules `a.b`, `a__b`, and `my-dir` build apart"
+    (fun () ->
+      let modules = [ [ "a"; "b" ]; [ "a__b" ]; [ "my-dir" ] ] in
+      let files =
+        List.mapi
+          (fun index modules ->
+            ( ({ module_ = { Codegen_support.example with modules }; name = "value" } : Path.file),
+              Printf.sprintf
+                "fn value() -> Int64 {\n  %d\n}\n\ntest \"value %d\" {\n  assert value() == %d\n}\n"
+                index index index ))
+          modules
+      in
+      let database, backend = Codegen_support.load_files ~standard:[] files in
+      let tests =
+        List.concat_map
+          (fun modules ->
+            Codegen_support.list_tests_in database { Codegen_support.example with modules })
+          modules
+      in
+      match Backend.run_tests backend ~time_limit_ms:2000 tests with
+      | Ok records ->
+          Codegen_support.expect_string ~expected:"test 0 passed\ntest 1 passed\ntest 2 passed\n"
+            (Codegen_support.render_records records)
+      | Error failure -> Codegen_support.fail "%s" (Codegen_support.describe_failure failure))
+
+let () =
   Codegen_support.test "a value of a sum type of zero size echoes as its variant" (fun () ->
       Codegen_support.expect_output
         "type One = | Only\n\ntest \"echoes\" {\n  let _ = echo One.Only\n}\n"

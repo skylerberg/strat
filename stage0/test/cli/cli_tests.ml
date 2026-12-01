@@ -593,6 +593,16 @@ let () =
           ("geometry/truss.toml", make_manifest "acme.geometry");
         ]
         "The package name `acme` is the owner in `acme.geometry`");
+  test "a directory whose name is not a module's name is a problem" (fun () ->
+      let source = "fn value() -> Int64 {\n  1\n}\n" in
+      let files =
+        [ manifest; ("my-dir/x.truss", source); ("a__b/x.truss", source); ("a/b/x.truss", source) ]
+      in
+      expect_problem ~file:"my-dir" files "The directory is the module `my-dir`";
+      expect_problem ~file:"a__b" files "The directory is the module `a__b`";
+      let problems = list_problems files in
+      if List.length problems <> 2 then
+        fail "problems: [%s]" (String.concat "; " (List.map Project.show_problem problems)));
   test "two packages of a project cannot have one name" (fun () ->
       expect_problem ~file:"two/truss.toml"
         [

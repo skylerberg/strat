@@ -1,3 +1,2 @@
-val make_symbol : Lowered.Item.t -> string
-val make_type_name : Ground.ty -> string
-val mangle_path : Path.t -> string
+val render_reference :
+  ?item:Lowered.Item.t -> ?name_local:(Lowered.local -> string) -> C_text.reference -> string
