@@ -481,9 +481,9 @@ let check_defaults_without_body (state : Checking.state) (signature : Syntax.sig
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { default = Some default; _ } ->
+      | Parameter_declaration { default = Some default; _ } ->
           Checking.report state (Default_without_body { at = Written default.id; name = name.text })
-      | Named_parameter { default = None; _ } | Self_parameter _ | Parameter_error -> ())
+      | Parameter_declaration { default = None; _ } | Parameter_error -> ())
     signature.parameters
 
 let check_proof_bounds (state : Checking.state) (written : Syntax.type_head)

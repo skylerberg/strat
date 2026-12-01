@@ -388,11 +388,12 @@ let show_definition_name = function
   | Syntax.Plain_name name -> name.text
   | Member_name (head, name) -> show_type_head head ^ "." ^ name.text
 
+let show_receiver (receiver : Syntax.receiver) =
+  match receiver.mode with None -> "self" | Some written -> show_mode written ^ " self"
+
 let show_parameter (parameter : Syntax.parameter) =
   match parameter.kind with
-  | Self_parameter None -> "self"
-  | Self_parameter (Some written) -> show_mode written ^ " self"
-  | Named_parameter { name; mode = written; type_; default } ->
+  | Parameter_declaration { name; mode = written; type_; default } ->
       make_form (name.text ^ ":")
         [
           (match written with Some written -> show_mode written | None -> "");
@@ -404,7 +405,9 @@ let show_parameter (parameter : Syntax.parameter) =
 let show_signature (signature : Syntax.signature) =
   [
     show_definition_name signature.name ^ show_generics signature.generics;
-    make_form "" (list show_parameter signature.parameters);
+    make_form ""
+      (Option.to_list (Option.map show_receiver signature.receiver)
+      @ list show_parameter signature.parameters);
     (match signature.result with
     | Some (Returns type_) -> "-> " ^ show_type_expression type_
     | Some (Lends (written, type_)) -> "lends " ^ show_moded written type_

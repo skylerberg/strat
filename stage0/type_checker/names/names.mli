@@ -30,7 +30,7 @@ val show_key : key -> string
 val cover_names : Syntax.name list -> Source.origin Catalog.range
 val cover_path : Syntax.path -> Source.origin Catalog.range
 val extract_signature_name : Syntax.signature -> Syntax.name
-val classify_receiver : Syntax.parameter list -> Language.Mode.t option
+val classify_receiver : Syntax.signature -> Language.Mode.t option
 
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
 

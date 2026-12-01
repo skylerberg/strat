@@ -167,12 +167,12 @@ let check_parameters ?(lends = false) cursor (parameters : Syntax.parameter list
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { name; type_; default; _ } ->
+      | Parameter_declaration { name; type_; default; _ } ->
           if name.text = "result" then report cursor name.id Parameter_named_result;
           if lends && name.text = "final" then report cursor name.id Lending_parameter_named_final;
           check_types ~parameter:true cursor plain type_;
           Option.iter (check_expression cursor plain) default
-      | Self_parameter _ | Parameter_error -> ())
+      | Parameter_error -> ())
     parameters
 
 let rec check_trait_arguments cursor ~is_law_proof (trait_ : Syntax.path_type) =

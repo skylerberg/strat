@@ -820,10 +820,10 @@ let list_derived_methods = function
 let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_method =
   let builder = make_builder () in
   let writer = { builder; span = entry_span } in
-  let self_parameter ?mode () : Syntax.parameter = node writer (Syntax.Self_parameter mode) in
-  let named_parameter ?mode name type_ : Syntax.parameter =
+  let make_receiver () : Syntax.receiver = { mode = None; id = id writer } in
+  let make_parameter ?mode name type_ : Syntax.parameter =
     node writer
-      (Syntax.Named_parameter { name = lower_name writer name; mode; type_; default = None })
+      (Syntax.Parameter_declaration { name = lower_name writer name; mode; type_; default = None })
   in
   let make_ensures_identical body_expression : Syntax.clause list =
     if shape = No_body then []
@@ -844,7 +844,8 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
       {
         name = Plain_name (lower_name writer name);
         generics = [];
-        parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
+        receiver = Some (make_receiver ());
+        parameters = [ make_parameter "other" (self_type writer) ];
         result = Some (Returns (well_known_type writer Ordering));
         clauses =
           make_ensures_identical
@@ -883,7 +884,8 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
           {
             name = Plain_name (lower_name writer "equal");
             generics = [];
-            parameters = [ self_parameter (); named_parameter "other" (self_type writer) ];
+            receiver = Some (make_receiver ());
+            parameters = [ make_parameter "other" (self_type writer) ];
             result = Some (Returns (builtin_type writer Bool));
             clauses = ensures_clause;
           }
@@ -898,8 +900,8 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
           {
             name = Plain_name (lower_name writer "hash");
             generics = [];
-            parameters =
-              [ self_parameter (); named_parameter "hasher" (well_known_type writer Hasher) ];
+            receiver = Some (make_receiver ());
+            parameters = [ make_parameter "hasher" (well_known_type writer Hasher) ];
             result = Some (Returns (well_known_type writer Hasher));
             clauses = make_ensures_identical (build_hash_body writer shape);
           }
@@ -916,6 +918,7 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
           {
             name = Plain_name (lower_name writer "default");
             generics = [];
+            receiver = None;
             parameters = [];
             result = Some (Returns (self_type writer));
             clauses = [];
@@ -938,7 +941,8 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
           {
             name = Plain_name (lower_name writer "serialize");
             generics = [ sink_parameter ];
-            parameters = [ self_parameter (); named_parameter ~mode:Mut "sink" sink_type ];
+            receiver = Some (make_receiver ());
+            parameters = [ make_parameter ~mode:Mut "sink" sink_type ];
             result = None;
             clauses = [];
           }
@@ -965,7 +969,8 @@ let make_method_item ~type_item ~entry_span ~type_path ~generics ~shape derived_
           {
             name = Plain_name (lower_name writer "deserialize");
             generics = [ source_parameter ];
-            parameters = [ named_parameter ~mode:Mut "source" source_type ];
+            receiver = None;
+            parameters = [ make_parameter ~mode:Mut "source" source_type ];
             result = Some (Returns return_type);
             clauses = [];
           }

@@ -49,12 +49,11 @@ let cover_path (path : Syntax.path) = cover_names (path.modules @ [ path.last ])
 let extract_signature_name (signature : Syntax.signature) =
   match signature.name with Plain_name name | Member_name (_, name) -> name
 
-let classify_receiver (parameters : Syntax.parameter list) : Language.Mode.t option =
-  match parameters with
-  | { kind = Self_parameter None; _ } :: _ -> Some Read
-  | { kind = Self_parameter (Some Mut); _ } :: _ -> Some Mut
-  | { kind = Self_parameter (Some Own); _ } :: _ -> Some Own
-  | _ -> None
+let classify_receiver (signature : Syntax.signature) : Language.Mode.t option =
+  Option.map
+    (fun (receiver : Syntax.receiver) : Language.Mode.t ->
+      match receiver.mode with None -> Read | Some Mut -> Mut | Some Own -> Own)
+    signature.receiver
 
 type entry = { name : string; kind : named; visibility : visibility; generic : bool }
 

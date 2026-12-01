@@ -144,7 +144,7 @@ let check_method_names (lookups : Lookups.t) (declaration : Names.declaration)
       let is_forwarded_list_method (key : Names.key) =
         match lookups.names.read_definition key with
         | { kind = Function { signature; _ }; _ } -> (
-            match Names.classify_receiver signature.parameters with
+            match Names.classify_receiver signature with
             | Some (Read | Mut) -> true
             | Some Own | None -> false)
         | _ -> false

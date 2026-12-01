@@ -223,12 +223,12 @@ and pattern_field_kind = Named_field of name * pattern | Field of pattern | Rest
 type visibility = Internal | Public | Public_opaque
 type type_head = { path : path; generics : generic_parameter list; id : id }
 type definition_name = Plain_name of name | Member_name of type_head * name
+type receiver = { mode : mode option; id : id }
 
 type parameter = parameter_kind node
 
 and parameter_kind =
-  | Self_parameter of mode option
-  | Named_parameter of {
+  | Parameter_declaration of {
       name : name;
       mode : mode option;
       type_ : type_expression;
@@ -241,6 +241,7 @@ type result = Returns of type_expression | Lends of mode option * type_expressio
 type signature = {
   name : definition_name;
   generics : generic_parameter list;
+  receiver : receiver option;
   parameters : parameter list;
   result : result option;
   clauses : clause list;

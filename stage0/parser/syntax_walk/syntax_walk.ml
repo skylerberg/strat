@@ -274,11 +274,11 @@ let walk_definition_name visit = function
 
 let walk_parameter visit (parameter : Syntax.parameter) =
   match parameter.kind with
-  | Named_parameter { name; type_; default; _ } ->
+  | Parameter_declaration { name; type_; default; _ } ->
       visit.name name;
       walk_type_expression visit type_;
       Option.iter visit.expression default
-  | Self_parameter _ | Parameter_error -> ()
+  | Parameter_error -> ()
 
 let walk_signature visit (signature : Syntax.signature) =
   walk_definition_name visit signature.name;

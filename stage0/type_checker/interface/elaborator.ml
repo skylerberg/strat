@@ -975,16 +975,15 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
   let own = elaborate_generics context owner written.generics in
   let generics_ = head @ own in
   let receiver =
-    match written.parameters with
-    | { kind = Self_parameter mode; _ } :: _ ->
-        Option.map (fun self -> (elaborate_mode mode, self)) self_type
+    match (written.receiver, self_type) with
+    | Some { mode; _ }, Some self -> Some (elaborate_mode mode, self)
     | _ -> None
   in
   let parameters =
     List.filter_map
       (fun (parameter : Syntax.parameter) ->
         match parameter.kind with
-        | Named_parameter { name; mode; type_; default } ->
+        | Parameter_declaration { name; mode; type_; default } ->
             let mode = elaborate_mode mode in
             Some
               {
@@ -993,7 +992,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
                 type_ = elaborate_parameter_type context type_;
                 has_default = Option.is_some default;
               }
-        | Self_parameter _ | Parameter_error -> None)
+        | Parameter_error -> None)
       written.parameters
   in
   let output =
@@ -1156,9 +1155,9 @@ let elaborate_container (context : t) (path : Path.t) (definition : Syntax.defin
                     List.filter_map
                       (fun (parameter : Syntax.parameter) ->
                         match parameter.kind with
-                        | Named_parameter { name; type_; _ } ->
+                        | Parameter_declaration { name; type_; _ } ->
                             Some (name.text, elaborate_type context type_)
-                        | Self_parameter _ | Parameter_error -> None)
+                        | Parameter_error -> None)
                       law.parameters )
             | Associated_type _ | Associated_capability _ | Trait_member_error -> None)
           members
@@ -1358,14 +1357,14 @@ let list_methods (lookups : Lookups.elaboration) key =
           Some
             {
               Types.method_name = name;
-              method_receiver = Names.classify_receiver signature.parameters;
+              method_receiver = Names.classify_receiver signature;
               provided = true;
             }
       | Method { name; _ }, { kind = Method_declaration signature; _ } ->
           Some
             {
               Types.method_name = name;
-              method_receiver = Names.classify_receiver signature.parameters;
+              method_receiver = Names.classify_receiver signature;
               provided = false;
             }
       | _ -> None)
@@ -1587,7 +1586,14 @@ let elaborate_definition (lookups : Lookups.elaboration) (key : Names.key) =
                    })
           | Theorem { name; generics; parameters; clauses; _ } ->
               let signature : Syntax.signature =
-                { name = Plain_name name; generics; parameters; result = None; clauses }
+                {
+                  name = Plain_name name;
+                  generics;
+                  receiver = None;
+                  parameters;
+                  result = None;
+                  clauses;
+                }
               in
               let elaborated, _ =
                 elaborate_signature context ~owner:path ~head:[] ~self_type:None signature

@@ -64,7 +64,7 @@ let declare_parameters state (written : Syntax.parameter list) (signature : Type
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { name; _ } -> (
+      | Parameter_declaration { name; _ } -> (
           match
             List.find_opt
               (fun (info : Types.parameter_info) -> info.name = name.text)
@@ -72,7 +72,7 @@ let declare_parameters state (written : Syntax.parameter list) (signature : Type
           with
           | Some info -> State.declare state name info.type_ ~binding:Parameter ~mode:info.mode
           | None -> ())
-      | Self_parameter _ | Parameter_error -> ())
+      | Parameter_error -> ())
     written
 
 let classify_self_mode (signature : Types.signature) =
@@ -102,7 +102,8 @@ let check_callback_contracts state env (written : Syntax.parameter list)
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { name; type_ = { kind = Function_type { inputs; clauses; _ }; _ }; _ }
+      | Parameter_declaration
+          { name; type_ = { kind = Function_type { inputs; clauses; _ }; _ }; _ }
         when List.for_all (fun (input : Syntax.function_input) -> Option.is_some input.name) inputs
              && List.exists
                   (fun (clause : Syntax.clause) ->
@@ -140,7 +141,7 @@ let check_defaults state env (written : Syntax.parameter list) (signature : Type
   List.iter
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { name; default; _ } -> (
+      | Parameter_declaration { name; default; _ } -> (
           match
             ( List.find_opt
                 (fun (info : Types.parameter_info) -> info.name = name.text)
@@ -156,7 +157,7 @@ let check_defaults state env (written : Syntax.parameter list) (signature : Type
           | Some { has_default = true; _ }, None ->
               State.raise_bug "`%s` has no default, and its signature has one" name.text
           | (Some _ | None), _ -> ())
-      | Self_parameter _ | Parameter_error -> ())
+      | Parameter_error -> ())
     written
 
 let make_function_env (signature : Types.signature) : State.env =
@@ -279,11 +280,11 @@ let check_contract_parts (state : State.state)
               List.iter
                 (fun (parameter : Syntax.parameter) ->
                   match parameter.kind with
-                  | Named_parameter { name; type_; _ } ->
+                  | Parameter_declaration { name; type_; _ } ->
                       State.declare state name
                         (Interface.Elaborator.elaborate_type (State.read_context state) type_)
                         ~binding:Let ~mode:Language.Mode.Read
-                  | _ -> ())
+                  | Parameter_error -> ())
                 law.parameters;
               List.iter
                 (fun (requirement : Syntax.expression) ->

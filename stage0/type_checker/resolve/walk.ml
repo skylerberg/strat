@@ -912,8 +912,8 @@ let list_parameter_types (parameters : Syntax.parameter list) =
   List.filter_map
     (fun (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { type_; _ } -> Some type_
-      | Self_parameter _ | Parameter_error -> None)
+      | Parameter_declaration { type_; _ } -> Some type_
+      | Parameter_error -> None)
     parameters
 
 let resolve_generics state scope ~(owner : Path.t) (generics : Syntax.generic_parameter list) =
@@ -949,14 +949,14 @@ let resolve_parameters state scope (parameters_ : Syntax.parameter list) =
   List.fold_left
     (fun scope (parameter : Syntax.parameter) ->
       match parameter.kind with
-      | Named_parameter { name; type_; default; _ } ->
+      | Parameter_declaration { name; type_; default; _ } ->
           resolve_type_expression state scope type_;
           Option.iter
             (fun default ->
               run_in_section state Contract (fun () -> resolve_expression state scope default))
             default;
           declare_parameter state scope name
-      | Self_parameter _ | Parameter_error -> scope)
+      | Parameter_error -> scope)
     scope parameters_
 
 let resolve_result state scope = function
@@ -1043,8 +1043,8 @@ let find_law_parameters lookups (trait : Path.t) law =
                 (List.filter_map
                    (fun (parameter : Syntax.parameter) ->
                      match parameter.kind with
-                     | Named_parameter { name; _ } -> Some name.text
-                     | Self_parameter _ | Parameter_error -> None)
+                     | Parameter_declaration { name; _ } -> Some name.text
+                     | Parameter_error -> None)
                    written_law.parameters)
           | _ -> None)
         members

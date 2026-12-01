@@ -1936,12 +1936,7 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
   List.filter_map
     (fun (parameter : Syntax.parameter) : Core.parameter option ->
       match parameter.kind with
-      | Self_parameter _ ->
-          Option.map
-            (fun (mode, type_) : Core.parameter ->
-              { local = Self; mode; type_; default = None; callback_contract = None })
-            signature.receiver
-      | Named_parameter { name; default; type_; _ } ->
+      | Parameter_declaration { name; default; type_; _ } ->
           Option.map
             (fun (info : Types.parameter_info) : Core.parameter ->
               let default = Option.map (build_expression form env) default in
@@ -1994,10 +1989,19 @@ let build_parameters form env (written : Syntax.parameter list) (signature : Typ
 let make_function_env (signature : Types.signature) =
   { output = Some signature.output; self = Option.map snd signature.receiver }
 
+let build_receiver (signature : Types.signature) : Core.parameter option =
+  Option.map
+    (fun (mode, type_) : Core.parameter ->
+      { local = Self; mode; type_; default = None; callback_contract = None })
+    signature.receiver
+
 let build_function_contract form (written : Syntax.signature) (signature : Types.signature) :
     Core.definition =
   let env = make_function_env signature in
-  let parameters = build_parameters form env written.parameters signature in
+  let parameters =
+    Option.to_list (build_receiver signature)
+    @ build_parameters form env written.parameters signature
+  in
   let contract = build_contract_clauses form env written.clauses in
   Function { parameters; contract; body = None }
 
@@ -2064,7 +2068,7 @@ let build_trait form ~self ~is_broken (members : Syntax.trait_member Syntax.node
                   List.filter_map
                     (fun (parameter : Syntax.parameter) : Core.parameter option ->
                       match parameter.kind with
-                      | Named_parameter { name; _ } ->
+                      | Parameter_declaration { name; _ } ->
                           Some
                             {
                               local = Declared { origin = name.id; name = name.text };
@@ -2073,7 +2077,7 @@ let build_trait form ~self ~is_broken (members : Syntax.trait_member Syntax.node
                               default = None;
                               callback_contract = None;
                             }
-                      | _ -> None)
+                      | Parameter_error -> None)
                     law.parameters
                 in
                 let requires = List.map (build_expression form env) law.requires in

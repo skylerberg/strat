@@ -50,6 +50,21 @@ let () =
       Parse_support.expect_error "fn f(self) {}" ~code:Misplaced_self ~at:"self");
   Harness.test "self only first" (fun () ->
       Parse_support.expect_error "fn T.f(x: Int64, self) {}" ~code:Misplaced_self ~at:"self");
+  Harness.test "a misplaced self is an erroneous parameter" (fun () ->
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.misplaced_self" ] "fn f(self) {}"
+        [ "(fn f (error) (block))" ];
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.misplaced_self" ]
+        "fn T.f(mut self, x: Int64, self) {}"
+        [ "(fn T.f (mut self (x: Int64) error) (block))" ];
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.misplaced_self" ]
+        "trait T {\n  law l(self) {}\n}"
+        [ "(trait T (law l (error) (block)))" ];
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.misplaced_self" ]
+        "theorem t(self) {}" [ "(theorem t (error) (block))" ]);
+  Harness.test "a self after a capability method's first parameter is reported once" (fun () ->
+      Parse_support.expect_recovered_definitions ~codes:[ "parser.misplaced_self" ]
+        "capability C {\n  fn f(x: Int64, self)\n}"
+        [ "(capability C (fn f ((x: Int64) error)))" ]);
   Harness.test "a parameter cannot be named result" (fun () ->
       Parse_support.expect_error "fn f(result: Int64) {}" ~code:Reserved_specification_name
         ~at:"result");

@@ -114,7 +114,7 @@ let list_array_methods_of_list (names : Names.lookups) declarations type_ =
     let is_forwarded (declaration : Names.declaration) =
       match names.read_definition declaration.key with
       | { kind = Function { signature; _ }; _ } -> (
-          match Names.classify_receiver signature.parameters with
+          match Names.classify_receiver signature with
           | Some (Read | Mut) -> true
           | Some Own | None -> false)
       | _ -> false
