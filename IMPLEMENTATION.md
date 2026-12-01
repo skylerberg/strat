@@ -799,7 +799,14 @@ develop as well as make it easier to bootstrap the compiler in parts.
   every fact read so far to `Logic.prune`. A fact whose premises, together
   with the premises of the goal, include a conjunct and its negation holds
   in every model of the negated goal, so `Logic.prune` drops it, then keeps
-  each remaining fact that names a symbol the goal reaches. A `match`
+  each remaining fact that names a symbol the goal reaches. A quantified
+  fact is kept only when the goal reaches every symbol of one of its
+  triggers, since E-matching instantiates it only at such a term. A
+  quantifier written in the code is kept when it names any symbol that the
+  goal reaches: the solver's pass with model-based instantiation uses it
+  without a ground term. `forall value in twins => value > 0` triggers on
+  `element`, which no other fact applies, and it is what proves
+  `twins.value > 0`. A `match`
   enters each arm under the negation of every earlier arm's test, so the
   query of one arm holds no fact of another. Without this, the query of
   the last of n arms holds the facts of all n, and the queries of a
@@ -1128,7 +1135,7 @@ stage0's database.
   duplicate or derived.
 - **A stage keys its result for a definition by the definition's
   `DefinitionId`.** No stage copies a definition's syntax:
-  `Program.read_definition` lends it from its file's tree.
+  `Program.read_definition` returns a view of it in its file's tree.
 - **A node's location is its definition and its node id.** `Program.locate`
   gives the node's span in its file. A value that refers to a node of
   another definition, such as `catalog_front.Node.InDefinition` or the

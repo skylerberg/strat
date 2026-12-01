@@ -151,7 +151,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Elif -> Elif
   | Misplaced_visibility _ -> Misplaced_visibility
   | Self_outside_method | Self_not_first | Self_in_capability -> Misplaced_self
-  | Lends_own -> Lends_own
+  | Lends_without_mut -> Lends_without_mut
   | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_loop_decreases ->
       Repeated_clause
   | Missing_body -> Missing_body
@@ -172,6 +172,8 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Let_else_brace -> Let_else_brace
   | Amortized_loop_cost -> Loop_cost_bound
   | Amortized_bound -> Amortized_bound
+  | Expected_loop_cost -> Loop_cost_bound
+  | Expected_bound -> Expected_bound
   | Float_pattern -> Float_pattern
   | Use_after_definition -> Use_after_definition
   | Lowest_operand | Chained _ | Mixed_and_or | Unordered_operators | Mixed_bitwise
@@ -405,10 +407,11 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A capability's methods take no `self`; they are called as `Capability.method(...)`, and \
          only an implementation's methods take `self`."
-  | Lends_own ->
+  | Lends_without_mut ->
       say
-        "A part a `lends` method lends stays with `self`, so it cannot be `own`. A method that \
-         hands over an owned value returns it with `->`."
+        "A lending method lends `mut` access to a part of its first parameter, written `lends mut \
+         T`. A method gives read access to a part by returning a view, as in `-> view T`, and \
+         hands over an owned value with `-> T`."
   | Repeated_uses ->
       say
         "A signature has at most one `uses` clause; list every capability in one, separated by \
@@ -501,6 +504,15 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
         "`amortized` applies only to an `O(...)` bound on `time`, `allocations`, or \
          `allocated_bytes`. Potential is credit spent on time or memory, so it pays for no calls, \
          and an exact count with `<=` or `==` cannot borrow from it."
+  | Expected_loop_cost ->
+      say
+        "A loop's `cost` bounds the loop's cost so far on every path, so it is never `expected`. \
+         The function's own `cost expected` averages over the seed."
+  | Expected_bound ->
+      say
+        "`expected` applies only to an `O(...)` bound on `time`, `allocations`, or \
+         `allocated_bytes`. An average over the seed bounds an amount, not a count of calls, and \
+         an exact count with `<=` or `==` holds for every seed or not at all."
   | Interpolated_pattern -> say "A string in a pattern cannot have interpolations."
   | Float_pattern ->
       say

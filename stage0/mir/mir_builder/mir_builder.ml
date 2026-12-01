@@ -92,7 +92,7 @@ let find_contract (definition : Core.definition) : Mir.contract option =
           decreases = List.map (of_conditional_clause ~parameters) contract.decreases;
           costs =
             List.map
-              (fun ({ holds_when; clause = { origin; amortized; resource; bound } } :
+              (fun ({ holds_when; clause = { origin; amortized; expected; resource; bound } } :
                      Core.cost Core.conditional) ->
                 let bound : Mir.bound =
                   match bound with
@@ -100,7 +100,7 @@ let find_contract (definition : Core.definition) : Mir.contract option =
                   | At_most amount -> At_most (Builder.of_clause ~parameters amount)
                   | Exactly amount -> Exactly (Builder.of_clause ~parameters amount)
                 in
-                { Mir.origin; amortized; resource; bound; holds_when })
+                { Mir.origin; amortized; expected; resource; bound; holds_when })
               contract.costs;
           callbacks =
             (let entry_locals =

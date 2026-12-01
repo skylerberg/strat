@@ -261,6 +261,76 @@ let list_field_names (fields : Syntax.field list) =
       match field.kind with Field_declaration { name; _ } -> Some name | Field_error -> None)
     fields
 
+let list_named_field_types (interface : Types.type_interface) =
+  let name_fields fields =
+    List.map (fun (field : Types.field) -> (field.field_name, field.field_type)) fields
+  in
+  match interface.shape with
+  | Record fields -> name_fields fields
+  | Sum variants ->
+      List.concat_map
+        (fun (variant : Types.variant) -> name_fields (Option.value ~default:[] variant.fields))
+        variants
+  | Todo_type | Builtin_type _ -> []
+
+let find_view_by_value_failure lookups (interface : Types.type_interface) =
+  let parameters =
+    List.map (fun (generic : Types.generic) -> generic.generic) interface.type_generics
+  in
+  let mentions_parameter type_ =
+    let mentions = ref false in
+    ignore
+      (Types.map
+         (function
+           | Types.Parameter parameter when List.mem parameter parameters ->
+               mentions := true;
+               None
+           | _ -> None)
+         type_);
+    !mentions
+  in
+  let is_plain_without_array type_ =
+    (not (mentions_parameter type_))
+    && Impls.is_plain lookups ~list_bounds:Impls.list_no_bounds type_
+    && not (Impls.holds_array lookups type_)
+  in
+  let rec keeps_layout (type_ : Types.ty) =
+    is_plain_without_array type_
+    ||
+    match type_ with
+    | Named { path; arguments } -> (
+        match
+          (Impls.classify_view_by_value lookups path, Definition.find_type_interface lookups path)
+        with
+        | Some Header, _ -> true
+        | Some (Wrapper held), Some wrapped
+          when List.length wrapped.type_generics = List.length arguments ->
+            List.for_all2
+              (fun (generic : Types.generic) (argument : Types.argument) ->
+                match argument with
+                | Type argument when List.mem generic.generic held -> keeps_layout argument
+                | Type _ | Value _ -> true)
+              wrapped.type_generics arguments
+        | _ -> false)
+    | _ -> false
+  in
+  let is_held = function
+    | Types.Parameter parameter -> List.mem parameter parameters
+    | _ -> false
+  in
+  let fields = list_named_field_types interface in
+  let find_field failure select =
+    Option.map
+      (fun (field, field_type) -> (field, field_type, failure))
+      (List.find_opt (fun (_, field_type) -> select field_type) fields)
+  in
+  match Impls.list_held_parameters interface with
+  | [] -> find_field Catalog.Interface.Viewed_by_pointer (fun type_ -> not (keeps_layout type_))
+  | _ :: _ when interface.opaque -> find_field Catalog.Interface.Held_by_opaque_type is_held
+  | _ :: _ ->
+      find_field Catalog.Interface.Not_held_by_wrapper (fun type_ ->
+          not (is_held type_ || is_plain_without_array type_))
+
 let check_derives state (interface : Types.type_interface) (clauses : Syntax.type_clause list)
     resolved =
   let field_types = Types.list_field_types interface in
@@ -290,6 +360,12 @@ let check_derives state (interface : Types.type_interface) (clauses : Syntax.typ
           (List.filteri (fun earlier _ -> earlier < index) entries)
       in
       if is_repeated then ()
+      else if Well_known.is View_by_value trait then
+        Option.iter
+          (fun (field, field_type, failure) ->
+            Checking.report state
+              (View_by_value_field { at = Written written.id; field; field_type; failure }))
+          (find_view_by_value_failure state.lookups interface)
       else if Well_known.is Copyable trait || Well_known.is Plain trait then
         begin if not interface.opaque then
           Checking.report state (Derives_inferred { at = Written written.id; written = shown })
@@ -468,7 +544,12 @@ let check_restated (state : Checking.state) (signature : Syntax.signature) ~has_
         in
         if
           not
-            (Impl_checks.signatures_agree expected written
+            (Impl_checks.signatures_agree
+               ~normalize:
+                 (Impls.normalize state.lookups
+                    ~list_bounds:
+                      (Properties.Bounds.close state.lookups (Types.list_bounds expected.generics)))
+               expected written
             && Types.is_capability_subset ~implies expected.uses written.uses
             && Types.is_capability_subset ~implies written.uses expected.uses)
         then

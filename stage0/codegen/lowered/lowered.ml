@@ -9,8 +9,7 @@ let raise_bug format = Compiler_bug.raise_bug ~stage:"Lowered" format
 
 let is_erased env = function
   | Value ty -> Memory_layout.has_zero_size env ty
-  | Pointer _ | Raw _ | Environment _ | Evidence _ | Capabilities _ | Trace | Lend | Lend_mark ->
-      false
+  | Pointer _ | Raw _ | Environment _ | Evidence _ | Capabilities _ | Trace -> false
 
 let convert_member : Memory_layout.member -> ty = function
   | Typed ty -> Value ty
@@ -52,6 +51,10 @@ let find_projection_type env ~list_environment ty projection =
     match (projection, ty) with
     | Deref, Pointer { target; _ } -> Some target
     | Deref, Raw (Pointer (Data target) | Nullable_pointer (Data target)) -> Some (Value target)
+    | Deref, Value view -> (
+        match Memory_layout.find_view_target env view with
+        | Some target -> Some (Value target)
+        | None -> raise_bug "a dereference of %s, which is not a pointer" (Ground.to_string view))
     | Field name, Value record -> (
         let layout = Memory_layout.of_type env record in
         match layout.form with
