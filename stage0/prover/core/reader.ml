@@ -60,8 +60,8 @@ let read_iteration run ~loop ~havoc_other_iterations read =
   in
   (List.rev ends @ Option.to_list ended, List.rev breaks)
 
-let resolve_callee (symbolic_state : State.symbolic_state) (callee : Mir.callee) ~lends =
-  Callee.resolve symbolic_state callee.target ~lends ~uses:callee.uses
+let resolve_callee (symbolic_state : State.symbolic_state) (callee : Mir.callee) ~is_lending =
+  Callee.resolve symbolic_state callee.target ~is_lending ~uses:callee.uses
 
 let rec compute_place_type (symbolic_state : State.symbolic_state) run (place : Mir.place) =
   match place.Mir.projections with
@@ -469,24 +469,22 @@ let read_call (symbolic_state : State.symbolic_state) run (call : Mir.call) ~res
                     read_operand reading run callee) )
         | _ -> None
       in
-      let callee = resolve_callee symbolic_state call.callee ~lends:None in
+      let callee = resolve_callee symbolic_state call.callee ~is_lending:false in
       let values = evaluate_call_values symbolic_state run ~at:call.origin callee call.arguments in
       Calls.apply_call symbolic_state
         { origin = call.origin; type_ = result_type }
         callee ~through values
 
 let read_lend (symbolic_state : State.symbolic_state) run part (call : Mir.call) =
-  let mode = match run.infos.(part).kind with Lent mode -> mode | _ -> Language.Mode.Read in
-  let callee = resolve_callee symbolic_state call.callee ~lends:(Some mode) in
+  let callee = resolve_callee symbolic_state call.callee ~is_lending:true in
   let site : Invocation.site = { origin = call.origin; type_ = run.infos.(part).type_ } in
   let values = evaluate_call_values symbolic_state run ~at:call.origin callee call.arguments in
   Option.map
     (fun ({ symbolic_state = after; result; end_lend } : Calls.applied) ->
       let lent = write_place after run { root = Local part; projections = [] } result in
-      match (end_lend, mode) with
-      | Some end_lend, _ -> State.bind_lend lent (Locals.make_key run.infos part) end_lend
-      | None, Language.Mode.Mut -> Facts.raise_bug "a `mut` lend that no call ends"
-      | None, (Read | Own) -> lent)
+      match end_lend with
+      | Some end_lend -> State.bind_lend lent (Locals.make_key run.infos part) end_lend
+      | None -> Facts.raise_bug "a `mut` lend that no call ends")
     (Calls.apply_lend symbolic_state site callee ~through:None values)
 
 let compute_target_type (symbolic_state : State.symbolic_state) run (target : Mir.place) =
@@ -632,7 +630,7 @@ let rec read_rvalue (symbolic_state : State.symbolic_state) run (value : Mir.rva
   | Specification (Method_cost { metric; method_ }) ->
       ( symbolic_state,
         Amounts.compute_method_cost symbolic_state metric
-          (Callee.resolve symbolic_state method_ ~lends:None ~uses:Types.no_capabilities) )
+          (Callee.resolve symbolic_state method_ ~is_lending:false ~uses:Types.no_capabilities) )
   | Specification (Map entries) ->
       Values.apply_map_literal symbolic_state ~ty ~location
         (List.map
@@ -1101,7 +1099,7 @@ and read_for (symbolic_state : State.symbolic_state) run (loop : Mir.loop) itera
           {
             cursor = make_passed_place run cursor;
             cursor_type = compute_place_type symbolic_state run cursor;
-            next = resolve_callee symbolic_state next ~lends:None;
+            next = resolve_callee symbolic_state next ~is_lending:false;
             next_origin;
           }
   in

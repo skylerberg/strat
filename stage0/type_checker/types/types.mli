@@ -172,7 +172,7 @@ type evidence =
 
 val substitute_evidence : substitution -> evidence -> evidence
 val extract_result_type : result -> ty
-val find_lent_mode : result -> Language.Mode.t option
+val is_lending : result -> bool
 val map_argument : (ty -> ty) -> argument -> argument
 val map_trait : (ty -> ty) -> trait_reference -> trait_reference
 

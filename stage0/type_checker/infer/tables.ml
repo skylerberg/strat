@@ -26,7 +26,7 @@ type call = {
   arguments : argument list;
   omitted_defaults : string list;
   callee_result : Types.ty;
-  lends : Language.Mode.t option;
+  is_lending : bool;
 }
 
 type resolution =
@@ -54,7 +54,7 @@ type element_access = Sequence_element | From_call of call
 
 type loop =
   | Integer_range of { element : Types.ty; inclusive : bool }
-  | Elements of { count : call; element : element_access; lends : Language.Mode.t }
+  | Elements of { count : call; element : element_access; mode : Language.Mode.t }
   | Pulled of {
       cursor : Types.ty;
       cursor_call : call option;
@@ -145,8 +145,8 @@ let create size =
     elaborations = Array.make size None;
   }
 
-let make_method_call ?lends trait (method_ : Well_known.method_) ~self_type ~result arguments : call
-    =
+let make_method_call ?(is_lending = false) trait (method_ : Well_known.method_) ~self_type ~result
+    arguments : call =
   let { Well_known.name; _ } = Well_known.locate_method method_ in
   {
     callee = Trait_method { trait; name; self_type; instantiation = Types.no_instantiation };
@@ -156,7 +156,7 @@ let make_method_call ?lends trait (method_ : Well_known.method_) ~self_type ~res
         arguments;
     omitted_defaults = [];
     callee_result = result;
-    lends;
+    is_lending;
   }
 
 let find_call (tables : t) id =
@@ -208,7 +208,7 @@ let map ~map_type ~map_argument ~map_capabilities (tables : t) : t =
   let map_loop = function
     | Integer_range { element; inclusive } ->
         Integer_range { element = map_type element; inclusive }
-    | Elements { count; element; lends } ->
+    | Elements { count; element; mode } ->
         Elements
           {
             count = map_call count;
@@ -216,7 +216,7 @@ let map ~map_type ~map_argument ~map_capabilities (tables : t) : t =
               (match element with
               | Sequence_element -> Sequence_element
               | From_call element -> From_call (map_call element));
-            lends;
+            mode;
           }
     | Pulled { cursor; cursor_call; remaining } ->
         Pulled
