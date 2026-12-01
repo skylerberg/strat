@@ -405,9 +405,11 @@ let () =
       let forms =
         Core_lint.check_file (Support.make_database packages) (Support.parse_file "app.main")
       in
-      if forms <> 15 then
+      if forms <> 22 then
         Harness.fail
-          "the lint checked %d core forms, not the 2 types' and their 13 derived methods'" forms)
+          "the lint checked %d core forms, not the 2 types', their 15 derived methods', and their \
+           5 derived law proofs'"
+          forms)
 
 let () =
   let text = Fixtures.Core.described_both in
