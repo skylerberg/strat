@@ -61,14 +61,6 @@ do not want to pot them.
 | "an impl cannot take only the callbacks that use no capability" | As above. | Regression |
 | "providing a dependency's type checks the grants for the capabilities of its impls" | stage1 reports `capabilities.not_an_implementation` and `capabilities.not_available` where stage0 reports `capabilities.not_granted`. | Regression |
 
-## Manifests
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a dependency is added after a manifest's other entries, granted nothing" | stage1 has no `truss add`, and its `manifest` package has no function that adds a dependency to a manifest's text. | Regression |
-| "a dependency is added to a manifest with no dependencies, in a table of its own" | As above. | Regression |
-| "a dependency a manifest already lists is not added again" | As above. | Regression |
-
 ## Logic
 
 | stage0 test | Divergence | Verdict |
@@ -76,42 +68,6 @@ do not want to pot them.
 | "exponential DAG in goal aborts at the 2 MB query limit" | stage1's `show_query` crashes with `Panic.crash` at the same 2 MB limit, where stage0 raises `Compiler_bug.Bug`, which its test catches. A Truss test cannot observe a crash, so the test has no stage1 counterpart. | Neutral |
 | "exponential DAG in definition body aborts at the 2 MB query limit" | As above. | Neutral |
 | "many small facts exceeding 2 MB abort at the query limit" | As above. | Neutral |
-
-## Registry
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a version is three numbers" | stage1 has no package registry client: its driver has no `add`, `upgrade`, or `publish`, and nothing reads versions, lock files, or a store. | Regression |
-| "versions compare by their numbers, not as text" | As above. | Regression |
-| "a package's versions start with the number at the end of its name, or 1" | As above. | Regression |
-| "a package's hash does not depend on the order its files are given in" | As above. | Regression |
-| "a package's hash is the BLAKE3 hash of a line for each path and its bytes' hash" | As above. | Regression |
-| "a package's hash changes with a file's bytes, and with its path" | As above. | Regression |
-| "a lock file is read, and is written back as it is" | As above. | Regression |
-| "a lock file with nothing in it has no package" | As above. | Regression |
-| "a lock file without its first line is malformed" | As above. | Regression |
-| "a line that is not a name, a version, and a hash is malformed, at its line" | As above. | Regression |
-| "a prelude capability that a lock file holds by its full path is written by its name" | As above. | Regression |
-| "a capability that a lock file holds is a name or a full path" | As above. | Regression |
-| "a lock file's lines are in order of owner, and then of name" | As above. | Regression |
-| "a version must start with the number its package's name ends in" | As above. | Regression |
-| "a registry lists a package's versions in the order they were added" | As above. | Regression |
-| "a version is fetched into a directory named by its hash, with every file" | As above. | Regression |
-| "files that do not have the hash asked for are not kept" | As above. | Regression |
-| "a version the registry does not hold is not fetched" | As above. | Regression |
-| "a build uses the version its lock file names, and nothing newer" | As above. | Regression |
-| "a build uses the highest version any of its packages was published with" | As above. | Regression |
-| "a version the lock file names above every record's is kept" | As above. | Regression |
-| "a package no dependency reaches is not in the build, whatever the lock file names" | As above. | Regression |
-| "a dependency that nothing gives a version is a problem that names who wants it" | As above. | Regression |
-| "a version whose files cannot be had is a problem" | As above. | Regression |
-| "a record that names a version under another hash than the build's is a problem" | As above. | Regression |
-| "a project's package is used whatever the registry has by its name" | As above. | Regression |
-| "a package holds the capabilities the project grants it" | As above. | Regression |
-| "a package holds only the granted capabilities that its user holds itself" | As above. | Regression |
-| "a package holds every capability any of its users grants it" | As above. | Regression |
-| "a package holds a capability that its user holds, whether each manifest writes it by its name or by its full path" | As above. | Regression |
-| "where a lock file differs from the one a build gives is told for each package" | As above. | Regression |
 
 ## Compiler bugs
 
@@ -152,48 +108,8 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "dependents say which definitions read a definition's interface, and which its contract" | stage1's driver has no `dependents`, `dependencies`, or `hole` command, so nothing answers what reads a definition, or what a hole must be. | Regression |
-| "dependencies list the parts of other definitions that a definition reads" | As above. | Regression |
-| "a mut self method's dependents are found by its name without the receiver" | As above. | Regression |
-| "a definition is found by its full path and by every suffix of its path" | As above. | Regression |
-| "a suffix that ends inside a name finds nothing" | As above. | Regression |
-| "a built-in type has no definition whose dependents could be listed" | As above. | Regression |
-| "a name that is not a path is refused" | As above. | Regression |
-| "a method of an impl is found through the implementing type" | As above. | Regression |
-| "a hole has the type it must have and the names in scope with theirs" | As above. | Regression |
+| "a hole has the type it must have and the names in scope with theirs" | stage1's driver has no `hole` command, so nothing says the type a hole must have. | Regression |
 | "a hole whose type nothing fixes, such as one interpolated, is not decided yet" | As above. | Regression |
-| "adding a package writes its entry, and a line for it and for each package it brings" | stage1's driver has no `add`, `upgrade`, or `publish` command, and reads no registry, store, or lock file. | Regression |
-| "a package is added at the version it was published with, and nothing newer" | As above. | Regression |
-| "a package is added at the version written after @" | As above. | Regression |
-| "a package the registry does not hold is not added, and the manifest is left as it was" | As above. | Regression |
-| "a dependency with no line in the lock file is reported once, by the lock file" | As above. | Regression |
-| "registry packages that depend on each other in a cycle are a problem, and none is built" | As above. | Regression |
-| "a project's package and a registry package that depend on each other form a cycle" | As above. | Regression |
-| "a lock file that is not the one the manifests give is a problem" | As above. | Regression |
-| "a line that no package uses is a problem" | As above. | Regression |
-| "files in the registry that do not have the lock file's hash are not used" | As above. | Regression |
-| "a package that is not in the store cannot be had without a registry" | As above. | Regression |
-| "a project's package takes the place of the registry's package of its name" | As above. | Regression |
-| "a registry package that does not check with this toolchain is a problem that names it" | As above. | Regression |
-| "upgrading moves a package to its newest version and says so" | As above. | Regression |
-| "upgrading a package that is at its newest version changes nothing" | As above. | Regression |
-| "an upgrade says which signatures the project reads change, and which code breaks" | As above. | Regression |
-| "an upgrade says which packages would hold a capability they did not" | As above. | Regression |
-| "a package is published at the version it is given, and holds its files" | As above. | Regression |
-| "a version that is not three numbers is not published" | As above. | Regression |
-| "a version whose first number is not the one at the end of the name is not published" | As above. | Regression |
-| "the name suggested for the next major version replaces the number at the end of the name" | As above. | Regression |
-| "a release needs a version higher than the newest release's" | As above. | Regression |
-| "a package with no owner in its name is not published" | As above. | Regression |
-| "a package with an error is not published" | As above. | Regression |
-| "a package with a todo or an echo is not published, and each is listed" | As above. | Regression |
-| "a package whose test fails is not published" | As above. | Regression |
-| "a package whose tests pass is published" | As above. | Regression |
-| "a package is published with the versions of the packages its code uses" | As above. | Regression |
-| "a published package is used by another project, with its dependencies at publication" | As above. | Regression |
-| "a dependency that only a package's tests use is left out of its published lock file" | As above. | Regression |
-| "a dependency that only a test uses is left out of the code's packages" | stage1 ports the first of the test's two claims as "a dependency that only a test uses is used". The second claim is about the code's packages: the dependencies that a package's code uses, apart from its tests. stage1 does not compute them, because their only reader is `publish`, which writes them in the published lock file. | Regression |
-| "a package that depends on one of its project's that is not published is refused" | As above. | Regression |
 | "a name that is not a package's makes nothing" | stage1's driver has no `new` command. | Regression |
 | "a new package with an owner is made in a directory named without it" | As above. | Regression |
 | "a new package checks cleanly" | As above. | Regression |
