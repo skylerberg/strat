@@ -471,12 +471,9 @@ and write_view state ~(source : Lowered.place) ~source_ty ~(destination : Lowere
       Definitions.raise_bug "a view of %s as %s" (Ground.to_string source_ty)
         (Ground.to_string destination_ty)
 
-let rec copy_from_view state ~(source : Lowered.place) ~(destination : Lowered.place) destination_ty
-    =
+let rec copy_from_view state ~(source : Lowered.place) ~source_ty ~(destination : Lowered.place)
+    destination_ty =
   let env = state.Lowering.context.env in
-  let source_ty =
-    match Lowering.find_place_type state source with Some (Value ty) -> ty | _ -> destination_ty
-  in
   let copy_field ~variant (name, (member : Memory_layout.member)) source_fields =
     let project : Lowered.projection =
       match variant with
@@ -484,9 +481,10 @@ let rec copy_from_view state ~(source : Lowered.place) ~(destination : Lowered.p
       | None -> Field name
     in
     match (member, List.assoc_opt name source_fields) with
-    | Typed field_ty, Some (_ : Memory_layout.member) ->
-        let built = Lowering.allocate_temporary state field_ty in
-        copy_from_view state ~source:(Lowered.project source project) ~destination:built field_ty;
+    | Typed field_ty, Some (Memory_layout.Typed source_field_ty) ->
+        let built = Lowering.allocate_local state (Value field_ty) in
+        copy_from_view state ~source:(Lowered.project source project) ~source_ty:source_field_ty
+          ~destination:built field_ty;
         (name, Lowered.Move built)
     | _ -> Definitions.raise_bug "a copy of a view with a field %s that its value lacks" name
   in
@@ -504,8 +502,9 @@ let rec copy_from_view state ~(source : Lowered.place) ~(destination : Lowered.p
         Memory_layout.compute_shape env source_ty,
         Memory_layout.compute_shape env destination_ty )
     with
-    | Some _, _, _ ->
-        copy_from_view state ~source:(Lowered.project source Deref) ~destination destination_ty
+    | Some viewed, _, _ ->
+        copy_from_view state ~source:(Lowered.project source Deref) ~source_ty:viewed ~destination
+          destination_ty
     | None, Record source_fields, Record destination_fields ->
         Emit_c.Ir_builder.emit state.builder
           (Assign

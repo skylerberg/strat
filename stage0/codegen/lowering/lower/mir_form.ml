@@ -299,6 +299,7 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
   | Copy source ->
       Mir_places.copy_from_view state
         ~source:(Mir_places.lower_operand_place state source)
+        ~source_ty:(Mir_places.compute_operand_type state source)
         ~destination ty
   | Function_value { path; instantiation; _ } -> (
       match ty with

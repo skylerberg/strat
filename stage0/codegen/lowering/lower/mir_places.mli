@@ -31,7 +31,12 @@ val lower_operand : Lowering.state -> Mir.operand -> Lowered.operand
 val lower_operand_place : Lowering.state -> Mir.operand -> Lowered.place
 
 val copy_from_view :
-  Lowering.state -> source:Lowered.place -> destination:Lowered.place -> Ground.ty -> unit
+  Lowering.state ->
+  source:Lowered.place ->
+  source_ty:Ground.ty ->
+  destination:Lowered.place ->
+  Ground.ty ->
+  unit
 
 val write_view :
   Lowering.state ->
