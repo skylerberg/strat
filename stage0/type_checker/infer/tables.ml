@@ -50,7 +50,7 @@ let show_resolution = function
   | Specification_value -> "specification"
 
 type literal = Integer_value of Z.t | Float_value of float
-type element_access = Sequence_element | Lent_by_call of call
+type element_access = Sequence_element | From_call of call
 
 type loop =
   | Integer_range of { element : Types.ty; inclusive : bool }
@@ -215,7 +215,7 @@ let map ~map_type ~map_argument ~map_capabilities (tables : t) : t =
             element =
               (match element with
               | Sequence_element -> Sequence_element
-              | Lent_by_call element -> Lent_by_call (map_call element));
+              | From_call element -> From_call (map_call element));
             lends;
           }
     | Pulled { cursor; cursor_call; remaining } ->
@@ -324,7 +324,7 @@ let list_arguments_at (tables : t) id =
   let list_loop = function
     | Integer_range { element; _ } -> [ Types.Type element ]
     | Elements { count; element = Sequence_element; _ } -> list_call count
-    | Elements { count; element = Lent_by_call element; _ } -> list_call count @ list_call element
+    | Elements { count; element = From_call element; _ } -> list_call count @ list_call element
     | Pulled { cursor; cursor_call; remaining; _ } ->
         (Types.Type cursor :: Option.fold ~none:[] ~some:list_call cursor_call)
         @ Option.fold ~none:[]

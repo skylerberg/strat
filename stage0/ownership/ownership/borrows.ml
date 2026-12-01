@@ -216,7 +216,7 @@ let check_body context (actions : Actions.t) moves =
           | Reads -> ()
           | Refused diagnostic -> Context.report context diagnostic)
       | Move_out_of_lent -> Context.report context (Moved_out_of_lent { at })
-      | Arguments { borrowed_arguments; view_arguments; is_yielded } ->
+      | Arguments { borrowed_arguments; view_arguments } ->
           List.iteri
             (fun first_index (first : Actions.borrowed_argument) ->
               List.iteri
@@ -240,7 +240,6 @@ let check_body context (actions : Actions.t) moves =
                                    access = owner.access;
                                    also = Context.find_place context also;
                                    call = here.origin;
-                                   is_yielded;
                                  }))
                     in
                     List.iter
@@ -391,8 +390,13 @@ let check_body context (actions : Actions.t) moves =
                       when local <> Self && Context.classify_binding_mode context parameter = Read
                       -> (
                         match Context.Local_table.find_opt context.types local with
-                        | Some type_ when Types.is_viewable type_ -> Some (Types.make_view type_)
-                        | Some _ | None -> None)
+                        | Some type_ ->
+                            let view =
+                              Interface.Impls.normalize context.lookups.interface
+                                ~list_bounds:context.list_bounds (Types.make_view type_)
+                            in
+                            if Types.equal view type_ then None else Some view
+                        | None -> None)
                     | Local _ | Temporary _ | Constant _ | Environment -> None
                   in
                   Context.report context

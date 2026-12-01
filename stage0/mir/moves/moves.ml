@@ -100,15 +100,12 @@ let list_uses ~is_moving (statement : Mir.Graph.statement) =
   | Provide_end ->
       []
 
-let rec list_yielded_uses ~is_moving ~owns : Mir.yielded -> use list = function
-  | Part
-      (Borrow { place = { root = Local local; projections = [] } as place; type_; origin; _ } as
-       operand)
+let list_yielded_uses ~is_moving ~owns : Mir.operand -> use list = function
+  | Borrow { place = { root = Local local; projections = [] } as place; type_; origin; _ } as
+    operand
     when owns local ->
       [ { place; origin; moves = is_moving type_; operand = Some operand; passed = None } ]
-  | Part operand -> list_operand_uses ~is_moving ~by_value:true operand
-  | Built { fields; _ } ->
-      List.concat_map (fun (_, field) -> list_yielded_uses ~is_moving ~owns field) fields
+  | operand -> list_operand_uses ~is_moving ~by_value:true operand
 
 let list_terminator_uses ~is_moving ~owns (basic : Mir.Graph.basic_block) =
   let origin = basic.terminator_origin in

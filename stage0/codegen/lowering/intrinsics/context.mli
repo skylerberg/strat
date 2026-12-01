@@ -21,6 +21,7 @@ val make_operand : argument -> Lowered.operand
 val read : argument -> Lowered.place
 val classify_scalar : Memory_layout.env -> Ground.ty -> Memory_layout.scalar
 val set : t -> Lowered.rvalue -> unit
+val is_view_pointer_destination : t -> bool
 val read_argument : t -> int -> argument
 val read_operand : t -> int -> Lowered.operand
 val read_place : t -> int -> Lowered.place

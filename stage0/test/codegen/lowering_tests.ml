@@ -8,41 +8,9 @@ let () =
       Codegen_support.expect_output Fixtures.Lowering.grid_cell_index_out_of_bounds
         "test 0 panicked\nmessage 47\nindex out of bounds\n  at example/main.truss:4:3\n");
   Codegen_support.test
-    "a check in a called lending method of the standard library reports the program's call site"
-    (fun () ->
+    "a check in a lending method of the standard library reports the program's call site" (fun () ->
       Codegen_support.expect_output Fixtures.Lowering.map_index_by_a_missing_key
-        "test 0 panicked\nmessage 48\nindex out of bounds\n  at example/main.truss:3:11\n");
-  Codegen_support.test
-    "a lending method of the standard library is forwarded through a call whose capability \
-     parameter it instantiates with no capability" (fun () ->
-      let probe_module : Path.module_ =
-        { package = Path.standard_package; modules = [ "forwarding_probe" ] }
-      in
-      let shelf : Path.t = Top { module_ = probe_module; name = "Shelf" } in
-      let read : Lowered.Item.t =
-        Code
-          {
-            path = Top { module_ = probe_module; name = "read_first_book" };
-            instantiation = Ground.no_instantiation;
-            assumed = [];
-          }
-      in
-      let _, backend =
-        Codegen_support.load_standard_probe ~roots:[ read ]
-          { module_ = probe_module; name = "probe" }
-          Fixtures.Lowering.shelf_lending_through_a_capability_parameter
-      in
-      match
-        List.filter_map
-          (function
-            | Lowered.Item.Code { path = Method { owner; name }; _ } when Path.equal owner shelf ->
-                Some name
-            | _ -> None)
-          (Emit_c.references (Backend.For_testing.compile_fragment backend read))
-      with
-      | [] -> ()
-      | called ->
-          Codegen_support.fail "read_first_book calls Shelf.%s" (String.concat ", Shelf." called));
+        "test 0 panicked\nmessage 47\nindex out of bounds\n  at example/main.truss:3:3\n");
   Codegen_support.test
     "a check on the first line of an indented method reports its column in the file" (fun () ->
       Codegen_support.expect_output Fixtures.Lowering.panic_on_the_first_line_of_a_method_in_an_impl
@@ -62,7 +30,7 @@ let () =
          message 108\n\
          no cell\n\
         \  at example/main.truss:6:3\n\
-        \  called at example/main.truss:12:3\n\
+        \  called at example/main.truss:12:7\n\
         \  called at example/main.truss:17:10\n")
 
 let expect_fold name ~folded ~run source =
@@ -130,7 +98,7 @@ let () =
 
 let () =
   Codegen_support.test
-    "a caller of a lending method initializes only the live fields of its lend record and mark"
+    "a caller of a lending method receives a pointer, with no lend record and no zeroed declaration"
     (fun () ->
       let read : Lowered.Item.t =
         Code
@@ -145,9 +113,6 @@ let () =
           Fixtures.Lowering.call_of_a_lending_method_that_never_lends
       in
       let c = Emit_c.For_testing.render_c (Backend.For_testing.compile_fragment backend read) in
-      List.iter
-        (fun call ->
-          if not (String.includes ~affix:call c) then Codegen_support.fail "no %s in:\n%s" call c)
-        [ "truss_lend_init(&"; "truss_lend_init_mark(&" ];
+      if String.includes ~affix:"truss_lend" c then Codegen_support.fail "a lend record in:\n%s" c;
       if String.includes ~affix:"= {0};" c then
         Codegen_support.fail "a zeroed declaration in:\n%s" c)
