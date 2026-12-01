@@ -1,10 +1,6 @@
 module Obligation = Obligation
 module Lookups = Lookups
 
-module Evaluation_table = Hashtbl.Make (Structural_key.Make (struct
-  type t = Obligation.evaluation
-end))
-
 type proof =
   | Obligations of Obligation.outcome
   | Unsupported of {
@@ -19,7 +15,7 @@ let translate_impl (lookups : Lookups.t) (key : Names.key) source =
   match Contracts.list_impl_holes lookups key with
   | _ :: _ as holes ->
       if Contracts.has_impl_obligations lookups interface.implements.trait then
-        [ { Obligation.obligations = []; holes; evaluated_constants = [] } ]
+        [ { Obligation.obligations = []; holes; failed_evaluations = [] } ]
       else []
   | [] ->
       [
@@ -129,165 +125,71 @@ let prove (lookups : Lookups.t) (key : Names.key) =
   with Facts.Unsupported { location; construct; foreign_definition } ->
     Unsupported { location; construct; foreign = foreign_definition }
 
-type state = {
+type proof_state = {
   site : Catalog.Prover.t;
   is_proven : bool;
   trusts_compiled_code : bool;
   failure : Catalog.Prover.t option;
 }
 
-let find_declared_evaluation : Logic.declaration -> Obligation.evaluation option = function
-  | Constant (Evaluated evaluation, _) -> Some evaluation
-  | Constant _ | Function _ | Datatype _ | Definition _ -> None
+let list_owned_evaluations (interface : Interface.Lookups.t) path ~(body : Mir.body_part)
+    ~(defaults : Mir.code Mir.default list) : Catalog.Codegen.evaluated list =
+  let initializer_evaluations =
+    match body with
+    | Initializer code when Cycles.is_computed_constant interface path code.tree ->
+        [ Catalog.Codegen.Constant path ]
+    | Initializer _ | Body _ | No_code -> []
+  in
+  let default_evaluations =
+    if Translate.is_generic_owner interface path then []
+    else
+      List.filter_map
+        (fun (default : Mir.code Mir.default) ->
+          let default_path =
+            Path.Default { owner = path; variant = default.variant; name = default.name }
+          in
+          if Cycles.is_computed_constant interface default_path default.value.tree then
+            Some (Catalog.Codegen.Constant default_path)
+          else None)
+        defaults
+  in
+  let assertion_evaluations =
+    match body with
+    | Body code | Initializer code ->
+        List.map
+          (fun (condition, _) -> Catalog.Codegen.Assertion { definition = path; condition })
+          code.evaluated_asserts
+    | No_code -> []
+  in
+  initializer_evaluations @ default_evaluations @ assertion_evaluations
 
-let list_evaluations = function
-  | Obligations outcome ->
-      List.sort_uniq compare
-        (List.map (fun path -> Obligation.Constant_value path) outcome.evaluated_constants
-        @ List.concat_map
-            (fun (obligation : Obligation.t) ->
-              List.filter_map find_declared_evaluation obligation.query.declarations)
-            outcome.obligations)
+let list_obligations = function
+  | Obligations outcome -> outcome.obligations
   | Unsupported _ | Not_proven_here -> []
 
-type posed_obligation = {
-  site : Catalog.Prover.t;
-  obligation : Obligation.t;
-  query : Logic.query;
-  has_run_result : bool;
-  failed_runs : Catalog.Prover.failed_run list;
-}
+let list_requests proof =
+  List.map
+    (fun (obligation : Obligation.t) -> Solver.make_request obligation.query)
+    (list_obligations proof)
 
-let rec state_value (declarations : Logic.declaration list) (term : Logic.term) (sort : Logic.sort)
-    (value : Obligation.value) : Logic.term list =
-  let raise_bug format = Compiler_bug.raise_bug ~stage:"Prover" format in
-  match (sort, value) with
-  | Bool, Boolean holds -> [ Logic.equal term (Boolean holds) ]
-  | Int, Integer number -> [ Logic.equal term (Integer number) ]
-  | Float (exponent, significand), Float number ->
-      [ Logic.equal term (Operations.make_float_literal (exponent, significand) number) ]
-  | Type_sort _, Elements _ -> []
-  | Type_sort ty, Constructed { variant; fields } -> (
-      match
-        List.find_map
-          (function
-            | Logic.Datatype (declared, constructors) when Types.equal declared ty ->
-                Some constructors
-            | Datatype _ | Constant _ | Function _ | Definition _ -> None)
-          declarations
-      with
-      | None | Some [ (Unit, []) ] -> []
-      | Some constructors -> (
-          match
-            List.find_opt
-              (fun ((constructor : Logic.symbol), _) ->
-                match constructor with
-                | Constructor { variant = declared; _ } -> declared = variant
-                | _ -> false)
-              constructors
-          with
-          | Some (constructor, selectors) ->
-              Logic.Is (constructor, term)
-              :: List.concat_map
-                   (fun ((selector : Logic.symbol), field_sort) ->
-                     match selector with
-                     | Field { field; _ } -> (
-                         match List.assoc_opt field fields with
-                         | Some field_value ->
-                             state_value declarations
-                               (Logic.Apply (selector, [ term ]))
-                               field_sort field_value
-                         | None -> raise_bug "an evaluation gave no value for the field %s" field)
-                     | _ -> raise_bug "a datatype's selector is not a field")
-                   selectors
-          | None -> raise_bug "an evaluation gave a variant that `%s` does not have" (Types.show ty)
-          ))
-  | (Int | Bool | Float _ | Type_sort _ | Function_sort _), _ ->
-      raise_bug "an evaluation gave a value of another sort"
-
-let pose_obligation runs site (obligation : Obligation.t) =
-  List.fold_left
-    (fun posed (declaration : Logic.declaration) ->
-      match (declaration, find_declared_evaluation declaration) with
-      | Constant (symbol, sort), Some evaluation -> (
-          match Evaluation_table.find_opt runs evaluation with
-          | Some (Obligation.Evaluated value) -> (
-              match state_value obligation.query.declarations (Logic.Symbol symbol) sort value with
-              | [] -> posed
-              | facts ->
-                  {
-                    posed with
-                    query = { posed.query with facts = posed.query.facts @ facts };
-                    has_run_result = true;
-                  })
-          | Some (Unfinished stop | Failed stop) ->
-              let failed : Catalog.Prover.failed_run =
-                match evaluation with
-                | Constant_value path -> Constant_run { path; stop }
-                | Assertion _ -> Assertion_run stop
-              in
-              { posed with failed_runs = posed.failed_runs @ [ failed ] }
-          | None -> posed)
-      | _ -> posed)
-    { site; obligation; query = obligation.query; has_run_result = false; failed_runs = [] }
-    obligation.query.declarations
-
-let make_request ({ query; _ } : posed_obligation) = Solver.make_request query
-
-type posed =
-  | Unreadable of Catalog.Prover.t
-  | Posed of { obligations : posed_obligation list; failed_evaluations : Catalog.Prover.t list }
-
-let pose ~runs proof =
-  let runs = Evaluation_table.of_seq (List.to_seq runs) in
-  match proof with
-  | Not_proven_here -> Posed { obligations = []; failed_evaluations = [] }
-  | Unsupported { location; construct; foreign } ->
-      Unreadable (Unreadable { location; construct; foreign })
-  | Obligations outcome ->
-      Posed
-        {
-          obligations =
-            List.map
-              (fun (obligation : Obligation.t) ->
-                pose_obligation runs
-                  (Proves
-                     {
-                       location = obligation.location;
-                       instance = obligation.instance;
-                       obligation = obligation.obligation;
-                     })
-                  obligation)
-              outcome.obligations;
-          failed_evaluations =
-            List.filter_map
-              (fun path ->
-                match Evaluation_table.find_opt runs (Constant_value path) with
-                | Some (Failed stop) -> Some (Catalog.Prover.Unevaluated { path; stop })
-                | Some (Evaluated _ | Unfinished _) | None -> None)
-              outcome.evaluated_constants;
-        }
-
-let list_posed = function Unreadable _ -> [] | Posed { obligations; _ } -> obligations
-let list_requests posed = List.map make_request (list_posed posed)
-
-let find_refutation (posed : posed_obligation) : Solver.answer -> Logic.term option = function
+let find_refutation (obligation : Obligation.t) : Solver.answer -> Logic.term option = function
   | Proven -> None
-  | Falsifiable | Unknown _ -> posed.obligation.refutation
+  | Falsifiable | Unknown _ -> obligation.refutation
 
-let list_refutation_requests posed answers =
+let list_refutation_requests proof answers =
   List.filter_map
-    (fun ((posed : posed_obligation), answer) ->
+    (fun ((obligation : Obligation.t), answer) ->
       Option.map
-        (fun refutation -> Solver.make_refutation_request { posed.query with goal = refutation })
-        (find_refutation posed answer))
-    (List.combine (list_posed posed) answers)
+        (fun refutation ->
+          Solver.make_refutation_request { obligation.query with goal = refutation })
+        (find_refutation obligation answer))
+    (List.combine (list_obligations proof) answers)
 
-let explain_failure (posed : posed_obligation) answer ~is_refuted : Catalog.Prover.failure option =
+let explain_failure (obligation : Obligation.t) answer ~is_refuted : Catalog.Prover.failure option =
   match answer with
   | Solver.Proven -> None
   | (Falsifiable | Unknown _) when is_refuted -> Some Refuted
-  | Falsifiable -> Some (Falsifiable { failed_runs = posed.failed_runs })
+  | Falsifiable -> Some (Falsifiable { failed_runs = obligation.failed_runs })
   | Unknown unknown ->
       Some
         (Undecided
@@ -296,29 +198,39 @@ let explain_failure (posed : posed_obligation) answer ~is_refuted : Catalog.Prov
                (match unknown with
                | Solver.Out_of_steps -> Out_of_steps
                | Incomplete reason -> Incomplete reason);
-             has_untriggered_fact = posed.obligation.has_untriggered_written_fact;
-             failed_runs = posed.failed_runs;
+             has_untriggered_fact = obligation.has_untriggered_written_fact;
+             failed_runs = obligation.failed_runs;
            })
 
 let fail_site failure =
   { site = failure; is_proven = false; trusts_compiled_code = false; failure = Some failure }
 
-let list_states posed ~answers ~refutations =
-  match posed with
-  | Unreadable failure -> [ fail_site failure ]
-  | Posed { obligations; failed_evaluations } ->
+let locate_site (obligation : Obligation.t) : Catalog.Prover.t =
+  Proves
+    {
+      location = obligation.location;
+      instance = obligation.instance;
+      obligation = obligation.obligation;
+    }
+
+let list_proof_states proof ~answers ~refutations =
+  match proof with
+  | Unsupported { location; construct; foreign } ->
+      [ fail_site (Catalog.Prover.Unreadable { location; construct; foreign }) ]
+  | Not_proven_here -> []
+  | Obligations outcome ->
       let refutations = Queue.of_seq (List.to_seq refutations) in
       List.map2
-        (fun (posed : posed_obligation) answer ->
-          let { site; obligation; _ } = posed in
+        (fun (obligation : Obligation.t) answer ->
           let is_refuted =
-            Option.is_some (find_refutation posed answer) && Queue.pop refutations = Solver.Proven
+            Option.is_some (find_refutation obligation answer)
+            && Queue.pop refutations = Solver.Proven
           in
-          let explained = explain_failure posed answer ~is_refuted in
+          let explained = explain_failure obligation answer ~is_refuted in
           {
-            site;
+            site = locate_site obligation;
             is_proven = explained = None;
-            trusts_compiled_code = answer = Solver.Proven && posed.has_run_result;
+            trusts_compiled_code = answer = Solver.Proven && obligation.has_run_result;
             failure =
               Option.map
                 (fun failure ->
@@ -337,13 +249,13 @@ let list_states posed ~answers ~refutations =
                     })
                 explained;
           })
-        obligations answers
-      @ List.map fail_site failed_evaluations
+        outcome.obligations answers
+      @ List.map fail_site outcome.failed_evaluations
 
 module For_testing = struct
-  let list_queries posed =
+  let list_queries proof =
     List.map
-      (fun (obligation : posed_obligation) ->
-        (obligation.site, Solver.show_input (make_request obligation)))
-      (list_posed posed)
+      (fun (obligation : Obligation.t) ->
+        (locate_site obligation, Solver.show_input (Solver.make_request obligation.query)))
+      (list_obligations proof)
 end

@@ -58,6 +58,7 @@ let describe_invariant_moment = function
   | When_passed call -> Text "when it is passed to " :: describe_call call
   | Lambda_result -> say "for the value this lambda returns"
   | Lambda_mut_parameter -> say "for a `mut` parameter when this lambda ends"
+  | Lambda_modified_capture -> say "for a variable that this lambda modifies when it ends"
   | Returned_value -> say "for the value returned here"
   | Mut_parameter_at_return name ->
       say (Printf.sprintf "for `%s` when the function returns here" name)
@@ -572,10 +573,13 @@ let describe_obligation = function
             quote_in clause;
             Text ("`" ^ failure);
           ])
-  | Law_may_fail { trait; law; for_type } ->
+  | Law_may_fail { trait; law; for_type; case } ->
       say
-        (Printf.sprintf "The law `%s.%s` may not hold for `%s`." (Types.show_trait trait) law
-           (Types.show for_type))
+        (Printf.sprintf "The law `%s.%s` may not hold for `%s`%s." (Types.show_trait trait) law
+           (Types.show for_type)
+           (match case with
+           | Some { value; variant } -> Printf.sprintf " where `%s` is `%s`" value variant
+           | None -> ""))
   | Negative_potential { type_ } ->
       say
         (Printf.sprintf

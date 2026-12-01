@@ -24,7 +24,7 @@ let resolve context (held_views : held_views) (views : Actions.view list) : Acti
       match (find_views_held_by held_views place.root, view) with
       | Some known, Copy_of_view_in _ -> known
       | Some known, Borrow_of _ when aliases_place context place.root -> known
-      | Some known, Borrow_of _ -> known @ [ view ]
+      | Some known, (Borrow_of _ | Capture_of _) -> known @ [ view ]
       | None, _ -> [ view ])
     views
 
@@ -61,8 +61,9 @@ let transfer context (step : Actions.step) (before : state) : state =
       else { before with loans = (loan, loans) :: before.loans }
   | End_loans ended ->
       { before with loans = List.filter (fun (loan, _) -> not (List.mem loan ended)) before.loans }
-  | Read _ | Move _ | Move_out_of_lent | Mutate _ | Assign _ | Yield_point _ | Return_view _
-  | Drop _ | Bind_lent_part | Pass_owned_function _ | Arguments _ ->
+  | Read _ | Move _ | Move_out_of_lent | Mutate _ | Call_modifying_function _ | Assign _
+  | Yield_point _ | Return_view _ | End_scopes _ | Bind_lent_part | Pass_owned_function _
+  | Arguments _ ->
       before
 
 let join (after : state) ~(into : state) =
@@ -95,6 +96,7 @@ let forward context (actions : Actions.t) =
   let transfer_through steps state =
     List.fold_left (fun state step -> transfer context step state) state steps
   in
+  let list_successors = Mir.Graph.list_block_successors actions.body in
   while not (Queue.is_empty pending) do
     let block = Queue.pop pending in
     let after =
@@ -115,7 +117,7 @@ let forward context (actions : Actions.t) =
                 entries.(successor) <- Some merged;
                 Queue.add successor pending
             | None -> ()))
-      (Mir.Graph.list_block_successors actions.body block)
+      (list_successors block)
   done;
   Array.mapi
     (fun block entry ->

@@ -8,22 +8,28 @@ type call_amount = {
 }
 
 val list_call_amounts : Query.t -> call_amount list
-val declare_bounded_amount : State.frame -> Logic.term -> Logic.term
-val make_callback_cost : State.frame -> Language.Metric.t -> Types.ty -> Logic.term -> Logic.term
+val declare_bounded_amount : State.symbolic_state -> Logic.term -> Logic.term
+
+val make_callback_cost :
+  State.symbolic_state -> Language.Metric.t -> Types.ty -> Logic.term -> Logic.term
 
 val compute_construction_amount :
   State.environment -> Types.ty -> string option -> Costs.counter -> Logic.term
 
-val compute_method_cost : State.frame -> Language.Metric.t -> Callee.t -> Logic.term
+val compute_method_cost : State.symbolic_state -> Language.Metric.t -> Callee.t -> Logic.term
 
 val spend_copy :
-  ?literal:Language.Literal.t -> State.frame -> declared:Types.ty -> Logic.term -> State.frame
+  ?literal:Language.Literal.t ->
+  State.symbolic_state ->
+  declared:Types.ty ->
+  Logic.term ->
+  State.symbolic_state
 
-val spend_wait_for_tasks : State.frame -> State.frame
+val spend_wait_for_tasks : State.symbolic_state -> State.symbolic_state
 
 val spend_contract_call :
-  before:State.frame ->
-  after:State.frame ->
+  before:State.symbolic_state ->
+  after:State.symbolic_state ->
   Invocation.site ->
   Callee.t ->
   Callee.definition ->
@@ -34,14 +40,15 @@ val spend_contract_call :
   result_type:Types.ty ->
   final:Logic.term option ->
   is_recursive:bool ->
-  bind_frame:(State.clauses -> State.frame) ->
-  State.frame
+  bind_state:(State.clauses -> State.symbolic_state) ->
+  State.symbolic_state
 
-val spend_call_without_a_contract : State.frame -> Callee.t -> State.passed list -> State.frame
+val spend_call_without_a_contract :
+  State.symbolic_state -> Callee.t -> State.passed list -> State.symbolic_state
 
 val spend_indirect_call :
-  before:State.frame ->
-  after:State.frame ->
+  before:State.symbolic_state ->
+  after:State.symbolic_state ->
   location:Obligation.location ->
   Types.function_type ->
   Logic.term ->
@@ -49,13 +56,13 @@ val spend_indirect_call :
   changed:(int * Logic.term) list ->
   result_type:Types.ty ->
   result:Logic.term ->
-  State.frame
+  State.symbolic_state
 
 val spend_intrinsic :
-  State.frame ->
+  State.symbolic_state ->
   Intrinsic.operation ->
   State.passed list ->
   changed:(int * Logic.term) list ->
   result_type:Types.ty ->
   result:Logic.term ->
-  State.frame
+  State.symbolic_state

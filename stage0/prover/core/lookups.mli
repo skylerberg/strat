@@ -8,4 +8,5 @@ type t = {
   list_proof_group : Path.t -> Path.t list;
   list_contained : Names.key -> Names.key list;
   is_private : Names.key -> bool;
+  find_run : Catalog.Codegen.evaluated -> Obligation.run option;
 }

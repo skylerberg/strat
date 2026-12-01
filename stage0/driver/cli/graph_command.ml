@@ -77,8 +77,8 @@ let run ~direction ~name =
   match list_definitions snapshot database argument with
   | [] -> Outcome.raise_cannot_run "No definition named %s is visible here." name
   | targets ->
-      ignore
-        (Database.prove database (In_packages (List.map snd (Workspace.list_packages snapshot))));
+      (let packages = List.map snd (Workspace.list_packages snapshot) in
+       ignore (Proofs.check database snapshot packages (In_packages packages)));
       let lines =
         list_lines
           (match direction with

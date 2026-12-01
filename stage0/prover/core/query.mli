@@ -1,7 +1,7 @@
 type t
 
 val create : unit -> t
-val read_state : t -> 'state Private_state.key -> 'state
+val read_private_state : t -> 'state Private_state.key -> 'state
 val make_variable : ?numbers:int list -> string -> 'a Logic.Symbol.t
 val declare : t -> Logic.declaration -> unit
 val find_argument_sorts : t -> Logic.symbol -> Logic.sort list option
@@ -49,6 +49,7 @@ val make_obligation :
   Logic.term ->
   Obligation.t
 
+val note_run : t -> Logic.symbol -> Catalog.Codegen.evaluated -> Obligation.run -> unit
 val add_obligation : t -> Obligation.t -> unit
 val note_withheld : t -> Logic.symbol -> Path.t -> unit
 val list_obligations : t -> Obligation.t list

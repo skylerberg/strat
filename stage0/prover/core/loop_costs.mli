@@ -1,43 +1,43 @@
 type t
 
 val enter :
-  State.frame ->
-  entry:State.frame ->
+  State.symbolic_state ->
+  entry:State.symbolic_state ->
   Mir.loop_clause list ->
   holds:State.changed_part list ->
   changed:State.changed_part list ->
   t
 
-val declare_iterations : State.frame -> t -> Logic.term option
-val enter_head : State.frame -> t -> iterations:Logic.term option -> State.frame
-val spend_step : State.frame -> State.frame
+val declare_iterations : State.symbolic_state -> t -> Logic.term option
+val enter_head : State.symbolic_state -> t -> iterations:Logic.term option -> State.symbolic_state
+val spend_step : State.symbolic_state -> State.symbolic_state
 
 val check_iterations :
   Source.origin ->
-  State.frame ->
+  State.symbolic_state ->
   t ->
   iterations:Logic.term option ->
   iteration_bounds:Logic.term list ->
-  inside:State.frame ->
-  ends:State.frame list ->
-  breaks:State.frame list ->
+  inside:State.symbolic_state ->
+  ends:State.symbolic_state list ->
+  breaks:State.symbolic_state list ->
   unit
 
 val leave :
-  clause_at:State.frame ->
-  State.frame ->
+  clause_at:State.symbolic_state ->
+  State.symbolic_state ->
   t ->
   iterations:Logic.term option ->
   most:Logic.term list ->
-  State.frame
+  State.symbolic_state
 
 val leave_counted :
   Query.t ->
-  clause_at:State.frame ->
-  State.frame ->
+  clause_at:State.symbolic_state ->
+  State.symbolic_state ->
   t ->
   iterations:Logic.term option ->
   most:Logic.term list ->
   count:Logic.term ->
   since:Query.mark ->
-  State.frame
+  State.symbolic_state

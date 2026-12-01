@@ -1,6 +1,6 @@
-val is_typing_fact : State.frame -> Logic.term -> bool
-val assume_typed : State.frame -> Logic.term -> unit
-val assume_ground_facts : State.frame -> Logic.term -> (unit -> Logic.term list) -> unit
+val is_typing_fact : State.symbolic_state -> Logic.term -> bool
+val assume_typed : State.symbolic_state -> Logic.term -> unit
+val assume_ground_facts : State.symbolic_state -> Logic.term -> (unit -> Logic.term list) -> unit
 
 type application = {
   symbol : Logic.symbol;
@@ -20,7 +20,7 @@ val declare_function :
 val run_limiting : Query.t -> Logic.symbol list -> (unit -> 'a) -> 'a
 
 val apply :
-  State.frame ->
+  State.symbolic_state ->
   path:Path.t ->
   type_arguments:Types.argument list ->
   sorts:Logic.sort list ->
@@ -29,8 +29,8 @@ val apply :
   is_on_bound_values:bool ->
   application
 
-val state :
-  State.frame ->
+val state_contract :
+  State.symbolic_state ->
   application ->
   State.contract ->
   substitution_of:(State.clauses -> Types.substitution) ->
@@ -40,5 +40,13 @@ val state :
   unit
 
 val states : Query.t -> application -> State.clauses -> Mir.formula -> bool
-val assume_can_call : State.frame -> application -> arguments:Logic.term list -> unit
+val assume_can_call : State.symbolic_state -> application -> arguments:Logic.term list -> unit
 val find_definition : application -> Logic.term -> Logic.term option
+
+val apply_function :
+  State.symbolic_state ->
+  path:Path.t ->
+  type_arguments:Types.argument list ->
+  result_type:Types.ty ->
+  Logic.term list ->
+  Logic.term

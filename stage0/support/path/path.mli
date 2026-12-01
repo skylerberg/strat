@@ -3,6 +3,7 @@ type package = { owner : string option; name : string }
 val list_package_parts : package -> string list
 val show_package : package -> string
 val compare_package : package -> package -> int
+val is_lower_snake_case : string -> bool
 val parse_names : string -> string list option
 val parse_package : string -> package option
 

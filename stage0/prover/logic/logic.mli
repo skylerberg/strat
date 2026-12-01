@@ -1,5 +1,4 @@
 type sort = Int | Bool | Float of int * int | Type_sort of Types.ty | Function_sort of int
-type evaluation = Constant_value of Path.t | Assertion of { definition : Path.t; condition : int }
 
 module Symbol : sig
   type 'term t =
@@ -9,7 +8,7 @@ module Symbol : sig
     | Can_call of { callee : Path.t; type_arguments : Types.argument list }
     | Function_value of { callee : Path.t; type_arguments : Types.argument list }
     | Constant of { path : Path.t; type_arguments : Types.argument list }
-    | Evaluated of evaluation
+    | Evaluated_assertion of { definition : Path.t; condition : int }
     | Generic_value of { owner : Path.t; name : string }
     | Literal of { type_ : Types.ty; value : Language.Literal.t }
     | Named_term of 'term
@@ -30,7 +29,6 @@ module Symbol : sig
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Sequence_range of Types.ty
     | Slack of Types.ty
     | Potential of Types.ty
     | Potential_measure of Types.ty
@@ -50,7 +48,6 @@ module Symbol : sig
     | Bit_count of { count : Intrinsic.scalar; width : int }
     | System of Intrinsic.runtime
     | Libc_number of Libc.number
-    | Compare_bytes_order
     | Cost_most
     | Integer_log
     | Integer_power
@@ -187,3 +184,4 @@ val declare_derived :
 val list_conjunct_queries : query -> query list
 val show_term : term -> string
 val show_query : query -> string
+val make_float_literal : int * int -> float -> term

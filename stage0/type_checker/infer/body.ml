@@ -7,6 +7,8 @@ type checked = {
   capability_uses : Types.capability_set;
 }
 
+type contract = { checked : checked; counts : Form.counts }
+
 let no_output : State.env =
   {
     output = None;
@@ -21,7 +23,7 @@ let no_output : State.env =
 
 let constant_expression : State.env = { no_output with compile_time = true }
 
-let check_body state (env : State.env) (written : Syntax.block) =
+let check_block state (env : State.env) (written : Syntax.block) =
   let rec check_statements = function
     | [] -> (
         match env.output with
@@ -157,29 +159,36 @@ let check_defaults state env (written : Syntax.parameter list) (signature : Type
       | Self_parameter _ | Parameter_error -> ())
     written
 
-let check_function state ~broken_body (written : Syntax.signature)
-    (body_block : Syntax.block option) (signature : Types.signature) =
-  let env : State.env =
-    {
-      output = Some signature.output;
-      specification = signature.specification_only;
-      self = Option.map snd signature.receiver;
-      self_mode = classify_self_mode signature;
-      loop_element = None;
-      compile_time = false;
-      in_quantifier = false;
-      binds_view = false;
-    }
-  in
+let make_function_env (signature : Types.signature) : State.env =
+  {
+    output = Some signature.output;
+    specification = signature.specification_only;
+    self = Option.map snd signature.receiver;
+    self_mode = classify_self_mode signature;
+    loop_element = None;
+    compile_time = false;
+    in_quantifier = false;
+    binds_view = false;
+  }
+
+let proof_env : State.env =
+  { no_output with specification = true; output = Some (Returns Types.unit) }
+
+let read_effective_signature (state : State.state) =
+  match Signatures.read state.signatures state.lookups.interface state.key.path with
+  | Some signature -> signature
+  | None -> State.raise_bug "a function with an interface has no signature"
+
+let check_function_contract state (written : Syntax.signature) (signature : Types.signature) =
+  let env = make_function_env signature in
   declare_parameters state written.parameters signature;
   check_defaults state
     { constant_expression with specification = signature.specification_only }
     written.parameters signature;
   check_callback_contracts state env written.parameters signature;
-  check_clauses state env ~uses:signature.uses written.clauses;
-  match body_block with Some block when not broken_body -> check_body state env block | _ -> ()
+  check_clauses state env ~uses:signature.uses written.clauses
 
-let check_bit_vector_names state (form : Core.t) =
+let make_bit_vector_check state : Core_walk.visit =
   let check_names (value : Core.expression) =
     Core_walk.walk_expression
       {
@@ -193,142 +202,133 @@ let check_bit_vector_names state (form : Core.t) =
       }
       value
   in
-  Core_walk.walk_definition
-    {
-      Core_walk.ignore_all with
-      statement =
-        (function
-        | { kind = Assert { condition; by = Some Bit_vector }; _ } -> check_names condition.value
-        | _ -> ());
-    }
-    form.definition
+  {
+    Core_walk.ignore_all with
+    statement =
+      (function
+      | { kind = Assert { condition; by = Some Bit_vector }; _ } -> check_names condition.value
+      | _ -> ());
+  }
 
-let check_definition (state : State.state) (elaborated : Interface.Environment.elaborated_interface)
-    ~checks_body ~has_syntax_error =
-  let definition = state.definition in
-  let is_broken (part : Names.Parts.part) =
-    has_syntax_error part || (part = Body && not checks_body)
-  in
-  let read_effective_signature () =
-    match Signatures.read state.signatures state.lookups.interface state.key.path with
-    | Some signature -> signature
-    | None -> State.raise_bug "a function with an interface has no signature"
-  in
-  if not (is_broken Header) then
-    match (definition.kind, elaborated.interface) with
-    | Function { signature; body = written }, Function_interface _ ->
-        check_function state ~broken_body:(is_broken Body) signature (Some written)
-          (read_effective_signature ())
-    | Method_declaration signature, Function_interface _ ->
-        check_function state ~broken_body:true signature None (read_effective_signature ())
-    | Type_definition { body = type_body; clauses; _ }, Type_interface interface -> (
-        let self =
-          Types.Named
-            {
-              path = state.key.path;
-              arguments = Types.list_generic_arguments interface.type_generics;
-            }
-        in
-        let env : State.env = { no_output with specification = true; self = Some self } in
+let check_contract_parts (state : State.state)
+    (elaborated : Interface.Environment.elaborated_interface)
+    ~(has_syntax_error : Names.Parts.part -> bool) =
+  match (state.definition.kind, elaborated.interface) with
+  | (Function { signature; _ } | Method_declaration signature), Function_interface _ ->
+      check_function_contract state signature (read_effective_signature state)
+  | Type_definition { body = type_body; clauses; _ }, Type_interface interface -> (
+      let self =
+        Types.Named
+          {
+            path = state.key.path;
+            arguments = Types.list_generic_arguments interface.type_generics;
+          }
+      in
+      let env : State.env = { no_output with specification = true; self = Some self } in
+      List.iter
+        (fun (clause : Syntax.type_clause) ->
+          match clause.kind with
+          | Type_invariant value ->
+              Solver.run_in_statement state env (Written value.id) (fun () ->
+                  Expressions.check state env value Types.bool)
+          | Potential value -> Clauses.check_integer state env value ~subject:Potential
+          | Derives _ -> ())
+        clauses;
+      let check_defaults (fields : Syntax.field list) (lowered_fields : Types.field list) =
         List.iter
-          (fun (clause : Syntax.type_clause) ->
-            match clause.kind with
-            | Type_invariant value ->
-                Solver.run_in_statement state env (Written value.id) (fun () ->
-                    Expressions.check state env value Types.bool)
-            | Potential value -> Clauses.check_integer state env value ~subject:Potential
-            | Derives _ -> ())
-          clauses;
-        let check_defaults (fields : Syntax.field list) (lowered_fields : Types.field list) =
-          List.iter
-            (fun (field : Syntax.field) ->
-              match field.kind with
-              | Field_declaration { name; default = Some value; _ } -> (
-                  match
-                    List.find_opt
-                      (fun (elaborated : Types.field) -> elaborated.field_name = name.text)
-                      lowered_fields
-                  with
-                  | Some elaborated ->
-                      Solver.run_in_statement state constant_expression (Written value.id)
-                        (fun () ->
-                          Expressions.check state constant_expression value elaborated.field_type);
-                      Constant.check_value state value
-                  | None -> ())
-              | _ -> ())
-            fields
-        in
-        match (type_body, interface.shape) with
-        | Fields fields, Record lowered_fields -> check_defaults fields lowered_fields
-        | Variants variants, Sum lowered_variants ->
-            List.iter
-              (fun (variant : Syntax.variant) ->
+          (fun (field : Syntax.field) ->
+            match field.kind with
+            | Field_declaration { name; default = Some value; _ } -> (
                 match
-                  ( variant.fields,
-                    List.find_opt
-                      (fun (elaborated : Types.variant) ->
-                        elaborated.variant_name = variant.name.text)
-                      lowered_variants )
+                  List.find_opt
+                    (fun (elaborated : Types.field) -> elaborated.field_name = name.text)
+                    lowered_fields
                 with
-                | Some fields, Some { fields = Some lowered_fields; _ } ->
-                    check_defaults fields lowered_fields
-                | _ -> ())
-              variants
-        | _ -> ())
-    | Trait { members; _ }, Trait_interface _ ->
-        let self = Types.Parameter (Types.make_self_parameter state.key.path) in
-        List.iteri
-          (fun index (line : Syntax.trait_member Syntax.node) ->
-            match line.kind with
-            | Law law ->
-                let env : State.env = { no_output with specification = true; self = Some self } in
-                List.iter
-                  (fun (parameter : Syntax.parameter) ->
-                    match parameter.kind with
-                    | Named_parameter { name; type_; _ } ->
-                        State.declare state name
-                          (Interface.Elaborator.elaborate_type (State.read_context state) type_)
-                          ~binding:Let ~mode:Language.Mode.Read
-                    | _ -> ())
-                  law.parameters;
-                List.iter
-                  (fun (requirement : Syntax.expression) ->
-                    Solver.run_in_statement state env (Written requirement.id) (fun () ->
-                        Expressions.check state env requirement Types.bool))
-                  law.requires;
-                if not (is_broken (Member_body index)) then
-                  check_body state { env with output = Some (Returns Types.bool) } law.body
-            | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
-          members
-    | Constant { value; _ }, Constant_interface constant ->
-        if not (is_broken Body) then begin
-          let env =
-            {
-              constant_expression with
-              specification =
-                Option.is_some (Types.find_specification_only_type constant.constant_type);
-            }
-          in
-          Solver.run_in_statement state env (Written value.id) (fun () ->
-              Expressions.check state env value constant.constant_type);
-          Constant.check_value state value
-        end
-    | Test { body = written; _ }, _ ->
-        if not (is_broken Body) then
-          check_body state { no_output with output = Some (Returns Types.unit) } written
-    | Theorem { parameters; clauses; body = written; _ }, Theorem_interface signature ->
-        declare_parameters state parameters signature;
-        let env : State.env =
-          { no_output with specification = true; output = Some (Returns Types.unit) }
-        in
-        check_clauses state env ~uses:Types.no_capabilities clauses;
-        if not (is_broken Body) then check_body state env written
-    | Law_proof { body = written; _ }, _ ->
-        if not (is_broken Body) then
-          check_body state
-            { no_output with specification = true; output = Some (Returns Types.unit) }
-            written
-    | _ -> ()
+                | Some elaborated ->
+                    Solver.run_in_statement state constant_expression (Written value.id) (fun () ->
+                        Expressions.check state constant_expression value elaborated.field_type);
+                    Constant.check_value state value
+                | None -> ())
+            | _ -> ())
+          fields
+      in
+      match (type_body, interface.shape) with
+      | Fields fields, Record lowered_fields -> check_defaults fields lowered_fields
+      | Variants variants, Sum lowered_variants ->
+          List.iter
+            (fun (variant : Syntax.variant) ->
+              match
+                ( variant.fields,
+                  List.find_opt
+                    (fun (elaborated : Types.variant) ->
+                      elaborated.variant_name = variant.name.text)
+                    lowered_variants )
+              with
+              | Some fields, Some { fields = Some lowered_fields; _ } ->
+                  check_defaults fields lowered_fields
+              | _ -> ())
+            variants
+      | _ -> ())
+  | Trait { members; _ }, Trait_interface _ ->
+      let self = Types.Parameter (Types.make_self_parameter state.key.path) in
+      List.iteri
+        (fun index (line : Syntax.trait_member Syntax.node) ->
+          match line.kind with
+          | Law law ->
+              let env : State.env = { no_output with specification = true; self = Some self } in
+              List.iter
+                (fun (parameter : Syntax.parameter) ->
+                  match parameter.kind with
+                  | Named_parameter { name; type_; _ } ->
+                      State.declare state name
+                        (Interface.Elaborator.elaborate_type (State.read_context state) type_)
+                        ~binding:Let ~mode:Language.Mode.Read
+                  | _ -> ())
+                law.parameters;
+              List.iter
+                (fun (requirement : Syntax.expression) ->
+                  Solver.run_in_statement state env (Written requirement.id) (fun () ->
+                      Expressions.check state env requirement Types.bool))
+                law.requires;
+              if not (has_syntax_error (Member_body index)) then
+                check_block state { env with output = Some (Returns Types.bool) } law.body
+          | Associated_type _ | Associated_capability _ | Trait_member_error -> ())
+        members
+  | Constant { value; _ }, Constant_interface constant -> begin
+      let env =
+        {
+          constant_expression with
+          specification = Option.is_some (Types.find_specification_only_type constant.constant_type);
+        }
+      in
+      Solver.run_in_statement state env (Written value.id) (fun () ->
+          Expressions.check state env value constant.constant_type);
+      Constant.check_value state value
+    end
+  | Theorem { parameters; clauses; _ }, Theorem_interface signature ->
+      declare_parameters state parameters signature;
+      check_clauses state proof_env ~uses:Types.no_capabilities clauses
+  | _ -> ()
+
+type body_part = { written : Syntax.block; parameters : Syntax.parameter list; is_proof : bool }
+
+let find_body_part (definition : Syntax.definition) =
+  match definition.kind with
+  | Function { signature; body = written } ->
+      Some { written; parameters = signature.parameters; is_proof = false }
+  | Test { body = written; _ } -> Some { written; parameters = []; is_proof = false }
+  | Theorem { parameters; body = written; _ } -> Some { written; parameters; is_proof = true }
+  | Law_proof { body = written; _ } -> Some { written; parameters = []; is_proof = true }
+  | Method_declaration _ | Type_definition _ | Trait _ | Constant _ | Impl _ | Capability _
+  | Definition_error _ ->
+      None
+
+let check_body_part state (part : body_part) (signature : Types.signature option) =
+  match signature with
+  | Some signature ->
+      declare_parameters state part.parameters signature;
+      check_block state (make_function_env signature) part.written
+  | None -> check_block state proof_env part.written
 
 let list_used_packages (resolved : Resolve.resolved) ~evidence_packages (form : Core.t) =
   let named =
@@ -373,17 +373,12 @@ let list_law_parameters (lookups : Lookups.t) (interface : Interface.Environment
       | None -> [])
   | _ -> []
 
-let check (lookups : Lookups.t) (key : Names.key) ~checks_body =
+let start (lookups : Lookups.t) (key : Names.key) (definition : Syntax.definition) ~sections =
   let resolved =
-    Resolve.merge
-      (List.map
-         (fun section -> lookups.read_resolved section key)
-         (if checks_body then Resolve.sections else [ Interface; Contract ]))
+    Resolve.merge (List.map (fun section -> lookups.read_resolved section key) sections)
   in
   let elaborated = lookups.read_elaborated_interface key in
   let module_ = key.module_ in
-  let definition = lookups.names.read_definition key in
-  let has_syntax_error part = Names.is_broken lookups.names key part in
   let context =
     Interface.Elaborator.create lookups.elaboration resolved
       (Interface.Impls.read_scope lookups.interface key)
@@ -425,8 +420,10 @@ let check (lookups : Lookups.t) (key : Names.key) ~checks_body =
       goals = [];
     }
   in
-  Solver.run_in_statement state no_output (Written definition.id) (fun () ->
-      check_definition state elaborated ~checks_body ~has_syntax_error);
+  (state, elaborated, context)
+
+let infer (state : State.state) context check =
+  Solver.run_in_statement state no_output (Written state.definition.id) check;
   List.iter (fun check -> check ()) (List.rev state.final_type_checks);
   let report_interface_diagnostics diagnostics =
     state.diagnostics <-
@@ -435,62 +432,123 @@ let check (lookups : Lookups.t) (key : Names.key) ~checks_body =
   in
   report_interface_diagnostics (Interface.Elaborator.list_diagnostics context);
   report_interface_diagnostics
-    (Interface.Check.list_application_diagnostics lookups.interface ~package:state.package
+    (Interface.Check.list_application_diagnostics state.lookups.interface ~package:state.package
        ~list_bounds:(State.lookup_bounds state)
-       (Interface.Elaborator.list_applications context));
+       (Interface.Elaborator.list_applications context))
+
+let list_distinct_diagnostics (state : State.state) =
+  let reported = Hashtbl.create 16 in
+  List.filter
+    (fun diagnostic ->
+      let description = Catalog.describe diagnostic in
+      (not (Hashtbl.mem reported description))
+      && begin
+        Hashtbl.add reported description ();
+        true
+      end)
+    (List.rev state.diagnostics)
+
+let complete (state : State.state) ~build ~check_built =
   let finalize () =
     Tables.map ~map_type:(State.finalize_type state) ~map_argument:(State.finalize_argument state)
       ~map_capabilities:(State.finalize_capabilities state)
       state.tables
   in
+  let is_clean tables = state.diagnostics = [] && not (Tables.exists_type Types.is_error tables) in
   let tables = finalize () in
-  Exported_parts.check state;
-  let is_clean tables =
-    state.diagnostics = []
-    && (not (has_syntax_error Header))
-    && (not (checks_body && has_syntax_error Body))
-    && not (Tables.exists_type Types.is_error tables)
-  in
-  let build tables =
-    Form.build lookups ~signatures:state.signatures ~resolved ~tables ~context
-      ~package:state.package ~key ~definition ~elaborated ~law_parameters:state.law_parameters
-      ~checks_body ~has_syntax_error
-  in
-  let checked = if is_clean tables then Some (build tables) else None in
+  let built = if is_clean tables then Some (build tables) else None in
   let capability_uses =
-    match checked with
-    | Some form ->
-        check_bit_vector_names state form;
-        let capability_uses = Capabilities.check state elaborated form in
-        Some capability_uses
+    match built with
+    | Some built -> Some (check_built built)
     | None ->
         state.capability_solution <- Some (Hashtbl.create 1);
         None
   in
   let has_capability_variables = state.unifier.capability_variable_count > 0 in
   let tables = if has_capability_variables then finalize () else tables in
-  match (checked, capability_uses) with
-  | Some form, Some capability_uses when is_clean tables ->
-      let form = if has_capability_variables then build tables else form in
+  match (built, capability_uses) with
+  | Some built, Some capability_uses when is_clean tables ->
       Ok
-        {
-          form;
-          tables = Tables.publish tables;
-          used_packages =
-            list_used_packages resolved ~evidence_packages:state.evidence_packages form;
-          places_without_keyword = state.places_without_keyword;
-          mode_keywords = state.mode_keywords;
-          capability_uses;
-        }
-  | _ ->
-      let reported = Hashtbl.create 16 in
-      Error
-        (List.filter
-           (fun diagnostic ->
-             let description = Catalog.describe diagnostic in
-             (not (Hashtbl.mem reported description))
-             && begin
-               Hashtbl.add reported description ();
-               true
-             end)
-           (List.rev state.diagnostics))
+        ( (if has_capability_variables then build tables else built),
+          Tables.publish tables,
+          capability_uses )
+  | _ -> Error (list_distinct_diagnostics state)
+
+let reject_pattern_errors (warnings : Catalog.diagnostic list) checked =
+  if List.exists Catalog.is_error warnings then Error warnings else Ok (checked, warnings)
+
+let check_contract (lookups : Lookups.t) (key : Names.key) =
+  let definition = lookups.names.read_definition key in
+  let is_constant = Names.is_constant (lookups.names.read_declaration key).kind in
+  let broken_parts = lookups.names.list_broken_parts key in
+  let has_syntax_error part = List.mem part broken_parts in
+  if has_syntax_error Header || (is_constant && has_syntax_error Body) then Error []
+  else
+    let state, elaborated, context =
+      start lookups key definition
+        ~sections:(if is_constant then Resolve.sections else [ Interface; Contract ])
+    in
+    infer state context (fun () -> check_contract_parts state elaborated ~has_syntax_error);
+    Exported_parts.check state;
+    Result.bind
+      (complete state
+         ~build:(fun tables ->
+           Form.build_contract lookups ~signatures:state.signatures ~resolved:state.resolved ~tables
+             ~context ~package:state.package ~key ~definition ~elaborated
+             ~law_parameters:state.law_parameters ~has_syntax_error)
+         ~check_built:(fun ((form : Core.t), _) ->
+           Core_walk.walk_definition (make_bit_vector_check state) form.definition;
+           Capabilities.check_contract state form))
+      (fun ((form, counts), tables, capability_uses) ->
+        reject_pattern_errors
+          (Patterns.check_contract lookups key form)
+          {
+            checked =
+              {
+                form;
+                tables;
+                used_packages =
+                  list_used_packages state.resolved ~evidence_packages:state.evidence_packages form;
+                places_without_keyword = state.places_without_keyword;
+                mode_keywords = state.mode_keywords;
+                capability_uses;
+              };
+            counts;
+          })
+
+let check_body (lookups : Lookups.t) (key : Names.key) (contract : contract) =
+  let definition = lookups.names.read_definition key in
+  match find_body_part definition with
+  | None -> Ok (contract.checked, [])
+  | Some _ when List.mem Names.Parts.Body (lookups.names.list_broken_parts key) -> Error []
+  | Some part ->
+      let state, _, context = start lookups key definition ~sections:Resolve.sections in
+      let signature = Signatures.read state.signatures lookups.interface key.path in
+      infer state context (fun () -> check_body_part state part signature);
+      Result.bind
+        (complete state
+           ~build:(fun tables ->
+             Form.build_body lookups ~signatures:state.signatures ~resolved:state.resolved ~tables
+               ~context ~package:state.package ~law_parameters:state.law_parameters
+               ~counts:contract.counts ~signature part.written)
+           ~check_built:(fun body ->
+             Core_walk.walk_block (make_bit_vector_check state) body;
+             Capabilities.check_body state ~is_proof:part.is_proof body))
+        (fun (body, tables, capability_uses) ->
+          let form = Form.attach_body contract.checked.form body in
+          reject_pattern_errors
+            (Patterns.check_body lookups key body)
+            {
+              form;
+              tables = Tables.union_published tables contract.checked.tables;
+              used_packages =
+                List.sort_uniq compare
+                  (contract.checked.used_packages
+                  @ list_used_packages state.resolved ~evidence_packages:state.evidence_packages
+                      form);
+              places_without_keyword =
+                state.places_without_keyword @ contract.checked.places_without_keyword;
+              mode_keywords = state.mode_keywords @ contract.checked.mode_keywords;
+              capability_uses =
+                Types.union_capabilities capability_uses contract.checked.capability_uses;
+            })

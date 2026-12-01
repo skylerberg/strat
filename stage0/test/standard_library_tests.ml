@@ -96,9 +96,9 @@ let () =
             let name = Path.show_module module_ in
             Harness.test (name_proving_test name) (fun () ->
                 run_timed name (fun () ->
-                    let proofs = Database.prove database (In_files (list_clean files)) in
-                    Support.run_evaluations database [ module_.package ] proofs;
-                    Database.decide proofs (Lazy.from_val solver);
+                    let scope : Database.proof_scope = In_files (list_clean files) in
+                    Support.run_evaluations database scope;
+                    ignore (Database.prove database scope (Lazy.from_val solver));
                     Database.commit database;
                     List.iter
                       (fun (file, text) ->

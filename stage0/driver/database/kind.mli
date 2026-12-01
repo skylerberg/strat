@@ -27,7 +27,6 @@ type stage =
   | Evaluate
   | Run_test
   | Render of Profile.t
-  | Decide
 
 val stages : stage list
 val rank_stage : stage -> int
@@ -84,6 +83,7 @@ type lookup =
   | Traits_declaring
   | Impls_of_type
   | Impls_of_trait
+  | Impls_of_trait_for_type
   | Law_proofs
   | Tests
 
@@ -94,6 +94,7 @@ type target = Fact of fact | Lookup of lookup | Entity of entity | Selection of 
 val rank_target : target -> int
 val find_target : int -> target option
 val show_stage : stage -> string
+val show_activity : stage -> string
 val show_fact : fact -> string
 val show_lookup : lookup -> string
 val is_signature : fact -> bool

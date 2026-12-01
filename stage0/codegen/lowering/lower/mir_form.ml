@@ -14,13 +14,10 @@ let provide (state : Lowering.state) (provided : Mir.provided list) ~can_use_tas
               Mir_places.lower_place state written
           | value -> Mir_places.lower_operand_place state value
         in
-        let pointer =
-          if Lowering.is_zero_size state (Lowering.ground state implementation.type_) then
-            Lowered.Constant Null
-          else Address { place; writable = true }
-        in
         ( implementation.mode,
-          Targets.lower_provided_evidence state ~implementation:pointer ~site
+          Targets.lower_provided_evidence state
+            ~implementation:(Address { place; writable = true })
+            ~site
             (List.map
                (fun (provided : Mir.provided_capability) ->
                  (provided.capability, provided.impl, provided.arguments))
@@ -110,7 +107,7 @@ and lower_from state (region : Mir_drops.region) block index =
       lower_terminator state region basic.terminator ~origin:basic.terminator_origin)
 
 and lower_concurrent_block state (region : Mir_drops.region) ~fork
-    ~(branches : Mir.Graph.branch list) ~join =
+    ~(branches : Mir.Graph.branch list) =
   let function_type = Mir_tasks.compute_task_function_type state in
   let item = Emit_c.Ir_builder.allocate_local state.builder (Value (Ground.make_builtin UInt64)) in
   Emit_c.Ir_builder.emit state.builder
@@ -138,10 +135,41 @@ and lower_concurrent_block state (region : Mir_drops.region) ~fork
           ignore
             (Mir_tasks.call_tasks_bool state Tasks_spawn
                [ group; function_value; Lowered.make_local_place item ]))
-        functions);
-  match join with
-  | Some join -> Mir_drops.goto state region join
-  | None -> Lowering.emit_unreachable_block state
+        functions)
+
+and lower_branch (state : Lowering.state) (region : Mir_drops.region) ~fork
+    (branch : Mir.Graph.branch) =
+  let end_block = Emit_c.Ir_builder.allocate_block state.builder in
+  run_region state
+    (Mir_drops.make_region state ~enclosing:region ~ending:(fork, end_block))
+    ~entry:(branch.entry, 0);
+  Emit_c.Ir_builder.finish state.builder (Goto end_block);
+  Emit_c.Ir_builder.start state.builder end_block
+
+and resume_after_group state (region : Mir_drops.region) ~next
+    ~(resumption : Mir.Graph.resumption option) =
+  match (resumption, next) with
+  | None, Some next -> Mir_drops.goto state region next
+  | None, None -> Lowering.emit_unreachable_block state
+  | Some { winner; exits }, _ ->
+      let cases =
+        List.mapi
+          (fun index (exit : Mir.Graph.early_exit) ->
+            (Z.of_int (index + 1), Mir_drops.resolve_jump state region exit.resume))
+          exits
+      in
+      let default =
+        match next with
+        | Some next -> Mir_drops.resolve_jump state region next
+        | None ->
+            let unreachable = Emit_c.Ir_builder.allocate_block state.builder in
+            Emit_c.Ir_builder.run_in_block state.builder unreachable (fun () ->
+                Emit_c.Ir_builder.finish state.builder Unreachable);
+            unreachable
+      in
+      Emit_c.Ir_builder.finish state.builder
+        (Switch { value = Copy (Mir_places.lookup_local_place state winner); cases; default });
+      Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
 
 and lower_statement state (statement : Mir.Graph.statement) =
   let origin = statement.origin in
@@ -334,8 +362,12 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
           | _ -> None)
         ~captures:
           (List.map
-             (fun (capture : Mir.capture) ->
-               (Mir_places.lower_place state capture.place, Lowering.ground state capture.type_))
+             (fun (capture : Mir.capture) : Targets.capture ->
+               {
+                 place = Mir_places.lower_place state capture.place;
+                 type_ = Lowering.ground state capture.type_;
+                 is_writable = capture.is_modified;
+               })
              captures)
         ~body:(fun inner ~captures:capture_places parameter_places ->
           inner.frame <-
@@ -379,7 +411,7 @@ and lower_call_into state (call : Mir.call) destination ~origin =
   | Function _ | Trait_method _ -> (
       let path, instantiation = Mir_calls.resolve_item state call.callee in
       let signature, substitution = Mir_calls.read_callee_signature state path instantiation in
-      let arguments = Mir_calls.evaluate_arguments state signature substitution call.arguments in
+      let arguments = Mir_calls.evaluate_arguments state signature substitution call in
       match signature.output with
       | Returns _ ->
           Targets.lower_item_call state
@@ -401,7 +433,7 @@ and lower_call_into state (call : Mir.call) destination ~origin =
       let arguments =
         Mir_calls.evaluate_arguments state
           { signature with receiver = None }
-          Types.no_substitution call.arguments
+          Types.no_substitution call
       in
       if Targets.lacks_assumed_evidence state capability then Lowering.emit_unreachable_block state
       else if Path.equal capability Definitions.panic_path then
@@ -450,7 +482,7 @@ and lower_call_into state (call : Mir.call) destination ~origin =
            (fun argument ->
              let _, _, place = Mir_calls.lower_argument_place state argument in
              place)
-           call.arguments)
+           (Mir.list_parameter_arguments call))
         destination
 
 and lend ?(forwards = 0) state part (call : Mir.call) ~origin =
@@ -530,9 +562,7 @@ and lend ?(forwards = 0) state part (call : Mir.call) ~origin =
             let signature, substitution =
               Mir_calls.read_callee_signature state path instantiation
             in
-            let arguments =
-              Mir_calls.evaluate_arguments state signature substitution call.arguments
-            in
+            let arguments = Mir_calls.evaluate_arguments state signature substitution call in
             compute_lent_place signature.output substitution (fun ~lending destination ->
                 Targets.lower_item_call state
                   (Lowered.Item.make_code path instantiation)
@@ -556,13 +586,14 @@ and lend_part state ~(mode : Language.Mode.t) (part : Mir.yielded) =
     | None -> Definitions.raise_bug "a part lent outside a lending method"
   in
   let owns = Moves.owns frame.moves in
-  let outlives =
-    Mir_lends.outlives_call ~owns
-      ~is_view:(fun ty ->
-        (Interface.Impls.is_view state.context.lookups.interface
-           ~list_bounds:Interface.Impls.list_no_bounds)
-          (Types.substitute state.frame.code.substitution ty))
-      frame.body
+  let outlives place =
+    Mir.Lent_roots.outlives_call
+      (Mir.Lent_roots.list_roots ~owns
+         ~is_view:(fun ty ->
+           (Interface.Impls.is_view state.context.lookups.interface
+              ~list_bounds:Interface.Impls.list_no_bounds)
+             (Types.substitute state.frame.code.substitution ty))
+         frame.body place)
   in
   let find_lent_in_place (written : Mir.place) : Lowered.place option =
     let lowered = Mir_places.lower_place state written in
@@ -713,18 +744,7 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
       | _ -> ());
       Mir_drops.return_from_frame state
   | Iteration_end _ -> Mir_drops.continue_loop state
-  | Cancel { task; task_end; winner; number; returned } ->
-      Option.iter
-        (fun target ->
-          let rec locate_branch_region (around : Mir_drops.region) =
-            match (around.ending, task, around.enclosing) with
-            | Some (ending, _), Branch { fork; _ }, _ when ending = fork -> around
-            | _, _, Some enclosing -> locate_branch_region enclosing
-            | _, _, None -> Definitions.raise_bug "an early exit from a branch outside its block"
-          in
-          let branch = locate_branch_region region in
-          ignore (Mir_drops.resolve_jump ~entry:branch.start state branch target))
-        task_end;
+  | Cancel { task; winner; number; returned; _ } ->
       let value =
         Option.map
           (fun (returned, slot) ->
@@ -737,58 +757,37 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
           returned
       in
       Mir_tasks.cancel state ~task ~winner ~number ~value
-  | Resume { winner; exits; next } ->
-      let cases =
-        List.mapi
-          (fun index (exit : Mir.Graph.early_exit) ->
-            (Z.of_int (index + 1), Mir_drops.resolve_jump state region exit.resume))
-          exits
-      in
-      Emit_c.Ir_builder.finish state.builder
-        (Switch
-           {
-             value = Copy (Mir_places.lookup_local_place state winner);
-             cases;
-             default = Mir_drops.resolve_jump state region next;
-           });
-      Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
   | Yield { mode; part; resume } ->
       Lowering.run_in_statement state (fun () -> lend_part state ~mode part);
       Mir_drops.goto state region resume
-  | For { iteration; part; body; after; loop; _ } ->
+  | For { iteration; part; body; after; resumption; loop; _ } ->
       Mir_drops.claim state region after;
       lower_for_loop state region ~iteration ~part ~body ~loop;
-      Mir_drops.goto state region after
-  | Fork { fork; concurrent = true; branches; join } ->
-      lower_concurrent_block state region ~fork ~branches ~join
-  | Fork { fork; concurrent = false; branches; join } -> (
-      match branches with
-      | [] -> Lowering.emit_unreachable_block state
-      | first :: _ when not (Lowering.may_fork state) -> Mir_drops.goto state region first.entry
-      | _ -> (
-          let forked =
-            List.map
-              (fun (branch : Mir.Graph.branch) ->
-                Lowering.outline state ~parts:[] (fun () ->
-                    let end_block = Emit_c.Ir_builder.allocate_block state.builder in
-                    run_region state
-                      (Mir_drops.make_region state ~enclosing:region ~ending:(fork, end_block))
-                      ~entry:(branch.entry, 0);
-                    Emit_c.Ir_builder.finish state.builder (Goto end_block);
-                    Emit_c.Ir_builder.start state.builder end_block;
-                    Emit_c.Ir_builder.finish state.builder (Return None)))
-              branches
-          in
-          Emit_c.Ir_builder.emit state.builder (Fork { branches = forked });
-          match join with
-          | Some join -> Mir_drops.goto state region join
-          | None -> Lowering.emit_unreachable_block state))
-  | Join { fork; next } -> (
+      resume_after_group state region ~next:(Some after) ~resumption
+  | Fork { fork; concurrent = true; branches; join; resumption } ->
+      lower_concurrent_block state region ~fork ~branches;
+      resume_after_group state region ~next:join ~resumption
+  | Fork { fork; concurrent = false; branches; join; resumption } ->
+      if Lowering.may_fork state && List.compare_length_with branches 1 > 0 then
+        Emit_c.Ir_builder.emit state.builder
+          (Fork
+             {
+               branches =
+                 List.map
+                   (fun branch ->
+                     Lowering.outline state ~parts:[] (fun () ->
+                         lower_branch state region ~fork branch;
+                         Emit_c.Ir_builder.finish state.builder (Return None)))
+                   branches;
+             })
+      else List.iter (lower_branch state region ~fork) branches;
+      resume_after_group state region ~next:join ~resumption
+  | Join { fork; _ } -> (
       match region.ending with
       | Some (ending, end_block) when ending = fork ->
           Emit_c.Ir_builder.finish state.builder (Goto end_block);
           Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
-      | _ -> Mir_drops.goto state region next)
+      | _ -> Definitions.raise_bug "the end of a branch outside its block")
 
 and lower_loop_body (state : Lowering.state) (region : Mir_drops.region) ~part ~body
     (value : Lowered.place) =

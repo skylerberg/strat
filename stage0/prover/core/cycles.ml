@@ -15,11 +15,13 @@ let is_in_recursion_group (environment : State.environment) node =
         (environment.lookups.list_recursion_group node)
   | _ -> false
 
-let find_group_member (frame : State.frame) callee =
+let find_group_member (symbolic_state : State.symbolic_state) callee =
   match
-    (Call_edges.resolve_callee frame.environment.lookups.interface frame.substitution callee).target
+    (Call_edges.resolve_callee symbolic_state.environment.lookups.interface
+       symbolic_state.substitution callee)
+      .target
   with
-  | Some target when is_in_recursion_group frame.environment target -> Some target
+  | Some target when is_in_recursion_group symbolic_state.environment target -> Some target
   | Some _ | None -> None
 
 let is_constant_expression (code : Mir.t) =
@@ -40,12 +42,10 @@ let is_constant_expression (code : Mir.t) =
     code;
   not !calls_function
 
-let is_evaluated_constant (environment : State.environment) path code =
+let is_computed_constant (interface : Interface.Lookups.t) path code =
   (not (is_constant_expression code))
-  && environment.lookups.list_recursion_group path = []
   && Option.is_none
-       (Types.find_specification_only_type
-          (Interface.Definition.read_constant_type environment.lookups.interface path))
+       (Types.find_specification_only_type (Interface.Definition.read_constant_type interface path))
 
 let make_catalog_dependency (environment : State.environment) (dependency : Call_edges.dependency) :
     Catalog.Prover.dependency =
@@ -64,13 +64,13 @@ let make_catalog_dependency (environment : State.environment) (dependency : Call
         dependency.default;
   }
 
-let reject_constant_cycle (frame : State.frame) ~is_constant (code : Mir.t) =
-  let environment = frame.environment in
+let reject_constant_cycle (symbolic_state : State.symbolic_state) ~is_constant (code : Mir.t) =
+  let environment = symbolic_state.environment in
   if environment.lookups.list_recursion_group environment.node <> [] then
     List.iter
       (fun (dependency : Call_edges.dependency) ->
         let reject cyclic =
-          Obligations.oblige frame (Node dependency.origin)
+          Obligations.oblige symbolic_state (Node dependency.origin)
             (Constant_cycle { cyclic; dependency = make_catalog_dependency environment dependency })
             (Logic.Boolean false)
         in
@@ -126,25 +126,29 @@ let list_circular_dependencies (environment : State.environment) ~make_proof dep
       else None)
     dependencies
 
-let list_circular_instance_uses (frame : State.frame) lookups =
+let list_circular_instance_uses (symbolic_state : State.symbolic_state) lookups =
   let reported = ref [] in
   List.filter_map
     (fun (instance : Call_edges.instance_use) ->
-      match List.find_opt (is_in_proof_cycle frame.environment) instance.dependencies with
+      match List.find_opt (is_in_proof_cycle symbolic_state.environment) instance.dependencies with
       | Some dependency when not (List.exists (Path.equal dependency) !reported) ->
           reported := dependency :: !reported;
           Some
             {
               location =
                 (match instance.used.origin with
-                | Some origin -> Facts.locate frame origin
+                | Some origin -> Facts.locate symbolic_state origin
                 | None -> Whole_definition);
               proof =
                 Circular_instance
-                  { type_ = instance.used.type_; dependency; cyclic = frame.environment.node };
+                  {
+                    type_ = instance.used.type_;
+                    dependency;
+                    cyclic = symbolic_state.environment.node;
+                  };
             }
       | Some _ | None -> None)
-    (Call_edges.list_instance_uses lookups frame.environment.node)
+    (Call_edges.list_instance_uses lookups symbolic_state.environment.node)
 
 let list_impls_of_required_traits (environment : State.environment) =
   match Interface.Definition.find_impl_interface environment.lookups.interface environment.node with
@@ -162,17 +166,20 @@ let proves_laws (environment : State.environment) =
       Option.is_some
         (Interface.Definition.find_impl_interface environment.lookups.interface environment.node)
 
-let list_circular_laws (frame : State.frame) =
+let list_circular_laws (symbolic_state : State.symbolic_state) =
   let lookups : Call_edges.lookups =
-    { interface = frame.environment.lookups.interface; mir = frame.environment.lookups.mir }
+    {
+      interface = symbolic_state.environment.lookups.interface;
+      mir = symbolic_state.environment.lookups.mir;
+    }
   in
-  let required = list_impls_of_required_traits frame.environment in
-  let assumes_its_own = proves_laws frame.environment in
+  let required = list_impls_of_required_traits symbolic_state.environment in
+  let assumes_its_own = proves_laws symbolic_state.environment in
   List.filter_map
     (fun (laws : Call_edges.assumed_laws) ->
       if
-        is_in_proof_cycle frame.environment laws.impl
-        && (not (is_proven_by_induction frame.environment laws.impl))
+        is_in_proof_cycle symbolic_state.environment laws.impl
+        && (not (is_proven_by_induction symbolic_state.environment laws.impl))
         && (laws.is_assumed_by_the_callee
            || (assumes_its_own && not (List.exists (Path.equal laws.impl) required)))
       then
@@ -180,26 +187,30 @@ let list_circular_laws (frame : State.frame) =
           {
             location =
               (match laws.origin with
-              | Some origin -> Facts.locate frame origin
+              | Some origin -> Facts.locate symbolic_state origin
               | None -> Whole_definition);
             proof = Circular_laws { trait = laws.trait; type_ = laws.type_ };
           }
       else None)
-    (Call_edges.list_assumed_laws lookups frame.environment.node)
+    (Call_edges.list_assumed_laws lookups symbolic_state.environment.node)
 
-let list_circular_clauses (frame : State.frame) ~type_ =
+let list_circular_clauses (symbolic_state : State.symbolic_state) ~type_ =
   let lookups : Call_edges.lookups =
-    { interface = frame.environment.lookups.interface; mir = frame.environment.lookups.mir }
+    {
+      interface = symbolic_state.environment.lookups.interface;
+      mir = symbolic_state.environment.lookups.mir;
+    }
   in
   let make_proof clause dependency : Catalog.Prover.circular_proof =
     Circular_clause { clause; type_; dependency }
   in
-  if has_proof_cycle frame.environment then
-    list_circular_dependencies frame.environment ~make_proof:(make_proof Invariant_clause)
-      (Call_edges.list_invariant_dependencies lookups frame.environment.node)
-    @ list_circular_dependencies frame.environment ~make_proof:(make_proof Potential_clause)
-        (Call_edges.list_potential_dependencies lookups frame.environment.node)
-    @ list_circular_instance_uses frame lookups
+  if has_proof_cycle symbolic_state.environment then
+    list_circular_dependencies symbolic_state.environment ~make_proof:(make_proof Invariant_clause)
+      (Call_edges.list_invariant_dependencies lookups symbolic_state.environment.node)
+    @ list_circular_dependencies symbolic_state.environment
+        ~make_proof:(make_proof Potential_clause)
+        (Call_edges.list_potential_dependencies lookups symbolic_state.environment.node)
+    @ list_circular_instance_uses symbolic_state lookups
   else []
 
 let has_circular_clause lookups group member =
@@ -208,41 +219,48 @@ let has_circular_clause lookups group member =
     (Call_edges.list_invariant_dependencies lookups member
     @ Call_edges.list_potential_dependencies lookups member)
 
-let list_circular_contracts (frame : State.frame) =
-  if not (has_proof_cycle frame.environment) then []
+let list_circular_contracts (symbolic_state : State.symbolic_state) =
+  if not (has_proof_cycle symbolic_state.environment) then []
   else
     let lookups : Call_edges.lookups =
-      { interface = frame.environment.lookups.interface; mir = frame.environment.lookups.mir }
+      {
+        interface = symbolic_state.environment.lookups.interface;
+        mir = symbolic_state.environment.lookups.mir;
+      }
     in
-    let written = Call_edges.list_contract_dependencies lookups frame.environment.node in
+    let written = Call_edges.list_contract_dependencies lookups symbolic_state.environment.node in
     let is_written (inherited : Call_edges.dependency) =
       List.exists
         (fun (dependency : Call_edges.dependency) -> Path.equal dependency.path inherited.path)
         written
     in
     match
-      list_circular_dependencies frame.environment
+      list_circular_dependencies symbolic_state.environment
         ~make_proof:(fun dependency ->
-          Circular_contract { cyclic = frame.environment.node; dependency })
+          Circular_contract { cyclic = symbolic_state.environment.node; dependency })
         written
       @ List.map
           (fun (circular : circular_proof) -> { circular with location = Whole_definition })
-          (list_circular_dependencies frame.environment
+          (list_circular_dependencies symbolic_state.environment
              ~make_proof:(fun dependency ->
-               Circular_inherited_contract { cyclic = frame.environment.node; dependency })
+               Circular_inherited_contract { cyclic = symbolic_state.environment.node; dependency })
              (List.filter
                 (fun inherited -> not (is_written inherited))
-                (Call_edges.list_inherited_contract_dependencies lookups frame.environment.node)))
-      @ list_circular_instance_uses frame lookups
+                (Call_edges.list_inherited_contract_dependencies lookups
+                   symbolic_state.environment.node)))
+      @ list_circular_instance_uses symbolic_state lookups
     with
     | [] -> []
     | circular ->
-        let group = frame.environment.lookups.list_proof_group frame.environment.node in
+        let group =
+          symbolic_state.environment.lookups.list_proof_group symbolic_state.environment.node
+        in
         if List.exists (has_circular_clause lookups group) group then [] else circular
 
-let list_circular_proofs (frame : State.frame) =
-  list_circular_laws frame
-  @ if proves_laws frame.environment then [] else list_circular_contracts frame
+let list_circular_proofs (symbolic_state : State.symbolic_state) =
+  list_circular_laws symbolic_state
+  @ if proves_laws symbolic_state.environment then [] else list_circular_contracts symbolic_state
 
-let reject_circular_proof frame (circular : circular_proof) =
-  Obligations.oblige frame circular.location (Circular_proof circular.proof) (Logic.Boolean false)
+let reject_circular_proof symbolic_state (circular : circular_proof) =
+  Obligations.oblige symbolic_state circular.location (Circular_proof circular.proof)
+    (Logic.Boolean false)

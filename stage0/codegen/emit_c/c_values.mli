@@ -20,7 +20,7 @@ val render_discriminant_test : Emission.t -> C_text.t -> Memory_layout.discrimin
 
 type built =
   | Expression of C_text.t
-  | Allocating of { block : C_text.key; fill : C_text.t; value : C_text.t -> C_text.t }
+  | Allocating of { block : C_text.t; fill : C_text.t; value : C_text.t -> C_text.t }
 
 val render_prototype :
   Emission.t ->

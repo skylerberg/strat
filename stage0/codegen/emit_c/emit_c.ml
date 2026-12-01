@@ -71,7 +71,7 @@ let is_small (fragment : fragment) =
 
 module Ir_builder = Ir_builder
 
-let make_symbol = Mangling.make_symbol
+let make_symbol item = Mangling.render_reference (Item item)
 
 let make_data_fragment env (data : Lowered.data) =
   let emission = Emission.create env ~item:data.data_item in
@@ -86,10 +86,7 @@ let make_table_fragment env (table : Lowered.table) =
   Fragment.make emission ~kind:(Table_entries table.capability)
     ~references:(List.map fst table.entries) ~functions:[] ~definition
 
-let render_type_text text =
-  C_text.render text ~resolve:(function
-    | Type_name key -> C_text.render_key_name key
-    | _ -> C_runtime.raise_bug "a type definition that names something other than a type")
+let render_type_text text = C_text.render text ~resolve:Mangling.render_reference
 
 type position = { file : string; line : int; column : int }
 
@@ -236,8 +233,9 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
       match (read_defined key).definition with
       | Struct _ ->
           Buffer.add_string buffer
-            (Printf.sprintf "typedef struct %s %s;\n" (C_text.render_key_name key)
-               (C_text.render_key_name key))
+            (Printf.sprintf "typedef struct %s %s;\n"
+               (Mangling.render_reference (Type_name key))
+               (Mangling.render_reference (Type_name key)))
       | Typedef _ | Code_typedef _ -> ())
     keys;
   let emitted = ref C_types.Keys.empty in
@@ -251,7 +249,7 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
           Buffer.add_string buffer
             (match definition with
             | Typedef c_type ->
-                Printf.sprintf "typedef %s %s;\n" c_type (C_text.render_key_name key)
+                Printf.sprintf "typedef %s %s;\n" c_type (Mangling.render_reference (Type_name key))
             | Code_typedef text -> text
             | Struct _ -> "")
   in
@@ -263,7 +261,7 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
       | Struct { body; holds } ->
           List.iter emit holds;
           Buffer.add_string buffer
-            (Printf.sprintf "struct %s {\n%s};\n" (C_text.render_key_name key) body)
+            (Printf.sprintf "struct %s {\n%s};\n" (Mangling.render_reference (Type_name key)) body)
       | Typedef _ | Code_typedef _ -> ()
     end
   in
@@ -280,21 +278,24 @@ let render_file env (profile : Profile.t) ~resolve_position (fragments : (fragme
         (fun (layout : Memory_layout.t) ->
           Buffer.add_string buffer
             (Printf.sprintf "_Static_assert(sizeof(%s) == %d && _Alignof(%s) == %d, \"layout\");\n"
-               (C_text.render_key_name key) layout.size (C_text.render_key_name key)
+               (Mangling.render_reference (Type_name key))
+               layout.size
+               (Mangling.render_reference (Type_name key))
                layout.alignment))
         layout)
     keys;
   List.iter
     (fun site ->
       Buffer.add_string buffer
-        (Printf.sprintf "extern const struct truss_site %s;\n" (C_runtime.render_site_symbol site)))
+        (Printf.sprintf "extern const struct truss_site %s;\n"
+           (Mangling.render_reference (Site site))))
     (List.sort_uniq compare
        (List.concat_map (fun ((fragment : fragment), _) -> fragment.sites) fragments));
   List.iter
     (fun capability ->
       Buffer.add_string buffer
         (Printf.sprintf "__attribute__((weak)) const uint8_t %s = 0;\n"
-           (C_runtime.render_capability_symbol capability)))
+           (Mangling.render_reference (Capability capability))))
     (List.sort_uniq Path.compare
        (List.concat_map (fun ((fragment : fragment), _) -> fragment.capabilities) fragments));
   Buffer.add_buffer buffer declarations;
@@ -376,7 +377,7 @@ let render_sites_file ~resolve_position:resolve sites =
   let positions = List.map (fun site -> (site, resolve site)) (List.sort_uniq compare sites) in
   let file_symbols =
     List.mapi
-      (fun index file -> (file, Printf.sprintf "truss_file_%d" index))
+      (fun index file -> (file, Mangling.render_reference (Site_file index)))
       (List.sort_uniq String.compare
          (List.map (fun (_, (position : position)) -> position.file) positions))
   in
@@ -390,12 +391,14 @@ let render_sites_file ~resolve_position:resolve sites =
     @ List.map
         (fun (site, (position : position)) ->
           Printf.sprintf "const struct truss_site %s = { %s, %d, %d, %d };\n"
-            (C_runtime.render_site_symbol site)
+            (Mangling.render_reference (Site site))
             (List.assoc position.file file_symbols)
             (String.length position.file) position.line position.column)
         positions)
 
 module For_testing = struct
+  let render_name ~item reference = Mangling.render_reference ~item reference
+
   let render_c (fragment : fragment) =
     String.concat ""
       (List.concat_map
