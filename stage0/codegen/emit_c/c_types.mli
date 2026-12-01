@@ -17,10 +17,10 @@ val add_environment : t -> int -> (string * Lowered.ty) list -> unit
 val read_environment : t -> int -> (string * Lowered.ty) list
 val register : t -> C_text.key -> unit
 val list_keys : t -> C_text.key list
-val render_key : t -> C_text.key -> C_text.t
 val compute_layout : t -> Ground.ty -> Memory_layout.t
 val is_struct : t -> Ground.ty -> bool
 val render_value_type : t -> Ground.ty -> C_text.t
+val render_block_type : t -> Ground.ty -> string -> C_text.t
 val render_scalar_type : t -> Memory_layout.scalar -> C_text.t
 val render_type : t -> Lowered.ty -> C_text.t
 val render_signature_parameters : t -> Lowered.ty list -> C_text.t list option -> C_text.t

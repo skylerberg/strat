@@ -555,13 +555,14 @@ and lend_part state ~(mode : Language.Mode.t) (part : Mir.yielded) =
     | None -> Definitions.raise_bug "a part lent outside a lending method"
   in
   let owns = Moves.owns frame.moves in
-  let outlives =
-    Mir_lends.outlives_call ~owns
-      ~is_view:(fun ty ->
-        (Interface.Impls.is_view state.context.lookups.interface
-           ~list_bounds:Interface.Impls.list_no_bounds)
-          (Types.substitute state.frame.code.substitution ty))
-      frame.body
+  let outlives place =
+    Mir.Lent_roots.outlives_call
+      (Mir.Lent_roots.list_roots ~owns
+         ~is_view:(fun ty ->
+           (Interface.Impls.is_view state.context.lookups.interface
+              ~list_bounds:Interface.Impls.list_no_bounds)
+             (Types.substitute state.frame.code.substitution ty))
+         frame.body place)
   in
   let find_lent_in_place (written : Mir.place) : Lowered.place option =
     let lowered = Mir_places.lower_place state written in

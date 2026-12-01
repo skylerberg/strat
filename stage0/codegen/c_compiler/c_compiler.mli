@@ -28,6 +28,7 @@ val build_executable :
 module For_testing : sig
   val reject_warnings : t -> t
   val has_sanitizer : t -> bool
+  val split_flags : string -> (string list, string) result
   val compile : t -> Profile.t -> text:string -> output:string -> (unit, string) result
   val compile_objects : t -> Profile.t -> source list -> (string list, string) result
 end

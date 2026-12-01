@@ -19,6 +19,7 @@ let modifies_through_captures (argument : borrowed_argument) =
 
 type view_argument = { position : int; views : view list; origin : Source.origin }
 type scope_end = { root : Place.root; origin : Source.origin }
+type escaping_root = Owned_by_method of Place.root | Other_parameter of Place.root
 
 type action =
   | Read of Place.t
@@ -28,7 +29,7 @@ type action =
   | Call_modifying_function of Place.t
   | Assign of Place.t
   | Bind of Mir.source_local list
-  | Yield_point of { views : view list; parts : Place.t list; forwarded : view list }
+  | Yield_point of { views : view list; escaping : escaping_root option }
   | Bind_views of { locals : Mir.source_local list; views : view list }
   | Store of { place : Place.t; views : view list; replaces_root : bool }
   | Return_view of view list
@@ -251,10 +252,6 @@ let find_reached_place = function
 
 let find_operand_type : Mir.operand -> Types.ty option = function
   | Use { type_; _ } | Borrow { type_; _ } | Take { type_; _ } -> Some type_
-  | Immediate _ -> None
-
-let find_operand_place : Mir.operand -> Mir.place option = function
-  | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> Some place
   | Immediate _ -> None
 
 let find_operand_origin : Mir.operand -> Source.origin option = function
@@ -881,26 +878,29 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
             (Arguments { borrowed_arguments; view_arguments = []; is_yielded = true })
             origin
       end;
-      let find_lent_by_address (operand : Mir.operand) =
-        match (find_operand_place operand, find_operand_type operand) with
-        | Some place, Some type_ when not (Context.is_plain builder.context type_) -> Some place
-        | _ -> None
+      let find_escaping_root (root : Mir.Lent_roots.root) =
+        let find_root local : Place.root =
+          match find_core_local builder local with
+          | Some core -> Local core
+          | None -> Temporary local
+        in
+        match root with
+        | Ends_at_return local -> Some (Owned_by_method (find_root local))
+        | Part_of_parameter local when Some local <> List.nth_opt builder.body.parameters 0 ->
+            Some (Other_parameter (find_root local))
+        | Part_of_parameter _ | Outside_call -> None
       in
-      let parts =
-        List.filter_map
-          (fun leaf -> Option.bind (find_lent_by_address leaf) (track_place builder))
-          (list_leaves part)
+      let list_lent_roots : Mir.operand -> Mir.Lent_roots.root list = function
+        | Borrow { place = { root = Local local; projections = [] }; _ }
+          when Moves.owns builder.moves local ->
+            []
+        | Borrow { place; type_; _ } when not (Context.is_plain builder.context type_) ->
+            Mir.Lent_roots.list_roots ~owns:(Moves.owns builder.moves)
+              ~is_view:(Context.is_view builder.context) builder.body place
+        | Borrow _ | Use _ | Take _ | Immediate _ -> []
       in
-      let forwarded =
-        List.concat_map
-          (fun (leaf : Mir.operand) ->
-            match (find_lent_by_address leaf, find_operand_type leaf) with
-            | Some place, Some type_
-              when Option.is_some (find_untracked_lent_part builder place)
-                   && not (Context.is_view builder.context type_) ->
-                list_operand_views builder leaf
-            | _ -> [])
-          (list_leaves part)
+      let escaping =
+        List.find_map find_escaping_root (List.concat_map list_lent_roots (list_leaves part))
       in
       let views =
         match part with
@@ -910,7 +910,7 @@ let emit_terminator builder ~returns_to_caller (basic : Mir.Graph.basic_block) =
             List.concat_map (list_given_views builder) (list_leaves part)
         | Built _ -> []
       in
-      emit builder (Yield_point { views; parts; forwarded }) origin
+      emit builder (Yield_point { views; escaping }) origin
   | Return value -> return_value value
   | Cancel { returned; _ } -> return_value (Option.map fst returned)
   | Iteration_end { loop } ->

@@ -327,19 +327,20 @@ let render_discriminant_test (emission : Emission.t) text
         ++ Text (render_path niche.path ^ " == ")
         ++ render_niche_value emission niche value
         ++ Text ")")
-  | Not_niche { niche; stop } -> (
+  | Not_niche niche ->
       let at = text ++ Text (render_path niche.path) in
-      match niche.scalar with
-      | Pointer _ -> render_boolean (Text "(" ++ at ++ Text " != ((void *)0))")
-      | scalar ->
-          let render_bound bound =
-            Text "("
-            ++ C_types.render_scalar_type emission.types scalar
-            ++ Text (")" ^ Z.to_string bound ^ "ULL")
-          in
-          render_boolean
-            (Text "!(" ++ at ++ Text " >= " ++ render_bound niche.start ++ Text " && " ++ at
-           ++ Text " < " ++ render_bound stop ++ Text ")"))
+      let render_bound = render_niche_value emission niche in
+      render_boolean
+        (if Z.equal niche.first niche.last then
+           Text "(" ++ at ++ Text " != " ++ render_bound niche.first ++ Text ")"
+         else
+           Text "("
+           ++ render_cast
+                (C_types.render_scalar_type emission.types niche.scalar)
+                (Text "(" ++ at ++ Text " - " ++ render_bound niche.first ++ Text ")")
+           ++ Text " > "
+           ++ render_bound (Z.sub niche.last niche.first)
+           ++ Text ")")
 
 let render_variant_test (emission : Emission.t) text sum variant =
   render_discriminant_test emission text
@@ -369,7 +370,7 @@ let list_payload_fields (payload : Memory_layout.t) =
 
 type built =
   | Expression of C_text.t
-  | Allocating of { block : C_text.key; fill : C_text.t; value : C_text.t -> C_text.t }
+  | Allocating of { block : C_text.t; fill : C_text.t; value : C_text.t -> C_text.t }
 
 let build_laid_out_c (emission : Emission.t) fc ty variant
     (values : (string * Lowered.operand) list) =
@@ -398,12 +399,10 @@ let build_laid_out_c (emission : Emission.t) fc ty variant
            values);
   let render_literal initializers = render_cast c_type (C_text.render_braces initializers) in
   let read_block variant =
-    let key : C_text.key = Block (ty, variant) in
+    let block = C_types.render_block_type emission.types ty variant in
     let fields = list_payload_fields (Memory_layout.lay_out_block emission.types.env ty variant) in
-    ( key,
-      Text "("
-      ++ C_types.render_key emission.types key
-      ++ Text ")"
+    ( block,
+      Text "(" ++ block ++ Text ")"
       ++ C_text.render_braces (render_initializers emission fc "" fields values) )
   in
   match (variant, layout.form) with
@@ -499,7 +498,7 @@ let rec render_initializer (emission : Emission.t) ty (value : Lowered.static_va
       fields
   in
   let render_block variant fields =
-    let key = C_types.render_key emission.types (Block (ty, variant)) in
+    let key = C_types.render_block_type emission.types ty variant in
     let block_fields =
       match (Memory_layout.lay_out_block emission.types.env ty variant).form with
       | Struct fields -> fields
