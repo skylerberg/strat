@@ -228,7 +228,8 @@ let () =
       Codegen_support.expect_string ~expected:"9223372036854775807 0 1 1 5\n" output)
 
 let () =
-  Codegen_support.test "a program writes a file, reads it back, and reports a missing one"
+  Codegen_support.test
+    "a program writes a file, reads it back, and reports a missing one and one that is not text"
     (fun () ->
       let path = Filename.concat (Lazy.force Codegen_support.scratch) "written.txt" in
       let status, output, _ =
@@ -236,7 +237,8 @@ let () =
       in
       Codegen_support.expect_int ~expected:0 status;
       Codegen_support.expect_string
-        ~expected:"22 bytes\nstreamed one two\nthree\nfirst\nsecond line\nmissing\n" output)
+        ~expected:"22 bytes\nstreamed one two\nthree\nfirst\nsecond line\nmissing\nnot text\n"
+        output)
 
 let () =
   Codegen_support.test
