@@ -101,7 +101,7 @@ type state = {
   mutable keyword_modes : (Syntax.id * Language.Mode.t) list;
   mutable places_without_keyword : (Syntax.id * Language.Mode.t) list;
   mutable mode_keywords : (Source.node_id * Source.node_id) list;
-  yielded : (Syntax.id, Language.Mode.t) Hashtbl.t;
+  lent_parts : (Syntax.id, unit) Hashtbl.t;
   lent_tails : (Syntax.id, unit) Hashtbl.t;
   mutable lambdas : lambda list;
   mutable unsolved : Catalog.reported option;
@@ -258,7 +258,19 @@ let has_projection_of_unknown state type_ =
     type_
 
 let normalize state type_ =
-  let zonked = zonk state type_ in
+  let zonked =
+    Types.map
+      (function
+        | Types.Named _ as view when Types.is_view view -> (
+            match Types.strip_view view with
+            | Types.Variable index as viewed
+              when Option.is_some
+                     (Unify.find_domain state.unifier (Unify.read_root state.unifier index)) ->
+                Some viewed
+            | _ -> None)
+        | _ -> None)
+      (zonk state type_)
+  in
   if has_projection_of_unknown state zonked then
     raise_bug "`%s` holds a projection of an unknown" (Types.show zonked);
   Interface.Impls.normalize state.lookups.interface ~list_bounds:(lookup_bounds state) zonked
@@ -364,8 +376,45 @@ and finalize_argument state = function
       | Types.Value_variable _ -> Types.Value (Types.Value_error (read_unsolved_report state))
       | value -> Types.Value value)
 
-let unify ?modulo_views state left right =
-  Unify.unify ?modulo_views state.unifier (normalize state left) (normalize state right)
+let is_header state type_ =
+  match normalize state type_ with
+  | Types.Named { path; _ } ->
+      Interface.Impls.classify_view_by_value state.lookups.interface path = Some Header
+  | _ -> false
+
+let rec find_owned_of_view state type_ =
+  match normalize state type_ with
+  | view when Types.is_view view -> Types.strip_view view
+  | Types.Named { path; arguments } as named -> (
+      match
+        ( Interface.Impls.classify_view_by_value state.lookups.interface path,
+          Interface.Definition.find_type_interface state.lookups.interface path )
+      with
+      | Some (Wrapper held), Some interface
+        when List.length interface.type_generics = List.length arguments ->
+          Types.Named
+            {
+              path;
+              arguments =
+                List.map2
+                  (fun (generic : Types.generic) (argument : Types.argument) ->
+                    match argument with
+                    | Type argument when List.mem generic.generic held ->
+                        Types.Type (find_owned_of_view state argument)
+                    | argument -> argument)
+                  interface.type_generics arguments;
+            }
+      | _ -> named)
+  | other -> other
+
+let unify ?modulo_views ?(ignores_views = false) state left right =
+  if ignores_views then
+    Unify.unify ~modulo_views:true
+      ~is_header:(fun _ -> true)
+      state.unifier (normalize state left) (normalize state right)
+  else
+    Unify.unify ?modulo_views ~is_header:(is_header state) state.unifier (normalize state left)
+      (normalize state right)
 
 let unify_as_hint state actual expected =
   let is_output index =

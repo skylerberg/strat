@@ -141,7 +141,7 @@ let rec check_string_literal state env ?expected (value : Syntax.expression)
                             in
                             let view = Types.make_view interpolated_type in
                             if
-                              Types.is_viewable interpolated_type
+                              State.is_header state interpolated_type
                               && Places.is_borrowed state.State.resolved state.State.tables
                                    interpolated
                               && Option.is_some
@@ -553,7 +553,7 @@ and join state env ~expected branches =
       let is_view (type_, _, _) = Types.is_view (Conversions.read_expected_head state type_) in
       let is_borrowed_place ((type_, _, (expression : Syntax.expression option)) as branch) =
         (not (is_view branch))
-        && Types.is_viewable (Conversions.read_expected_head state type_)
+        && State.is_header state (Conversions.read_expected_head state type_)
         &&
         match expression with
         | Some written -> Places.is_borrowed state.State.resolved state.State.tables written

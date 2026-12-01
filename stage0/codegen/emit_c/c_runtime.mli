@@ -2,7 +2,6 @@ type linkage = External | Internal
 type failure = Echo | Todo
 
 type helper =
-  | Lend
   | Compare_bytes
   | Find_byte
   | Float64_bits

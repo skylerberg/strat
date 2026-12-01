@@ -19,6 +19,7 @@ let headers =
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/random.h>
 #ifdef __linux__
 #include <sys/epoll.h>
 #include <sys/timerfd.h>
@@ -351,6 +352,65 @@ __attribute__((constructor)) TRUSS_BASELINE_CPU static void truss_require_assume
   _exit(126);
 }
 #endif
+|}
+
+let seeding =
+  {|
+static uint64_t truss_seed_parts[3];
+uint32_t truss_runtime_seed_is_forbidden;
+
+static _Noreturn void truss_seed_fail(const char *message) {
+  pthread_mutex_lock(&truss_text_lock);
+  truss_text_length = 0;
+  truss_text_string(message);
+  truss_end(truss_panicked);
+}
+
+static uint64_t truss_seed_parse_part(const char **next) {
+  const char *start = *next;
+  char *stop;
+  errno = 0;
+  uint64_t part = strtoull(start, &stop, 10);
+  if (stop == start || errno != 0 || part >= 0x1fffffffffffffffu)
+    truss_seed_fail("TRUSS_SEED is three numbers below 2^61 - 1, separated by commas");
+  *next = stop;
+  return part;
+}
+
+static void truss_seed_read_requested(const char *requested) {
+  const char *next = requested;
+  for (int part = 0; part < 3; part++) {
+    if (part > 0) {
+      if (*next != ',') truss_seed_fail("TRUSS_SEED is three numbers below 2^61 - 1, separated by commas");
+      next++;
+    }
+    truss_seed_parts[part] = truss_seed_parse_part(&next);
+  }
+  if (*next != 0) truss_seed_fail("TRUSS_SEED is three numbers below 2^61 - 1, separated by commas");
+}
+
+static void truss_seed_draw(void) {
+  const char *requested = getenv("TRUSS_SEED");
+  if (requested != 0 && *requested != 0) {
+    truss_seed_read_requested(requested);
+    return;
+  }
+  for (int part = 0; part < 3; part++) {
+    uint64_t value;
+    do {
+      uint64_t word;
+      if (getentropy(&word, sizeof word) != 0) truss_seed_fail("the runtime could not draw the seed");
+      value = word & 0x1fffffffffffffffu;
+    } while (value == 0x1fffffffffffffffu);
+    truss_seed_parts[part] = value;
+  }
+}
+
+uint64_t truss_runtime_seed_part(uint64_t part) {
+  if (truss_runtime_seed_is_forbidden)
+    truss_seed_fail("a constant's value cannot depend on `core.seed()`, which the runtime draws when the program starts");
+  return truss_seed_parts[part % 3];
+}
 |}
 
 let allocation =
@@ -2050,6 +2110,7 @@ static void truss_root_run(void *argument, uint64_t item, void *capabilities) {
 void truss_runtime_main(void (*code)(void *environment, uint64_t item, void *capabilities), void *environment,
                     uint32_t requested_workers) {
   truss_install_signal_dispositions();
+  if (!truss_runtime_seed_is_forbidden) truss_seed_draw();
   truss_requested_workers = requested_workers;
   truss_self = &truss_workers[0];
   atomic_store(&truss_worker_count, 1);
@@ -2286,6 +2347,7 @@ let render_runtime ~tests =
       headers;
       Emit_c.shared_structs;
       failing;
+      seeding;
       assumed_cpu_features;
       allocation;
       threads;
@@ -2293,7 +2355,15 @@ let render_runtime ~tests =
       (if tests then tests_table else "");
     ]
 
-let render_start ?(before_start = "") ~declarations ~requested_workers root_call =
+let render_start ?(before_start = "") ~declarations ~requested_workers ~initializers root_call =
+  let declarations =
+    declarations
+    ^ String.concat ""
+        (List.map (fun symbol -> Printf.sprintf "void %s(void);\n" symbol) initializers)
+  and root_call =
+    String.concat "" (List.map (fun symbol -> Printf.sprintf "%s();\n  " symbol) initializers)
+    ^ root_call
+  in
   Printf.sprintf
     "%stypedef __INT32_TYPE__ int32_t;\n\
      typedef __UINT32_TYPE__ uint32_t;\n\
@@ -2320,12 +2390,13 @@ let render_start ?(before_start = "") ~declarations ~requested_workers root_call
     runtime_line_control declarations root_call before_start requested_workers
 
 let render_main_start entry =
-  render_start
+  render_start ~initializers:[]
     ~declarations:(Printf.sprintf "int32_t %s(void);\n" entry)
     ~requested_workers:0
     (Printf.sprintf "program->status = %s()" entry)
 
-let render_tests_start ~time_limit_ms ~cpu_time_limit_ms ~runner tests =
+let render_tests_start ~time_limit_ms ~cpu_time_limit_ms ~is_evaluation ~runner tests ~initializers
+    =
   let test_declarations =
     String.concat "" (List.map (fun symbol -> Printf.sprintf "void %s(void);\n" symbol) tests)
   in
@@ -2335,21 +2406,25 @@ let render_tests_start ~time_limit_ms ~cpu_time_limit_ms ~runner tests =
          "typedef void (*truss_test)(void);\n\
           extern const truss_test *truss_runtime_tests;\n\
           extern uint64_t truss_runtime_cpu_limit_milliseconds;\n\
+          extern uint32_t truss_runtime_seed_is_forbidden;\n\
           int32_t %s(uint32_t count, uint32_t time_limit_milliseconds);\n\
           %sstatic const truss_test truss_tests[] = { %s };\n"
          runner test_declarations
          (if tests = [] then "0" else String.concat ", " tests))
     ~before_start:
       (Printf.sprintf
-         "  truss_runtime_tests = truss_tests;\n  truss_runtime_cpu_limit_milliseconds = %d;\n"
-         cpu_time_limit_ms)
-    ~requested_workers:1
+         "  truss_runtime_tests = truss_tests;\n\
+         \  truss_runtime_cpu_limit_milliseconds = %d;\n\
+         \  truss_runtime_seed_is_forbidden = %d;\n"
+         cpu_time_limit_ms
+         (if is_evaluation then 1 else 0))
+    ~requested_workers:1 ~initializers
     (Printf.sprintf "program->status = %s(%d, %d)" runner (List.length tests) time_limit_ms)
 
-let render_program_start entry =
+let render_program_start entry ~initializers =
   render_start
     ~declarations:(Printf.sprintf "int32_t %s(int32_t count, void *arguments);\n" entry)
-    ~requested_workers:0
+    ~requested_workers:0 ~initializers
     (Printf.sprintf "program->status = %s(program->count, program->arguments)" entry)
 
 module For_testing = struct

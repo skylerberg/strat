@@ -17,6 +17,7 @@ type 'value ran =
   | Ran of 'value
   | Unfinished of Catalog.Codegen.stop
   | Stopped of Catalog.Codegen.stop
+  | Computed_at_start
 
 type evaluation = string ran
 
@@ -64,6 +65,7 @@ let make (context : Lower.context) (item : Lowered.Item.t) : lowered =
   | Debug ty -> Compiled (Debug_output.build_debug env ty)
   | Encode ty -> Compiled (Encoding.encode env ty)
   | Evaluator evaluated -> Compiled (Lower.lower_evaluator context evaluated)
+  | Initializer evaluated -> Compiled (Lower.lower_initializer context evaluated)
 
 let make_env system interface =
   Memory_layout.create system
@@ -95,6 +97,9 @@ let is_evaluated = function Evaluate _ -> true | Compiled _ | Folded _ -> false
 
 let make_data env item ty encoded =
   Emit_c.make_data_fragment env { data_item = item; ty; value = Encoding.decode env ty encoded }
+
+let make_computed_at_start env item ty =
+  Emit_c.make_global_fragment env ~item ~ty ~computed_by:(Initializer item)
 
 let render_unit system (interface : Interface.Lookups.t) ~source profile ~read_source ~is_worked_on
     ~find_lowered fragment =
