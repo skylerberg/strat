@@ -1115,12 +1115,30 @@ stage0's database.
 
 - **A pass reports its progress to a callback that the driver passes.**
   The callback calls the driver's `StatusLine` capability through `uses
-  generic Granted`, so a package needs no grant to report.
+  generic Granted`, so a package needs no grant to report. The `pipeline`
+  package reports a `pipeline.Progress`: a step of a pass, an activity,
+  the backend's progress, the end of a stage, or a stage abandoned at a
+  failure. The driver passes each one to its `StatusLine`.
 - **`main` provides the status line as a capability.** A lambda mutates a
   captured variable only when the parameter it is passed to says
   `modifies captures`, and the passes' callbacks do not. A provider passed
   with `provide mut` keeps its state across calls, so `TerminalStatusLine`
   records the current stage, and no function passes a status line along.
+
+### Pipeline
+
+- **The `pipeline` package runs the passes, and the driver runs the
+  commands.** `pipeline.check_frontend` lexes, parses, declares, resolves,
+  elaborates interfaces, infers, and runs the package and usage checks.
+  `pipeline.lower_and_check_ownership` builds the MIR and checks
+  ownership, and `pipeline.prove` evaluates constants and proves. Each
+  returns its diagnostics as a list of `pipeline.Reported`, which names
+  the pass that reported each one. The driver renders them as text or
+  JSON, and stops after a pass that reported an error.
+- **A definition whose resolution failed is not inferred.** The resolver
+  has reported its errors, and inference cannot type a name that did not
+  resolve. stage0's database blocks the inference of such a definition in
+  the same way.
 - **The driver's status line redraws at each hundredth of a pass's
   units.** It draws when the count of units done is a multiple of a
   hundredth of the total.
@@ -1150,3 +1168,72 @@ stage0's database.
   gives the node's span in its file. A value that refers to a node of
   another definition, such as `catalog_front.Node.InDefinition` or the
   prover's `Quoted`, carries that definition's `DefinitionId`.
+
+### Testing
+
+stage1 keeps stage0's rules for tests: a test states one claim, is fast and
+deterministic, and compares no golden file. Its form follows from Truss:
+
+- **A test is in the module it tests,** in a file of the module's directory
+  whose name ends in `.tests.truss`, as in the standard library:
+  `lexer/lexer.tests.truss`. A test file is a file of its module, so its
+  tests call private definitions, and no module exports a definition only
+  for its tests.
+- **The source under test is written in the test.** A test passes a string
+  literal to the stage it tests, and a raw string holds source of several
+  lines. stage0 keeps such source in fixture files because an OCaml string
+  of Truss is hard to read; a Truss string is not.
+- **A test names a diagnostic by its typed `diagnostic.Code`,** such as
+  `diagnostic.LexerCode.Semicolon`, so a test of a renamed or removed code
+  fails to compile instead of failing when it runs.
+- **A helper that checks a claim crashes with the expected and the actual
+  value.** A failed `assert` reports only its line. The checks that every
+  stage's tests share are in `support.testing`: `expect_strings`,
+  `expect_codes`, and `expect_diagnostic`, which checks a diagnostic's
+  code, its message, and the occurrence of the source text it starts at.
+  Each crashes with a message that names what it expected and what it got,
+  and the tests that call them declare `uses Panic`.
+- **A test file shares its module's namespace,** so a helper's name must
+  not repeat a definition of the module. The parser defines `parse_body`,
+  so the parser's tests parse statements with `parse_in_function`.
+- **A test does not widen its package's grants.** A grant in `truss.toml`
+  covers the package's code as well as its tests, so a grant added for a
+  test lets the package's code use it unnoticed. A test that needs an
+  operation it cannot prove safe, such as an index it cannot prove in
+  bounds, checks the condition itself and crashes, as `testing.element`
+  does.
+- **A test that checks a program is in the `probes` package.** It builds
+  the probe's packages in memory, runs the pipeline on them, and selects
+  the diagnostics of the passes that its stage0 suite ran:
+  `inference.tests.truss` selects the resolver's, the interfaces', and
+  inference's. The package exists for its tests: they load the standard
+  library, which needs `FileRead` and `Environment` granted to
+  `packages`, and no other package's code does that.
+- **A probe uses the standard library that its stage0 suite used.** The
+  resolver's tests give the `standard` package four small files, as stage0
+  does, and take milliseconds. A probe that needs the whole standard
+  library loads it from disk and takes over a second, almost all of it in
+  declaring, resolving, and elaborating the library. The runner runs a
+  test on each core, and the frontend allocates heavily, so a probe takes
+  several times longer when they run together. `stage1/toolchain/truss.toml`
+  raises the time limit of a test to 120 seconds.
+- **A probe selects passes as its stage0 suite selected checkers.** stage0
+  reports unused definitions from a stage of their own, outside its
+  `fragment_checkers`, so stage1 reports them under `Pass.Unexported`, and
+  `fragment_passes` leaves them out while `package_passes` includes them.
+- **`stage1/tools/run_tests.sh` runs `truss test` on each package that
+  has a test file,** with stage0's compiler. CI does not run stage1's tests
+  yet. A test that uses at most `Panic` and `RunForever` is cached until the
+  code it reaches changes.
+- **A check of a package checks the test files of its dependencies.**
+  `truss check -C stage1/toolchain/driver` checks the tests of every
+  package that the driver reaches, but not those of `probes`, which no
+  package depends on.
+- **A stage0 test whose claim stage1 does not meet is not ported.** It is
+  listed in `stage1/DIVERGENCES.md` with the behavior that differs and
+  whether stage1's behavior is a regression, neutral, or an enhancement.
+- **A stage0 test of a representation that stage1 changed tests the same
+  claim in stage1's representation.** stage1 records a node's span as its
+  offset in the file, and a syntax error as the broken part of its
+  definition, so the parser's tests of relative spans check offsets in the
+  file, and its tests of error spans check broken parts.

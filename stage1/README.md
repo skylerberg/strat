@@ -10,6 +10,8 @@ the lexer and the parser, with their diagnostics.
 | `compare/` | The comparison program in two implementations: `compare.ml` prints stage0's results, and the Truss package `compare` prints stage1's, in the same formats |
 | `compare.sh` | Builds both implementations and compares their output on every `.truss` file in the repository |
 | `tools/benchmark.py` | The standard benchmark of the two implementations |
+| `tools/run_tests.sh` | Runs `truss test` on each package of `toolchain/` that has a test file |
+| `DIVERGENCES.md` | The stage0 tests whose claims stage1 does not meet, and whether each difference is a regression |
 | `tools/find_unused_definitions.py` | The definitions of `toolchain/` that the `main` functions of `toolchain/` and `compare/` cannot reach, and the variants of reachable types that no reachable definition constructs |
 | `tools/` | Generators of `lexer`'s table of forbidden characters and of mutated copies of the corpus |
 
@@ -20,13 +22,11 @@ directories of the packages in `toolchain/` that it reaches:
 |---|---|---|
 | `support` | Source text and spans in `support.source`, diagnostics and their codes in `support.diagnostic`, and the toolchain's other shared modules | None |
 | `token` | Tokens, and the tables of names, numbers, and string literals that they index | `support` |
-| `syntax` | The syntax tree | `support`, `token` |
+| `syntax` | The syntax tree, and `syntax.printer`, which prints it in the format of `stage0/test/syntax_print` | `support`, `token` |
 | `lexer` | The lexer, with its insertion of line breaks and closing brackets | `support`, `token` |
 | `parser` | The parser, with its precedence and context checks | `support`, `syntax`, `token` |
 
-`compare.syntax_print` prints the syntax tree in the format of
-`stage0/test/syntax_print`. `truss build` in `compare/` writes the program to
-`compare/compare`.
+`truss build` in `compare/` writes the program to `compare/compare`.
 
 The lexer and the parser are independent: `lexer.lex` returns a
 `token.Lexed`, and `parser.parse` takes one.

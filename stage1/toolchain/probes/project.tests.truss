@@ -1,0 +1,730 @@
+use packages.manifest
+use packages.project
+use packages.project_catalog
+use pipeline
+use standard.files
+use support.diagnostic
+use support.path
+use support.testing
+use support.x86_64_level
+
+type TreeFile(path: String, text: String)
+
+fn make_package_manifest(name: String) -> String {
+  "[package]\nname = \"${name}\"\ntruss = \"0.1\"\n"
+}
+
+fn write_tree(root: files.Path, tree: List[TreeFile])
+  uses FileRead, FileWrite, Panic
+{
+  for entry in tree {
+    var directory = root.copy()
+    let parts = entry.path.split("/")
+    for index in 0..parts.length() - 1 {
+      directory = directory.join(parts[index])
+      if !files.is_present(directory) {
+        if FileWrite.create_directory(directory) is Err(error) {
+          Panic.crash("cannot make ${entry.path}: ${error}")
+        }
+      }
+    }
+    if FileWrite.write_text(root.join(entry.path), entry.text) is Err(error) {
+      Panic.crash("cannot write ${entry.path}: ${error}")
+    }
+  }
+}
+
+fn with_tree[Value](tree: List[TreeFile], work: (fn(files.Path) -> Value uses generic Granted)) -> Value
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever, generic Granted
+{
+  match files.with_temporary_directory(fn(directory) {
+    let root = match FileRead.resolve(directory) {
+      Ok(resolved) => own resolved
+      Err(_) => directory.copy()
+    }
+    write_tree(root, tree: tree)
+    work(root)
+  }) {
+    Ok(value) => own value
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+fn make_package_tree(files_of_package: List[TreeFile]) -> List[TreeFile] {
+  var tree = [TreeFile(path: "truss.toml", text: make_package_manifest("demo"))]
+  mut tree.append(files_of_package.copy())
+  tree
+}
+
+fn try_load_project(directory: files.Path) -> Option[project.Project]
+  uses FileRead, Panic, RunForever
+{
+  match project.discover_project(directory) {
+    Ok(found) => found.copy()
+    Err(error) => Panic.crash("cannot load the project: ${error}")
+  }
+}
+
+fn load_project_at(directory: files.Path) -> project.Project
+  uses FileRead, Panic, RunForever
+{
+  match try_load_project(directory) {
+    Some(found) => own found
+    None => Panic.crash("no project at or above the directory")
+  }
+}
+
+fn show_relative(root: files.Path, directory: files.Path) -> String
+  uses Panic
+{
+  let root_text = show_path_text(root)
+  let directory_text = show_path_text(directory)
+  if directory_text == root_text {
+    return "".copy()
+  }
+  match directory_text.strip_prefix("${root_text}/") {
+    Some(relative) => relative.copy()
+    None => Panic.crash("${directory_text} is not under ${root_text}")
+  }
+}
+
+fn list_target_names(loaded: project.Project, directory: files.Path) -> List[String]
+  uses Panic, RunForever
+{
+  let root = loaded.root.copy().unwrap_or(directory.copy())
+  var names: List[String] = []
+  for entry in project.list_target_packages(loaded, requested_directory: show_relative(root, directory: directory)) {
+    mut names.push(path.show_package(entry.package.name))
+  }
+  mut names.sort()
+  names
+}
+
+fn list_project_modules(loaded: project.Project) -> List[String] {
+  var modules: List[String] = []
+  for package in loaded.packages {
+    for sources in project.list_module_files(package) {
+      mut modules.push(path.show_module(sources.module_path))
+    }
+  }
+  mut modules.sort()
+  modules
+}
+
+fn show_problems(loaded: project.Project) -> String {
+  var shown: List[String] = []
+  for problem in loaded.problems {
+    mut shown.push(project.show_problem(problem))
+  }
+  shown.join("; ")
+}
+
+fn expect_project_problem(loaded: project.Project, message: String, file: Option[String] = None)
+  uses Panic
+{
+  let is_found = loaded.problems.any(fn(problem) {
+    project.show_problem(problem).contains(message) && match file {
+      Some(wanted) => problem.file == wanted
+      None => true
+    }
+  })
+  if !is_found {
+    Panic.crash("problems: [${show_problems(loaded)}]")
+  }
+}
+
+fn expect_no_project_problems(loaded: project.Project)
+  uses Panic
+{
+  if !loaded.problems.is_empty() {
+    Panic.crash("problems: [${show_problems(loaded)}]")
+  }
+}
+
+type CheckedProject(reported: List[pipeline.Reported], shown_files: Map[path.FilePath, String])
+
+fn check_loaded_project(loaded: project.Project, directory: files.Path, is_proving: Bool = false) -> CheckedProject
+  uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks
+{
+  let root = loaded.root.copy().unwrap_or(directory.copy())
+  let standard_package = load_standard_package()
+  var targets: List[path.Package] = []
+  for entry in project.list_target_packages(loaded, requested_directory: show_relative(root, directory: directory)) {
+    mut targets.push(entry.package.name.copy())
+  }
+  var shown_files: Map[path.FilePath, String] = Map.with_capacity(16)
+  for package in loaded.packages {
+    for file in package.files {
+      mut shown_files.insert(file.file.copy(), value: file.path.copy())
+    }
+  }
+  var all_packages = [own standard_package]
+  mut all_packages.append(loaded.packages.copy())
+  let frontend = pipeline.check_frontend(all_packages, targets, report_progress: fn(_) {})
+  var reported = frontend.diagnostics.copy()
+  if !is_proving || pipeline.has_errors(reported) {
+    return CheckedProject(reported: own reported, shown_files: own shown_files)
+  }
+  let lowered = pipeline.lower_and_check_ownership(frontend, is_proving: true, report_progress: fn(_) {})
+  mut reported.append(lowered.diagnostics.copy())
+  if pipeline.has_errors(reported) {
+    return CheckedProject(reported: own reported, shown_files: own shown_files)
+  }
+  let proved = files.with_temporary_directory(fn(scratch) {
+    pipeline.prove(
+      lowered.mir_context.copy(),
+      lowered.graph,
+      frontend.resolutions,
+      scratch,
+      x86_64_level.default,
+      frontend.checked_ids,
+      lowered.disjoint_pairs.copy(),
+      report_progress: fn(_) {},
+    )
+  })
+  match proved {
+    Ok(Ok(proof_diagnostics)) => mut reported.append(proof_diagnostics.copy())
+    Ok(Err(message)) => Panic.crash("the prover did not run: ${message}")
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+  CheckedProject(reported: own reported, shown_files: own shown_files)
+}
+
+fn has_reported_errors(checked: CheckedProject) -> Bool {
+  pipeline.has_errors(checked.reported)
+}
+
+fn list_files_with_errors(checked: CheckedProject) -> List[String] {
+  var shown: List[String] = []
+  for item in checked.reported {
+    if item.diagnostic.severity == diagnostic.Severity.Error {
+      mut shown.push(checked.shown_files.get(item.file).copy().unwrap_or(path.show_file(item.file)))
+    }
+  }
+  shown
+}
+
+test "the package is found from a directory below its manifest" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let names = with_tree(make_package_tree([TreeFile(path: "forecast/hourly.truss", text: "")]), work: fn(root) {
+    let forecast = root.join("forecast")
+    list_target_names(load_project_at(forecast), directory: forecast)
+  })
+  testing.expect_strings("packages", expected: ["demo"], actual: names)
+}
+
+test "a directory with no manifest at or above it cannot run a command" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let found = with_tree([TreeFile(path: "main.truss", text: "")], work: fn(root) { try_load_project(root) is Some(_) })
+  if found {
+    Panic.crash("found a package")
+  }
+}
+
+test "a project's root is about every package under it" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let tree = [
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "one/truss.toml", text: make_package_manifest("one")),
+    TreeFile(path: "libraries/two/truss.toml", text: make_package_manifest("two")),
+  ]
+  with_tree(tree, work: fn(root) {
+    testing.expect_strings("from the root", expected: ["one", "two"], actual: list_target_names(load_project_at(root), directory: root))
+    let libraries = root.join("libraries")
+    testing.expect_strings("from libraries", expected: ["two"], actual: list_target_names(load_project_at(libraries), directory: libraries))
+  })
+}
+
+test "a package under a project's root is in the project, whichever directory a command is in" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks {
+  let four_through_two_numbers = """
+    use two.numbers
+
+    public fn four() -> Int64 {
+      numbers.two() * 2
+    }
+
+    """
+  let public_two = """
+    public fn two() -> Int64 {
+      2
+    }
+
+    """
+  let tree = [
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "one/truss.toml", text: "${make_package_manifest("one")}[dependencies]\ntwo = []\n"),
+    TreeFile(path: "one/main.truss", text: four_through_two_numbers.copy()),
+    TreeFile(path: "two/truss.toml", text: make_package_manifest("two")),
+    TreeFile(path: "two/numbers/numbers.truss", text: public_two.copy()),
+  ]
+  with_tree(tree, work: fn(root) {
+    let one = root.join("one")
+    let loaded = load_project_at(one)
+    testing.expect_strings("packages", expected: ["one"], actual: list_target_names(loaded, directory: one))
+    if has_reported_errors(check_loaded_project(loaded, directory: one)) {
+      Panic.crash("has errors")
+    }
+  })
+}
+
+test "a dependency's failed proof is the program's" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks {
+  let two_through_arith = """
+    use lib.arith
+
+    public fn two() -> UInt8 {
+      arith.bump(1)
+    }
+
+    """
+  let public_bump = """
+    public fn bump(count: UInt8) -> UInt8 {
+      count + 1
+    }
+
+    """
+  let tree = [
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "app/truss.toml", text: "${make_package_manifest("app")}[dependencies]\nlib = []\n"),
+    TreeFile(path: "app/main.truss", text: two_through_arith.copy()),
+    TreeFile(path: "lib/truss.toml", text: make_package_manifest("lib")),
+    TreeFile(path: "lib/arith/arith.truss", text: public_bump.copy()),
+  ]
+  let shown = with_tree(tree, work: fn(root) {
+    let app = root.join("app")
+    list_files_with_errors(check_loaded_project(load_project_at(app), directory: app, is_proving: true))
+  })
+  if !shown.contains("lib/arith/arith.truss") {
+    Panic.crash("the dependency's overflow is not reported: ${shown.join(", ")}")
+  }
+}
+
+test "a dependency's type error is reported without proofs" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks {
+  let main_through_arith = """
+    use lib.arith
+
+    fn main(arguments: List[String]) -> ExitCode {
+      let _ = arith.two()
+      ExitCode.success
+    }
+
+    """
+  let public_two_of_a_boolean = """
+    public fn two() -> Int64 {
+      true
+    }
+
+    """
+  let tree = [
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "app/truss.toml", text: "${make_package_manifest("app")}[dependencies]\nlib = []\n"),
+    TreeFile(path: "app/main.truss", text: main_through_arith.copy()),
+    TreeFile(path: "lib/truss.toml", text: make_package_manifest("lib")),
+    TreeFile(path: "lib/arith/arith.truss", text: public_two_of_a_boolean.copy()),
+  ]
+  let shown = with_tree(tree, work: fn(root) {
+    let app = root.join("app")
+    list_files_with_errors(check_loaded_project(load_project_at(app), directory: app))
+  })
+  if !shown.contains("lib/arith/arith.truss") {
+    Panic.crash(shown.join(", "))
+  }
+}
+
+test "a package with no [project] above it is a project by itself" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let tree = [
+    TreeFile(path: "one/truss.toml", text: "${make_package_manifest("one")}[dependencies]\ntwo = []\n"),
+    TreeFile(path: "one/main.truss", text: ""),
+    TreeFile(path: "two/truss.toml", text: make_package_manifest("two")),
+  ]
+  with_tree(tree, work: fn(root) {
+    expect_project_problem(load_project_at(root.join("one")), message: "`two` is not a package of this project")
+    if try_load_project(root) is Some(_) {
+      Panic.crash("found a project above the two")
+    }
+  })
+}
+
+test "a directory with its own manifest is another package's, not modules of this one" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let tree = [
+    TreeFile(path: "truss.toml", text: "[project]\n${make_package_manifest("demo")}"),
+    TreeFile(path: "main.truss", text: ""),
+    TreeFile(path: "vendor/truss.toml", text: make_package_manifest("other")),
+    TreeFile(path: "vendor/x.truss", text: ""),
+  ]
+  let modules = with_tree(tree, work: fn(root) { list_project_modules(load_project_at(root)) })
+  testing.expect_strings("modules", expected: ["demo", "other"], actual: modules)
+}
+
+test "a directory with its own [project] is another project's, and so is all under it" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let tree = [
+    TreeFile(path: "truss.toml", text: "[project]\n${make_package_manifest("demo")}"),
+    TreeFile(path: "main.truss", text: ""),
+    TreeFile(path: "examples/truss.toml", text: "[project]\n"),
+    TreeFile(path: "examples/hello/truss.toml", text: make_package_manifest("hello")),
+    TreeFile(path: "examples/hello/main.truss", text: ""),
+  ]
+  with_tree(tree, work: fn(root) {
+    testing.expect_strings("modules", expected: ["demo"], actual: list_project_modules(load_project_at(root)))
+    let examples = root.join("examples")
+    testing.expect_strings("packages", expected: ["hello"], actual: list_target_names(load_project_at(examples), directory: examples))
+  })
+}
+
+test "a project manifest with a mistake is still the root of the packages under it" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let tree = [
+    TreeFile(path: "truss.toml", text: "[project]\n\n[test]\ntime_limit = \"ten\"\n"),
+    TreeFile(path: "app/truss.toml", text: make_package_manifest("app")),
+    TreeFile(path: "app/main.truss", text: ""),
+  ]
+  with_tree(tree, work: fn(root) {
+    let app = root.join("app")
+    let loaded = load_project_at(app)
+    testing.expect_strings("packages", expected: ["app"], actual: list_target_names(loaded, directory: app))
+    if !loaded.problems.any(fn(problem) { problem.file == "truss.toml" && problem.line == Some(4) }) {
+      Panic.crash("problems: ${show_problems(loaded)}")
+    }
+  })
+}
+
+test "under a package that is a project by itself, a directory with a manifest is no part of it" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let tree = make_package_tree([
+    TreeFile(path: "main.truss", text: ""),
+    TreeFile(path: "vendor/truss.toml", text: make_package_manifest("other")),
+    TreeFile(path: "vendor/x.truss", text: ""),
+  ])
+  with_tree(tree, work: fn(root) {
+    testing.expect_strings("modules", expected: ["demo"], actual: list_project_modules(load_project_at(root)))
+    let vendor = root.join("vendor")
+    testing.expect_strings("packages", expected: ["other"], actual: list_target_names(load_project_at(vendor), directory: vendor))
+  })
+}
+
+test "a directory whose name starts with a dot is not read" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let tree = make_package_tree([TreeFile(path: "main.truss", text: ""), TreeFile(path: ".hidden/x.truss", text: "")])
+  testing.expect_strings("modules", expected: ["demo"], actual: with_tree(tree, work: fn(root) { list_project_modules(load_project_at(root)) }))
+}
+
+fn list_tree_problems(tree: List[TreeFile], directory: String = "") -> project.Project
+  uses Environment, FileRead, FileWrite, Panic, Random, RunForever
+{
+  with_tree(tree, work: fn(root) { load_project_at(if directory.is_empty() { root.copy() } else { root.join(directory) }) })
+}
+
+test "a package that does not say which Truss it is written for has a problem" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  expect_project_problem(list_tree_problems([TreeFile(path: "truss.toml", text: "[package]\nname = \"demo\"\n")]), message: "`[package]` needs `truss = \"0.1\"`", file: Some("truss.toml"))
+}
+
+test "a package written for a newer Truss than the toolchain's has a problem" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  expect_project_problem(list_tree_problems([TreeFile(path: "truss.toml", text: "[package]\nname = \"demo\"\ntruss = \"99.0\"\n")]), message: "`demo` is written for Truss 99.0, and this toolchain is Truss 0.1")
+}
+
+test "a package cannot depend on itself" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  expect_project_problem(list_tree_problems([TreeFile(path: "truss.toml", text: "${make_package_manifest("demo")}[dependencies]\ndemo = []\n")]), message: "`demo` cannot depend on itself")
+}
+
+test "packages cannot depend on each other in a cycle" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems([
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "one/truss.toml", text: "${make_package_manifest("one")}[dependencies]\ntwo = []\n"),
+    TreeFile(path: "two/truss.toml", text: "${make_package_manifest("two")}[dependencies]\nthree = []\n"),
+    TreeFile(path: "three/truss.toml", text: "${make_package_manifest("three")}[dependencies]\none = []\n"),
+  ])
+  expect_project_problem(loaded, message: "one/truss.toml: Packages cannot depend on each other in a cycle: `one` -> `two` -> `three` -> `one`")
+}
+
+test "a package's name cannot be the owner in another's" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems([
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "acme/truss.toml", text: make_package_manifest("acme")),
+    TreeFile(path: "geometry/truss.toml", text: make_package_manifest("acme.geometry")),
+  ])
+  expect_project_problem(loaded, message: "The package name `acme` is the owner in `acme.geometry`")
+}
+
+test "a directory whose name is not a module's name is a problem" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let source = "fn value() -> Int64 {\n  1\n}\n"
+  let loaded = list_tree_problems(make_package_tree([
+    TreeFile(path: "my-dir/x.truss", text: source.copy()),
+    TreeFile(path: "a__b/x.truss", text: source.copy()),
+    TreeFile(path: "a/b/x.truss", text: source.copy()),
+  ]))
+  expect_project_problem(loaded, message: "The directory is the module `my-dir`", file: Some("my-dir"))
+  expect_project_problem(loaded, message: "The directory is the module `a__b`", file: Some("a__b"))
+  if loaded.problems.length() != 2 {
+    Panic.crash("problems: [${show_problems(loaded)}]")
+  }
+}
+
+test "two packages of a project cannot have one name" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems([
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "one/truss.toml", text: make_package_manifest("same")),
+    TreeFile(path: "two/truss.toml", text: make_package_manifest("same")),
+  ])
+  expect_project_problem(loaded, message: "The package name `same` is already used by one/truss.toml", file: Some("two/truss.toml"))
+}
+
+let same_through_two_numbers: String = "use two.numbers\n\npublic fn same() -> Int64 {\n  numbers.two()\n}\n"
+
+fn make_path_project_tree(others: List[TreeFile], paths: String = "two = \"../library/two\"\n") -> List[TreeFile] {
+  var tree = [
+    TreeFile(path: "app/truss.toml", text: "[project]\n\n[paths]\n${paths}\n${make_package_manifest("one")}[dependencies]\ntwo = []\n"),
+    TreeFile(path: "app/main.truss", text: same_through_two_numbers.copy()),
+    TreeFile(path: "library/truss.toml", text: "[project]\n"),
+  ]
+  mut tree.append(others.copy())
+  tree
+}
+
+fn make_two_package() -> List[TreeFile] {
+  let public_two = """
+    public fn two() -> Int64 {
+      2
+    }
+
+    """
+  [
+    TreeFile(path: "library/two/truss.toml", text: make_package_manifest("two")),
+    TreeFile(path: "library/two/numbers/numbers.truss", text: public_two.copy()),
+  ]
+}
+
+let wrong_two: String = "public fn two() -> Int64 {\n  true\n}\n"
+
+test "a package outside the project is built from the directory that [paths] gives it" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks {
+  with_tree(make_path_project_tree(make_two_package()), work: fn(root) {
+    let app = root.join("app")
+    let loaded = load_project_at(app)
+    testing.expect_strings("packages", expected: ["one"], actual: list_target_names(loaded, directory: app))
+    expect_no_project_problems(loaded)
+    if has_reported_errors(check_loaded_project(loaded, directory: app, is_proving: true)) {
+      Panic.crash("has errors")
+    }
+  })
+}
+
+test "a project's own package may have [paths] in its manifest, as a project by itself" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  var tree = [
+    TreeFile(path: "app/truss.toml", text: "${make_package_manifest("one")}[dependencies]\ntwo = []\n\n[paths]\ntwo = \"../library/two\"\n"),
+    TreeFile(path: "app/main.truss", text: same_through_two_numbers.copy()),
+  ]
+  mut tree.append(make_two_package())
+  expect_no_project_problems(list_tree_problems(tree, directory: "app"))
+}
+
+test "a path package's error names its file from the project's root, and fails the check" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks {
+  let tree = make_path_project_tree([
+    TreeFile(path: "library/two/truss.toml", text: make_package_manifest("two")),
+    TreeFile(path: "library/two/numbers/numbers.truss", text: wrong_two.copy()),
+  ])
+  let shown = with_tree(tree, work: fn(root) {
+    let app = root.join("app")
+    list_files_with_errors(check_loaded_project(load_project_at(app), directory: app))
+  })
+  if !shown.contains("../library/two/numbers/numbers.truss") {
+    Panic.crash(shown.join(", "))
+  }
+}
+
+test "a path package's dependencies are packages of the project or of its [paths]" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let public_two = """
+    public fn two() -> Int64 {
+      2
+    }
+
+    """
+  let library = [
+    TreeFile(path: "library/two/truss.toml", text: "${make_package_manifest("two")}[dependencies]\nthree = []\n"),
+    TreeFile(path: "library/two/numbers/numbers.truss", text: public_two.copy()),
+    TreeFile(path: "library/three/truss.toml", text: make_package_manifest("three")),
+  ]
+  expect_project_problem(
+    list_tree_problems(make_path_project_tree(library), directory: "app"),
+    message: "`three` is not a package of this project, and `[paths]` gives no directory for it",
+    file: Some("../library/two/truss.toml"),
+  )
+  expect_no_project_problems(list_tree_problems(make_path_project_tree(library, paths: "two = \"../library/two\"\nthree = \"../library/three\"\n"), directory: "app"))
+}
+
+test "a path to no package's manifest is a problem of the project's manifest" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  expect_project_problem(
+    list_tree_problems(make_path_project_tree([], paths: "two = \"../nowhere\"\n"), directory: "app"),
+    message: "No package's manifest is in ../nowhere, the directory that `[paths]` gives `two`",
+    file: Some("truss.toml"),
+  )
+}
+
+test "a path package's manifest names the package [paths] gives it" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  expect_project_problem(
+    list_tree_problems(make_path_project_tree([TreeFile(path: "library/three/truss.toml", text: make_package_manifest("three"))], paths: "two = \"../library/three\"\n"), directory: "app"),
+    message: "The manifest in ../library/three names the package `three`, and `[paths]` gives that directory to `two`",
+    file: Some("truss.toml"),
+  )
+}
+
+test "a path package's malformed manifest is reported at its line" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems(make_path_project_tree([TreeFile(path: "library/two/truss.toml", text: "[package]\nname = Two\n")]), directory: "app")
+  if !loaded.problems.any(fn(problem) { problem.file == "../library/two/truss.toml" && problem.line == Some(2) }) {
+    Panic.crash("problems: [${show_problems(loaded)}]")
+  }
+}
+
+test "a path package cannot have the name of a package of the project" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  var tree = [
+    TreeFile(path: "app/truss.toml", text: "[project]\n\n[paths]\ntwo = \"../library/two\"\n"),
+    TreeFile(path: "app/two/truss.toml", text: make_package_manifest("two")),
+  ]
+  mut tree.append(make_two_package())
+  expect_project_problem(list_tree_problems(tree, directory: "app"), message: "The package name `two` is already used by two/truss.toml", file: Some("truss.toml"))
+}
+
+test "[paths] is the project's, not one of its packages'" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  var tree = [
+    TreeFile(path: "app/truss.toml", text: "[project]\n"),
+    TreeFile(path: "app/one/truss.toml", text: "${make_package_manifest("one")}[dependencies]\ntwo = []\n\n[paths]\ntwo = \"../../library/two\"\n"),
+  ]
+  mut tree.append(make_two_package())
+  expect_project_problem(list_tree_problems(tree, directory: "app"), message: "The directory of a path package is its project's. Write `[paths]`", file: Some("one/truss.toml"))
+}
+
+test "an edit to a path package is seen by the next command" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks {
+  with_tree(make_path_project_tree(make_two_package()), work: fn(root) {
+    let app = root.join("app")
+    if has_reported_errors(check_loaded_project(load_project_at(app), directory: app)) {
+      Panic.crash("has errors")
+    }
+    write_tree(root, tree: [TreeFile(path: "library/two/numbers/numbers.truss", text: wrong_two.copy())])
+    if !has_reported_errors(check_loaded_project(load_project_at(app), directory: app)) {
+      Panic.crash("the edit is not seen")
+    }
+  })
+}
+
+test "a project's package with an owner in its name is named by both in a path" uses Environment, FileRead, FileWrite, Handles, Panic, Processes, Random, RunForever, Tasks {
+  let vector_with_length_and_double = """
+    public type Vector(x: Int64)
+
+    public fn Vector.length(self) -> Int64 {
+      self.x
+    }
+
+    public fn double(value: Int64) -> Int64
+      requires value < 1000 && value > -1000
+    {
+      value * 2
+    }
+
+    """
+  let four_through_vector_double = """
+    use acme.geometry.vector
+
+    public fn four() -> Int64 {
+      let _ = vector.double(1)
+      acme.geometry.vector.double(2)
+    }
+
+    """
+  let tree = [
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "geometry/truss.toml", text: make_package_manifest("acme.geometry")),
+    TreeFile(path: "geometry/vector/vector.truss", text: vector_with_length_and_double.copy()),
+    TreeFile(path: "app/truss.toml", text: "${make_package_manifest("app")}[dependencies]\n\"acme.geometry\" = []\n"),
+    TreeFile(path: "app/main.truss", text: four_through_vector_double.copy()),
+  ]
+  with_tree(tree, work: fn(root) {
+    let loaded = load_project_at(root)
+    testing.expect_strings("packages", expected: ["acme.geometry", "app"], actual: list_target_names(loaded, directory: root))
+    if has_reported_errors(check_loaded_project(loaded, directory: root, is_proving: true)) {
+      Panic.crash("has errors")
+    }
+  })
+}
+
+test "the project's [test] time_limit gives each test's limit in seconds" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems([
+    TreeFile(path: "truss.toml", text: "[project]\n[test]\ntime_limit = 3\n"),
+    TreeFile(path: "one/truss.toml", text: make_package_manifest("one")),
+  ], directory: "one")
+  if loaded.layout.time_limit_ms != 3000 {
+    Panic.crash("got ${loaded.layout.time_limit_ms} ms")
+  }
+}
+
+test "a project without a time limit gives tests 10 seconds" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems(make_package_tree([]))
+  if loaded.layout.time_limit_ms != 10000 {
+    Panic.crash("got ${loaded.layout.time_limit_ms} ms")
+  }
+}
+
+test "a time limit in a package's manifest that is not its project's is a problem" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems([
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "one/truss.toml", text: "${make_package_manifest("one")}[test]\ntime_limit = 3\n"),
+  ])
+  expect_project_problem(loaded, message: "A test's time limit is its project's", file: Some("one/truss.toml"))
+}
+
+test "a time limit of 0 is malformed, at its line" uses Panic, RunForever {
+  match manifest.parse("[package]\nname = \"a\"\n[test]\ntime_limit = 0\n") {
+    Err(malformed) => if malformed.line != 4 {
+      Panic.crash("malformed at line ${malformed.line}")
+    }
+    Ok(_) => Panic.crash("accepted")
+  }
+}
+
+test "the project's [build] x86_64_level gives the level its programs are built for" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems([
+    TreeFile(path: "truss.toml", text: "[project]\n[build]\nx86_64_level = \"v1\"\n"),
+    TreeFile(path: "one/truss.toml", text: make_package_manifest("one")),
+  ], directory: "one")
+  if loaded.layout.x86_64_level != x86_64_level.Level.V1 {
+    Panic.crash("read another level")
+  }
+}
+
+test "a project without an x86-64 level builds its programs for v3" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  if list_tree_problems(make_package_tree([])).layout.x86_64_level != x86_64_level.Level.V3 {
+    Panic.crash("read another level")
+  }
+}
+
+test "an x86-64 level in a package's manifest that is not its project's is a problem" uses Environment, FileRead, FileWrite, Panic, Random, RunForever {
+  let loaded = list_tree_problems([
+    TreeFile(path: "truss.toml", text: "[project]\n"),
+    TreeFile(path: "one/truss.toml", text: "${make_package_manifest("one")}[build]\nx86_64_level = \"v1\"\n"),
+  ])
+  expect_project_problem(loaded, message: "A build's x86-64 level is its project's", file: Some("one/truss.toml"))
+  if loaded.layout.x86_64_level != x86_64_level.Level.V3 {
+    Panic.crash("read the package's level")
+  }
+}
+
+fn expect_level_malformed(written: String, expected: String)
+  uses Panic, RunForever
+{
+  match manifest.parse("[project]\n[build]\nx86_64_level = ${written}\n") {
+    Err(malformed) => {
+      let described = project_catalog.describe(project_catalog.Problem.Manifest(problem: malformed.problem.copy()))
+      if malformed.line != 3 || !described.contains(expected) {
+        Panic.crash("line ${malformed.line}: ${described}")
+      }
+    }
+    Ok(_) => Panic.crash("accepted")
+  }
+}
+
+test "an x86-64 level written as \"v5\" is malformed, at its line" uses Panic, RunForever {
+  expect_level_malformed("\"v5\"", expected: "`\"v1\"`, `\"v2\"`, `\"v3\"`, `\"v4\"`")
+}
+
+test "an x86-64 level written as 3 is malformed, at its line" uses Panic, RunForever {
+  expect_level_malformed("3", expected: "is a string in quotes")
+}
+
+test "a key of [build] other than x86_64_level is malformed, at its line" uses Panic, RunForever {
+  match manifest.parse("[project]\n[build]\nlevel = \"v1\"\n") {
+    Err(malformed) => if malformed.line != 3 {
+      Panic.crash("malformed at line ${malformed.line}")
+    }
+    Ok(_) => Panic.crash("accepted")
+  }
+}

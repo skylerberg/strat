@@ -1,0 +1,263 @@
+use codegen.profile
+use codegen.startup
+use standard.environment
+use standard.files
+use standard.processes
+use support.x86_64_level
+
+fn show_split_flags(text: String) -> String {
+  match split_flags(text) {
+    Ok(flags) => {
+      var shown: List[String] = []
+      for flag in flags {
+        mut shown.push("[${flag}]")
+      }
+      shown.join("|")
+    }
+    Err(message) => "error: ${message}"
+  }
+}
+
+type SplitCase(text: String, expected: String)
+
+test "TRUSS_CFLAGS splits into arguments as a shell splits words" uses Panic {
+  for case in [
+    SplitCase(text: "", expected: ""),
+    SplitCase(text: " \t\n ", expected: ""),
+    SplitCase(text: "-O1  -g\t-Wall\n", expected: "[-O1]|[-g]|[-Wall]"),
+    SplitCase(text: "-isysroot '/Applications/Xcode 16.app/SDK'", expected: "[-isysroot]|[/Applications/Xcode 16.app/SDK]"),
+    SplitCase(text: "-I\"a b\"/c -DNAME=\\\"x\\\"", expected: "[-Ia b/c]|[-DNAME=\"x\"]"),
+    SplitCase(text: "'it''s' \"\\\\ \\$\" a\\ b", expected: "[its]|[\\ \\$]|[a b]"),
+    SplitCase(text: "'' \"\"", expected: "[]|[]"),
+    SplitCase(text: "-D'one", expected: "error: TRUSS_CFLAGS has an unclosed ' quote"),
+    SplitCase(text: "-D\"one\\\"", expected: "error: TRUSS_CFLAGS has an unclosed \" quote"),
+  ] {
+    let actual = show_split_flags(case.text)
+    if actual != case.expected {
+      Panic.crash("${case.text}: expected ${case.expected}, got ${actual}")
+    }
+  }
+}
+
+fn show_test_path(file_path: files.Path) -> String
+  uses Panic
+{
+  match file_path.text() {
+    Some(text) => text.copy()
+    None => Panic.crash("a path that is not text")
+  }
+}
+
+fn find_test_compiler(directory: files.Path, debug_prefix_maps: List[DebugPrefixMap] = [], level: x86_64_level.Level = x86_64_level.default) -> Compiler
+  uses Environment, Panic, Processes
+{
+  match find(level, objects_directory: directory, debug_prefix_maps: debug_prefix_maps) {
+    Ok(compiler) => own compiler
+    Err(message) => Panic.crash(message)
+  }
+}
+
+fn compile_object_bytes(
+  text: String,
+  build_profile: profile.Profile,
+  debug_prefix_maps: List[DebugPrefixMap] = [],
+) -> String
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let compiled = files.with_temporary_directory(fn(directory) {
+    let compiler = find_test_compiler(directory, debug_prefix_maps: debug_prefix_maps)
+    let object_path = directory.join("one.o")
+    if compile_source(compiler, build_profile, source: Source(name: "one", text: text.copy()), object_path: object_path.copy()) is Err(message) {
+      Panic.crash(message)
+    }
+    match FileRead.read(object_path) {
+      Ok(bytes) => "${show_test_path(directory)}\u{0}${String.from_utf8_lossy(bytes)}"
+      Err(error) => Panic.crash("cannot read the object: ${error}")
+    }
+  })
+  match own compiled {
+    Ok(text_and_bytes) => own text_and_bytes
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+test "a release object names a file of a project's package by its path in the project" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let compiled = compile_object_bytes(
+    "#line 3 \"example/main.truss\"\nint one(void) { return 1; }\n",
+    build_profile: profile.Profile.Release,
+    debug_prefix_maps: [DebugPrefixMap(prefix: "example/", replacement: "packages/example/")],
+  )
+  if !compiled.contains("packages/example") {
+    Panic.crash("the object does not name packages/example")
+  }
+}
+
+test "a release object of the program's start attributes its code to <runtime>" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let compiled = compile_object_bytes(startup.render_program_start("truss_entry", initializers: []), build_profile: profile.Profile.Release)
+  let Some(parts) = compiled.split_once("\u{0}") else {
+    Panic.crash("no object")
+  }
+  if !parts.second.contains("<runtime>") {
+    Panic.crash("the object does not name <runtime>")
+  }
+  if parts.second.contains("<stdin>") {
+    Panic.crash("the object names <stdin>")
+  }
+}
+
+test "an object folds a comparison that holds unless signed arithmetic wraps" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  let compiled = compile_object_bytes(
+    "void truss_signed_arithmetic_wraps(void);\nvoid truss_compare_successor(long long value) {\n  if (!(value + 1 > value)) truss_signed_arithmetic_wraps();\n}\n",
+    build_profile: profile.Profile.Development,
+  )
+  let Some(parts) = compiled.split_once("\u{0}") else {
+    Panic.crash("no object")
+  }
+  if parts.second.contains("truss_signed_arithmetic_wraps") {
+    Panic.crash("the object keeps the comparison, so signed arithmetic wraps")
+  }
+}
+
+let large_frame_program: String = """
+  #define _GNU_SOURCE
+  #include <pthread.h>
+  #include <signal.h>
+  #include <stdint.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <sys/mman.h>
+  #include <unistd.h>
+
+  enum { stack_bytes = 1 << 18, frame_bytes = 1 << 19, bytes_below_guard = 1 << 20 };
+
+  static char *guard;
+  static size_t guard_bytes;
+  static char signal_stack[1 << 16];
+
+  static void end_at_fault(int signal, siginfo_t *fault, void *context) {
+    (void)signal;
+    (void)context;
+    char *address = fault->si_addr;
+    _exit(address >= guard && address < guard + guard_bytes ? 0 : 2);
+  }
+
+  static void write_lowest_byte(uint8_t *bytes) { bytes[0] = 1; }
+
+  static void (*volatile write_lowest_byte_unseen)(uint8_t *) = write_lowest_byte;
+
+  __attribute__((noinline)) static void write_lowest_byte_of_large_frame(void) {
+    uint8_t frame[frame_bytes];
+    write_lowest_byte_unseen(frame);
+  }
+
+  static void *overflow_stack(void *argument) {
+    (void)argument;
+    stack_t stack;
+    memset(&stack, 0, sizeof stack);
+    stack.ss_sp = signal_stack;
+    stack.ss_size = sizeof signal_stack;
+    sigaltstack(&stack, NULL);
+    write_lowest_byte_of_large_frame();
+    return NULL;
+  }
+
+  int main(void) {
+    guard_bytes = (size_t)sysconf(_SC_PAGESIZE);
+    char *mapping = mmap(NULL, bytes_below_guard + guard_bytes + stack_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mapping == MAP_FAILED) return 3;
+    guard = mapping + bytes_below_guard;
+    if (mprotect(guard, guard_bytes, PROT_NONE) != 0) return 3;
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_sigaction = end_at_fault;
+    action.sa_flags = SA_ONSTACK | SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGSEGV, &action, NULL);
+    sigaction(SIGBUS, &action, NULL);
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    if (pthread_attr_setstack(&attributes, guard + guard_bytes, stack_bytes) != 0) return 3;
+    pthread_t thread;
+    if (pthread_create(&thread, &attributes, overflow_stack, NULL) != 0) return 3;
+    pthread_join(thread, NULL);
+    return 1;
+  }
+
+  """
+
+fn expect_fault_at_the_guard_page(build_profile: profile.Profile)
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  let status = files.with_temporary_directory(fn(directory) {
+    let compiler = find_test_compiler(directory)
+    let object_path = directory.join("program.o")
+    if compile_source(compiler, build_profile, source: Source(name: "program", text: large_frame_program.copy()), object_path: object_path.copy()) is Err(message) {
+      Panic.crash(message)
+    }
+    let program = directory.join("program")
+    if link_objects(compiler, build_profile, objects: [own object_path], output: program.copy()) is Err(message) {
+      Panic.crash(message)
+    }
+    match Processes.run(processes.Command.new(show_test_path(program)).output(processes.Redirect.Capture).error_output(processes.Redirect.Capture)) {
+      Ok(output) => output.status.copy()
+      Err(error) => Panic.crash("the program did not run: ${error}")
+    }
+  })
+  match own status {
+    Ok(Exited(code: 0)) => {}
+    Ok(Exited(code: 1)) => Panic.crash("the frame wrote below the guard page")
+    Ok(Exited(code: 2)) => Panic.crash("the fault was outside the guard page")
+    Ok(_) => Panic.crash("the program ended another way")
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+test "a frame larger than its stack faults at the stack's guard page in a development build" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_fault_at_the_guard_page(profile.Profile.Development)
+}
+
+test "a frame larger than its stack faults at the stack's guard page in a release build" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_fault_at_the_guard_page(profile.Profile.Release)
+}
+
+fn expect_level_features(level: x86_64_level.Level, assumed: List[String], not_assumed: List[String])
+  uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever
+{
+  if Environment.platform().architecture != environment.Architecture.X86With64Bits {
+    return
+  }
+  var conditions: List[String] = []
+  for name in assumed {
+    mut conditions.push("!defined(${name})")
+  }
+  for name in not_assumed {
+    mut conditions.push("defined(${name})")
+  }
+  let text = "#if ${conditions.join(" || ")}\n#error \"the object assumes other features\"\n#endif\n"
+  let outcome = files.with_temporary_directory(fn(directory) {
+    let compiler = find_test_compiler(directory, level: level)
+    compile_source(compiler, profile.Profile.Release, source: Source(name: "levels", text: text.copy()), object_path: directory.join("levels.o"))
+  })
+  match own outcome {
+    Ok(Ok(_)) => {}
+    Ok(Err(message)) => Panic.crash(message)
+    Err(error) => Panic.crash("no temporary directory: ${error}")
+  }
+}
+
+test "an x86-64 object of level v1 assumes the features of that level only" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_level_features(x86_64_level.Level.V1, assumed: ["__SSE2__"], not_assumed: ["__SSE3__"])
+}
+
+test "an x86-64 object of level v2 assumes the features of that level only" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_level_features(x86_64_level.Level.V2, assumed: ["__SSSE3__", "__SSE4_2__", "__POPCNT__"], not_assumed: ["__AVX__"])
+}
+
+test "an x86-64 object of level v3 assumes the features of that level only" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_level_features(x86_64_level.Level.V3, assumed: ["__AVX2__", "__FMA__", "__BMI2__", "__LZCNT__", "__MOVBE__", "__F16C__"], not_assumed: ["__AVX512F__"])
+}
+
+test "an x86-64 object of level v4 assumes the features of that level only" uses Environment, FileRead, FileWrite, Panic, Processes, Random, RunForever {
+  expect_level_features(x86_64_level.Level.V4, assumed: ["__AVX512F__", "__AVX512DQ__", "__AVX512CD__", "__AVX512BW__", "__AVX512VL__"], not_assumed: ["__AVX10_2__"])
+}
