@@ -573,10 +573,13 @@ let describe_obligation = function
             quote_in clause;
             Text ("`" ^ failure);
           ])
-  | Law_may_fail { trait; law; for_type } ->
+  | Law_may_fail { trait; law; for_type; case } ->
       say
-        (Printf.sprintf "The law `%s.%s` may not hold for `%s`." (Types.show_trait trait) law
-           (Types.show for_type))
+        (Printf.sprintf "The law `%s.%s` may not hold for `%s`%s." (Types.show_trait trait) law
+           (Types.show for_type)
+           (match case with
+           | Some { value; variant } -> Printf.sprintf " where `%s` is `%s`" value variant
+           | None -> ""))
   | Negative_potential { type_ } ->
       say
         (Printf.sprintf

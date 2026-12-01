@@ -12,6 +12,8 @@ type borrowed_argument = {
   position : int;
 }
 
+val modifies_through_captures : borrowed_argument -> bool
+
 type view_argument = { position : int; views : view list; origin : Source.origin }
 type dropped_owner = { owner : Place.root; origin : Source.origin }
 

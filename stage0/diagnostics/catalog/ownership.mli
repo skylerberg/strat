@@ -68,6 +68,12 @@ type t =
   | Lent_other_parameter of { at : Source.origin; root : root }
   | Branch_data_race of { at : Source.origin; schedule : Language.Loop_mode.t; place : place }
   | Branch_call_race of { at : Source.origin; schedule : Language.Loop_mode.t; function_ : place }
+  | Concurrent_modifying_calls of {
+      at : Source.origin;
+      schedule : Language.Loop_mode.t;
+      function_ : place;
+      other : place;
+    }
   | Iteration_data_race of { at : Source.origin; schedule : Language.Loop_mode.t }
   | Iteration_call_race of {
       at : Source.origin;
