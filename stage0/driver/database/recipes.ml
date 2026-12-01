@@ -882,6 +882,24 @@ let solve_posed_batch (database : Tracker.t) solver outputs
   in
   let list_answers = List.map (fun (solved : Solver.solved) -> solved.answer) in
   let solved_requests = solve_each (list_of_posed Prover.list_requests) in
+  List.iter2
+    (fun ((row : Store.definition), unit) solved ->
+      match unit with
+      | Ok (Some { posed; _ }, _) ->
+          List.iter2
+            (fun site (answer : Solver.solved) ->
+              let line =
+                Printf.sprintf "RETRY-AUDIT %s %s %s\n" answer.stage row.key
+                  (Diagnostic.Code.name (Catalog.describe (Prover site)).code)
+              in
+              match Sys.getenv_opt "TRUSS_RETRY_AUDIT" with
+              | Some path ->
+                  Out_channel.with_open_gen [ Open_append; Open_creat; Open_text ] 0o644 path
+                    (fun channel -> Out_channel.output_string channel line)
+              | None -> prerr_string line)
+            (Prover.list_sites posed) solved
+      | Ok (None, _) | Error _ -> ())
+    batch solved_requests;
   let solved_refutations =
     solve_each
       (List.map2

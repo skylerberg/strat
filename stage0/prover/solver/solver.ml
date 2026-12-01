@@ -204,7 +204,7 @@ let read_answer ~steps output =
   | _ -> raise_bug "Z3's output `%s` is no answer" (String.trim output)
 
 type run = { input_hash : string; output : string }
-type solved = { answer : answer; runs : run list }
+type solved = { answer : answer; runs : run list; stage : string }
 
 let solve solver ~find_output request =
   let text = Logic.show_query request.query in
@@ -234,15 +234,24 @@ let solve solver ~find_output request =
     | [] -> false
     | conjuncts -> List.for_all (fun conjunct -> check_query conjunct = Proven) conjuncts
   in
+  let stage = ref "first" in
   let answer =
     match check (make_input ~steps text) with
     | Unknown _ as undecided when request.is_refutation -> undecided
-    | Unknown _ when is_proven_from_ground_facts () -> Proven
-    | Unknown Out_of_steps when is_proven_by_e_matching () -> Proven
-    | Unknown Out_of_steps when is_proven_one_conjunct_at_a_time () -> Proven
-    | answer -> answer
+    | Unknown _ when is_proven_from_ground_facts () ->
+        stage := "ground_facts";
+        Proven
+    | Unknown Out_of_steps when is_proven_by_e_matching () ->
+        stage := "e_matching";
+        Proven
+    | Unknown Out_of_steps when is_proven_one_conjunct_at_a_time () ->
+        stage := "conjuncts";
+        Proven
+    | answer ->
+        if answer <> Proven then stage := "unproven";
+        answer
   in
-  { answer; runs = List.rev !runs }
+  { answer; runs = List.rev !runs; stage = !stage }
 
 let run_workers count work =
   let next = Atomic.make 0 in
@@ -263,9 +272,10 @@ let find_cached_solved ~find_output request input_hash =
   | None -> None
   | Some output -> (
       match read_answer ~steps:(count_steps request) output with
-      | (Proven | Falsifiable) as answer -> Some { answer; runs = [ { input_hash; output } ] }
+      | (Proven | Falsifiable) as answer ->
+          Some { answer; runs = [ { input_hash; output } ]; stage = "cached" }
       | Unknown _ as answer when request.is_refutation ->
-          Some { answer; runs = [ { input_hash; output } ] }
+          Some { answer; runs = [ { input_hash; output } ]; stage = "cached" }
       | Unknown _ -> None)
 
 let solve_all ?(find_output = fun _ -> None) solver requests =

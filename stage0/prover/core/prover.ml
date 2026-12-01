@@ -270,6 +270,7 @@ let pose ~runs proof =
 
 let list_posed = function Unreadable _ -> [] | Posed { obligations; _ } -> obligations
 let list_requests posed = List.map make_request (list_posed posed)
+let list_sites posed = List.map (fun (posed : posed_obligation) -> posed.site) (list_posed posed)
 
 let find_refutation (posed : posed_obligation) : Solver.answer -> Logic.term option = function
   | Proven -> None
