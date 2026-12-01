@@ -229,10 +229,15 @@ let () =
       expect_fine
         (make_lending_source "numbered" "(self, index: UInt64) lends Numbered"
            "  Numbered(index: index, title: self.books[index].copy())\n"));
-  Harness.test "a local is a place that a lent constructor lends" (fun () ->
+  Harness.test "a lending method cannot lend a local it owns inside a constructor" (fun () ->
+      expect_one_diagnostic ~says:"a part of `tag`"
+        (make_lending_source "tagged" "(self) lends Tagged"
+           "  let tag = \"new\".copy()\n  Tagged(tag: tag, book: self.books[0])\n")
+        "ownership.view_escapes");
+  Harness.test "a lending method lends a local it owns that it moves into a constructor" (fun () ->
       expect_fine
         (make_lending_source "tagged" "(self) lends Tagged"
-           "  let tag = \"new\".copy()\n  Tagged(tag: tag, book: self.books[0])\n"));
+           "  let tag = \"new\".copy()\n  Tagged(tag: own tag, book: self.books[0])\n"));
   Harness.test "a lent constructor that lends a place owns a value that the method made" (fun () ->
       expect_fine
         (make_lending_source "tagged" "(self) lends Tagged"
@@ -340,13 +345,13 @@ let () =
             \    None\n\
             \  }\n"));
    Harness.test "a lending method cannot forward a part of a map it owns" (fun () ->
-       expect_one_diagnostic ~says:"a view of `copied`"
+       expect_one_diagnostic ~says:"a part of `copied`"
          (make_lending_source "title" "(self, key: String) lends String"
             "  let copied = self.titles.copy()\n  copied[key]\n")
          "ownership.view_escapes");
    Harness.test "a lending method cannot forward a part of a map it owns inside a constructor"
      (fun () ->
-       expect_one_diagnostic ~says:"a view of `copied`"
+       expect_one_diagnostic ~says:"a part of `copied`"
          (make_lending_source "find" "(self, key: String) lends Option[String]"
             "  let copied = self.titles.copy()\n  Some(copied[key])\n")
          "ownership.view_escapes");
@@ -374,7 +379,7 @@ let () =
          (make_lending_source "first" "(self, shelf: String) lends String"
             "  self.titles[shelf][0]\n"));
    Harness.test "a lending method cannot forward an element of a list in a map it owns" (fun () ->
-       expect_one_diagnostic ~says:"a view of `copied`"
+       expect_one_diagnostic ~says:"a part of `copied`"
          (make_lending_source "first" "(self, shelf: String) lends String"
             "  let copied = self.titles.copy()\n  copied[shelf][0]\n")
          "ownership.view_escapes");
@@ -383,6 +388,83 @@ let () =
          (make_lending_source "first_length" "(self, shelf: String) -> UInt64"
             "  let first = self.titles[shelf][0]\n  first.length()\n")
          "ownership.lent_part_escapes"));
+  (let pantry =
+     "type Entry(name: String, note: Option[String])\n\n\
+      type Pantry(label: String, first: Option[String], entries: List[Entry], counts: \
+      Option[UInt64])\n\n"
+   in
+   let make_lending_source ?(parameters = "") ?(lent = "String") ?(clauses = "") body =
+     pantry ^ "fn Pantry.lent(self" ^ parameters ^ ") lends " ^ lent ^ clauses ^ " {\n" ^ body
+     ^ "}\n"
+   in
+   let routes owner =
+     [
+       ( "a `match`",
+         "",
+         "  match " ^ owner ^ ".first {\n    Some(text) => text\n    None => self.label\n  }\n" );
+       ( "a nested pattern",
+         "",
+         "  match " ^ owner
+         ^ ".entries.get(0) {\n    Some((note: Some(note), ..)) => note\n    _ => self.label\n  }\n"
+       );
+       ( "a lent call",
+         "",
+         "  match " ^ owner
+         ^ ".entries.get(0) {\n    Some(entry) => entry.name\n    None => self.label\n  }\n" );
+       ( "an element",
+         "",
+         "  match " ^ owner
+         ^ ".entries[0] {\n    (note: Some(note), ..) => note\n    _ => self.label\n  }\n" );
+       ( "an `if ... is`",
+         "",
+         "  if " ^ owner ^ ".first is Some(text) {\n    text\n  } else {\n    self.label\n  }\n" );
+       ( "a `let ... else`",
+         "",
+         "  let Some(text) = " ^ owner ^ ".first else {\n    return self.label\n  }\n  text\n" );
+       ( "a `while ... is`",
+         "\n  uses RunForever\n",
+         "  while " ^ owner ^ ".first is Some(text) {\n    return text\n  }\n  self.label\n" );
+     ]
+   in
+   List.iter
+     (fun (route, clauses, body) ->
+       Harness.test
+         ("a lending method lends a part of its receiver that " ^ route ^ " binds")
+         (fun () -> expect_fine (make_lending_source ~clauses body)))
+     (routes "self");
+   List.iter
+     (fun (route, clauses, body) ->
+       Harness.test
+         ("a lending method cannot lend a part of a local it owns that " ^ route ^ " binds")
+         (fun () ->
+           expect_one_diagnostic ~says:"a part of `local`"
+             (make_lending_source ~clauses ("  let local = self.copy()\n" ^ body))
+             "ownership.view_escapes"))
+     (routes "local");
+   Harness.test "a lending method cannot lend a part of another parameter that a `match` binds"
+     (fun () ->
+       expect_one_diagnostic ~says:"a part of `other`"
+         (make_lending_source ~parameters:", other: Pantry"
+            "  match other.first {\n    Some(text) => text\n    None => self.label\n  }\n")
+         "ownership.lends_other_parameter");
+   Harness.test "a lending method lends a part that a `match` moves out of a call's result"
+     (fun () ->
+       expect_fine
+         (make_lending_source ~parameters:", pick: fn(Option[String]) -> Option[String]"
+            "  match pick(self.first.copy()) {\n\
+            \    Some(text) => text\n\
+            \    None => self.label\n\
+            \  }\n"));
+   Harness.test
+     "a lending method lends a copy of a `Plain` part of a local it owns that a `match` binds"
+     (fun () ->
+       expect_fine
+         (make_lending_source ~lent:"UInt64"
+            "  let local = self.copy()\n\
+            \  match local.counts {\n\
+            \    Some(count) => count\n\
+            \    None => 0\n\
+            \  }\n")));
   Harness.test "a lent constructor is not lent one place `mut` twice" (fun () ->
       expect_one_diagnostic
         (make_lending_source "both" "(mut self) lends mut Both"
