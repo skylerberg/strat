@@ -14,6 +14,7 @@ type 'value ran =
   | Ran of 'value
   | Unfinished of Catalog.Codegen.stop
   | Stopped of Catalog.Codegen.stop
+  | Computed_at_start
 
 type evaluation = string ran
 
@@ -48,6 +49,7 @@ val lower : Libc.system -> Lookups.t -> Lowered.Item.t -> (lowered, unbuildable)
 val list_references : lowered -> Lowered.Item.t list
 val list_sites : lowered -> Lowered.site list
 val make_data : Memory_layout.env -> Lowered.Item.t -> Ground.ty -> string -> Emit_c.fragment
+val make_computed_at_start : Memory_layout.env -> Lowered.Item.t -> Ground.ty -> Emit_c.fragment
 val is_evaluated : lowered -> bool
 
 val render_unit :
@@ -99,7 +101,7 @@ module For_testing : sig
       destination:Lowered.place option ->
       site:Lowered.site ->
       trace:Lowered.operand option ->
-      Lowered.place option
+      unit
   end
 
   val drop_and_copy : Memory_layout.env -> Drop_and_copy.t

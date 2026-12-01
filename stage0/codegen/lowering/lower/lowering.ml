@@ -9,14 +9,7 @@ type loop = {
   break_depth : int;
 }
 
-type lending = {
-  slot : Lowered.place option;
-  part : Ground.ty;
-  record : Lowered.operand;
-  site : Lowered.operand;
-}
-
-type lent_call = { mark : Lowered.place; record : Lowered.operand }
+type lending = { site : Lowered.operand }
 
 type frame = {
   code : Definitions.code;
@@ -39,12 +32,6 @@ and mir_frame = {
   mutable move_state : Moves.state;
   mutable move_state_at_return : Moves.state option;
   lending : lending option;
-  called_parts : Mir.local list;
-  lent_calls : (Mir.local, lent_call) Hashtbl.t;
-  placed_parts : (Mir.local, unit) Hashtbl.t;
-  mutable forwarded_locals : int;
-  ended_after_lend : Mir.local list;
-  after_lend : bool array;
   mutable block : Mir.Graph.block;
 }
 
@@ -71,7 +58,6 @@ type state = {
   mutable evidence : (Path.t * Lowered.operand) list;
   mutable tasks : task list;
   mutable moved : Lowered.place list;
-  mutable lend_record : Lowered.operand option;
 }
 
 let make_frame code = { code; self_place = None; exit = None; mir = None }
@@ -88,7 +74,6 @@ let enter context ?(nested = ref 0) ~builder frame =
     evidence = [];
     tasks = [];
     moved = [];
-    lend_record = None;
   }
 
 let enter_item context ~item (code : Definitions.code) =
@@ -105,10 +90,7 @@ let allocate_local state ?name ty : Lowered.place =
 let outline state ~parts body =
   let nested = !(state.nested) in
   incr state.nested;
-  let enclosing = state.lend_record in
-  state.lend_record <- None;
   let holder = Emit_c.Ir_builder.outline state.builder ~index:nested ~parts body in
-  state.lend_record <- enclosing;
   (nested, Lowered.Address { place = Lowered.make_local_place holder; writable = false })
 
 let ground state ty = Monomorphic.ground state.context.monomorphic state.frame.code.substitution ty
@@ -336,6 +318,12 @@ let find_place_type state (place : Lowered.place) =
       in
       if Lowered.is_erased state.context.env root then None
       else find_projected_type root place.projections
+
+let read_through_view state (place : Lowered.place) =
+  match find_place_type state place with
+  | Some (Value ty) when Option.is_some (Memory_layout.find_view_target state.context.env ty) ->
+      Lowered.project place Deref
+  | _ -> place
 
 let is_reached_through_pointer state (place : Lowered.place) =
   let rec walk (ty : Lowered.ty) (projections : Lowered.projection list) =

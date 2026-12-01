@@ -314,6 +314,13 @@ let translate_buffer_operation (symbolic_state : State.symbolic_state) ~(site : 
       let array = read_passed 0 in
       Models.make_array_model symbolic_state array.type_ array.term
   | Storage_length -> length (storage (read_operand 0))
+  | Storage_at ->
+      let sequence = storage (read_operand 0) and index = read_operand 1 in
+      let (_ : State.symbolic_state) =
+        require_precondition symbolic_state site Element_at_index
+          Logic.(less_equal (int 0) index &&& less index (length sequence))
+      in
+      index_element symbolic_state.environment symbolic_state.query element sequence index
   | Storage_capacity ->
       let buffer = read_operand 0 in
       ignore (storage buffer);
@@ -344,24 +351,6 @@ let translate_buffer_operation (symbolic_state : State.symbolic_state) ~(site : 
       Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
         (Intrinsic.show_operation (Buffer operation))
 
-let translate_lend (symbolic_state : State.symbolic_state) ~(site : Invocation.site)
-    (lend : Intrinsic.lend) types (values : State.passed list) =
-  match (types, values) with
-  | element :: _, [ container; index ] ->
-      let sequence =
-        match lend with Storage_at -> model_storage symbolic_state element container.term
-      in
-      let (_ : State.symbolic_state) =
-        require_precondition symbolic_state site Element_at_index
-          Logic.(
-            less_equal (int 0) index.term
-            &&& less index.term (Models.make_sequence_length element sequence))
-      in
-      index_element symbolic_state.environment symbolic_state.query element sequence index.term
-  | _ ->
-      Facts.raise_bug "`%s` without an element type, a container, and an index"
-        (Intrinsic.show_operation (Lend lend))
-
 let translate_runtime (symbolic_state : State.symbolic_state) ~(site : Invocation.site)
     (runtime : Intrinsic.runtime) (values : State.passed list) ~changed result_type known =
   let operands = List.map (fun (passed : State.passed) -> passed.term) values in
@@ -390,7 +379,7 @@ let translate_runtime (symbolic_state : State.symbolic_state) ~(site : Invocatio
                    ==> not_ (equal at (int 0))) ))
       | None -> ());
       Lazy.force known
-  | Handle_from | Handle_descriptor ->
+  | Handle_from | Handle_descriptor | Seed_part ->
       Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
         (Intrinsic.show_operation (Runtime runtime))
   | Crash | Handle_release | Run_test | Report_tests_to | Live_blocks | Coroutine_start
@@ -415,7 +404,6 @@ let translate_intrinsic (symbolic_state : State.symbolic_state) ~(site : Invocat
       in
       translate_buffer_operation symbolic_state ~site buffer element values result_type
         (Lazy.force known)
-  | Lend lend -> translate_lend symbolic_state ~site lend types values
   | Runtime runtime ->
       translate_runtime symbolic_state ~site runtime values ~changed result_type known
 
@@ -436,14 +424,14 @@ let replace_element (symbolic_state : State.symbolic_state) element ~before ~aft
            ==> equal (at after (Symbol limit)) (at before (Symbol limit))) ))
 
 let keeps_potential : Intrinsic.operation -> bool = function
-  | Scalar _ | Lend _
+  | Scalar _
   | Buffer
-      ( Storage_swap | Compare_bytes | Find_byte | Storage_length | Storage_capacity | Storage_range
-      | Storage_as | Storage_model | Array_model | Storage_address )
+      ( Storage_swap | Compare_bytes | Find_byte | Storage_length | Storage_at | Storage_capacity
+      | Storage_range | Storage_as | Storage_model | Array_model | Storage_address )
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Run_test | Report_tests_to | Live_blocks
-      | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key | System_is_os _
-      | System_is_architecture _ | Libc_number _ ) ->
+      | Seed_part | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key
+      | System_is_os _ | System_is_architecture _ | Libc_number _ ) ->
       true
   | Buffer
       ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen

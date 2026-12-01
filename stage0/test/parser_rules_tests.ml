@@ -16,6 +16,10 @@ let () =
         "(fn f ((visit: (fn (Item) (cost time (O 1))))) (cost amortized time (O (* (call (. items \
          length)) (call time visit)))) (cost allocations (<= 1)) (cost (calls visit) (== 2)) (cost \
          (calls FileRead.read) (== 3)) (cost (calls FileRead) (== 4)) (block))");
+  Harness.test "an expected cost clause" (fun () ->
+      Parse_support.expect_definition
+        "fn f()\n  cost amortized expected time O(1)\n  cost expected allocations O(2)\n{}"
+        "(fn f () (cost amortized expected time (O 1)) (cost expected allocations (O 2)) (block))");
   Harness.test "parsing continues after a misspelled cost word" (fun () ->
       Parse_support.expect_error "fn f() cost tme O(1) {}" ~code:Cost_word ~at:"tme";
       let _, diagnostics = Parse_support.parse "fn f() cost tme fnite {}" in
@@ -263,6 +267,14 @@ let () =
         ~code:Amortized_bound ~at:"amortized";
       Parse_support.expect_error "fn f(visit: (fn() cost amortized allocations == 0)) {}"
         ~code:Amortized_bound ~at:"amortized");
+  Harness.test "a loop's cost is not expected" (fun () ->
+      Parse_support.expect_body_error "while a\n  cost expected time O(1)\n{}" ~code:Loop_cost_bound
+        ~at:"cost");
+  Harness.test "an expected bound is an O bound on a metric" (fun () ->
+      Parse_support.expect_error "fn f()\n  cost expected allocations <= 0\n{}" ~code:Expected_bound
+        ~at:"expected";
+      Parse_support.expect_error "fn f(visit: fn())\n  cost expected calls(visit) O(1)\n{}"
+        ~code:Expected_bound ~at:"expected");
   Harness.test "specifications allow forall" (fun () ->
       Parse_support.expect_definition
         "type S(items: List[Int64])\n  invariant forall i in items => i > 0"
@@ -292,7 +304,7 @@ let () =
       Parse_support.expect_definition "fn yields(yield: Int64) -> Int64 { yield }"
         "(fn yields ((yield: Int64)) -> Int64 (block yield))");
   Harness.test "lends own" (fun () ->
-      Parse_support.expect_error "fn T.part(own self) lends own Part {}" ~code:Lends_own
+      Parse_support.expect_error "fn T.part(own self) lends own Part {}" ~code:Lends_without_mut
         ~at:"own Part");
   Harness.test "break outside a loop" (fun () ->
       Parse_support.expect_body_error "break" ~code:Misplaced_loop_exit ~at:"break");

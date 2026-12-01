@@ -1,5 +1,6 @@
 type t =
   | Amortized
+  | Expected
   | Metric of Language.Metric.t
   | Calls
   | O
@@ -10,7 +11,7 @@ type t =
   | Captures
 
 let spellings =
-  ("amortized", Amortized)
+  ("amortized", Amortized) :: ("expected", Expected)
   :: List.map (fun metric -> (Language.Metric.show metric, Metric metric)) Language.Metric.all
   @ [
       ("calls", Calls);

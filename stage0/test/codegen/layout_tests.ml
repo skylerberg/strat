@@ -179,8 +179,8 @@ let () =
           ]
       in
       let env =
-        Memory_layout.create Codegen_support.host
-          ~compute_shape:(Codegen_support.compute_shape [ ("Tree", tree) ])
+        Memory_layout.create Codegen_support.host ~compute_shape:(fun _ ->
+            Codegen_support.compute_shape [ ("Tree", tree) ])
       in
       Codegen_support.expect_string ~expected:"24/8 struct(left@0 value@8 right@16)"
         (Memory_layout.For_testing.to_string
@@ -195,8 +195,8 @@ let () =
           ]
       in
       let env =
-        Memory_layout.create Codegen_support.host
-          ~compute_shape:(Codegen_support.compute_shape [ ("Shape", shape) ])
+        Memory_layout.create Codegen_support.host ~compute_shape:(fun _ ->
+            Codegen_support.compute_shape [ ("Shape", shape) ])
       in
       Codegen_support.expect_string ~expected:"1/1 struct(_filler@0)"
         (Memory_layout.For_testing.to_string

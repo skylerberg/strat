@@ -11,6 +11,9 @@ let show_evaluated : Codegen.evaluated -> string = function
 
 let rec describe_stop ~show_file : Codegen.stop -> string = function
   | Depends_on_itself path -> Printf.sprintf "the value of `%s` depends on itself" (Path.show path)
+  | Depends_on_seed ->
+      "it reads `core.seed()`, which the runtime draws when the program starts, so its value is \
+       known only then"
   | Ended { ending = Panicked; message } -> "panic: " ^ message
   | Ended { ending = Assertion_failed; message } -> "assertion failed: " ^ message
   | Ended { ending = Incomplete | Timed_out | Crashed; message } -> message
