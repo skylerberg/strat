@@ -38,7 +38,7 @@ and call = {
   callee : callee;
   arguments : argument list;
   evaluation_order : int list;
-  lends : Language.Mode.t option;
+  is_lending : bool;
   lending_arguments : lending_argument list;
 }
 
@@ -168,7 +168,7 @@ and iteration =
   | Elements of elements
   | Cursor of { cursor : place; next : callee; next_origin : origin }
 
-and elements = { count : expression; position : pattern; element : place; lends : Language.Mode.t }
+and elements = { count : expression; position : pattern; element : place; mode : Language.Mode.t }
 and loop_clause = Invariant of expression | Decreases of expression list | Cost of cost
 and 'clause conditional = { holds_when : Types.condition; clause : 'clause }
 

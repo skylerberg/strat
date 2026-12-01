@@ -311,12 +311,13 @@ and check_index state env ?expected:_ (value : Syntax.expression) (base : Syntax
                 and output = resolve_associated Index_output in
                 let actual = check_expression state env ~expected:key_type key in
                 Conversions.coerce state env ~argument:Read key ~actual ~expected:key_type;
+                let viewed_output = State.normalize state (Types.make_view output) in
                 State.elaborate state value.id
                   (Call
-                     (Tables.make_method_call ~lends:Read index_trait Index_at ~self_type:base_type
-                        ~result:output
+                     (Tables.make_method_call index_trait Index_at ~self_type:base_type
+                        ~result:viewed_output
                         [ (base, Read); (key, Read) ]));
-                output
+                viewed_output
             | None ->
                 ignore (check_expression state env key);
                 State.make_error_type state
