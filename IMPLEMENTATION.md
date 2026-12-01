@@ -1186,20 +1186,17 @@ deterministic, and compares no golden file. Its form follows from Truss:
   does, and take milliseconds. A probe that needs the whole standard
   library loads it from disk and takes about two seconds, almost all of
   it in declaring, resolving, and elaborating the library.
-- **CI runs `truss test --skip-proofs` on each package that has a test
-  file,** with stage0's compiler, in `.github/scripts/stage1-tests.sh`. The
-  `probes` package reaches nearly every stage1 package, and a check that
-  proves them all from a cold database takes about half an hour, the job's
-  limit. The proofs of a stage1 change are the local `truss test` that
-  AGENTS.md describes. A test that uses at most `Panic` and `RunForever` is
-  cached until the code it reaches changes.
+- **`stage1/tools/run_tests.sh` runs `truss test` on each package that
+  has a test file,** with stage0's compiler. CI does not run stage1's tests
+  yet. A test that uses at most `Panic` and `RunForever` is cached until the
+  code it reaches changes.
 - **A check of a package checks the test files of its dependencies.**
   `truss check -C stage1/toolchain/driver` checks the tests of every
   package that the driver reaches, but not those of `probes`, which no
   package depends on.
-- **A stage0 test of a behavior that stage1 cannot have is not ported.**
-  stage1 reads source as a `String`, which is always valid UTF-8, so the
-  lexer's tests of bytes that are not UTF-8 have no stage1 counterpart.
+- **A stage0 test whose claim stage1 does not meet is not ported.** It is
+  listed in `stage1/DIVERGENCES.md` with the behavior that differs and
+  whether stage1's behavior is a regression, neutral, or an enhancement.
 - **A stage0 test of a representation that stage1 changed tests the same
   claim in stage1's representation.** stage1 records a node's span as its
   offset in the file, and a syntax error as the broken part of its
