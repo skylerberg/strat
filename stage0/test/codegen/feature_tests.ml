@@ -322,3 +322,58 @@ let () =
         \  assert cleared_pair.left is None && cleared_pair.right is None\n\
          }\n"
         "test 0 passed\ntest 1 passed\n")
+
+let () =
+  Codegen_support.test "a value of a sum type of zero size echoes as its variant" (fun () ->
+      Codegen_support.expect_output
+        "type One = | Only\n\ntest \"echoes\" {\n  let _ = echo One.Only\n}\n"
+        "test 0 passed\necho 30\nexample/main.truss:4:11: Only\n\n")
+
+let () =
+  let list_dataless count =
+    String.concat "" (List.init count (fun index -> Printf.sprintf "  | D%d\n" index))
+  in
+  Codegen_support.test "a dataful variant is told apart from niche values up to the largest value"
+    (fun () ->
+      Codegen_support.expect_output
+        ("type Dataless =\n" ^ list_dataless 255 ^ "\ntype Flagged =\n  | Flag(on: Bool)\n"
+       ^ list_dataless 254 ^ "\ntype Tagged =\n  | Count(value: Int64)\n" ^ list_dataless 254
+       ^ "\n\
+          test \"Option of a sum with 255 dataless variants\" {\n\
+         \  let missing: Option[Dataless] = None\n\
+         \  let present: Option[Dataless] = Some(Dataless.D254)\n\
+         \  assert missing is None\n\
+         \  assert present is Some(D254)\n\
+          }\n\n\
+          test \"a Bool niche filled by 254 dataless variants\" {\n\
+         \  let flag = Flagged.Flag(on: true)\n\
+         \  let last = Flagged.D253\n\
+         \  assert flag is Flag(on: true)\n\
+         \  assert !(last is Flag(..))\n\
+          }\n\n\
+          test \"Option of a sum with 255 tagged variants\" {\n\
+         \  let missing: Option[Tagged] = None\n\
+         \  let present: Option[Tagged] = Some(Tagged.D253)\n\
+         \  assert missing is None\n\
+         \  assert present is Some(D253)\n\
+          }\n")
+        "test 0 passed\ntest 1 passed\ntest 2 passed\n")
+
+let () =
+  Codegen_support.test "an indirect variant whose type argument is a view is built" (fun () ->
+      Codegen_support.expect_output
+        "type Chain[T] = | End | indirect Link(value: T, next: Chain[T])\n\n\
+         fn count[T](chain: Chain[T]) -> Int64 {\n\
+        \  match chain {\n\
+        \    End => 0\n\
+        \    Link(next, ..) => count(next).wrapping_add(1)\n\
+        \  }\n\
+         }\n\n\
+         test \"a chain of views\" {\n\
+        \  let words: List[String] = [\"a\", \"bcd\"]\n\
+        \  for word in words {\n\
+        \    let chain = Chain.Link(value: word, next: Chain.Link(value: word, next: Chain.End))\n\
+        \    assert count(chain) == 2\n\
+        \  }\n\
+         }\n"
+        "test 0 passed\n")

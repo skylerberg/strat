@@ -101,6 +101,9 @@ let is_clang compiler = String.includes ~affix:"clang" compiler.identity
 let required_flags =
   [
     "-std=c11";
+    "-Werror=incompatible-pointer-types";
+    "-Werror=int-conversion";
+    "-Werror=implicit-function-declaration";
     "-fno-strict-aliasing";
     "-fno-finite-loops";
     "-ffp-contract=off";
