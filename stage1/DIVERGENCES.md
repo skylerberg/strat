@@ -110,9 +110,6 @@ probe, so the test has nothing to read.
 |---|---|---|
 | "a hole has the type it must have and the names in scope with theirs" | stage1's driver has no `hole` command, so nothing says the type a hole must have. | Regression |
 | "a hole whose type nothing fixes, such as one interpolated, is not decided yet" | As above. | Regression |
-| "a name that is not a package's makes nothing" | stage1's driver has no `new` command. | Regression |
-| "a new package with an owner is made in a directory named without it" | As above. | Regression |
-| "a new package checks cleanly" | As above. | Regression |
 | "a path is shown relative to the directory it is read from" | stage1 shows every file by its path from the project's root, so it has no path relative to the working directory to show. | Neutral |
 | "build refuses a program that can reach a hole in a proof" | stage1 refuses a release build only where `main`'s code reaches a `todo`, an `echo`, or a type defined as todo. A `todo` in a proof, a contract, a theorem, a law's proof, or the body of a function that a proof relies on leaves the proof unfinished, and stage1 builds the program anyway. | Regression |
 | "build refuses a program that can reach a hole in a contract" | As above. | Regression |
