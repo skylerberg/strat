@@ -610,27 +610,14 @@ and lower_held_expression builder (value : Core.expression) =
 
 and lower_lent builder (lending : Core.expression) ~duration : Mir.place option =
   match lending.kind with
-  | Call ({ lends = Some mode; _ } as called) ->
+  | Call ({ is_lending = true; _ } as called) ->
       let* call = lower_call builder called ~node:lending.id ~origin:lending.origin in
-      let part =
-        match mode with
-        | Mut ->
-            let part = Emitter.allocate_local builder (Lent Mut) lending.type_ lending.origin in
-            Emitter.add_lent_part builder part;
-            Emitter.emit builder (Basic (Lend { part; call })) lending.origin;
-            part
-        | Read | Own ->
-            let part = Emitter.allocate_temporary builder lending.type_ lending.origin in
-            Emitter.emit builder
-              (Basic (Call { destination = Some (Emitter.make_local_place part); call }))
-              lending.origin;
-            part
-      in
-      (match (mode, duration, call.arguments) with
-      | Mut, _, { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
+      let part = Emitter.allocate_local builder (Lent Mut) lending.type_ lending.origin in
+      Emitter.add_lent_part builder part;
+      Emitter.emit builder (Basic (Lend { part; call })) lending.origin;
+      (match call.arguments with
+      | { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
           ignore (Emitter.start_loan builder receiver Mut duration lending.origin)
-      | (Read | Own), Loop_body, { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
-          ignore (Emitter.start_loan builder receiver Read duration lending.origin)
       | _ -> ());
       Some (Emitter.make_local_place part)
   | Call _ -> raise_bug "a lent place whose call does not lend"
@@ -1566,7 +1553,7 @@ and lower_range_loop ?matched builder ~origin ~pattern ~start:low ~stop:high ~in
 
 and lower_elements_loop ?matched builder ~origin ~(pattern : Core.pattern)
     ~(elements : Core.elements) ~loop ~each =
-  let { Core.count; position; element; lends } = elements in
+  let { Core.count; position; element; mode } = elements in
   let counted =
     Emitter.build_block builder (fun () ->
         Option.map
@@ -1587,32 +1574,43 @@ and lower_elements_loop ?matched builder ~origin ~(pattern : Core.pattern)
                 (fun (place, (iterated_element : Mir.elements)) ->
                   iterated := Some iterated_element;
                   bind_or_match ?matched builder pattern place ~origin)
-                (lower_loop_element builder element ~lends ~count:counted)))
+                (lower_loop_element builder element ~mode ~count:counted)))
   | None -> ()
 
-and lower_loop_element builder (element : Core.place) ~lends ~count :
+and lower_loop_element builder (element : Core.place) ~mode ~count :
     (Mir.place * Mir.elements) option =
+  let from_call part =
+    match find_lent_place builder part with
+    | Some collection ->
+        Some (Emitter.make_local_place part, { Mir.element = From_call part; collection; count })
+    | None -> raise_bug "a loop over elements whose collection no call borrows"
+  in
   match element with
   | Lent lending -> (
       let* part = lower_lent builder lending ~duration:Loop_body in
       match part.root with
-      | Local local -> (
-          match find_lent_place builder local with
-          | Some collection -> Some (part, { Mir.element = From_call local; collection; count })
-          | None -> raise_bug "a loop over elements whose collection no call borrows")
+      | Local local -> from_call local
       | Constant _ | Literal _ -> raise_bug "a loop over elements that a constant lends")
+  | Temporary ({ kind = Call called; _ } as viewing) ->
+      let* call = lower_call builder called ~node:viewing.id ~origin:viewing.origin in
+      let part = Emitter.allocate_temporary builder viewing.type_ viewing.origin in
+      Emitter.emit builder
+        (Basic (Call { destination = Some (Emitter.make_local_place part); call }))
+        viewing.origin;
+      (match call.arguments with
+      | { value = (Borrow _ | Use _) as receiver; _ } :: _ ->
+          ignore (Emitter.start_loan builder receiver Read Loop_body viewing.origin)
+      | _ -> ());
+      from_call part
   | Element { id; base; index = position; origin; _ } ->
       let* sequence = lower_place builder base in
       let* index = lower_expression builder position in
-      ignore (Emitter.start_loan builder (make_borrow base sequence lends) lends Loop_body origin);
+      ignore (Emitter.start_loan builder (make_borrow base sequence mode) mode Loop_body origin);
       let place =
         project sequence
           (Element { node = id; index; sequence = Core_walk.compute_place_type base; origin })
       in
-      Some
-        ( place,
-          { Mir.element = Sequence_element { place; mode = lends }; collection = sequence; count }
-        )
+      Some (place, { Mir.element = Sequence_element { place; mode }; collection = sequence; count })
   | Local _ | Constant _ | Field _ | Range _ | Temporary _ ->
       raise_bug "a loop over elements that are neither lent by a call nor elements of a sequence"
 

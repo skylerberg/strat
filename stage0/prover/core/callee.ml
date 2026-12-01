@@ -24,7 +24,7 @@ type target =
 type t = {
   target : target;
   group_member : Path.t option;
-  lends : Language.Mode.t option;
+  is_lending : bool;
   uses : Types.capability_set;
 }
 
@@ -184,14 +184,14 @@ let keep_holding_clauses (symbolic_state : State.symbolic_state) (definition : d
         definition.contract;
   }
 
-let resolve (symbolic_state : State.symbolic_state) written ~lends ~uses =
+let resolve (symbolic_state : State.symbolic_state) written ~is_lending ~uses =
   {
     target =
       (match resolve_target symbolic_state written with
       | Definition definition -> Definition (keep_holding_clauses symbolic_state definition)
       | (Function_value | Intrinsic _) as target -> target);
     group_member = Cycles.find_group_member symbolic_state written;
-    lends;
+    is_lending;
     uses;
   }
 

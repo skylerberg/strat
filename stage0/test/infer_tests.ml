@@ -1525,7 +1525,7 @@ let () =
   Harness.test "a tuple pattern binds the fields of a tuple type by position" (fun () ->
       let text = Fixtures.Infer.tuple_patterns_bind_fields_by_position in
       expect_fine text;
-      expect_type text "name" ~occurrence:2 "String";
+      expect_type text "name" ~occurrence:2 "view String";
       expect_type text "count" ~occurrence:4 "Int64";
       expect_type text "index" ~occurrence:2 "UInt64";
       expect_type text "byte" ~occurrence:4 "UInt8");

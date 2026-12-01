@@ -1102,9 +1102,9 @@ let () =
       expect_fine Fixtures.Ownership.loop_over_a_list_of_strings);
   Harness.test "a loop over a call's result owns each element" (fun () ->
       expect_fine Fixtures.Ownership.element_moved_out_of_a_loop_over_a_called_list);
-  Harness.test "a loop over a call's view, such as `keys()`, is lent each element" (fun () ->
-      expect_one_diagnostic Fixtures.Ownership.element_moved_out_of_a_loop_over_called_keys
-        "ownership.not_owned")
+  Harness.test "a loop over a call's view, such as `keys()`, views each element" (fun () ->
+      expect_one_diagnostic Fixtures.Ownership.element_of_a_loop_over_called_keys_passed_owned
+        "types.mismatch" ~says:"holds a view where an owned value is expected")
 
 let () =
   Harness.test "is on a temporary binds its parts as owned, as match does" (fun () ->
@@ -1352,7 +1352,7 @@ let () =
     (fun () -> expect_fine (grid ^ Fixtures.Ownership.grid_cell_visited_through_mut));
   Harness.test "a part lent `mut` is assigned to" (fun () ->
       expect_fine (grid ^ Fixtures.Ownership.grid_cell_name_assigned_through_mut));
-  Harness.test "a part lent read-only is not assigned to" (fun () ->
+  Harness.test "a field of a view that a call returns is not assigned to" (fun () ->
       expect_one_diagnostic
         (grid ^ Fixtures.Ownership.grid_cell_name_assigned)
         "types.not_assignable");
@@ -1396,7 +1396,7 @@ let () =
         "ownership.mutated_while_viewed");
   Harness.test "a `Plain` element read by index is a copy, so the receiver is mutated beside it"
     (fun () -> expect_fine (tally ^ Fixtures.Ownership.tally_element_assigned_from_another));
-  Harness.test "two parts of a place are lent read-only in one statement" (fun () ->
+  Harness.test "two indexes of a user-defined collection are viewed in one statement" (fun () ->
       expect_fine (tally ^ Fixtures.Ownership.sum_of_two_tally_indexes));
   Harness.test "a lending call's loan ends with its statement" (fun () ->
       expect_fine (grid ^ Fixtures.Ownership.grid_cell_visited_then_counted));

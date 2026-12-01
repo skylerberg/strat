@@ -1,5 +1,5 @@
 type mutation = Catalog.Inference.mutation = Assignment | Passed_mut
-type immutable = Read_only of string | Captured of string | Lent_read_only | Not_a_place
+type immutable = Read_only of string | Captured of string | Not_a_place
 
 let find_mode_keyword (state : State.state) (value : Syntax.expression) =
   match value.kind with
@@ -40,12 +40,26 @@ let rec find_immutable state (env : State.env) (value : Syntax.expression) : imm
   | Member (base, _) | Bracket (base, _) | Parenthesized base -> find_immutable state env base
   | Mode (Mut, inner) when Option.is_some (Places.find_keyword_operation inner) ->
       find_immutable state env inner
-  | Call _ -> (
-      match Places.find_lent_mode state.State.resolved state.State.tables value with
-      | Some Language.Mode.Mut -> None
-      | Some _ -> Some Lent_read_only
-      | None -> Some Not_a_place)
+  | Call _ ->
+      if Places.is_lent state.State.resolved state.State.tables value then None
+      else Some Not_a_place
   | _ -> Some Not_a_place
+
+let rec find_index_view (state : State.state) (value : Syntax.expression) =
+  match (value.kind, Tables.find_call state.tables value.id) with
+  | Parenthesized inner, _ -> find_index_view state inner
+  | Bracket _, Some { callee = Trait_method { trait; name; self_type; _ }; _ }
+    when Well_known.is_method Index_at (Method { owner = trait.trait; name }) ->
+      Some (self_type, trait)
+  | _ -> None
+
+let is_index_view state value = Option.is_some (find_index_view state value)
+
+let read_mutated_type state (value : Syntax.expression) type_ =
+  match find_index_view state value with
+  | Some (self_type, trait) ->
+      Solver.resolve_associated_type state self_type trait Index_output ~at:(Written value.id)
+  | None -> type_
 
 let use_mutable_index (state : State.state) ~(report_with : mutation option)
     (value : Syntax.expression) =
@@ -59,6 +73,10 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
       in
       match State.find_evidence state self_type index_mut with
       | Some _ ->
+          let output =
+            Solver.resolve_associated_type state self_type trait Index_output ~at:(Written value.id)
+          in
+          state.tables.types.(value.id) <- Some output;
           State.elaborate state value.id
             (Call
                {
@@ -72,7 +90,8 @@ let use_mutable_index (state : State.state) ~(report_with : mutation option)
                          { argument with mode = Language.Mode.Mut }
                        else argument)
                      arguments;
-                 lends = Some Mut;
+                 callee_result = output;
+                 is_lending = true;
                })
       | None ->
           Option.iter
@@ -108,7 +127,7 @@ let rec find_viewing_base (state : State.state) (place : Syntax.expression) =
   | Parenthesized inner | Mode (_, inner) -> find_viewing_base state inner
   | Member (base, _) | Bracket (base, _) -> (
       match Option.map (State.normalize state) state.tables.types.(base.id) with
-      | Some type_ when Types.is_view type_ -> Some base
+      | Some type_ when Types.is_view type_ && not (is_index_view state base) -> Some base
       | _ -> find_viewing_base state base)
   | _ -> None
 
@@ -126,7 +145,6 @@ let mutate state env ~(by : mutation) (value : Syntax.expression) =
   | None, _ -> ()
   | Some (Captured name), _ -> State.report state (Captured_mutation { at; by; name })
   | Some (Read_only name), _ -> State.report state (Read_only_mutation { at; by; name })
-  | Some Lent_read_only, Assignment -> State.report state (Lent_read_only_assigned { at })
   | Some Not_a_place, Assignment -> (
       match find_mode_keyword state value with
       | Some (mode, inner, Places.Place) ->
@@ -139,7 +157,7 @@ let mutate state env ~(by : mutation) (value : Syntax.expression) =
                })
       | Some (_, _, Places.Temporary) -> ()
       | Some (_, _, Places.Operation _) | None -> State.report state (Not_assignable_place { at }))
-  | Some (Lent_read_only | Not_a_place), Passed_mut -> ());
+  | Some Not_a_place, Passed_mut -> ());
   (match find_immutable state env value with
   | None when not (State.is_formula env) -> check_view_writes state ~by value
   | Some _ | None -> ());
@@ -176,7 +194,7 @@ type argument_form =
   | With_mode of Language.Mode.t * Syntax.expression
   | Keyword_on_temporary
   | Place
-  | Lent of Language.Mode.t
+  | Lent
   | Temporary
 
 let classify_argument state (value : Syntax.expression) =
@@ -184,25 +202,21 @@ let classify_argument state (value : Syntax.expression) =
   | Some (mode, inner, Places.Place) ->
       With_mode ((match mode with Mut -> Mut | Own -> Own), inner)
   | Some (_, _, Places.Temporary) -> Keyword_on_temporary
-  | Some (_, _, Places.Operation _) | None -> (
-      match Places.find_lent_mode state.State.resolved state.State.tables value with
-      | Some mode -> Lent mode
-      | None ->
-          if Places.is_place state.State.resolved state.State.tables value then Place else Temporary
-      )
+  | Some (_, _, Places.Operation _) | None ->
+      if Places.is_lent state.State.resolved state.State.tables value then Lent
+      else if Places.is_place state.State.resolved state.State.tables value then Place
+      else Temporary
 
 let is_temporary state value = classify_argument state value = Temporary
 
 let check_mode state env (value : Syntax.expression) ~recipient (mode : Language.Mode.t) type_ =
   match (mode, classify_argument state value) with
-  | Read, (Place | Temporary | Lent _) -> ()
+  | Read, (Place | Temporary | Lent) -> ()
   | Read, With_mode _ ->
       State.report state (Mode_on_read_argument { at = Written value.id; recipient })
   | Mut, With_mode (Mut, inner) -> mutate state env ~by:Passed_mut inner
   | Mut, Place -> State.report state (Missing_mut_argument { at = Written value.id; recipient })
-  | Mut, Lent Mut -> mutate state env ~by:Passed_mut value
-  | Mut, Lent (Read | Own) ->
-      State.report state (Lent_read_only_argument { at = Written value.id; recipient })
+  | Mut, Lent -> mutate state env ~by:Passed_mut value
   | Mut, (Temporary | With_mode (Own, _)) when Types.is_view (State.normalize state type_) -> ()
   | Mut, (Temporary | With_mode (Own, _)) ->
       State.report state (Temporary_passed_mut { at = Written value.id; recipient })
@@ -214,7 +228,7 @@ let check_mode state env (value : Syntax.expression) ~recipient (mode : Language
               State.decide_property state Interface.Properties.Plain final_type
               = Interface.Properties.Holds
             then State.report state (Redundant_own { at = Written value.id; type_ = final_type }))
-  | Own, (Temporary | Lent _) -> ()
+  | Own, (Temporary | Lent) -> ()
   | Own, Place -> note_place_without_keyword state env value ~needs:Own
   | Own, With_mode (Mut, _) -> State.report state (Mut_for_own { at = Written value.id; recipient })
   | (Mut | Own), With_mode (Read, _) | _, Keyword_on_temporary -> ()
@@ -223,7 +237,7 @@ let find_view_of_borrowed_place (state : State.state) env (value : Syntax.expres
   if not (State.runs env) then None
   else
     match classify_argument state value with
-    | Place | Lent Read ->
+    | Place ->
         let viewed = State.normalize state actual in
         if State.is_header state viewed then Some (Types.make_view viewed) else None
     | _ -> None
@@ -251,4 +265,4 @@ let infer_view_of_borrowed_place (state : State.state) env (value : Syntax.expre
 let note_owned_value state env (value : Syntax.expression) =
   match classify_argument state value with
   | Place -> note_place_without_keyword state env value ~needs:Own
-  | With_mode _ | Keyword_on_temporary | Lent _ | Temporary -> ()
+  | With_mode _ | Keyword_on_temporary | Lent | Temporary -> ()

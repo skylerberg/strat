@@ -317,7 +317,7 @@ and finish_call (state : State.state) env (value : Syntax.expression) path calle
          arguments;
          omitted_defaults = left_out;
          callee_result = result;
-         lends = Types.find_lent_mode instance.signature.output;
+         is_lending = Types.is_lending instance.signature.output;
        });
   Option.value (reject_specification_call state env value path instance.signature) ~default:result
 
