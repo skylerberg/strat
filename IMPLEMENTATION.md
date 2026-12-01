@@ -1096,6 +1096,23 @@ Every stage of stage0 is tested the same way:
 stage1 follows the structure of the program rather than the units of
 stage0's database.
 
+### Source text
+
+- **A source file is read as bytes, and `Source.decode` makes its text.**
+  A `String` holds only UTF-8, so the lexer never sees a malformed byte.
+  `Source.decode` writes `source.replacement_byte`, which is NUL, in place
+  of each byte that is not UTF-8, and records each run of such bytes in
+  `Source.malformed_runs`. One byte replaces one byte, so an offset in
+  `Source.text` is the same offset in the file, and no span needs
+  translating between the lexer and the JSON output.
+- **The lexer reports a malformed run where it reaches a replacement
+  byte.** NUL is a forbidden character, so code, strings, and raw strings
+  all stop at it, and none accepts it as text. The lexer looks the offset up
+  in `malformed_runs`, reports `lexer.invalid_utf8`, and skips the run as
+  stage0 skips the bytes: as whitespace in code, and left out of a string's
+  value. A NUL that the file holds is in no run, and stays
+  `lexer.forbidden_character`.
+
 ### Syntax tree
 
 - **A container holds its methods.** `Trait`, `Impl` and `Capability`

@@ -19,9 +19,6 @@ do not want to pot them.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "bytes that are not UTF-8 are one error" | stage1 reads a source file as a `String`. A file that is not valid UTF-8 fails to load, and the project fails to load with it, so stage1 reports no position and lexes nothing. stage0 reports the bytes where they are and lexes the rest. | Regression |
-| "JSON output is valid UTF-8 when a message is about a bad byte" | As above: stage1 produces no diagnostic about a byte that is not UTF-8. | Regression |
-| "a Rust raw string reports invalid UTF-8 in its text" | As above. | Regression |
 | "at most 200 diagnostics are shown, then a count" | stage1's driver shows every diagnostic and never produces `too_many_diagnostics`. | Regression |
 
 ## Parser
