@@ -12,6 +12,9 @@ differs and a verdict:
 
 A regression is fixed in stage1, and its test is ported with the fix.
 
+Some tests that were not ported are omitted here because we have deemed that we
+do not want to pot them.
+
 ## Lexer
 
 | stage0 test | Divergence | Verdict |
@@ -19,7 +22,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "bytes that are not UTF-8 are one error" | stage1 reads a source file as a `String`. A file that is not valid UTF-8 fails to load, and the project fails to load with it, so stage1 reports no position and lexes nothing. stage0 reports the bytes where they are and lexes the rest. | Regression |
 | "JSON output is valid UTF-8 when a message is about a bad byte" | As above: stage1 produces no diagnostic about a byte that is not UTF-8. | Regression |
 | "a Rust raw string reports invalid UTF-8 in its text" | As above. | Regression |
-| "two sources of the same text are equal" | stage1's `source.Source` has no `Equal`, and no stage compares sources. | Neutral |
 | "at most 200 diagnostics are shown, then a count" | stage1's driver shows every diagnostic and never produces `too_many_diagnostics`. | Regression |
 
 ## Parser
@@ -46,8 +48,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a substitution returns the type itself where it replaces no parameter" | The test checks that OCaml returns the same physical value, a property of stage0's sharing. A Truss value has no identity apart from its contents, so the claim has no stage1 counterpart. | Neutral |
-| "erasing views returns each part that holds no view itself" | As above: the test checks physical sharing. | Neutral |
 | "a test declares Panic or RunForever, which leaves it deterministic" | stage1 does not tell a deterministic test from an external one, so its `truss test` cannot cache a test's result. | Regression |
 | "a trait whose header did not parse satisfies every bound that names it" | stage1 reports `types.unsatisfied_bound` at a bound that names a trait whose header did not parse. | Regression |
 
@@ -128,35 +128,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "a package holds a capability that its user holds, whether each manifest writes it by its name or by its full path" | As above. | Regression |
 | "where a lock file differs from the one a build gives is told for each package" | As above. | Regression |
 
-## File-system paths
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "joining the empty relative path gives the directory itself" | The test covers stage0's own path functions. stage1 uses the standard library's `files.Path`, whose tests belong to the standard library, which stage1 does not test. | Neutral |
-| "joining to the empty directory gives the relative path itself" | As above. | Neutral |
-| "joining writes one separator, whatever the directory ends with" | As above. | Neutral |
-| "the root's relative path is empty, with or without a trailing slash" | As above. | Neutral |
-| "a path below the root has its relative path, without a trailing slash" | As above. | Neutral |
-| "a path that extends the root's last name is not under the root" | As above. | Neutral |
-| "every absolute path is under the file-system root" | As above. | Neutral |
-| "every relative path is under the empty directory, and no absolute path is" | As above. | Neutral |
-| "a directory is inside itself and its ancestors, not its siblings" | As above. | Neutral |
-| "the parent of a top-level path is the empty directory or the file-system root" | As above. | Neutral |
-| "the parent of a nested path ignores a trailing slash" | As above. | Neutral |
-| "the empty directory and the file-system root have no parent" | As above. | Neutral |
-| "normalizing removes . and a name followed by .., and keeps the .. that leave a relative path" | As above. | Neutral |
-
-## Processes
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a program that fills standard error before it reads its input does not deadlock" | The test covers stage0's process and coprocess functions. stage1 runs programs and the solver through the standard library's `processes`, whose tests belong to the standard library. | Neutral |
-| "a program that exits without reading its input does not end this process by SIGPIPE" | As above. | Neutral |
-| "a process that has run a program can still fork" | As above. | Neutral |
-| "a coprocess answers each text up to the line that ends its answer" | As above. | Neutral |
-| "a coprocess that exits before its answer ends gives what it wrote" | As above. | Neutral |
-| "a coprocess that writes before it has read its whole input does not deadlock" | As above. | Neutral |
-
 ## Compiler bugs
 
 | stage0 test | Divergence | Verdict |
@@ -196,37 +167,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "--no-server before the command is read as an option of the command" | stage1 has no background process: every command runs in its own process, recomputes everything, and holds no database for another command to take, stop, or report. | Regression |
-| "a synchronization reports a file written in a watched directory and no skipped directory, or asks for a rescan where events can arrive late" | As above. | Regression |
-| "a watcher reports that its cookie directory was removed" | As above. | Regression |
-| "a second process reports that the project's database is open elsewhere" | As above. | Regression |
-| "a command takes the project's database from a background process of another build" | As above. | Regression |
-| "stop ends the background process of another build" | As above. | Regression |
-| "stop leaves the background processes of other projects running, and --all ends them" | As above. | Regression |
-| "status lists the package databases that the background processes hold" | As above. | Regression |
-| "stop outside any project asks for --all, and exits with 2" | As above. | Regression |
-| "a background process that stops leaves none of its files in the cache" | As above. | Regression |
-| "a command outside any project runs without a background process" | As above. | Regression |
-| "help and usage errors inside a project start no background process" | As above. | Regression |
-| "--no-server after -- is an argument of the program" | As above. | Regression |
-| "a background process whose project is deleted ends, and does not make the project again" | As above. | Regression |
-| "a background process that has answered a command removes the files of an ended one" | As above. | Regression |
-| "a background process does its periodic work while its project keeps changing" | As above. | Regression |
-| "a background process sees an edit to a path package, outside the directory it watches" | As above. | Regression |
-| "TRUSS_DATABASE_COUNTS=1 writes the database's work during the command, by stage" | As above. | Regression |
-| "a second release build of an unchanged package computes no body, proof obligations, or code" | As above. | Regression |
-| "a command line is parsed and run as the client would run it" | As above. | Regression |
-| "the help lists clean and lsp" | stage1 keeps no cache directory, so its driver has no `clean` command and no check of who can write the cache. | Regression |
-| "clean --help shows the cache directory and deletes nothing" | As above. | Regression |
-| "clean ends the background processes and deletes the cache directory" | As above. | Regression |
-| "a command refuses a cache that other users can write, and exits with 2" | As above. | Regression |
-| "lsp --help shows the command's help" | stage1 has no language server: its driver has no `lsp` command, reads no JSON-RPC, and checks no open file in place of the file on disk. | Regression |
-| "an open file of a path package is checked in place of the file on disk" | As above. | Regression |
-| "JSON with escapes and a surrogate pair is read" | As above. | Regression |
-| "a position counts UTF-16 code units, and an offset is its inverse" | As above. | Regression |
-| "an open file's text is checked in place of the file on disk" | As above. | Regression |
-| "the server answers initialize, an unsupported request, and shutdown" | As above. | Regression |
-| "an open file's check is published, and cleared once it is closed" | As above. | Regression |
 | "renaming a function rewrites every reference in the package" | stage1's driver has no `rename` command. | Regression |
 | "a rename that would cause a diagnostic changes nothing" | As above. | Regression |
 | "renaming a module moves its files and rewrites its uses and full paths" | As above. | Regression |
@@ -305,37 +245,6 @@ probe, so the test has nothing to read.
 | "a file narrows the tests to those defined in it" | stage1's `test` command matches each path it is given against the file's path from the project's root, so a path written from elsewhere, such as an absolute path, selects no test. | Regression |
 | "the file-system root as a path keeps every test" | As above: `/` is no prefix of any path from the project's root, so it selects no test. | Regression |
 | "the status line is cut by characters, never inside one" | stage1's status line hands its text to the terminal whole and cuts nothing to the terminal's width, so a status longer than the terminal wraps, and erasing it with `\r` leaves its first rows on the screen. | Regression |
-
-## Commands of the driver
-
-These stage0 tests run a command of the compiler and read what it prints or
-the status it exits with. stage1's driver has the command, but the probes
-cannot run it: AGENTS.md keeps the stage1 driver from being built for
-routine testing, and the driver writes to the console, which a test cannot
-capture in its own process. The behavior is tested where it has a function
-of its own, as listed in the other suites; the command around it is not.
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a diagnostic and a failed test name a file the same way from any working directory" | The test runs the driver and reads its output or exit status. | Neutral |
-| "a dependency nothing uses is a warning" | As above. | Neutral |
-| "check proves, and reports each unproven obligation" | As above. | Neutral |
-| "check --skip-proofs skips proving" | As above. | Neutral |
-| "test --skip-proofs skips proving and runs tests" | As above. | Neutral |
-| "build --dev builds with the development profile without a dSYM bundle" | As above. | Neutral |
-| "build --dev --skip-proofs skips proving and builds" | As above. | Neutral |
-| "test runs no test while a proof fails" | As above. | Neutral |
-| "run runs no program while a proof fails" | As above. | Neutral |
-| "test runs the tests of a proof left todo, and stops one at the operation it covers" | As above. | Neutral |
-| "check does not prove code that has a type error" | As above. | Neutral |
-| "check proves code whose only diagnostics are warnings" | As above. | Neutral |
-| "printing erases the status line first, and a terminal alone shows one" | As above. | Neutral |
-| "a timed command leaves each stage's last status and duration when the next one begins" | As above. | Neutral |
-| "a timed command leaves no stage on a standard error that is no terminal, or with JSON" | As above. | Neutral |
-| "truss test shows the echo output of a passing test" | As above. | Neutral |
-| "truss test shows a failed test's output, and --json gives each test's output" | As above. | Neutral |
-| "check separates its diagnostics and its summary with blank lines, uncolored" | As above. | Neutral |
-| "check colors the severities and their counts when its output is colored" | As above. | Neutral |
 
 ## Type inference
 
