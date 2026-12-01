@@ -646,6 +646,24 @@ let translate_function ?(substitution = Types.no_substitution) (lookups : Lookup
   in
   merge_outcomes outcomes
 
+let list_induction_cases (start : State.symbolic_state) (law : Mir.law) types terms =
+  match (law.parameters, types, terms) with
+  | (local, _) :: _, value_type :: _, value :: _ when start.environment.inductive_heads <> [] -> (
+      match
+        (Mir.find_local_name local, Encoding.find_constructors start.environment value_type)
+      with
+      | Some name, Some (_ :: _ :: _ as constructors) ->
+          List.filter_map
+            (fun (variant, _) ->
+              Option.map
+                (fun variant_name ->
+                  ( { Catalog.Prover.value = name; variant = variant_name },
+                    Logic.Is (Encoding.make_constructor_symbol value_type variant, value) ))
+                variant)
+            constructors
+      | _ -> [])
+  | _ -> []
+
 let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~proofs ~at
     ((law_source : State.source), (law : Mir.law)) =
   let lookups = start.environment.lookups in
@@ -712,7 +730,15 @@ let prove_law (start : State.symbolic_state) ~substitution ~trait ~for_type ~pro
         (List.filter_map (fun (name, proof) -> if name = law.name then Some proof else None) proofs)
     in
     let _, holds = Validity.read_specification inside law.states in
-    Obligations.oblige start at (Law_may_fail { trait; law = law.name; for_type }) holds
+    let oblige case (symbolic_state : State.symbolic_state) =
+      Obligations.oblige symbolic_state at
+        (Law_may_fail { trait; law = law.name; for_type; case })
+        holds
+    in
+    match list_induction_cases start law types terms with
+    | [] -> oblige None start
+    | cases ->
+        List.iter (fun (case, is_case) -> oblige (Some case) (State.restrict start is_case)) cases
   end
 
 let translate_laws (lookups : Lookups.t) (source : State.source) ~impl ~trait ~for_type ~proofs ~at
