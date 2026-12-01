@@ -2085,9 +2085,12 @@ let count_propagation hot ~before ~after =
          Database.For_testing.propagate hot Support.solver))
 
 let count_cold_build files =
+  let loaded = [ Lazy.force standard ] in
   snd
     (Database.count (fun () ->
-         Database.For_testing.propagate (Support.make_database (Support.setup files)) Support.solver))
+         Database.For_testing.propagate
+           (Database.create ~loaded (Support.setup files))
+           Support.solver))
 
 let () =
   Harness.test "a propagation with no stale part counts no work" (fun () ->
@@ -2132,6 +2135,24 @@ let () =
       if twice.distinct_reads <> once.distinct_reads || twice.reads <= once.reads then
         Harness.fail "counted %s with two field reads and %s with three" (show_counts once)
           (show_counts twice));
+  Harness.test "a proof and a call graph read a callee's facts once for any number of calls"
+    (fun () ->
+      let count_caller caller_body =
+        count_cold_build
+          [
+            ( "app.main",
+              "fn callee(x: Int64) -> Int64 { x }\npublic fn caller() -> Int64 { " ^ caller_body
+              ^ " }\n" );
+          ]
+      in
+      let one_call = count_caller "callee(1)" and two_calls = count_caller "callee(callee(1))" in
+      List.iter
+        (fun kind ->
+          let once = extract_counts one_call kind and twice = extract_counts two_calls kind in
+          if twice.reads <> once.reads then
+            Harness.fail "counted %s with one call and %s with two" (show_counts once)
+              (show_counts twice))
+        [ "proof"; "call, proof and size-change graphs" ]);
   Harness.test "removing a definition counts the removal of its checked body as a write" (fun () ->
       let before = [ ("app.main", "fn unused() -> Int64 { 1 }\nfn kept() -> Int64 { 2 }\n") ] in
       let after = [ ("app.main", "fn kept() -> Int64 { 2 }\n") ] in
