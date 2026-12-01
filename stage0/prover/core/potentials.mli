@@ -1,16 +1,16 @@
 val has_potential : State.environment -> Query.t -> Types.ty -> bool
-val compute_potential : State.frame -> Types.ty -> Logic.term -> Logic.term
+val compute_potential : State.symbolic_state -> Types.ty -> Logic.term -> Logic.term
 
 val compute_arguments_potential_change :
-  before:State.frame ->
-  after:State.frame ->
+  before:State.symbolic_state ->
+  after:State.symbolic_state ->
   State.passed list ->
   changed:(int * Logic.term) list ->
   Logic.term
 
 val compute_call_potential_change :
-  before:State.frame ->
-  after:State.frame ->
+  before:State.symbolic_state ->
+  after:State.symbolic_state ->
   State.passed list ->
   changed:(int * Logic.term) list ->
   result_type:Types.ty ->
@@ -21,7 +21,7 @@ val compute_elements_potential :
   State.environment -> Query.t -> Types.ty -> Logic.term -> Logic.term
 
 val assume_element_potential_change :
-  State.frame ->
+  State.symbolic_state ->
   Types.ty ->
   before:Logic.term ->
   after:Logic.term ->
@@ -37,17 +37,22 @@ type buffer = {
 
 val find_buffer : State.environment -> Query.t -> Types.ty -> buffer option
 val find_declared_element : Types.ty -> erased:Types.ty -> Types.ty
-val spend_declared_potential : State.frame -> Types.ty -> Logic.term -> State.frame
+
+val spend_declared_potential :
+  State.symbolic_state -> Types.ty -> Logic.term -> State.symbolic_state
 
 val spend_enclosing_change :
-  before:State.frame ->
-  after:State.frame ->
+  before:State.symbolic_state ->
+  after:State.symbolic_state ->
   (Logic.term * Mir.place) list ->
-  place_type:(State.frame -> Mir.place -> Types.ty) ->
-  read:(State.frame -> Mir.place -> Logic.term) ->
-  State.frame
+  place_type:(State.symbolic_state -> Mir.place -> Types.ty) ->
+  read:(State.symbolic_state -> Mir.place -> Logic.term) ->
+  State.symbolic_state
 
 val spend_forgotten :
-  (Locals.local * Types.ty) list -> before:State.frame -> after:State.frame -> State.frame
+  (Locals.local * Types.ty) list ->
+  before:State.symbolic_state ->
+  after:State.symbolic_state ->
+  State.symbolic_state
 
-val spend_provided : State.frame -> Logic.term Lazy.t -> State.frame
+val spend_provided : State.symbolic_state -> Logic.term Lazy.t -> State.symbolic_state
