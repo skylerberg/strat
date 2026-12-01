@@ -1,6 +1,6 @@
 val check_assertion :
-  State.frame ->
+  State.symbolic_state ->
   origin:Source.origin ->
-  bit_vector:((Mir.source_local * Types.ty) list * (State.frame -> Logic.term)) option ->
+  bit_vector:((Mir.source_local * Types.ty) list * (State.symbolic_state -> Logic.term)) option ->
   Logic.term ->
   unit

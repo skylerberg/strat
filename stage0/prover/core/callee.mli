@@ -29,7 +29,7 @@ type t = {
 }
 
 val resolve :
-  State.frame ->
+  State.symbolic_state ->
   'operand Mir.target ->
   lends:Language.Mode.t option ->
   uses:Types.capability_set ->
@@ -39,8 +39,8 @@ val may_abort : State.environment -> definition -> bool
 val find_parameter_type : State.environment -> t -> int -> Types.ty option
 
 val find_callback :
-  State.frame ->
+  State.symbolic_state ->
   t ->
   int ->
   known:(int * Logic.term) list ->
-  (State.source * State.frame * Mir.callback) option
+  (State.source * State.symbolic_state * Mir.callback) option
