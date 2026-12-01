@@ -388,9 +388,9 @@ let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
     (arguments : Mir.argument list) =
   Lambdas.make_passed_values frame ~at callee
     (List.mapi
-       (fun position ({ mode; value; function_ } : Mir.argument) ->
+       (fun position ({ mode; value; function_; is_lent_capture } : Mir.argument) ->
          match function_ with
-         | Some (Lambda_expression { body; origin; type_; _ }) ->
+         | Some (Lambda_expression { body; origin; type_ }) ->
              State.Lambda_argument
                {
                  position;
@@ -409,23 +409,9 @@ let evaluate_call_values (frame : State.frame) run ~at (callee : Callee.t)
                  declared_type =
                    Encoding.substitute_declared_type frame (Mir.extract_operand_type value);
                  term = State.reading_callback frame (fun reading -> read_operand reading run value);
+                 is_lent_capture;
                })
        arguments)
-
-let forget_modified_captures (frame : State.frame) run (call : Mir.call) =
-  let modified_captures =
-    List.concat_map
-      (fun ({ function_; _ } : Mir.argument) ->
-        match function_ with
-        | Some (Lambda_expression { modified_captures; _ }) -> modified_captures
-        | Some (Function_reference _) | None -> [])
-      call.arguments
-  in
-  match modified_captures with
-  | [] -> frame
-  | _ :: _ ->
-      Kernel.forget_changes frame
-        (compute_changes ~also:modified_captures frame.environment run frame [])
 
 let read_call (frame : State.frame) run (call : Mir.call) ~result_type =
   match (call.callee.target, call.arguments) with
@@ -455,11 +441,7 @@ let read_call (frame : State.frame) run (call : Mir.call) ~result_type =
       in
       let callee = resolve_callee frame call.callee ~lends:None in
       let values = evaluate_call_values frame run ~at:call.origin callee call.arguments in
-      Option.map
-        (fun (after, term) -> (forget_modified_captures after run call, term))
-        (Calls.apply_call frame
-           { origin = call.origin; type_ = result_type }
-           callee ~through values)
+      Calls.apply_call frame { origin = call.origin; type_ = result_type } callee ~through values
 
 let read_lend (frame : State.frame) run part (call : Mir.call) =
   let mode = match run.infos.(part).kind with Lent mode -> mode | _ -> Language.Mode.Read in
@@ -468,7 +450,6 @@ let read_lend (frame : State.frame) run part (call : Mir.call) =
   let values = evaluate_call_values frame run ~at:call.origin callee call.arguments in
   Option.map
     (fun ({ frame = after; result; end_lend } : Calls.applied) ->
-      let after = forget_modified_captures after run call in
       let lent = write_place after run { root = Local part; projections = [] } result in
       match (end_lend, mode) with
       | Some end_lend, _ -> State.bind_lend lent (Locals.make_key run.infos part) end_lend

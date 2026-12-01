@@ -225,6 +225,9 @@ let classify_changed_part (changed : changed) =
     | (Element _ | Range _) :: _ -> true
     | (Field _ | Variant_field _) :: _ -> false )
 
+let list_parameter_arguments (call : Tree.call) =
+  List.filter (fun (argument : Tree.argument) -> not argument.is_lent_capture) call.arguments
+
 let list_changed_places ~list_modified (blocks : Tree.block list) =
   let changed = ref [] in
   let note origin place = changed := { origin; place; is_elements = false } :: !changed in
@@ -246,10 +249,6 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
   let note_arguments origin (call : Tree.call) =
     List.iteri
       (fun position (argument : Tree.argument) ->
-        (match argument.function_ with
-        | Some (Lambda_expression { modified_captures; _ }) ->
-            List.iter (note origin) modified_captures
-        | Some (Function_reference _) | None -> ());
         match argument with
         | { mode = Language.Mode.Mut; value = Borrow { place; _ } | Use { place; _ }; _ } ->
             note_passed origin call.callee position place

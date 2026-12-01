@@ -859,11 +859,23 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
           captures =
             List.filter_map
               (fun (id, (local : Core.local)) : Core.capture option ->
-                let is_modified = List.mem id modified in
                 match local with
-                | Self -> Some { local = Self; type_ = read_self_type env; is_modified }
+                | Self ->
+                    Some
+                      {
+                        local = Self;
+                        type_ = read_self_type env;
+                        is_modified = List.mem id modified;
+                      }
                 | _ when was_hole form (fun tables -> tables.local_types) id -> None
-                | _ -> Some { local; type_ = read_local_type form id; is_modified })
+                | _ ->
+                    let type_ = read_local_type form id in
+                    Some
+                      {
+                        local;
+                        type_;
+                        is_modified = List.mem id modified && not (Types.may_modify_captures type_);
+                      })
               captures;
           body = build_block form { env with output = Some (Returns result) } body;
           result;

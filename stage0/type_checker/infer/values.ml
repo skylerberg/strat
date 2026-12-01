@@ -346,28 +346,38 @@ and check_modified_capture (state : State.state) env (target : Syntax.expression
     State.report state (Unmodifiable_capture { at; name; is_captured });
     declaration
   in
-  let is_modifying_function id =
-    match Hashtbl.find_opt state.locals id with
-    | Some local -> Types.may_modify_captures (State.normalize state local.type_)
-    | None -> false
+  let lend declaration name type_ =
+    State.check_when_final state (fun () ->
+        match State.decide_property state Interface.Properties.View type_ with
+        | Fails -> ()
+        | Holds | Depends_on _ ->
+            State.report state
+              (Modified_view_capture { at; name; type_ = State.finalize_type state type_ }));
+    declaration
   in
   match target.kind with
   | Name name -> (
-      match (State.find_target state name, Modes.find_immutable_name state name) with
-      | Some (Local id), None -> Some id
-      | Some (Local id), Some (Captured _) -> refuse (Some id) name.text ~is_captured:true
-      | Some (Local id), Some _ when is_modifying_function id -> Some id
-      | Some (Local id), Some _ -> refuse (Some id) name.text ~is_captured:false
+      match State.find_target state name with
+      | Some (Local id) -> (
+          let type_ =
+            match Hashtbl.find_opt state.locals id with
+            | Some local -> State.normalize state local.type_
+            | None -> State.raise_bug "a lambda lists a local that nothing declares"
+          in
+          match Modes.find_immutable_name state name with
+          | Some (Captured _) -> refuse (Some id) name.text ~is_captured:true
+          | _ when Types.may_modify_captures type_ -> Some id
+          | None -> lend (Some id) name.text type_
+          | Some _ -> refuse (Some id) name.text ~is_captured:false)
       | _ -> refuse None name.text ~is_captured:false)
   | Self_value -> (
       let self = Some state.definition.id in
-      match Modes.find_immutable state env target with
-      | None -> self
-      | Some (Captured _) -> refuse self "self" ~is_captured:true
-      | Some _ -> refuse self "self" ~is_captured:false)
-  | _ ->
-      State.report state (Modified_capture_not_variable { at });
-      None
+      match (Modes.find_immutable state env target, env.self) with
+      | None, Some self_type -> lend self "self" self_type
+      | None, None -> self
+      | Some (Captured _), _ -> refuse self "self" ~is_captured:true
+      | Some _, _ -> refuse self "self" ~is_captured:false)
+  | _ -> State.raise_bug "a lambda lists a modified capture that is neither a name nor `self`"
 
 and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
     (parameters : Syntax.lambda_parameter list) (modifies : Syntax.expression list) body =

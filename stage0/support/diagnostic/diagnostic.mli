@@ -205,8 +205,8 @@ module Code : sig
     | Read_only_part
     | Repeated_part
     | Repeated_derive
-    | Not_a_variable
     | Unmodifiable_capture
+    | Modified_view_capture
     | Misplaced_modifying_lambda
     | Unlisted_capture
     | Copied_modifying_function

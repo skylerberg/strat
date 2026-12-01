@@ -830,7 +830,13 @@ let () =
   in
   Harness.test "a lambda lists the captured variables that it modifies" (fun () ->
       expect_expression "fn(item) modifies total, seen { item }"
-        "(fn (item) (modifies total seen) (block item))");
+        "(fn (item) (modifies total seen) (block item))";
+      expect_expression "fn(item) modifies self { item }" "(fn (item) (modifies self) (block item))");
+  Harness.test "a lambda's modifies lists whole variables" (fun () ->
+      Parse_support.expect_body_error "each(items, fn(item) modifies seen[0] { })"
+        ~code:Unexpected_token ~at:"[";
+      Parse_support.expect_body_error "each(items, fn(item) modifies 1 { })" ~code:Unexpected_token
+        ~at:"1");
   Harness.test "a function type that modifies captures names no input" (fun () ->
       expect_type "(fn(Item) modifies captures)" "(fn (Item) (modifies captures))");
   Harness.test "a function type modifies captures and parts of its inputs" (fun () ->

@@ -358,12 +358,10 @@ let make_owner_test ?(find_passed = fun _ -> None) (body : Mir.Graph.body) =
     (not (owns local))
     && (not (List.mem local parts))
     &&
-    match (List.mem local body.captures, find_passed local, body.locals.(local).kind) with
-    | true, _, Source { mode = Mut; _ } -> true
-    | true, _, _ -> false
-    | false, Some mode, _ -> mode = Language.Mode.Mut
-    | false, None, (Source { mode = Mut; _ } | Lent Mut) -> true
-    | false, None, (Source { mode = Read | Own; _ } | Lent (Read | Own) | Temporary) -> false
+    match (find_passed local, body.locals.(local).kind) with
+    | Some mode, _ -> mode = Language.Mode.Mut
+    | None, (Source { mode = Mut; _ } | Lent Mut) -> true
+    | None, (Source { mode = Read | Own; _ } | Lent (Read | Own) | Temporary) -> false
   in
   (owns, is_lent_mut)
 
@@ -404,7 +402,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
     | _ -> ()
   in
   let consider_local local = consider { root = Local local; projections = [] } in
-  List.iter consider_local (body.parameters @ body.captures);
+  List.iter consider_local (Mir.Graph.list_entry_locals body);
   Array.iter
     (fun (basic : Mir.Graph.basic_block) ->
       List.iter
@@ -453,7 +451,7 @@ let analyse ?find_passed ?is_moving ~tracks:needs_drop (body : Mir.Graph.body) =
       moved_at = Array.make count [];
     }
   in
-  let held_at_entry = List.filter tracks (body.parameters @ body.captures) in
+  let held_at_entry = List.filter tracks (Mir.Graph.list_entry_locals body) in
   let analysis =
     {
       paths;

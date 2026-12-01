@@ -556,6 +556,17 @@ let rec exists ?(resolve = Fun.id) transform type_ =
       List.exists (fun (_, type_) -> exists type_) inputs || exists output
   | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
 
+let rec holds_modifying_function type_ =
+  may_modify_captures type_
+  ||
+  match type_ with
+  | Function { output; _ } -> holds_modifying_function output
+  | Named { arguments; _ } ->
+      List.exists
+        (function Type type_ -> holds_modifying_function type_ | Value _ -> false)
+        arguments
+  | Projection _ | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
+
 let is_specification_only = function
   | Integer -> true
   | Named { path = Top { module_; _ }; _ } -> module_ = Well_known.specification
@@ -757,7 +768,7 @@ and show_function (function_type : function_type) =
       (fun (part : modified) ->
         show_modified_part ~root:(Printf.sprintf "input%d" part.position) part)
       function_type.modifies
-    @ if function_type.may_modify_captures then [ Language.captures_target ] else []
+    @ if function_type.may_modify_captures then [ "captures" ] else []
   in
   let costs =
     List.map

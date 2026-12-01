@@ -74,6 +74,14 @@ let show_scrutinee_view scrutinee =
   (if scrutinee.Ownership.is_part then [ Description.Text "part of " ] else [])
   @ code_of (show_root scrutinee.scrutinee)
 
+let describe_argument_access (access : Ownership.argument_access) call =
+  match access with
+  | Passed _ -> Description.Text " is passed `mut` to " :: Build.describe_call call
+  | Listed_by_lambda ->
+      Description.Text " is modified by a lambda passed to " :: Build.describe_call call
+  | Modifying_function ->
+      Description.Text " may modify its captures and is passed to " :: Build.describe_call call
+
 let describe : Ownership.t -> Nodes.description = function
   | Conflicting_loan loan -> make Conflicting_loan (Build.at loan.at) (describe_loan loan)
   | Mutated_while_lent loan -> make Mutated_while_viewed (Build.at loan.at) (describe_loan loan)
@@ -90,7 +98,7 @@ let describe : Ownership.t -> Nodes.description = function
             "This part is lent, so it cannot be moved: the loan ends when the statement ends. Copy \
              it instead.";
         ]
-  | Arguments_overlap { at = range; exclusive; also; call; is_yielded } ->
+  | Arguments_overlap { at = range; exclusive; access; also; call; is_yielded } ->
       make Conflicting_loan (Build.over range)
         (if is_yielded then
            code_of (show_place exclusive)
@@ -99,13 +107,18 @@ let describe : Ownership.t -> Nodes.description = function
            @ [ Text " cannot be lent to it too." ]
          else
            code_of (show_place exclusive)
-           @ (Description.Text " is passed `mut` to " :: Build.describe_call call)
+           @ describe_argument_access access call
            @ (Description.Text ", so the call cannot also use " :: code_of (show_place also))
-           @ [ Text "." ])
-  | View_argument_overlap { at = range; passed; call } ->
+           @ [
+               Text
+                 (match access with
+                 | Modifying_function -> ". The callee could call both concurrently, a data race."
+                 | Passed _ | Listed_by_lambda -> ".");
+             ])
+  | View_argument_overlap { at = range; passed; access; call } ->
       make Conflicting_loan (Build.over range)
         (code_of (show_place passed)
-        @ (Description.Text " is passed `mut` to " :: Build.describe_call call)
+        @ describe_argument_access access call
         @ [ Text ", so the call cannot also take a view of it." ])
   | Temporary_dropped_while_viewed { at = origin; holder } ->
       make Views_temporary (Build.at origin)
@@ -263,34 +276,33 @@ let describe : Ownership.t -> Nodes.description = function
               " while the part is lent. A method lends a part of its first parameter, a copy of a \
                `Plain` value, or a whole value that it made.";
           ])
-  | Branch_data_race { at = origin; schedule; place; through_function = false } ->
+  | Branch_data_race { at = origin; schedule; place } ->
       make Data_race (Build.at origin)
         (Description.Text
            (Printf.sprintf "Data race: one branch of this `%s` block mutates "
               (show_schedule schedule))
          :: code_of (show_place place)
         @ [ Text ", and another branch uses it." ])
-  | Branch_data_race { at = origin; schedule; place; through_function = true } ->
+  | Branch_call_race { at = origin; schedule; function_ } ->
       make Data_race (Build.at origin)
         (Description.Text
-           (Printf.sprintf "Data race: one branch of this `%s` block calls or passes on "
+           (Printf.sprintf "Data race: one branch of this `%s` block calls or passes "
               (show_schedule schedule))
-         :: code_of (show_place place)
+         :: code_of (show_place function_)
         @ [
             Text
-              ", which may modify what it captured, and another branch uses it. Call it in \
-               sequence instead.";
+              ", whose type says that it may modify its captures, and another branch uses it. Call \
+               it from one branch, or call it sequentially.";
           ])
-  | Iteration_data_race { at = origin; schedule; called = Some place } ->
+  | Iteration_call_race { at = origin; schedule; function_ } ->
       make Data_race (Build.at origin)
         (Description.Text
            (Printf.sprintf
-              "Data race: the iterations of a `%s for` run at the same time, and each calls or \
-               passes on "
+              "Data race: the iterations of a `%s for` run concurrently, and each calls or passes "
               (show_schedule schedule))
-         :: code_of (show_place place)
-        @ [ Text ", which may modify what it captured. Use a sequential `for`." ])
-  | Iteration_data_race { at = origin; schedule; called = None } ->
+         :: code_of (show_place function_)
+        @ [ Text ", whose type says that it may modify its captures. Use a sequential `for`." ])
+  | Iteration_data_race { at = origin; schedule } ->
       make Data_race (Build.at origin)
         [
           Text

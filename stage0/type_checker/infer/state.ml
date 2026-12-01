@@ -396,13 +396,11 @@ let rec diverges ~is_never (written : Syntax.statement) =
   | Parallel body | Concurrent body -> List.exists (diverges ~is_never) body.statements
   | _ -> false
 
-let holds_modifying_function state type_ = Types.exists Types.may_modify_captures (zonk state type_)
-
 let declare state (name : Syntax.name) type_ ~binding ~mode =
   Hashtbl.replace state.locals name.id { name = name.text; type_; binding; mode };
   if binding <> Parameter then
     check_when_final state (fun () ->
-        if holds_modifying_function state type_ then
+        if Types.may_modify_captures (zonk state type_) then
           report state
             (Copied_modifying_function { at = Written name.id; copy = Bound_copy name.text }));
   state.tables.local_types.(name.id) <- Some type_;

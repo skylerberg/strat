@@ -10,5 +10,3 @@ module Mode = Mode
 module Proof_method = Proof_method
 module Quantifier = Quantifier
 module Visibility = Visibility
-
-val captures_target : string

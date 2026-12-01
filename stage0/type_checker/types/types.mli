@@ -88,6 +88,7 @@ val is_well_known : Well_known.t -> ty -> bool
 val find_viewed : ty -> ty option
 val strip_view : ty -> ty
 val may_modify_captures : ty -> bool
+val holds_modifying_function : ty -> bool
 val is_view : ty -> bool
 val make_view : ty -> ty
 val is_viewable : ty -> bool

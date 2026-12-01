@@ -205,8 +205,8 @@ module Code = struct
     | Read_only_part
     | Repeated_part
     | Repeated_derive
-    | Not_a_variable
     | Unmodifiable_capture
+    | Modified_view_capture
     | Misplaced_modifying_lambda
     | Unlisted_capture
     | Copied_modifying_function
@@ -507,8 +507,8 @@ module Code = struct
     | Read_only_part -> "read_only_part"
     | Repeated_part -> "repeated_part"
     | Repeated_derive -> "repeated_derive"
-    | Not_a_variable -> "not_a_variable"
     | Unmodifiable_capture -> "unmodifiable_capture"
+    | Modified_view_capture -> "modified_view_capture"
     | Misplaced_modifying_lambda -> "misplaced_modifying_lambda"
     | Unlisted_capture -> "unlisted_capture"
     | Copied_modifying_function -> "copied_modifying_function"

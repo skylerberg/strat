@@ -499,7 +499,8 @@ let call_function_value (frame : State.frame) (site : Invocation.site) ~through
     | Some _ | None -> Facts.raise_bug "a call through a value that is not a function"
   in
   let location = Facts.locate frame site.origin in
-  let entries = List.map (fun (passed : State.passed) -> passed.term) values in
+  let inputs = List.filter (fun (passed : State.passed) -> not passed.is_lent_capture) values in
+  let entries = List.map (fun (passed : State.passed) -> passed.term) inputs in
   let is_defined = Callbacks.oblige_requires frame site called entries in
   let before = frame in
   let havoc =
@@ -529,7 +530,7 @@ let call_function_value (frame : State.frame) (site : Invocation.site) ~through
     Callbacks.assume_returned
       (State.restrict_unless_proven frame is_defined)
       function_type called ~entries
-      ~exits:(List.map (find_written havoc) values)
+      ~exits:(List.map (find_written havoc) inputs)
       ~result;
   List.iter
     (fun (passed : State.passed) ->

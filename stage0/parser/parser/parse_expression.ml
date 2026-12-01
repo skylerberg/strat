@@ -196,7 +196,9 @@ and parse_function_type cursor ~clauses:with_clauses =
   in
   let written_clauses = if with_clauses then parse_clauses cursor ~in_function_type:true else [] in
   let is_captures (target : Syntax.expression) =
-    match target.kind with Name { text; _ } -> text = Language.captures_target | _ -> false
+    match target.kind with
+    | Name { text; _ } -> Contextual_keyword.of_token (Lower text) = Some Captures
+    | _ -> false
   in
   let may_modify_captures =
     List.exists
@@ -1098,12 +1100,22 @@ and parse_lambda cursor =
   let modifies =
     if Cursor.is_keyword cursor Modifies then begin
       Cursor.advance cursor;
-      parse_expression_list cursor
+      Cursor.parse_separated cursor ~separator:Comma parse_modified_capture
     end
     else []
   in
   Atoms.make_expression_node cursor start
     (Lambda { parameters; modifies; body = parse_body cursor })
+
+and parse_modified_capture cursor =
+  let start = Cursor.index cursor in
+  match Cursor.peek_kind cursor with
+  | Keyword Self_value ->
+      Cursor.advance cursor;
+      Atoms.make_expression_node cursor start Self_value
+  | Lower _ ->
+      Atoms.make_expression_node cursor start (Name (Atoms.make_name cursor (Cursor.take cursor)))
+  | _ -> Cursor.fail cursor Modified_capture
 
 and parse_if_expression ?(chain_length = 0) cursor =
   let start = Cursor.index cursor in

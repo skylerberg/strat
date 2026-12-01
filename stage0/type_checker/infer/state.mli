@@ -118,7 +118,6 @@ val record_diagnostic : state -> Catalog.diagnostic -> Catalog.reported
 val is_formula : env -> bool
 val reject_in_formula : state -> env -> Core.origin -> Catalog.Inference.formula_construct -> unit
 val contains : state -> outer:Syntax.id -> inner:Syntax.id -> bool
-val holds_modifying_function : state -> Types.ty -> bool
 val compare_in_source_order : state -> Syntax.id -> Syntax.id -> int
 val raise_bug : ('a, unit, string, 'b) format4 -> 'a
 val make_error_type : state -> Catalog.Inference.t -> Types.ty

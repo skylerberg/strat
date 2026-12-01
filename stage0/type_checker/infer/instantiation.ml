@@ -66,10 +66,29 @@ let require_type_bounds (state : State.state) span path arguments =
         (Types.make_substitution interface.type_generics arguments)
   | None -> ()
 
+let reject_modifying_functions (state : State.state) ~written generics arguments =
+  List.iter2
+    (fun (generic : Types.generic) (argument : Types.argument) ->
+      match argument with
+      | Type type_ ->
+          State.check_when_final state (fun () ->
+              if Types.holds_modifying_function (State.zonk state type_) then
+                State.report state
+                  (Copied_modifying_function
+                     { at = Written written; copy = Type_argument_copy generic.generic.name }))
+      | Value _ -> ())
+    generics arguments
+
+let make_fresh_arguments state ~written ~declared_on generics =
+  let arguments =
+    State.make_fresh_generic_arguments state generics (make_generic_origin ~written ~declared_on)
+  in
+  reject_modifying_functions state ~written generics arguments;
+  arguments
+
 let instantiate_type state ~written path =
   let arguments =
-    State.make_fresh_generic_arguments state (read_type_generics state path)
-      (make_generic_origin ~written ~declared_on:path)
+    make_fresh_arguments state ~written ~declared_on:path (read_type_generics state path)
   in
   require_type_bounds state (Written written) path arguments;
   arguments
@@ -191,9 +210,7 @@ let instantiate (state : State.state) ~written ~declared_on ?(extra = Types.no_s
   let at : Core.origin = Written written in
   let instantiation : Types.instantiation =
     {
-      type_arguments =
-        State.make_fresh_generic_arguments state signature.generics
-          (make_generic_origin ~written ~declared_on);
+      type_arguments = make_fresh_arguments state ~written ~declared_on signature.generics;
       capability_arguments =
         List.map
           (fun (parameter : Types.parameter) ->

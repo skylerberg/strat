@@ -1561,7 +1561,7 @@ sum type via `match`.
   (`error[types.not_assignable]` on mutating a capture) unless the lambda
   lists them in `modifies`: `fn(item) modifies total { total += item }`. Such
   a lambda is passed only to a parameter whose type says `modifies captures`,
-  which the callee calls one call at a time. A lambda parameter may be `mut`
+  which the callee calls sequentially. A lambda parameter may be `mut`
   when the expected function type allows it.
 - Capabilities are inferred from the lambda body. `return` and `?` exit the
   lambda, not the enclosing function; `break`/`continue` cannot target outer

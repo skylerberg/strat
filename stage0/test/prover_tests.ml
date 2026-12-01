@@ -5223,4 +5223,17 @@ let () =
       expect_proven Fixtures.Prover.pure_callback_called_twice);
   Harness.test "a lambda keeps the invariant of a variable that it modifies" (fun () ->
       expect_not_proven Fixtures.Prover.lambda_breaking_the_invariant_of_a_variable_it_modifies
-        "prover.invariant")
+        "prover.invariant");
+  Harness.test "a variable keeps its invariant when a lambda that modifies it is passed" (fun () ->
+      expect_not_proven
+        Fixtures.Prover.variable_breaking_its_invariant_when_a_lambda_that_modifies_it_is_passed
+        "prover.invariant");
+  Harness.test "a function that takes a callback that may modify its captures is not in the logic"
+    (fun () ->
+      expect_not_proven Fixtures.Prover.capture_modifying_callback_passed_twice_to_a_function
+        "prover.ensures");
+  Harness.test "a recursion on a variable that a lambda lengthens may not terminate" (fun () ->
+      expect_not_proven Fixtures.Prover.recursion_on_a_variable_that_a_lambda_lengthens
+        "prover.termination");
+  Harness.test "a lambda that calls a listed callback costs the callback's time" (fun () ->
+      expect_proven Fixtures.Prover.lambda_relaying_a_capture_modifying_callback)

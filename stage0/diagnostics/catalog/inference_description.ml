@@ -807,11 +807,6 @@ let describe : Inference.t -> Nodes.description = function
                as in `fn(...) modifies %s { ... }`. Such a lambda is passed only to a parameter \
                whose type says `modifies captures`; otherwise, return the new value or use a loop."
               name name))
-  | Modified_capture_not_variable { at = origin } ->
-      make Not_a_variable (Build.at origin)
-        (say
-           "A lambda's `modifies` names whole variables that the lambda captures, such as `count` \
-            or `self`.")
   | Unmodifiable_capture { at = origin; name; is_captured = true } ->
       make Unmodifiable_capture (Build.at origin)
         (say
@@ -826,6 +821,14 @@ let describe : Inference.t -> Nodes.description = function
               "`%s` cannot be modified here. A lambda's `modifies` names a `var`, a `mut` \
                parameter, `mut self`, or a parameter whose type says `modifies captures`."
               name))
+  | Modified_view_capture { at = origin; name; type_ } ->
+      make Modified_view_capture (Build.at origin)
+        (say
+           (Printf.sprintf
+              "A lambda cannot list `%s` in its `modifies`, because its type `%s` holds a view or \
+               a function. The lambda could store in `%s` a view of a value that is freed first, \
+               leaving a dangling view. Give `%s` a type that owns its value."
+              name (Types.show type_) name name))
   | Misplaced_modifying_lambda { at = origin } ->
       make Misplaced_modifying_lambda (Build.at origin)
         (say
@@ -843,14 +846,24 @@ let describe : Inference.t -> Nodes.description = function
       make Copied_modifying_function (Build.at origin)
         (say
            (Printf.sprintf
-              "`%s` would hold a function that may modify its captures. Such a function is called \
-               or passed only by its own name, so that no two names can call it at the same time."
+              "`%s` would be an alias of a function that may modify its captures. The alias and \
+               the parameter that holds the function could call it concurrently, a data race. Call \
+               or pass the function through that parameter."
               name))
   | Copied_modifying_function { at = origin; copy = Computed_copy } ->
       make Copied_modifying_function (Build.at origin)
         (say
-           "This expression gives a function that may modify its captures. Call it, or pass it, by \
-            the name of the parameter that holds it.")
+           "This expression gives an alias of a function that may modify its captures. The alias \
+            and the parameter that holds the function could call it concurrently, a data race. \
+            Call or pass the function through that parameter.")
+  | Copied_modifying_function { at = origin; copy = Type_argument_copy parameter } ->
+      make Copied_modifying_function (Build.at origin)
+        (say
+           (Printf.sprintf
+              "The type parameter `%s` would stand for a type that holds a function that may \
+               modify its captures. Generic code does not know that, so it could call that \
+               function from concurrent branches, a data race."
+              parameter))
   | Read_only_mutation { at = origin; by; name } ->
       make (code_of_mutation by) (Build.at origin)
         (say

@@ -137,7 +137,7 @@ says, and is an ordinary name elsewhere:
 | `old(e)` | The value of `e` when the function was called, inside a specification |
 | `identical(a, b)` | Whether two values of the same type are identical, inside a specification |
 | `visited` | In a `for` loop's clauses, the `Sequence` of values from prior iterations |
-| `captures` | In a function type's `modifies`, the variables that the function passed for it captures |
+| `captures` | In the `modifies` of a parameter's function type, the variables that the argument captures |
 | `final(result)` | In a lending method's `ensures`, the lent part as the caller left it |
 | `by`, `bit_vector`, `evaluation` | After an `assert` condition: `assert condition by bit_vector`, `assert condition by evaluation` |
 | `generic` | In a `uses` list, before a capability parameter name |
@@ -543,8 +543,10 @@ public type Interval =
 - Invariants are proven at compile time, never checked at run time. An
   invariant must hold whenever external code can observe the value: upon
   construction (directly or after all updates of `with`), when passed to a
-  call or returned, at the end of a `var`'s scope, and on return from a
-  `mut` parameter or `mut self`. A `List` or `Array` element must satisfy
+  call or returned, at the end of a `var`'s scope, on return from a `mut`
+  parameter or `mut self`, and, for a variable that a lambda's `modifies`
+  lists, when the lambda is passed to a call and when each call of the
+  lambda returns ([Lambdas](#lambdas)). A `List` or `Array` element must satisfy
   its invariant when a write to it or to a part of it completes (including
   after a mutating call returns).
 - An invariant clause that calls a module-private definition is visible only
@@ -1118,7 +1120,10 @@ fn Reader.start_word(mut self) -> UInt64
 - **The body may mutate only the listed parts.** Assignments, `mut`
   arguments, `mut` bindings, `mut` loop variables, and `mut` lends mutate
   their target places (or the parts listed in a callee's `modifies`).
-  Mutating any unlisted part of a named parameter is an error.
+  A call that is passed a lambda mutates the whole of each variable that the
+  lambda's `modifies` lists, so a method whose lambda lists `self` changes
+  all of `self`. Mutating any unlisted part of a named parameter is an
+  error.
 - Callers that cannot see a foreign opaque type's fields treat the entire
   parameter as modified.
 - **An `impl` method may modify only a subset of its trait method's
@@ -1442,15 +1447,21 @@ fn for_each(items: List[Item], visit: (fn(Item) modifies captures uses generic G
   written only on the type of a function's parameter, not on a field's,
   result's, or binding's type.
 - **A function that may modify its captures is called and passed only by its
-  name.** No `let`, `var`, `for`, or `match` binding holds it, and no `if`,
-  `match`, or block yields it, so one name reaches it. Calling it, or passing
-  it to a parameter whose type says `modifies captures`, changes the variables
-  it captured, so:
+  name.** No `let`, `var`, `for`, or `match` binding holds it, no `if`,
+  `match`, or block yields it, and no type argument holds it, so it has no
+  alias. Generic code cannot tell that a value of a type parameter may modify
+  its captures. Calling the function, or passing it to a parameter whose type
+  says `modifies captures`, changes the variables it captured, so:
   - two branches of a `parallel` or `concurrent` block cannot both call it or
     pass it on, and the body of a `parallel for` or `concurrent for` cannot
     ([Parallelism](#parallelism)), which prevents a data race on those
     variables;
-  - a lambda that calls it or passes it on lists it in its `modifies`.
+  - one call cannot take it through two arguments, which would let the
+    callee call it concurrently through both;
+  - a lambda that calls it or passes it on lists it in its `modifies`, and
+    cannot assign it.
+- A function whose parameter's type says `modifies captures` is an ordinary
+  function value: `let run = for_each` binds it.
 
 ### Capability parameters
 
@@ -1573,7 +1584,8 @@ function type, plus the terms `time(visit)`, `allocations(visit)`,
   callback with no `mut` inputs and no `modifies captures`,
   `visit.ensures(value, output)` holds if and only if `output` is its unique
   result. A callback whose type says `modifies captures` may give different
-  results for the same inputs.
+  results for the same inputs, and so may a function that takes such a
+  callback.
 - **At a call site, callback contract terms resolve from the passed
   function:**
 
@@ -2039,23 +2051,31 @@ for_each(scores, fn(score) modifies highest { highest = max(highest, score) })
   variable is a view; one that captures none can be returned, stored, and
   moved.
 - **A lambda mutates a captured variable only if its `modifies` lists it.**
-  Each listed name is a `var`, a `mut` parameter, `mut self`, a variable that
-  an enclosing lambda's `modifies` lists, or a parameter whose type says
+  Each listed name is a `var`, a `mut` parameter, a `mut` loop variable,
+  `mut self`, a `mut` parameter of an enclosing lambda, a variable that an
+  enclosing lambda's `modifies` lists, or a parameter whose type says
   `modifies captures`. A lambda captures every variable it lists.
+- **A listed variable's type holds no view and no function,** except for a
+  listed parameter whose type says `modifies captures`, which the lambda
+  calls or passes on and cannot assign. The lambda could otherwise store in
+  the variable a view of a value that is freed before the variable is, a
+  dangling view.
 - **A lambda with `modifies` is passed only as an argument written in the
   call's parentheses, to a parameter whose function type says
   `modifies captures`** ([Function types](#function-types)). Its listed
-  variables are lent `mut` for that call: no other argument of the call may
-  use them, and no other branch of a `parallel` or `concurrent` block may use
-  them while the call runs. It cannot be bound, stored, or returned.
+  variables are lent `mut` for that call, as `mut` arguments: no other
+  argument of the call, and no other variable that the lambda captures, may
+  use or view them, and no other branch of a `parallel` or `concurrent` block
+  may use them while the call runs. Such a lambda cannot be bound, stored,
+  or returned.
 - Inside the lambda, a listed variable is lent `mut` as a `mut` parameter is:
   the lambda may move out of it, and reinitializes it before it returns.
 - **In proofs, a lambda with `modifies` starts each call with an unknown value
   of each variable it lists,** one that satisfies its type's invariants, and
-  proves that each satisfies them when the call ends. After the call that the
-  lambda is passed to, the caller knows only that each listed variable
-  satisfies its type's invariants. A `for` loop with an `invariant` keeps more
-  facts about a variable it updates.
+  proves that each satisfies them when the call ends. The caller proves that
+  each listed variable satisfies its type's invariants when it passes the
+  lambda, and after the call knows only that each still does. A `for` loop
+  with an `invariant` keeps more facts about a variable it updates.
 - A lambda's capabilities are inferred from its body, `RunForever` among
   them: a lambda uses it when its body holds a loop without a measure or
   calls a function that uses it.

@@ -101,7 +101,7 @@ let check_body context (body : Mir.Graph.body) moves ~returns_to_caller =
     if returns_to_caller then
       check_reinitialized state ~locals:all_locals (fun ~moved place ->
           Not_reinitialized_at_return { at; moved; place })
-    else check_reinitialized state ~locals:(body.parameters @ body.captures) at_scope_end
+    else check_reinitialized state ~locals:(Mir.Graph.list_entry_locals body) at_scope_end
   in
   let concurrent_branches =
     Array.to_list body.blocks

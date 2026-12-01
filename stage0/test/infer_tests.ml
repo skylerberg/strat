@@ -2060,7 +2060,7 @@ let () =
       expect_no_diagnostics [ ("app.main", Fixtures.Infer.output_of_a_generic_supertrait) ]);
   Harness.test "string + with escapes is an error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.escaped_string_plus_a_string "types.string_addition");
-  Harness.test "a lambda cannot mutate a captured variable" (fun () ->
+  Harness.test "a lambda cannot mutate a captured variable that it does not list" (fun () ->
       expect_one_diagnostic Fixtures.Infer.lambda_assigning_a_captured_var "types.not_assignable")
 
 let () =
@@ -3086,8 +3086,6 @@ let () =
 let () =
   Harness.test "a lambda modifies a captured variable that its modifies clause lists" (fun () ->
       expect_fine Fixtures.Infer.lambda_modifying_a_listed_var);
-  Harness.test "a lambda's modifies clause names whole variables" (fun () ->
-      expect_one_diagnostic Fixtures.Infer.lambda_modifying_a_part_of_a_var "types.not_a_variable");
   Harness.test "a lambda's modifies clause cannot name a read-only parameter" (fun () ->
       expect_one_diagnostic Fixtures.Infer.lambda_modifying_a_read_only_parameter
         "types.unmodifiable_capture");
@@ -3127,4 +3125,15 @@ let () =
       expect_one_diagnostic Fixtures.Infer.modifies_captures_on_a_field_type
         "types.misplaced_captures_clause";
       expect_one_diagnostic Fixtures.Infer.modifies_captures_on_a_result_type
-        "types.misplaced_captures_clause")
+        "types.misplaced_captures_clause");
+  Harness.test "a lambda cannot list a variable whose type holds a view" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.lambda_listing_a_variable_that_holds_a_view
+        "types.modified_view_capture");
+  Harness.test "a type argument cannot hold a function that may modify its captures" (fun () ->
+      expect_one_diagnostic ~says:"The type parameter `T`"
+        Fixtures.Infer.capture_modifying_function_as_a_type_argument
+        "types.copied_modifying_function");
+  Harness.test "a lambda cannot assign a function that may modify its captures" (fun () ->
+      expect_one_diagnostic Fixtures.Infer.lambda_assigning_a_listed_function "types.not_assignable");
+  Harness.test "a function whose parameter may modify its captures is bound by a let" (fun () ->
+      expect_fine Fixtures.Infer.function_taking_a_capture_modifying_parameter_bound_by_let)

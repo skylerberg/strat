@@ -135,7 +135,8 @@ let make_contract ?trait_clauses (environment : State.environment) path callee_c
                     Compiler_bug.raise_bug ~stage:"Prover" "a capability's base has a condition")
               (Facts.remove_panic signature.uses)))
         && List.for_all
-             (fun (info : Types.parameter_info) -> info.mode <> Language.Mode.Mut)
+             (fun (info : Types.parameter_info) ->
+               info.mode <> Language.Mode.Mut && not (Types.may_modify_captures info.type_))
              signature.parameters
         && match signature.receiver with Some (Mut, _) -> false | _ -> true)
     | None -> false

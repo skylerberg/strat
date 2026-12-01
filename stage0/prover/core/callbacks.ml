@@ -133,7 +133,9 @@ let apply_callback_ensures (function_type : Types.function_type) values =
 let is_in_the_logic (function_type : Types.function_type) =
   function_type.uses = Types.no_capabilities
   && (not function_type.may_modify_captures)
-  && List.for_all (fun (mode, _) -> mode <> Language.Mode.Mut) function_type.inputs
+  && List.for_all
+       (fun (mode, input) -> mode <> Language.Mode.Mut && not (Types.may_modify_captures input))
+       function_type.inputs
 
 let declare_arguments (frame : State.frame) inputs =
   List.map

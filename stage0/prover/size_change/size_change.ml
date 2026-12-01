@@ -954,7 +954,9 @@ and walk_statement walk state (statement : Mir.statement) =
       joined
   in
   let relate_arguments (call : Mir.call) =
-    List.map (fun (argument : Mir.argument) -> relate_operand state argument.value) call.arguments
+    List.map
+      (fun (argument : Mir.argument) -> relate_operand state argument.value)
+      (Mir.list_parameter_arguments call)
   in
   match statement.kind with
   | Basic (Assign { target; value }) -> (

@@ -682,14 +682,7 @@ and lower_function_expression builder (node : Core.expression) ~is_argument :
           captures
       in
       let* value = hold (Lambda { is_argument; body = index; captures }) in
-      let modified_captures =
-        List.filter_map
-          (fun (capture : Mir.capture) -> if capture.is_modified then Some capture.place else None)
-          captures
-      in
-      Some
-        ( value,
-          Mir.Lambda_expression { body = index; origin; type_ = node.type_; modified_captures } )
+      Some (value, Mir.Lambda_expression { body = index; origin; type_ = node.type_ })
   | Convert { conversion = Widen as conversion; value = converted } ->
       let* value, function_ = lower_function_expression builder converted ~is_argument in
       let* value =
@@ -714,11 +707,38 @@ and lower_callee builder (callee : Core.callee) : Mir.callee option =
 and lower_call builder (called : Core.call) ~node ~origin : Mir.call option =
   let* callee = lower_callee builder called.callee in
   let* arguments = In_order.run_arguments builder called (plan_argument builder) in
-  Some { Mir.callee; arguments; node; origin }
+  let* lent_captures = lend_modified_captures builder called in
+  Some { Mir.callee; arguments = arguments @ lent_captures; node; origin }
+
+and lend_modified_captures builder (called : Core.call) =
+  let rec list_modified_captures (written : Core.expression) =
+    match written.kind with
+    | Lambda { captures; _ } ->
+        List.filter_map
+          (fun (capture : Core.capture) ->
+            if capture.is_modified then Some (capture, written.origin) else None)
+          captures
+    | Convert { conversion = Widen; value = converted } -> list_modified_captures converted
+    | _ -> []
+  in
+  let lend ((capture : Core.capture), origin) lent =
+    let* lent = lent in
+    let* value =
+      lower_operand builder Mut
+        (Place (Local { local = capture.local; type_ = capture.type_; origin }))
+    in
+    Some ({ Mir.mode = Mut; value; function_ = None; is_lent_capture = true } :: lent)
+  in
+  List.fold_right lend
+    (List.concat_map
+       (fun ({ value; _ } : Core.argument) ->
+         match value with Value written -> list_modified_captures written | Place _ -> [])
+       called.arguments)
+    (Some [])
 
 and plan_argument builder ({ mode; value } : Core.argument) =
   In_order.map
-    (fun (value, function_) : Mir.argument -> { mode; value; function_ })
+    (fun (value, function_) : Mir.argument -> { mode; value; function_; is_lent_capture = false })
     (In_order.evaluate_operand_with builder
        (fun () ->
          match value with
@@ -1162,11 +1182,13 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
                                     origin = pattern.origin;
                                   };
                               function_ = None;
+                              is_lent_capture = false;
                             };
                             {
                               mode = Read;
                               value = lower_pattern_constant pattern value;
                               function_ = None;
+                              is_lent_capture = false;
                             };
                           ];
                         node = pattern.id;

@@ -2219,8 +2219,11 @@ let () =
         Fixtures.Ownership.capture_modifying_function_called_in_two_branches
         [ "ownership.data_race"; "ownership.data_race" ]);
   Harness.test "a parallel for cannot call a function that may modify its captures" (fun () ->
-      expect_one_diagnostic ~says:"which may modify what it captured"
-        Fixtures.Ownership.capture_modifying_function_called_in_a_parallel_for "ownership.data_race");
+      expect_one_diagnostic ~says:"whose type says that it may modify its captures"
+        Fixtures.Ownership.capture_modifying_function_called_in_a_parallel_for "ownership.data_race";
+      expect_one_diagnostic ~says:"whose type says that it may modify its captures"
+        Fixtures.Ownership.capture_modifying_function_called_in_a_concurrent_for
+        "ownership.data_race");
   Harness.test "a function that may modify its captures is called and passed on in sequence"
     (fun () -> expect_fine Fixtures.Ownership.capture_modifying_function_used_in_sequence);
   Harness.test "a method's modifies clause covers what its lambdas modify" (fun () ->
@@ -2230,4 +2233,22 @@ let () =
   Harness.test "a lambda reinitializes a variable that it modifies before it returns" (fun () ->
       expect_one_diagnostic Fixtures.Ownership.lambda_moving_out_of_a_variable_it_modifies
         "ownership.not_reinitialized";
-      expect_fine Fixtures.Ownership.lambda_reinitializing_a_variable_it_moves_out_of)
+      expect_fine Fixtures.Ownership.lambda_reinitializing_a_variable_it_moves_out_of);
+  Harness.test "two branches cannot pass a widened function that may modify its captures" (fun () ->
+      Support.expect_codes ~check
+        Fixtures.Ownership.widened_capture_modifying_function_passed_in_two_branches
+        [ "ownership.data_race"; "ownership.data_race" ]);
+  Harness.test "a call cannot take a function that may modify its captures twice" (fun () ->
+      expect_one_diagnostic ~says:"may modify its captures and is passed to"
+        Fixtures.Ownership.capture_modifying_function_passed_twice_to_one_call
+        "ownership.conflicting_loan";
+      expect_one_diagnostic ~says:"may modify its captures and is passed to"
+        Fixtures.Ownership.capture_modifying_function_passed_beside_a_lambda_that_calls_it
+        "ownership.conflicting_loan");
+  Harness.test "a lambda cannot modify a variable that its other captures view" (fun () ->
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_modifying_a_variable_that_a_captured_view_views
+        "ownership.conflicting_loan";
+      expect_one_diagnostic ~says:"is modified by a lambda passed to"
+        Fixtures.Ownership.lambda_modifying_a_variable_that_a_captured_lambda_reads
+        "ownership.conflicting_loan")

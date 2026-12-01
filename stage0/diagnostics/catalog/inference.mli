@@ -1,7 +1,7 @@
 type shown = Some_integer | Some_float | Exactly of Types.ty
 type decision_site = Use | Statement_end | Actual_head | Method_call
 type mutation = Assignment | Passed_mut
-type modifying_function_copy = Bound_copy of string | Computed_copy
+type modifying_function_copy = Bound_copy of string | Computed_copy | Type_argument_copy of string
 
 type decision = {
   name : Source.origin;
@@ -268,8 +268,8 @@ type t =
   | View_written of { at : Source.origin; by : mutation; view : Source.origin }
   | Mutation_in_formula of { at : Source.origin; by : mutation }
   | Captured_mutation of { at : Source.origin; by : mutation; name : string }
-  | Modified_capture_not_variable of { at : Source.origin }
   | Unmodifiable_capture of { at : Source.origin; name : string; is_captured : bool }
+  | Modified_view_capture of { at : Source.origin; name : string; type_ : Types.ty }
   | Misplaced_modifying_lambda of { at : Source.origin }
   | Unlisted_modifying_capture of { at : Source.origin; name : string }
   | Copied_modifying_function of { at : Source.origin; copy : modifying_function_copy }

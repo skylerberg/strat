@@ -16,7 +16,10 @@ let find_immutable_name state (name : Syntax.name) =
   match State.find_target state name with
   | Some (Local id) -> (
       match (find_capturing_lambda state id, Hashtbl.find_opt state.locals id) with
-      | Some lambda, _ when List.mem id lambda.State.modified -> None
+      | Some lambda, Some local when List.mem id lambda.State.modified ->
+          if Types.may_modify_captures (State.normalize state local.type_) then
+            Some (Read_only name.text)
+          else None
       | Some _, _ -> Some (Captured name.text)
       | None, Some local ->
           if local.binding = Var || local.mode = Mut then None else Some (Read_only name.text)

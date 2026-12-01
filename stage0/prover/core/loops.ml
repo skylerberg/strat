@@ -319,6 +319,7 @@ let prove_cursor_loop ~(for_loop : for_loop) (frame : State.frame)
             type_ = cursor_type;
             declared_type = cursor_type;
             term = cursor;
+            is_lent_capture = false;
           };
         ]
     with
