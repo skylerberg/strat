@@ -250,12 +250,12 @@ let construct_fields context (node : Core.expression) variant fields =
             context.report "a construct of `%s` lists the fields %s" type_name
               (String.concat ", " names);
           List.iter
-            (fun (name, (operand : Core.operand)) ->
+            (fun (name, (value : Core.expression)) ->
               match
                 List.find_opt (fun (field : Types.field) -> field.field_name = name) declared
               with
               | Some field ->
-                  let found = read_operand_type operand in
+                  let found = value.type_ in
                   if not (fits context ~expected:field.field_type ~found) then
                     context.report
                       "the field `%s` of a construct of `%s` has the type `%s`, and is declared \
@@ -615,8 +615,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
          statement =
            (fun (node : Core.statement) ->
              match node.kind with
-             | Yield (Place core_place) -> check_mutable_place "a `Yield`" core_place
-             | Yield (Value _) -> report "a `Yield` of a value, which is not a place"
+             | Yield core_place -> check_mutable_place "a `Yield`" core_place
              | _ -> ());
        })
     form.definition;
@@ -645,13 +644,6 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
              check_type "an expression" node.type_;
              match node.kind with
              | Use core_place -> check_place core_place
-             | Construct { fields; _ } ->
-                 List.iter
-                   (fun (_, (field : Core.operand)) ->
-                     match field with
-                     | Place _ -> report "a construct has a field that is a place"
-                     | _ -> ())
-                   fields
              | Matches { value; pattern } -> check_binds_own "an `is`" value pattern
              | Match { scrutinees; arms; _ } ->
                  List.iter
