@@ -374,9 +374,8 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
   let modified =
     List.sort_uniq compare (List.filter_map (check_modified_capture state env) modifies)
   in
-  if modified <> [] then Hashtbl.replace state.modified_captures value.id modified;
   let locals_read_before = state.locals_read in
-  state.lambdas <- value.id :: state.lambdas;
+  state.lambdas <- { id = value.id; modified } :: state.lambdas;
   let annotations =
     List.map
       (fun (parameter : Syntax.lambda_parameter) ->
@@ -449,17 +448,13 @@ and check_lambda (state : State.state) env ?expected (value : Syntax.expression)
           }
   in
   state.lambdas <- List.tl state.lambdas;
-  if modified <> [] then begin
-    let is_passed_to_modifying_parameter =
-      Hashtbl.mem state.call_arguments value.id
-      &&
-      match Option.map (Conversions.read_expected_head state) expected with
-      | Some expected_type -> Types.may_modify_captures expected_type
-      | None -> false
-    in
-    if not is_passed_to_modifying_parameter then
-      State.report state (Misplaced_modifying_lambda { at = Written value.id })
-  end;
+  let is_passed_to_modifying_parameter =
+    match Option.map (Conversions.read_expected_head state) expected with
+    | Some expected_type -> Types.may_modify_captures expected_type
+    | None -> false
+  in
+  if modified <> [] && not is_passed_to_modifying_parameter then
+    State.report state (Misplaced_modifying_lambda { at = Written value.id });
   let rec list_newer acc list =
     if list == locals_read_before then acc
     else match list with [] -> acc | id :: rest -> list_newer (id :: acc) rest

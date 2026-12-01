@@ -209,7 +209,6 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
         else type_
     | Mut | Own -> type_
   in
-  Hashtbl.replace state.call_arguments inner.id ();
   let actual = Hooks.check_expression state env ~expected inner in
   if inner != value then begin
     State.record state value actual;

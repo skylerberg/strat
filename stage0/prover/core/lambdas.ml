@@ -410,21 +410,18 @@ let read_lambda ?(capture_free = false) (frame : State.frame) ~(site : Invocatio
               Validity.check_valid exit_ location output_type term ~deep:true ~moment:Lambda_result)
             returned;
           List.iter
-            (fun (_, local, input_type) ->
+            (fun (local, lent_type, moment) ->
               Option.iter
-                (fun term ->
-                  Validity.check_valid exit_ location input_type term ~deep:true
-                    ~moment:Lambda_mut_parameter)
+                (fun term -> Validity.check_valid exit_ location lent_type term ~deep:true ~moment)
                 (Locals.find_opt (Core_local local) exit_.locals))
-            mut_parameters;
-          List.iter
-            (fun (local, capture_type) ->
-              Option.iter
-                (fun term ->
-                  Validity.check_valid exit_ location capture_type term ~deep:true
-                    ~moment:Lambda_modified_capture)
-                (Locals.find_opt (Core_local local) exit_.locals))
-            modified_captures;
+            (List.map
+               (fun (_, local, input_type) ->
+                 (local, input_type, Catalog.Prover.Lambda_mut_parameter))
+               mut_parameters
+            @ List.map
+                (fun (local, capture_type) ->
+                  (local, capture_type, Catalog.Prover.Lambda_modified_capture))
+                modified_captures);
           let finals = read_exits exit_ in
           let exit_values =
             List.mapi

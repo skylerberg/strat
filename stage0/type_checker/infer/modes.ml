@@ -9,14 +9,14 @@ let find_mode_keyword (state : State.state) (value : Syntax.expression) =
 
 let find_capturing_lambda (state : State.state) declaration =
   match state.lambdas with
-  | lambda :: _ when not (State.contains state ~outer:lambda ~inner:declaration) -> Some lambda
+  | lambda :: _ when not (State.contains state ~outer:lambda.id ~inner:declaration) -> Some lambda
   | _ -> None
 
 let find_immutable_name state (name : Syntax.name) =
   match State.find_target state name with
   | Some (Local id) -> (
       match (find_capturing_lambda state id, Hashtbl.find_opt state.locals id) with
-      | Some lambda, _ when State.lists_modified_capture state ~lambda id -> None
+      | Some lambda, _ when List.mem id lambda.State.modified -> None
       | Some _, _ -> Some (Captured name.text)
       | None, Some local ->
           if local.binding = Var || local.mode = Mut then None else Some (Read_only name.text)
@@ -31,7 +31,7 @@ let rec find_immutable state (env : State.env) (value : Syntax.expression) : imm
       find_immutable_name state name
   | Self_value -> (
       match state.lambdas with
-      | lambda :: _ when State.lists_modified_capture state ~lambda state.definition.id -> None
+      | lambda :: _ when List.mem state.definition.id lambda.State.modified -> None
       | _ :: _ -> Some (Captured "self")
       | [] -> if env.self_mode = Language.Mode.Mut then None else Some (Read_only "self"))
   | Member (base, _) | Bracket (base, _) | Parenthesized base -> find_immutable state env base
