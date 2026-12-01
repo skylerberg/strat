@@ -500,7 +500,7 @@ let find_value_maker_with ~allow_projections (lookups : Call_edges.lookups)
     match Interface.Impls.read_signature interface declaration with
     | None -> Some declaration
     | Some signature ->
-        let result = match signature.output with Returns ty | Lends (_, ty) -> ty in
+        let result = match signature.output with Returns ty | Lends ty -> ty in
         let writes_self =
           List.exists
             (fun (parameter : Types.parameter_info) ->

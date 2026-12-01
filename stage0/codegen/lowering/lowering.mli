@@ -101,7 +101,7 @@ module For_testing : sig
       destination:Lowered.place option ->
       site:Lowered.site ->
       trace:Lowered.operand option ->
-      Lowered.place option
+      unit
   end
 
   val drop_and_copy : Memory_layout.env -> Drop_and_copy.t

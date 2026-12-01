@@ -771,16 +771,17 @@ let () =
                 (operate builder ~destination:(Lowered.make_local_place popped) (Buffer Storage_pop)
                    [ Place (Lowered.make_local_place storage) ]);
               let make_element index weight =
-                match
-                  operate builder (Lend Storage_at)
-                    [
-                      Place (Lowered.make_local_place storage);
-                      Value (Lowered.make_uint64_constant index);
-                    ]
-                with
-                | Some place ->
-                    Lowered.Binary (Multiply, Copy place, Codegen_support.constant_int32 weight)
-                | None -> failwith "storage_at lends nothing"
+                let element =
+                  Lowered.make_local_place
+                    (Emit_c.Ir_builder.allocate_local builder
+                       (Codegen_support.value Codegen_support.int32))
+                in
+                operate builder ~destination:element (Buffer Storage_at)
+                  [
+                    Place (Lowered.make_local_place storage);
+                    Value (Lowered.make_uint64_constant index);
+                  ];
+                Lowered.Binary (Multiply, Copy element, Codegen_support.constant_int32 weight)
               in
               Emit_c.Ir_builder.emit builder
                 (Assign (Lowered.make_local_place sum, Use (Codegen_support.constant_int32 0)));
@@ -1160,10 +1161,10 @@ let () =
               Value (Lowered.make_uint64_constant 3);
             ]);
       expect_stop index (fun builder ~storage ~view:_ ->
-          operate_checked builder (Lend Storage_at)
+          operate_checked builder (Buffer Storage_at)
             [ Place (Lowered.make_local_place storage); Value (Lowered.make_uint64_constant 3) ]);
       expect_stop index (fun builder ~storage:_ ~view ->
-          operate_checked builder (Lend Storage_at)
+          operate_checked builder (Buffer Storage_at)
             [ Place (Lowered.make_local_place view); Value (Lowered.make_uint64_constant 3) ]);
       expect_stop index (fun builder ~storage:_ ~view ->
           operate_checked builder (Buffer Storage_swap)

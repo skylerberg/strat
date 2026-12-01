@@ -23,13 +23,6 @@ let lower ?(value_arguments = []) ?reported env builder types operation ~type_ar
     }
   in
   match (operation : Intrinsic.operation) with
-  | Lend lend -> Some (Buffers.lower_lend context lend)
-  | Scalar scalar ->
-      Scalar.lower context scalar;
-      None
-  | Buffer buffer ->
-      Buffers.lower context buffer;
-      None
-  | Runtime runtime ->
-      Runtime.lower context runtime;
-      None
+  | Scalar scalar -> Scalar.lower context scalar
+  | Buffer buffer -> Buffers.lower context buffer
+  | Runtime runtime -> Runtime.lower context runtime

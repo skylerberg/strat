@@ -1,4 +1,6 @@
-val signatures_agree : Types.signature -> Types.signature -> bool
+val signatures_agree :
+  normalize:(Types.ty -> Types.ty) -> Types.signature -> Types.signature -> bool
+
 val has_default : Types.signature -> bool
 
 val check_impl :

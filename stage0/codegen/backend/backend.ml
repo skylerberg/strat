@@ -251,7 +251,7 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   let lock = Mutex.create () in
   let base_env = make_env backend in
   let make_worker_env () =
-    Memory_layout.create backend.lookups.system ~compute_shape:(fun ty ->
+    Memory_layout.create backend.lookups.system ~compute_shape:(fun _ ty ->
         Mutex.protect lock (fun () -> Memory_layout.compute_shape base_env ty))
   in
   let sources =

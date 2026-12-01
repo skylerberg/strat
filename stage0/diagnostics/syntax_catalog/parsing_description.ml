@@ -151,7 +151,7 @@ let find_code : Parsing.problem -> Diagnostic.Code.parser = function
   | Elif -> Elif
   | Misplaced_visibility _ -> Misplaced_visibility
   | Self_outside_method | Self_not_first | Self_in_capability -> Misplaced_self
-  | Lends_own -> Lends_own
+  | Lends_without_mut -> Lends_without_mut
   | Repeated_uses | Repeated_decreases | Repeated_modifies | Repeated_loop_decreases ->
       Repeated_clause
   | Missing_body -> Missing_body
@@ -407,10 +407,11 @@ let describe_problem : Parsing.problem -> Source.span Description.piece list = f
       say
         "A capability's methods take no `self`; they are called as `Capability.method(...)`, and \
          only an implementation's methods take `self`."
-  | Lends_own ->
+  | Lends_without_mut ->
       say
-        "A part a `lends` method lends stays with `self`, so it cannot be `own`. A method that \
-         hands over an owned value returns it with `->`."
+        "A lending method lends `mut` access to a part of its first parameter, written `lends mut \
+         T`. A method gives read access to a part by returning a view, as in `-> view T`, and \
+         hands over an owned value with `-> T`."
   | Repeated_uses ->
       say
         "A signature has at most one `uses` clause; list every capability in one, separated by \

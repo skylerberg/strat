@@ -173,6 +173,7 @@ val hash_term : term -> int
 val prune :
   find_signature:(symbol -> (sort list * sort) option) ->
   list_axioms:(symbol -> term list) ->
+  is_written:(term -> bool) ->
   query ->
   query
 

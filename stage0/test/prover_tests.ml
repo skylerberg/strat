@@ -1238,22 +1238,6 @@ let couple = Fixtures.Prover.couple
 let () =
   Harness.test "a lending method keeps its contract on each path that lends" (fun () ->
       expect_proven couple);
-  let make_tagged_source ensures =
-    Fixtures.Prover.pair_tagged_signature ^ ensures
-    ^ "{\n  Tagged(tag: 0, value: mut self.second)\n}\n"
-  in
-  Harness.test "a constructor lent `mut` does not mutate a field of `self` that it does not lend"
-    (fun () -> expect_proven (make_tagged_source "  ensures self.first == old(self.first)\n"));
-  Harness.test "a caller's mutation of a constructor lent `mut` is written to the lent field"
-    (fun () ->
-      expect_not_proven
-        (make_tagged_source "  ensures self.second == old(self.second)\n")
-        "prover.ensures");
-  Harness.test "a caller of a method that lends a constructor `mut` can rely on its `ensures`"
-    (fun () ->
-      expect_proven
-        (make_tagged_source "  ensures self.first == old(self.first)\n"
-        ^ Fixtures.Prover.pair_first_kept_through_a_lent_constructor));
   Harness.test "a caller's mutation of a part lent `mut` is its `final(result)`" (fun () ->
       expect_proven Fixtures.Prover.cell_part_lent_mut);
   Harness.test
@@ -3779,6 +3763,7 @@ let () =
         Logic.prune
           ~find_signature:(fun _ -> None)
           ~list_axioms:(fun _ -> [])
+          ~is_written:(fun _ -> false)
           {
             declarations =
               [
