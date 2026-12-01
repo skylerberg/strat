@@ -857,28 +857,29 @@ let analyse_moves text =
   in
   (body, Moves.analyse ~tracks:needs_drop body)
 
-let find_status_where_ended (body : Mir.Graph.body) moves (path : Moves.path) =
-  let found = ref None in
-  Array.iteri
-    (fun block (basic : Mir.Graph.basic_block) ->
-      if !found = None then begin
-        let state = Moves.copy_entry_state moves block in
-        List.iter
-          (fun (statement : Mir.Graph.statement) ->
-            match statement.kind with
-            | Basic (Dead locals) when !found = None && List.mem path.local locals ->
-                found := Some (Moves.find_status moves state path)
-            | _ -> if !found = None then Moves.apply moves state statement)
-          basic.statements
-      end)
-    body.blocks;
-  match !found with Some status -> status | None -> failwith "the local is never ended"
-
 let show_status : Moves.status option -> string = function
   | Some Holds -> "holds"
   | Some Empty -> "empty"
   | Some Maybe -> "maybe"
   | None -> "untracked"
+
+let show_statuses_where_ended (body : Mir.Graph.body) moves (path : Moves.path) =
+  let statuses = ref [] in
+  Array.iteri
+    (fun block (basic : Mir.Graph.basic_block) ->
+      let state = Moves.copy_entry_state moves block in
+      List.iter
+        (fun (statement : Mir.Graph.statement) ->
+          (match statement.kind with
+          | Basic (Dead locals) when List.mem path.local locals ->
+              statuses := show_status (Moves.find_status moves state path) :: !statuses
+          | _ -> ());
+          Moves.apply moves state statement)
+        basic.statements)
+    body.blocks;
+  match List.sort_uniq compare !statuses with
+  | [] -> failwith "the local is never ended"
+  | statuses -> String.concat " " statuses
 
 let moves_program =
   {|type Pair(first: String, second: String)
@@ -901,9 +902,8 @@ let () =
         analyse_moves (moves_program ^ "fn g() {\n  let kept = text()\n  take(own kept)\n}\n")
       in
       Harness.expect_string ~expected:"empty"
-        (show_status
-           (find_status_where_ended body moves
-              { local = locate_named body "kept"; projections = [] })));
+        (show_statuses_where_ended body moves
+           { local = locate_named body "kept"; projections = [] }));
   Harness.test "a value moved out on one path may hold a value where its local ends, under a flag"
     (fun () ->
       let body, moves =
@@ -919,8 +919,7 @@ let () =
             }\n")
       in
       let path : Moves.path = { local = locate_named body "kept"; projections = [] } in
-      Harness.expect_string ~expected:"maybe"
-        (show_status (find_status_where_ended body moves path));
+      Harness.expect_string ~expected:"maybe" (show_statuses_where_ended body moves path);
       if not (List.mem path (Moves.list_flagged moves)) then Harness.fail "the local has no flag");
   Harness.test "a record a field of which was moved out still holds its other fields" (fun () ->
       let body, moves =
@@ -928,10 +927,9 @@ let () =
       in
       let both = locate_named body "both" in
       Harness.expect_string ~expected:"holds"
-        (show_status (find_status_where_ended body moves { local = both; projections = [] }));
+        (show_statuses_where_ended body moves { local = both; projections = [] });
       Harness.expect_string ~expected:"empty"
-        (show_status
-           (find_status_where_ended body moves { local = both; projections = [ Field "first" ] })));
+        (show_statuses_where_ended body moves { local = both; projections = [ Field "first" ] }));
   Harness.test "a field given a value again holds one" (fun () ->
       let body, moves =
         analyse_moves
@@ -939,9 +937,71 @@ let () =
          ^ "fn g() {\n  var both = pair()\n  take(own both.first)\n  both.first = text()\n}\n")
       in
       Harness.expect_string ~expected:"holds"
-        (show_status
-           (find_status_where_ended body moves
-              { local = locate_named body "both"; projections = [ Field "first" ] })))
+        (show_statuses_where_ended body moves
+           { local = locate_named body "both"; projections = [ Field "first" ] }))
+
+let () =
+  Harness.test
+    "a let of a branch may hold nothing where an exit of another branch ends it, since the branch \
+     may never start" (fun () ->
+      let body, moves =
+        analyse_moves
+          (moves_program
+         ^ "fn g(early: Bool) -> UInt64\n\
+           \  uses Tasks\n\
+            {\n\
+           \  concurrent {\n\
+           \    {\n\
+           \      if early {\n\
+           \        return 7\n\
+           \      }\n\
+           \    }\n\
+           \    let kept = text()\n\
+           \  }\n\
+           \  kept.length()\n\
+            }\n")
+      in
+      Harness.expect_string ~expected:"holds maybe"
+        (show_statuses_where_ended body moves
+           { local = locate_named body "kept"; projections = [] }));
+  Harness.test
+    "a value that a branch moves may still hold one where an exit of another branch ends it"
+    (fun () ->
+      let body, moves =
+        analyse_moves
+          (moves_program
+         ^ "fn g(early: Bool)\n\
+           \  uses Tasks\n\
+            {\n\
+           \  let kept = text()\n\
+           \  concurrent {\n\
+           \    {\n\
+           \      if early {\n\
+           \        return\n\
+           \      }\n\
+           \    }\n\
+           \    take(own kept)\n\
+           \  }\n\
+            }\n")
+      in
+      Harness.expect_string ~expected:"empty maybe"
+        (show_statuses_where_ended body moves
+           { local = locate_named body "kept"; projections = [] }));
+  Harness.test "a branch that never ends keeps the branches after it" (fun () ->
+      let mir = lower_graph Fixtures.Mir.concurrent_block_whose_first_branch_crashes in
+      match
+        List.filter_map
+          (fun (_, (terminator : Mir.Graph.terminator)) ->
+            match terminator with
+            | Fork { branches; join; _ } -> Some (List.length branches, join)
+            | _ -> None)
+          (list_terminators mir.body)
+      with
+      | [ (2, None) ] -> ()
+      | [ (count, join) ] ->
+          Harness.fail "the block keeps %d branches and %s" count
+            (if Option.is_some join then "a join" else "no join")
+      | forks -> Harness.fail "%d blocks fork" (List.length forks))
 
 let make_call_edge_lookups text : Call_edges.lookups =
   let database = Support.make_database (Support.setup [ ("app.main", text) ]) in

@@ -276,22 +276,24 @@ let check definition (body : Mir.Graph.body) =
                           target)
                     (Mir.Graph.For_testing.list_successors terminator))
             blocks
-      | Fork { fork; branches; join; _ } ->
+      | Fork { fork; branches; join; resumed; _ } ->
           let entries = List.map (fun (branch : Mir.Graph.branch) -> branch.entry) branches in
           List.iteri
             (fun position (branch : Mir.Graph.branch) ->
               let next =
-                match List.nth_opt entries (position + 1) with
-                | Some next -> Some next
-                | None -> join
+                match (join, List.nth_opt entries (position + 1)) with
+                | Some _, Some next -> Some next
+                | join, _ -> join
               in
               List.iter
                 (fun inner ->
                   match body.blocks.(inner).terminator with
-                  | Join { fork = joined; next = target } ->
-                      if joined <> fork || Some target <> next then
-                        raise_problem "branch %d of the block at %d joins to %d" position index
-                          target
+                  | Join { fork = joined; next = target; resumed = joined_resumed }
+                    when joined = fork ->
+                      if target <> next || joined_resumed <> resumed then
+                        raise_problem "branch %d of the block at %d joins to %s" position index
+                          (Option.fold ~none:"nothing" ~some:string_of_int target)
+                  | Cancel _ -> ()
                   | terminator ->
                       List.iter
                         (fun target ->
@@ -400,11 +402,11 @@ let check definition (body : Mir.Graph.body) =
     if node >= count then begin
       let loop = node - count in
       match body.blocks.(loop).terminator with
-      | For { part; body = inside; after; _ } ->
+      | For { part; body = inside; after; resumed; _ } ->
           let iterating = Array.copy state in
           iterating.(part) <- alive;
           flow inside (iterating, open_loans);
-          flow after (state, open_loans)
+          List.iter (fun target -> flow target (state, open_loans)) (after :: Option.to_list resumed)
       | _ -> ()
     end
     else

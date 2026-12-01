@@ -20,6 +20,12 @@ let () =
     (fun () ->
       expect_main ~expected:"sum 5\nfailed at second\nfailed at first\n"
         Fixtures.Concurrent.question_mark_in_a_concurrent_branch);
+  Codegen_support.test
+    "an early exit drops what the branches that never started left, and returns beside a branch \
+     that never ends" (fun () ->
+      Codegen_support.expect_output
+        (in_order ^ Fixtures.Concurrent.exits_beside_unstarted_branches)
+        (String.concat "" (List.init 4 (Printf.sprintf "test %d passed\n"))));
   Codegen_support.test "a task returns a result that is passed through a pointer" (fun () ->
       expect_main ~expected:"early 4 late 5\n" Fixtures.Concurrent.big_result_from_a_task);
   Codegen_support.test "break and continue in a branch apply to the loop that encloses the block"
@@ -100,6 +106,13 @@ let expect_threaded ~expected text =
   expect_program_output ~expected (Codegen_support.build_main text)
 
 let () =
+  Codegen_support.test "on threads, a branch that crashes leaves the branches after it to run"
+    (fun () ->
+      match
+        Process.run (Codegen_support.build_main Fixtures.Concurrent.crash_in_the_first_branch) []
+      with
+      | 0, _, _ -> Codegen_support.fail "the crash in the first branch did not end the program"
+      | _, output, _ -> Codegen_support.expect_string ~expected:"the second branch ran\n" output);
   Codegen_support.test
     "on threads, calls of a mut implementation by many tasks are mutually exclusive" (fun () ->
       expect_threaded ~expected:"total 40000 after 40000 calls\n"

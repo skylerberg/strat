@@ -14,6 +14,7 @@ let retarget (retarget_block : Mir.Graph.block -> Mir.Graph.block)
           body = retarget_block loop.body;
           blocks = List.map retarget_block loop.blocks;
           after = retarget_block loop.after;
+          resumed = Option.map retarget_block loop.resumed;
         }
   | Fork fork ->
       Fork
@@ -28,10 +29,17 @@ let retarget (retarget_block : Mir.Graph.block -> Mir.Graph.block)
                 })
               fork.branches;
           join = Option.map retarget_block fork.join;
+          resumed = Option.map retarget_block fork.resumed;
         }
-  | Join join -> Join { join with next = retarget_block join.next }
+  | Join join ->
+      Join
+        {
+          join with
+          next = Option.map retarget_block join.next;
+          resumed = Option.map retarget_block join.resumed;
+        }
   | Yield yielded -> Yield { yielded with resume = retarget_block yielded.resume }
-  | Cancel cancel -> Cancel { cancel with task_end = Option.map retarget_block cancel.task_end }
+  | Cancel cancel -> Cancel { cancel with resumed = retarget_block cancel.resumed }
   | Resume resume ->
       Resume
         {
@@ -41,7 +49,6 @@ let retarget (retarget_block : Mir.Graph.block -> Mir.Graph.block)
               (fun (exit : Mir.Graph.early_exit) ->
                 { exit with resume = retarget_block exit.resume })
               resume.exits;
-          next = retarget_block resume.next;
         }
   | Iteration_end { loop } -> Iteration_end { loop = retarget_block loop }
   | (Return _ | Unreachable | Written_unreachable | Todo) as terminator -> terminator

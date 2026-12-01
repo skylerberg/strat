@@ -16,6 +16,7 @@ type loop_head = {
   body : block;
   blocks : block list;
   after : block;
+  resumed : block option;
   loop : Tree.loop;
 }
 
@@ -23,19 +24,25 @@ type terminator =
   | Goto of block
   | Branch of { condition : Tree.operand; yes : block; no : block }
   | For of loop_head
-  | Fork of { fork : Tree.node; concurrent : bool; branches : branch list; join : block option }
-  | Join of { fork : Tree.node; next : block }
+  | Fork of {
+      fork : Tree.node;
+      concurrent : bool;
+      branches : branch list;
+      join : block option;
+      resumed : block option;
+    }
+  | Join of { fork : Tree.node; next : block option; resumed : block option }
   | Iteration_end of { loop : block }
   | Yield of { mode : Language.Mode.t; part : Tree.yielded; resume : block }
   | Return of Tree.operand option
   | Cancel of {
       task : Tree.task;
-      task_end : block option;
+      resumed : block;
       winner : Tree.local;
       number : int;
       returned : (Tree.operand * Tree.local) option;
     }
-  | Resume of { winner : Tree.local; exits : early_exit list; next : block }
+  | Resume of { winner : Tree.local; exits : early_exit list }
   | Unreachable
   | Written_unreachable
   | Todo
