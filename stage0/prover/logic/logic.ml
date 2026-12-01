@@ -912,7 +912,7 @@ let conjoin_condition condition added =
   else if List.for_all (Term_table.mem assumptions.assumed) added_conjuncts then condition
   else condition &&& added
 
-let prune ~find_signature ~list_axioms query =
+let prune ~find_signature ~list_axioms ~is_written query =
   let declared = Symbol_table.create 64 in
   let bodies = Symbol_table.create 8 in
   List.iter
@@ -959,6 +959,7 @@ let prune ~find_signature ~list_axioms query =
   let rec needs fact symbols =
     match fact with
     | Operation (Implies, [ _; (Forall _ as inner) ]) -> needs inner symbols
+    | Forall _ when is_written fact -> fun () -> List.exists (Symbol_table.mem reached) symbols
     | Forall (variables, trigger, body) -> (
         match choose_triggers ~is_triggering variables trigger body with
         | [] -> fun () -> List.exists (Symbol_table.mem reached) symbols
@@ -1130,7 +1131,11 @@ let list_conjunct_queries query =
   | goals ->
       List.map
         (fun goal ->
-          prune ~find_signature:(fun _ -> None) ~list_axioms:(fun _ -> []) { query with goal })
+          prune
+            ~find_signature:(fun _ -> None)
+            ~list_axioms:(fun _ -> [])
+            ~is_written:(fun _ -> false)
+            { query with goal })
         goals
 
 let rec render_sort_name numbering sort =

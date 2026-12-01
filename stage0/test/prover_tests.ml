@@ -3686,6 +3686,7 @@ let () =
         Logic.prune
           ~find_signature:(fun _ -> None)
           ~list_axioms:(fun _ -> [])
+          ~is_written:(fun _ -> false)
           {
             declarations =
               [
