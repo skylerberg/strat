@@ -703,6 +703,18 @@ develop as well as make it easier to bootstrap the compiler in parts.
   `State.enter_top_level`, `State.enter_body`, `State.under_binder`,
   `State.restrict`, `State.run_as_specification`, `State.join_state`).
 
+- **A proof asks the code database each question once.**
+  `Lookups.make_proof` memoizes every lookup of the record that it builds,
+  keyed by the lookup's argument with `Structural_key.memoize`. The prover
+  asks the same question at each call that it reads: resolving a trait
+  method's evidence lists the trait's impls for the type, and assuming the
+  trait's laws reads the trait's interface again. A lookup that the memo
+  answers hashes no key to a row id, records no dependency edge again, and
+  runs no SQL query. `Lookups.make_call_edges` memoizes the record of a
+  call graph's unit the same way. A caller builds such a record for reads
+  between which nothing writes to the database: a write between two reads
+  would make the second return a stale value.
+
 - **A formula enters a query in one of three ways.** A fact that is true
   on one path and stated for every path makes the query prove false
   claims on the other paths, so the function that takes a plain fact is the
