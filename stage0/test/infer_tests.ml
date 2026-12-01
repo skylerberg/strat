@@ -2005,7 +2005,7 @@ let () =
       | _ -> Harness.fail "the operands are not a copy of `count` and a view of `title`");
   Harness.test "a range pattern on a type that is not an integer or Character is an error"
     (fun () -> expect_one_diagnostic Fixtures.Infer.bool_range_arm "types.mismatch");
-  Harness.test "an integer range on a type that is not ordered is one error" (fun () ->
+  Harness.test "an integer range on a Bool scrutinee is one error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.integer_range_arm_on_a_bool "types.mismatch");
   Harness.test "a range pattern whose bounds infer its type as Bool is an error" (fun () ->
       expect_one_diagnostic Fixtures.Infer.bool_range_let_else_of_an_undecided_value

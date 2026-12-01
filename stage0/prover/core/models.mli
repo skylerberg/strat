@@ -3,12 +3,12 @@ type quantified_range =
   | Range_of_integers of { low : Logic.term; high : Logic.term; inclusive : bool; type_ : Types.ty }
 
 val run_under_binder :
-  State.frame ->
+  State.symbolic_state ->
   Logic.symbol ->
   Logic.sort ->
   Logic.term ->
-  (State.frame -> 'read) ->
-  State.frame * 'read * (Logic.term -> Logic.term)
+  (State.symbolic_state -> 'read) ->
+  State.symbolic_state * 'read * (Logic.term -> Logic.term)
 
 val make_sequence_length : Types.ty -> Logic.term -> Logic.term
 
@@ -36,12 +36,12 @@ val find_model :
   State.environment -> Query.t -> Types.ty -> Logic.term -> element:Types.ty -> Logic.term option
 
 val quantify_over :
-  State.frame ->
+  State.symbolic_state ->
   Language.Quantifier.t ->
   quantified_range ->
-  bind:(State.frame -> Logic.term -> Types.ty -> State.frame) ->
-  read:(State.frame -> Logic.term -> State.frame * Logic.term) ->
-  State.frame * Logic.term
+  bind:(State.symbolic_state -> Logic.term -> Types.ty -> State.symbolic_state) ->
+  read:(State.symbolic_state -> Logic.term -> State.symbolic_state * Logic.term) ->
+  State.symbolic_state * Logic.term
 
-val make_value_term : State.frame -> Types.value -> Logic.term
-val make_array_model : State.frame -> Types.ty -> Logic.term -> Logic.term
+val make_value_term : State.symbolic_state -> Types.value -> Logic.term
+val make_array_model : State.symbolic_state -> Types.ty -> Logic.term -> Logic.term

@@ -1,30 +1,34 @@
-type state = { mutable named : (Logic.term * (Types.function_type * State.known_function)) list }
+type private_state = {
+  mutable named : (Logic.term * (Types.function_type * State.known_function)) list;
+}
 
-let state = Private_state.make_key (fun () -> { named = [] })
+let private_state = Private_state.make_key (fun () -> { named = [] })
 
 let note_named (query : Query.t) term function_type known =
-  let state = Query.read_state query state in
-  if not (List.mem_assoc term state.named) then
-    state.named <- (term, (function_type, known)) :: state.named
+  let private_state = Query.read_private_state query private_state in
+  if not (List.mem_assoc term private_state.named) then
+    private_state.named <- (term, (function_type, known)) :: private_state.named
 
-let find_typed (frame : State.frame) term =
-  match List.assoc_opt term frame.callbacks with
+let find_typed (symbolic_state : State.symbolic_state) term =
+  match List.assoc_opt term symbolic_state.callbacks with
   | Some _ as own -> own
-  | None -> List.assoc_opt term (Query.read_state frame.query state).named
+  | None -> List.assoc_opt term (Query.read_private_state symbolic_state.query private_state).named
 
-let find_known (frame : State.frame) term = Option.map snd (find_typed frame term)
+let find_known (symbolic_state : State.symbolic_state) term =
+  Option.map snd (find_typed symbolic_state term)
 
-let bind_own (frame : State.frame) own =
+let bind_own (symbolic_state : State.symbolic_state) own =
   List.fold_left
-    (fun (frame : State.frame) (local, name, callback, inherited) ->
+    (fun (symbolic_state : State.symbolic_state) (local, name, callback, inherited) ->
       match
-        ( Locals.find_opt (Core_local local) frame.locals,
-          Encoding.find_local_type frame (Core_local local) )
+        ( Locals.find_opt (Core_local local) symbolic_state.locals,
+          Encoding.find_local_type symbolic_state (Core_local local) )
       with
       | Some term, Some (Types.Function function_type) ->
-          State.bind_callback frame term function_type (State.Own { name; callback; inherited })
+          State.bind_callback symbolic_state term function_type
+            (State.Own { name; callback; inherited })
       | _ -> Facts.raise_bug "the callback parameter `%s` is not a function bound at entry" name)
-    frame own
+    symbolic_state own
 
 let apply_function (function_type : Types.function_type) callee arguments =
   let inputs = List.map (fun (_, input) -> Encoding.sort_of input) function_type.inputs in
@@ -137,44 +141,46 @@ let is_in_the_logic (function_type : Types.function_type) =
        (fun (mode, input) -> mode <> Language.Mode.Mut && not (Types.may_modify_captures input))
        function_type.inputs
 
-let declare_arguments (frame : State.frame) inputs =
+let declare_arguments (symbolic_state : State.symbolic_state) inputs =
   List.map
     (fun (_, input) ->
-      let input = Encoding.substitute_type frame input in
-      let term = Encoding.arrive frame "argument" input in
-      Validity.assume_valid frame input term;
+      let input = Encoding.substitute_type symbolic_state input in
+      let term = Encoding.arrive symbolic_state "argument" input in
+      Validity.assume_valid symbolic_state input term;
       term)
     inputs
 
-let declare_results (frame : State.frame) (function_type : Types.function_type) ~havoc_modified
-    ~list_modified entries =
+let declare_results (symbolic_state : State.symbolic_state) (function_type : Types.function_type)
+    ~havoc_modified ~list_modified entries =
   let exits =
     List.mapi
       (fun position (((mode : Language.Mode.t), input), entry) ->
         match mode with
         | Mut ->
-            let input = Encoding.substitute_type frame input in
+            let input = Encoding.substitute_type symbolic_state input in
             let exit_ =
-              match Option.bind (list_modified position) (havoc_modified frame input entry) with
+              match
+                Option.bind (list_modified position) (havoc_modified symbolic_state input entry)
+              with
               | Some term -> term
-              | None -> Encoding.arrive frame "changed" input
+              | None -> Encoding.arrive symbolic_state "changed" input
             in
-            Validity.assume_valid frame input exit_;
+            Validity.assume_valid symbolic_state input exit_;
             exit_
         | Read | Own -> entry)
       (List.combine function_type.inputs entries)
   in
-  let output = Encoding.substitute_type frame function_type.output in
-  let result = Encoding.arrive frame "result" output in
-  Validity.assume_valid frame output result;
+  let output = Encoding.substitute_type symbolic_state function_type.output in
+  let result = Encoding.arrive symbolic_state "result" output in
+  Validity.assume_valid symbolic_state output result;
   (exits, result)
 
-type parameter_contract = (State.source * State.frame * Mir.callback) option
+type parameter_contract = (State.source * State.symbolic_state * Mir.callback) option
 
-let bind_inputs (frame : State.frame) inputs terms =
+let bind_inputs (symbolic_state : State.symbolic_state) inputs terms =
   List.fold_left2
-    (fun frame input term -> State.update_local frame (Core_local input) term)
-    frame inputs terms
+    (fun symbolic_state input term -> State.update_local symbolic_state (Core_local input) term)
+    symbolic_state inputs terms
 
 let read_clauses (source : State.source) inside clauses =
   List.map
@@ -198,9 +204,12 @@ let read_ensures (stated : parameter_contract) ~entries ~exits ~result =
       read_clauses source at ensures
   | None -> []
 
-let find_named (frame : State.frame) path instantiation : State.known_function option =
+let find_named (symbolic_state : State.symbolic_state) path instantiation :
+    State.known_function option =
   let callee =
-    Callee.resolve frame (Function { path; instantiation }) ~lends:None ~uses:Types.no_capabilities
+    Callee.resolve symbolic_state
+      (Function { path; instantiation })
+      ~lends:None ~uses:Types.no_capabilities
   in
   match callee.target with
   | Definition ({ contract = Some contract; substitution_of; type_arguments; _ } as definition) ->
@@ -212,39 +221,43 @@ let find_named (frame : State.frame) path instantiation : State.known_function o
              substitution_of;
              type_arguments;
              group_member = callee.group_member;
-             may_abort = Callee.may_abort frame.environment definition;
+             may_abort = Callee.may_abort symbolic_state.environment definition;
            })
   | Definition { contract = None; _ } | Function_value | Intrinsic _ -> None
 
 let number terms = List.mapi (fun position term -> (position, term)) terms
 
-let make_own_contract (frame : State.frame) (inherited : State.frame option) callback =
+let make_own_contract (symbolic_state : State.symbolic_state)
+    (inherited : State.symbolic_state option) callback =
   match inherited with
-  | None -> Some (frame.source, frame, callback)
-  | Some inside -> Some (inside.source, State.in_caller_context ~from:frame inside, callback)
+  | None -> Some (symbolic_state.source, symbolic_state, callback)
+  | Some inside ->
+      Some (inside.source, State.in_caller_context ~from:symbolic_state inside, callback)
 
-let list_requires (frame : State.frame) (known : State.known_function) arguments =
+let list_requires (symbolic_state : State.symbolic_state) (known : State.known_function) arguments =
   match known with
   | Named { substitution_of; contract; _ } ->
       let clauses = Contracts.select_precondition_clauses contract in
       let substitution = substitution_of clauses in
       read_clauses clauses.callee
-        (Contracts.make_entry_frame frame clauses ~arguments:(number arguments) ~substitution)
+        (Contracts.make_entry_state symbolic_state clauses ~arguments:(number arguments)
+           ~substitution)
         (Facts.list_clauses clauses.requires)
   | Own { callback; inherited; _ } ->
-      read_requires (make_own_contract frame inherited callback) arguments
+      read_requires (make_own_contract symbolic_state inherited callback) arguments
 
-let list_ensures (frame : State.frame) (known : State.known_function) ~entries ~exits ~result =
+let list_ensures (symbolic_state : State.symbolic_state) (known : State.known_function) ~entries
+    ~exits ~result =
   match known with
   | Named { substitution_of; contract; _ } ->
       let clauses = contract.callee_clauses in
       let substitution = substitution_of clauses in
       read_clauses clauses.callee
-        (Contracts.make_exit_frame frame clauses ~entries:(number entries) ~exits:(number exits)
-           ~result:(Some result) ~substitution)
+        (Contracts.make_exit_state symbolic_state clauses ~entries:(number entries)
+           ~exits:(number exits) ~result:(Some result) ~substitution)
         clauses.ensures
   | Own { callback; inherited; _ } ->
-      read_ensures (make_own_contract frame inherited callback) ~entries ~exits ~result
+      read_ensures (make_own_contract symbolic_state inherited callback) ~entries ~exits ~result
 
 let specify_parameter (stated : parameter_contract) : Specification.t =
   {
@@ -254,10 +267,11 @@ let specify_parameter (stated : parameter_contract) : Specification.t =
       (match stated with Some (_, _, { ensures = _ :: _; _ }) -> true | Some _ | None -> false);
   }
 
-let specify_known (known : State.known_function) (frame : State.frame) : Specification.t =
+let specify_known (known : State.known_function) (symbolic_state : State.symbolic_state) :
+    Specification.t =
   {
-    list_requires = list_requires frame known;
-    list_ensures = list_ensures frame known;
+    list_requires = list_requires symbolic_state known;
+    list_ensures = list_ensures symbolic_state known;
     has_ensures = true;
   }
 
@@ -279,45 +293,51 @@ let describe_requirement location (known : State.known_function) ~use clause :
   | Not_called use, Own { name; _ } ->
       Function_requirement { function_ = Callback_parameter name; use; clause }
 
-let oblige_known_requires (frame : State.frame) location (known : State.known_function) ~use
-    arguments =
-  Specification.oblige_requires frame location (specify_known known frame) arguments
+let oblige_known_requires (symbolic_state : State.symbolic_state) location
+    (known : State.known_function) ~use arguments =
+  Specification.oblige_requires symbolic_state location
+    (specify_known known symbolic_state)
+    arguments
     ~describe:(describe_requirement location known ~use)
 
-let check_escaping (frame : State.frame) location known (function_type : Types.function_type) =
+let check_escaping (symbolic_state : State.symbolic_state) location known
+    (function_type : Types.function_type) =
   if has_requires known then
-    let _, supposed = Facts.suppose frame "called" in
+    let _, supposed = Facts.suppose symbolic_state "called" in
     ignore
       (oblige_known_requires supposed location known
          ~use:(Not_called (Used_as_value (Types.Function function_type)))
          (declare_arguments supposed function_type.inputs))
 
-let check_read (frame : State.frame) term =
-  if frame.makes_obligations && not frame.is_reading_callback then
-    match find_typed frame term with
+let check_read (symbolic_state : State.symbolic_state) term =
+  if symbolic_state.makes_obligations && not symbolic_state.is_reading_callback then
+    match find_typed symbolic_state term with
     | Some (function_type, (Own { callback = { requires = first :: _; _ }; inherited; _ } as known))
       ->
         let source =
-          Option.fold ~none:frame.source
-            ~some:(fun (inside : State.frame) -> inside.source)
+          Option.fold ~none:symbolic_state.source
+            ~some:(fun (inside : State.symbolic_state) -> inside.source)
             inherited
         in
-        check_escaping frame
-          (Facts.locate_source frame.environment source first.origin)
+        check_escaping symbolic_state
+          (Facts.locate_source symbolic_state.environment source first.origin)
           known function_type
     | Some (_, (Own _ | Named _)) | None -> ()
 
-let check_passed (frame : State.frame) ~at ~havoc_modified (callee : Callee.t)
+let check_passed (symbolic_state : State.symbolic_state) ~at ~havoc_modified (callee : Callee.t)
     (passed : State.passed) ~arguments =
-  let known = find_known frame passed.term in
-  let location = Facts.locate frame (Option.value passed.origin ~default:at) in
-  match (Callee.find_parameter_type frame.environment callee passed.position, passed.type_) with
+  let known = find_known symbolic_state passed.term in
+  let location = Facts.locate symbolic_state (Option.value passed.origin ~default:at) in
+  match
+    (Callee.find_parameter_type symbolic_state.environment callee passed.position, passed.type_)
+  with
   | Some (Types.Function expected), _ ->
       let stated =
-        specify_parameter (Callee.find_callback frame callee passed.position ~known:arguments)
+        specify_parameter
+          (Callee.find_callback symbolic_state callee passed.position ~known:arguments)
       in
       if stated.has_ensures || Option.fold ~none:false ~some:has_requires known then begin
-        let _, supposed = Facts.suppose frame "called" in
+        let _, supposed = Facts.suppose symbolic_state "called" in
         let unpromised : Catalog.Prover.unpromised =
           match known with
           | Some (Named { path; _ }) -> Ensures_may_not_promise path
@@ -327,9 +347,9 @@ let check_passed (frame : State.frame) ~at ~havoc_modified (callee : Callee.t)
         let list_modified position =
           match known with
           | Some (Named { path; _ }) ->
-              Contracts.list_modified_parts frame.environment path position
+              Contracts.list_modified_parts symbolic_state.environment path position
           | Some (Own _) -> (
-              match find_typed frame passed.term with
+              match find_typed symbolic_state passed.term with
               | Some (known_type, _) -> Types.list_function_modified_parts known_type position
               | None -> Types.list_function_modified_parts expected position)
           | None -> (
@@ -354,19 +374,19 @@ let check_passed (frame : State.frame) ~at ~havoc_modified (callee : Callee.t)
           ~describe_ensures:(fun promise -> Callback_promise { promise; unpromised })
       end
   | _, Types.Function passed_type ->
-      Option.iter (fun known -> check_escaping frame location known passed_type) known
+      Option.iter (fun known -> check_escaping symbolic_state location known passed_type) known
   | _, _ -> ()
 
-let check_impl_contract (frame : State.frame) ~havoc_modified ~parameter ~function_type
-    ~(own : Mir.callback) ~(trait : parameter_contract) =
+let check_impl_contract (symbolic_state : State.symbolic_state) ~havoc_modified ~parameter
+    ~function_type ~(own : Mir.callback) ~(trait : parameter_contract) =
   let first_origin =
     match own.requires @ own.ensures with
     | first :: _ -> first.origin
     | [] -> Facts.raise_bug "a callback contract for `%s` has no clauses" parameter
   in
-  let impl_location = Facts.locate frame first_origin in
+  let impl_location = Facts.locate symbolic_state first_origin in
   let list_modified = Types.list_function_modified_parts function_type in
-  let make_trait_specification (supposed : State.frame) =
+  let make_trait_specification (supposed : State.symbolic_state) =
     specify_parameter
       (Option.map
          (fun (trait_source, trait_inside, trait_callback) ->
@@ -375,7 +395,7 @@ let check_impl_contract (frame : State.frame) ~havoc_modified ~parameter ~functi
   in
   let check_direction ~label ~refined ~by ~locate_requires ~describe_requires ~locate_ensures
       ~describe_ensures =
-    let _, supposed = Facts.suppose frame label in
+    let _, supposed = Facts.suppose symbolic_state label in
     let entries = declare_arguments supposed function_type.inputs in
     let (refined : Specification.t) = refined supposed in
     let at_call =
@@ -402,32 +422,37 @@ let check_impl_contract (frame : State.frame) ~havoc_modified ~parameter ~functi
     end
   in
   check_direction ~label:"callback.impl"
-    ~refined:(fun supposed -> specify_parameter (Some (frame.source, supposed, own)))
+    ~refined:(fun supposed -> specify_parameter (Some (symbolic_state.source, supposed, own)))
     ~by:make_trait_specification
     ~locate_requires:(fun _ -> impl_location)
     ~describe_requires:(fun clause -> Trait_callback_requires { parameter; clause })
-    ~locate_ensures:(fun clause -> Facts.locate frame clause.origin)
+    ~locate_ensures:(fun clause -> Facts.locate symbolic_state clause.origin)
     ~describe_ensures:(fun clause -> Impl_callback_ensures { parameter; clause });
   check_direction ~label:"callback.trait" ~refined:make_trait_specification
-    ~by:(fun supposed -> specify_parameter (Some (frame.source, supposed, own)))
-    ~locate_requires:(fun clause -> Facts.locate frame clause.origin)
+    ~by:(fun supposed -> specify_parameter (Some (symbolic_state.source, supposed, own)))
+    ~locate_requires:(fun clause -> Facts.locate symbolic_state clause.origin)
     ~describe_requires:(fun clause -> Impl_callback_requires { parameter; clause })
     ~locate_ensures:(fun _ -> impl_location)
     ~describe_ensures:(fun clause -> Trait_callback_ensures { parameter; clause })
 
-let oblige_requires (frame : State.frame) (site : Invocation.site) called arguments =
-  match find_known frame called with
+let oblige_requires (symbolic_state : State.symbolic_state) (site : Invocation.site) called
+    arguments =
+  match find_known symbolic_state called with
   | Some known ->
-      oblige_known_requires frame (Facts.locate frame site.origin) known ~use:Called arguments
+      oblige_known_requires symbolic_state
+        (Facts.locate symbolic_state site.origin)
+        known ~use:Called arguments
   | None -> Logic.Boolean true
 
-let assume_returned (frame : State.frame) (function_type : Types.function_type) called ~entries
-    ~exits ~result =
-  Facts.assume frame (make_callback_ensures function_type called ~entries ~exits ~result);
+let assume_returned (symbolic_state : State.symbolic_state) (function_type : Types.function_type)
+    called ~entries ~exits ~result =
+  Facts.assume symbolic_state (make_callback_ensures function_type called ~entries ~exits ~result);
   Option.iter
     (fun known ->
-      Specification.assume_ensures frame (specify_known known frame) ~entries ~exits ~result)
-    (find_known frame called)
+      Specification.assume_ensures symbolic_state
+        (specify_known known symbolic_state)
+        ~entries ~exits ~result)
+    (find_known symbolic_state called)
 
 let find_logic_link (function_type : Types.function_type) term =
   if is_in_the_logic function_type && returns_value function_type then
@@ -441,17 +466,17 @@ let find_logic_link (function_type : Types.function_type) term =
            Logic.equal holds (Logic.equal result (apply_function function_type term entries)) ))
   else None
 
-let state_relation (frame : State.frame) (function_type : Types.function_type) term known ~proven_by
-    =
+let state_relation (symbolic_state : State.symbolic_state) (function_type : Types.function_type)
+    term known ~proven_by =
   let { inputs; changed; returned; entries; exits; result } =
     make_relation_variables function_type ~label:"named" ~numbers:[]
   in
   let parameters = inputs @ List.map snd changed @ returned in
   let holds = make_callback_ensures function_type term ~entries ~exits ~result in
-  let mark = Query.mark frame.query in
+  let mark = Query.mark symbolic_state.query in
   let bound = List.map fst parameters in
   let (premise, ensures), _ =
-    Facts.run_in_axiom_scope frame bound (fun inside ->
+    Facts.run_in_axiom_scope symbolic_state bound (fun inside ->
         ( Logic.conjunction
             (List.map2
                (fun (_, input) entry ->
@@ -464,48 +489,53 @@ let state_relation (frame : State.frame) (function_type : Types.function_type) t
   in
   if
     ensures <> []
-    && not (List.exists (Query.mentions_fresh_since frame.query mark) (premise :: ensures))
+    && not (List.exists (Query.mentions_fresh_since symbolic_state.query mark) (premise :: ensures))
   then
-    Query.add_theorem frame.query ~because:(Proven_by proven_by)
+    Query.add_theorem symbolic_state.query ~because:(Proven_by proven_by)
       (Logic.forall ~trigger:[ holds ]
          (parameters, Logic.( ==> ) holds (Logic.( ==> ) premise (Logic.conjunction ensures))))
 
-let state_definition (frame : State.frame) (function_type : Types.function_type) term ~path
-    ~contract ~substitution_of ~type_arguments ~group_member =
+let state_definition (symbolic_state : State.symbolic_state) (function_type : Types.function_type)
+    term ~path ~contract ~substitution_of ~type_arguments ~group_member =
   let parameters =
-    make_input_variables function_type ~label:"parameter" ~numbers:[ List.length frame.bound ]
+    make_input_variables function_type ~label:"parameter"
+      ~numbers:[ List.length symbolic_state.bound ]
   in
   let inputs = List.map (fun (name, _) -> Logic.Symbol name) parameters in
   let sorts = List.map snd parameters in
   let symbol =
-    Contract_axioms.declare_function frame.query ~path ~type_arguments ~sorts
+    Contract_axioms.declare_function symbolic_state.query ~path ~type_arguments ~sorts
       ~result_type:function_type.output
   in
   let value = Logic.Apply (symbol, inputs) in
-  Contract_axioms.state frame
+  Contract_axioms.state_contract symbolic_state
     { symbol; sorts; term = value; is_limited = false }
     contract ~substitution_of ~result_type:function_type.output ~group_member
     ~is_on_bound_values:true;
-  Facts.add_theorem frame ~because:(Defines term)
+  Facts.add_theorem symbolic_state ~because:(Defines term)
     (Logic.forall (parameters, Logic.equal (apply_function function_type term inputs) value))
 
-let read_named_function (frame : State.frame) (site : Invocation.site) path instantiation
-    ~is_argument =
-  let location = Facts.locate frame site.origin in
-  let type_ = Encoding.substitute_type frame site.type_ in
-  match (find_named frame path instantiation, type_) with
+let read_named_function (symbolic_state : State.symbolic_state) (site : Invocation.site) path
+    instantiation ~is_argument =
+  let location = Facts.locate symbolic_state site.origin in
+  let type_ = Encoding.substitute_type symbolic_state site.type_ in
+  match (find_named symbolic_state path instantiation, type_) with
   | ( Some (Named { contract; substitution_of; type_arguments; group_member; may_abort; _ } as known),
       Types.Function function_type ) ->
-      if frame.makes_obligations && not is_argument then
-        check_escaping frame location known function_type;
-      if frame.makes_obligations && Types.states_no_allocation function_type.costs && may_abort then
-        Obligations.oblige frame location (May_not_return_under_no_allocation (Named_function path))
-          (Logic.Boolean false);
+      if symbolic_state.makes_obligations && not is_argument then
+        check_escaping symbolic_state location known function_type;
+      if
+        symbolic_state.makes_obligations
+        && Types.states_no_allocation function_type.costs
+        && may_abort
+      then
+        Obligations.oblige symbolic_state location
+          (May_not_return_under_no_allocation (Named_function path)) (Logic.Boolean false);
       let symbol = Logic.Symbol.Function_value { callee = path; type_arguments } in
-      Query.declare frame.query (Logic.Constant (symbol, Encoding.sort_of type_));
+      Query.declare symbolic_state.query (Logic.Constant (symbol, Encoding.sort_of type_));
       let term = Logic.Symbol symbol in
-      note_named frame.query term function_type known;
-      Facts.run_once_at_top_level frame (Value_of symbol) (fun top_level ->
+      note_named symbolic_state.query term function_type known;
+      Facts.run_once_at_top_level symbolic_state (Value_of symbol) (fun top_level ->
           if not may_abort then begin
             if is_in_the_logic function_type && contract.is_logic_function then
               state_definition top_level function_type term ~path ~contract ~substitution_of

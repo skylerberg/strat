@@ -260,7 +260,9 @@ let serve_on ~key ~identity ~is_alive ~collect ~list_watcher_descriptors ~propag
             let output = Unix.out_channel_of_descr client in
             (try
                let request = Marshal.from_channel input in
-               let report_progress text = send output (Progress text) in
+               let report_progress text =
+                 try send output (Progress text) with Sys_error _ -> ()
+               in
                let response =
                  Database.with_cancellation
                    (fun () -> is_disconnected client)
