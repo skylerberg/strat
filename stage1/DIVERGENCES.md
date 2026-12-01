@@ -109,12 +109,6 @@ probe, so the test has nothing to read.
 | stage0 test | Divergence | Verdict |
 |---|---|---|
 | "a path is shown relative to the directory it is read from" | stage1 shows every file by its path from the project's root, so it has no path relative to the working directory to show. | Neutral |
-| "build refuses a program that can reach a hole in a proof" | stage1 refuses a release build only where `main`'s code reaches a `todo`, an `echo`, or a type defined as todo. A `todo` in a proof, a contract, a theorem, a law's proof, or the body of a function that a proof relies on leaves the proof unfinished, and stage1 builds the program anyway. | Regression |
-| "build refuses a program that can reach a hole in a contract" | As above. | Regression |
-| "build refuses a program whose proof relies on a theorem that relies on a hole" | As above. | Regression |
-| "build refuses a program whose proof relies on a function whose body is a todo" | As above. | Regression |
-| "build refuses a program that gives generic code an impl whose law proof is a hole" | As above. | Regression |
-| "build refuses a program that gives generic code an unfinished impl of a trait with a law" | As above. | Regression |
 | "a file narrows the tests to those defined in it" | stage1's `test` command matches each path it is given against the file's path from the project's root, so a path written from elsewhere, such as an absolute path, selects no test. | Regression |
 | "the file-system root as a path keeps every test" | As above: `/` is no prefix of any path from the project's root, so it selects no test. | Regression |
 | "the status line is cut by characters, never inside one" | stage1's status line hands its text to the terminal whole and cuts nothing to the terminal's width, so a status longer than the terminal wraps, and erasing it with `\r` leaves its first rows on the screen. | Regression |
@@ -226,7 +220,6 @@ probe, so the test has nothing to read.
 | "the modules' tests build" | stage1 rejects the standard library's module tests with `types.not_a_value` at methods with type arguments, and with `types.lent_value`. | Regression |
 | "branches use the enclosing capabilities and bind lets for the code after the block" | stage1's program runs out of memory. | Regression |
 | "on threads, a task that leaves its thread in a coroutine resumes with any number of threads" | stage1 rejects the `provide` of `SeededTasks` with `capabilities.not_an_implementation`. | Regression |
-| "build ignores an unreached todo in an impl of a trait without laws" | stage1 refuses no `todo` of the program, not even the one that `main` reaches through the impl. | Regression |
 | "functions of one name in modules `a.b`, `a__b`, and `my-dir` build apart" | stage1 names a module by a path of identifiers, and `my-dir` is not one, so the probe cannot name the module. | Neutral |
 
 ## MIR
