@@ -229,10 +229,11 @@ let make_body_frame (state : Lowering.state) ?owner ?returns_into ?lending
   in
   let moves = Moves.analyse ~find_passed:find_passed_mode ~tracks:needs_drop body in
   let after_lend = Array.make (Array.length body.blocks) false in
+  let list_successors = Mir.Graph.list_block_successors body in
   let rec reach block =
     if not after_lend.(block) then begin
       after_lend.(block) <- true;
-      List.iter reach (Mir.Graph.list_block_successors body block)
+      List.iter reach (list_successors block)
     end
   in
   Array.iter

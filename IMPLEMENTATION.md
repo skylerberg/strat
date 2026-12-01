@@ -149,14 +149,17 @@ develop as well as make it easier to bootstrap the compiler in parts.
   the path of one branch, where it is located and can be refuted, and a
   value moved on one branch needs no drop flag.
 - **The control-flow graph keeps every branch of a `concurrent` or
-  `parallel` block.** `Graph.canonicalize` reaches a block's join only when
-  every branch reaches its end. If one does, the graph chains the branches:
-  the end of each enters the next, and the last enters the join. Branches
-  cannot conflict, so a forward analysis that runs them in this order
-  derives the state that running them together leaves. If a branch never
-  ends, the join is unreachable and the fork enters every branch.
-- **The exits of a task group are reached from the fork, from the end of
-  every branch, and from every cancellation.** At an exit, each branch may
+  `parallel` block.** `Graph.canonicalize` finds the reachable blocks with
+  the fork entering every branch, and keeps the block's join only when the
+  end of every branch is reachable. `Graph.list_block_successors` then
+  chains the branches of a block that has a join: the fork enters the
+  first branch, the end of each enters the next, and the last enters the
+  join. Branches cannot conflict, so a forward analysis that runs them in
+  this order derives the state that running them together leaves. A block
+  without a join keeps the fork entering every branch.
+- **A task group's exits belong to its fork or loop head, and every point
+  where a task may stop enters them:** the group's head, the end of every
+  branch or iteration, and every cancellation. At an exit, each branch may
   not have started, may have ended, or may have stopped at its own exit, so
   the move analysis gives a `let` of another branch a drop flag. Without the
   flag, the exit would free a value that a branch that never started left

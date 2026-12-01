@@ -37,7 +37,7 @@ let compute_reachable (body : Mir.Graph.body) ~from =
   let rec visit block =
     if not seen.(block) then begin
       seen.(block) <- true;
-      List.iter visit (Mir.Graph.For_testing.list_successors body.blocks.(block).terminator)
+      List.iter visit (Mir.Graph.list_block_successors body block)
     end
   in
   List.iter visit from;
@@ -198,8 +198,7 @@ let () =
               (List.exists
                  (fun block ->
                    Mir.Graph.find_iteration_loop body.blocks.(block).terminator = None
-                   && List.mem after
-                        (Mir.Graph.For_testing.list_successors body.blocks.(block).terminator))
+                   && List.mem after (Mir.Graph.list_block_successors body block))
                  blocks)
           then Harness.fail "the break does not leave the loop");
   let check_range_base_ends body name compare =
@@ -369,9 +368,7 @@ let () =
               let basic = body.blocks.(block) in
               let rec walk_successors = function
                 | [] ->
-                    List.iter
-                      (walk (block :: visited))
-                      (Mir.Graph.For_testing.list_successors basic.terminator)
+                    List.iter (walk (block :: visited)) (Mir.Graph.list_block_successors body block)
                 | (statement : Mir.Graph.statement) :: rest -> (
                     match statement.kind with
                     | Basic (Dead locals) when List.mem x locals -> ()
@@ -461,10 +458,10 @@ let () =
       if
         not
           (List.exists
-             (fun (index, terminator) ->
+             (fun (index, _) ->
                List.exists
                  (fun target -> target <= index)
-                 (Mir.Graph.For_testing.list_successors terminator))
+                 (Mir.Graph.list_block_successors graph.body index))
              (list_terminators graph.body))
       then Harness.fail "no block of the graph jumps back");
   Harness.test "a name that the alternatives of a pattern bind to a part says so" (fun () ->
@@ -792,13 +789,19 @@ let () =
   Harness.test "an early exit from concurrent code ends the tasks it leaves" (fun () ->
       let mir = lower_graph Fixtures.Mir.early_return_from_a_concurrent_loop in
       let blocks = mir.body.blocks in
-      let resume winner number =
+      let resumptions =
         Array.to_list blocks
-        |> List.find_map (fun (basic : Mir.Graph.basic_block) ->
+        |> List.filter_map (fun (basic : Mir.Graph.basic_block) ->
             match basic.terminator with
-            | Resume { winner = resumed; exits; _ } when resumed = winner ->
-                Some (List.nth exits (number - 1)).resume
+            | For { resumption; _ } | Fork { resumption; _ } -> resumption
             | _ -> None)
+      in
+      let resume winner number =
+        List.find_map
+          (fun (resumption : Mir.Graph.resumption) ->
+            if resumption.winner = winner then Some (List.nth resumption.exits (number - 1)).resume
+            else None)
+          resumptions
       in
       let rec follow_winner winner number =
         match resume winner number with
@@ -827,22 +830,19 @@ let () =
           if not (List.mem expected exits) then
             Harness.fail "no exit from a %s that is a %s" (fst expected) (snd expected))
         [ ("branch", "return"); ("branch", "jump"); ("iteration", "return"); ("iteration", "jump") ];
-      Array.iter
-        (fun (basic : Mir.Graph.basic_block) ->
-          match basic.terminator with
-          | Resume { winner; _ } ->
-              if
-                not
-                  (List.exists
-                     (fun (statement : Mir.Graph.statement) ->
-                       match statement.kind with
-                       | Basic (Assign { target = { root = Local local; projections = [] }; _ }) ->
-                           local = winner
-                       | _ -> false)
-                     (list_statements mir.body))
-              then Harness.fail "the winner _%d of a group is never given a value" winner
-          | _ -> ())
-        blocks)
+      List.iter
+        (fun ({ winner; _ } : Mir.Graph.resumption) ->
+          if
+            not
+              (List.exists
+                 (fun (statement : Mir.Graph.statement) ->
+                   match statement.kind with
+                   | Basic (Assign { target = { root = Local local; projections = [] }; _ }) ->
+                       local = winner
+                   | _ -> false)
+                 (list_statements mir.body))
+          then Harness.fail "the winner _%d of a group is never given a value" winner)
+        resumptions)
 
 let analyse_moves text =
   let mir = lower_graph text in
@@ -1408,10 +1408,10 @@ let () =
   let count_edges operator length =
     let chain = String.concat operator (List.init length (fun _ -> "flag")) in
     let graph = lower_graph (Printf.sprintf "fn g(flag: Bool) -> Bool {\n  %s\n}\n" chain) in
-    Array.fold_left
-      (fun count (block : Mir.Graph.basic_block) ->
-        count + List.length (Mir.Graph.For_testing.list_successors block.terminator))
-      0 graph.body.blocks
+    List.fold_left
+      (fun count (block, _) ->
+        count + List.length (Mir.Graph.list_block_successors graph.body block))
+      0 (list_terminators graph.body)
   in
   List.iter
     (fun operator ->

@@ -3,6 +3,17 @@ let set_block blocks block basic = Dynarray.set blocks block basic
 
 let retarget (retarget_block : Mir.Graph.block -> Mir.Graph.block)
     (terminator : Mir.Graph.terminator) : Mir.Graph.terminator =
+  let retarget_resumption =
+    Option.map (fun (resumption : Mir.Graph.resumption) ->
+        {
+          resumption with
+          exits =
+            List.map
+              (fun (exit : Mir.Graph.early_exit) ->
+                { exit with resume = retarget_block exit.resume })
+              resumption.exits;
+        })
+  in
   match terminator with
   | Goto block -> Goto (retarget_block block)
   | Branch branch ->
@@ -14,7 +25,7 @@ let retarget (retarget_block : Mir.Graph.block -> Mir.Graph.block)
           body = retarget_block loop.body;
           blocks = List.map retarget_block loop.blocks;
           after = retarget_block loop.after;
-          resumed = Option.map retarget_block loop.resumed;
+          resumption = retarget_resumption loop.resumption;
         }
   | Fork fork ->
       Fork
@@ -29,29 +40,12 @@ let retarget (retarget_block : Mir.Graph.block -> Mir.Graph.block)
                 })
               fork.branches;
           join = Option.map retarget_block fork.join;
-          resumed = Option.map retarget_block fork.resumed;
-        }
-  | Join join ->
-      Join
-        {
-          join with
-          next = Option.map retarget_block join.next;
-          resumed = Option.map retarget_block join.resumed;
+          resumption = retarget_resumption fork.resumption;
         }
   | Yield yielded -> Yield { yielded with resume = retarget_block yielded.resume }
-  | Cancel cancel -> Cancel { cancel with resumed = retarget_block cancel.resumed }
-  | Resume resume ->
-      Resume
-        {
-          resume with
-          exits =
-            List.map
-              (fun (exit : Mir.Graph.early_exit) ->
-                { exit with resume = retarget_block exit.resume })
-              resume.exits;
-        }
   | Iteration_end { loop } -> Iteration_end { loop = retarget_block loop }
-  | (Return _ | Unreachable | Written_unreachable | Todo) as terminator -> terminator
+  | (Join _ | Cancel _ | Return _ | Unreachable | Written_unreachable | Todo) as terminator ->
+      terminator
 
 let list_own_iteration_ends blocks (body : Mir.Graph.block list) =
   let nested =
@@ -74,8 +68,8 @@ let list_tasks blocks (body : Mir.Graph.block list) : Mir.task list =
       match (lookup_block blocks block).terminator with
       | For { loop; _ } -> [ Mir.Iteration { loop = loop.node } ]
       | Fork { fork; branches; _ } -> List.mapi (fun index _ -> Mir.Branch { fork; index }) branches
-      | Goto _ | Branch _ | Join _ | Iteration_end _ | Yield _ | Return _ | Cancel _ | Resume _
-      | Unreachable | Written_unreachable | Todo ->
+      | Goto _ | Branch _ | Join _ | Iteration_end _ | Yield _ | Return _ | Cancel _ | Unreachable
+      | Written_unreachable | Todo ->
           [])
     body
 
@@ -108,7 +102,7 @@ let end_on_exits blocks ~(body : Mir.Graph.block list) ~part ~origin =
         | Cancel { task; _ } when not (List.mem task inside) ->
             { basic with statements = basic.statements @ [ dead ] }
         | Cancel _ | Iteration_end _ -> basic
-        | ( Goto _ | Branch _ | For _ | Fork _ | Join _ | Yield _ | Resume _ | Unreachable
+        | ( Goto _ | Branch _ | For _ | Fork _ | Join _ | Yield _ | Unreachable
           | Written_unreachable | Todo ) as terminator ->
             { basic with terminator = retarget leave terminator }))
     body

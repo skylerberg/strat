@@ -1,12 +1,10 @@
 let raise_bug format = Compiler_bug.raise_bug ~stage:"MIR" format
 
-type task_exit = { task_provides : int; resumed : Mir.Graph.block }
-
 type jump_targets = {
   break_ : Mir.Graph.block option;
   continue_ : Mir.Graph.terminator option;
   loop_provides : int;
-  task_exits : (Mir.task * task_exit) list;
+  task_provides : (Mir.task * int) list;
   provides : int;
 }
 
@@ -48,14 +46,8 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
     | Immediate { value = Boolean false; _ } -> close current (Goto no) origin
     | _ -> close current (Branch { condition = value; yes; no }) origin
   in
-  let enter_task targets task resumed =
-    match resumed with
-    | Some resumed ->
-        {
-          targets with
-          task_exits = (task, { task_provides = targets.provides; resumed }) :: targets.task_exits;
-        }
-    | None -> targets
+  let enter_task targets task =
+    { targets with task_provides = (task, targets.provides) :: targets.task_provides }
   in
   let rec emit targets current (statements : Mir.statement list) =
     match statements with
@@ -147,10 +139,6 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
             in
             let after = take_fresh_number () in
             let inside = take_fresh_number () in
-            let resumption =
-              Option.map (fun resumption -> (take_fresh_number (), resumption)) resumption
-            in
-            let resumed = Option.map fst resumption in
             let first = Dynarray.length blocks in
             let in_loop =
               enter_task
@@ -161,7 +149,6 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
                   loop_provides = targets.provides;
                 }
                 (Mir.Iteration { loop = loop.node })
-                resumed
             in
             (match emit in_loop (inside, []) (bindings.statements @ body.statements) with
             | Some ended -> (
@@ -198,34 +185,37 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
                    body = inside;
                    blocks = inside :: list_blocks_since first;
                    after;
-                   resumed;
+                   resumption = Option.map (expand_resumption targets ~next:after) resumption;
                    loop;
                  })
               origin;
-            Option.iter (expand_resumption targets ~next:after) resumption;
             emit targets (after, []) rest
         | Fork { fork; concurrent; branches } ->
             let resumption, rest = split_resumption rest in
             let join = take_fresh_number () in
-            let resumption =
-              Option.map (fun resumption -> (take_fresh_number (), resumption)) resumption
-            in
-            let resumed = Option.map fst resumption in
             let branches =
               List.mapi
                 (fun index (branch : Mir.block) ->
                   let entry = take_fresh_number () in
                   let first = Dynarray.length blocks in
                   Option.iter
-                    (fun ended -> close ended (Join { fork; next = None; resumed }) origin)
+                    (fun ended -> close ended (Join { fork }) origin)
                     (emit
-                       (enter_task targets (Mir.Branch { fork; index }) resumed)
+                       (enter_task targets (Mir.Branch { fork; index }))
                        (entry, []) branch.statements);
                   { Mir.Graph.entry; blocks = entry :: list_blocks_since first })
                 branches
             in
-            close current (Fork { fork; concurrent; branches; join = Some join; resumed }) origin;
-            Option.iter (expand_resumption targets ~next:join) resumption;
+            close current
+              (Fork
+                 {
+                   fork;
+                   concurrent;
+                   branches;
+                   join = Some join;
+                   resumption = Option.map (expand_resumption targets ~next:join) resumption;
+                 })
+              origin;
             emit targets (join, []) rest
         | Provide { target; provided; can_use_tasks; body } -> (
             let index, emitted = current in
@@ -264,10 +254,9 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
                   | Some continue_ -> (continue_, targets.provides - targets.loop_provides)
                   | None -> raise_bug "a `continue` outside a loop")
               | Cancel { task; winner; number; returned } -> (
-                  match List.assoc_opt task targets.task_exits with
-                  | Some { task_provides; resumed } ->
-                      ( Cancel { task; resumed; winner; number; returned },
-                        targets.provides - task_provides )
+                  match List.assoc_opt task targets.task_provides with
+                  | Some task_provides ->
+                      (Cancel { task; winner; number; returned }, targets.provides - task_provides)
                   | None -> raise_bug "a cancellation outside its task")
               | Unreachable -> (Unreachable, 0)
               | Written_unreachable -> (Written_unreachable, 0)
@@ -314,18 +303,20 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
     | Or -> left ~yes ~no:evaluated
     | Implies -> left ~yes:evaluated ~no:yes);
     branch targets (evaluated, []) right.statements right.value ~yes ~no origin
-  and expand_resumption targets ~next (resumed, (winner, (exits : Mir.early_exit list), origin)) =
-    let exits =
-      List.map
-        (fun (exit : Mir.early_exit) ->
-          let entry = take_fresh_number () in
-          Option.iter
-            (fun ended -> close ended (Goto next) origin)
-            (emit targets (entry, []) exit.resumed.statements);
-          { Mir.Graph.resume = entry; returned = exit.returned })
-        exits
-    in
-    close (resumed, []) (Resume { winner; exits }) origin
+  and expand_resumption targets ~next (winner, (exits : Mir.early_exit list), origin) :
+      Mir.Graph.resumption =
+    {
+      winner;
+      exits =
+        List.map
+          (fun (exit : Mir.early_exit) ->
+            let entry = take_fresh_number () in
+            Option.iter
+              (fun ended -> close ended (Goto next) origin)
+              (emit targets (entry, []) exit.resumed.statements);
+            { Mir.Graph.resume = entry; returned = exit.returned })
+          exits;
+    }
   and expand_arm targets entry (block : Mir.block) ~target ~joined origin =
     match (emit targets (entry, []) block.statements, block.value) with
     | Some (index, emitted), Some value ->
@@ -337,7 +328,7 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
   let entry = take_fresh_number () in
   (match
      emit
-       { break_ = None; continue_ = None; loop_provides = 0; task_exits = []; provides = 0 }
+       { break_ = None; continue_ = None; loop_provides = 0; task_provides = []; provides = 0 }
        (entry, []) body.code.statements
    with
   | None -> ()

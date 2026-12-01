@@ -69,14 +69,16 @@ let list_roots ~(owns : Tree.local -> bool) ~(is_view : Types.ty -> bool) (body 
         | For { iteration = Pull { cursor; _ }; part; _ } when part = local && holds_view ->
             (cursor, true) :: places
         | For { part; _ } when part = local -> raise Computed
-        | Resume { exits; _ }
-          when List.exists (fun (exit : Graph.early_exit) -> exit.returned = Some local) exits ->
+        | (For { resumption = Some resumption; _ } | Fork { resumption = Some resumption; _ })
+          when List.exists
+                 (fun (exit : Graph.early_exit) -> exit.returned = Some local)
+                 resumption.exits ->
             raise Computed
         | Cancel { winner; returned; _ } when winner = local || Option.map snd returned = Some local
           ->
             raise Computed
-        | For _ | Resume _ | Cancel _ | Goto _ | Branch _ | Fork _ | Join _ | Iteration_end _
-        | Yield _ | Return _ | Unreachable | Written_unreachable | Todo ->
+        | For _ | Cancel _ | Goto _ | Branch _ | Fork _ | Join _ | Iteration_end _ | Yield _
+        | Return _ | Unreachable | Written_unreachable | Todo ->
             places)
       [] body.blocks
   in

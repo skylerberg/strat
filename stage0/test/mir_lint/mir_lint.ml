@@ -117,15 +117,24 @@ let rec list_yielded_locals : Mir.yielded -> Mir.local list = function
   | Part value -> list_operand_locals value
   | Built { fields; _ } -> List.concat_map (fun (_, field) -> list_yielded_locals field) fields
 
+let list_resumption_reads : Mir.Graph.resumption option -> Mir.local list = function
+  | Some { winner; _ } -> [ winner ]
+  | None -> []
+
+let list_exit_entries : Mir.Graph.resumption option -> Mir.Graph.block list = function
+  | Some { exits; _ } -> List.map (fun (exit : Mir.Graph.early_exit) -> exit.resume) exits
+  | None -> []
+
 let list_terminator_reads : Mir.Graph.terminator -> Mir.local list = function
   | Branch { condition; _ } -> list_operand_locals condition
-  | For { iteration = Range { start; stop; _ }; _ } ->
-      list_operand_locals start @ list_operand_locals stop
-  | For { iteration = Pull { cursor; _ }; _ } -> list_place_locals cursor
+  | For { iteration = Range { start; stop; _ }; resumption; _ } ->
+      list_operand_locals start @ list_operand_locals stop @ list_resumption_reads resumption
+  | For { iteration = Pull { cursor; _ }; resumption; _ } ->
+      list_place_locals cursor @ list_resumption_reads resumption
+  | Fork { resumption; _ } -> list_resumption_reads resumption
   | Yield { part; _ } -> list_yielded_locals part
   | Return (Some value) | Cancel { returned = Some (value, _); _ } -> list_operand_locals value
-  | Resume { winner; _ } -> [ winner ]
-  | Goto _ | Fork _ | Join _ | Iteration_end _
+  | Goto _ | Join _ | Iteration_end _
   | Return None
   | Cancel { returned = None; _ }
   | Unreachable | Written_unreachable | Todo ->
@@ -227,15 +236,16 @@ let check definition (body : Mir.Graph.body) =
       if count > 1 <> body.locals.(bound).has_several_bindings then
         raise_problem "_%d (%s) is bound to a place by %d statements" bound (describe bound) count)
     bindings;
-  Array.iter
-    (fun (basic : Mir.Graph.basic_block) ->
+  let list_successors = Mir.Graph.list_block_successors body in
+  Array.iteri
+    (fun block (basic : Mir.Graph.basic_block) ->
       List.iter
         (fun (statement : Mir.Graph.statement) ->
           let read, given, ends = collect_graph_effects statement.kind in
           List.iter check_local (read @ given @ ends))
         basic.statements;
       List.iter check_local (list_terminator_reads basic.terminator);
-      List.iter check_block (Mir.Graph.For_testing.list_successors basic.terminator);
+      List.iter check_block (list_successors block);
       match basic.terminator with
       | For { part; body = inside; blocks; after; _ } ->
           check_local part;
@@ -260,7 +270,7 @@ let check definition (body : Mir.Graph.body) =
                 loop)
       | None -> ());
       match basic.terminator with
-      | For { part; body = inside; blocks; after; _ } ->
+      | For { part; body = inside; blocks; after; resumption; _ } ->
           parts := part :: !parts;
           if not (List.mem inside blocks) then
             raise_problem "a loop's body %d is not among its blocks" inside;
@@ -268,15 +278,19 @@ let check definition (body : Mir.Graph.body) =
             (fun inner ->
               match body.blocks.(inner).terminator with
               | Cancel _ -> ()
-              | terminator ->
+              | _ ->
                   List.iter
                     (fun target ->
-                      if target <> after && not (List.mem target blocks) then
+                      if
+                        target <> after
+                        && (not (List.mem target blocks))
+                        && not (List.mem target (list_exit_entries resumption))
+                      then
                         raise_problem "block %d of the loop at %d jumps out to %d" inner index
                           target)
-                    (Mir.Graph.For_testing.list_successors terminator))
+                    (list_successors inner))
             blocks
-      | Fork { fork; branches; join; resumed; _ } ->
+      | Fork { fork; branches; join; resumption; _ } ->
           let entries = List.map (fun (branch : Mir.Graph.branch) -> branch.entry) branches in
           List.iteri
             (fun position (branch : Mir.Graph.branch) ->
@@ -288,19 +302,19 @@ let check definition (body : Mir.Graph.body) =
               List.iter
                 (fun inner ->
                   match body.blocks.(inner).terminator with
-                  | Join { fork = joined; next = target; resumed = joined_resumed }
-                    when joined = fork ->
-                      if target <> next || joined_resumed <> resumed then
-                        raise_problem "branch %d of the block at %d joins to %s" position index
-                          (Option.fold ~none:"nothing" ~some:string_of_int target)
+                  | Join { fork = joined } when joined = fork ->
+                      if list_successors inner <> Option.to_list next @ list_exit_entries resumption
+                      then
+                        raise_problem "branch %d of the block at %d joins to another block" position
+                          index
                   | Cancel _ -> ()
-                  | terminator ->
+                  | _ ->
                       List.iter
                         (fun target ->
                           if not (List.mem target branch.blocks) then
                             raise_problem "branch %d of the block at %d jumps out to %d" position
                               index target)
-                        (Mir.Graph.For_testing.list_successors terminator))
+                        (list_successors inner))
                 branch.blocks)
             branches
       | _ -> ())
@@ -402,11 +416,13 @@ let check definition (body : Mir.Graph.body) =
     if node >= count then begin
       let loop = node - count in
       match body.blocks.(loop).terminator with
-      | For { part; body = inside; after; resumed; _ } ->
+      | For { part; body = inside; after; resumption; _ } ->
           let iterating = Array.copy state in
           iterating.(part) <- alive;
           flow inside (iterating, open_loans);
-          List.iter (fun target -> flow target (state, open_loans)) (after :: Option.to_list resumed)
+          List.iter
+            (fun target -> flow target (state, open_loans))
+            (after :: list_exit_entries resumption)
       | _ -> ()
     end
     else
@@ -421,10 +437,7 @@ let check definition (body : Mir.Graph.body) =
       | Iteration_end _ -> check_iteration_end node
       | Return value -> check_return node value
       | Cancel { task = Iteration _; _ } -> check_iteration_end node
-      | terminator ->
-          List.iter
-            (fun target -> flow target (state, open_loans))
-            (Mir.Graph.For_testing.list_successors terminator)
+      | _ -> List.iter (fun target -> flow target (state, open_loans)) (list_successors node)
   in
   while not (Queue.is_empty pending) do
     run ~report:false (Queue.pop pending)

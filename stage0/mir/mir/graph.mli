@@ -8,6 +8,7 @@ type statement_kind =
   | Provide_end
 
 type statement = { kind : statement_kind; origin : Source.origin }
+type resumption = { winner : Tree.local; exits : early_exit list }
 
 type loop_head = {
   iteration : Tree.iteration;
@@ -16,7 +17,7 @@ type loop_head = {
   body : block;
   blocks : block list;
   after : block;
-  resumed : block option;
+  resumption : resumption option;
   loop : Tree.loop;
 }
 
@@ -29,20 +30,18 @@ type terminator =
       concurrent : bool;
       branches : branch list;
       join : block option;
-      resumed : block option;
+      resumption : resumption option;
     }
-  | Join of { fork : Tree.node; next : block option; resumed : block option }
+  | Join of { fork : Tree.node }
   | Iteration_end of { loop : block }
   | Yield of { mode : Language.Mode.t; part : Tree.yielded; resume : block }
   | Return of Tree.operand option
   | Cancel of {
       task : Tree.task;
-      resumed : block;
       winner : Tree.local;
       number : int;
       returned : (Tree.operand * Tree.local) option;
     }
-  | Resume of { winner : Tree.local; exits : early_exit list }
   | Unreachable
   | Written_unreachable
   | Todo
@@ -67,7 +66,3 @@ val list_entry_locals : body -> Tree.local list
 val find_iteration_loop : terminator -> block option
 val read_loop_head : body -> block -> loop_head
 val list_block_successors : body -> block -> block list
-
-module For_testing : sig
-  val list_successors : terminator -> block list
-end

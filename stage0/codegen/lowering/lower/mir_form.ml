@@ -146,27 +146,29 @@ and lower_branch (state : Lowering.state) (region : Mir_drops.region) ~fork
   Emit_c.Ir_builder.finish state.builder (Goto end_block);
   Emit_c.Ir_builder.start state.builder end_block
 
-and resume_after_group state (region : Mir_drops.region) ~next ~resumed =
-  match (next, resumed) with
-  | Some next, None -> Mir_drops.goto state region next
+and resume_after_group state (region : Mir_drops.region) ~next
+    ~(resumption : Mir.Graph.resumption option) =
+  match (resumption, next) with
+  | None, Some next -> Mir_drops.goto state region next
   | None, None -> Lowering.emit_unreachable_block state
-  | None, Some resumed -> Mir_drops.goto state region resumed
-  | Some next, Some resumed ->
-      let winner =
-        match (Mir_places.require_mir_frame state).body.blocks.(resumed).terminator with
-        | Resume { winner; _ } -> winner
-        | _ ->
-            Definitions.raise_bug "a task group resumes at block %d, which is no resumption" resumed
+  | Some { winner; exits }, _ ->
+      let cases =
+        List.mapi
+          (fun index (exit : Mir.Graph.early_exit) ->
+            (Z.of_int (index + 1), Mir_drops.resolve_jump state region exit.resume))
+          exits
       in
-      let next = Mir_drops.resolve_jump state region next
-      and resumed = Mir_drops.resolve_jump state region resumed in
+      let default =
+        match next with
+        | Some next -> Mir_drops.resolve_jump state region next
+        | None ->
+            let unreachable = Emit_c.Ir_builder.allocate_block state.builder in
+            Emit_c.Ir_builder.run_in_block state.builder unreachable (fun () ->
+                Emit_c.Ir_builder.finish state.builder Unreachable);
+            unreachable
+      in
       Emit_c.Ir_builder.finish state.builder
-        (Switch
-           {
-             value = Copy (Mir_places.lookup_local_place state winner);
-             cases = [ (Z.zero, next) ];
-             default = resumed;
-           });
+        (Switch { value = Copy (Mir_places.lookup_local_place state winner); cases; default });
       Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
 
 and lower_statement state (statement : Mir.Graph.statement) =
@@ -755,35 +757,17 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
           returned
       in
       Mir_tasks.cancel state ~task ~winner ~number ~value
-  | Resume { winner; exits } -> (
-      let exits =
-        List.map
-          (fun (exit : Mir.Graph.early_exit) -> Mir_drops.resolve_jump state region exit.resume)
-          exits
-      in
-      match List.rev exits with
-      | last :: others ->
-          Emit_c.Ir_builder.finish state.builder
-            (Switch
-               {
-                 value = Copy (Mir_places.lookup_local_place state winner);
-                 cases =
-                   List.mapi (fun index exit -> (Z.of_int (index + 1), exit)) (List.rev others);
-                 default = last;
-               });
-          Emit_c.Ir_builder.start state.builder (Emit_c.Ir_builder.allocate_block state.builder)
-      | [] -> Definitions.raise_bug "a resumption with no exit")
   | Yield { mode; part; resume } ->
       Lowering.run_in_statement state (fun () -> lend_part state ~mode part);
       Mir_drops.goto state region resume
-  | For { iteration; part; body; after; resumed; loop; _ } ->
+  | For { iteration; part; body; after; resumption; loop; _ } ->
       Mir_drops.claim state region after;
       lower_for_loop state region ~iteration ~part ~body ~loop;
-      resume_after_group state region ~next:(Some after) ~resumed
-  | Fork { fork; concurrent = true; branches; join; resumed } ->
+      resume_after_group state region ~next:(Some after) ~resumption
+  | Fork { fork; concurrent = true; branches; join; resumption } ->
       lower_concurrent_block state region ~fork ~branches;
-      resume_after_group state region ~next:join ~resumed
-  | Fork { fork; concurrent = false; branches; join; resumed } ->
+      resume_after_group state region ~next:join ~resumption
+  | Fork { fork; concurrent = false; branches; join; resumption } ->
       if Lowering.may_fork state && List.compare_length_with branches 1 > 0 then
         Emit_c.Ir_builder.emit state.builder
           (Fork
@@ -797,7 +781,7 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
                    branches;
              })
       else List.iter (lower_branch state region ~fork) branches;
-      resume_after_group state region ~next:join ~resumed
+      resume_after_group state region ~next:join ~resumption
   | Join { fork; _ } -> (
       match region.ending with
       | Some (ending, end_block) when ending = fork ->
