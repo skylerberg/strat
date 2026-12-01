@@ -48,7 +48,6 @@ let list_failure_operands ~message ~length ~reported ~trace =
 let list_roots (place : Lowered.place) =
   match place.root with Local local -> [ local ] | Static _ -> []
 
-(* A wholly written local, or [None] after reading the root of a partly written place. *)
 let collect_destination (place : Lowered.place) ~reads ~addresses =
   match place with
   | { root = Local local; projections = [] } -> Some local
@@ -56,7 +55,6 @@ let collect_destination (place : Lowered.place) ~reads ~addresses =
       collect_place ~is_addressed:false place ~reads ~addresses;
       None
 
-(* The step a statement takes, and the locals that may receive pointers from what it reads. *)
 let describe_statement (statement : Lowered.statement) =
   let reads = ref [] and addresses = ref [] in
   let written, receivers =
@@ -111,10 +109,6 @@ let describe_terminator (terminator : Lowered.terminator) =
       collect_operands (list_failure_operands ~message ~length ~reported ~trace) ~reads ~addresses);
   { mentioned = !reads @ !addresses; written = None }
 
-(* The candidates each local's pointers may point into, ignoring control flow. Taking a local's
-   address points into it and into what it points into; reading a local copies only what it points
-   into. A store reaches the receiver and, through it, whatever the receiver may already point
-   into. *)
 let find_pointees flows ~candidates =
   let pointees = Hashtbl.create 64 in
   let read local = Option.value (Hashtbl.find_opt pointees local) ~default:Locals.empty in
