@@ -1,8 +1,4 @@
-type cleanup =
-  | Drop_value of Lowered.place
-  | Free_pointed of Lowered.place
-  | Join_group of Lowered.statement
-
+type cleanup = Drop_value of Lowered.place | Join_group of Lowered.statement
 type scope_kind = Bindings | Statement
 type scope = { kind : scope_kind; mutable owned : cleanup list }
 
