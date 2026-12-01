@@ -64,11 +64,7 @@ type Action =
   | PassOwnedFunction(views: List[View])
   | StartLoan(loan: UInt64, loans: List[ActiveLoan])
   | EndLoans(loans: List[UInt64])
-  | Arguments(
-    borrowed_arguments: List[BorrowedArgument],
-    view_arguments: List[ViewArgument],
-    is_yielded: Bool,
-  )
+  | Arguments(borrowed_arguments: List[BorrowedArgument], view_arguments: List[ViewArgument])
 
 type Position(block: UInt64, index: UInt64)
   derives Equal, Hash
@@ -394,27 +390,99 @@ fn is_temporary_place(builder: ActionsBuilder, place: mir.Place) -> Bool
   }
 }
 
-fn is_inside_view(builder: ActionsBuilder, place: mir.Place) -> Bool
+fn normalize_for_actions(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  program: names.Program,
+  type_value: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  match interface.normalize(interface_table, program, context.list_bounds, type_value) {
+    Ok(normalized) => normalized
+    Err(diagnostic_item) => {
+      note_recursion_error(mut context, diagnostic_item)
+      type_value.copy()
+    }
+  }
+}
+
+fn find_projected_field_type(
+  interface_table: interface.InterfaceTable,
+  type_value: types.Type,
+  variant: Option[String],
+  field: String,
+) -> Option[types.Type]
   uses Panic
 {
-  let root_is_view = match place.root {
-    Local(local) => types.is_view(lookup_local_info(builder, local).local_type)
-    Constant(..) | Literal(..) => false
+  let fields = match types.strip_view(type_value) {
+    Named(item_path, arguments) => match interface.find_type_interface(interface_table, item_path) {
+      Some(type_interface) => match variant {
+        None => types.instantiate_fields(type_interface, arguments)
+        Some(variant_name) => match types.instantiate_variants(type_interface, arguments) {
+          Some(variants) => match variants.find(fn(declared) { declared.variant_name == variant_name }) {
+            Some(declared) => declared.fields.copy()
+            None => None
+          }
+          None => None
+        }
+      }
+      None => None
+    }
+    _ => None
   }
-  if root_is_view {
-    return true
+  match fields {
+    Some(declared_fields) => match declared_fields.find(fn(declared) { declared.field_name == field }) {
+      Some(declared) => Some(declared.field_type.copy())
+      None => None
+    }
+    None => None
+  }
+}
+
+fn is_inside_view(
+  context: mut CheckContext,
+  interface_table: interface.InterfaceTable,
+  program: names.Program,
+  builder: ActionsBuilder,
+  place: mir.Place,
+) -> Bool
+  uses Panic, RunForever
+{
+  var current = match place.root {
+    Local(local) => lookup_local_info(builder, local).local_type.copy()
+    Constant(..) | Literal(..) => return false
   }
   for projection in place.projections {
-    match projection {
-      Element(sequence, ..) | Range(sequence, ..) => {
+    current = normalize_for_actions(mut context, interface_table, program, current)
+    if types.is_view(current) {
+      return true
+    }
+    let projected = match projection {
+      Field(name) => find_projected_field_type(interface_table, current, variant: None, field: name)
+      VariantField(variant, field) =>
+        find_projected_field_type(interface_table, current, variant: Some(variant.copy()), field: field)
+      Element(sequence, ..) => {
         if types.is_view(sequence) {
           return true
         }
+        types.find_sequence_element(
+          types.strip_view(normalize_for_actions(mut context, interface_table, program, sequence)),
+        )
       }
-      Field(_) | VariantField(..) => {}
+      Range(sequence, ..) => {
+        if types.is_view(sequence) {
+          return true
+        }
+        Some(sequence.copy())
+      }
+    }
+    match own projected {
+      Some(projected_type) => current = own projected_type
+      None => return false
     }
   }
-  false
+  types.is_view(normalize_for_actions(mut context, interface_table, program, current))
 }
 
 fn access_place(
@@ -440,7 +508,7 @@ fn access_place(
     Some(tracked), None if ranges_an_owner => Reach.Views(views: [View.BorrowOf(place: own tracked)])
     Some(tracked), None => Reach.Views(views: [View.CopyOfViewIn(place: own tracked)])
     Some(tracked), Some(type_value) => {
-      if is_inside_view(builder, place: resolved)
+      if is_inside_view(mut context, interface_table, program, builder, place: resolved)
         || (lends_nothing(mut context, interface_table, program, type_value) && !ranges_an_owner)
       {
         Reach.PlaceOf(view_value: View.CopyOfViewIn(place: own tracked))
@@ -453,6 +521,7 @@ fn access_place(
       Local(local) => {
         let is_owned_temporary =
           lookup_local_info(builder, local).kind == mir.LocalKind.Temporary
+            && !is_inside_view(mut context, interface_table, program, builder, place: resolved)
             && match borrowed_as {
               Some(type_value) =>
                 !lends_nothing(mut context, interface_table, program, type_value)
@@ -1070,7 +1139,6 @@ fn emit_call(
       Action.Arguments(
         borrowed_arguments: own borrowed_arguments,
         view_arguments: own view_arguments,
-        is_yielded: false,
       ),
       origin,
     )
@@ -1771,17 +1839,6 @@ fn emit_pull(
   }
 }
 
-fn collect_yielded_leaves(leaves: mut List[mir.Operand], yielded: mir.Yielded) {
-  match yielded {
-    Part(operand) => mut leaves.push(operand.copy())
-    Built(fields, ..) => {
-      for field in fields {
-        collect_yielded_leaves(mut leaves, field.value)
-      }
-    }
-  }
-}
-
 fn find_escaping_root(builder: ActionsBuilder, root: lent_roots.Root) -> Option[EscapingRoot]
   uses Panic
 {
@@ -1890,84 +1947,32 @@ fn emit_terminator(
         }
       }
     }
-    Yield(mode, part, ..) => {
+    Yield(part, ..) => {
       for use_entry in place_uses {
-        let should_skip = match part, use_entry.operand {
-          Part(Use(place, ..)), _ if place.projections.is_empty() => match place.root {
+        let should_skip = match part {
+          Use(place, ..) if place.projections.is_empty() => match place.root {
             Local(local) => lookup_local_info(builder, local).kind == mir.LocalKind.Temporary
             Constant(..) | Literal(..) => false
           }
-          Built(..), Some(Borrow(..)) => true
-          _, _ => false
+          _ => false
         }
         if !should_skip {
           evaluate_use(context, mut builder, is_returned: false, use_entry: use_entry)
         }
       }
-      var leaves: List[mir.Operand] = []
-      collect_yielded_leaves(mut leaves, part)
-      var lent: List[TrackedPlace] = []
-      for leaf in leaves {
-        mut lent.append(list_lent_places(mut context, interface_table, program, builder, operand: leaf))
-      }
-      if mode == language.Mode.Mut {
-        var borrowed_arguments: List[BorrowedArgument] = []
-        for position in 0..lent.length() {
-          let place = lent[position]
-          emit_action(
-            mut builder,
-            Action.Mutate(place: place.copy(), modified: [place.copy()]),
-            origin,
-          )
-          mut borrowed_arguments.push(
-            BorrowedArgument(
-              place: place.copy(),
-              modified: [place.copy()],
-              access: catalog.ArgumentAccess.Passed(mode: mode),
-              origin: origin,
-              position: position,
-            ),
-          )
-        }
-        if borrowed_arguments.length() > 1 {
-          emit_action(
-            mut builder,
-            Action.Arguments(
-              borrowed_arguments: own borrowed_arguments,
-              view_arguments: [],
-              is_yielded: true,
-            ),
-            origin,
-          )
-        }
+      for place in list_lent_places(mut context, interface_table, program, builder, operand: part) {
+        emit_action(mut builder, Action.Mutate(place: place.copy(), modified: [place.copy()]), origin)
       }
       var escaping: Option[EscapingRoot] = None
-      for leaf in leaves {
-        for root in list_lent_roots(
-          mut context,
-          interface_table,
-          program,
-          moves_analysis,
-          builder,
-          operand: leaf,
-        ) {
-          if escaping is None {
-            escaping = find_escaping_root(builder, root)
-          }
+      for root in list_lent_roots(mut context, interface_table, program, moves_analysis, builder, operand: part) {
+        if escaping is None {
+          escaping = find_escaping_root(builder, root)
         }
       }
-      var views: List[View] = []
-      match part {
-        Part(operand) if is_view_operand(mut context, interface_table, program, operand) => {
-          views = list_operand_views(mut context, interface_table, program, builder, operand)
-        }
-        Part(_) => {}
-        Built(yielded_type, ..) if is_view(mut context, interface_table, program, yielded_type) => {
-          for leaf in leaves {
-            mut views.append(list_given_views(mut context, interface_table, program, builder, operand: leaf))
-          }
-        }
-        Built(..) => {}
+      let views = if is_view_operand(mut context, interface_table, program, part) {
+        list_operand_views(mut context, interface_table, program, builder, part)
+      } else {
+        []
       }
       emit_action(
         mut builder,
@@ -2065,7 +2070,7 @@ fn build_body_actions(
     match basic.terminator {
       For(head) => match head.elements {
         Some(elements) => match elements.element {
-          LentByCall(part) => mut loop_elements.push(part)
+          FromCall(part) => mut loop_elements.push(part)
           SequenceElement(..) => {}
         }
         None => {}

@@ -84,10 +84,7 @@ public fn find_reported_site(state: LoweringState) -> Option[lowered.Operand] {
   match state.frame.mir_frame_id {
     Some(frame_id) if frame_id < state.mir_frames.length() => {
       if path.locate_package(state.frame.code.definition) == path.standard_package() {
-        match state.mir_frames[frame_id].lending {
-          Some(lending) => Some(lending.site.copy())
-          None => None
-        }
+        state.mir_frames[frame_id].caller_site.copy()
       } else {
         None
       }
@@ -479,6 +476,105 @@ fn lower_index_operand(
   }
 }
 
+public fn enter_view(
+  builder: emit_c.IrBuilder,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  place: own lowered.Place,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let views_by_pointer = match find_place_type(builder, mut layout_env, place) {
+    Some(Value(type_value)) => mut layout_env.views_by_pointer(type_value)
+    _ => false
+  }
+  if views_by_pointer {
+    lowered.project(place, projection: lowered.Projection.Deref)
+  } else {
+    own place
+  }
+}
+
+type TypedPlace(place: lowered.Place, place_type: ground.Type)
+
+fn enter_typed_view(layout_env: mut memory_layout.LayoutEnvironment, typed: own TypedPlace) -> TypedPlace
+  uses Panic, RunForever
+{
+  match ground.find_viewed(typed.place_type) {
+    Some(viewed) => if mut layout_env.views_by_pointer(typed.place_type) {
+      TypedPlace(place: lowered.project(typed.place, projection: lowered.Projection.Deref), place_type: own viewed)
+    } else {
+      TypedPlace(place: own typed.place, place_type: own viewed)
+    }
+    None => own typed
+  }
+}
+
+fn find_member_type(
+  layout_env: memory_layout.LayoutEnvironment,
+  type_value: ground.Type,
+  variant: Option[String],
+  name: String,
+) -> ground.Type
+  uses Panic, RunForever
+{
+  let fields = match layout_env.compute_shape(type_value), variant {
+    ViewOf(viewed), _ => return find_member_type(layout_env, type_value: viewed, variant: variant, name: name)
+    Record(fields), None => fields
+    Sum(variants), Some(variant_name) => match variants.find(fn(shape) { shape.name == variant_name }) {
+      Some(shape) => shape.fields.copy()
+      None => Panic.crash("Lower: ${ground.to_string(type_value)} has no variant ${variant_name}")
+    }
+    _, _ => Panic.crash("Lower: the field ${name} of ${ground.to_string(type_value)}, which has none")
+  }
+  match fields.find(fn(field) { field.name == name }) {
+    Some(field) => match field.member {
+      Typed(field_type) => field_type.copy()
+      Raw(_) => Panic.crash("Lower: the field ${name} of ${ground.to_string(type_value)}, which no Truss type names")
+    }
+    None => Panic.crash("Lower: ${ground.to_string(type_value)} has no field ${name}")
+  }
+}
+
+fn find_element_type(context: LoweringContext, sequence: ground.Type) -> ground.Type
+  uses Panic, RunForever
+{
+  match sequence {
+    Named(item_path, arguments) if well_known.find_builtin_type(item_path) == Some(language.BuiltinType.Array) =>
+      match arguments.get(0) {
+        Some(Type(element)) => element.copy()
+        _ => Panic.crash("Lower: an array of no element type")
+      }
+    _ => read_list_parts(context, type_value: sequence).element_type
+  }
+}
+
+fn find_range_type(context: LoweringContext, sequence: ground.Type) -> ground.Type
+  uses Panic, RunForever
+{
+  match sequence {
+    Named(item_path, ..) if well_known.find_builtin_type(item_path) == Some(language.BuiltinType.Array) =>
+      ground.Type.Named(
+        item_path: well_known.make_path(well_known.Item.List),
+        arguments: [ground.Argument.Type(value: find_element_type(context, sequence))],
+      )
+    _ => sequence.copy()
+  }
+}
+
+public fn lower_mir_viewed_place(
+  context: LoweringContext,
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  written: mir.Place,
+) -> lowered.Place
+  uses Panic, RunForever
+{
+  let typed = lower_typed_mir_place(context, mut state, mut cache, mut layout_env, mut builder, written)
+  enter_typed_view(mut layout_env, own typed).place
+}
+
 public fn lower_mir_place(
   context: LoweringContext,
   state: mut LoweringState,
@@ -489,23 +585,51 @@ public fn lower_mir_place(
 ) -> lowered.Place
   uses Panic, RunForever
 {
-  var place = match written.root {
-    Local(local) => lookup_local_place(context, mut state, mut builder, local)
-    Constant(item_path, substitution) =>
-      lower_static_constant(context, state, item_path, substitution)
-    Literal(value, literal_type) => lower_literal_place(
-      context,
-      mut builder,
-      ground_in_state(context, state, literal_type),
-      value,
+  lower_typed_mir_place(context, mut state, mut cache, mut layout_env, mut builder, written).place
+}
+
+fn lower_typed_mir_place(
+  context: LoweringContext,
+  state: mut LoweringState,
+  cache: mut DropAndCopyCache,
+  layout_env: mut memory_layout.LayoutEnvironment,
+  builder: mut emit_c.IrBuilder,
+  written: mir.Place,
+) -> TypedPlace
+  uses Panic, RunForever
+{
+  var typed = match written.root {
+    Local(local) => TypedPlace(
+      place: lookup_local_place(context, mut state, mut builder, local),
+      place_type: ground_in_state(context, state, lookup_local_info(state, local).local_type),
     )
+    Constant(item_path, substitution) => {
+      let constant = lower_static_constant(context, state, item_path, substitution)
+      let constant_type = match constant.root {
+        Static(type_value, ..) => type_value.copy()
+        Local(_) => Panic.crash("Lower: a constant that is not static")
+      }
+      TypedPlace(place: own constant, place_type: own constant_type)
+    }
+    Literal(value, literal_type) => {
+      let grounded = ground_in_state(context, state, literal_type)
+      TypedPlace(place: lower_literal_place(context, mut builder, grounded, value), place_type: own grounded)
+    }
   }
   for projection in written.projections {
-    match projection {
-      Field(name) => mut place.projections.push(lowered.Projection.Field(name: name.copy()))
-      VariantField(variant, field) => mut place.projections.push(
-        lowered.Projection.VariantField(variant: variant.copy(), field: field.copy()),
-      )
+    typed = enter_typed_view(mut layout_env, own typed)
+    var place = own typed.place
+    let place_type = match projection {
+      Field(name) => {
+        mut place.projections.push(lowered.Projection.Field(name: name.copy()))
+        find_member_type(layout_env, typed.place_type, variant: None, name: name)
+      }
+      VariantField(variant, field) => {
+        mut place.projections.push(
+          lowered.Projection.VariantField(variant: variant.copy(), field: field.copy()),
+        )
+        find_member_type(layout_env, typed.place_type, Some(variant.copy()), name: field)
+      }
       Element(index, sequence, origin, ..) => {
         let index_operand = lower_index_operand(
           context,
@@ -524,6 +648,7 @@ public fn lower_mir_place(
           sequence,
           origin,
         )
+        find_element_type(context, typed.place_type)
       }
       Range(start, stop, sequence, origin, ..) => {
         let start_operand = lower_index_operand(
@@ -559,10 +684,12 @@ public fn lower_mir_place(
           sequence,
           origin,
         )
+        find_range_type(context, typed.place_type)
       }
     }
+    typed = TypedPlace(place: own place, place_type: own place_type)
   }
-  place
+  typed
 }
 
 fn ground_field_shapes(
@@ -610,6 +737,7 @@ public fn list_type_variants(
       }
       result
     }
+    ViewOf(viewed) => list_type_variants(layout_env, viewed)
     Scalar(_) | Array(..) =>
       Panic.crash("Lower: the fields of ${ground.to_string(type_value)}, which has none")
   }
@@ -686,36 +814,6 @@ fn find_move_path_type(
   Some(own current)
 }
 
-fn mark_after_lend_blocks(body: mir.GraphBody) -> List[Bool]
-  uses Panic, RunForever
-{
-  var after_lend = List.filled(false, count: body.blocks.length())
-  let successors = mir.make_block_successors(body)
-  var worklist: List[UInt64] = []
-  for block in body.blocks {
-    match block.terminator {
-      Yield(resume, ..) => mut worklist.push(resume)
-      _ => {}
-    }
-  }
-  while !worklist.is_empty() {
-    match mut worklist.pop() {
-      Some(block) if block < after_lend.length()
-        && block < body.blocks.length()
-        && !after_lend[block] => {
-        after_lend[block] = true
-        for successor in successors.list(block, body.blocks[block].terminator) {
-          if successor < after_lend.length() && !after_lend[successor] {
-            mut worklist.push(successor)
-          }
-        }
-      }
-      _ => {}
-    }
-  }
-  after_lend
-}
-
 public fn make_body_frame(
   context: LoweringContext,
   state: mut LoweringState,
@@ -724,8 +822,8 @@ public fn make_body_frame(
   builder: mut emit_c.IrBuilder,
   owner_scope: Option[UInt64] = None,
   returns_into: Option[lowered.Place] = None,
-  lending: Option[LendingInfo] = None,
   passed_modes: Option[List[language.Mode]] = None,
+  caller_site: Option[lowered.Operand] = None,
   lambdas: List[mir.GraphBody],
   body: mir.GraphBody,
 ) -> BuiltBodyFrame
@@ -758,7 +856,6 @@ public fn make_body_frame(
     },
     is_moving: fn(_) { true },
   )
-  let after_lend = mark_after_lend_blocks(body)
   var returned: List[UInt64] = []
   for block in body.blocks {
     match block.terminator {
@@ -780,23 +877,6 @@ public fn make_body_frame(
       FlagBinding(path: own flagged_path, place: lowered.make_local_place(flag_local)),
     )
   }
-  var called_parts: List[UInt64] = []
-  var ended_after_lend: List[UInt64] = []
-  for block_index in 0..body.blocks.length() {
-    for statement in body.blocks[block_index].statements {
-      match statement.kind {
-        Basic(Lend(part, call)) => {
-          if !(call.callee.target is Intrinsic(..)) {
-            mut called_parts.push(part)
-          }
-        }
-        _ => {}
-      }
-      if block_index < after_lend.length() && after_lend[block_index] {
-        mut ended_after_lend.append_items(moves.list_ended(statement))
-      }
-    }
-  }
   let entry_move_state = moves.copy_entry_state(move_analysis, block: 0)
   let frame_id = state.mir_frames.length()
   mut state.mir_frames.push(
@@ -812,14 +892,8 @@ public fn make_body_frame(
       flags: own flags,
       move_state: own entry_move_state,
       move_state_at_return: None,
-      lending: lending.copy(),
-      called_parts: own called_parts,
-      lent_calls: Map.with_capacity(4),
-      placed_parts: Set.with_capacity(4),
-      forwarded_locals: 0,
-      ended_after_lend: own ended_after_lend,
-      after_lend: own after_lend,
       current_block: 0,
+      caller_site: caller_site.copy(),
     ),
   )
   BuiltBodyFrame(frame_id: frame_id, move_analysis: own move_analysis)
