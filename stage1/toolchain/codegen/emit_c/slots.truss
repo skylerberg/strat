@@ -1,0 +1,432 @@
+use codegen.lowered
+
+type Step(mentioned: List[UInt64], written: Option[UInt64])
+
+type Flow(addressed: List[UInt64], read: List[UInt64], targets: List[UInt64])
+
+type Interval(local: UInt64, start: UInt64, end: UInt64)
+
+type Occupant(end: UInt64, slot: UInt64, slot_type: lowered.Type)
+
+fn collect_place(
+  place: lowered.Place,
+  is_addressed: Bool,
+  read: mut List[UInt64],
+  addressed: mut List[UInt64],
+) {
+  match place.root {
+    Local(local) =>
+      if is_addressed && !has_deref_from(place.projections, start: 0) {
+        mut addressed.push(local)
+      } else {
+        mut read.push(local)
+      }
+    Static(..) => {}
+  }
+  for projection in place.projections {
+    if projection is Index(operand) {
+      collect_operand(operand, mut read, mut addressed)
+    }
+  }
+}
+
+fn collect_operand(operand: lowered.Operand, read: mut List[UInt64], addressed: mut List[UInt64]) {
+  match operand {
+    Copy(place) | Move(place) => collect_place(place, is_addressed: false, read: mut read, addressed: mut addressed)
+    Address(place, ..) | MovedAddress(place) => collect_place(place, is_addressed: true, read: mut read, addressed: mut addressed)
+    Constant(_) => {}
+  }
+}
+
+fn collect_rvalue(rvalue: lowered.Rvalue, read: mut List[UInt64], addressed: mut List[UInt64]) {
+  match rvalue {
+    Use(operand) | Unary(operator: _, operand) | Convert(operand, scalar: _) =>
+      collect_operand(operand, mut read, mut addressed)
+    Binary(operator: _, left, right) => {
+      collect_operand(left, mut read, mut addressed)
+      collect_operand(right, mut read, mut addressed)
+    }
+    Compare(condition) => {
+      collect_operand(condition.left, mut read, mut addressed)
+      collect_operand(condition.right, mut read, mut addressed)
+    }
+    Build(fields, ..) => {
+      for entry in fields {
+        collect_operand(entry.operand, mut read, mut addressed)
+      }
+    }
+    IsVariant(place, variant: _) => collect_place(place, is_addressed: false, read: mut read, addressed: mut addressed)
+    FunctionValue(environment, ..) => if environment is Some(operand) {
+      collect_operand(operand, mut read, mut addressed)
+    }
+    Data(..) => {}
+  }
+}
+
+fn collect_failure(
+  message: lowered.Operand,
+  length: lowered.Operand,
+  reported: Option[lowered.Operand],
+  trace: Option[lowered.Operand],
+  read: mut List[UInt64],
+  addressed: mut List[UInt64],
+) {
+  collect_operand(message, mut read, mut addressed)
+  collect_operand(length, mut read, mut addressed)
+  if reported is Some(operand) {
+    collect_operand(operand, mut read, mut addressed)
+  }
+  if trace is Some(operand) {
+    collect_operand(operand, mut read, mut addressed)
+  }
+}
+
+fn collect_destination(place: lowered.Place, read: mut List[UInt64], addressed: mut List[UInt64]) -> Option[UInt64] {
+  if place.projections.is_empty() && place.root is Local(local) {
+    return Some(local)
+  }
+  collect_place(place, is_addressed: false, read: mut read, addressed: mut addressed)
+  None
+}
+
+fn list_destination_roots(place: lowered.Place) -> List[UInt64] {
+  match place.root {
+    Local(local) => [local]
+    Static(..) => []
+  }
+}
+
+fn describe_statement(statement: lowered.Statement, steps: mut List[Step], flows: mut List[Flow]) {
+  var read: List[UInt64] = []
+  var addressed: List[UInt64] = []
+  var written: Option[UInt64] = None
+  var targets: List[UInt64] = []
+  match statement {
+    Assign(place, rvalue) => {
+      collect_rvalue(rvalue, mut read, mut addressed)
+      targets = list_destination_roots(place)
+      written = collect_destination(place, mut read, mut addressed)
+    }
+    Call(target, arguments, result) => {
+      match target {
+        Direct(..) | Intrinsic(_) | Foreign(_) => {}
+        Indirect(code, environment, ..) => {
+          collect_operand(code, mut read, mut addressed)
+          collect_operand(environment, mut read, mut addressed)
+        }
+        EvidenceCall(evidence, ..) => collect_operand(evidence, mut read, mut addressed)
+      }
+      for argument in arguments {
+        collect_operand(argument, mut read, mut addressed)
+      }
+      targets = read.copy()
+      mut targets.append_items(addressed)
+      match result {
+        Discarded => {}
+        Returned(place) | Written(place) => {
+          mut targets.append_items(list_destination_roots(place))
+          written = collect_destination(place, mut read, mut addressed)
+        }
+      }
+    }
+    Drop(place) | FreeBlock(place, ..) => collect_place(place, is_addressed: false, read: mut read, addressed: mut addressed)
+    DeferFreeBlock(lend, place, ..) => {
+      var lend_read: List[UInt64] = []
+      var lend_addressed: List[UInt64] = []
+      collect_operand(lend, mut lend_read, mut lend_addressed)
+      targets = lend_read.copy()
+      mut targets.append_items(lend_addressed)
+      collect_place(place, is_addressed: true, read: mut read, addressed: mut addressed)
+      mut read.append_items(lend_read)
+      mut addressed.append_items(lend_addressed)
+    }
+    Echo(text, length, ..) => {
+      collect_operand(text, mut read, mut addressed)
+      collect_operand(length, mut read, mut addressed)
+    }
+    FailObligationWhen(condition, message, length, site: _, reported, trace) => {
+      collect_operand(condition.left, mut read, mut addressed)
+      collect_operand(condition.right, mut read, mut addressed)
+      collect_failure(message, length, reported, trace, mut read, mut addressed)
+    }
+    Fork(branches) => {
+      for branch in branches {
+        collect_operand(branch.environment, mut read, mut addressed)
+      }
+    }
+    ForkRange(body: _, environment, first, last) => {
+      collect_operand(environment, mut read, mut addressed)
+      collect_operand(first, mut read, mut addressed)
+      collect_operand(last, mut read, mut addressed)
+    }
+  }
+  var mentioned = addressed.copy()
+  mut mentioned.append_items(read)
+  if !targets.is_empty() {
+    mut flows.push(Flow(addressed: addressed.copy(), read: read.copy(), targets: own targets))
+  }
+  mut steps.push(Step(mentioned: own mentioned, written: written))
+}
+
+fn describe_terminator(terminator: lowered.Terminator, steps: mut List[Step]) {
+  var read: List[UInt64] = []
+  var addressed: List[UInt64] = []
+  match terminator {
+    Goto(_) | Unreachable => {}
+    Branch(condition, ..) => {
+      collect_operand(condition.left, mut read, mut addressed)
+      collect_operand(condition.right, mut read, mut addressed)
+    }
+    Switch(value, ..) => collect_operand(value, mut read, mut addressed)
+    SwitchVariant(place, ..) => collect_place(place, is_addressed: false, read: mut read, addressed: mut addressed)
+    Return(value) => if value is Some(operand) {
+      collect_operand(operand, mut read, mut addressed)
+    }
+    Fail(failure: _, message, length, site: _, reported, trace) =>
+      collect_failure(message, length, reported, trace, mut read, mut addressed)
+  }
+  mut read.append_items(addressed)
+  mut steps.push(Step(mentioned: own read, written: None))
+}
+
+fn read_pointees(pointees: Map[UInt64, Set[UInt64]], local: UInt64) -> Set[UInt64] {
+  pointees.get(local).copy().unwrap_or(Set.with_capacity(0))
+}
+
+fn find_pointees(flows: List[Flow], candidates: Set[UInt64]) -> Map[UInt64, Set[UInt64]]
+  uses RunForever
+{
+  var pointees: Map[UInt64, Set[UInt64]] = Map.with_capacity(flows.length())
+  var changed = true
+  while changed {
+    changed = false
+    for flow in flows {
+      var reached: Set[UInt64] = Set.with_capacity(flow.addressed.length())
+      for source in flow.addressed {
+        if candidates.contains(source) {
+          mut reached.insert(source)
+        }
+        for pointee in read_pointees(pointees, source) {
+          mut reached.insert(pointee)
+        }
+      }
+      for source in flow.read {
+        for pointee in read_pointees(pointees, source) {
+          mut reached.insert(pointee)
+        }
+      }
+      var receivers: List[UInt64] = []
+      for target in flow.targets {
+        mut receivers.push(target)
+        for pointee in read_pointees(pointees, target) {
+          mut receivers.push(pointee)
+        }
+      }
+      for receiver in receivers {
+        var known = read_pointees(pointees, receiver)
+        let before = known.length()
+        for pointee in reached {
+          if pointee != receiver {
+            mut known.insert(pointee)
+          }
+        }
+        if known.length() != before {
+          mut pointees.insert(receiver, own known)
+          changed = true
+        }
+      }
+    }
+  }
+  pointees
+}
+
+fn list_used(step: Step, candidates: Set[UInt64], pointees: Map[UInt64, Set[UInt64]]) -> Set[UInt64] {
+  var used: Set[UInt64] = Set.with_capacity(step.mentioned.length())
+  for local in step.mentioned {
+    if candidates.contains(local) {
+      mut used.insert(local)
+    }
+    for pointee in read_pointees(pointees, local) {
+      mut used.insert(pointee)
+    }
+  }
+  used
+}
+
+fn read_live(sets: Map[UInt64, Set[UInt64]], block: UInt64) -> Set[UInt64] {
+  sets.get(block).copy().unwrap_or(Set.with_capacity(0))
+}
+
+fn widen_one(intervals: mut Map[UInt64, Interval], local: UInt64, position: UInt64) {
+  let widened = match intervals.get(local) {
+    Some(interval) => Interval(local: local, start: interval.start.min(position), end: interval.end.max(position))
+    None => Interval(local: local, start: position, end: position)
+  }
+  mut intervals.insert(local, widened)
+}
+
+fn widen(intervals: mut Map[UInt64, Interval], locals: Set[UInt64], position: UInt64) {
+  for local in locals {
+    widen_one(mut intervals, local, position)
+  }
+}
+
+fn list_intervals(
+  bodies: List[BlockBody],
+  blocks: List[UInt64],
+  candidates: Set[UInt64],
+) -> List[Interval]
+  uses Panic, RunForever
+{
+  var flows: List[Flow] = []
+  var steps_by_block: Map[UInt64, List[Step]] = Map.with_capacity(blocks.length())
+  for block in blocks {
+    var steps: List[Step] = []
+    if block < bodies.length() {
+      for located in bodies[block].statements {
+        describe_statement(located.statement, mut steps, mut flows)
+      }
+      if bodies[block].terminator is Some(located) {
+        describe_terminator(located.terminator, mut steps)
+      }
+    }
+    mut steps_by_block.insert(block, own steps)
+  }
+  let pointees = find_pointees(flows, candidates)
+
+  var used_by_step: Map[UInt64, List[Set[UInt64]]] = Map.with_capacity(blocks.length())
+  var generated: Map[UInt64, Set[UInt64]] = Map.with_capacity(blocks.length())
+  var killed: Map[UInt64, Set[UInt64]] = Map.with_capacity(blocks.length())
+  for block in blocks {
+    var block_used: List[Set[UInt64]] = []
+    var gen: Set[UInt64] = Set.with_capacity(8)
+    var kill: Set[UInt64] = Set.with_capacity(8)
+    for step in steps_by_block.get(block).copy().unwrap_or([]) {
+      let used = list_used(step, candidates, pointees)
+      for local in used {
+        if !kill.contains(local) {
+          mut gen.insert(local)
+        }
+      }
+      if step.written is Some(local) && candidates.contains(local) {
+        mut kill.insert(local)
+      }
+      mut block_used.push(own used)
+    }
+    mut used_by_step.insert(block, own block_used)
+    mut generated.insert(block, own gen)
+    mut killed.insert(block, own kill)
+  }
+
+  var successors: Map[UInt64, List[UInt64]] = Map.with_capacity(blocks.length())
+  for block in blocks {
+    var reachable_successors: List[UInt64] = []
+    if block < bodies.length() && bodies[block].terminator is Some(located) {
+      for target in lowered.list_successors(located.terminator) {
+        if blocks.contains(target) {
+          mut reachable_successors.push(target)
+        }
+      }
+    }
+    mut successors.insert(block, own reachable_successors)
+  }
+
+  var live_in: Map[UInt64, Set[UInt64]] = Map.with_capacity(blocks.length())
+  var live_out: Map[UInt64, Set[UInt64]] = Map.with_capacity(blocks.length())
+  var changed = true
+  while changed {
+    changed = false
+    for offset in 0..blocks.length() {
+      let block = match blocks.get(blocks.length() - 1 - offset) {
+        Some(found) => found
+        None => continue
+      }
+      var out: Set[UInt64] = Set.with_capacity(8)
+      for successor in successors.get(block).copy().unwrap_or([]) {
+        for local in read_live(live_in, successor) {
+          mut out.insert(local)
+        }
+      }
+      var into = read_live(generated, block)
+      let kill = read_live(killed, block)
+      for local in out {
+        if !kill.contains(local) {
+          mut into.insert(local)
+        }
+      }
+      if into.length() != read_live(live_in, block).length() {
+        changed = true
+      }
+      mut live_in.insert(block, own into)
+      mut live_out.insert(block, own out)
+    }
+  }
+
+  var intervals: Map[UInt64, Interval] = Map.with_capacity(candidates.length())
+  var position: UInt64 = 0
+  for block in blocks {
+    let steps = steps_by_block.get(block).copy().unwrap_or([])
+    let block_used = used_by_step.get(block).copy().unwrap_or([])
+    let first = position
+    position = position.saturating_add(steps.length())
+    var live = read_live(live_out, block)
+    for offset in 0..steps.length() {
+      let index = steps.length() - 1 - offset
+      let at = first.saturating_add(index)
+      widen(mut intervals, live, at)
+      if steps.get(index) is Some(step) && step.written is Some(local) && candidates.contains(local) {
+        widen_one(mut intervals, local, at)
+        mut live.remove(local)
+      }
+      if block_used.get(index) is Some(used) {
+        for local in used {
+          mut live.insert(local)
+        }
+      }
+      widen(mut intervals, live, at)
+    }
+  }
+  var listed: List[Interval] = []
+  for entry in intervals {
+    mut listed.push(entry.value.copy())
+  }
+  mut listed.sort_by_stable(fn(left, right) {
+    match left.start.compare(right.start) {
+      Equal => left.local.compare(right.local)
+      ordering => ordering
+    }
+  })
+  listed
+}
+
+fn assign_slots(
+  locals: List[LocalInfo],
+  bodies: List[BlockBody],
+  blocks: List[UInt64],
+  candidates: Set[UInt64],
+) -> Map[UInt64, UInt64]
+  uses Panic, RunForever
+{
+  var slots: Map[UInt64, UInt64] = Map.with_capacity(candidates.length())
+  var free: Map[lowered.Type, List[UInt64]] = Map.with_capacity(8)
+  var occupants: List[Occupant] = []
+  for interval in list_intervals(bodies, blocks, candidates) {
+    var still_occupied: List[Occupant] = []
+    for occupant in own occupants {
+      if occupant.end < interval.start {
+        mut free.get_or_insert(occupant.slot_type.copy(), default: []).push(occupant.slot)
+      } else {
+        mut still_occupied.push(own occupant)
+      }
+    }
+    occupants = own still_occupied
+    let local_type = get_local_info(locals, interval.local).lowered_type.copy()
+    let slot = match mut free.get_or_insert(local_type.copy(), default: []).pop() {
+      Some(found) => found
+      None => interval.local
+    }
+    mut slots.insert(interval.local, slot)
+    mut occupants.push(Occupant(end: interval.end, slot: slot, slot_type: own local_type))
+  }
+  slots
+}
