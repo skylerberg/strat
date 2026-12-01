@@ -647,6 +647,37 @@ let () =
             Harness.fail "answered %s" (String.concat "; " (List.map (String.concat ", ") answers))))
 
 let () =
+  Harness.test "a drain reports each stage from zero units to its total, and nothing at its end"
+    (fun () ->
+      let reports = ref [] in
+      Database.with_progress
+        (fun progress -> reports := progress :: !reports)
+        (fun () -> ignore (settle [] (Support.setup [ ("app.main", callee_and_caller) ])));
+      let reports = List.rev !reports in
+      let show = function
+        | Some ({ stage; completed; total } : Database.progress) ->
+            Printf.sprintf "%s %d/%d" (Database.Kind.show_activity stage) completed total
+        | None -> "nothing"
+      in
+      let shown = String.concat "; " (List.map show reports) in
+      (match List.rev reports with
+      | None :: _ -> ()
+      | _ -> Harness.fail "did not end with nothing: %s" shown);
+      List.iter
+        (function
+          | Some ({ completed; total; _ } : Database.progress) when completed > total ->
+              Harness.fail "reported more units than the total: %s" shown
+          | Some _ | None -> ())
+        reports;
+      List.iter
+        (fun completed ->
+          if
+            not
+              (List.mem
+                 (Some ({ stage = Check_body; completed; total = 2 } : Database.progress))
+                 reports)
+          then Harness.fail "did not report %d of the 2 checked bodies: %s" completed shown)
+        [ 0; 2 ]);
   Harness.test "a caller's checked body reads the callee's interface and not its body" (fun () ->
       expect_reads
         (check_text

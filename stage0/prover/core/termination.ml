@@ -1,7 +1,7 @@
 let is_datatype ty =
   match Types.strip_view ty with Named _ as ty -> Types.find_builtin ty = None | _ -> false
 
-let list_entry_values (entry : State.frame) (parameters : Mir.parameter list) =
+let list_entry_values (entry : State.symbolic_state) (parameters : Mir.parameter list) =
   List.concat
     (List.mapi
        (fun position (parameter : Mir.parameter) ->
@@ -20,21 +20,24 @@ let holds_inductive_type (environment : State.environment) ty =
   | Whole | Within -> true
   | Absent | Consumed | Out_of_reach _ -> false
 
-let find_induction_bound (frame : State.frame) (values : State.ranked_value list) =
+let find_induction_bound (symbolic_state : State.symbolic_state) (values : State.ranked_value list)
+    =
   match
     List.filter_map
       (fun (value : State.ranked_value) ->
-        if holds_inductive_type frame.environment value.type_ then
+        if holds_inductive_type symbolic_state.environment value.type_ then
           Some
-            (Models.rank frame.environment frame.query (Types.erase_views value.type_) value.value)
+            (Models.rank symbolic_state.environment symbolic_state.query
+               (Types.erase_views value.type_) value.value)
         else None)
       values
   with
   | [] -> None
   | first :: rest -> Some (List.fold_left Logic.larger first rest)
 
-let read_induction_bound (frame : State.frame) =
-  Option.bind frame.definition_entry (fun (entry : State.definition_entry) -> entry.induction_bound)
+let read_induction_bound (symbolic_state : State.symbolic_state) =
+  Option.bind symbolic_state.definition_entry (fun (entry : State.definition_entry) ->
+      entry.induction_bound)
 
 let is_in_proof_group (environment : State.environment) path =
   List.exists (Path.equal path) (environment.lookups.list_proof_group environment.node)
@@ -66,13 +69,15 @@ let makes_inductive_values (environment : State.environment) ~generics ~substitu
          | None, _ | _, None -> true)
        assumptions
 
-let rank_against_bound (frame : State.frame) ty value ~is_strict ~bound =
-  let rank = Models.rank frame.environment frame.query (Types.erase_views ty) value in
+let rank_against_bound (symbolic_state : State.symbolic_state) ty value ~is_strict ~bound =
+  let rank =
+    Models.rank symbolic_state.environment symbolic_state.query (Types.erase_views ty) value
+  in
   if is_strict then Logic.less rank bound else Logic.less_equal rank bound
 
-let find_law_induction_premise (frame : State.frame) (clauses : State.clauses) ~substitution ~inputs
-    =
-  let environment = frame.environment in
+let find_law_induction_premise (symbolic_state : State.symbolic_state) (clauses : State.clauses)
+    ~substitution ~inputs =
+  let environment = symbolic_state.environment in
   if environment.inductive_heads = [] then Some (Logic.Boolean true)
   else
     let interface = environment.lookups.interface in
@@ -92,7 +97,7 @@ let find_law_induction_premise (frame : State.frame) (clauses : State.clauses) ~
       assumes_group_laws && makes_inductive_values environment ~generics ~substitution assumptions
     then None
     else
-      Option.bind (read_induction_bound frame) (fun bound ->
+      Option.bind (read_induction_bound symbolic_state) (fun bound ->
           let compared =
             List.map2
               (fun (parameter : Mir.parameter) input ->
@@ -101,9 +106,10 @@ let find_law_induction_premise (frame : State.frame) (clauses : State.clauses) ~
                   ( Size_change.classify_holding interface ~heads:environment.inductive_heads ty,
                     assumes_group_laws )
                 with
-                | Whole, true -> Some (rank_against_bound frame ty input ~is_strict:true ~bound)
+                | Whole, true ->
+                    Some (rank_against_bound symbolic_state ty input ~is_strict:true ~bound)
                 | (Whole | Within), _ ->
-                    Some (rank_against_bound frame ty input ~is_strict:false ~bound)
+                    Some (rank_against_bound symbolic_state ty input ~is_strict:false ~bound)
                 | Out_of_reach _, true -> None
                 | (Absent | Consumed), _ | Out_of_reach _, false -> Some (Logic.Boolean true))
               clauses.parameters inputs
@@ -111,7 +117,7 @@ let find_law_induction_premise (frame : State.frame) (clauses : State.clauses) ~
           if List.mem None compared then None
           else Some (Logic.conjunction (List.filter_map Fun.id compared)))
 
-let enter_definition (start : State.frame) ~parameters =
+let enter_definition (start : State.symbolic_state) ~parameters =
   let at_entry = State.without_obligations start in
   let values = list_entry_values start parameters in
   State.with_definition_entry start
@@ -124,19 +130,21 @@ let enter_definition (start : State.frame) ~parameters =
       induction_bound = find_induction_bound start values;
     }
 
-let read_entry (frame : State.frame) =
-  match frame.definition_entry with
+let read_entry (symbolic_state : State.symbolic_state) =
+  match symbolic_state.definition_entry with
   | Some entry -> entry
   | None -> Facts.raise_bug "a recursive call is compared before the definition is entered"
 
 let reached_calls : (Source.origin * Path.t) list ref Private_state.key =
   Private_state.make_key (fun () -> ref [])
 
-let makes_size_change_obligations (frame : State.frame) =
-  frame.terminates && frame.makes_obligations && frame.environment.measures = []
+let makes_size_change_obligations (symbolic_state : State.symbolic_state) =
+  symbolic_state.terminates && symbolic_state.makes_obligations
+  && symbolic_state.environment.measures = []
 
-let oblige_call_without_decrease (frame : State.frame) location (call : Size_change.call) =
-  Obligations.oblige frame location
+let oblige_call_without_decrease (symbolic_state : State.symbolic_state) location
+    (call : Size_change.call) =
+  Obligations.oblige symbolic_state location
     (Recursion_without_smaller_part
        {
          call =
@@ -148,21 +156,21 @@ let oblige_call_without_decrease (frame : State.frame) location (call : Size_cha
                | Dictionary _ -> None);
            };
          passage = call.passage;
-         is_self_call = Path.equal call.callee frame.environment.node;
+         is_self_call = Path.equal call.callee symbolic_state.environment.node;
        })
     (Logic.Boolean false)
 
-let check_size_change (frame : State.frame) location ~origin ~callee =
-  if makes_size_change_obligations frame then
+let check_size_change (symbolic_state : State.symbolic_state) location ~origin ~callee =
+  if makes_size_change_obligations symbolic_state then
     match
       List.find_opt
         (fun (call : Size_change.call) -> call.origin = origin && Path.equal call.callee callee)
-        (Lazy.force frame.environment.termination).calls_without_decrease
+        (Lazy.force symbolic_state.environment.termination).calls_without_decrease
     with
     | Some call ->
-        let reached = Query.read_state frame.query reached_calls in
+        let reached = Query.read_private_state symbolic_state.query reached_calls in
         reached := (origin, callee) :: !reached;
-        oblige_call_without_decrease frame location call
+        oblige_call_without_decrease symbolic_state location call
     | None -> ()
 
 let is_rejected_at_its_call (environment : State.environment) (call : Size_change.call) =
@@ -170,16 +178,17 @@ let is_rejected_at_its_call (environment : State.environment) (call : Size_chang
   | Some (Inherited _, _) -> true
   | Some (Written _, _) | None -> false
 
-let reject_unreached_calls_without_decrease (frame : State.frame) =
-  let environment = frame.environment in
-  if makes_size_change_obligations frame then begin
-    let reached = !(Query.read_state frame.query reached_calls) in
+let reject_unreached_calls_without_decrease (symbolic_state : State.symbolic_state) =
+  let environment = symbolic_state.environment in
+  if makes_size_change_obligations symbolic_state then begin
+    let reached = !(Query.read_private_state symbolic_state.query reached_calls) in
     List.iter
       (fun (call : Size_change.call) ->
         if
           (not (List.mem (call.origin, call.callee) reached))
           && not (is_rejected_at_its_call environment call)
-        then oblige_call_without_decrease frame (Facts.locate frame call.origin) call)
+        then
+          oblige_call_without_decrease symbolic_state (Facts.locate symbolic_state call.origin) call)
       (Lazy.force environment.termination).calls_without_decrease
   end
 
@@ -190,35 +199,36 @@ let rec pair_measures before after =
       (entry :: rest_before, called :: rest_after)
   | _ -> ([], [])
 
-let compare_measures (frame : State.frame) ~(callee_entry : State.frame) callee_measures =
+let compare_measures (symbolic_state : State.symbolic_state) ~(callee_entry : State.symbolic_state)
+    callee_measures =
   let after =
     List.map (fun measure -> snd (Validity.read_specification callee_entry measure)) callee_measures
   in
-  let before, after = pair_measures (read_entry frame).entry_measures after in
+  let before, after = pair_measures (read_entry symbolic_state).entry_measures after in
   Logic.decreases_lexicographically before after
 
-let check_recursive_call (frame : State.frame) location ~origin ~path (clauses : State.clauses)
-    ~is_self_call ~(callee_entry : State.frame) =
-  match (frame.environment.measures, clauses.decreases) with
-  | [], [] -> check_size_change frame location ~origin ~callee:path
+let check_recursive_call (symbolic_state : State.symbolic_state) location ~origin ~path
+    (clauses : State.clauses) ~is_self_call ~(callee_entry : State.symbolic_state) =
+  match (symbolic_state.environment.measures, clauses.decreases) with
+  | [], [] -> check_size_change symbolic_state location ~origin ~callee:path
   | _ :: _, (_ :: _ as callee_measures) ->
-      Obligations.oblige frame location
+      Obligations.oblige symbolic_state location
         (Measure_may_not_decrease
            {
              call = { at = location; callee = None };
              measures =
                List.map
-                 (fun (measure : Mir.formula) -> Facts.quote frame.source measure.origin)
-                 frame.environment.measures;
+                 (fun (measure : Mir.formula) -> Facts.quote symbolic_state.source measure.origin)
+                 symbolic_state.environment.measures;
            })
-        (compare_measures frame ~callee_entry callee_measures)
+        (compare_measures symbolic_state ~callee_entry callee_measures)
   | ([], _ :: _ | _ :: _, []) when callee_entry.terminates ->
-      Obligations.oblige frame location
+      Obligations.oblige symbolic_state location
         (Recursion_may_not_end { call = { at = location; callee = Some path }; is_self_call })
         (Logic.Boolean false)
   | [], _ :: _ | _ :: _, [] -> ()
 
-let compute_rank (frame : State.frame) (ranks : State.ranked_value list)
+let compute_rank (symbolic_state : State.symbolic_state) (ranks : State.ranked_value list)
     (component : Size_change.component) =
   match component with
   | Level level -> Some (Logic.int level)
@@ -234,7 +244,8 @@ let compute_rank (frame : State.frame) (ranks : State.ranked_value list)
         match
           List.map
             (fun (rank : State.ranked_value) ->
-              Models.rank frame.environment frame.query (Types.erase_views rank.type_) rank.value)
+              Models.rank symbolic_state.environment symbolic_state.query
+                (Types.erase_views rank.type_) rank.value)
             (List.filter_map Fun.id found)
         with
         | [] -> Some (Logic.int 0)
@@ -249,13 +260,13 @@ let rec compare_ranks before after =
   | [], [] -> None
   | before, after -> Some (Logic.decreases_lexicographically before after)
 
-let find_ranked_premise (frame : State.frame) (clauses : State.clauses) ~callee
-    ~(callee_entry : State.frame) ~argument_at =
+let find_ranked_premise (symbolic_state : State.symbolic_state) (clauses : State.clauses) ~callee
+    ~(callee_entry : State.symbolic_state) ~argument_at =
   let compute path ranks ranking =
     Option.bind
       (Option.map snd (List.find_opt (fun (member, _) -> Path.equal member path) ranking))
       (fun components ->
-        let computed = List.map (compute_rank frame ranks) components in
+        let computed = List.map (compute_rank symbolic_state ranks) components in
         if List.exists Option.is_none computed then None else Some (List.filter_map Fun.id computed))
   in
   let callee_ranks =
@@ -267,51 +278,52 @@ let find_ranked_premise (frame : State.frame) (clauses : State.clauses) ~callee
            else [])
          clauses.parameters)
   in
-  Option.bind (Lazy.force frame.environment.termination).ranking (fun ranking ->
+  Option.bind (Lazy.force symbolic_state.environment.termination).ranking (fun ranking ->
       match
-        ( compute frame.environment.node (read_entry frame).entry_ranks ranking,
+        ( compute symbolic_state.environment.node (read_entry symbolic_state).entry_ranks ranking,
           compute callee callee_ranks ranking )
       with
       | Some before, Some after -> compare_ranks before after
       | _ -> None)
 
-let find_induction_premise (frame : State.frame) (clauses : State.clauses) ~callee
-    ~(callee_entry : State.frame) ~argument_at =
-  match (frame.environment.measures, clauses.decreases) with
+let find_induction_premise (symbolic_state : State.symbolic_state) (clauses : State.clauses) ~callee
+    ~(callee_entry : State.symbolic_state) ~argument_at =
+  match (symbolic_state.environment.measures, clauses.decreases) with
   | [], [] when callee_entry.terminates ->
-      find_ranked_premise frame clauses ~callee ~callee_entry ~argument_at
+      find_ranked_premise symbolic_state clauses ~callee ~callee_entry ~argument_at
   | _ :: _, (_ :: _ as callee_measures) ->
-      Some (compare_measures frame ~callee_entry callee_measures)
+      Some (compare_measures symbolic_state ~callee_entry callee_measures)
   | [], _ | _, [] -> None
 
-let find_recursive_callee (frame : State.frame) location group_member =
+let find_recursive_callee (symbolic_state : State.symbolic_state) location group_member =
   let reject target impl =
-    Obligations.oblige frame location
+    Obligations.oblige symbolic_state location
       (Recursion_through_impl { call = { at = location; callee = Some target }; impl })
       (Logic.Boolean false);
     None
   in
   match group_member with
-  | Some target when frame.makes_obligations -> (
-      match Interface.find_form_origin frame.environment.lookups.interface target with
-      | Some (Inherited _, _) when frame.terminates -> reject target Inherits
+  | Some target when symbolic_state.makes_obligations -> (
+      match Interface.find_form_origin symbolic_state.environment.lookups.interface target with
+      | Some (Inherited _, _) when symbolic_state.terminates -> reject target Inherits
       | Some ((Written _ | Inherited _), _) | None -> Some target)
   | Some _ | None -> None
 
-let reject_uncompared_recursion (frame : State.frame) location recursive_callee =
-  if frame.terminates then
+let reject_uncompared_recursion (symbolic_state : State.symbolic_state) location recursive_callee =
+  if symbolic_state.terminates then
     Option.iter
       (fun callee ->
-        Obligations.oblige frame location
+        Obligations.oblige symbolic_state location
           (Uncompared_recursion { call = { at = location; callee = Some callee } })
           (Logic.Boolean false))
       recursive_callee
 
-let reject_recursion_through_higher_order_argument (frame : State.frame) location
+let reject_recursion_through_higher_order_argument (symbolic_state : State.symbolic_state) location
     (statement : Mir.statement) =
-  let environment = frame.environment in
+  let environment = symbolic_state.environment in
   let reject recursion =
-    Obligations.oblige frame location (Recursion_through_argument recursion) (Logic.Boolean false)
+    Obligations.oblige symbolic_state location (Recursion_through_argument recursion)
+      (Logic.Boolean false)
   in
   let reject_passing (argument : Call_edges.higher_order_argument) code =
     let recursive =
@@ -328,7 +340,9 @@ let reject_recursion_through_higher_order_argument (frame : State.frame) locatio
     | Dictionary | Function_value _ ->
         List.iter
           (fun callee ->
-            check_size_change frame location ~origin:(Call_edges.locate_call statement) ~callee)
+            check_size_change symbolic_state location
+              ~origin:(Call_edges.locate_call statement)
+              ~callee)
           code
     | Handler -> ());
     (match argument with
@@ -347,27 +361,28 @@ let reject_recursion_through_higher_order_argument (frame : State.frame) locatio
             (fun (node : Path.t) -> match node with Method { owner; _ } -> Some owner | _ -> None)
             recursive))
   in
-  if frame.terminates && frame.makes_obligations then
+  if symbolic_state.terminates && symbolic_state.makes_obligations then
     List.iter
       (fun (edge : Call_edges.edge) ->
         match edge with Calls _ -> () | Passes { argument; code } -> reject_passing argument code)
-      (Call_edges.list_statement_edges environment.lookups.interface frame.substitution statement)
+      (Call_edges.list_statement_edges environment.lookups.interface symbolic_state.substitution
+         statement)
 
-type loop_measure = { read : State.frame -> Logic.term list; at_head : Logic.term list }
+type loop_measure = { read : State.symbolic_state -> Logic.term list; at_head : Logic.term list }
 
 let find_written_measures (clauses : Mir.loop_clause list) =
   List.find_map (function Mir.Decreases measures -> Some measures | _ -> None) clauses
 
-let read_measures (at : State.frame) measures =
+let read_measures (at : State.symbolic_state) measures =
   List.map
     (fun measure -> snd (Validity.read_specification (State.without_obligations at) measure))
     measures
 
-let make_comparison_measure (head : State.frame) measure_operands =
+let make_comparison_measure (head : State.symbolic_state) measure_operands =
   match measure_operands with
   | Some (comparison, read_operands) when head.terminates ->
       Some
-        (fun (at : State.frame) ->
+        (fun (at : State.symbolic_state) ->
           let left, right = read_operands (State.without_obligations (State.stop_counting at)) in
           let distance from into = Logic.subtract into from in
           let through distance = Logic.add distance (Logic.int 1) in
@@ -379,7 +394,7 @@ let make_comparison_measure (head : State.frame) measure_operands =
           | Equal | Not_equal -> Facts.raise_bug "an equality gives a loop its measure")
   | Some _ | None -> None
 
-let read_loop_measure ?implicit (clauses : Mir.loop_clause list) ~(head : State.frame) =
+let read_loop_measure ?implicit (clauses : Mir.loop_clause list) ~(head : State.symbolic_state) =
   let read =
     match find_written_measures clauses with
     | Some written -> Some (fun at -> read_measures at written)
@@ -387,18 +402,18 @@ let read_loop_measure ?implicit (clauses : Mir.loop_clause list) ~(head : State.
   in
   Option.map (fun read -> { read; at_head = read head }) read
 
-let require_measure (frame : State.frame) location ~loop ~is_measured =
-  if frame.terminates && not is_measured then
-    match Obligations.find_ruled_out frame with
+let require_measure (symbolic_state : State.symbolic_state) location ~loop ~is_measured =
+  if symbolic_state.terminates && not is_measured then
+    match Obligations.find_ruled_out symbolic_state with
     | Some { capability = Built_in Run_forever; condition } ->
-        Obligations.oblige frame location
+        Obligations.oblige symbolic_state location
           (Unmeasured_loop_where_ruled_out { condition })
           (Logic.Boolean false)
     | Some _ | None -> Facts.raise_bug "%s has no measure in a body that terminates" loop
 
-let check_loop_measure (frame : State.frame) location measure =
+let check_loop_measure (symbolic_state : State.symbolic_state) location measure =
   Option.iter
     (fun measure ->
-      Obligations.oblige frame location Loop_measure_may_not_decrease
-        (Logic.decreases_lexicographically measure.at_head (measure.read frame)))
+      Obligations.oblige symbolic_state location Loop_measure_may_not_decrease
+        (Logic.decreases_lexicographically measure.at_head (measure.read symbolic_state)))
     measure
