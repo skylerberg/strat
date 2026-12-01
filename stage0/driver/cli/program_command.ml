@@ -87,7 +87,9 @@ let build_program ?output snapshot packages (profile : Backend.profile) ~skip_pr
   | Development -> ());
   let backend = Workspace_backend.create snapshot lookups profile in
   let output = Option.value output ~default:(Backend.make_program_path backend) in
-  match Backend.build_program backend ~main ~output ~is_kept with
+  let built = Backend.build_program backend ~main ~output ~is_kept in
+  Output.end_stage ();
+  match built with
   | Error failure -> Outcome.raise_cannot_run "%s" (Backend.describe_failure backend failure)
   | Ok () -> (output, report)
 

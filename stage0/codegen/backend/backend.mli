@@ -35,6 +35,7 @@ end
 
 type progress =
   | Compiling of { compiled : int; total : int }
+  | Linking of { objects : int }
   | Evaluating of { evaluations : int }
   | Running of { tests : int }
   | Started of { test : int }

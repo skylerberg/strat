@@ -12,6 +12,7 @@ type 'value ran = 'value Lowering.ran =
 
 type progress =
   | Compiling of { compiled : int; total : int }
+  | Linking of { objects : int }
   | Evaluating of { evaluations : int }
   | Running of { tests : int }
   | Started of { test : int }
@@ -249,8 +250,10 @@ let rec build ?(tests = false) ?dsym_bundle backend ~roots ~startup ~output =
   in
   match
     C_compiler.build_executable
-      ~report_progress:(fun compiled total ->
-        backend.report_progress (Compiling { compiled; total }))
+      ~report_progress:(function
+        | C_compiler.Compiling { compiled; total } ->
+            backend.report_progress (Compiling { compiled; total })
+        | C_compiler.Linking { objects } -> backend.report_progress (Linking { objects }))
       ?dsym_bundle backend.c_compiler backend.profile ~sources ~output
   with
   | Ok () -> ()
