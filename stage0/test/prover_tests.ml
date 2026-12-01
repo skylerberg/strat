@@ -285,9 +285,26 @@ let () =
       expect_proven Fixtures.Prover.nodes_and_blocks_equal_through_each_other);
   Harness.test "the laws of `Ordered` and `Hash` for a type that holds itself are proven" (fun () ->
       expect_proven Fixtures.Prover.tree_compare_stating_its_comparison_of_children;
-      expect_proven Fixtures.Prover.tree_hash_stating_its_hash_of_children);
+      expect_proven Fixtures.Prover.tree_hash_hinting_the_words_it_writes);
   Harness.test "the laws of derived `Hash` over mutually recursive types are proven" (fun () ->
       expect_proven Fixtures.Prover.derived_hash_over_mutually_recursive_types);
+  Harness.test "an assertion in a law proof is checked" (fun () ->
+      expect_not_proven Fixtures.Prover.law_proof_asserting_a_false_condition "prover.assertion");
+  Harness.test "a slice of a sequence's slice is a sequence" (fun () ->
+      expect_proven Fixtures.Prover.slice_of_a_sequence_slice);
+  Harness.test "a derived `Hash` encodes a string's length before its bytes" (fun () ->
+      expect_proven Fixtures.Prover.derived_hash_of_a_string_and_a_list);
+  Harness.test "a derived `Hash` of a record without fields writes no words" (fun () ->
+      expect_proven Fixtures.Prover.derived_hash_of_a_record_without_fields);
+  Harness.test
+    "the laws of a derived `Hash` over a sum of fieldless variants and variants with large fields \
+     are proven" (fun () ->
+      expect_proven Fixtures.Prover.derived_hash_of_a_sum_of_fieldless_and_field_variants);
+  Harness.test "an encoding that skips a field breaks the injective law of `Encode`" (fun () ->
+      expect_not_proven Fixtures.Prover.hash_writing_one_of_two_fields "prover.law"
+        ~says:"Encode.encoding_is_injective");
+  Harness.test "a `hash` that writes other words than its encoding breaks its contract" (fun () ->
+      expect_not_proven Fixtures.Prover.hash_writing_other_words_than_its_encoding "prover.ensures");
   Harness.test
     "the derived laws of a type that holds itself in a field are proven from that field's validity"
     (fun () -> expect_proven Fixtures.Prover.derived_laws_over_a_field_whose_type_holds_itself);
@@ -299,7 +316,7 @@ let () =
   Harness.test "a law proof learns nothing of laws assumed for a value no smaller than its own"
     (fun () ->
       expect_codes Fixtures.Prover.tree_law_proof_comparing_a_list_of_the_value
-        [ "prover.law"; "prover.law" ]);
+        [ "prover.assertion"; "prover.law"; "prover.law" ]);
   Harness.test "the laws of an impl depend on the methods that its laws call" (fun () ->
       expect_codes Fixtures.Prover.equal_stated_through_a_compare_that_breaks_its_laws
         [ "prover.law"; "prover.law" ]);
@@ -482,6 +499,38 @@ let () =
           if not (state.is_proven && state.trusts_compiled_code) then
             Harness.fail "the ensures is not proven by the evaluation of `lib.main.four`"
       | states -> Harness.fail "%d states" (List.length states));
+  Harness.test "a project evaluates no assertion by evaluation of a package that it loads"
+    (fun () ->
+      let standard = Workspace.For_testing.load_standard_package_database () in
+      let library = Filename.concat (Harness.make_scratch_directory "library") "library.sqlite" in
+      Database.build_package ~loaded:[ standard ]
+        (List.hd
+           (Support.setup
+              [
+                ( "lib.main",
+                  "fn twice(value: UInt64) -> UInt64 {\n\
+                  \  value.saturating_add(value)\n\
+                   }\n\n\
+                   public theorem four_is_twice_two()\n\
+                  \  ensures twice(2) == 4\n\
+                   {\n\
+                  \  assert twice(2) == 4 by evaluation\n\
+                   }\n" );
+              ]))
+        ~into:library;
+      let database =
+        Database.create ~loaded:[ standard; library ]
+          (Support.setup
+             ~dependencies:[ ("app", "lib") ]
+             [ ("app.main", "fn f() -> UInt64 {\n  4\n}\n") ])
+      in
+      match
+        Database.For_testing.list_evaluation_roots database
+          (In_files [ Support.parse_file "app.main" ])
+      with
+      | [] -> ()
+      | roots ->
+          Harness.fail "evaluates %s" (String.concat ", " (List.map Lowered.Item.to_string roots)));
   Harness.test "a proof that needs the value of an unfinished constant says that it has none"
     (fun () ->
       Support.expect_one_diagnostic ~check
@@ -1189,22 +1238,6 @@ let couple = Fixtures.Prover.couple
 let () =
   Harness.test "a lending method keeps its contract on each path that lends" (fun () ->
       expect_proven couple);
-  let make_tagged_source ensures =
-    Fixtures.Prover.pair_tagged_signature ^ ensures
-    ^ "{\n  Tagged(tag: 0, value: mut self.second)\n}\n"
-  in
-  Harness.test "a constructor lent `mut` does not mutate a field of `self` that it does not lend"
-    (fun () -> expect_proven (make_tagged_source "  ensures self.first == old(self.first)\n"));
-  Harness.test "a caller's mutation of a constructor lent `mut` is written to the lent field"
-    (fun () ->
-      expect_not_proven
-        (make_tagged_source "  ensures self.second == old(self.second)\n")
-        "prover.ensures");
-  Harness.test "a caller of a method that lends a constructor `mut` can rely on its `ensures`"
-    (fun () ->
-      expect_proven
-        (make_tagged_source "  ensures self.first == old(self.first)\n"
-        ^ Fixtures.Prover.pair_first_kept_through_a_lent_constructor));
   Harness.test "a caller's mutation of a part lent `mut` is its `final(result)`" (fun () ->
       expect_proven Fixtures.Prover.cell_part_lent_mut);
   Harness.test
@@ -1467,6 +1500,13 @@ let () =
      (fun () ->
        Support.expect_one_diagnostic ~check ~others:[ counter ]
          Fixtures.Prover.counter_built_by_another_module "prover.invariant"));
+  (let limits = ("app.limits", Fixtures.Prover.clamp_with_a_private_ensures) in
+   Harness.test "an ensures clause that names a private definition holds in its own module"
+     (fun () -> Support.expect_no_diagnostics ~check [ limits ]);
+   Harness.test "another module does not know an ensures clause that names a private definition"
+     (fun () ->
+       Support.expect_one_diagnostic ~check ~others:[ limits ]
+         Fixtures.Prover.clamp_read_by_another_module "prover.ensures"));
   Harness.test "building a value must meet its invariant" (fun () ->
       expect_not_proven (span ^ Fixtures.Prover.span_built_without_its_invariant) "prover.invariant");
   Harness.test "building a value that meets its invariant" (fun () ->
@@ -1840,9 +1880,25 @@ let () =
   Harness.test "a specification learns nothing from a method of a bound that may abort" (fun () ->
       expect_codes Fixtures.Prover.specification_naming_a_method_of_a_bound_that_aborts
         [ "prover.assertion" ]);
+  Harness.test "an expected bound holds when the plain bound's average over the seed is below it"
+    (fun () -> expect_proven Fixtures.Prover.expected_cost_of_a_constant_bound);
+  Harness.test "an expected bound needs a proof that the plain bound's average is below it"
+    (fun () -> expect_codes Fixtures.Prover.expected_cost_without_an_average [ "prover.cost" ]);
+  Harness.test "an expected bound needs a plain bound to average" (fun () ->
+      expect_codes Fixtures.Prover.expected_cost_without_a_plain_bound [ "prover.cost" ]);
+  Harness.test "an expected bound averages a plain bound that names the seed" (fun () ->
+      expect_proven Fixtures.Prover.expected_cost_of_a_bound_on_the_seed);
+  Harness.test "an expected bound averages only the factors that name the seed" (fun () ->
+      expect_proven Fixtures.Prover.expected_cost_of_a_scaled_bound_on_the_seed);
+  Harness.test "an expected bound holds when only the average of the plain bound is known"
+    (fun () -> expect_proven Fixtures.Prover.expected_cost_known_only_on_average);
+  Harness.test "a call costs at most the least of its callee's plain bounds" (fun () ->
+      expect_proven Fixtures.Prover.call_charged_the_least_of_its_callees_bounds);
   Harness.test "a specification learns nothing from a function value that may abort" (fun () ->
       expect_codes Fixtures.Prover.specification_applying_a_function_value_that_aborts
         [ "prover.assertion"; "prover.assertion" ]);
+  Harness.test "a specification applies a lambda that calls a specification-only function value"
+    (fun () -> expect_proven Fixtures.Prover.lambda_calling_a_specification_function_value);
   Harness.test "a function that never returns, passed for a parameter, gives its caller no fact"
     (fun () ->
       expect_codes Fixtures.Prover.function_that_never_returns_passed_for_a_parameter
@@ -3707,6 +3763,7 @@ let () =
         Logic.prune
           ~find_signature:(fun _ -> None)
           ~list_axioms:(fun _ -> [])
+          ~is_written:(fun _ -> false)
           {
             declarations =
               [

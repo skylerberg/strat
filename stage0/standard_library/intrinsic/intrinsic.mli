@@ -49,6 +49,7 @@ type buffer =
   | Storage_empty
   | Storage_with_capacity
   | Storage_length
+  | Storage_at
   | Storage_capacity
   | Storage_set_capacity
   | Storage_lengthen
@@ -66,8 +67,6 @@ type buffer =
   | Array_model
   | Storage_address
 
-type lend = Storage_at
-
 type runtime =
   | Crash
   | Handle_from
@@ -76,6 +75,7 @@ type runtime =
   | Run_test
   | Report_tests_to
   | Live_blocks
+  | Seed_part
   | Environment_entry
   | Coroutine_start
   | Coroutine_resume
@@ -89,7 +89,7 @@ type runtime =
   | Libc of Libc.function_
   | Libc_number of Libc.number
 
-type operation = Scalar of scalar | Buffer of buffer | Lend of lend | Runtime of runtime
+type operation = Scalar of scalar | Buffer of buffer | Runtime of runtime
 
 val operations : operation list
 val show_operation : operation -> string

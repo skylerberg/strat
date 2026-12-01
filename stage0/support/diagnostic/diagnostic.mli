@@ -54,11 +54,12 @@ module Code : sig
     | Misplaced_tuple
     | Misplaced_visibility
     | Misplaced_self
-    | Lends_own
+    | Lends_without_mut
     | Repeated_clause
     | Cost_word
     | Loop_cost_bound
     | Amortized_bound
+    | Expected_bound
     | Function_type_cost_bound
     | Function_type_names
     | Misplaced_callback_contract
@@ -129,6 +130,7 @@ module Code : sig
     | Missing_mode
     | Redundant_mode
     | Wrong_mode
+    | Lent_value
     | Unknown_member
     | Ambiguous_method
     | Ambiguous_associated
@@ -198,7 +200,6 @@ module Code : sig
     | Implements_built_in_capability
     | Impl_uses
     | Impl_modifies
-    | Not_viewable
     | Unknown_associated_type
     | Unknown_associated_capability
     | Not_a_field_path
@@ -237,7 +238,6 @@ module Code : sig
     | Data_race
     | Lent_part_escapes
     | Lends_other_parameter
-    | Lent_mut_in_variant
     | Needs_lent_mut
     | Task_outlives_view
     | Undeclared_change

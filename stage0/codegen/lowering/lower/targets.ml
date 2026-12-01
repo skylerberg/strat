@@ -48,7 +48,12 @@ let convert_operand state (mode : Language.Mode.t) ty (place : Lowered.place)
       | Own -> Some (Lowering.make_owned_operand state place ty)
       | Read | Mut -> Some (Copy place))
 
-let pass state (mode : Language.Mode.t) ty place =
+let pass (state : Lowering.state) (mode : Language.Mode.t) ty place =
+  let place =
+    match Memory_layout.find_view_target state.context.env ty with
+    | Some _ -> place
+    | None -> Lowering.read_through_view state place
+  in
   convert_operand state mode ty place (Convention.classify_parameter state.context.env mode ty)
 
 let raise_lending_capability_method capability name =
@@ -397,33 +402,33 @@ let lower_literal state ty (literal : literal) : Lowered.operand =
   | Float_value value, Float32 -> Constant (Float32 (Int32.bits_of_float value))
   | _ -> Definitions.raise_bug "a literal of type %s" (Ground.to_string ty)
 
-let rec make_static_literal monomorphic (ty : Ground.ty) (literal : Language.Literal.t) :
+let rec make_static_literal env (ty : Ground.ty) (literal : Language.Literal.t) :
     Lowered.static_value =
   let make_elements element : Lowered.static_value list =
     match literal with
     | Text text ->
         List.init (String.length text) (fun index ->
             Lowered.Static_scalar (Integer (UInt8, Z.of_int (Char.code text.[index]))))
-    | Elements elements -> List.map (make_static_literal monomorphic element) elements
+    | Elements elements -> List.map (make_static_literal env element) elements
   in
   match Storage.find_storage_element ty with
   | Some element ->
       let elements = make_elements element in
       Static_storage { element; elements; capacity = List.length elements }
   | None -> (
-      match Monomorphic.compute_shape monomorphic ty with
+      match Memory_layout.compute_shape env ty with
       | Record [ (field, Typed part) ] ->
-          Static_record [ (field, make_static_literal monomorphic part literal) ]
+          Static_record [ (field, make_static_literal env part literal) ]
       | _ -> Definitions.raise_bug "a literal of type %s" (Ground.to_string ty))
 
 let lower_literal_place (state : Lowering.state) (ty : Ground.ty) literal =
   let built = Lowering.allocate_local state (Value ty) in
   Emit_c.Ir_builder.emit state.builder
-    (Assign (built, Data { ty; value = make_static_literal state.context.monomorphic ty literal }));
+    (Assign (built, Data { ty; value = make_static_literal state.context.env ty literal }));
   built
 
-let read_list_parts monomorphic ty =
-  match Monomorphic.compute_shape monomorphic ty with
+let read_list_parts env ty =
+  match Memory_layout.compute_shape env ty with
   | Record [ (field, Typed storage) ] -> (
       match Storage.find_storage_element storage with
       | Some element -> (field, storage, element)
@@ -431,7 +436,7 @@ let read_list_parts monomorphic ty =
   | _ -> Definitions.raise_bug "%s is not a list" (Ground.to_string ty)
 
 let lower_borrowed_sequence (state : Lowering.state) (sequence : Ground.ty) ~buffer ~length =
-  let field, storage, _ = read_list_parts state.context.monomorphic sequence in
+  let field, storage, _ = read_list_parts state.context.env sequence in
   let borrowed_storage = Lowering.allocate_local state (Value storage) in
   Emit_c.Ir_builder.emit state.builder
     (Assign (borrowed_storage, Storage.build_borrowed storage ~buffer ~length));

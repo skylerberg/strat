@@ -53,7 +53,7 @@ let rec render_place (emission : Emission.t) fc (place : Lowered.place) :
     | Static { item; ty } ->
         let symbol = Emission.render_item emission item in
         Emission.declare_prototype emission symbol
-          (Text "extern const "
+          (Text "extern "
           ++ C_types.render_value_type emission.types ty
           ++ Text " " ++ symbol ++ Text ";\n");
         (symbol, Lowered.Value ty)
@@ -158,7 +158,6 @@ let classify_scalar (emission : Emission.t) : Lowered.ty -> Memory_layout.scalar
       | _ -> C_runtime.raise_bug "an operator on %s, which is not a scalar" (Ground.to_string ty))
   | Raw scalar -> scalar
   | Pointer _ | Environment _ | Evidence _ -> Pointer Opaque
-  | Lend | Lend_mark -> C_runtime.raise_bug "an operator on a lend's record"
   | Trace -> C_runtime.raise_bug "an operator on a link of the call chain"
   | Capabilities _ -> C_runtime.raise_bug "an operator on a table of capabilities"
 

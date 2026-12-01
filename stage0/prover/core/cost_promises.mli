@@ -30,3 +30,12 @@ val check_promise :
   at:State.symbolic_state ->
   location:Obligation.location ->
   unit
+
+val check_expected_promise :
+  State.symbolic_state ->
+  at:State.symbolic_state ->
+  location:Obligation.location ->
+  written_in:State.source ->
+  costs:Mir.cost list ->
+  Mir.cost ->
+  unit

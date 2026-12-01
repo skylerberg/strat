@@ -240,7 +240,7 @@ let find_run (database : Tracker.t) (recorder : Tracker.recorder) interface eval
       Some (Evaluated (make_value (Lowering.Encoding.decode env ty encoded)))
   | _, Some (Value (Unfinished stop)) -> Some (Unfinished stop)
   | _, Some (Value (Stopped stop)) -> Some (Failed stop)
-  | _, (Some (Value (Ran _) | Failed | Blocked) | None) -> None
+  | _, (Some (Value (Ran _ | Computed_at_start) | Failed | Blocked) | None) -> None
 
 let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Lookups.t =
   let names = make_names database recorder in
@@ -259,7 +259,7 @@ let make_proof (database : Tracker.t) (recorder : Tracker.recorder) : Prover.Loo
     list_proof_group = list_group database recorder Facts.proof_group;
     may_abort = may_abort database recorder;
     list_contained = names.list_contained;
-    is_private = (fun key -> (names.read_declaration key).visibility = Names.Private);
+    read_visibility = (fun key -> (names.read_declaration key).visibility);
     find_run = find_run database recorder interface;
   }
 

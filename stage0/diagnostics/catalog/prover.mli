@@ -132,6 +132,7 @@ type obligation =
   | Unreachable_reached
   | May_not_return_under_no_allocation of returning
   | Cost_promise of { promise : promise; unstated : (Path.t * Types.ty) list }
+  | Expected_cost_promise of { clause : quoted; plain : quoted option }
   | Impl_precondition of { clause : quoted }
   | Trait_precondition of { clause : quoted }
   | Impl_callback_requires of { parameter : string; clause : quoted }

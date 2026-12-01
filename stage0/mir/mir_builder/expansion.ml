@@ -239,9 +239,9 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
             | Some _, None | None, Some _ ->
                 raise_bug "a `provide` block whose value and whose end disagree")
         | Resume _ -> raise_bug "a resumption that follows no task group"
-        | Yield { mode; part } ->
+        | Yield part ->
             let resume = take_fresh_number () in
-            close current (Yield { mode; part; resume }) origin;
+            close current (Yield { part; resume }) origin;
             emit_rest resume
         | Jump jump ->
             let terminator, left_provides =

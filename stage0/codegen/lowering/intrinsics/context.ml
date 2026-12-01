@@ -37,6 +37,15 @@ let set context rvalue =
     (fun destination -> Emit_c.Ir_builder.emit context.builder (Assign (destination, rvalue)))
     context.destination
 
+let is_view_pointer_destination context =
+  match context.destination with
+  | Some { root = Local local; projections = [] } -> (
+      match Emit_c.Ir_builder.lookup_local_type context.builder local with
+      | Value ty -> Option.is_some (Memory_layout.find_view_target context.env ty)
+      | Pointer _ -> true
+      | _ -> false)
+  | Some _ | None -> false
+
 let read_argument context position = List.nth context.arguments position
 let read_operand context position = make_operand (read_argument context position)
 let read_place context position = extract_place (read_argument context position)

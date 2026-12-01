@@ -74,6 +74,7 @@ let lower (context : Context.t) (runtime : Intrinsic.runtime) =
         ]
   | Report_tests_to -> call Report_tests_to [ read_operand 0 ]
   | Live_blocks -> call ?result:destination Live_blocks []
+  | Seed_part -> call ?result:destination Seed_part [ read_operand 0 ]
   | System_is_os os -> set (Use (Constant (Bool ((Memory_layout.system env).os = os))))
   | System_is_architecture architecture ->
       set (Use (Constant (Bool ((Memory_layout.system env).architecture = architecture))))
