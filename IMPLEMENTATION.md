@@ -149,6 +149,21 @@ develop as well as make it easier to bootstrap the compiler in parts.
   the path of one branch, where it is located and can be refuted, and a
   value moved on one branch needs no drop flag.
 
+### Progress
+
+- **A command shows its progress on one status line.** The database
+  reports the stage that it drains, with the units done and the stage's
+  total, and the backend reports the C files that it has compiled. `Output`
+  draws the line on standard error when that is a terminal and the command
+  writes no JSON.
+- **Printing erases the status line first.** `Output.print` and
+  `Output.eprint` erase a drawn line, and `execute` erases it when the
+  command ends, so no command clears it.
+- **The database reports a stage at its start, at each percent of its
+  units, and at its end.** A background process sends each report to its
+  client, so a report for each unit would send a message for each unit of
+  the program.
+
 ### The prover
 
 - **The cost modules hold the rules of cost checking.** A cost is ghost
@@ -1023,6 +1038,31 @@ Every stage of stage0 is tested the same way:
 
 stage1 follows the structure of the program rather than the units of
 stage0's database.
+
+### Syntax tree
+
+- **A container holds its methods.** `Trait`, `Impl` and `Capability`
+  keep their methods in `methods: List[Definition]`, and the parser parses
+  each method where it appears.
+- **A definition numbers its own nodes.** A method's node ids index the
+  method's span table, not its container's. A walk over a definition's
+  nodes therefore never descends into `methods`; each method is walked as a
+  definition of its own.
+- **A definition carries what later stages read about its syntax.**
+  `Definition.spans` gives each node's span in the file,
+  `Definition.broken_parts` lists the parts that hold a syntax error, and
+  `Definition.resolved_names` maps a name in derived code to the item it
+  names, so the name resolves to that item whatever the file imports.
+
+### Progress
+
+- **A pass reports its progress to a callback that the driver passes.**
+  The callback uses the driver's capabilities through `uses generic
+  Granted`, so a package needs no grant of `Console` to report.
+- **The driver's status line redraws at each hundredth of a pass's
+  units.** A lambda cannot mutate a variable that it captures, so the
+  callback keeps no record of what it drew. It draws when the count of
+  units done is a multiple of a hundredth of the total.
 
 ### Declarations
 

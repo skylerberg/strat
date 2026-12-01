@@ -75,7 +75,7 @@ let rec scan_interpolation (cursor : Cursor.t) ~scan ~nesting ~delimiter_length 
   else begin
     cursor.position <- start + delimiter_length;
     cursor.previous <- None;
-    let braces = ref 0 and count = ref 0 in
+    let count = ref 0 in
     let finished = ref false and closed = ref false and ending = ref Cursor.Closed in
     let make_end_of_input position =
       Layout.End
@@ -86,7 +86,7 @@ let rec scan_interpolation (cursor : Cursor.t) ~scan ~nesting ~delimiter_length 
           ends_unterminated = !ending = Unterminated;
         }
     in
-    let read_next_input () =
+    let read_next_input ~has_open_curly =
       if !finished then make_end_of_input cursor.position
       else
         match scan cursor ~inline:true ~nesting:(nesting + 1) with
@@ -97,15 +97,11 @@ let rec scan_interpolation (cursor : Cursor.t) ~scan ~nesting ~delimiter_length 
             finished := true;
             ending := Unterminated;
             make_end_of_input cursor.position
-        | Token { kind = Punctuation (Close Curly); start = brace; _ } when !braces = 0 ->
+        | Token { kind = Punctuation (Close Curly); start = brace; _ } when not has_open_curly ->
             finished := true;
             closed := true;
             make_end_of_input brace
         | Token token ->
-            (match token.kind with
-            | Punctuation (Open Curly) -> incr braces
-            | Punctuation (Close Curly) -> decr braces
-            | _ -> ());
             incr count;
             if token.ending = Unterminated then begin
               finished := true;
