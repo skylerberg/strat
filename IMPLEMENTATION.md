@@ -1179,10 +1179,13 @@ deterministic, and compares no golden file. Its form follows from Truss:
   does, and take milliseconds. A probe that needs the whole standard
   library loads it from disk and takes about two seconds, almost all of
   it in declaring, resolving, and elaborating the library.
-- **CI runs `truss test` on each package that has a test file,** with
-  stage0's compiler, in `.github/scripts/stage1-tests.sh`. A test that uses
-  at most `Panic` and `RunForever` is cached until the code it reaches
-  changes.
+- **CI runs `truss test --skip-proofs` on each package that has a test
+  file,** with stage0's compiler, in `.github/scripts/stage1-tests.sh`. The
+  `probes` package reaches nearly every stage1 package, and a check that
+  proves them all from a cold database takes about half an hour, the job's
+  limit. The proofs of a stage1 change are the local `truss test` that
+  AGENTS.md describes. A test that uses at most `Panic` and `RunForever` is
+  cached until the code it reaches changes.
 - **A check of a package checks the test files of its dependencies.**
   `truss check -C stage1/toolchain/driver` checks the tests of every
   package that the driver reaches, but not those of `probes`, which no
