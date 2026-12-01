@@ -1500,6 +1500,13 @@ let () =
      (fun () ->
        Support.expect_one_diagnostic ~check ~others:[ counter ]
          Fixtures.Prover.counter_built_by_another_module "prover.invariant"));
+  (let limits = ("app.limits", Fixtures.Prover.clamp_with_a_private_ensures) in
+   Harness.test "an ensures clause that names a private definition holds in its own module"
+     (fun () -> Support.expect_no_diagnostics ~check [ limits ]);
+   Harness.test "another module does not know an ensures clause that names a private definition"
+     (fun () ->
+       Support.expect_one_diagnostic ~check ~others:[ limits ]
+         Fixtures.Prover.clamp_read_by_another_module "prover.ensures"));
   Harness.test "building a value must meet its invariant" (fun () ->
       expect_not_proven (span ^ Fixtures.Prover.span_built_without_its_invariant) "prover.invariant");
   Harness.test "building a value that meets its invariant" (fun () ->

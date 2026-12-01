@@ -40,6 +40,24 @@ let make_statement form ~origin kind : Core.statement = { id = allocate_node_id 
 let make_local_use form ~origin type_ local =
   make_synthetic_expression form ~origin type_ (Use (Local { local; type_; origin }))
 
+let order_by_first_read (body : Core.block) (captures : Core.capture list) =
+  let read = ref [] in
+  Core_walk.walk_block
+    {
+      Core_walk.ignore_all with
+      place =
+        (fun (place : Core.place) ->
+          match place with
+          | Local { local; _ } when not (List.mem local !read) -> read := local :: !read
+          | _ -> ());
+    }
+    body;
+  let reads = List.rev !read in
+  let position (capture : Core.capture) =
+    Option.value (List.find_index (( = ) capture.local) reads) ~default:(List.length reads)
+  in
+  List.stable_sort (fun first second -> Int.compare (position first) (position second)) captures
+
 let make_binding_match ~origin scrutinee pattern body : Core.kind =
   Match
     {
@@ -852,33 +870,26 @@ and build_kind form env (value : Syntax.expression) : Core.kind =
         | Types.Function function_type -> function_type.output
         | type_ -> raise_bug "a lambda of type `%s`" (Types.show type_)
       in
-      Lambda
-        {
-          parameters;
-          captures =
-            List.filter_map
-              (fun (id, (local : Core.local)) : Core.capture option ->
-                match local with
-                | Self ->
-                    Some
-                      {
-                        local = Self;
-                        type_ = read_self_type env;
-                        is_modified = List.mem id modified;
-                      }
-                | _ when was_hole form (fun tables -> tables.local_types) id -> None
-                | _ ->
-                    let type_ = read_local_type form id in
-                    Some
-                      {
-                        local;
-                        type_;
-                        is_modified = List.mem id modified && not (Types.may_modify_captures type_);
-                      })
-              captures;
-          body = build_block form { env with output = Some (Returns result) } body;
-          result;
-        }
+      let body = build_block form { env with output = Some (Returns result) } body in
+      let captures =
+        List.filter_map
+          (fun (id, (local : Core.local)) : Core.capture option ->
+            match local with
+            | Self ->
+                Some
+                  { local = Self; type_ = read_self_type env; is_modified = List.mem id modified }
+            | _ when was_hole form (fun tables -> tables.local_types) id -> None
+            | _ ->
+                let type_ = read_local_type form id in
+                Some
+                  {
+                    local;
+                    type_;
+                    is_modified = List.mem id modified && not (Types.may_modify_captures type_);
+                  })
+          captures
+      in
+      Lambda { parameters; captures = order_by_first_read body captures; body; result }
   | If { condition = test; then_; else_ } ->
       let condition = build_expression form env test in
       let then_ = build_block form env then_ in
