@@ -783,7 +783,7 @@ let describe : Inference.t -> Nodes.description = function
         (say
            (Printf.sprintf
               "An element of `%s` cannot be mutated in place: `%s` implements `core.Index`, which \
-               lends an element read-only, and not `core.IndexMut`.%s"
+               returns a view of an element, and not `core.IndexMut`.%s"
               (Types.show self_type) (Types.show self_type)
               (if assigns then " Assign the whole element with `=`." else "")))
   | View_written { at = origin; by; view } ->
@@ -873,11 +873,6 @@ let describe : Inference.t -> Nodes.description = function
               "`%s` cannot be mutated here: only a `var`, a `mut` parameter, or `mut self`, and \
                their parts, can be %s."
               name (show_mutation by)))
-  | Lent_read_only_assigned { at = origin } ->
-      make Not_assignable (Build.at origin)
-        (say
-           "This part is lent read-only, so it cannot be mutated. Call a method that lends `mut` \
-            instead.")
   | Mode_on_assignment_target { at = origin; inner; keyword } ->
       make Redundant_mode (Build.at origin)
         [
@@ -902,13 +897,6 @@ let describe : Inference.t -> Nodes.description = function
       make Missing_mode (Build.at origin)
         (say
            (Printf.sprintf "%s may mutate its argument, so the call site passes it `mut`."
-              (name_recipient recipient)))
-  | Lent_read_only_argument { at = origin; recipient } ->
-      make Wrong_mode (Build.at origin)
-        (say
-           (Printf.sprintf
-              "%s may mutate its argument, and this part is lent read-only. Call a method that \
-               lends `mut` instead."
               (name_recipient recipient)))
   | Temporary_passed_mut { at = origin; recipient } ->
       make Wrong_mode (Build.at origin)

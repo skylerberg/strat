@@ -430,8 +430,8 @@ let call_contract (symbolic_state : State.symbolic_state) (site : Invocation.sit
         Contract_axioms.assume_can_call after application ~arguments)
       applied;
   let returned = Option.value defining_term ~default:result in
-  match (contract.result_kind, callee.lends) with
-  | `Lends, Some Language.Mode.Mut ->
+  match (contract.result_kind, callee.is_lending) with
+  | `Lends, true ->
       havoc.end_writes after;
       {
         symbolic_state = after;
@@ -463,8 +463,8 @@ let call_definition_without_a_contract (symbolic_state : State.symbolic_state) l
     havoc.end_writes symbolic_state;
     symbolic_state
   in
-  match callee.lends with
-  | Some Language.Mode.Mut ->
+  match callee.is_lending with
+  | true ->
       let symbolic_state = (havoc_mut symbolic_state values ~list_modified).after in
       Lent_without_contract
         {
@@ -477,7 +477,7 @@ let call_definition_without_a_contract (symbolic_state : State.symbolic_state) l
                   ~moment:When_lend_ends;
                 havoc_and_spend ended);
         }
-  | Some (Read | Own) | None ->
+  | false ->
       let symbolic_state = havoc_and_spend symbolic_state in
       Without_contract (Some (symbolic_state, Encoding.arrive symbolic_state "result" result_type))
 

@@ -397,7 +397,7 @@ and check_trait_method_call state env (value : Syntax.expression) self_type
                  arguments = receiver_argument @ checked;
                  omitted_defaults = left_out;
                  callee_result = result;
-                 lends = Types.find_lent_mode instance.signature.output;
+                 is_lending = Types.is_lending instance.signature.output;
                });
           Solver.require state (Method_call (Written value.id)) self_type reference;
           State.normalize state result)
@@ -467,7 +467,7 @@ and check_capability_call state env (value : Syntax.expression) capability (memb
                  arguments = checked;
                  omitted_defaults = left_out;
                  callee_result = result;
-                 lends = None;
+                 is_lending = false;
                });
           result)
   | None ->
@@ -494,13 +494,10 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
     | Some (Evidence (Impl _ | Bound) | Built_in | Accepted _) | None -> false
   in
   let keyword_mode = List.assoc_opt value.id state.keyword_modes in
-  let lent_mode =
-    if Option.is_some keyword_mode then None
-    else Places.find_lent_mode state.State.resolved state.State.tables base
+  let is_lent_base =
+    Option.is_none keyword_mode && Places.is_lent state.State.resolved state.State.tables base
   in
-  let place =
-    Places.is_place state.State.resolved state.State.tables base || Option.is_some lent_mode
-  in
+  let place = Places.is_place state.State.resolved state.State.tables base || is_lent_base in
   let is_keyword_on_temporary = Option.is_some keyword_mode && not place in
   let find_method_receiver : Name_lookup.resolved_method -> Language.Mode.t option = function
     | Type_method method_path | List_method method_path -> (
@@ -563,7 +560,9 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
                 (report_wrong_receiver
                    ~wanted:(Option.value ~default:Language.Mode.Read keyword_mode)
                    ~expected:None)
-          | Some ((Mut | Own) as receiver) when is_view_receiver && not view_implements ->
+          | Some ((Mut | Own) as receiver)
+            when is_view_receiver && (not view_implements)
+                 && not (receiver = Mut && Modes.is_index_view state base) ->
               State.make_error_type state
                 (View_receiver { at = Written member.id; name = member.text; receiver })
           | Some _ when is_keyword_on_temporary -> invoke resolved
@@ -572,11 +571,11 @@ and check_method_call state env ?expected (value : Syntax.expression) (base : Sy
               | None -> invoke resolved
               | Some mode -> report_wrong_receiver ~wanted:mode ~expected:(Some Read))
           | Some Mut -> (
-              match (keyword_mode, lent_mode) with
-              | Some Mut, _ | None, Some Mut ->
+              match (keyword_mode, is_lent_base) with
+              | Some Mut, _ | None, true ->
                   Modes.mutate state env ~by:Passed_mut base;
                   invoke resolved
-              | None, (None | Some (Read | Own)) ->
+              | None, false ->
                   if place then
                     State.make_error_type state
                       (Missing_receiver_mode { receiver = Written base.id; name = member.text })
@@ -680,7 +679,7 @@ and check_trait_method_with_receiver state env (value : Syntax.expression)
                  arguments = receiver_argument :: checked;
                  omitted_defaults = left_out;
                  callee_result = result;
-                 lends = Types.find_lent_mode instance.signature.output;
+                 is_lending = Types.is_lending instance.signature.output;
                });
           List.iter
             (Solver.require state (Method_call (Written value.id)) receiver_type)

@@ -583,7 +583,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
               (Types.show used) (Types.show bound)
         | _ -> ())
     | Constant { type_ = constant; _ } -> check_type "a constant" constant
-    | Lent { kind = Call { lends = Some _; _ }; _ } | Temporary _ -> ()
+    | Lent { kind = Call { is_lending = true; _ }; _ } | Temporary _ -> ()
     | Lent _ -> report "a `Lent` place is not a call of a lending method"
     | Field { base; type_ = field; _ } ->
         check_type "a field" field;
@@ -605,8 +605,8 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
     | Constant { path; _ } -> report "%s mutates the constant `%s`" subject (Path.show path)
     | Field { base; _ } | Element { base; _ } | Range { base; _ } ->
         check_mutable_place subject base
-    | Lent { kind = Call { lends = Some Mut; _ }; _ } -> ()
-    | Lent _ -> report "%s mutates a place that is lent read-only" subject
+    | Lent { kind = Call { is_lending = true; _ }; _ } -> ()
+    | Lent _ -> report "%s mutates a `Lent` place that is not a call of a lending method" subject
   in
   Core_walk.walk_definition
     (track_location at
@@ -726,7 +726,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
                  | _ -> ())
              | For { iteration = Cursor { cursor; _ }; _ } ->
                  check_mutable_place "a `for` loop" cursor
-             | For { iteration = Elements { count; position; element; lends }; _ } -> (
+             | For { iteration = Elements { count; position; element; mode }; _ } -> (
                  (match count.kind with
                  | Call _ -> ()
                  | _ -> report "the count of an `Elements` loop is not a call");
@@ -736,14 +736,15 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
                    | _ -> report "the position of an `Elements` loop is not a `Bind`"
                  in
                  match element with
-                 | Lent { kind = Call { lends = Some mode; _ }; _ } when mode = lends -> ()
+                 | Lent { kind = Call { is_lending = true; _ }; _ } when mode = Mut -> ()
+                 | Temporary { kind = Call { is_lending = false; _ }; _ } when mode <> Mut -> ()
                  | Element { index = { kind = Use (Local { local; _ }); _ }; _ }
                    when Some local = position ->
                      ()
                  | _ ->
                      report
-                       "the element of an `Elements` loop is neither lent by a call in the loop's \
-                        mode nor the element at the loop's position")
+                       "the element of an `Elements` loop is neither returned by a call in the \
+                        loop's mode nor the element at the loop's position")
              | _ -> ());
          pattern =
            (fun (node : Core.pattern) ->
