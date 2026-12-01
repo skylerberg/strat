@@ -69,6 +69,7 @@ val expect_one_diagnostic :
 val solver : Solver.t Lazy.t
 val prove_scope : Database.t -> Database.proof_scope -> Database.proofs
 val prove : Database.t -> Path.file -> Database.proofs
+val run_evaluations : Database.t -> Database.proof_scope -> unit
 val list_proof_diagnostics : Database.t -> Path.file -> Diagnostic.t list
 val list_proof_states : Database.t -> Path.file -> Database.proof_state list
 val read_proofs : Database.t -> Path.file -> Names.key -> Prover.proof
