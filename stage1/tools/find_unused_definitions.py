@@ -43,6 +43,12 @@ class Database:
     files: dict
 
 
+@dataclasses.dataclass(frozen=True)
+class Variants:
+    declared: dict
+    constructions: list
+
+
 def find_main_checkout():
     listing = subprocess.run(
         ["git", "-C", str(repository), "worktree", "list", "--porcelain"],
@@ -97,6 +103,13 @@ def read_encoding(truss):
         definition_target=entity_base + find_rank(entities, "Definition", kind_source),
         references_marker=read_number(kind_text, r"\| References -> (\d+)", kind_source),
     )
+
+
+def locate_variant_tool(truss):
+    tool = truss.resolve().parents[2] / "tools" / "variant_constructions" / "variant_constructions.exe"
+    if not tool.is_file():
+        sys.exit(f"{tool} is missing. Build it with `dune build` in the checkout that built {truss}.")
+    return tool
 
 
 def check(truss, project):
@@ -166,14 +179,31 @@ def read_database(project, encoding):
     return Database(definitions=definitions, edges=edges, roots=roots, files=files)
 
 
-def find_unused(databases):
+def read_variants(tool, project):
+    completed = subprocess.run([str(tool), str(project)], stdout=subprocess.PIPE, text=True)
+    if completed.returncode != 0:
+        sys.exit(f"{tool.name} failed in {project.relative_to(repository)}.")
+    declared = {}
+    constructions = []
+    for row in completed.stdout.splitlines():
+        row_kind, *fields = row.split("\t")
+        if row_kind == "declared":
+            type_path, name, file, line = fields
+            declared[(type_path, name)] = (Path(file).resolve().relative_to(repository), int(line))
+        elif row_kind == "constructed":
+            definition_path, type_path, name = fields
+            constructions.append((definition_path, (type_path, name)))
+        else:
+            sys.exit(f"{tool.name} printed a row of an unknown kind: {row}")
+    return Variants(declared=declared, constructions=constructions)
+
+
+def find_live(databases):
     successors = defaultdict(set)
-    paths = set()
     live = set()
     for database in databases:
         for predecessor, successor in database.edges:
             successors[predecessor].add(successor)
-        paths.update(definition.path for definition in database.definitions)
         live |= database.roots
     pending = list(live)
     while pending:
@@ -181,7 +211,16 @@ def find_unused(databases):
             if successor not in live:
                 live.add(successor)
                 pending.append(successor)
-    return paths - live
+    return live
+
+
+def find_unconstructed(declared, constructions, live):
+    constructed = {variant for definition_path, variant in constructions if definition_path in live}
+    return sorted(
+        (location, (type_path, name))
+        for (type_path, name), location in declared.items()
+        if type_path in live and (type_path, name) not in constructed
+    )
 
 
 def list_package_directories():
@@ -205,25 +244,30 @@ def describe(constructor):
 def main():
     parser = argparse.ArgumentParser(
         description="List the definitions of stage1/toolchain that the main functions of "
-        "stage1/toolchain and stage1/compare cannot reach."
+        "stage1/toolchain and stage1/compare cannot reach, and the variants of reachable types "
+        "that no reachable definition constructs."
     )
     parser.add_argument(
         "--truss",
         type=Path,
         help="the truss.exe that checks the projects; its dune build directory holds the stage0 "
-        "sources that decode its database (default: the main checkout's)",
+        "sources that decode its database, and the variant_constructions tool (default: the main "
+        "checkout's)",
     )
     arguments = parser.parse_args()
     truss = arguments.truss or find_main_checkout() / "_build/default/stage0/driver/truss/truss.exe"
     encoding = read_encoding(truss)
+    variant_tool = locate_variant_tool(truss)
     for project in (toolchain, compare):
         check(truss, project)
     toolchain_database = read_database(toolchain, encoding)
-    unused = find_unused([toolchain_database, read_database(compare, encoding)])
+    live = find_live([toolchain_database, read_database(compare, encoding)])
+    toolchain_variants = read_variants(variant_tool, toolchain)
+    compare_variants = read_variants(variant_tool, compare)
     package_directories = list_package_directories()
     reported_by_position = {}
     for definition in sorted(toolchain_database.definitions, key=lambda definition: definition.kind == "Impl"):
-        if definition.is_standalone and definition.path in unused:
+        if definition.is_standalone and definition.path not in live:
             reported_by_position.setdefault((definition.file, definition.offset), definition)
     located = sorted(
         ((locate(definition, toolchain_database, package_directories), definition)
@@ -233,6 +277,14 @@ def main():
     print(f"Unused definitions: {len(located)}")
     for (source, line), definition in located:
         print(f"  {source}:{line}  {describe(definition.visibility)} {describe(definition.kind)} {definition.path}")
+    unconstructed = find_unconstructed(
+        toolchain_variants.declared,
+        toolchain_variants.constructions + compare_variants.constructions,
+        live,
+    )
+    print(f"Unconstructed variants: {len(unconstructed)}")
+    for (source, line), (type_path, name) in unconstructed:
+        print(f"  {source}:{line}  variant {type_path}.{name}")
 
 
 if __name__ == "__main__":
