@@ -129,6 +129,7 @@ type passed = {
   type_ : Types.ty;
   declared_type : Types.ty;
   term : Logic.term;
+  is_lent_capture : bool;
 }
 
 type lambda_code = { code : Mir.body; lambdas : Mir.body array }

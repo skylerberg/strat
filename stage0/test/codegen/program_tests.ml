@@ -784,6 +784,10 @@ let () =
         ])
 
 let () =
+  Codegen_support.test "a program that runs out of memory panics" (fun () ->
+      expect_panic_with Fixtures.Program.allocation_larger_than_memory [ "panic: out of memory" ])
+
+let () =
   Codegen_support.test "a panic's call chain continues through a call of a function value"
     (fun () ->
       expect_panic_with Fixtures.Program.crash_in_a_lambda_called_through_a_function_value

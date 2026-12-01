@@ -12,11 +12,6 @@ type helper =
 
 let raise_bug format = Compiler_bug.raise_bug ~stage:"Emit_c" format
 
-let render_site_symbol (site : Lowered.site) =
-  Printf.sprintf "truss_Site_%s_%d" (Mangling.mangle_path site.definition) site.offset
-
-let render_capability_symbol capability = "truss_Capability_" ^ Mangling.mangle_path capability
-
 let shared_structs =
   "struct truss_site {\n\
   \  const uint8_t *file;\n\

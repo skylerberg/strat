@@ -23,6 +23,7 @@ val project_field :
   Logic.term ->
   Logic.term
 
+val note_run : State.symbolic_state -> Catalog.Codegen.evaluated -> Logic.symbol -> unit
 val evaluate_constant : State.symbolic_state -> Path.t -> Types.substitution -> Logic.term
 
 val apply_construct :

@@ -1,5 +1,4 @@
 type sort = Int | Bool | Float of int * int | Type_sort of Types.ty | Function_sort of int
-type evaluation = Constant_value of Path.t | Assertion of { definition : Path.t; condition : int }
 
 module Symbol = struct
   type 'term t =
@@ -9,7 +8,7 @@ module Symbol = struct
     | Can_call of { callee : Path.t; type_arguments : Types.argument list }
     | Function_value of { callee : Path.t; type_arguments : Types.argument list }
     | Constant of { path : Path.t; type_arguments : Types.argument list }
-    | Evaluated of evaluation
+    | Evaluated_assertion of { definition : Path.t; condition : int }
     | Generic_value of { owner : Path.t; name : string }
     | Literal of { type_ : Types.ty; value : Language.Literal.t }
     | Named_term of 'term
@@ -30,7 +29,6 @@ module Symbol = struct
     | Capacity of Types.ty
     | Range_of of Types.ty
     | Model of Types.ty
-    | Sequence_range of Types.ty
     | Slack of Types.ty
     | Potential of Types.ty
     | Potential_measure of Types.ty
@@ -50,7 +48,6 @@ module Symbol = struct
     | Bit_count of { count : Intrinsic.scalar; width : int }
     | System of Intrinsic.runtime
     | Libc_number of Libc.number
-    | Compare_bytes_order
     | Cost_most
     | Integer_log
     | Integer_power
@@ -379,8 +376,7 @@ let rec show_symbol : symbol -> string = function
         | Elements elements -> "[" ^ String.concat ", " (List.map show_literal elements) ^ "]"
       in
       Printf.sprintf "literal.%s.%s" (Types.show type_) (show_literal value)
-  | Evaluated (Constant_value path) -> "evaluated_constant." ^ Path.show path
-  | Evaluated (Assertion { definition; condition }) ->
+  | Evaluated_assertion { definition; condition } ->
       Printf.sprintf "evaluated_assertion.%s.%d" (Path.show definition) condition
   | Named_term term -> "named_term(" ^ show_term term ^ ")"
   | Lambda { definition; _ } -> "lambda(" ^ show_term definition ^ ")"
@@ -401,7 +397,6 @@ let rec show_symbol : symbol -> string = function
   | Capacity ty -> "capacity." ^ Types.show ty
   | Range_of sequence -> "range_of." ^ Types.show sequence
   | Model ty -> "model." ^ Types.show ty
-  | Sequence_range element -> "sequence.range." ^ Types.show element
   | Slack ty -> "slack." ^ Types.show ty
   | Potential ty -> "potential." ^ Types.show ty
   | Potential_measure ty -> "potential.measure." ^ Types.show ty
@@ -419,7 +414,6 @@ let rec show_symbol : symbol -> string = function
       Printf.sprintf "bits.%s.%d" (Intrinsic.show_operation (Scalar count)) width
   | System operation -> "system." ^ Intrinsic.show_operation (Runtime operation)
   | Libc_number number -> "libc.number." ^ Libc.show_number number
-  | Compare_bytes_order -> "compare_bytes.order"
   | Cost_most -> "cost.most"
   | Integer_log -> "integer.log"
   | Integer_power -> "integer.power"
@@ -1343,3 +1337,17 @@ let show_query query =
   Buffer.add_string output negated_goal;
   write "(check-sat)\n";
   Buffer.contents output
+
+let make_float_literal (exponent, significand) value =
+  let bits =
+    if exponent = 8 then Z.extract (Z.of_int32 (Int32.bits_of_float value)) 0 32
+    else Z.extract (Z.of_int64 (Int64.bits_of_float value)) 0 64
+  in
+  let fraction = significand - 1 in
+  Operation
+    ( Fp,
+      [
+        Bits (1, Z.extract bits (exponent + fraction) 1);
+        Bits (exponent, Z.extract bits fraction exponent);
+        Bits (fraction, Z.extract bits 0 fraction);
+      ] )

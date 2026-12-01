@@ -22,12 +22,57 @@ let identify command =
   | _ -> Error (command ^ " --version failed")
   | exception Unix.Unix_error _ -> Error ("cannot run " ^ command)
 
-let find ?(debug_prefix_maps = []) ~x86_64_level ~objects () =
-  let added_flags =
-    match find_variable flags_variable with
-    | Some flags -> List.filter (( <> ) "") (String.split_on_char ' ' flags)
-    | None -> []
+let is_blank = function ' ' | '\t' | '\n' | '\r' -> true | _ -> false
+
+let split_flags text =
+  let length = String.length text in
+  let flag = Buffer.create length in
+  let unclosed quote = Error (Printf.sprintf "%s has an unclosed %c quote" flags_variable quote) in
+  let rec skip_blanks flags index =
+    if index = length then Ok (List.rev flags)
+    else if is_blank text.[index] then skip_blanks flags (index + 1)
+    else scan_unquoted flags index
+  and scan_unquoted flags index =
+    if index = length || is_blank text.[index] then begin
+      let completed = Buffer.contents flag in
+      Buffer.clear flag;
+      skip_blanks (completed :: flags) index
+    end
+    else
+      match text.[index] with
+      | '\'' -> scan_single_quoted flags (index + 1)
+      | '"' -> scan_double_quoted flags (index + 1)
+      | '\\' when index + 1 < length ->
+          Buffer.add_char flag text.[index + 1];
+          scan_unquoted flags (index + 2)
+      | character ->
+          Buffer.add_char flag character;
+          scan_unquoted flags (index + 1)
+  and scan_single_quoted flags index =
+    match String.index_from_opt text index '\'' with
+    | None -> unclosed '\''
+    | Some close ->
+        Buffer.add_string flag (String.sub text index (close - index));
+        scan_unquoted flags (close + 1)
+  and scan_double_quoted flags index =
+    if index = length then unclosed '"'
+    else
+      match text.[index] with
+      | '"' -> scan_unquoted flags (index + 1)
+      | '\\' when index + 1 < length && (text.[index + 1] = '"' || text.[index + 1] = '\\') ->
+          Buffer.add_char flag text.[index + 1];
+          scan_double_quoted flags (index + 2)
+      | character ->
+          Buffer.add_char flag character;
+          scan_double_quoted flags (index + 1)
   in
+  skip_blanks [] 0
+
+let find_added_flags () =
+  match find_variable flags_variable with Some flags -> split_flags flags | None -> Ok []
+
+let find ?(debug_prefix_maps = []) ~x86_64_level ~objects () =
+  Result.bind (find_added_flags ()) @@ fun added_flags ->
   Result.bind Libc.host (fun system ->
       let rec identify_first errors = function
         | [] -> Error ("no C compiler found: " ^ String.concat "; " (List.rev errors))
@@ -56,6 +101,9 @@ let is_clang compiler = String.includes ~affix:"clang" compiler.identity
 let required_flags =
   [
     "-std=c11";
+    "-Werror=incompatible-pointer-types";
+    "-Werror=int-conversion";
+    "-Werror=implicit-function-declaration";
     "-fno-strict-aliasing";
     "-fno-finite-loops";
     "-ffp-contract=off";
@@ -304,6 +352,8 @@ module For_testing = struct
 
   let has_sanitizer compiler =
     List.exists (String.starts_with ~prefix:"-fsanitize=") compiler.added_flags
+
+  let split_flags = split_flags
 
   let compile compiler profile ~text ~output =
     compile compiler

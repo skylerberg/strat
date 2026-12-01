@@ -115,6 +115,7 @@ type method_ =
   | From_elements_from_elements
   | From_entries_from_entries
   | Sequence_length
+  | Sequence_range
   | Sequence_sum
   | Finite_set_contains
   | Finite_set_size

@@ -98,6 +98,7 @@ type t =
   | Standard_name
   | Name_in_use of { name : Path.package; manifest : string }
   | Owner_named_like of { name : string; other : Path.package }
+  | Not_a_module_name of string
   | Not_a_project_package of Path.package
   | No_path_package of { name : Path.package; directory : string }
   | Misnamed_path_package of { name : Path.package; directory : string; found : Path.package }

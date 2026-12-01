@@ -7,4 +7,13 @@ type checked = {
   capability_uses : Types.capability_set;
 }
 
-val check : Lookups.t -> Names.key -> checks_body:bool -> (checked, Catalog.diagnostic list) result
+type contract = { checked : checked; counts : Form.counts }
+
+val check_contract :
+  Lookups.t -> Names.key -> (contract * Catalog.diagnostic list, Catalog.diagnostic list) result
+
+val check_body :
+  Lookups.t ->
+  Names.key ->
+  contract ->
+  (checked * Catalog.diagnostic list, Catalog.diagnostic list) result

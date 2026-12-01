@@ -25,6 +25,7 @@ type expected =
   | Constant
   | Definition
   | Field_name
+  | Modified_capture
   | Parenthesized_function_type
   | Generic_parameter
   | Line_break_after_definition

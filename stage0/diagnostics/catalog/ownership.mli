@@ -23,6 +23,7 @@ type loan = {
 type dangling_act = Is | Returns | Stores_in of root | Lends
 type dangling_view = Captured_variables | Temporary_view | View_of of root
 type scrutinee = { scrutinee : root; is_part : bool }
+type argument_access = Passed of Language.Mode.t | Listed_by_lambda | Modifying_function
 
 type t =
   | Conflicting_loan of loan
@@ -32,6 +33,7 @@ type t =
   | Arguments_overlap of {
       at : Source.origin Description.range;
       exclusive : place;
+      access : argument_access;
       also : place;
       call : Source.origin;
       is_yielded : bool;
@@ -39,10 +41,12 @@ type t =
   | View_argument_overlap of {
       at : Source.origin Description.range;
       passed : place;
+      access : argument_access;
       call : Source.origin;
     }
   | Temporary_dropped_while_viewed of { at : Source.origin; holder : string option }
   | Dropped_while_viewed of { at : Source.origin; owner : root; holder : string option }
+  | Captured_view_out_of_scope of { at : Source.origin; variable : root; holder : string option }
   | Lent_part_bound of { at : Source.origin }
   | Capturing_lambda_stored of { at : Source.origin }
   | Unowned_function_stored of { at : Source.origin; viewed : place }
@@ -64,7 +68,19 @@ type t =
   | Lent_owned_part of { at : Source.origin; part : root }
   | Lent_other_parameter of { at : Source.origin; root : root }
   | Branch_data_race of { at : Source.origin; schedule : Language.Loop_mode.t; place : place }
+  | Branch_call_race of { at : Source.origin; schedule : Language.Loop_mode.t; function_ : place }
+  | Concurrent_modifying_calls of {
+      at : Source.origin;
+      schedule : Language.Loop_mode.t;
+      function_ : place;
+      other : place;
+    }
   | Iteration_data_race of { at : Source.origin; schedule : Language.Loop_mode.t }
+  | Iteration_call_race of {
+      at : Source.origin;
+      schedule : Language.Loop_mode.t;
+      function_ : place;
+    }
   | Lent_element_race of {
       at : Source.origin;
       schedule : Language.Loop_mode.t;
