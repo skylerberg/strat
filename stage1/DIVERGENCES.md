@@ -15,14 +15,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 Some tests that were not ported are omitted here because we have deemed that we
 do not want to pot them.
 
-## Lexer
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "bytes that are not UTF-8 are one error" | stage1 reads a source file as a `String`. A file that is not valid UTF-8 fails to load, and the project fails to load with it, so stage1 reports no position and lexes nothing. stage0 reports the bytes where they are and lexes the rest. | Regression |
-| "JSON output is valid UTF-8 when a message is about a bad byte" | As above: stage1 produces no diagnostic about a byte that is not UTF-8. | Regression |
-| "a Rust raw string reports invalid UTF-8 in its text" | As above. | Regression |
-
 ## Parser
 
 | stage0 test | Divergence | Verdict |
@@ -62,12 +54,6 @@ do not want to pot them.
 | stage0 test | Divergence | Verdict |
 |---|---|---|
 | "a capability's name alone grants only one of the prelude" | stage1 reports the call as `capabilities.not_granted`, as stage0 does, but reports no problem with the grant itself: a grant of `Ledger` names no capability of the prelude, and stage0 reports it as `Not_a_capability`. | Regression |
-| "a dependency that nothing in the package names is reported" | stage1 never reports an unused dependency. `project_catalog.UnusedDependency` exists, but nothing constructs it. | Regression |
-| "a dependency named in a path is used" | As above: the test checks that a used dependency is not reported unused, which stage1 cannot get wrong while it reports none. | Regression |
-| "a dependency whose trait's method is called with a dot is used" | As above. | Regression |
-| "an unused dependency is reported for every kind of definition in the package" | As above. | Regression |
-| "an unused dependency is not reported for a package with an error" | As above. | Regression |
-| "a dependency that only a test uses is left out of the code's packages" | stage1 does not compute the packages that a package's code, apart from its tests, depends on. | Regression |
 | "a call that a `for` loop makes is named by the loop" | stage1 names the loop's call as "this call" and does not say that the `for` loop makes it. | Regression |
 | "a capability's implementation cannot take only the callbacks that terminate" | stage1 reports `types.signature_mismatch` at the impl and also the errors that follow from the wrong signature in its body. | Regression |
 | "an impl cannot swap the capability parameters of its trait's callbacks" | As above. | Regression |
@@ -223,6 +209,7 @@ probe, so the test has nothing to read.
 | "a package is published with the versions of the packages its code uses" | As above. | Regression |
 | "a published package is used by another project, with its dependencies at publication" | As above. | Regression |
 | "a dependency that only a package's tests use is left out of its published lock file" | As above. | Regression |
+| "a dependency that only a test uses is left out of the code's packages" | stage1 ports the first of the test's two claims as "a dependency that only a test uses is used". The second claim is about the code's packages: the dependencies that a package's code uses, apart from its tests. stage1 does not compute them, because their only reader is `publish`, which writes them in the published lock file. | Regression |
 | "a package that depends on one of its project's that is not published is refused" | As above. | Regression |
 | "a name that is not a package's makes nothing" | stage1's driver has no `new` command. | Regression |
 | "a new package with an owner is made in a directory named without it" | As above. | Regression |
