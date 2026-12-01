@@ -38,32 +38,14 @@ type t = {
 
 let is_environment : C_text.key -> bool = function Environment _ -> true | _ -> false
 
-let resolve ~item ~name_local : C_text.reference -> string = function
-  | Local local -> name_local local
-  | Helper helper -> C_runtime.render_helper_name helper
-  | Item referenced -> Mangling.render (Item referenced)
-  | Type_name key -> Mangling.render (Type_name key)
-  | Site site -> Mangling.render (Site site)
-  | Byte_constant index -> Mangling.render (Byte_constant (item, index))
-  | Nested_function index -> Mangling.render (Nested_function (item, index))
-  | Nested_body index -> Mangling.render (Nested_body (item, index))
-  | Static index -> Mangling.render (Static (item, index))
-  | Capability capability -> Mangling.render (Capability capability)
-
-let raise_local_outside_function local =
-  C_runtime.raise_bug "local %d is named outside the function that holds it" local
-
 let make (emission : Emission.t) ~kind ~references ~functions ~definition =
   let item = emission.item in
-  let resolve = resolve ~item in
-  let render_outside text =
-    C_text.render text ~resolve:(resolve ~name_local:raise_local_outside_function)
-  in
+  let render_outside text = C_text.render text ~resolve:(Mangling.render_reference ~item) in
   let type_keys = C_types.list_keys emission.types in
   let functions =
     List.map
       (fun (pieces : function_pieces) : function_text ->
-        let resolve = resolve ~name_local:pieces.name_local in
+        let resolve = Mangling.render_reference ~item ~name_local:pieces.name_local in
         {
           symbol = resolve pieces.symbol;
           header = C_text.render pieces.header ~resolve;
@@ -119,7 +101,7 @@ let make (emission : Emission.t) ~kind ~references ~functions ~definition =
              :: List.concat_map
                   (fun (key, (defined : string C_types.defined)) ->
                     [
-                      Mangling.render (Type_name key);
+                      Mangling.render_reference (Type_name key);
                       (match defined.definition with
                       | Struct { body; _ } | Typedef body | Code_typedef body -> body);
                     ])

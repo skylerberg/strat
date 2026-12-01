@@ -17,6 +17,7 @@ type reference =
   | Static of int
   | Helper of C_runtime.helper
   | Capability of Path.t
+  | Site_file of int
 
 type t =
   | Text of string

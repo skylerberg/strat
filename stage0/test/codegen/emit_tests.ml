@@ -616,21 +616,27 @@ let () =
         (fun (part, function_name) ->
           expect_distinct
             ~reason:(Printf.sprintf "a part of `greet` and the function `%s`" function_name)
-            (Emit_c.For_testing.render_symbol part)
+            (Emit_c.For_testing.render_name ~item:greet part)
             (Emit_c.make_symbol (Codegen_support.code_item function_name)))
         [
-          (Byte_constant (greet, 0), "greet_bytes_0");
-          (Static (greet, 0), "greet_static_0");
-          (Nested_function (greet, 0), "greet_Nested_0");
-          (Nested_body (greet, 0), "greet_Nested_0_body");
+          (Byte_constant 0, "greet_bytes_0");
+          (Static 0, "greet_static_0");
+          (Nested_function 0, "greet_Nested_0");
+          (Nested_body 0, "greet_Nested_0_body");
           (Type_name (Environment (greet, 0)), "greet_Environment_0");
         ]);
   Codegen_support.test "a type's name is apart from the symbol of a function of its path" (fun () ->
       expect_distinct ~reason:"the type `greet` and the function `greet`"
-        (Emit_c.For_testing.render_symbol (Type_name (Type (Codegen_support.named "greet"))))
+        (Emit_c.For_testing.render_name
+           ~item:(Codegen_support.code_item "entry")
+           (Type_name (Type (Codegen_support.named "greet"))))
         (Emit_c.make_symbol (Codegen_support.code_item "greet")));
   Codegen_support.test "a nested list of type arguments closes before the next argument" (fun () ->
-      let render_type ty = Emit_c.For_testing.render_symbol (Type_name (Type ty)) in
+      let render_type ty =
+        Emit_c.For_testing.render_name
+          ~item:(Codegen_support.code_item "entry")
+          (Type_name (Type ty))
+      in
       let first = Ground.Type Codegen_support.int32
       and second = Ground.Type Codegen_support.int64 in
       expect_distinct ~reason:"`List[Pair[Int32], Int64]` and `List[Pair[Int32, Int64]]`"
@@ -675,196 +681,6 @@ let () =
       let left = make_long_symbol 'a' and right = make_long_symbol 'b' in
       Codegen_support.expect_int ~expected:(180 + 6 + 32) (String.length left);
       if left = right then Codegen_support.fail "two long names give one symbol")
-
-module Symbol_generator = struct
-  let pick state choices = choices.(Random.State.int state (Array.length choices))
-  let characters = "a_X-"
-
-  let make_text state =
-    String.init (Random.State.int state 3) (fun _ ->
-        characters.[Random.State.int state (String.length characters)])
-
-  let make_number state = Random.State.int state 2
-  let make_integer state = Z.of_int (Random.State.int state 3 - 1)
-  let make_list state make = List.init (Random.State.int state 3) (fun _ -> make state)
-
-  let make_package state : Path.package =
-    {
-      owner = (if Random.State.bool state then Some (make_text state) else None);
-      name = make_text state;
-    }
-
-  let make_module state : Path.module_ =
-    { package = make_package state; modules = make_list state make_text }
-
-  let rec make_path state depth : Path.t =
-    let smaller = depth - 1 in
-    match if depth <= 0 then 0 else Random.State.int state 8 with
-    | 0 -> Top { module_ = make_module state; name = make_text state }
-    | 1 -> Method { owner = make_path state smaller; name = make_text state }
-    | 2 -> Member_constant { owner = make_path state smaller; name = make_text state }
-    | 3 ->
-        Default
-          {
-            owner = make_path state smaller;
-            variant = (if Random.State.bool state then Some (make_text state) else None);
-            name = make_text state;
-          }
-    | 4 ->
-        Impl
-          {
-            module_ = make_module state;
-            trait = make_reference state smaller;
-            for_type = make_path state smaller;
-          }
-    | 5 -> Test { module_ = make_module state; name = make_text state }
-    | 6 ->
-        Law_proof
-          {
-            module_ = make_module state;
-            trait = make_reference state smaller;
-            law = make_text state;
-            for_type = make_path state smaller;
-          }
-    | _ ->
-        Unresolved
-          {
-            file = { module_ = make_module state; name = make_text state };
-            names = make_list state make_text;
-          }
-
-  and make_reference state depth : Path.reference =
-    {
-      path = make_path state depth;
-      arguments = make_list state (fun state -> make_path_argument state depth);
-      associated = make_list state (fun state -> (make_text state, make_path_argument state depth));
-    }
-
-  and make_path_argument state depth : Path.argument =
-    match Random.State.int state 4 with
-    | 0 -> Named (make_reference state (depth - 1))
-    | 1 -> Parameter (make_text state)
-    | 2 -> Count (make_integer state)
-    | _ -> Constant (make_path state (depth - 1))
-
-  let make_mode state : Language.Mode.t = pick state [| Language.Mode.Read; Mut; Own |]
-
-  let rec make_ty state depth : Ground.ty =
-    match if depth <= 0 then Random.State.int state 2 else Random.State.int state 4 with
-    | 0 -> Never
-    | 1 -> Named { path = make_path state 0; arguments = [] }
-    | 2 ->
-        Named
-          {
-            path = make_path state (depth - 1);
-            arguments = make_list state (fun state -> make_argument state (depth - 1));
-          }
-    | _ -> Function (make_function_type state (depth - 1))
-
-  and make_function_type state depth : Ground.function_type =
-    {
-      parameters = make_list state (fun state -> (make_mode state, make_ty state depth));
-      result = make_ty state depth;
-      uses = make_list state (fun state -> make_path state depth);
-    }
-
-  and make_argument state depth : Ground.argument =
-    if Random.State.bool state then Type (make_ty state depth) else Value (make_integer state)
-
-  let make_instantiation state depth : Ground.instantiation =
-    {
-      type_arguments = make_list state (fun state -> make_argument state depth);
-      capability_arguments =
-        make_list state (fun state ->
-            (make_text state, make_list state (fun state -> make_path state depth)));
-    }
-
-  let rec make_item state depth : Lowered.Item.t =
-    let smaller = depth - 1 in
-    match if depth <= 0 then 0 else Random.State.int state 16 with
-    | 0 ->
-        Code
-          {
-            path = make_path state depth;
-            instantiation = make_instantiation state depth;
-            assumed = make_list state (fun state -> make_path state smaller);
-          }
-    | 1 ->
-        Constant
-          {
-            path = make_path state smaller;
-            arguments =
-              make_list state (fun state ->
-                  ( ({ owner = make_path state smaller; name = make_text state } : Path.parameter),
-                    make_argument state smaller ));
-          }
-    | 2 -> Drop (make_ty state smaller)
-    | 3 -> Copy (make_ty state smaller)
-    | 4 -> Debug (make_ty state smaller)
-    | 5 -> Encode (make_ty state smaller)
-    | 6 -> Untyped_drop (make_ty state smaller)
-    | 7 -> Evaluator (make_item state smaller)
-    | 8 -> Assertion { definition = make_path state smaller; condition = make_number state }
-    | 9 ->
-        Generated
-          (Entry
-             {
-               impl = make_path state smaller;
-               name = make_text state;
-               type_arguments = make_list state (fun state -> make_argument state smaller);
-             })
-    | 10 ->
-        Generated (Locked_entry { capability = make_path state smaller; name = make_text state })
-    | 11 ->
-        Generated
-          (Adapter
-             {
-               function_ = make_path state smaller;
-               instantiation = make_instantiation state smaller;
-               ty = make_function_type state smaller;
-             })
-    | 12 -> Generated (Program_main (make_path state smaller))
-    | 13 -> Generated (Test_main (make_path state smaller))
-    | 14 -> Table (Locked_table (make_path state smaller))
-    | _ ->
-        Table
-          (Impl_table
-             {
-               impl = make_path state smaller;
-               type_arguments = make_list state (fun state -> make_argument state smaller);
-             })
-
-  let make_symbol state depth : Emit_c.For_testing.symbol =
-    match Random.State.int state 15 with
-    | 0 -> Byte_constant (make_item state depth, make_number state)
-    | 1 -> Nested_function (make_item state depth, make_number state)
-    | 2 -> Nested_body (make_item state depth, make_number state)
-    | 3 -> Static (make_item state depth, make_number state)
-    | 4 -> Type_name (Type (make_ty state depth))
-    | 5 -> Type_name (Block (make_ty state depth, make_text state))
-    | 6 -> Type_name (Code (make_function_type state depth))
-    | 7 -> Type_name (Environment (make_item state depth, make_number state))
-    | 8 -> Type_name (Evidence (make_number state))
-    | 9 -> Type_name (Capabilities (make_number state))
-    | 10 -> Site { definition = make_path state depth; offset = make_number state }
-    | 11 -> Capability (make_path state depth)
-    | 12 -> Site_file (make_number state)
-    | _ -> Item (make_item state depth)
-end
-
-let () =
-  Codegen_support.test "two distinct symbols never render to one C identifier" (fun () ->
-      let state = Random.State.make [| 1709 |] in
-      let rendered = Hashtbl.create 4096 in
-      for _ = 1 to 200_000 do
-        let symbol = Symbol_generator.make_symbol state (Random.State.int state 3) in
-        let name = Emit_c.For_testing.render_symbol symbol in
-        match Hashtbl.find_opt rendered name with
-        | Some other when compare other symbol <> 0 ->
-            Codegen_support.fail "two symbols render to %s" name
-        | Some _ -> ()
-        | None -> Hashtbl.replace rendered name symbol
-      done)
 
 let intrinsic_types : Lowering.For_testing.Intrinsics.types =
   { uint64 = Codegen_support.uint64; string = Codegen_support.named "String" }

@@ -1,12 +1,2 @@
-type symbol =
-  | Item of Lowered.Item.t
-  | Byte_constant of Lowered.Item.t * int
-  | Nested_function of Lowered.Item.t * int
-  | Nested_body of Lowered.Item.t * int
-  | Static of Lowered.Item.t * int
-  | Type_name of C_text.key
-  | Site of Lowered.site
-  | Capability of Path.t
-  | Site_file of int
-
-val render : symbol -> string
+val render_reference :
+  ?item:Lowered.Item.t -> ?name_local:(Lowered.local -> string) -> C_text.reference -> string

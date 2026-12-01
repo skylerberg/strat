@@ -53,17 +53,6 @@ val shared_structs : string
 val render_sites_file : resolve_position:(Lowered.site -> position) -> Lowered.site list -> string
 
 module For_testing : sig
-  type symbol = Mangling.symbol =
-    | Item of Lowered.Item.t
-    | Byte_constant of Lowered.Item.t * int
-    | Nested_function of Lowered.Item.t * int
-    | Nested_body of Lowered.Item.t * int
-    | Static of Lowered.Item.t * int
-    | Type_name of C_text.key
-    | Site of Lowered.site
-    | Capability of Path.t
-    | Site_file of int
-
   val render_c : fragment -> string
-  val render_symbol : symbol -> string
+  val render_name : item:Lowered.Item.t -> C_text.reference -> string
 end

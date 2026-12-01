@@ -1,14 +1,3 @@
-type symbol =
-  | Item of Lowered.Item.t
-  | Byte_constant of Lowered.Item.t * int
-  | Nested_function of Lowered.Item.t * int
-  | Nested_body of Lowered.Item.t * int
-  | Static of Lowered.Item.t * int
-  | Type_name of C_text.key
-  | Site of Lowered.site
-  | Capability of Path.t
-  | Site_file of int
-
 let marker word = "_" ^ word ^ "_"
 let separator = "__"
 let is_lower_alphanumeric = function 'a' .. 'z' | '0' .. '9' -> true | _ -> false
@@ -142,30 +131,42 @@ let rec mangle_item : Lowered.Item.t -> string = function
   | Table (Impl_table { impl; type_arguments }) ->
       marker "Table" ^ mangle_path impl ^ mangle_arguments type_arguments
 
-let mangle_item_part item word index = mangle_item item ^ marker word ^ mangle_number index
-
-let mangle = function
-  | Item item -> mangle_item item
-  | Byte_constant (item, index) -> mangle_item_part item "Bytes" index
-  | Nested_function (item, index) -> mangle_item_part item "Nested" index
-  | Nested_body (item, index) -> mangle_item_part item "NestedBody" index
-  | Static (item, index) -> mangle_item_part item "Static" index
-  | Type_name (Type ty) -> marker "Type" ^ mangle_ty ty
-  | Type_name (Block (ty, variant)) ->
-      marker "Block" ^ mangle_ty ty ^ marker "Case" ^ mangle_text variant
-  | Type_name (Code function_type) -> marker "Code" ^ mangle_function_type function_type
-  | Type_name (Environment (item, index)) -> mangle_item_part item "Environment" index
-  | Type_name (Evidence index) -> marker "Evidence" ^ mangle_number index
-  | Type_name (Capabilities count) -> marker "Capabilities" ^ mangle_number count
-  | Site { definition; offset } ->
-      marker "Site" ^ mangle_path definition ^ marker "Offset" ^ mangle_number offset
-  | Capability capability -> marker "Capability" ^ mangle_path capability
-  | Site_file index -> marker "File" ^ mangle_number index
+let mangle_key : C_text.key -> string = function
+  | Type ty -> marker "Type" ^ mangle_ty ty
+  | Block (ty, variant) -> marker "Block" ^ mangle_ty ty ^ marker "Case" ^ mangle_text variant
+  | Code function_type -> marker "Code" ^ mangle_function_type function_type
+  | Environment (item, index) -> mangle_item item ^ marker "Environment" ^ mangle_number index
+  | Evidence index -> marker "Evidence" ^ mangle_number index
+  | Capabilities count -> marker "Capabilities" ^ mangle_number count
 
 let limit = 200
 let prefix_length = 180
 
-let render symbol =
-  let name = "truss_" ^ mangle symbol in
+let render_mangled mangled =
+  let name = "truss_" ^ mangled in
   if String.length name <= limit then name
   else String.sub name 0 prefix_length ^ marker "Hash" ^ Blake3.hash_to_hex ~digits:32 name
+
+let render_reference ?item ?name_local (reference : C_text.reference) =
+  let render_part word index =
+    match item with
+    | Some item -> render_mangled (mangle_item item ^ marker word ^ mangle_number index)
+    | None -> C_runtime.raise_bug "part %d of an item is named outside the item" index
+  in
+  match reference with
+  | Local local -> (
+      match name_local with
+      | Some name_local -> name_local local
+      | None -> C_runtime.raise_bug "local %d is named outside the function that holds it" local)
+  | Helper helper -> C_runtime.render_helper_name helper
+  | Item item -> render_mangled (mangle_item item)
+  | Byte_constant index -> render_part "Bytes" index
+  | Nested_function index -> render_part "Nested" index
+  | Nested_body index -> render_part "NestedBody" index
+  | Static index -> render_part "Static" index
+  | Type_name key -> render_mangled (mangle_key key)
+  | Site { definition; offset } ->
+      render_mangled
+        (marker "Site" ^ mangle_path definition ^ marker "Offset" ^ mangle_number offset)
+  | Capability capability -> render_mangled (marker "Capability" ^ mangle_path capability)
+  | Site_file index -> render_mangled (marker "File" ^ mangle_number index)
