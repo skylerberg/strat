@@ -17,14 +17,8 @@ let capture ?(is_colored = false) work =
   let out = Buffer.create 256 and err = Buffer.create 256 in
   let result =
     Cli.Output.with_
-      {
-        print_out = Buffer.add_string out;
-        print_err = Buffer.add_string err;
-        is_terminal = false;
-        is_colored;
-        columns = None;
-        json = false;
-      }
+      (Cli.Output.create ~print_out:(Buffer.add_string out) ~print_err:(Buffer.add_string err)
+         ~is_terminal:false ~is_colored ~columns:None)
       work
   in
   Workspace.flush ();
@@ -1176,7 +1170,21 @@ let () =
       expect_strings ~expected:[ "2.31s"; "42ms"; "87µs" ]
         (List.map Cli.Test_command.For_testing.show_duration [ 2_310_000; 42_000; 87 ]));
   test "the status line is cut by characters, never inside one" (fun () ->
-      expect_string ~expected:"café" (Cli.Status_line.For_testing.cut "café au lait" 4))
+      expect_string ~expected:"café" (Cli.Output.For_testing.cut "café au lait" 4));
+  test "printing erases the status line first, and a terminal alone shows one" (fun () ->
+      let show_status_then_print ~is_terminal =
+        let err = Buffer.create 64 in
+        Cli.Output.with_
+          (Cli.Output.create ~print_out:ignore ~print_err:(Buffer.add_string err) ~is_terminal
+             ~is_colored:false ~columns:None)
+          (fun () ->
+            Cli.Output.show_progress "checking bodies" ~completed:1 ~total:2;
+            Cli.Output.eprint "error\n");
+        Buffer.contents err
+      in
+      expect_strings
+        ~expected:[ "\r\027[Kchecking bodies 1/2\r\027[Kerror\n"; "error\n" ]
+        (List.map (fun is_terminal -> show_status_then_print ~is_terminal) [ true; false ]))
 
 let suite = Fixtures.Cli.suite
 

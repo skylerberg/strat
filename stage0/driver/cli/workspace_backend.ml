@@ -6,7 +6,12 @@ let require_lowered_lookups database packages =
 let make_debug_prefix_map (directory, package) =
   (Path.show_package_directory package ^ "/", Filename.concat directory "")
 
-let create snapshot lookups (profile : Backend.profile) =
+let show_progress : Backend.progress -> unit = function
+  | Compiling { compiled; total } ->
+      Output.show_progress "compiling C files" ~completed:compiled ~total
+  | Running _ | Started _ | Ended _ -> ()
+
+let create ?(report_progress = show_progress) snapshot lookups (profile : Backend.profile) =
   let cache = Workspace.open_cache () in
   let c_compiler =
     match
@@ -21,4 +26,4 @@ let create snapshot lookups (profile : Backend.profile) =
   in
   Backend.create ~show_file:(Workspace.locate_file snapshot)
     ~programs:(Cache.make_programs_directory cache)
-    lookups c_compiler profile
+    ~report_progress lookups c_compiler profile

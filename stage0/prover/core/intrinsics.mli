@@ -2,12 +2,12 @@ val keeps_potential : Intrinsic.operation -> bool
 val make_buffer_slack : Types.ty -> Logic.term -> Logic.term
 
 val havoc_modified_parts :
-  State.frame -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option
+  State.symbolic_state -> Types.ty -> Logic.term -> Types.modified list -> Logic.term option
 
-val find_sequence_element : State.frame -> Types.ty -> Types.ty
+val find_sequence_element : State.symbolic_state -> Types.ty -> Types.ty
 
 val read_sequence_element :
-  State.frame ->
+  State.symbolic_state ->
   Types.ty ->
   Logic.term ->
   Logic.term ->
@@ -16,10 +16,10 @@ val read_sequence_element :
   Logic.term
 
 val write_sequence_element :
-  State.frame -> Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term
+  State.symbolic_state -> Types.ty -> Logic.term -> Logic.term -> Logic.term -> Logic.term
 
 val write_sequence_range :
-  State.frame ->
+  State.symbolic_state ->
   Types.ty ->
   Logic.term ->
   start:Logic.term ->
@@ -29,24 +29,24 @@ val write_sequence_range :
   Logic.term
 
 val apply_range :
-  State.frame ->
+  State.symbolic_state ->
   node:Mir.node ->
   Invocation.site ->
   base_type:Types.ty ->
   collection:Logic.term ->
   low:Logic.term ->
   high:Logic.term option ->
-  State.frame * Logic.term * Logic.term * Logic.term
+  State.symbolic_state * Logic.term * Logic.term * Logic.term
 
 val make_buffer_capacity : Types.ty -> Logic.term -> Logic.term
 val make_buffer_model : Language.Builtin_type.t -> Types.ty -> Logic.term -> Logic.term
 val measure_type : Types.ty -> Types.function_type
 val make_sequence_sum : Types.ty -> Logic.term -> Logic.term -> Logic.term
-val make_empty_sequence : State.frame -> Types.ty -> Logic.term
-val append_element : State.frame -> Types.ty -> Logic.term -> Logic.term -> Logic.term
+val make_empty_sequence : State.symbolic_state -> Types.ty -> Logic.term
+val append_element : State.symbolic_state -> Types.ty -> Logic.term -> Logic.term -> Logic.term
 
 val translate_intrinsic :
-  State.frame ->
+  State.symbolic_state ->
   site:Invocation.site ->
   Intrinsic.operation ->
   Types.ty list ->

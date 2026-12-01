@@ -43,8 +43,9 @@ type environment = {
   inductive_heads : Path.t list;
   policy : obligation_policy;
   memos : Private_state.t;
-  read_formula : frame -> Mir.formula -> arguments:Logic.term list -> frame * Logic.term;
-  run_body : frame -> lambdas:Mir.body array -> Mir.body -> body_exits;
+  read_formula :
+    symbolic_state -> Mir.formula -> arguments:Logic.term list -> symbolic_state * Logic.term;
+  run_body : symbolic_state -> lambdas:Mir.body array -> Mir.body -> body_exits;
 }
 
 and known_function =
@@ -56,9 +57,9 @@ and known_function =
       group_member : Path.t option;
       may_abort : bool;
     }
-  | Own of { name : string; callback : Mir.callback; inherited : frame option }
+  | Own of { name : string; callback : Mir.callback; inherited : symbolic_state option }
 
-and frame = {
+and symbolic_state = {
   environment : environment;
   query : Query.t;
   source : source;
@@ -77,7 +78,7 @@ and frame = {
   spent : (Costs.counter * Logic.term) list;
   conditional_counters : Costs.counter list;
   aliases : (Logic.term * Mir.place) list Locals.t;
-  lends : (Logic.term * (frame -> Logic.term -> frame)) list Locals.t;
+  lends : (Logic.term * (symbolic_state -> Logic.term -> symbolic_state)) list Locals.t;
   callbacks : (Logic.term * (Types.function_type * known_function)) list;
   available : Types.capability_set;
   provided : Mir.provided list list;
@@ -98,8 +99,14 @@ and definition_entry = {
 }
 
 and ranked_value = { position : int; type_ : Types.ty; value : Logic.term }
-and function_exit = { frame : frame; returned : Logic.term option; return_origin : Source.origin }
-and lent_part = { lent_frame : frame; lent_origin : Source.origin }
+
+and function_exit = {
+  symbolic_state : symbolic_state;
+  returned : Logic.term option;
+  return_origin : Source.origin;
+}
+
+and lent_part = { lent_state : symbolic_state; lent_origin : Source.origin }
 and body_exits = { returns : function_exit list; lends : lent_part list }
 
 type changed_part = {
@@ -110,8 +117,8 @@ type changed_part = {
 }
 
 type passed_place = {
-  read : frame -> Logic.term;
-  write : frame -> Logic.term -> frame * (frame -> unit);
+  read : symbolic_state -> Logic.term;
+  write : symbolic_state -> Logic.term -> symbolic_state * (symbolic_state -> unit);
 }
 
 type passed = {
@@ -140,7 +147,7 @@ let remove_temporary_locals locals =
     (fun key _ -> match key with Locals.Core_local _ -> true | Mir_local _ -> false)
     locals
 
-let make_empty_frame ?(substitution = Types.no_substitution) ?(is_ghost = false)
+let make_empty_state ?(substitution = Types.no_substitution) ?(is_ghost = false)
     ?(available = Types.no_capabilities) environment query source =
   {
     environment;
@@ -175,9 +182,9 @@ let make_empty_frame ?(substitution = Types.no_substitution) ?(is_ghost = false)
     final_result = None;
   }
 
-let enter_top_level ?(bound = []) (frame : frame) =
+let enter_top_level ?(bound = []) (symbolic_state : symbolic_state) =
   {
-    frame with
+    symbolic_state with
     condition = Logic.Boolean true;
     bound;
     binders = [];
@@ -192,31 +199,32 @@ let enter_top_level ?(bound = []) (frame : frame) =
     is_reading_callback = false;
   }
 
-let make_clause_frame ?(locals = Locals.empty) ?(types = Locals.empty) ?old_locals ?(result = None)
-    ?(substitution = Types.no_substitution) ?(callbacks = []) (frame : frame) source =
+let make_clause_state ?(locals = Locals.empty) ?(types = Locals.empty) ?old_locals ?(result = None)
+    ?(substitution = Types.no_substitution) ?(callbacks = []) (symbolic_state : symbolic_state)
+    source =
   {
-    (make_empty_frame frame.environment frame.query source) with
+    (make_empty_state symbolic_state.environment symbolic_state.query source) with
     locals;
     types;
     old_locals = Option.value old_locals ~default:locals;
     result;
-    condition = frame.condition;
+    condition = symbolic_state.condition;
     makes_obligations = false;
-    is_ghost = frame.is_ghost;
-    bound = frame.bound;
-    binders = frame.binders;
+    is_ghost = symbolic_state.is_ghost;
+    bound = symbolic_state.bound;
+    binders = symbolic_state.binders;
     substitution;
     callbacks;
-    validating = frame.validating;
-    instantiating = frame.instantiating;
-    callees_whose_requires_are_read = frame.callees_whose_requires_are_read;
-    terminates = frame.terminates;
-    definition_entry = frame.definition_entry;
+    validating = symbolic_state.validating;
+    instantiating = symbolic_state.instantiating;
+    callees_whose_requires_are_read = symbolic_state.callees_whose_requires_are_read;
+    terminates = symbolic_state.terminates;
+    definition_entry = symbolic_state.definition_entry;
   }
 
-let in_caller_context ~(from : frame) (frame : frame) =
+let in_caller_context ~(from : symbolic_state) (symbolic_state : symbolic_state) =
   {
-    frame with
+    symbolic_state with
     query = from.query;
     condition = from.condition;
     bound = from.bound;
@@ -226,152 +234,187 @@ let in_caller_context ~(from : frame) (frame : frame) =
     callees_whose_requires_are_read = from.callees_whose_requires_are_read;
   }
 
-let enter_body ?(remove_temporaries = false) ?is_ghost ?available ?terminates (frame : frame) =
+let enter_body ?(remove_temporaries = false) ?is_ghost ?available ?terminates
+    (symbolic_state : symbolic_state) =
   {
-    frame with
-    locals = (if remove_temporaries then remove_temporary_locals frame.locals else frame.locals);
+    symbolic_state with
+    locals =
+      (if remove_temporaries then remove_temporary_locals symbolic_state.locals
+       else symbolic_state.locals);
     aliases = Locals.empty;
     lends = Locals.empty;
-    is_ghost = Option.value is_ghost ~default:frame.is_ghost;
-    available = Option.value available ~default:frame.available;
-    terminates = Option.value terminates ~default:frame.terminates;
+    is_ghost = Option.value is_ghost ~default:symbolic_state.is_ghost;
+    available = Option.value available ~default:symbolic_state.available;
+    terminates = Option.value terminates ~default:symbolic_state.terminates;
   }
 
-let restrict (frame : frame) condition =
-  { frame with condition = Logic.conjoin_condition frame.condition condition }
+let restrict (symbolic_state : symbolic_state) condition =
+  { symbolic_state with condition = Logic.conjoin_condition symbolic_state.condition condition }
 
-let is_unreachable (frame : frame) =
-  match frame.condition with Logic.Boolean false -> true | _ -> false
+let is_unreachable (symbolic_state : symbolic_state) =
+  match symbolic_state.condition with Logic.Boolean false -> true | _ -> false
 
-let restrict_unless_proven (frame : frame) precondition =
-  if frame.makes_obligations then frame else restrict frame precondition
+let restrict_unless_proven (symbolic_state : symbolic_state) precondition =
+  if symbolic_state.makes_obligations then symbolic_state else restrict symbolic_state precondition
 
-let collapse_unchanged_condition ~(outer : frame) ~(entered : frame) (after : frame) =
+let collapse_unchanged_condition ~(outer : symbolic_state) ~(entered : symbolic_state)
+    (after : symbolic_state) =
   if after.condition == entered.condition then { after with condition = outer.condition } else after
 
-let without_obligations (frame : frame) = { frame with makes_obligations = false }
-let with_obligations (frame : frame) = { frame with makes_obligations = true }
+let without_obligations (symbolic_state : symbolic_state) =
+  { symbolic_state with makes_obligations = false }
 
-let run_without_obligations (frame : frame) run =
+let with_obligations (symbolic_state : symbolic_state) =
+  { symbolic_state with makes_obligations = true }
+
+let run_without_obligations (symbolic_state : symbolic_state) run =
   Option.map
-    (fun (after : frame) -> { after with makes_obligations = frame.makes_obligations })
-    (run (without_obligations frame))
+    (fun (after : symbolic_state) ->
+      { after with makes_obligations = symbolic_state.makes_obligations })
+    (run (without_obligations symbolic_state))
 
-let with_bound (frame : frame) bound = { frame with bound = bound @ frame.bound }
+let with_bound (symbolic_state : symbolic_state) bound =
+  { symbolic_state with bound = bound @ symbolic_state.bound }
 
-let under_binder (frame : frame) symbol sort premise =
-  let bound = if List.mem symbol frame.bound then frame.bound else symbol :: frame.bound in
-  restrict { frame with bound; binders = (symbol, sort, premise) :: frame.binders } premise
+let under_binder (symbolic_state : symbolic_state) symbol sort premise =
+  let bound =
+    if List.mem symbol symbolic_state.bound then symbolic_state.bound
+    else symbol :: symbolic_state.bound
+  in
+  restrict
+    { symbolic_state with bound; binders = (symbol, sort, premise) :: symbolic_state.binders }
+    premise
 
-let filter_binders (frame : frame) keep = { frame with binders = List.filter keep frame.binders }
+let filter_binders (symbolic_state : symbolic_state) keep =
+  { symbolic_state with binders = List.filter keep symbolic_state.binders }
 
-let outside_binders ?(clear_binders = false) (frame : frame) =
-  if clear_binders then { frame with binders = []; condition = Logic.Boolean true }
+let outside_binders ?(clear_binders = false) (symbolic_state : symbolic_state) =
+  if clear_binders then { symbolic_state with binders = []; condition = Logic.Boolean true }
   else
-    let binder_names = List.map (fun (name, _, _) -> name) frame.binders in
+    let binder_names = List.map (fun (name, _, _) -> name) symbolic_state.binders in
     let outer_conditions =
       List.filter
         (fun conjunct -> not (Logic.mentions binder_names conjunct))
-        (Logic.list_conjuncts frame.condition)
+        (Logic.list_conjuncts symbolic_state.condition)
     in
-    { frame with condition = Logic.conjunction outer_conditions }
+    { symbolic_state with condition = Logic.conjunction outer_conditions }
 
-let bind (frame : frame) local ty term =
+let bind (symbolic_state : symbolic_state) local ty term =
   {
-    frame with
-    locals = Locals.add local term frame.locals;
-    types = Locals.add local ty frame.types;
+    symbolic_state with
+    locals = Locals.add local term symbolic_state.locals;
+    types = Locals.add local ty symbolic_state.types;
   }
 
-let update_local (frame : frame) local term =
-  { frame with locals = Locals.add local term frame.locals }
+let update_local (symbolic_state : symbolic_state) local term =
+  { symbolic_state with locals = Locals.add local term symbolic_state.locals }
 
-let snapshot_entry (frame : frame) = { frame with old_locals = frame.locals }
-let at_entry (frame : frame) = { frame with locals = frame.old_locals }
-let with_result (frame : frame) result = { frame with result }
-let with_final_result (frame : frame) final = { frame with final_result = Some final }
-let with_visited (frame : frame) visited = { frame with visited }
+let snapshot_entry (symbolic_state : symbolic_state) =
+  { symbolic_state with old_locals = symbolic_state.locals }
 
-let bind_alias (frame : frame) key ty place =
+let at_entry (symbolic_state : symbolic_state) =
+  { symbolic_state with locals = symbolic_state.old_locals }
+
+let with_result (symbolic_state : symbolic_state) result = { symbolic_state with result }
+
+let with_final_result (symbolic_state : symbolic_state) final =
+  { symbolic_state with final_result = Some final }
+
+let with_visited (symbolic_state : symbolic_state) visited = { symbolic_state with visited }
+
+let bind_alias (symbolic_state : symbolic_state) key ty place =
   {
-    frame with
-    aliases = Locals.add key [ (Logic.Boolean true, place) ] frame.aliases;
-    types = Locals.add key ty frame.types;
+    symbolic_state with
+    aliases = Locals.add key [ (Logic.Boolean true, place) ] symbolic_state.aliases;
+    types = Locals.add key ty symbolic_state.types;
   }
 
-let bind_lend (frame : frame) key end_lend =
-  { frame with lends = Locals.add key [ (Logic.Boolean true, end_lend) ] frame.lends }
+let bind_lend (symbolic_state : symbolic_state) key end_lend =
+  {
+    symbolic_state with
+    lends = Locals.add key [ (Logic.Boolean true, end_lend) ] symbolic_state.lends;
+  }
 
-let drop_locals (frame : frame) keys =
+let drop_locals (symbolic_state : symbolic_state) keys =
   let remove map = List.fold_left (fun map key -> Locals.remove key map) map keys in
   {
-    frame with
-    locals = remove frame.locals;
-    aliases = remove frame.aliases;
-    lends = remove frame.lends;
+    symbolic_state with
+    locals = remove symbolic_state.locals;
+    aliases = remove symbolic_state.aliases;
+    lends = remove symbolic_state.lends;
   }
 
-let bind_callback (frame : frame) term function_type known =
-  { frame with callbacks = (term, (function_type, known)) :: frame.callbacks }
+let bind_callback (symbolic_state : symbolic_state) term function_type known =
+  { symbolic_state with callbacks = (term, (function_type, known)) :: symbolic_state.callbacks }
 
-let set_costs ?conditional_counters (frame : frame) spent =
+let set_costs ?conditional_counters (symbolic_state : symbolic_state) spent =
   {
-    frame with
+    symbolic_state with
     spent;
-    conditional_counters = Option.value conditional_counters ~default:frame.conditional_counters;
+    conditional_counters =
+      Option.value conditional_counters ~default:symbolic_state.conditional_counters;
   }
 
-let stop_counting (frame : frame) = { frame with spent = []; conditional_counters = [] }
+let stop_counting (symbolic_state : symbolic_state) =
+  { symbolic_state with spent = []; conditional_counters = [] }
 
-let copy_costs ~(from : frame) (frame : frame) =
-  { frame with spent = from.spent; conditional_counters = from.conditional_counters }
+let copy_costs ~(from : symbolic_state) (symbolic_state : symbolic_state) =
+  { symbolic_state with spent = from.spent; conditional_counters = from.conditional_counters }
 
-let run_providing (frame : frame) provided run =
-  let pop (inside : frame) = { inside with provided = frame.provided } in
-  run ~pop { frame with provided = provided :: frame.provided }
+let run_providing (symbolic_state : symbolic_state) provided run =
+  let pop (inside : symbolic_state) = { inside with provided = symbolic_state.provided } in
+  run ~pop { symbolic_state with provided = provided :: symbolic_state.provided }
 
-let run_as_specification ?is_ghost ?holds_when (frame : frame) read =
+let run_as_specification ?is_ghost ?holds_when (symbolic_state : symbolic_state) read =
   let after, value =
     read
       {
-        frame with
-        is_ghost = Option.value is_ghost ~default:frame.is_ghost;
+        symbolic_state with
+        is_ghost = Option.value is_ghost ~default:symbolic_state.is_ghost;
         spent = [];
         conditional_counters = [];
         available = Types.no_capabilities;
         provided = [];
-        obligation_condition = Option.value holds_when ~default:frame.obligation_condition;
+        obligation_condition = Option.value holds_when ~default:symbolic_state.obligation_condition;
       }
   in
   ( {
       after with
-      is_ghost = frame.is_ghost;
-      spent = frame.spent;
-      conditional_counters = frame.conditional_counters;
-      available = frame.available;
-      provided = frame.provided;
-      obligation_condition = frame.obligation_condition;
-      is_reading_callback = frame.is_reading_callback;
+      is_ghost = symbolic_state.is_ghost;
+      spent = symbolic_state.spent;
+      conditional_counters = symbolic_state.conditional_counters;
+      available = symbolic_state.available;
+      provided = symbolic_state.provided;
+      obligation_condition = symbolic_state.obligation_condition;
+      is_reading_callback = symbolic_state.is_reading_callback;
     },
     value )
 
-let reading_callback (frame : frame) read = read { frame with is_reading_callback = true }
+let reading_callback (symbolic_state : symbolic_state) read =
+  read { symbolic_state with is_reading_callback = true }
 
-let run_reading_callback (frame : frame) read =
-  let after, value = reading_callback frame read in
-  ({ after with is_reading_callback = frame.is_reading_callback }, value)
+let run_reading_callback (symbolic_state : symbolic_state) read =
+  let after, value = reading_callback symbolic_state read in
+  ({ after with is_reading_callback = symbolic_state.is_reading_callback }, value)
 
-let guard_validating (frame : frame) ty = { frame with validating = ty :: frame.validating }
+let guard_validating (symbolic_state : symbolic_state) ty =
+  { symbolic_state with validating = ty :: symbolic_state.validating }
 
-let guard_instantiation (frame : frame) path size =
-  { frame with instantiating = (path, size) :: frame.instantiating }
+let guard_instantiation (symbolic_state : symbolic_state) path size =
+  { symbolic_state with instantiating = (path, size) :: symbolic_state.instantiating }
 
-let guard_requires (frame : frame) path =
-  { frame with callees_whose_requires_are_read = path :: frame.callees_whose_requires_are_read }
+let guard_requires (symbolic_state : symbolic_state) path =
+  {
+    symbolic_state with
+    callees_whose_requires_are_read = path :: symbolic_state.callees_whose_requires_are_read;
+  }
 
-let with_definition_entry (frame : frame) entry = { frame with definition_entry = Some entry }
-let with_lent_part_type (frame : frame) ty = { frame with lent_part_type = Some ty }
+let with_definition_entry (symbolic_state : symbolic_state) entry =
+  { symbolic_state with definition_entry = Some entry }
 
-let join_frame (first : frame) ~condition ~locals ~types ~aliases ~lends ~spent ~result
+let with_lent_part_type (symbolic_state : symbolic_state) ty =
+  { symbolic_state with lent_part_type = Some ty }
+
+let join_state (first : symbolic_state) ~condition ~locals ~types ~aliases ~lends ~spent ~result
     ~final_result =
   { first with condition; locals; types; aliases; lends; spent; result; final_result }

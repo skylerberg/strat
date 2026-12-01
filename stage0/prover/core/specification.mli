@@ -8,7 +8,7 @@ type t = {
 }
 
 val oblige_requires :
-  State.frame ->
+  State.symbolic_state ->
   Obligation.location ->
   t ->
   Logic.term list ->
@@ -16,12 +16,17 @@ val oblige_requires :
   Logic.term
 
 val assume_ensures :
-  State.frame -> t -> entries:Logic.term list -> exits:Logic.term list -> result:Logic.term -> unit
+  State.symbolic_state ->
+  t ->
+  entries:Logic.term list ->
+  exits:Logic.term list ->
+  result:Logic.term ->
+  unit
 
 val refine :
-  State.frame ->
+  State.symbolic_state ->
   Obligation.location ->
-  by:((State.frame -> t) * (Catalog.Prover.quoted -> Catalog.Prover.obligation)) option ->
+  by:((State.symbolic_state -> t) * (Catalog.Prover.quoted -> Catalog.Prover.obligation)) option ->
   t ->
   Logic.term list ->
   havoc:(unit -> Logic.term list * Logic.term) ->
