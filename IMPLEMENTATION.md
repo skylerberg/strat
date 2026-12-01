@@ -1177,8 +1177,15 @@ deterministic, and compares no golden file. Its form follows from Truss:
 - **A probe uses the standard library that its stage0 suite used.** The
   resolver's tests give the `standard` package four small files, as stage0
   does, and take milliseconds. A probe that needs the whole standard
-  library loads it from disk and takes about two seconds, almost all of
-  it in declaring, resolving, and elaborating the library.
+  library loads it from disk and takes over a second, almost all of it in
+  declaring, resolving, and elaborating the library. The runner runs a
+  test on each core, and the frontend allocates heavily, so a probe takes
+  several times longer when they run together. `stage1/toolchain/truss.toml`
+  raises the time limit of a test to 120 seconds.
+- **A probe selects passes as its stage0 suite selected checkers.** stage0
+  reports unused definitions from a stage of their own, outside its
+  `fragment_checkers`, so stage1 reports them under `Pass.Unexported`, and
+  `fragment_passes` leaves them out while `package_passes` includes them.
 - **`stage1/tools/run_tests.sh` runs `truss test` on each package that
   has a test file,** with stage0's compiler. CI does not run stage1's tests
   yet. A test that uses at most `Panic` and `RunForever` is cached until the

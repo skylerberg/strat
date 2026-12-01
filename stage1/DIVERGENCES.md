@@ -21,3 +21,10 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "a Rust raw string reports invalid UTF-8 in its text" | As above. | Regression |
 | "two sources of the same text are equal" | stage1's `source.Source` has no `Equal`, and no stage compares sources. | Neutral |
 | "at most 200 diagnostics are shown, then a count" | stage1's driver shows every diagnostic and never produces `too_many_diagnostics`. | Regression |
+
+## Patterns
+
+| stage0 test | Divergence | Verdict |
+|---|---|---|
+| "a match on a type whose field failed to resolve reports nothing more" | A field of `Broken`'s variant `B` names an unknown type. stage1 then has no interface for `Broken`, and reports the arm `A` as `types.unknown_variant` after the resolver's `resolve.unknown_name`. stage0 reports only the unknown name. | Regression |
+| "code that builds a type that failed to parse reports nothing more" | `type Entry = { name: String }` does not parse. stage1 reports `Entry(name: …)` as `types.not_a_record`; stage0 reports nothing beyond the syntax error. | Regression |
