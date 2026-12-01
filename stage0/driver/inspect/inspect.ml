@@ -43,20 +43,113 @@ let list_unfinished (spans : Source.Definition_span.t array) (definition : Synta
   | _ -> ());
   List.sort (fun left right -> compare left.span.start right.span.start) !unfinished
 
-type hole = { offset : int; expected : string option; scope : (string * string) list }
+type written = {
+  text : string;
+  spans : Source.Definition_span.t array;
+  definition : Syntax.definition;
+}
 
-let list_holes spans definition (resolved : Resolve.resolved) tables =
+type goal = { assumptions : string list; conclusions : string list }
+type expectation = Value of string | Proof of goal | Defined_type
+type hole = { offset : int; expectation : expectation; scope : (string * string) list }
+
+let quote_on_one_line (written : written) id =
+  String.concat " "
+    (List.filter
+       (fun line -> line <> "")
+       (List.map String.trim
+          (String.split_on_char '\n' (Source.Definition_span.quote written.text written.spans.(id)))))
+
+let quote_law_body written (body : Syntax.block) =
+  match body.statements with
+  | [ statement ] -> quote_on_one_line written statement.id
+  | _ -> quote_on_one_line written body.id
+
+let find_law (trait : written) name =
+  match trait.definition.kind with
+  | Trait { members; _ } ->
+      List.find_map
+        (fun (member : Syntax.trait_member Syntax.node) ->
+          match member.kind with Law law when law.name.text = name -> Some law | _ -> None)
+        members
+  | _ -> None
+
+let read_goal ~path ~read_trait (written : written) =
+  let of_clauses clauses =
+    let quote_each choose =
+      List.filter_map
+        (fun (clause : Syntax.clause) ->
+          Option.map
+            (fun (value : Syntax.expression) -> quote_on_one_line written value.id)
+            (choose clause.kind))
+        clauses
+    in
+    {
+      assumptions = quote_each (function Syntax.Requires value -> Some value | _ -> None);
+      conclusions = quote_each (function Syntax.Ensures value -> Some value | _ -> None);
+    }
+  in
+  match (written.definition.kind, path) with
+  | Theorem { clauses; _ }, _ | Function { signature = { clauses; _ }; _ }, _ -> of_clauses clauses
+  | Law_proof _, Path.Law_proof { trait = { path = trait_path; _ }; law; _ } -> (
+      match
+        Option.bind (read_trait trait_path) (fun trait ->
+            Option.map (fun law -> (trait, law)) (find_law trait law))
+      with
+      | Some (trait, (law : Syntax.law)) ->
+          {
+            assumptions =
+              List.map
+                (fun (value : Syntax.expression) -> quote_on_one_line trait value.id)
+                law.requires;
+            conclusions = [ quote_law_body trait law.body ];
+          }
+      | None -> { assumptions = []; conclusions = [] })
+  | _ -> { assumptions = []; conclusions = [] }
+
+let list_proof_spans (written : written) =
+  let proofs = ref [] in
+  Syntax_walk.walk_definition
+    {
+      Syntax_walk.ignore_all with
+      statement =
+        (fun statement ->
+          match statement.kind with
+          | Proof _ -> proofs := written.spans.(statement.id) :: !proofs
+          | _ -> ());
+    }
+    written.definition;
+  match written.definition.kind with
+  | Theorem { body; _ } | Law_proof { body; _ } -> written.spans.(body.id) :: !proofs
+  | _ -> !proofs
+
+let stands_for_a_proof (tables : Infer.tables option) id =
+  match Option.bind tables (fun (tables : Infer.tables) -> find_at tables.types id) with
+  | None | Some (Types.Hole | Types.Error _) -> true
+  | Some type_ -> Types.equal type_ Types.unit
+
+let list_holes ~path ~read_trait (written : written) (resolved : Resolve.resolved) tables =
+  let proof_spans = list_proof_spans written in
+  let goal = lazy (read_goal ~path ~read_trait written) in
   List.filter_map
     (fun { keyword; id; span } ->
       match (keyword, id) with
       | `Echo, _ -> None
-      | `Todo, None -> Some { offset = span.start; expected = None; scope = [] }
+      | `Todo, None -> Some { offset = span.start; expectation = Defined_type; scope = [] }
       | `Todo, Some id ->
           Option.map
             (fun scope ->
               {
                 offset = span.start;
-                expected = Some (show_from_tables tables show_type id);
+                expectation =
+                  (if
+                     List.exists
+                       (fun (proof : Source.Definition_span.t) ->
+                         proof.start <= span.start && span.stop <= proof.stop)
+                       proof_spans
+                     && stands_for_a_proof tables id
+                   then Proof (Lazy.force goal)
+                   else Value (show_from_tables tables show_type id));
                 scope =
                   List.map
                     (fun (name, (value : Resolve.value)) ->
@@ -69,7 +162,7 @@ let list_holes spans definition (resolved : Resolve.resolved) tables =
                     scope;
               })
             (List.assoc_opt id resolved.holes))
-    (list_unfinished spans definition)
+    (list_unfinished written.spans written.definition)
 
 type explanation = {
   text : string;
