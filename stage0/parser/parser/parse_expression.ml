@@ -451,6 +451,12 @@ and parse_cost cursor =
     | _ -> None
   in
   let amortized = Option.is_some amortized_word in
+  let expected_word =
+    match (Contextual_keyword.of_token (Cursor.peek_kind cursor), Cursor.peek_ahead cursor 1) with
+    | Some Expected, Lower _ -> Some (Cursor.take cursor)
+    | _ -> None
+  in
+  let expected = Option.is_some expected_word in
   if Contextual_keyword.of_token (Cursor.peek_kind cursor) = Some Potential then begin
     Cursor.report cursor (Cursor.peek cursor).span Misplaced_potential;
     raise Cursor.Failed
@@ -481,7 +487,11 @@ and parse_cost cursor =
   | Some word, (Calls _ | Metric _), (At_most _ | Exactly _) | Some word, Calls _, Big_o _ ->
       Cursor.report cursor word.span Amortized_bound
   | Some _, Metric _, Big_o _ | None, _, _ -> ());
-  { amortized; resource; bound }
+  (match (expected_word, resource, bound) with
+  | Some word, (Calls _ | Metric _), (At_most _ | Exactly _) | Some word, Calls _, Big_o _ ->
+      Cursor.report cursor word.span Expected_bound
+  | Some _, Metric _, Big_o _ | None, _, _ -> ());
+  { amortized; expected; resource; bound }
 
 and parse_call_target cursor =
   let opener = Cursor.index cursor in
@@ -1350,6 +1360,7 @@ and parse_loop_clauses cursor =
           | Metric _, Big_o _ -> true
           | (Metric _ | Calls _), (Big_o _ | At_most _ | Exactly _) -> false
         then Cursor.report cursor keyword.span Amortized_loop_cost;
+        if cost.expected then Cursor.report cursor keyword.span Expected_loop_cost;
         gather
           (({
               kind = Loop_cost cost;

@@ -76,7 +76,7 @@ and capability_use = {
 
 and condition = bound_condition list
 and bound_condition = { subject : type_expression; bounds : path_type list; id : id }
-and cost = { amortized : bool; resource : resource; bound : bound }
+and cost = { amortized : bool; expected : bool; resource : resource; bound : bound }
 and resource = Metric of Language.Metric.t | Calls of call_target
 
 and call_target =

@@ -112,7 +112,15 @@ and check_variant_value state (value : Syntax.expression) type_path variant ~arg
                  inputs = [ (Language.Mode.Own, field.field_type) ];
                  output = type_;
                  uses = Types.no_capabilities;
-                 costs = [ { amortized = false; resource = Metric Time; bound = Order_of } ];
+                 costs =
+                   [
+                     {
+                       amortized = false;
+                       expected = false;
+                       resource = Metric Time;
+                       bound = Order_of;
+                     };
+                   ];
                  modifies = [];
                })
       | Some { fields = Some fields; _ } ->

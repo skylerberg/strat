@@ -4,6 +4,9 @@ type t =
   | Ordering
   | Hash
   | Hasher
+  | Seed
+  | Run_seed
+  | Seed_total
   | Copyable
   | Plain
   | Storable

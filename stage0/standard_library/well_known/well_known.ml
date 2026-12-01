@@ -4,6 +4,9 @@ type t =
   | Ordering
   | Hash
   | Hasher
+  | Seed
+  | Run_seed
+  | Seed_total
   | Copyable
   | Plain
   | Storable
@@ -184,6 +187,9 @@ let items =
     (Ordering, [ "core" ], "Ordering");
     (Hash, [ "core" ], "Hash");
     (Hasher, [ "core" ], "Hasher");
+    (Seed, [ "core" ], "Seed");
+    (Run_seed, [ "core" ], "seed");
+    (Seed_total, [ "core" ], "seed_total");
     (Copyable, [ "core" ], "Copyable");
     (Plain, [ "core" ], "Plain");
     (Storable, [ "core" ], "Storable");
