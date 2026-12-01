@@ -412,6 +412,22 @@ let () =
           forms)
 
 let () =
+  expect "a lending function whose body is `todo` evaluates the `todo` and yields nothing"
+    Fixtures.Core.lending_function_whose_body_is_todo
+    (fun form ->
+      match form.definition with
+      | Function { body = Some body; _ } ->
+          List.map
+            (fun (statement : Core.statement) ->
+              match statement.kind with
+              | Evaluate { kind = Todo; _ } -> "evaluate todo"
+              | Yield _ -> "yield"
+              | _ -> "another statement")
+            body.statements
+      | _ -> [])
+    [ "evaluate todo" ]
+
+let () =
   let text = Fixtures.Core.described_both in
   let both : Path.t = Top { module_ = Support.parse_module "app.main"; name = "Both" } in
   let described : Types.trait_reference =

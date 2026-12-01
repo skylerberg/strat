@@ -565,6 +565,7 @@ let rec lend_statements form (value : Core.expression) : Core.statement list =
            })
   | Block body -> make_branching (Block (lend_block form body))
   | _ when value.type_ = Types.Never -> make_statements (Evaluate value)
+  | Todo -> make_statements (Evaluate value)
   | Use part -> make_statements (Yield part)
   | _ -> raise_bug "a lent part that is not a place"
 
