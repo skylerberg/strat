@@ -1115,3 +1115,39 @@ stage0's database.
   gives the node's span in its file. A value that refers to a node of
   another definition, such as `catalog_front.Node.InDefinition` or the
   prover's `Quoted`, carries that definition's `DefinitionId`.
+
+### Testing
+
+stage1 keeps stage0's rules for tests: a test states one claim, is fast and
+deterministic, and compares no golden file. Its form follows from Truss:
+
+- **A test is in the module it tests,** in a file of the module's directory
+  whose name ends in `.tests.truss`, as in the standard library:
+  `lexer/lexer.tests.truss`. A test file is a file of its module, so its
+  tests call private definitions, and no module exports a definition only
+  for its tests.
+- **The source under test is written in the test.** A test passes a string
+  literal to the stage it tests, and a raw string holds source of several
+  lines. stage0 keeps such source in fixture files because an OCaml string
+  of Truss is hard to read; a Truss string is not.
+- **A test names a diagnostic by its typed `diagnostic.Code`,** such as
+  `diagnostic.LexerCode.Semicolon`, so a test of a renamed or removed code
+  fails to compile instead of failing when it runs.
+- **A helper that checks a claim crashes with the expected and the actual
+  value.** A failed `assert` reports only its line. Helpers such as
+  `expect_tokens` and `expect_error` in `lexer.tests.truss` crash with a
+  message that names both, and the tests that call them declare
+  `uses Panic`.
+- **A test does not widen its package's grants.** A grant in `truss.toml`
+  covers the package's code as well as its tests, so a grant added for a
+  test lets the package's code use it unnoticed. A test that needs an
+  operation it cannot prove safe, such as an index it cannot prove in
+  bounds, checks the condition itself and crashes, as `element` in
+  `lexer.tests.truss` does.
+- **CI runs `truss test` on each package that has a test file,** with
+  stage0's compiler, in `.github/scripts/stage1-tests.sh`. A test that uses
+  at most `Panic` and `RunForever` is cached until the code it reaches
+  changes.
+- **A stage0 test of a behavior that stage1 cannot have is not ported.**
+  stage1 reads source as a `String`, which is always valid UTF-8, so the
+  lexer's tests of bytes that are not UTF-8 have no stage1 counterpart.
