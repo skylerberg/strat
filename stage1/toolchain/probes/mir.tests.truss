@@ -1,0 +1,2752 @@
+use mir.mir
+use mir.call_edges
+use mir.moves
+use pipeline
+use prover.size_change
+use support.language
+use support.path
+use support.testing
+use type_checker.types
+
+fn lower_probe(text: String) -> pipeline.Lowered
+  uses Environment, FileRead, Panic, RunForever
+{
+  let frontend = check_probe_frontend(make_probe(text))
+  expect_probe_parses(frontend)
+  let diagnostics = select_diagnostics(frontend.diagnostics, inference_passes)
+  if !diagnostics.is_empty() {
+    Panic.crash(testing.show_diagnostics(diagnostics))
+  }
+  pipeline.lower_and_check_ownership(frontend, is_proving: false, report_progress: fn(_) {})
+}
+
+fn read_mir_code(text: String, name: String = "g") -> mir.Code
+  uses Environment, FileRead, Panic, RunForever
+{
+  let lowered = lower_probe(text)
+  match lowered.mir_context.find_body(make_top_path("app.main", name: name)) {
+    Some(code) => code.copy()
+    None => Panic.crash("${name} has no MIR")
+  }
+}
+
+fn lower_graph(text: String) -> mir.Graph
+  uses Environment, FileRead, Panic, RunForever
+{
+  read_mir_code(text).graph
+}
+
+fn locate_named(body: mir.GraphBody, name: String) -> UInt64
+  uses Panic
+{
+  for local in 0..body.locals.length() {
+    if body.locals[local].kind is Source(local: source_local, ..) && mir.find_local_name(source_local) == Some(name.copy()) {
+      return local
+    }
+  }
+  Panic.crash("no local is named ${name}")
+}
+
+fn is_temporary(body: mir.GraphBody, local: UInt64) -> Bool {
+  match body.locals.get(local) {
+    Some(info) => info.kind is Temporary
+    None => false
+  }
+}
+
+fn read_terminator(body: mir.GraphBody, block: UInt64) -> mir.Terminator
+  uses Panic
+{
+  match body.blocks.get(block) {
+    Some(basic_block) => basic_block.terminator.copy()
+    None => Panic.crash("no block ${block}")
+  }
+}
+
+fn compute_reachable(body: mir.GraphBody, from: List[UInt64]) -> Set[UInt64]
+  uses Panic, RunForever
+{
+  var reached: Set[UInt64] = Set.with_capacity(body.blocks.length())
+  var pending = from.copy()
+  while !pending.is_empty() {
+    let Some(block) = mut pending.pop() else {
+      break
+    }
+    if block < body.blocks.length() && mut reached.insert_new(block) {
+      for successor in mir.list_block_successors(body, block) {
+        mut pending.push(successor)
+      }
+    }
+  }
+  reached
+}
+
+fn is_reachable(reached: Set[UInt64], block: UInt64) -> Bool {
+  reached.contains(block)
+}
+
+fn list_graph_statements(body: mir.GraphBody) -> List[mir.GraphStatement] {
+  var statements: List[mir.GraphStatement] = []
+  for basic_block in body.blocks {
+    for statement in basic_block.statements {
+      mut statements.push(statement.copy())
+    }
+  }
+  statements
+}
+
+fn list_place_locals(place: mir.Place) -> List[UInt64]
+  uses RunForever
+{
+  var locals: List[UInt64] = []
+  if place.root is Local(local) {
+    mut locals.push(local)
+  }
+  for projection in place.projections {
+    match projection {
+      Element(index, ..) => mut locals.append(list_operand_locals(index))
+      Range(start, stop, ..) => {
+        mut locals.append(list_operand_locals(start))
+        if stop is Some(stop_operand) {
+          mut locals.append(list_operand_locals(stop_operand))
+        }
+      }
+      _ => {}
+    }
+  }
+  locals
+}
+
+fn list_operand_locals(operand: mir.Operand) -> List[UInt64]
+  uses RunForever
+{
+  match operand {
+    Use(place, ..) | Borrow(place, ..) | Take(place, ..) => list_place_locals(place)
+    Immediate(..) => []
+  }
+}
+
+fn find_loop_head(body: mir.GraphBody) -> Option[mir.LoopHead] {
+  for basic_block in body.blocks {
+    if basic_block.terminator is For(head) {
+      return Some(head.copy())
+    }
+  }
+  None
+}
+
+test "an assignment evaluates its value, then its target" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn step(order: mut Int64, next: Int64) -> UInt64 {
+      order = order * 10 + next
+      0
+    }
+
+    fn g(items: mut List[UInt64], order: mut Int64) {
+      items[step(mut order, next: 1)] = step(mut order, next: 2)
+      items[step(mut order, next: 3)] += step(mut order, next: 4)
+    }
+
+    """).body
+  var order: List[String] = []
+  for statement in list_graph_statements(body) {
+    if statement.kind is Basic(basic: Call(call, ..))
+      && call.callee.target is Function(item_path: Top(name: "step", ..), ..)
+      && call.arguments.length() == 2
+      && call.arguments.get(1) is Some(argument)
+      && argument.value is Immediate(value: Integer(next), ..)
+    {
+      mut order.push("${next}")
+    }
+  }
+  testing.expect_strings("the calls' order", expected: ["2", "1", "4", "3"], actual: order)
+}
+
+fn negates(basic_block: mir.BasicBlock, local: UInt64) -> Bool
+  uses RunForever
+{
+  for statement in basic_block.statements {
+    if statement.kind is Basic(basic: Assign(value: Not(value), ..)) && list_operand_locals(value).contains(local) {
+      return true
+    }
+  }
+  false
+}
+
+test "a short-circuit operator evaluates its right operand only where the left does not decide" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn g(a: Bool, b: Bool) -> Bool {
+      a && !b
+    }
+
+    """).body
+  let a = locate_named(body, "a")
+  let b = locate_named(body, "b")
+  for basic_block in body.blocks {
+    if basic_block.terminator is Branch(condition, yes, no) && list_operand_locals(condition).contains(a) {
+      let from_yes = compute_reachable(body, from: [yes])
+      let from_no = compute_reachable(body, from: [no])
+      for index in 0..body.blocks.length() {
+        if negates(body.blocks[index], local: b) && (is_reachable(from_no, block: index) || !is_reachable(from_yes, block: index)) {
+          Panic.crash("block ${index} evaluates !b on a path where a is false")
+        }
+      }
+      return
+    }
+  }
+  Panic.crash("nothing branches on a")
+}
+
+test "a range loop binds a copy of its counter, and a continue ends the iteration" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn g(count: Int64) -> Int64 {
+      var total = 0
+      for i in 0..=count {
+        if i == 3 { continue }
+        total += i
+      }
+      total
+    }
+
+    """).body
+  let i = locate_named(body, "i")
+  let Some(head) = find_loop_head(body) else {
+    Panic.crash("no range loop")
+  }
+  let Range(is_inclusive, ..) = head.iteration else {
+    Panic.crash("no range loop")
+  }
+  if !is_inclusive {
+    Panic.crash("the range is not inclusive")
+  }
+  if is_temporary(body, local: i) || i == head.part {
+    Panic.crash("i is the loop's counter")
+  }
+  var ends: UInt64 = 0
+  for block in head.blocks {
+    if read_terminator(body, block: block) is IterationEnd(..) {
+      ends += 1
+    }
+  }
+  if ends < 2 {
+    Panic.crash("the continue does not end the iteration")
+  }
+}
+
+test "a loop over a list binds each element place and calls no `element`" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn g(items: own List[Int64]) -> Int64 {
+      var total = 0
+      for item in items {
+        if item < 0 { break }
+        total += item
+      }
+      total
+    }
+
+    """).body
+  let is_element_place = match find_loop_head(body) {
+    Some(head) => match head.elements {
+      Some(elements) => match elements.element {
+        SequenceElement(place, mode) => mode == language.Mode.Read && place.projections.length() == 1 && place.projections.get(0) is Some(Element(..))
+        LentByCall(..) => false
+      }
+      None => false
+    }
+    None => false
+  }
+  if !is_element_place {
+    Panic.crash("the loop's element is not the place of the list's element")
+  }
+  for statement in list_graph_statements(body) {
+    if statement.kind is Basic(basic: Lend(..)) {
+      Panic.crash("the loop lends its element through a call")
+    }
+  }
+}
+
+test "a loop over another collection reads each element from a call of its `element`" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    use standard.core
+
+    type Row(cells: List[Int64])
+
+    impl core.Iterable for Row {
+      type Element = Int64
+
+      fn count(self) -> UInt64 {
+        self.cells.length()
+      }
+
+      fn element(self, position: UInt64) -> Int64
+        requires position < self.count()
+      {
+        self.cells[position]
+      }
+    }
+
+    fn g(row: Row) -> UInt64 {
+      var nonzero: UInt64 = 0
+      for cell in row {
+        if cell != 0 { nonzero += 1 }
+      }
+      nonzero
+    }
+
+    """).body
+  let part = match find_loop_head(body) {
+    Some(head) => match head.elements {
+      Some(elements) => match elements.element {
+        LentByCall(local) => local
+        SequenceElement(..) => Panic.crash("the loop's element is not read from a call")
+      }
+      None => Panic.crash("the loop's element is not read from a call")
+    }
+    None => Panic.crash("the loop's element is not read from a call")
+  }
+  for statement in list_graph_statements(body) {
+    match statement.kind {
+      Basic(basic: Lend(part: lent, ..)) => if lent == part {
+        return
+      }
+      Basic(basic: Call(destination: Some(destination), ..)) => if destination.root is Local(local: written) && destination.projections.is_empty() && written == part {
+        return
+      }
+      _ => {}
+    }
+  }
+  Panic.crash("no call writes the loop's element")
+}
+
+test "a loop over a collection runs its body for each element, and a break exits it" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn g(items: own List[Int64]) -> Int64 {
+      var total = 0
+      for item in items {
+        if item < 0 { break }
+        total += item
+      }
+      total
+    }
+
+    """).body
+  let Some(head) = find_loop_head(body) else {
+    Panic.crash("no loop over a collection's positions that lends each element")
+  }
+  if !(head.iteration is Range(..)) || head.elements.is_none() {
+    Panic.crash("no loop over a collection's positions that lends each element")
+  }
+  for block in head.blocks {
+    if mir.find_iteration_loop(read_terminator(body, block: block)).is_none() && mir.list_block_successors(body, block).contains(head.after) {
+      return
+    }
+  }
+  Panic.crash("the break does not leave the loop")
+}
+
+fn read_base_root(body: mir.GraphBody, statements: List[mir.GraphStatement], local: UInt64) -> UInt64
+  uses RunForever
+{
+  for statement in statements {
+    if statement.kind is Basic(basic: Assign(target, value: Operand(value: Borrow(place: borrowed_place, ..))))
+      && target.root is Local(local: target_local)
+      && target.projections.is_empty()
+      && target_local == local
+      && !is_temporary(body, local: local)
+      && borrowed_place.root is Local(local: borrowed)
+    {
+      return read_base_root(body, statements, local: borrowed)
+    }
+  }
+  local
+}
+
+fn find_dead_index(statements: List[mir.GraphStatement], local: UInt64) -> Option[UInt64] {
+  for index in 0..statements.length() {
+    if statements[index].kind is Basic(basic: Dead(locals)) && locals.contains(local) {
+      return Some(index)
+    }
+  }
+  None
+}
+
+fn find_ranged_root(body: mir.GraphBody, statements: List[mir.GraphStatement], operand: mir.Operand) -> Option[UInt64]
+  uses RunForever
+{
+  match operand {
+    Use(place, ..) | Borrow(place, ..) => if place.root is Local(local: base) && place.projections.get(0) is Some(Range(..)) {
+      Some(read_base_root(body, statements, local: base))
+    } else {
+      None
+    }
+    _ => None
+  }
+}
+
+type RangeBaseEnds(base_end: UInt64, named_end: UInt64)
+
+fn find_range_base_ends(body: mir.GraphBody, name: String) -> RangeBaseEnds
+  uses Panic, RunForever
+{
+  let statements = list_graph_statements(body)
+  var base: Option[UInt64] = None
+  for statement in statements {
+    if base.is_some() {
+      break
+    }
+    match statement.kind {
+      Basic(basic: Assign(value: Operand(value), ..)) => base = find_ranged_root(body, statements, operand: value)
+      Basic(basic: Call(call, ..)) => for argument in call.arguments {
+        if base.is_none() {
+          base = find_ranged_root(body, statements, operand: argument.value)
+        }
+      }
+      _ => {}
+    }
+  }
+  let Some(base_local) = base else {
+    Panic.crash("no range")
+  }
+  if !is_temporary(body, local: base_local) {
+    Panic.crash("the range's base is not a temporary")
+  }
+  match find_dead_index(statements, local: base_local) {
+    Some(base_end) => match find_dead_index(statements, local: locate_named(body, name)) {
+      Some(named_end) => RangeBaseEnds(base_end: base_end, named_end: named_end)
+      None => Panic.crash("${name} is never ended")
+    }
+    None => Panic.crash("the base is never ended")
+  }
+}
+
+test "a let keeps the base temporary of a range it binds until its bindings end" uses Environment, FileRead, Panic, RunForever {
+  let ends = find_range_base_ends(lower_graph("""
+    fn make() -> List[Int64] {
+      [1, 2, 3]
+    }
+
+    fn g() -> UInt64 {
+      let middle = make()[1..3]
+      middle.length()
+    }
+
+    """).body, name: "middle")
+  if ends.base_end < ends.named_end {
+    Panic.crash("the range's base ends before middle")
+  }
+}
+
+test "a let ends a temporary that its bindings do not view with its statement" uses Environment, FileRead, Panic, RunForever {
+  let ends = find_range_base_ends(lower_graph("""
+    fn make() -> List[Int64] {
+      [1, 2, 3]
+    }
+
+    fn g() -> UInt64 {
+      let count = make()[1..3].length()
+      count + 1
+    }
+
+    """).body, name: "count")
+  if ends.base_end > ends.named_end {
+    Panic.crash("the range's base outlives its statement")
+  }
+}
+
+fn binds(basic_block: mir.BasicBlock, local: UInt64) -> Bool {
+  for statement in basic_block.statements {
+    if statement.kind is Basic(basic: Live(locals)) && locals.contains(local) {
+      return true
+    }
+  }
+  false
+}
+
+test "a let with an else binds its pattern only where it matches" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn g(value: Option[Int64]) -> Int64 {
+      let Some(x) = value else { return 1 }
+      x
+    }
+
+    """).body
+  let x = locate_named(body, "x")
+  var else_return: Option[UInt64] = None
+  for index in 0..body.blocks.length() {
+    if else_return.is_none() && body.blocks[index].terminator is Return(value: Some(Immediate(value: Integer(one), ..))) && "${one}" == "1" {
+      else_return = Some(index)
+    }
+  }
+  let Some(else_block) = else_return else {
+    Panic.crash("the else does not return 1")
+  }
+  let from_entry = compute_reachable(body, from: [0])
+  var is_bound = false
+  for index in 0..body.blocks.length() {
+    if binds(body.blocks[index], local: x) {
+      is_bound = true
+      if is_reachable(from_entry, block: index) && is_reachable(compute_reachable(body, from: [index]), block: else_block) {
+        Panic.crash("block ${index} binds x on the way to the else")
+      }
+    }
+  }
+  if !is_bound {
+    Panic.crash("x is never bound")
+  }
+}
+
+fn read_plain_local(place: mir.Place) -> Option[UInt64] {
+  match place.root {
+    Local(local) => if place.projections.is_empty() { Some(local) } else { None }
+    _ => None
+  }
+}
+
+fn has_dead_or_test(body: mir.GraphBody, block: UInt64, local: UInt64) -> Option[Bool]
+  uses Panic
+{
+  let Some(basic_block) = body.blocks.get(block) else {
+    Panic.crash("no block ${block}")
+  }
+  for statement in basic_block.statements {
+    match statement.kind {
+      Basic(basic: Dead(locals)) => if locals.contains(local) {
+        return Some(false)
+      }
+      Basic(basic: Assign(value: IsVariant(..), ..)) => return Some(true)
+      _ => {}
+    }
+  }
+  None
+}
+
+test "a match guard that fails ends its arm's bindings before the next arm's test" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn g(value: Option[Int64]) -> Int64 {
+      match value {
+        Some(x) if x > 0 => x
+        Some(_) | None => 0
+      }
+    }
+
+    """).body
+  let x = locate_named(body, "x")
+  let statements = list_graph_statements(body)
+  var holding_x: List[UInt64] = [x]
+  for statement in statements {
+    if statement.kind is Basic(basic: Assign(target, value: Operand(value))) && read_plain_local(target) is Some(held) && list_operand_locals(value) == [x] {
+      mut holding_x.push(held)
+    }
+  }
+  var guard: Option[UInt64] = None
+  for statement in statements {
+    if guard.is_none() && statement.kind is Basic(basic: Assign(target, value: Compare(left, ..))) && read_plain_local(target) is Some(result) {
+      for local in list_operand_locals(left) {
+        if holding_x.contains(local) {
+          guard = Some(result)
+        }
+      }
+    }
+  }
+  var guard_values: List[UInt64] = []
+  if guard is Some(guard_local) {
+    mut guard_values.push(guard_local)
+    for statement in statements {
+      if statement.kind is Basic(basic: Assign(target, value: Operand(value))) && read_plain_local(target) is Some(held) && list_operand_locals(value) == [guard_local] {
+        mut guard_values.push(held)
+      }
+    }
+  }
+  var failed: Option[UInt64] = None
+  for basic_block in body.blocks {
+    if failed.is_none() && basic_block.terminator is Branch(condition, no, ..) {
+      let condition_locals = list_operand_locals(condition)
+      for guard_value in guard_values {
+        if condition_locals == [guard_value] {
+          failed = Some(no)
+        }
+      }
+    }
+  }
+  let Some(failed_block) = failed else {
+    Panic.crash("nothing branches on the guard")
+  }
+  var visited: Set[UInt64] = Set.with_capacity(body.blocks.length())
+  var pending: List[UInt64] = [failed_block]
+  while !pending.is_empty() {
+    let Some(block) = mut pending.pop() else {
+      break
+    }
+    if mut visited.insert_new(block) {
+      match has_dead_or_test(body, block: block, local: x) {
+        Some(true) => Panic.crash("block ${block} tests the next arm with x bound")
+        Some(false) => {}
+        None => for successor in mir.list_block_successors(body, block) {
+          mut pending.push(successor)
+        }
+      }
+    }
+  }
+}
+
+fn list_tree_statements(code: mir.Tree) -> List[mir.Statement] {
+  var statements: List[mir.Statement] = []
+  mir.iter_code(code, visit: fn(statement) modifies statements { mut statements.push(statement.copy()) })
+  statements
+}
+
+fn list_formula_statements(formula: mir.Formula) -> List[mir.Statement] {
+  var statements: List[mir.Statement] = []
+  mir.iter_formula(formula, visit: fn(statement) modifies statements { mut statements.push(statement.copy()) })
+  statements
+}
+
+test "a body's final `if` returns its value in each branch, and its graph branches" uses Environment, FileRead, Panic, RunForever {
+  let code = read_mir_code("""
+    fn g(low: Int64, high: Int64) -> Int64 {
+      if low < high && high < 10 {
+        low
+      } else {
+        high
+      }
+    }
+
+    """)
+  var chosen: UInt64 = 0
+  var returns: UInt64 = 0
+  var jumps: UInt64 = 0
+  for statement in list_tree_statements(code.tree) {
+    match statement.kind {
+      Choose(..) => chosen += 1
+      Jump(jump) => {
+        jumps += 1
+        if jump is Return(value: Some(_)) {
+          returns += 1
+        }
+      }
+      _ => {}
+    }
+  }
+  if chosen == 0 {
+    Panic.crash("the body holds no choice between blocks")
+  }
+  if jumps != 2 || returns != 2 {
+    Panic.crash("the body holds ${jumps} jumps")
+  }
+  for basic_block in code.graph.body.blocks {
+    if basic_block.terminator is Branch(..) {
+      return
+    }
+  }
+  Panic.crash("nothing in the graph branches")
+}
+
+fn count_boolean_assignments(body: mir.GraphBody, truth: Bool) -> UInt64 {
+  var count: UInt64 = 0
+  for statement in list_graph_statements(body) {
+    if statement.kind is Basic(basic: Assign(value: Operand(value: Immediate(value: Boolean(value), ..)), ..)) && value == truth {
+      count += 1
+    }
+  }
+  count
+}
+
+test "an `if` on a conjunction branches on each comparison and stores no truth value" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn g(low: Int64, high: Int64) -> Int64 {
+      if low < high && high < 10 {
+        low
+      } else {
+        high
+      }
+    }
+
+    """).body
+  let stored = count_boolean_assignments(body, truth: true) + count_boolean_assignments(body, truth: false)
+  if stored != 0 {
+    Panic.crash("the graph stores ${stored} truth values")
+  }
+}
+
+test "a chain of conjunctions used as a value decides it false in one block" uses Environment, FileRead, Panic, RunForever {
+  let count = count_boolean_assignments(lower_graph("""
+    fn g(a: Bool, b: Bool, c: Bool) -> Bool {
+      a && b && c
+    }
+
+    """).body, truth: false)
+  if count != 1 {
+    Panic.crash("the graph stores false ${count} times")
+  }
+}
+
+fn breaks(block: mir.Block) -> Bool {
+  if block.value.is_some() {
+    return false
+  }
+  for statement in block.statements {
+    if statement.kind is Jump(jump: Break) {
+      return true
+    }
+  }
+  false
+}
+
+test "a loop is one statement that holds its body, and a break is a jump in it" uses Environment, FileRead, Panic, RunForever {
+  let code = read_mir_code("""
+    fn g(items: List[Int64]) -> UInt64 {
+      var index: UInt64 = 0
+      while index < items.length() {
+        if items[index] < 0 {
+          break
+        }
+        index += 1
+      }
+      index
+    }
+
+    """)
+  var loops: List[mir.Block] = []
+  for statement in code.tree.body.code.statements {
+    if statement.kind is While(body, ..) {
+      mut loops.push(body.copy())
+    }
+  }
+  if loops.length() != 1 {
+    Panic.crash("the body's code holds ${loops.length()} loops")
+  }
+  var has_breaking_if = false
+  for statement in testing.element(loops, index: 0).statements {
+    if statement.kind is Choose(choice: Conditional(then_branch, else_branch, ..), ..) && breaks(then_branch) && else_branch.value.is_some() {
+      has_breaking_if = true
+    }
+  }
+  if !has_breaking_if {
+    Panic.crash("the loop's body holds no `if` that a `break` leaves")
+  }
+  if code.tree.body.code.value.is_some() {
+    Panic.crash("control reaches the end of the body's code")
+  }
+  for index in 0..code.graph.body.blocks.length() {
+    for target in mir.list_block_successors(code.graph.body, index) {
+      if target <= index {
+        return
+      }
+    }
+  }
+  Panic.crash("no block of the graph jumps back")
+}
+
+test "a name that the alternatives of a pattern bind to a part says so" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    type Side =
+      | Left(value: Int64)
+      | Right(value: Int64)
+
+    fn g(side: mut Side, other: mut Side) {
+      match mut side {
+        Left(value) | Right(value) => { value = 5 }
+      }
+      match mut other {
+        Left(only) => { only = 1 }
+        Right(_) => {}
+      }
+    }
+
+    """).body
+  if !body.locals[locate_named(body, "value")].has_several_bindings {
+    Panic.crash("`value`, which two alternatives bind, does not say so")
+  }
+  if body.locals[locate_named(body, "only")].has_several_bindings {
+    Panic.crash("`only`, which one pattern binds, says that several statements bind it")
+  }
+}
+
+test "an argument names the function reference or the lambda expression that it is" uses Environment, FileRead, Panic, RunForever {
+  let tree = read_mir_code("""
+    fn apply(transform: fn(Int64) -> Int64, value: Int64) -> Int64 {
+      transform(value)
+    }
+
+    fn double(value: Int64) -> Int64 {
+      value.wrapping_add(value)
+    }
+
+    fn g() -> Int64 {
+      apply(double, value: 1).wrapping_add(apply(fn(value) { value.wrapping_add(1) }, value: 2))
+    }
+
+    """).tree
+  var passed: List[mir.FunctionArgument] = []
+  for statement in list_tree_statements(tree) {
+    if statement.kind is Basic(basic: Call(call, ..)) && call.arguments.get(0) is Some(first) && first.function_argument is Some(function_argument) {
+      mut passed.push(function_argument.copy())
+    }
+  }
+  if passed.length() != 2 {
+    Panic.crash("the calls of `apply` do not name `double` and the lambda")
+  }
+  if !(testing.element(passed, index: 0) is FunctionReference(item_path: Top(name: "double", ..), ..)) {
+    Panic.crash("the calls of `apply` do not name `double` and the lambda")
+  }
+  let LambdaExpression(body: lambda_body, ..) = testing.element(passed, index: 1) else {
+    Panic.crash("the calls of `apply` do not name `double` and the lambda")
+  }
+  match tree.lambdas.get(lambda_body) {
+    Some(lambda) => if !lambda.is_functional {
+      Panic.crash("the lambda's body is not functional")
+    }
+    None => Panic.crash("no lambda ${lambda_body}")
+  }
+}
+
+test "a lambda's captures and parameters are locals of its body" uses Environment, FileRead, Panic, RunForever {
+  let graph = lower_graph("""
+    fn apply(transform: fn(Int64) -> Int64) -> Int64 {
+      transform(1)
+    }
+
+    fn g(offset: Int64) -> Int64 {
+      apply(fn(value) { value + offset })
+    }
+
+    """)
+  if graph.lambdas.length() != 1 {
+    Panic.crash("${graph.lambdas.length()} lambdas")
+  }
+  let lambda = testing.element(graph.lambdas, index: 0)
+  if lambda.parameters != [locate_named(lambda, "value")] {
+    Panic.crash("the lambda's parameter is not value")
+  }
+  if lambda.captures != [locate_named(lambda, "offset")] {
+    Panic.crash("the lambda does not capture offset")
+  }
+  let offset = locate_named(graph.body, "offset")
+  for statement in list_graph_statements(graph.body) {
+    if statement.kind is Basic(basic: Assign(value: Lambda(captures, ..), ..)) && captures.length() == 1 && list_place_locals(testing.element(captures, index: 0).place) == [offset] {
+      return
+    }
+  }
+  Panic.crash("the lambda value does not capture g's offset")
+}
+
+test "a variable that a lambda modifies is a hidden mut argument of the call" uses Environment, FileRead, Panic, RunForever {
+  let graph = lower_graph("""
+    fn each(items: List[Int64], visit: (fn(Int64) modifies captures)) {
+      for item in items {
+        visit(item)
+      }
+    }
+
+    fn g(items: List[Int64]) -> Int64 {
+      var total = 0
+      each(items, fn(item) modifies total { total = total + item })
+      total
+    }
+
+    """)
+  let total = locate_named(graph.body, "total")
+  var calls: List[mir.Call] = []
+  for statement in list_graph_statements(graph.body) {
+    if statement.kind is Basic(basic: Call(call, ..)) {
+      var passes_a_function = false
+      for argument in call.arguments {
+        if argument.function_argument.is_some() {
+          passes_a_function = true
+        }
+      }
+      if passes_a_function {
+        mut calls.push(call.copy())
+      }
+    }
+  }
+  if calls.length() != 1 {
+    Panic.crash("${calls.length()} calls pass a lambda")
+  }
+  let call = testing.element(calls, index: 0)
+  if mir.list_parameter_arguments(call).length() != 2 {
+    Panic.crash("the call of `each` does not bind its two parameters")
+  }
+  let is_lent_total = match call.arguments.last() {
+    Some(argument) => argument.mode == language.Mode.Mut
+      && argument.is_lent_capture
+      && argument.value is Borrow(place, mode: Mut, ..)
+      && read_plain_local(place) == Some(total)
+    None => false
+  }
+  if !is_lent_total {
+    Panic.crash("the call of `each` does not lend `total` mut after its arguments")
+  }
+  if graph.lambdas.length() != 1 {
+    Panic.crash("${graph.lambdas.length()} lambdas")
+  }
+  let lambda = testing.element(graph.lambdas, index: 0)
+  if !(lambda.locals[locate_named(lambda, "total")].kind is Source(mode: Mut, ..)) {
+    Panic.crash("the lambda's capture of `total` is not mut")
+  }
+}
+
+fn is_ended(body: mir.GraphBody, local: UInt64) -> Bool {
+  for statement in list_graph_statements(body) {
+    if statement.kind is Basic(basic: Dead(locals)) && locals.contains(local) {
+      return true
+    }
+  }
+  false
+}
+
+test "a parameter ends at its body's return, with no `Dead`, in a function and in a lambda, and the bindings of a destructured parameter end with the lambda's scope" uses Environment, FileRead, Panic, RunForever {
+  let graph = lower_graph("""
+    type Pair(left: Int64, right: Int64)
+
+    fn apply(transform: fn(Pair, Int64) -> Int64) -> Int64 {
+      transform(Pair(left: 1, right: 2), 3)
+    }
+
+    fn g(offset: Int64) -> Int64 {
+      apply(fn((left, right), scale) { left + right + scale + offset })
+    }
+
+    """)
+  if graph.lambdas.length() != 1 {
+    Panic.crash("${graph.lambdas.length()} lambdas")
+  }
+  let lambda = testing.element(graph.lambdas, index: 0)
+  if is_ended(graph.body, local: locate_named(graph.body, "offset")) {
+    Panic.crash("a `Dead` ends g's parameter offset")
+  }
+  for parameter in lambda.parameters {
+    if is_ended(lambda, local: parameter) {
+      Panic.crash("a `Dead` ends a lambda's parameter")
+    }
+  }
+  if !is_ended(lambda, local: locate_named(lambda, "left")) {
+    Panic.crash("no `Dead` ends the binding left")
+  }
+}
+
+fn make_shape_impl_path(type_name: String) -> path.ItemPath
+  uses Panic
+{
+  path.ItemPath.Impl(
+    module_path: parse_probe_module("app.main"),
+    trait_reference: path.Reference(path: make_top_path("app.main", name: "Shape"), arguments: [], associated: []),
+    for_type: make_top_path("app.main", name: type_name),
+  )
+}
+
+test "a method an impl inherits shares its trait's default method's MIR" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_probe("""
+    trait Shape {
+      fn side(self) -> Int64
+
+      fn doubled(self) -> Int64 {
+        self.side() + self.side()
+      }
+    }
+
+    type Square(side: Int64)
+
+    impl Shape for Square {
+      fn side(self) -> Int64 {
+        self.side
+      }
+    }
+
+    type Cube(side: Int64)
+
+    impl Shape for Cube {
+      fn side(self) -> Int64 {
+        self.side
+      }
+    }
+
+    """)
+  let default_method = path.ItemPath.Method(owner: make_top_path("app.main", name: "Shape"), name: "doubled")
+  let Some(default_source) = lowered.mir_context.find_source(default_method) else {
+    Panic.crash("the default method is not declared")
+  }
+  for type_name in ["Square", "Cube"] {
+    let inherited = path.ItemPath.Method(owner: make_shape_impl_path(type_name), name: "doubled")
+    if lowered.mir_context.find_source(inherited) != Some(default_source) {
+      Panic.crash("`${type_name}` has a MIR of its own for the method it inherits")
+    }
+  }
+  let square_side = lowered.mir_context.find_source(path.ItemPath.Method(owner: make_shape_impl_path("Square"), name: "side"))
+  let cube_side = lowered.mir_context.find_source(path.ItemPath.Method(owner: make_shape_impl_path("Cube"), name: "side"))
+  if square_side == cube_side {
+    Panic.crash("two written methods share one MIR")
+  }
+}
+
+fn find_returned_integer(body: mir.GraphBody) -> Option[String] {
+  for basic_block in body.blocks {
+    if basic_block.terminator is Return(value: Some(Immediate(value: Integer(value), ..))) {
+      return Some("${value}")
+    }
+  }
+  None
+}
+
+fn read_default_return(lowered: pipeline.Lowered, owner: path.ItemPath, name: String) -> Option[String]
+  uses Panic
+{
+  let default_path = path.ItemPath.Default(owner: owner.copy(), variant: None, name: name.copy())
+  match lowered.mir_context.find_initializer(default_path) {
+    Some(sourced) => find_returned_integer(sourced.form.graph.body)
+    None => Panic.crash("`${path.show(owner)}` has no default for `${name}`")
+  }
+}
+
+test "defaults have bodies of their own, apart from the MIR of any function's body" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_probe("""
+    capability Tally {
+      fn add(amount: Int64 = 5)
+    }
+
+    type Counter(sum: Int64, step: Int64 = 2)
+
+    fn Counter.advance(mut self, times: Int64 = 3) {
+      self.sum += self.step * times
+    }
+
+    fn g() -> Counter {
+      Counter(sum: 1)
+    }
+
+    """)
+  let add = path.ItemPath.Method(owner: make_top_path("app.main", name: "Tally"), name: "add")
+  if lowered.mir_context.find_code(add).is_some() {
+    Panic.crash("`Tally.add` has a body's MIR")
+  }
+  if read_default_return(lowered, owner: add, name: "amount") != Some("5") {
+    Panic.crash("the default of `amount` is not 5")
+  }
+  let advance = path.ItemPath.Method(owner: make_top_path("app.main", name: "Counter"), name: "advance")
+  if read_default_return(lowered, owner: advance, name: "times") != Some("3") {
+    Panic.crash("the default of `times` is not 3")
+  }
+  if read_default_return(lowered, owner: make_top_path("app.main", name: "Counter"), name: "step") != Some("2") {
+    Panic.crash("the default of `step` is not 2")
+  }
+}
+
+test "an omitted argument reads the default of the definition that declares it" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_probe("""
+    capability Tally {
+      fn add(amount: Int64 = 5)
+    }
+
+    trait Scaled {
+      fn scaled(self, factor: Int64 = 2) -> Int64 {
+        factor
+      }
+    }
+
+    type Box()
+
+    impl Scaled for Box {}
+
+    fn scale(value: Int64, factor: Int64 = 3) -> Int64 {
+      value * factor
+    }
+
+    fn count(names: List[String] = ["ab", "cde"]) -> UInt64 {
+      names.length()
+    }
+
+    fn f(box: Box) -> Int64
+      uses Tally
+    {
+      Tally.add()
+      scale(1) + box.scaled()
+    }
+
+    """)
+  let Some(code) = lowered.mir_context.find_code(make_top_path("app.main", name: "f")) else {
+    Panic.crash("`f` has no MIR")
+  }
+  var defaults: List[String] = []
+  mir.iter_places(code.tree, visit: fn(_, place) modifies defaults {
+    if place.root is Constant(item_path, ..) && item_path is Default(..) {
+      let shown = path.show(item_path)
+      if !defaults.contains(shown) {
+        mut defaults.push(own shown)
+      }
+    }
+  })
+  mut defaults.sort()
+  testing.expect_strings(
+    "the defaults read",
+    expected: ["app.main.Scaled.scaled(factor)", "app.main.Tally.add(amount)", "app.main.scale(factor)"],
+    actual: defaults,
+  )
+}
+
+fn list_formula_parameters(formula: mir.Formula) -> List[String] {
+  var names: List[String] = []
+  for parameter in formula.parameters {
+    mut names.push(match formula.locals.get(parameter) {
+      Some(info) => match info.kind {
+        Source(local, ..) => mir.find_local_name(local).unwrap_or("")
+        _ => "".copy()
+      }
+      None => "".copy()
+    })
+  }
+  names
+}
+
+fn list_specifications(formula: mir.Formula) -> List[mir.Specification] {
+  var specifications: List[mir.Specification] = []
+  for statement in list_formula_statements(formula) {
+    if statement.kind is Basic(basic: Assign(value: Specification(specification), ..)) {
+      mut specifications.push(specification.copy())
+    }
+  }
+  specifications
+}
+
+fn list_choices(formula: mir.Formula) -> List[mir.Choice] {
+  var choices: List[mir.Choice] = []
+  for statement in list_formula_statements(formula) {
+    if statement.kind is Choose(choice, ..) {
+      mut choices.push(choice.copy())
+    }
+  }
+  choices
+}
+
+fn computes_a_comparison(block: mir.Block) -> Bool {
+  for statement in block.statements {
+    if statement.kind is Basic(basic: Assign(value: Compare(..), ..)) {
+      return true
+    }
+  }
+  false
+}
+
+test "a contract's clauses are formulas that take the function's parameters" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_probe("""
+    fn g(count: Int64, items: List[Int64]) -> Int64
+      requires forall index in 0..items.length() => items[index] + count >= 0
+      requires count > 0 && count < 10
+      requires if items.length() > 0 { count > 1 } else { count < 9 }
+      ensures result == old(count)
+    {
+      count
+    }
+
+    """)
+  let Some(contract) = lowered.mir_context.find_contract(make_top_path("app.main", name: "g")) else {
+    Panic.crash("`g` has no contract")
+  }
+  if contract.preconditions.length() != 3 || contract.postconditions.length() != 1 {
+    Panic.crash("${contract.preconditions.length()} `requires` and ${contract.postconditions.length()} `ensures`")
+  }
+  let quantified = testing.element(contract.preconditions, index: 0)
+  let connected = testing.element(contract.preconditions, index: 1)
+  let chosen = testing.element(contract.preconditions, index: 2)
+  let ensured = testing.element(contract.postconditions, index: 0)
+  for clause in [quantified.clause.copy(), connected.clause.copy(), chosen.clause.copy(), ensured.copy()] {
+    if list_formula_parameters(clause) != ["count", "items"] {
+      Panic.crash("a clause does not take `count` and `items`")
+    }
+  }
+  if quantified.is_executable {
+    Panic.crash("the quantified clause can run")
+  }
+  if !connected.is_executable {
+    Panic.crash("the clause of comparisons cannot run")
+  }
+  let ensured_specifications = list_specifications(ensured)
+  var has_result = false
+  var entry: Option[UInt64] = None
+  for specification in ensured_specifications {
+    match specification {
+      Result => has_result = true
+      Entry(local) => entry = Some(local)
+      _ => {}
+    }
+  }
+  if ensured_specifications.length() != 2 || !has_result {
+    Panic.crash("the `ensures` holds ${ensured_specifications.length()} specification values")
+  }
+  match entry {
+    Some(local) => if !ensured.parameters.contains(local) {
+      Panic.crash("`old` reads no parameter")
+    }
+    None => Panic.crash("the `ensures` holds no `old`")
+  }
+  let connected_choices = list_choices(connected.clause)
+  let is_connected = connected_choices.length() == 1
+    && testing.element(connected_choices, index: 0) is Connective(connective: And, right, ..)
+    && computes_a_comparison(right)
+  if !is_connected {
+    Panic.crash("the right operand of `&&` is not computed in its block")
+  }
+  let chosen_choices = list_choices(chosen.clause)
+  let is_chosen = chosen_choices.length() == 1
+    && testing.element(chosen_choices, index: 0) is Conditional(then_branch, else_branch, ..)
+    && computes_a_comparison(then_branch)
+    && computes_a_comparison(else_branch)
+  if !is_chosen {
+    Panic.crash("a case of the `if` is not computed in its block")
+  }
+  if !quantified.clause.lambdas.is_empty() {
+    Panic.crash("the quantifier's body is a body of its own")
+  }
+  let quantified_specifications = list_specifications(quantified.clause)
+  if quantified_specifications.length() != 1 {
+    Panic.crash("the quantified clause holds ${quantified_specifications.length()} values")
+  }
+  let Quantified(quantifier: Forall, range: OverRange(..), parameter, body, ..) = testing.element(quantified_specifications, index: 0) else {
+    Panic.crash("the quantified clause holds another value")
+  }
+  if !(quantified.clause.locals.get(parameter) is Some(info) && info.kind is Temporary) {
+    Panic.crash("the quantifier's index is no temporary of the clause")
+  }
+  if !computes_a_comparison(body) {
+    Panic.crash("the quantifier's body is not computed in its block")
+  }
+}
+
+test "a clause that quantifies over a range and can run holds the quantifier as a loop" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_probe("""
+    fn f(items: List[Int64]) -> Int64
+      requires forall index in 0..items.length() => items[index] >= 0
+    {
+      0
+    }
+
+    """)
+  let Some(contract) = lowered.mir_context.find_contract(make_top_path("app.main", name: "f")) else {
+    Panic.crash("`f` has no contract")
+  }
+  if contract.preconditions.length() != 1 {
+    Panic.crash("${contract.preconditions.length()} `requires`")
+  }
+  let quantified = testing.element(contract.preconditions, index: 0)
+  if !quantified.is_executable {
+    Panic.crash("the quantified clause cannot run")
+  }
+  var loops: UInt64 = 0
+  for statement in list_formula_statements(quantified.clause) {
+    if statement.kind is For(loop_info, ..) && loop_info.quantified.is_some() {
+      loops += 1
+    }
+  }
+  if loops != 1 {
+    Panic.crash("the clause holds ${loops} quantifier loops")
+  }
+}
+
+test "a loop holds its clauses as formulas, and a `proof` block's statement its body" uses Environment, FileRead, Panic, RunForever {
+  let code = read_mir_code("""
+    fn g(items: List[Int64]) -> Int64 {
+      var total: Int64 = 0
+      var index: UInt64 = 0
+      while index < items.length()
+        invariant index <= items.length()
+      {
+        proof {
+          assert index < items.length()
+        }
+        total = total.saturating_add(items[index])
+        index += 1
+      }
+      total
+    }
+
+    """)
+  var loops: UInt64 = 0
+  var proofs: UInt64 = 0
+  for statement in list_tree_statements(code.tree) {
+    match statement.kind {
+      While(loop_info, compared, ..) => {
+        loops += 1
+        if loop_info.clauses.length() != 1 {
+          Panic.crash("the loop has ${loop_info.clauses.length()} clauses")
+        }
+        let Invariant(clause: invariant_clause) = testing.element(loop_info.clauses, index: 0) else {
+          Panic.crash("the loop's clause is not an invariant")
+        }
+        if invariant_clause.parameters.length() != 2 {
+          Panic.crash("the invariant's formula takes ${invariant_clause.parameters.length()} locals")
+        }
+        match compared {
+          Some(comparison_info) => if comparison_info.comparison != language.Comparison.Less {
+            Panic.crash("the loop's condition is another comparison")
+          }
+          None => Panic.crash("the loop's condition is no comparison")
+        }
+      }
+      Basic(basic: Proof(..)) => proofs += 1
+      _ => {}
+    }
+  }
+  if loops != 1 {
+    Panic.crash("${loops} `while` loops with one invariant")
+  }
+  if proofs != 1 {
+    Panic.crash("${proofs} proof blocks")
+  }
+}
+
+type Resumption(winner: UInt64, exits: List[mir.GraphEarlyExit])
+
+fn list_resumptions(body: mir.GraphBody) -> List[Resumption] {
+  var resumptions: List[Resumption] = []
+  for basic_block in body.blocks {
+    if basic_block.terminator is Resume(winner, exits, ..) {
+      mut resumptions.push(Resumption(winner: winner, exits: exits.copy()))
+    }
+  }
+  resumptions
+}
+
+fn find_resume_block(resumptions: List[Resumption], winner: UInt64, number: UInt64) -> Option[UInt64] {
+  for resumption in resumptions {
+    if resumption.winner == winner && number >= 1 {
+      return match resumption.exits.get(number - 1) {
+        Some(exit) => Some(exit.resume)
+        None => None
+      }
+    }
+  }
+  None
+}
+
+fn follow_winner(body: mir.GraphBody, resumptions: List[Resumption], winner: UInt64, number: UInt64) -> String
+  uses Panic, RunForever
+{
+  match find_resume_block(resumptions, winner: winner, number: number) {
+    None => "lost".copy()
+    Some(block) => match read_terminator(body, block: block) {
+      Cancel(winner: next_winner, number: next_number, ..) => follow_winner(body, resumptions, winner: next_winner, number: next_number)
+      Return(..) => "return".copy()
+      Goto(..) => "jump".copy()
+      IterationEnd(..) => "next".copy()
+      _ => "other".copy()
+    }
+  }
+}
+
+test "an early exit from concurrent code ends the tasks it leaves" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn fetch(item: Int64) -> Result[Int64, Int64]
+      uses Clock
+    {
+      Ok(item)
+    }
+
+    fn g(items: List[Int64]) -> Result[Int64, Int64]
+      uses Tasks, Clock
+    {
+      for item in items {
+        concurrent {
+          let first = fetch(item)?
+          if item > 3 {
+            break
+          }
+        }
+        let _ = first
+      }
+      concurrent for item in items {
+        if item > 5 {
+          break
+        }
+        if item > 4 {
+          continue
+        }
+        if item > 3 {
+          return Err(item)
+        }
+      }
+      Ok(0)
+    }
+
+    """).body
+  let resumptions = list_resumptions(body)
+  var exits: List[String] = []
+  for basic_block in body.blocks {
+    if basic_block.terminator is Cancel(task, winner, number, ..) {
+      let kind = match task {
+        Branch(..) => "branch"
+        Iteration(..) => "iteration"
+      }
+      mut exits.push("${kind} ${follow_winner(body, resumptions, winner: winner, number: number)}")
+    }
+  }
+  for expected in ["branch return", "branch jump", "iteration return", "iteration jump"] {
+    if !exits.contains(expected) {
+      Panic.crash("no exit that is a ${expected}")
+    }
+  }
+  let statements = list_graph_statements(body)
+  for resumption in resumptions {
+    var is_given = false
+    for statement in statements {
+      if statement.kind is Basic(basic: Assign(target, ..)) && read_plain_local(target) == Some(resumption.winner) {
+        is_given = true
+      }
+    }
+    if !is_given {
+      Panic.crash("the winner _${resumption.winner} of a group is never given a value")
+    }
+  }
+}
+
+let moves_program: String = """
+  type Pair(first: String, second: String)
+
+  fn text() -> String {
+    "text"
+  }
+
+  fn take(value: own String) {
+  }
+
+  fn pair() -> Pair {
+    Pair(first: text(), second: text())
+  }
+
+  """
+
+fn needs_drop(body: mir.GraphBody, place_path: moves.PlacePath) -> Bool {
+  if !place_path.projections.is_empty() {
+    return true
+  }
+  match body.locals.get(place_path.local) {
+    Some(info) => match info.local_type {
+      Named(item_path: Top(module_path, name), ..) => !["Int64", "Bool", "UInt64"].contains(name) && !module_path.modules.contains("intrinsic")
+      _ => true
+    }
+    None => true
+  }
+}
+
+type MoveAnalysis(body: mir.GraphBody, analysis: moves.Analysis)
+
+fn analyse_moves(text: String) -> MoveAnalysis
+  uses Environment, FileRead, Panic, RunForever
+{
+  let body = lower_graph(text).body
+  let analysis = moves.analyse_with(
+    body,
+    tracks: fn(place_path) { needs_drop(body, place_path) },
+    find_passed: fn(_) { None },
+    is_moving: fn(_) { true },
+  )
+  MoveAnalysis(body: own body, analysis: own analysis)
+}
+
+fn show_status(status: Option[moves.Status]) -> String {
+  match status {
+    Some(Holds) => "holds".copy()
+    Some(Empty) => "empty".copy()
+    Some(Maybe) => "maybe".copy()
+    None => "untracked".copy()
+  }
+}
+
+fn show_statuses_where_ended(analysed: MoveAnalysis, place_path: moves.PlacePath) -> String
+  uses Panic
+{
+  var statuses: List[String] = []
+  for block in 0..analysed.body.blocks.length() {
+    var state = moves.copy_entry_state(analysed.analysis, block)
+    for statement in analysed.body.blocks[block].statements {
+      if statement.kind is Basic(basic: Dead(locals)) && locals.contains(place_path.local) {
+        let shown = show_status(moves.find_status(analysed.analysis, state, place_path))
+        if !statuses.contains(shown) {
+          mut statuses.push(own shown)
+        }
+      }
+      moves.apply(analysed.analysis, mut state, statement)
+    }
+  }
+  if statuses.is_empty() {
+    Panic.crash("the local is never ended")
+  }
+  mut statuses.sort()
+  statuses.join(" ")
+}
+
+fn make_place_path(local: UInt64, fields: List[String] = []) -> moves.PlacePath {
+  var projections: List[moves.PlaceProjection] = []
+  for field in fields {
+    mut projections.push(moves.PlaceProjection.Field(name: field.copy()))
+  }
+  moves.PlacePath(local: local, projections: own projections)
+}
+
+fn expect_status(expected: String, actual: String)
+  uses Panic
+{
+  if actual != expected {
+    Panic.crash("expected ${expected}, got ${actual}")
+  }
+}
+
+test "a value moved out on every path holds nothing where its local ends" uses Environment, FileRead, Panic, RunForever {
+  let analysed = analyse_moves("${moves_program}fn g() {\n  let kept = text()\n  take(own kept)\n}\n")
+  expect_status("empty", actual: show_statuses_where_ended(analysed, make_place_path(locate_named(analysed.body, "kept"))))
+}
+
+test "a value moved out on one path may hold a value where its local ends, under a flag" uses Environment, FileRead, Panic, RunForever {
+  let analysed = analyse_moves(
+    "${moves_program}fn g(moved: Bool) {\n  let kept = text()\n  if moved {\n    take(own kept)\n  }\n  let last = text()\n  take(own last)\n}\n",
+  )
+  let place_path = make_place_path(locate_named(analysed.body, "kept"))
+  expect_status("maybe", actual: show_statuses_where_ended(analysed, place_path))
+  if !moves.list_flagged(analysed.analysis).contains(place_path) {
+    Panic.crash("the local has no flag")
+  }
+}
+
+test "a record a field of which was moved out still holds its other fields" uses Environment, FileRead, Panic, RunForever {
+  let analysed = analyse_moves("${moves_program}fn g() {\n  let both = pair()\n  take(own both.first)\n}\n")
+  let both = locate_named(analysed.body, "both")
+  expect_status("holds", actual: show_statuses_where_ended(analysed, make_place_path(both)))
+  expect_status("empty", actual: show_statuses_where_ended(analysed, make_place_path(both, fields: ["first"])))
+}
+
+test "a field given a value again holds one" uses Environment, FileRead, Panic, RunForever {
+  let analysed = analyse_moves("${moves_program}fn g() {\n  var both = pair()\n  take(own both.first)\n  both.first = text()\n}\n")
+  expect_status(
+    "holds",
+    actual: show_statuses_where_ended(analysed, make_place_path(locate_named(analysed.body, "both"), fields: ["first"])),
+  )
+}
+
+test "a let of a branch may hold nothing where an exit of another branch ends it, since the branch may never start" uses Environment, FileRead, Panic, RunForever {
+  let analysed = analyse_moves(
+    "${moves_program}fn g(early: Bool) -> UInt64\n  uses Tasks\n{\n  concurrent {\n    {\n      if early {\n        return 7\n      }\n    }\n    let kept = text()\n  }\n  kept.length()\n}\n",
+  )
+  expect_status("holds maybe", actual: show_statuses_where_ended(analysed, make_place_path(locate_named(analysed.body, "kept"))))
+}
+
+test "a value that a branch moves may still hold one where an exit of another branch ends it" uses Environment, FileRead, Panic, RunForever {
+  let analysed = analyse_moves(
+    "${moves_program}fn g(early: Bool)\n  uses Tasks\n{\n  let kept = text()\n  concurrent {\n    {\n      if early {\n        return\n      }\n    }\n    take(own kept)\n  }\n}\n",
+  )
+  expect_status("empty maybe", actual: show_statuses_where_ended(analysed, make_place_path(locate_named(analysed.body, "kept"))))
+}
+
+test "a branch that never ends keeps the branches after it" uses Environment, FileRead, Panic, RunForever {
+  let body = lower_graph("""
+    fn g()
+      uses Tasks, Panic, Console
+    {
+      concurrent {
+        Panic.crash("the first branch ended the program")
+        Console.print_line("the second branch ran")
+      }
+    }
+
+    """).body
+  var forks: List[String] = []
+  for basic_block in body.blocks {
+    if basic_block.terminator is Fork(branches, join, ..) {
+      mut forks.push("${branches.length()} ${if join.is_some() { "a join" } else { "no join" }}")
+    }
+  }
+  testing.expect_strings("forks", expected: ["2 no join"], actual: forks)
+}
+
+fn lower_fragment(text: String) -> pipeline.Lowered
+  uses Environment, FileRead, Panic, RunForever
+{
+  let frontend = check_probe_frontend(make_probe(text))
+  expect_probe_parses(frontend)
+  let codes = testing.list_code_names(select_diagnostics(frontend.diagnostics, fragment_passes))
+  if !codes.is_empty() {
+    Panic.crash("the program has diagnostics: ${codes.join(", ")}")
+  }
+  pipeline.lower_and_check_ownership(frontend, is_proving: false, report_progress: fn(_) {})
+}
+
+fn make_derived_impl(type_name: String, trait_name: String) -> path.ItemPath
+  uses Panic
+{
+  path.ItemPath.Impl(
+    module_path: parse_probe_module("app.main"),
+    trait_reference: path.Reference(path: make_top_path("standard.core", name: trait_name), arguments: [], associated: []),
+    for_type: make_top_path("app.main", name: type_name),
+  )
+}
+
+fn make_method(owner: path.ItemPath, name: String) -> path.ItemPath {
+  path.ItemPath.Method(owner: owner.copy(), name: name.copy())
+}
+
+fn equal_of(type_name: String) -> path.ItemPath
+  uses Panic
+{
+  make_method(make_derived_impl(type_name, trait_name: "Equal"), name: "equal")
+}
+
+fn default_of(type_name: String) -> path.ItemPath
+  uses Panic
+{
+  make_method(make_derived_impl(type_name, trait_name: "Default"), name: "default")
+}
+
+fn show_sorted_paths(item_paths: List[path.ItemPath]) -> List[String] {
+  var shown: List[String] = []
+  for item_path in item_paths {
+    let text = path.show(item_path)
+    if !shown.contains(text) {
+      mut shown.push(own text)
+    }
+  }
+  mut shown.sort()
+  shown
+}
+
+fn expect_paths(expected: List[String], actual: List[path.ItemPath])
+  uses Panic
+{
+  var sorted_expected = expected.copy()
+  mut sorted_expected.sort()
+  testing.expect_strings("the paths", expected: sorted_expected, actual: show_sorted_paths(actual))
+}
+
+fn list_edges(lowered: pipeline.Lowered, item_path: path.ItemPath) -> List[path.ItemPath]
+  uses Panic, RunForever
+{
+  call_edges.list_code_references(lowered.mir_context, item_path)
+}
+
+fn list_package_edges(lowered: pipeline.Lowered, item_path: path.ItemPath) -> List[path.ItemPath]
+  uses Panic, RunForever
+{
+  var edges: List[path.ItemPath] = []
+  for edge in list_edges(lowered, item_path) {
+    if path.locate_package(edge) != path.standard_package() {
+      mut edges.push(edge.copy())
+    }
+  }
+  edges
+}
+
+fn list_assumed(lowered: pipeline.Lowered, item_path: path.ItemPath) -> List[path.ItemPath]
+  uses Panic, RunForever
+{
+  call_edges.collect_facts(lowered.mir_context, item_path).list_assumed_paths()
+}
+
+let meters_equal: String = "app.main.impl standard.core.Equal for app.main.Meters.equal"
+
+let meters_impl: String = "app.main.impl standard.core.Equal for app.main.Meters"
+
+fn lower_deriving_types() -> pipeline.Lowered
+  uses Environment, FileRead, Panic, RunForever
+{
+  lower_fragment("""
+    type Meters(length: Int64)
+
+    impl Equal for Meters {
+      fn equal(self, other: Meters) -> Bool {
+        self.length == other.length
+      }
+    }
+
+    impl Encode for Meters {
+      fn encoding(self) -> Sequence[UInt64] {
+        self.length.encoding()
+      }
+    }
+
+    impl Hash for Meters {
+      fn hash(self, hasher: Hasher) -> Hasher {
+        self.length.hash(hasher)
+      }
+
+      fn tiebreak(self, other: Meters) -> Ordering {
+        self.length.compare(other.length)
+      }
+    }
+
+    type Span(start: Meters, stop: Meters)
+      derives Equal
+
+    type Shape =
+      | Dot
+      | Line(length: Meters)
+      | Box(width: Meters, height: Meters)
+      derives Equal, Hash
+
+    type Tree =
+      | Leaf
+      | indirect Node(left: Tree, value: Meters, right: Tree)
+      derives Equal
+
+    type Forest(trees: List[Forest])
+      derives Equal
+
+    type Pair[Item](first: Item, second: Meters)
+      derives Equal
+
+    type Outer(span: Span)
+      derives Equal
+
+    type Limits(size: Int64 = 3)
+      derives Default
+
+    type Config(limits: Limits)
+      derives Default
+
+    fn make() -> Config {
+      Config.default()
+    }
+
+    fn same_outer(first: Outer, second: Outer) -> Bool {
+      first == second
+    }
+
+    """)
+}
+
+test "a derived method of a record calls the method of each field's impl" uses Environment, FileRead, Panic, RunForever {
+  expect_paths([meters_equal], actual: list_edges(lower_deriving_types(), equal_of("Span")))
+}
+
+test "a derived method of a sum type calls the methods of every variant's fields" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_deriving_types()
+  expect_paths([meters_equal], actual: list_edges(lowered, equal_of("Shape")))
+  expect_paths(
+    [
+      "app.main.impl standard.core.Encode for app.main.Meters.encoding",
+      "app.main.impl standard.core.Hash for app.main.Meters.hash",
+      "standard.core.after_concatenation",
+      "standard.core.after_no_words",
+      "standard.numbers.unsigned.impl standard.core.Encode for standard.intrinsic.UInt64.encoding",
+      "standard.numbers.unsigned.impl standard.core.Hash for standard.intrinsic.UInt64.hash",
+      "standard.specification.Sequence.concatenate",
+      "standard.specification.Sequence.empty",
+    ],
+    actual: list_edges(lowered, make_method(make_derived_impl("Shape", trait_name: "Hash"), name: "hash")),
+  )
+}
+
+test "a derived method of a type that holds itself calls itself" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(
+    ["app.main.impl standard.core.Equal for app.main.Tree.equal", meters_equal],
+    actual: list_edges(lower_deriving_types(), equal_of("Tree")),
+  )
+}
+
+test "a derived method of a type that holds a list of itself calls the list's method and gives it the type's impl" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(
+    [
+      "standard.list.impl standard.core.Equal for standard.list.List.equal",
+      "app.main.impl standard.core.Equal for app.main.Forest.equal",
+      "app.main.impl standard.core.Equal for app.main.Forest.not_equal",
+    ],
+    actual: list_edges(lower_deriving_types(), equal_of("Forest")),
+  )
+}
+
+test "a derived method has no call edge for a field of a type parameter's type" uses Environment, FileRead, Panic, RunForever {
+  expect_paths([meters_equal], actual: list_edges(lower_deriving_types(), equal_of("Pair")))
+}
+
+test "a derived method calls the derived method of a field whose type derives the trait" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(
+    ["app.main.impl standard.core.Equal for app.main.Span.equal"],
+    actual: list_edges(lower_deriving_types(), equal_of("Outer")),
+  )
+}
+
+test "a derived default calls the default of each field that has no written default" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_deriving_types()
+  expect_paths([], actual: list_edges(lowered, default_of("Limits")))
+  expect_paths(["app.main.impl standard.core.Default for app.main.Limits.default"], actual: list_edges(lowered, default_of("Config")))
+}
+
+test "a call resolved to a derived method is a call edge to that method" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(
+    ["app.main.impl standard.core.Default for app.main.Config.default"],
+    actual: list_edges(lower_deriving_types(), make_top_path("app.main", name: "make")),
+  )
+}
+
+test "a derived impl assumes its own method, and its method assumes the fields' impls" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_deriving_types()
+  expect_paths(
+    ["app.main.impl standard.core.Equal for app.main.Span.equal"],
+    actual: list_assumed(lowered, make_derived_impl("Span", trait_name: "Equal")),
+  )
+  expect_paths(["app.main.Meters", "app.main.Span", meters_impl, meters_equal], actual: list_assumed(lowered, equal_of("Span")))
+  expect_paths(
+    [
+      "app.main.Meters",
+      "app.main.Tree",
+      meters_impl,
+      meters_equal,
+      "app.main.impl standard.core.Equal for app.main.Tree",
+      "app.main.impl standard.core.Equal for app.main.Tree.equal",
+    ],
+    actual: list_assumed(lowered, equal_of("Tree")),
+  )
+  expect_paths(["app.main.Meters", "app.main.Pair", meters_impl, meters_equal], actual: list_assumed(lowered, equal_of("Pair")))
+  expect_paths(
+    [
+      "app.main.Forest",
+      "app.main.impl standard.core.Equal for app.main.Forest",
+      "app.main.impl standard.core.Equal for app.main.Forest.equal",
+      "app.main.impl standard.core.Equal for app.main.Forest.not_equal",
+      "standard.list.impl standard.core.Equal for standard.list.List",
+      "standard.list.impl standard.core.Equal for standard.list.List.equal",
+    ],
+    actual: list_assumed(lowered, equal_of("Forest")),
+  )
+}
+
+test "a derived impl's method and a comparison assume the derived impl of a field's type" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_deriving_types()
+  expect_paths(
+    [
+      "app.main.Outer",
+      "app.main.Span",
+      "app.main.impl standard.core.Equal for app.main.Span",
+      "app.main.impl standard.core.Equal for app.main.Span.equal",
+    ],
+    actual: list_assumed(lowered, equal_of("Outer")),
+  )
+  expect_paths(
+    ["app.main.Outer", "app.main.impl standard.core.Equal for app.main.Outer"],
+    actual: list_assumed(lowered, make_top_path("app.main", name: "same_outer")),
+  )
+}
+
+fn lower_constants() -> pipeline.Lowered
+  uses Environment, FileRead, Panic, RunForever
+{
+  lower_fragment("""
+    let limit: UInt64 = 10
+    let offsets: List[UInt64] = [1, 2]
+
+    type Window(start: UInt64, size: UInt64 = limit)
+
+    fn pass_limit() -> UInt64 {
+      limit
+    }
+
+    fn read_an_offset() -> UInt64 {
+      offsets[0]
+    }
+
+    fn match_limit(value: UInt64) -> Bool {
+      match value {
+        app.main.limit => true
+        _ => false
+      }
+    }
+
+    fn build_window() -> Window {
+      Window(start: 0)
+    }
+
+    fn size_window(size: UInt64 = limit) -> UInt64 {
+      size
+    }
+
+    fn pick_size() -> UInt64 {
+      size_window()
+    }
+
+    let doubled: UInt64 = pass_limit() + limit
+
+    """)
+}
+
+test "code has an edge to each constant that it returns, indexes, names in a pattern, or reads through an omitted field" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_constants()
+  expect_paths(["app.main.limit"], actual: list_package_edges(lowered, make_top_path("app.main", name: "pass_limit")))
+  expect_paths(["app.main.offsets"], actual: list_package_edges(lowered, make_top_path("app.main", name: "read_an_offset")))
+  expect_paths(["app.main.limit"], actual: list_package_edges(lowered, make_top_path("app.main", name: "match_limit")))
+  expect_paths(["app.main.limit"], actual: list_package_edges(lowered, make_top_path("app.main", name: "build_window")))
+}
+
+test "a call that omits an argument has an edge to each constant that the default reads, and the callee has none" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_constants()
+  expect_paths(["app.main.limit", "app.main.size_window"], actual: list_package_edges(lowered, make_top_path("app.main", name: "pick_size")))
+  expect_paths([], actual: list_package_edges(lowered, make_top_path("app.main", name: "size_window")))
+}
+
+test "a constant has an edge to each function it calls and each constant it reads" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(["app.main.limit", "app.main.pass_limit"], actual: list_package_edges(lower_constants(), make_top_path("app.main", name: "doubled")))
+}
+
+fn expect_one_read_through_size(lowered: pipeline.Lowered, name: String)
+  uses Panic, RunForever
+{
+  var reads: List[call_edges.Dependency] = []
+  for dependency in call_edges.collect_facts(lowered.mir_context, make_top_path("app.main", name: name)).code_dependencies {
+    if dependency.kind is Read {
+      mut reads.push(dependency.copy())
+    }
+  }
+  if reads.length() != 1 {
+    Panic.crash("${reads.length()} reads")
+  }
+  let read = testing.element(reads, index: 0)
+  if !(read.default_path is Some(Default(name: "size", ..))) {
+    Panic.crash("the read is not through the default of `size`")
+  }
+  expect_paths(["app.main.limit"], actual: [read.item_path.copy()])
+}
+
+test "a dependency records what reads the constant and through which field default" uses Environment, FileRead, Panic, RunForever {
+  expect_one_read_through_size(lower_constants(), name: "build_window")
+}
+
+test "a dependency records what reads the constant and through which parameter default" uses Environment, FileRead, Panic, RunForever {
+  expect_one_read_through_size(lower_constants(), name: "pick_size")
+}
+
+test "a tagged template is an assertion by evaluation and a call of from_template that name one literal constant" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_fragment("""
+    use standard.text
+
+    type Shout(text: String)
+
+    impl text.FromTemplate for Shout {
+      type Interpolation = String
+
+      fn is_valid_template(literals: List[text.Literal]) -> Bool {
+        literals.length() == 1
+      }
+
+      fn from_template(template: text.Template[String]) -> Shout {
+        Shout(text: "")
+      }
+    }
+
+    fn f() -> Shout {
+      Shout"hey"
+    }
+
+    """)
+  let f = make_top_path("app.main", name: "f")
+  let method_prefix = "app.main.impl standard.text.FromTemplate for app.main.Shout."
+  expect_paths(["${method_prefix}from_template", "${method_prefix}is_valid_template"], actual: list_package_edges(lowered, f))
+  let Some(code) = lowered.mir_context.find_body(f) else {
+    Panic.crash("f has no body")
+  }
+  if code.evaluated_asserts.length() != 1 {
+    Panic.crash("${code.evaluated_asserts.length()} assertions by evaluation")
+  }
+  var names_hey = false
+  mir.iter_places(code.tree, visit: fn(_, place) modifies names_hey {
+    if place.root is Literal(value, ..) && value == language.Literal.Elements(elements: [language.Literal.Text(text: "hey")]) {
+      names_hey = true
+    }
+  })
+  if !names_hey {
+    Panic.crash("the call names another literal")
+  }
+}
+
+test "a function and a theorem have an edge to each function and constant of their assertions by evaluation" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_fragment("""
+    let limit: UInt64 = 10
+
+    fn is_small(value: UInt64) -> Bool {
+      value < limit
+    }
+
+    fn is_tiny(value: UInt64) -> Bool {
+      value < 2
+    }
+
+    fn f() -> UInt64 {
+      proof {
+        assert is_small(3) && limit == 10 by evaluation
+      }
+      1
+    }
+
+    theorem tiny() {
+      assert is_tiny(1) by evaluation
+    }
+
+    """)
+  expect_paths(["app.main.is_small", "app.main.limit"], actual: list_edges(lowered, make_top_path("app.main", name: "f")))
+  expect_paths(["app.main.is_tiny"], actual: list_edges(lowered, make_top_path("app.main", name: "tiny")))
+}
+
+fn method_of_level(type_name: String, name: String) -> String {
+  "app.main.impl app.main.Level for app.main.${type_name}.${name}"
+}
+
+fn find_edge(edges: List[path.ItemPath], ending: String) -> path.ItemPath
+  uses Panic
+{
+  var matching: List[path.ItemPath] = []
+  for edge in edges {
+    if path.show(edge).ends_with(ending) {
+      mut matching.push(edge.copy())
+    }
+  }
+  if matching.length() != 1 {
+    Panic.crash("${matching.length()} edges end with ${ending}")
+  }
+  testing.element(matching, index: 0).copy()
+}
+
+fn find_raised_of_shelf(lowered: pipeline.Lowered) -> path.ItemPath
+  uses Panic, RunForever
+{
+  find_edge(list_edges(lowered, make_top_path("app.main", name: "raise")), ending: "Shelf.raised")
+}
+
+fn lower_levels() -> pipeline.Lowered
+  uses Environment, FileRead, Panic, RunForever
+{
+  lower_fragment("""
+    trait Level {
+      fn height(self) -> Int64
+
+      fn raised(self, floor: Int64) -> Int64 {
+        self.height().max(floor)
+      }
+
+      fn picked(self) -> Int64 {
+        pick(self)
+      }
+    }
+
+    type Shelf(height: Int64)
+
+    type Stair(height: Int64)
+
+    type Pot[Item](item: Item)
+
+    impl Level for Shelf {
+      fn height(self) -> Int64 {
+        self.height
+      }
+    }
+
+    impl Level for Stair {
+      fn height(self) -> Int64 {
+        self.height + 1
+      }
+    }
+
+    impl Level for Pot[Item: Level] {
+      fn height(self) -> Int64 {
+        self.item.height()
+      }
+    }
+
+    fn raise(shelf: Shelf) -> Int64 {
+      shelf.raised(0)
+    }
+
+    fn measure(pot: Pot[Stair]) -> Int64 {
+      pot.height()
+    }
+
+    fn pick[Item: Level](item: Item) -> Int64 {
+      item.height()
+    }
+
+    fn name_pick() -> fn(Stair) -> Int64 {
+      pick[Stair]
+    }
+
+    """)
+}
+
+test "a call of a method that an impl inherits is a call edge to the impl's method" uses Environment, FileRead, Panic, RunForever {
+  expect_paths([method_of_level("Shelf", name: "raised")], actual: list_edges(lower_levels(), make_top_path("app.main", name: "raise")))
+}
+
+test "an inherited method calls its own impl's method where its body calls through Self" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_levels()
+  expect_paths([method_of_level("Shelf", name: "height")], actual: list_package_edges(lowered, find_raised_of_shelf(lowered)))
+}
+
+test "an integer's inherited `max` calls that integer's `compare` and no other type's" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_levels()
+  let max = find_edge(list_edges(lowered, find_raised_of_shelf(lowered)), ending: "Int64.max")
+  expect_paths(
+    [
+      "standard.numbers.signed.impl standard.core.Ordered for standard.intrinsic.Int64.compare",
+      "standard.core.impl standard.core.Equal for standard.core.Ordering.equal",
+    ],
+    actual: list_edges(lowered, max),
+  )
+}
+
+test "the body of a provided method calls its trait's method where it calls through Self" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(
+    ["app.main.Level.height"],
+    actual: list_package_edges(lower_levels(), make_method(make_top_path("app.main", name: "Level"), name: "raised")),
+  )
+}
+
+test "a call of a generic impl's method has edges to the impl of the type argument" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(
+    [
+      method_of_level("Pot", name: "height"),
+      method_of_level("Stair", name: "height"),
+      method_of_level("Stair", name: "raised"),
+      method_of_level("Stair", name: "picked"),
+    ],
+    actual: list_edges(lower_levels(), make_top_path("app.main", name: "measure")),
+  )
+}
+
+test "a generic function named as a value has edges to the impl of its type argument" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(
+    [
+      "app.main.pick",
+      method_of_level("Stair", name: "height"),
+      method_of_level("Stair", name: "raised"),
+      method_of_level("Stair", name: "picked"),
+    ],
+    actual: list_edges(lower_levels(), make_top_path("app.main", name: "name_pick")),
+  )
+}
+
+test "the body of a provided method that gives its receiver to a bound has edges to its trait's methods" uses Environment, FileRead, Panic, RunForever {
+  expect_paths(
+    ["app.main.pick", "app.main.Level.height", "app.main.Level.raised", "app.main.Level.picked"],
+    actual: list_edges(lower_levels(), make_method(make_top_path("app.main", name: "Level"), name: "picked")),
+  )
+}
+
+test "an inherited method that gives its receiver to a bound has edges to its own impl's methods" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_levels()
+  let picked_of_shelf = match find_raised_of_shelf(lowered) {
+    Method(owner, ..) => make_method(owner, name: "picked")
+    other => other.copy()
+  }
+  expect_paths(
+    [
+      "app.main.pick",
+      method_of_level("Shelf", name: "height"),
+      method_of_level("Shelf", name: "raised"),
+      method_of_level("Shelf", name: "picked"),
+    ],
+    actual: list_edges(lowered, picked_of_shelf),
+  )
+}
+
+fn show_mir_callee(callee: mir.Callee) -> String {
+  let target = match callee.target {
+    Function(item_path, ..) => path.show(item_path)
+    TraitMethod(trait_reference, name, ..) => "${path.show(trait_reference.trait_path)}.${name}"
+    _ => "another callee".copy()
+  }
+  "${target} uses ${types.show_capabilities(callee.used_capabilities)}"
+}
+
+test "the call of a pattern's `equal` and a pulled `next` carry the capability set of Core's callee" uses Environment, FileRead, Panic, RunForever {
+  let tree = read_mir_code("""
+    use standard.core
+
+    capability Meter {
+      fn tick()
+    }
+
+    type Countdown(left: UInt8)
+
+    impl core.Cursor for Countdown {
+      type Element = UInt8
+      capability Uses = Meter
+
+      fn next(mut self) -> Option[UInt8]
+        uses Meter
+      {
+        Meter.tick()
+        if self.left == 0 { None } else {
+          self.left -= 1
+          Some(self.left)
+        }
+      }
+    }
+
+    fn g(items: List[Int64], code: ExitCode, start: Countdown) -> UInt64
+      uses Meter, RunForever
+    {
+      var left = start
+      for value in left {
+        let _ = value
+      }
+      let rest = items[1..]
+      match code {
+        ExitCode.success => rest.length()
+        _ => 0
+      }
+    }
+
+    """).tree
+  var carried: List[String] = []
+  for statement in list_tree_statements(tree) {
+    match statement.kind {
+      Basic(basic: Call(call, ..)) => if call.callee.target is TraitMethod(name: "equal", ..) {
+        mut carried.push("a pattern carries ${show_mir_callee(call.callee)}")
+      }
+      For(iteration: Pull(next, ..), ..) => mut carried.push("a loop carries ${show_mir_callee(next)}")
+      _ => {}
+    }
+  }
+  testing.expect_strings(
+    "carried",
+    expected: [
+      "a loop carries standard.core.Cursor.next uses {Meter}",
+      "a pattern carries standard.core.Equal.equal uses {}",
+    ],
+    actual: carried,
+  )
+}
+
+test "the callee that a statement invokes is found for a call and a pull" uses Environment, FileRead, Panic, RunForever {
+  let tree = read_mir_code("""
+    use standard.core
+
+    capability Meter {
+      fn tick()
+    }
+
+    type Countdown(left: UInt8)
+
+    impl core.Cursor for Countdown {
+      type Element = UInt8
+      capability Uses = Meter
+
+      fn next(mut self) -> Option[UInt8]
+        uses Meter
+      {
+        Meter.tick()
+        if self.left == 0 { None } else {
+          self.left -= 1
+          Some(self.left)
+        }
+      }
+    }
+
+    fn g(items: List[Int64], code: ExitCode, start: Countdown) -> UInt64
+      uses Meter, RunForever
+    {
+      var left = start
+      for value in left {
+        let _ = value
+      }
+      let rest = items[1..]
+      match code {
+        ExitCode.success => rest.length()
+        _ => 0
+      }
+    }
+
+    """).tree
+  var invoked: List[String] = []
+  for statement in list_tree_statements(tree) {
+    if mir.find_callee(statement) is Some(callee) {
+      mut invoked.push(show_mir_callee(callee))
+    }
+  }
+  testing.expect_strings(
+    "invoked",
+    expected: [
+      "standard.core.Cursor.next uses {Meter}",
+      "standard.core.Equal.equal uses {}",
+      "standard.list.List.length uses {}",
+    ],
+    actual: invoked,
+  )
+}
+
+test "a loop over a cursor is a call edge to the cursor's `next`" uses Environment, FileRead, Panic, RunForever {
+  let lowered = lower_fragment("""
+    use standard.core
+
+    capability Meter {
+      fn tick()
+    }
+
+    type Countdown(left: UInt8)
+
+    impl core.Cursor for Countdown {
+      type Element = UInt8
+      capability Uses = Meter
+
+      fn next(mut self) -> Option[UInt8]
+        uses Meter
+      {
+        Meter.tick()
+        if self.left == 0 { None } else {
+          self.left -= 1
+          Some(self.left)
+        }
+      }
+    }
+
+    fn g(items: List[Int64], code: ExitCode, start: Countdown) -> UInt64
+      uses Meter, RunForever
+    {
+      var left = start
+      for value in left {
+        let _ = value
+      }
+      let rest = items[1..]
+      match code {
+        ExitCode.success => rest.length()
+        _ => 0
+      }
+    }
+
+    """)
+  var nexts: List[path.ItemPath] = []
+  for edge in list_edges(lowered, make_top_path("app.main", name: "g")) {
+    if edge is Method(name: "next", ..) {
+      mut nexts.push(edge.copy())
+    }
+  }
+  expect_paths(["app.main.impl standard.core.Cursor for app.main.Countdown.next"], actual: nexts)
+}
+
+test "a `provide` whose body uses `Tasks` only through a pulled `next` can use tasks, so it locks what it provides `mut`" uses Environment, FileRead, Panic, RunForever {
+  let tally = """
+    capability Counter {
+      fn bump()
+    }
+
+    type Tally(count: UInt64)
+
+    impl Counter for Tally {
+      fn bump(mut self) {
+        self.count = 1
+      }
+    }
+
+    type Scheduler(turn: UInt64)
+
+    impl Tasks for Scheduler {
+      fn open(self) -> UInt64 {
+        0
+      }
+
+      fn spawn(self, task_group: UInt64, work: own fn(UInt64), item: UInt64) -> Bool {
+        false
+      }
+
+      fn join(self, task_group: UInt64) {}
+
+      fn cancel(self, task_group: UInt64) -> Bool {
+        false
+      }
+
+      fn cancelled(self) -> Bool {
+        false
+      }
+
+      fn watch(self, key: UInt64) -> UInt64 {
+        0
+      }
+
+      fn wait(self, key: UInt64, ticket: UInt64, reason: String) {}
+
+      fn wake(self, key: UInt64) {}
+
+      fn lock(self, mutex: UInt64) {}
+
+      fn unlock(self, mutex: UInt64) {}
+
+      fn yield_now(self) {}
+    }
+
+    fn count_once()
+      uses Counter
+    {
+      Counter.bump()
+    }
+
+
+    """
+  let spawning_cursor = """
+    type Spawning(left: UInt8)
+
+    impl standard.core.Cursor for Spawning {
+      type Element = UInt8
+      capability Uses = Tasks, Counter
+
+      fn next(mut self) -> Option[UInt8]
+        uses Tasks, Counter
+      {
+        concurrent {
+          count_once()
+          count_once()
+        }
+        if self.left == 0 { None } else {
+          self.left -= 1
+          Some(self.left)
+        }
+      }
+    }
+
+    """
+  let provide_of_a_tally = """
+    fn g()
+      uses RunForever
+    {
+      var tally = Tally(count: 0)
+      let scheduler = Scheduler(turn: 0)
+      var cursor = Spawning(left: 2)
+      provide mut tally, scheduler {
+        for value in cursor {
+          let _ = value
+        }
+      }
+    }
+
+    """
+  let tree = read_mir_code("${tally}${spawning_cursor}${provide_of_a_tally}").tree
+  var provides: List[Bool] = []
+  for statement in list_tree_statements(tree) {
+    if statement.kind is Provide(can_use_tasks, ..) {
+      mut provides.push(can_use_tasks)
+    }
+  }
+  if provides != [true] {
+    Panic.crash("the `provide` cannot use tasks")
+  }
+}
+
+fn count_chain_edges(operator: String, length: UInt64) -> UInt64
+  uses Environment, FileRead, Panic, RunForever
+{
+  var operands: List[String] = []
+  for _ in 0..length {
+    mut operands.push("flag")
+  }
+  let body = lower_graph("fn g(flag: Bool) -> Bool {\n  ${operands.join(operator)}\n}\n").body
+  var count: UInt64 = 0
+  for block in 0..body.blocks.length() {
+    count += mir.list_block_successors(body, block).length()
+  }
+  count
+}
+
+fn expect_linear_chain(operator: String)
+  uses Environment, FileRead, Panic, RunForever
+{
+  let short = count_chain_edges(operator, length: 40)
+  let long = count_chain_edges(operator, length: 80)
+  if long > 2 * short + 8 {
+    Panic.crash("40 operands make ${short} edges, and 80 make ${long}")
+  }
+}
+
+test "a chain of `&&` has a graph whose edges grow linearly with its length" uses Environment, FileRead, Panic, RunForever {
+  expect_linear_chain(" && ")
+}
+
+test "a chain of `||` has a graph whose edges grow linearly with its length" uses Environment, FileRead, Panic, RunForever {
+  expect_linear_chain(" || ")
+}
+
+test "implication with `is` bindings lowers to valid MIR across scopes and exits" uses Environment, FileRead, Panic, RunForever {
+  let scoped = """
+    fn g(a: Option[Int64], b: Option[Option[Int64]], items: mut List[Int64]) -> Bool {
+      let direct = a is Some(value) ==> value > 0
+      let nested = b is Some(inner) ==> (inner is Some(value) ==> value > 0)
+      if items.get(0) is Some(first) ==> first > 0 {
+        mut items.push(1)
+      }
+      let exited = items.get(0) is Some(first) ==> {
+        if first < 0 {
+          return false
+        }
+        first > 0
+      }
+      direct && nested && exited
+    }
+
+    """
+  let _ = lower_graph(scoped)
+  let temporary = """
+    fn make_text(flag: Bool) -> Option[String] {
+      if flag { Some("hi") } else { None }
+    }
+    fn g(flag: Bool) -> Bool {
+      make_text(flag) is Some(text) ==> text.length() > 0
+    }
+
+    """
+  let _ = lower_graph(temporary)
+}
+
+test "extended temporaries in branches, collection literals, and calls lower to valid MIR" uses Environment, FileRead, Panic, RunForever {
+  let branches = $$"""
+    fn take(text: String) -> UInt64 {
+      text.length()
+    }
+
+    fn g(ok: Bool, flag: Bool, comment: String) -> UInt64 {
+      let direct = take(if ok { comment } else { "${comment}!" })
+      let matched = take(match ok {
+        true => comment
+        false => "${comment}!"
+      })
+      let blocked = take({
+        let count = 1
+        "${comment}${count}"
+      })
+      let message: view String = if ok { comment } else { "${comment}!" }
+      if flag {
+        return direct
+      }
+      var total = direct + matched + blocked + message.length()
+      for i in 0..3 {
+        let branch_message: view String = if i == 0 { comment } else { "${comment}${i}" }
+        total += branch_message.length()
+      }
+      total
+    }
+
+    """
+  let _ = lower_graph(branches)
+  let literals = $$"""
+    fn make_text(text: String) -> String {
+      "  ${text}  "
+    }
+
+    fn g(name: String, other: String) -> UInt64 {
+      let xs = ["${name}!", name]
+      let ys = [name, "${name}!"]
+      let m = ["${name}!": other, name: "${other}!"]
+      let trimmed = make_text(name).trim()
+      let part = [1, 2, 3].split_at(1).first
+      xs.length() + ys.length() + m.length() + trimmed.length() + part.length()
+    }
+
+    """
+  let _ = lower_graph(literals)
+}
+
+test "a value block materializes an indexed place whose index dies with the block" uses Environment, FileRead, Panic, RunForever {
+  let text = """
+    type Entry(depth: UInt64)
+    type Kind = | First | Second | Third
+
+    fn g(kind: Kind, entries: List[Entry]) -> UInt64 {
+      let from_temporary = match kind {
+        First => 0
+        Second | Third => {
+          if entries.is_empty() {
+            return 0
+          }
+          entries[entries.length() - 1].depth
+        }
+      }
+      let from_binding = {
+        let last = entries.length() - 1
+        entries[last].depth
+      }
+      from_temporary + from_binding
+    }
+
+    """
+  let _ = lower_graph(text)
+}
+
+fn decide_termination(text: String, names: List[String]) -> List[size_change.FunctionVerdict]
+  uses Environment, FileRead, Panic, RunForever
+{
+  let lowered = lower_fragment(text)
+  var summaries: List[size_change.FunctionSummary] = []
+  for name in names {
+    let item_path = make_top_path("app.main", name: name)
+    let summary = size_change.summarize(lowered.mir_context, item_path)
+    mut summaries.push(size_change.FunctionSummary(item_path: own item_path, summary: own summary))
+  }
+  size_change.decide(summaries)
+}
+
+fn expect_terminates(text: String, names: List[String])
+  uses Environment, FileRead, Panic, RunForever
+{
+  for function_verdict in decide_termination(text, names) {
+    if !function_verdict.verdict.calls_without_decrease.is_empty() {
+      Panic.crash("${path.show(function_verdict.item_path)} has ${function_verdict.verdict.calls_without_decrease.length()} calls without decrease")
+    }
+  }
+}
+
+fn expect_fails_termination(text: String, names: List[String])
+  uses Environment, FileRead, Panic, RunForever
+{
+  for function_verdict in decide_termination(text, names) {
+    if !function_verdict.verdict.calls_without_decrease.is_empty() {
+      return
+    }
+  }
+  Panic.crash("expected size-change termination to fail")
+}
+
+let expression_type: String = """
+  type Expression =
+    | Number(value: Int64)
+    | indirect Add(left: Expression, right: Expression)
+    | Call(arguments: List[Expression])
+
+
+  """
+
+test "size-change propagates through Iterable.map on List and view List" uses Environment, FileRead, Panic, RunForever {
+  let show_expression = """
+    fn show_expression(expression: Expression) -> UInt64 {
+      match expression {
+        Number(_) => 1
+        Add(left, right) => show_expression(left).saturating_add(show_expression(right))
+        Call(arguments) => {
+          let parts = arguments.map(show_expression)
+          parts.length()
+        }
+      }
+    }
+
+    """
+  expect_terminates("${expression_type}${show_expression}", names: ["show_expression"])
+  let show_lambda = """
+    fn show_lambda(expression: Expression) -> UInt64 {
+      match expression {
+        Number(_) => 1
+        Add(left, right) => show_lambda(left).saturating_add(show_lambda(right))
+        Call(arguments) => {
+          let parts = arguments.map(fn(child) { show_lambda(child) })
+          parts.length()
+        }
+      }
+    }
+
+    """
+  expect_terminates("${expression_type}${show_lambda}", names: ["show_lambda"])
+  let show_viewed = """
+    fn show_viewed(expression: Expression) -> UInt64 {
+      match expression {
+        Number(_) => 1
+        Add(left, right) => show_viewed(left).saturating_add(show_viewed(right))
+        Call(arguments) => show_viewed_list(arguments)
+      }
+    }
+    fn show_viewed_list(arguments: view List[Expression]) -> UInt64 {
+      let parts = arguments.map(show_viewed)
+      parts.length()
+    }
+
+    """
+  expect_terminates("${expression_type}${show_viewed}", names: ["show_viewed", "show_viewed_list"])
+  let show_viewed_lambda = """
+    fn show_viewed_lambda(expression: Expression) -> UInt64 {
+      match expression {
+        Number(_) => 1
+        Add(left, right) => show_viewed_lambda(left).saturating_add(show_viewed_lambda(right))
+        Call(arguments) => show_viewed_lambda_list(arguments)
+      }
+    }
+    fn show_viewed_lambda_list(arguments: view List[Expression]) -> UInt64 {
+      let parts = arguments.map(fn(child) { show_viewed_lambda(child) })
+      parts.length()
+    }
+
+    """
+  expect_terminates("${expression_type}${show_viewed_lambda}", names: ["show_viewed_lambda", "show_viewed_lambda_list"])
+  let show_via_generic = """
+    fn map_each[Items: core.Iterable, Output](items: Items, transform: fn(Items.Element) -> Output) -> List[Output] {
+      items.map(transform)
+    }
+    fn show_via_generic(expression: Expression) -> UInt64 {
+      match expression {
+        Number(_) => 1
+        Add(left, right) => show_via_generic(left).saturating_add(show_via_generic(right))
+        Call(arguments) => {
+          let parts = map_each(arguments, show_via_generic)
+          parts.length()
+        }
+      }
+    }
+
+    """
+  expect_terminates("use standard.core\n\n${expression_type}${show_via_generic}", names: ["show_via_generic"])
+  let folds = """
+    fn has_zero(expression: Expression) -> Bool {
+      match expression {
+        Number(value) => value == 0
+        Add(left, right) => has_zero(left) || has_zero(right)
+        Call(arguments) => arguments.find(has_zero) is Some(_)
+      }
+    }
+    fn sum_values(expression: Expression) -> Int64 {
+      match expression {
+        Number(value) => value
+        Add(left, right) => sum_values(left).saturating_add(sum_values(right))
+        Call(arguments) =>
+          arguments.fold(0, fn(total, child) { total.saturating_add(sum_values(child)) })
+      }
+    }
+
+    """
+  expect_terminates("${expression_type}${folds}", names: ["has_zero", "sum_values"])
+}
+
+test "size-change rejects Iterable.map on an impl whose element bound makes values" uses Environment, FileRead, Panic, RunForever {
+  let text = """
+    use standard.core
+
+    type Node(children: MakingBox[Node])
+    impl Default for Node {
+      fn default() -> Node {
+        Node(children: MakingBox(items: []))
+      }
+    }
+    type MakingBox[Element: Default](items: List[Element])
+    impl core.Iterable for MakingBox[Element: Default] {
+      type Element = Element
+      fn count(self) -> UInt64 { self.items.length() }
+      fn element(self, position: UInt64) -> view Element {
+        self.items[position]
+      }
+    }
+    fn walk_node(node: Node) -> UInt64 {
+      let counts = node.children.map(walk_node)
+      counts.length()
+    }
+
+    """
+  expect_fails_termination(text, names: ["walk_node"])
+}
+
+test "size-change rejects a projection through a trait that can fabricate Self" uses Environment, FileRead, Panic, RunForever {
+  let text = """
+    trait Fabricating {
+      type Element
+      fn fabricate() -> Self
+      fn each(self, step: fn(Self.Element)) {
+        let _ = Self.fabricate()
+      }
+    }
+    type Tree(children: List[Tree])
+    impl Fabricating for List[Element] {
+      type Element = Element
+      fn fabricate() -> List[Element] { [] }
+    }
+    fn walk_generic[Items: Fabricating](items: Items, step: fn(Items.Element)) {
+      items.each(step)
+    }
+    fn walk_tree(tree: Tree) {
+      walk_generic(tree.children, walk_tree)
+    }
+
+    """
+  expect_fails_termination(text, names: ["walk_tree"])
+}
