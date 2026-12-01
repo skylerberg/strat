@@ -883,8 +883,8 @@ develop as well as make it easier to bootstrap the compiler in parts.
   across `(reset)`.
 
   Last, `Logic.list_constructor_case_queries` splits the goal by the
-  constructors of the first constant it names whose datatype has several,
-  and Z3 is asked once for each constructor. The cases are exhaustive, so
+  constructors of the constant it names whose datatype has the most, and
+  Z3 is asked once for each constructor. The cases are exhaustive, so
   the goal holds where every case does. A law of a derived `Ordered` on a
   type with many variants, such as stage1's `path.ItemPath`, multiplies
   the variants of its three values, and a case split by one of them brings
