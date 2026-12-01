@@ -381,8 +381,6 @@ let list_statement_written_or_addressed : Lowered.statement -> Lowered.local lis
       list_operands_addressed (list_target_operands target @ arguments)
       @ list_destination_written_or_addressed result
   | Drop place | Free_block { place; _ } -> list_place_written_or_addressed place
-  | Defer_free_block { lend; place; _ } ->
-      list_operand_addressed lend @ list_place_written_or_addressed place
   | Echo { text; length; _ } -> list_operands_addressed [ text; length ]
   | Fail_obligation_when { test = _, left, right; message; length; reported; trace; _ } ->
       list_operands_addressed
@@ -499,7 +497,7 @@ let list_captures functions ~home ~mentioned ~written_or_addressed ~is_scalar ~i
 let is_scalar_type (emission : Emission.t) : Lowered.ty -> bool = function
   | Pointer _ | Raw _ -> true
   | Value ty -> not (C_types.is_struct emission.types ty)
-  | Environment _ | Evidence _ | Capabilities _ | Trace | Lend | Lend_mark -> false
+  | Environment _ | Evidence _ | Capabilities _ | Trace -> false
 
 let make_address_type builder local : Lowered.ty =
   Pointer { target = lookup_local_type builder local; writable = true }
@@ -559,23 +557,23 @@ let render_local_declarations builder (emission : Emission.t) ~locals ~parameter
              ++ Text " " ++ Name (Local local)
              ++ Text (initializer_ ^ ";\n")
            in
-           let declare_and_initialize suffix =
-             declare "" ++ Text "  " ++ Emission.use_helper emission Lend
-             ++ Text (suffix ^ "(&")
-             ++ Name (Local local) ++ Text ");\n"
-           in
            Some
              (match (ty, (Dynarray.get builder.locals local).is_zeroed) with
-             | Lend, false -> declare_and_initialize "_init"
-             | Lend_mark, false -> declare_and_initialize "_init_mark"
              | _, false -> declare ""
              | Value ty, true when C_types.is_struct emission.types ty -> declare " = {0}"
              | (Value _ | Pointer _ | Raw _), true -> declare " = 0"
-             | (Environment _ | Evidence _ | Capabilities _ | Trace | Lend | Lend_mark), true ->
-                 raise_bug
-                   "a zeroed environment, evidence slot, table, link of the call chain, lend \
-                    record, or lend mark"))
+             | (Environment _ | Evidence _ | Capabilities _ | Trace), true ->
+                 raise_bug "a zeroed environment, evidence slot, table, or link of the call chain"))
        locals)
+
+let list_rendered_blocks builder number (function_ : function_) ~reached =
+  function_.entry
+  :: List.filter
+       (fun block ->
+         block <> function_.entry
+         && Dynarray.get builder.owners block = Some number
+         && reached.(block))
+       (List.init (Dynarray.length builder.bodies) Fun.id)
 
 let render_blocks builder number (function_ : function_) ~reached ~jump_targets ~texts =
   C_text.Concat
@@ -583,13 +581,33 @@ let render_blocks builder number (function_ : function_) ~reached ~jump_targets 
        (fun block ->
          Text (if Blocks.mem block jump_targets then Printf.sprintf "b%d:;\n" block else "")
          ++ texts.(block))
-       (function_.entry
-       :: List.filter
-            (fun block ->
-              block <> function_.entry
-              && Dynarray.get builder.owners block = Some number
-              && reached.(block))
-            (List.init (Dynarray.length builder.bodies) Fun.id)))
+       (list_rendered_blocks builder number function_ ~reached))
+
+let is_shareable builder local ~excluded ~captured =
+  let { ty; is_zeroed; _ } = Dynarray.get builder.locals local in
+  (match ty with
+    | Value _ | Pointer _ | Raw _ -> true
+    | Environment _ | Evidence _ | Capabilities _ | Trace -> false)
+  && (not is_zeroed)
+  && (not (Lowered.is_erased builder.env ty))
+  && (not (List.mem local excluded))
+  && not (Locals.mem local captured)
+
+let assign_slots builder number (function_ : function_) ~reached ~homed ~parameters ~captured =
+  let excluded =
+    match function_.role with
+    | Enclosing -> parameters
+    | Outlined { parts; holder; environment; arrives; _ } ->
+        holder :: environment :: arrives :: parts
+  in
+  Slots.assign ~local_type:(lookup_local_type builder)
+    ~blocks:
+      (List.map
+         (fun block ->
+           let body = Dynarray.get builder.bodies block in
+           (block, List.rev_map snd body.statements, Option.map snd body.terminator))
+         (list_rendered_blocks builder number function_ ~reached))
+    ~candidates:(List.filter (is_shareable builder ~excluded ~captured) homed)
 
 let render_thunk_body builder (emission : Emission.t) ~index ~arrives ~parts ~environment ~captures
     =
@@ -660,13 +678,34 @@ let write_functions builder ~enclosing_symbol { parameters; result; returns } =
   in
   register_environments builder functions ~captures;
   let fills = print_fills builder functions ~captures in
+  let list_homed number =
+    List.sort compare
+      (Hashtbl.fold
+         (fun local owner locals -> if owner = number then local :: locals else locals)
+         home [])
+  in
+  let captured =
+    Array.fold_left
+      (fun captured captures ->
+        List.fold_left (fun captured { local; _ } -> Locals.add local captured) captured captures)
+      Locals.empty captures
+  in
+  let slots =
+    Array.mapi
+      (fun number function_ ->
+        assign_slots builder number function_ ~reached ~homed:(list_homed number) ~parameters
+          ~captured)
+      functions
+  in
+  let find_slot number local =
+    Option.value (Hashtbl.find_opt slots.(number) local) ~default:local
+  in
+  let name_shared number local =
+    name_local builder ~is_local:(is_local_to number) ~captures:captures.(number)
+      (find_slot number local)
+  in
   let render_body number (function_ : function_) =
-    let locals =
-      List.sort compare
-        (Hashtbl.fold
-           (fun local owner locals -> if owner = number then local :: locals else locals)
-           home [])
-    in
+    let locals = List.filter (fun local -> find_slot number local = local) (list_homed number) in
     Text " {\n"
     ++ render_local_declarations builder function_.code.emission ~locals
          ~parameters:(list_parameters number)
@@ -695,9 +734,7 @@ let write_functions builder ~enclosing_symbol { parameters; result; returns } =
               ~names:(capture_names @ name_parameters parts)
               ~signature:
                 { parameters = capture_types @ list_types parts; result = None; returns = true }
-              ~body:(render_body number function_)
-              ~name_local:
-                (name_local builder ~is_local:(is_local_to number) ~captures:captures.(number))
+              ~body:(render_body number function_) ~name_local:(name_shared number)
           in
           let thunk_locals = arrives :: environment :: parts in
           let thunk =
@@ -719,7 +756,7 @@ let write_functions builder ~enclosing_symbol { parameters; result; returns } =
   make_pieces functions.(0) enclosing_symbol ~names:(name_parameters parameters)
     ~signature:{ parameters = list_types parameters; result; returns }
     ~body:(render_body 0 functions.(0))
-    ~name_local:(name_local builder ~is_local:(is_local_to 0) ~captures:captures.(0))
+    ~name_local:(name_shared 0)
 
 let build builder prototype =
   let enclosing = Dynarray.get builder.functions 0 in

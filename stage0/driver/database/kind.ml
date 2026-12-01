@@ -365,7 +365,7 @@ let list_read_targets = function
 let lookups_of_definition = [ Imports; Declaration; Tree; Text; Place; Container; Contained ]
 let facts_of_definition = facts
 
-type marker = Reads | References | Calls | Assumes | Instantiates | Grows | Roots
+type marker = Reads | References | Calls | Assumes | Instantiates | Grows | Roots | Asserts
 
 let rank_marker = function
   | Reads -> 1
@@ -375,6 +375,7 @@ let rank_marker = function
   | Grows -> 16
   | Roots -> 32
   | Assumes -> 64
+  | Asserts -> 128
 
 let encode_markers markers =
   List.fold_left (fun encoded marker -> encoded lor rank_marker marker) 0 markers

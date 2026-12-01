@@ -114,6 +114,13 @@ It does not mean everyday vocabulary.
 
 Before you commit, reread what you wrote against rules 1 to 7.
 
+## Compilers
+
+Two compilers implement the language: stage0, in OCaml under `stage0/`, and
+stage1, in Truss under `stage1/toolchain/`. A change to the language or to
+the compiler changes both, so that neither falls behind. Make the change in
+stage0 first, since stage0 builds and tests faster, then port it to stage1.
+
 ## OCaml
 
 Give every module an `.mli` that exports only what other modules use. The
