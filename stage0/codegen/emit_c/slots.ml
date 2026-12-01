@@ -102,30 +102,73 @@ let describe_terminator (terminator : Lowered.terminator) =
       collect_operands (list_failure_operands ~message ~length ~reported ~trace) ~reads ~addresses);
   { mentioned = !reads @ !addresses; written = None }
 
+type flow = {
+  mutable reached : Locals.t;
+  mutable targets : Locals.t;
+  sources : Lowered.local list;
+  receivers : Lowered.local list;
+}
+
 let find_pointees flows ~candidates =
+  let flows =
+    Array.of_list
+      (List.map
+         (fun (addressed, reads, receivers) ->
+           {
+             reached = Locals.inter (Locals.of_list addressed) candidates;
+             targets = Locals.of_list receivers;
+             sources = addressed @ reads;
+             receivers;
+           })
+         flows)
+  in
+  let index_flows list_locals =
+    let indexed = Hashtbl.create 64 in
+    Array.iteri
+      (fun index flow ->
+        List.iter
+          (fun local ->
+            Hashtbl.replace indexed local
+              (index :: Option.value (Hashtbl.find_opt indexed local) ~default:[]))
+          (list_locals flow))
+      flows;
+    fun local -> Option.value (Hashtbl.find_opt indexed local) ~default:[]
+  in
+  let read_by = index_flows (fun flow -> flow.sources)
+  and received_by = index_flows (fun flow -> flow.receivers) in
   let pointees = Hashtbl.create 64 in
   let read local = Option.value (Hashtbl.find_opt pointees local) ~default:Locals.empty in
-  let changed = ref true in
-  while !changed do
-    changed := false;
+  let additions = Queue.create () in
+  let add_pointees target added =
+    let added = Locals.diff (Locals.remove target added) (read target) in
+    if not (Locals.is_empty added) then begin
+      Hashtbl.replace pointees target (Locals.union (read target) added);
+      Queue.add (target, added) additions
+    end
+  in
+  Array.iter
+    (fun flow -> Locals.iter (fun target -> add_pointees target flow.reached) flow.targets)
+    flows;
+  while not (Queue.is_empty additions) do
+    let local, added = Queue.pop additions in
     List.iter
-      (fun (addressed, reads, receivers) ->
-        let reached =
-          List.fold_left
-            (fun reached source -> Locals.union (read source) reached)
-            (Locals.filter (fun local -> List.mem local addressed) candidates)
-            (addressed @ reads)
-        in
-        List.iter
-          (fun receiver ->
-            let known = read receiver in
-            let updated = Locals.union known (Locals.remove receiver reached) in
-            if not (Locals.equal known updated) then begin
-              Hashtbl.replace pointees receiver updated;
-              changed := true
-            end)
-          (List.concat_map (fun receiver -> receiver :: Locals.elements (read receiver)) receivers))
-      flows
+      (fun index ->
+        let flow = flows.(index) in
+        let reached = Locals.diff added flow.reached in
+        if not (Locals.is_empty reached) then begin
+          flow.reached <- Locals.union flow.reached reached;
+          Locals.iter (fun target -> add_pointees target reached) flow.targets
+        end)
+      (read_by local);
+    List.iter
+      (fun index ->
+        let flow = flows.(index) in
+        let targets = Locals.diff added flow.targets in
+        if not (Locals.is_empty targets) then begin
+          flow.targets <- Locals.union flow.targets targets;
+          Locals.iter (fun target -> add_pointees target flow.reached) targets
+        end)
+      (received_by local)
   done;
   read
 
