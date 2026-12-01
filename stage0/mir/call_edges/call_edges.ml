@@ -574,7 +574,7 @@ let is_abort_site (lookups : lookups) instance (statement : Mir.statement) =
       | Some { target = Intrinsic { operation; _ }; _ } -> Intrinsic.may_abort operation
       | Some { target = Indirect called; _ } -> (
           match substitute_type lookups.interface instance (Mir.extract_operand_type called) with
-          | Function function_type -> not (Types.states_no_allocation function_type.costs)
+          | Function function_type -> not (Types.never_allocates function_type)
           | called_type ->
               Compiler_bug.raise_bug ~stage:"MIR" "a call through a value of type `%s`"
                 (Types.show called_type))

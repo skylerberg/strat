@@ -618,13 +618,16 @@ let item_graph : Store.item_graph =
     evaluate_kind = Kind.rank_stage Evaluate;
     item_kind;
     references = Kind.encode_markers [ References ];
-    roots = Kind.encode_markers [ Roots ];
+    roots = Kind.encode_markers [ Roots; Asserts ];
     rooting_stages =
       [ (Kind.rank_stage Declare, Module_unit); (Kind.rank_stage Check_body, Definition_unit) ];
   }
 
 let evaluation_graph =
   { item_graph with rooting_stages = [ (Kind.rank_stage Check_body, Definition_unit) ] }
+
+let exported_evaluation_graph = { evaluation_graph with roots = Kind.encode_markers [ Roots ] }
+let mark_owned_root : Lowered.Item.t -> Kind.marker = function Assertion _ -> Asserts | _ -> Roots
 
 let ensure_item (database : Tracker.t) (item : Lowered.Item.t) =
   let id = Ids.of_item item in
@@ -735,7 +738,9 @@ let run_check_body (database : Tracker.t) (row : Store.definition) =
           with Tracker.Reads_failed_fact -> (Blocked, [], [])
         in
         report_on_definition database recorder row diagnostics;
-        List.iter (fun root -> recorder.note Roots (Entity Item) (Ids.of_item root) "") roots;
+        List.iter
+          (fun root -> recorder.note (mark_owned_root root) (Entity Item) (Ids.of_item root) "")
+          roots;
         (outcome, roots))
   in
   ignore (Tracker.write database Facts.body ~id:row.id (Some outcome));

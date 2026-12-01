@@ -3218,7 +3218,8 @@ A *specification* is any `requires`, `ensures`, `decreases`, `cost`,
   A call through a trait bound or function value is treated as potentially
   allocating unless the trait method or function type declares
   `cost allocations == 0` (`Equal`, `Ordered`, `Hash`, and `Countable`
-  declare this). Specifications needing properties of allocating calls
+  declare this) or mentions a specification-only type, since a value of
+  such a type never runs. Specifications needing properties of allocating calls
   reference the call made in code or reason through `core.Model`.
 - Proof blocks, loop clauses, theorems, and functions mentioning
   specification-only types never run, so they never allocate and theorems

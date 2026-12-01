@@ -499,6 +499,38 @@ let () =
           if not (state.is_proven && state.trusts_compiled_code) then
             Harness.fail "the ensures is not proven by the evaluation of `lib.main.four`"
       | states -> Harness.fail "%d states" (List.length states));
+  Harness.test "a project evaluates no assertion by evaluation of a package that it loads"
+    (fun () ->
+      let standard = Workspace.For_testing.load_standard_package_database () in
+      let library = Filename.concat (Harness.make_scratch_directory "library") "library.sqlite" in
+      Database.build_package ~loaded:[ standard ]
+        (List.hd
+           (Support.setup
+              [
+                ( "lib.main",
+                  "fn twice(value: UInt64) -> UInt64 {\n\
+                  \  value.saturating_add(value)\n\
+                   }\n\n\
+                   public theorem four_is_twice_two()\n\
+                  \  ensures twice(2) == 4\n\
+                   {\n\
+                  \  assert twice(2) == 4 by evaluation\n\
+                   }\n" );
+              ]))
+        ~into:library;
+      let database =
+        Database.create ~loaded:[ standard; library ]
+          (Support.setup
+             ~dependencies:[ ("app", "lib") ]
+             [ ("app.main", "fn f() -> UInt64 {\n  4\n}\n") ])
+      in
+      match
+        Database.For_testing.list_evaluation_roots database
+          (In_files [ Support.parse_file "app.main" ])
+      with
+      | [] -> ()
+      | roots ->
+          Harness.fail "evaluates %s" (String.concat ", " (List.map Lowered.Item.to_string roots)));
   Harness.test "a proof that needs the value of an unfinished constant says that it has none"
     (fun () ->
       Support.expect_one_diagnostic ~check
@@ -1844,6 +1876,8 @@ let () =
   Harness.test "a specification learns nothing from a function value that may abort" (fun () ->
       expect_codes Fixtures.Prover.specification_applying_a_function_value_that_aborts
         [ "prover.assertion"; "prover.assertion" ]);
+  Harness.test "a specification applies a lambda that calls a specification-only function value"
+    (fun () -> expect_proven Fixtures.Prover.lambda_calling_a_specification_function_value);
   Harness.test "a function that never returns, passed for a parameter, gives its caller no fact"
     (fun () ->
       expect_codes Fixtures.Prover.function_that_never_returns_passed_for_a_parameter

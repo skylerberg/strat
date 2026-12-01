@@ -1059,7 +1059,7 @@ let list_changes (database : t) (other : t) =
 
 let keep_for_dependents store =
   Store.keep_for_dependents store ~markers:(Kind.encode_markers [ Calls ])
-    ~roots:Recipes.evaluation_graph
+    ~roots:Recipes.exported_evaluation_graph
 
 let export_package (database : t) ~into =
   let temporary = Printf.sprintf "%s.%d.export" into (Unix.getpid ()) in

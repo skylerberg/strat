@@ -537,7 +537,7 @@ let call_function_value (symbolic_state : State.symbolic_state) (site : Invocati
     else Encoding.arrive symbolic_state "result" result_type
   in
   let is_unspecified_application =
-    symbolic_state.is_ghost && not (Types.states_no_allocation function_type.costs)
+    symbolic_state.is_ghost && not (Types.never_allocates function_type)
   in
   if not is_unspecified_application then
     Validity.assume_valid
