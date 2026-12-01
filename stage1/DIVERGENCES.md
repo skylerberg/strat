@@ -316,6 +316,7 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "a cache is refused at a path that is not a directory" | As above. | Regression |
 | "with HOME unset, the default cache is in the home directory of the user's account, not in the shared temporary directory" | As above. | Regression |
 | "an object that a build finds again is as new as that build" | As above: stage1 finds no object again. | Regression |
+| "a release object names its Truss file and no directory it was built in" | stage1 writes each unit's C source into the objects directory and compiles it there, and maps only the working directory with `-fdebug-prefix-map`. A release object therefore names the objects directory of the machine that built it, so two builds in different directories give different objects. | Regression |
 
 ## File-system paths
 
