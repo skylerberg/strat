@@ -50,8 +50,7 @@ let check_definition (lookups : Lookups.t) (key : Path.key) : result =
     let read_moves body = List.assq body move_analyses in
     Move_rules.check context mir ~read_moves ~returns_to_caller;
     Borrows.check context ~read_moves ~returns_to_caller mir;
-    Task_loops.check context mir;
-    Lent_variants.check context mir
+    Task_loops.check context mir
   in
   Option.iter
     (fun (code : Mir.code) ->

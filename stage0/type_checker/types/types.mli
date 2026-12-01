@@ -34,7 +34,7 @@ and function_type = {
   may_modify_captures : bool;
 }
 
-and result = Returns of ty | Lends of Language.Mode.t * ty
+and result = Returns of ty | Lends of ty
 
 and capability =
   | Built_in of Language.Builtin_capability.t
@@ -91,7 +91,6 @@ val may_modify_captures : ty -> bool
 val holds_modifying_function : ty -> bool
 val is_view : ty -> bool
 val make_view : ty -> ty
-val is_viewable : ty -> bool
 val erase_views : ty -> ty
 val find_integer_bits : ty -> (int * bool) option
 val find_integer_range : ty -> (Z.t * Z.t) option

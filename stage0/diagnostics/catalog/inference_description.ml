@@ -985,6 +985,11 @@ let describe : Inference.t -> Nodes.description = function
         (say
            "This is a view, and a view is read-only, so it cannot be passed `mut`. Pass the place \
             that it views.")
+  | Lent_value { at = origin } ->
+      make Lent_value (Build.at origin)
+        (say
+           "A lending method lends `mut` access to a place of its first parameter, and this is a \
+            value. Lend each place from a method of its own, or return the value with `->`.")
   | View_receiver { at = origin; name; receiver } ->
       make Wrong_receiver (Build.at origin)
         (say

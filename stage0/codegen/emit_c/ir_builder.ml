@@ -381,8 +381,6 @@ let list_statement_written_or_addressed : Lowered.statement -> Lowered.local lis
       list_operands_addressed (list_target_operands target @ arguments)
       @ list_destination_written_or_addressed result
   | Drop place | Free_block { place; _ } -> list_place_written_or_addressed place
-  | Defer_free_block { lend; place; _ } ->
-      list_operand_addressed lend @ list_place_written_or_addressed place
   | Echo { text; length; _ } -> list_operands_addressed [ text; length ]
   | Fail_obligation_when { test = _, left, right; message; length; reported; trace; _ } ->
       list_operands_addressed
@@ -499,7 +497,7 @@ let list_captures functions ~home ~mentioned ~written_or_addressed ~is_scalar ~i
 let is_scalar_type (emission : Emission.t) : Lowered.ty -> bool = function
   | Pointer _ | Raw _ -> true
   | Value ty -> not (C_types.is_struct emission.types ty)
-  | Environment _ | Evidence _ | Capabilities _ | Trace | Lend | Lend_mark -> false
+  | Environment _ | Evidence _ | Capabilities _ | Trace -> false
 
 let make_address_type builder local : Lowered.ty =
   Pointer { target = lookup_local_type builder local; writable = true }
@@ -559,22 +557,13 @@ let render_local_declarations builder (emission : Emission.t) ~locals ~parameter
              ++ Text " " ++ Name (Local local)
              ++ Text (initializer_ ^ ";\n")
            in
-           let declare_and_initialize suffix =
-             declare "" ++ Text "  " ++ Emission.use_helper emission Lend
-             ++ Text (suffix ^ "(&")
-             ++ Name (Local local) ++ Text ");\n"
-           in
            Some
              (match (ty, (Dynarray.get builder.locals local).is_zeroed) with
-             | Lend, false -> declare_and_initialize "_init"
-             | Lend_mark, false -> declare_and_initialize "_init_mark"
              | _, false -> declare ""
              | Value ty, true when C_types.is_struct emission.types ty -> declare " = {0}"
              | (Value _ | Pointer _ | Raw _), true -> declare " = 0"
-             | (Environment _ | Evidence _ | Capabilities _ | Trace | Lend | Lend_mark), true ->
-                 raise_bug
-                   "a zeroed environment, evidence slot, table, link of the call chain, lend \
-                    record, or lend mark"))
+             | (Environment _ | Evidence _ | Capabilities _ | Trace), true ->
+                 raise_bug "a zeroed environment, evidence slot, table, or link of the call chain"))
        locals)
 
 let list_rendered_blocks builder number (function_ : function_) ~reached =
@@ -598,7 +587,7 @@ let is_shareable builder local ~excluded ~captured =
   let { ty; is_zeroed; _ } = Dynarray.get builder.locals local in
   (match ty with
     | Value _ | Pointer _ | Raw _ -> true
-    | Environment _ | Evidence _ | Capabilities _ | Trace | Lend | Lend_mark -> false)
+    | Environment _ | Evidence _ | Capabilities _ | Trace -> false)
   && (not is_zeroed)
   && (not (Lowered.is_erased builder.env ty))
   && (not (List.mem local excluded))

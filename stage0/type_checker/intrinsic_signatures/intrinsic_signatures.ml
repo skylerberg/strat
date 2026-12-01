@@ -30,7 +30,7 @@ let list_uses : Intrinsic.operation -> Types.capability list = function
       ( Crash | Handle_from | Handle_descriptor | Handle_release | Coroutine_start
       | Coroutine_resume | Coroutine_suspend | Shared_new | System_is_os _
       | System_is_architecture _ | Libc_number _ )
-  | Scalar _ | Buffer _ | Lend _ ->
+  | Scalar _ | Buffer _ ->
       []
 
 let make_signature (operation : Intrinsic.operation) : Types.signature =
@@ -174,7 +174,8 @@ let make_signature (operation : Intrinsic.operation) : Types.signature =
       make_array_signature
         ~make_output:(fun array -> Returns array)
         (fun _ -> [ input ~mode:Own "storage" (make_storage_type element) ])
-  | Lend Storage_at -> with_storage ~output:(Lends (Read, element)) [ input "index" uint64 ]
+  | Buffer Storage_at ->
+      with_storage ~output:(Returns (Types.make_view element)) [ input "index" uint64 ]
   | Buffer Storage_range ->
       with_storage
         ~output:(Returns (Types.make_view (make_storage_type element)))

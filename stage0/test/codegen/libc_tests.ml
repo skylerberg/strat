@@ -95,7 +95,9 @@ let () =
       if is_checked linux then Codegen_support.fail "the check for Linux looks for proc_pidpath");
   Codegen_support.test "a call of a function the system lacks stops the program, and calls nothing"
     (fun () ->
-      let env = Memory_layout.create linux ~compute_shape:(Codegen_support.compute_shape []) in
+      let env =
+        Memory_layout.create linux ~compute_shape:(fun _ -> Codegen_support.compute_shape [])
+      in
       let builder = Emit_c.Ir_builder.create env ~item:(Codegen_support.code_item "entry") in
       Emit_c.Ir_builder.start builder (Emit_c.Ir_builder.allocate_block builder);
       let length =
