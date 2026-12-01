@@ -4002,6 +4002,19 @@ let () =
                   index (List.length query.facts) (List.length first.facts))
             queries
       | queries -> Harness.fail "%d obligations of the `ensures`" (List.length queries));
+  test "a claim that the prover decides is true is no obligation" (fun () ->
+      let expect_none ~name fixture code =
+        match list_obligation_queries ~name fixture code with
+        | [] -> ()
+        | queries ->
+            Harness.fail "%d obligations of %s" (List.length queries)
+              (Diagnostic.Code.name (Prover code))
+      in
+      expect_none ~name:"color_from_tag"
+        Fixtures.Prover.tag_conversion_whose_postcondition_restates_its_body Ensures;
+      expect_none ~name:"answer" Fixtures.Prover.answer_that_allocates_nothing Cost;
+      expect_proven Fixtures.Prover.tag_conversion_whose_postcondition_restates_its_body;
+      expect_proven Fixtures.Prover.answer_that_allocates_nothing);
   test "an unknown answer without an uninterpreted sort is not searched further" (fun () ->
       match (find_obligation_query Fixtures.Prover.sum_of_two_cubes Ensures, find_solver ()) with
       | None, _ -> Harness.fail "no obligation of the `ensures`"
