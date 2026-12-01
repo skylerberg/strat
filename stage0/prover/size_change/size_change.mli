@@ -11,6 +11,7 @@ type site = {
 type summary = { sites : site list; ranked_parameters : int list }
 
 val summarize : Call_edges.lookups -> Path.t -> summary
+val needs_termination_verdict : Interface.Lookups.t -> Path.t -> bool
 
 type occurrence = Absent | Whole | Within | Consumed | Out_of_reach of Types.ty
 

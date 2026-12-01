@@ -556,6 +556,12 @@ let count_termination_obligations database ~of_:path =
   | Some (Value (Unsupported _ | Not_proven_here) | Failed | Blocked) | None ->
       failwith ("the proof of " ^ Path.show path ^ " makes no obligations")
 
+let make_spin ~uses =
+  [ ("app.main", "fn spin(count: Int64) -> Int64\n" ^ uses ^ "{\n  spin(count)\n}\n") ]
+
+let spin_that_runs_forever = make_spin ~uses:"  uses RunForever\n"
+let spin_that_terminates = make_spin ~uses:""
+
 let callee_and_caller =
   "fn callee(x: Int64) -> Int64 { x + 1 }\npublic fn caller() -> Int64 { callee(1) }\n"
 
@@ -1548,6 +1554,26 @@ let () =
         ]
       in
       ignore (list_propagated ~before:(make_program "rest") ~after:(make_program "chain")));
+  Harness.test "a recursion group whose members all use RunForever gets no termination verdict"
+    (fun () ->
+      let count_calls_without_decrease files =
+        List.length
+          ((Database.For_testing.make_proof_lookups (build files)).find_termination
+             (make_main_path "spin"))
+            .calls_without_decrease
+      in
+      if count_calls_without_decrease spin_that_terminates <> 1 then
+        Harness.fail "the recursion that terminates has no call without decrease";
+      if count_calls_without_decrease spin_that_runs_forever <> 0 then
+        Harness.fail "the recursion that uses RunForever has a termination verdict");
+  Harness.test "removing RunForever from a recursion group decides its termination" (fun () ->
+      expect_included
+        (list_propagated ~before:spin_that_runs_forever ~after:spin_that_terminates)
+        ~parts:[ Recursion_group (make_main_path "spin") ]);
+  Harness.test "adding RunForever to a recursion group removes its termination verdict" (fun () ->
+      expect_included
+        (list_propagated ~before:spin_that_terminates ~after:spin_that_runs_forever)
+        ~parts:[ Recursion_group (make_main_path "spin") ]);
   Harness.test "removing a computed constant collects the item of its evaluation" (fun () ->
       let make_program constant =
         [

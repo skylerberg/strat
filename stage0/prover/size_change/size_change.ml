@@ -1277,6 +1277,13 @@ let summarize (lookups : Call_edges.lookups) path =
       }
   | Some _ | None -> { sites = []; ranked_parameters = [] }
 
+let needs_termination_verdict (interface : Interface.Lookups.t) path =
+  match Interface.Impls.read_signature interface path with
+  | Some signature ->
+      signature.specification_only
+      || not (Types.has_capability (Built_in Run_forever) signature.uses)
+  | None -> true
+
 type component = Level of int | Largest_rank of int list
 
 type verdict = {

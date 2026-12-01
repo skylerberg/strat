@@ -264,7 +264,37 @@ let () =
       | _ -> Harness.fail "expected ListMaker.make_all");
       match check_fn "with_reader" with
       | None -> ()
-      | Some path -> Harness.fail "expected no value maker, got %s" (Path.show path))
+      | Some path -> Harness.fail "expected no value maker, got %s" (Path.show path));
+  Harness.test "a function needs a termination verdict unless it uses RunForever unconditionally"
+    (fun () ->
+      let lookups =
+        make_lookups
+          "use standard.core\n\n\
+           fn spin(count: Int64) -> Int64\n\
+          \  uses RunForever\n\
+           {\n\
+          \  spin(count)\n\
+           }\n\n\
+           fn count_all[Source: core.Cursor](source: own Source) -> UInt64\n\
+          \  uses Source.Uses, RunForever unless Source: core.FiniteCursor\n\
+           {\n\
+          \  var count: UInt64 = 0\n\
+          \  for _ in own source {\n\
+          \    count = count.saturating_add(1)\n\
+          \  }\n\
+          \  count\n\
+           }\n\n\
+           fn identity(count: Int64) -> Int64 {\n\
+          \  count\n\
+           }\n"
+      in
+      let needs_verdict name =
+        Size_change.needs_termination_verdict lookups.interface (top_path name)
+      in
+      if needs_verdict "spin" then Harness.fail "spin uses RunForever and needs no verdict";
+      if not (needs_verdict "count_all") then
+        Harness.fail "count_all terminates when its cursor is finite and needs a verdict";
+      if not (needs_verdict "identity") then Harness.fail "identity terminates and needs a verdict")
 
 let () =
   let make_arc source target is_strict : Size_change.arc = { source; target; is_strict } in

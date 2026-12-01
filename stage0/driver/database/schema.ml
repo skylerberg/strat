@@ -100,7 +100,7 @@ let tables =
     fact_of_definition ~has_index_without_value:true "body"
       (state ^ ", mir BLOB, form BLOB, tables BLOB, places_without_keyword BLOB, mode_keywords BLOB");
     keyed_by_id "call_node"
-      ("path INTEGER PRIMARY KEY, " ^ state ^ ", callees BLOB, size_changes BLOB")
+      ("path INTEGER PRIMARY KEY, " ^ state ^ ", callees BLOB, needs_termination_verdict INTEGER")
       [];
     keyed_by_id "recursion_group"
       ("path INTEGER PRIMARY KEY, " ^ state ^ ", representative INTEGER, members BLOB")
