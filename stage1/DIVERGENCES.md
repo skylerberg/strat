@@ -39,7 +39,6 @@ do not want to pot them.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a test declares Panic or RunForever, which leaves it deterministic" | stage1 does not tell a deterministic test from an external one, so its `truss test` cannot cache a test's result. | Regression |
 | "a trait whose header did not parse satisfies every bound that names it" | stage1 reports `types.unsatisfied_bound` at a bound that names a trait whose header did not parse. | Regression |
 
 ## Core forms
