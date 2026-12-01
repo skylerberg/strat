@@ -150,7 +150,7 @@ and show_clause (clause : Syntax.clause) =
     | Clause_error -> "error")
     clause.condition
 
-and show_cost { amortized; resource; bound } =
+and show_cost { amortized; expected; resource; bound } =
   let resource =
     match resource with
     | Metric metric -> Language.Metric.show metric
@@ -165,7 +165,13 @@ and show_cost { amortized; resource; bound } =
     | At_most value -> make_form "<=" [ show_expression value ]
     | Exactly value -> make_form "==" [ show_expression value ]
   in
-  make_form "cost" [ (if amortized then "amortized" else ""); resource; bound ]
+  make_form "cost"
+    [
+      (if amortized then "amortized" else "");
+      (if expected then "expected" else "");
+      resource;
+      bound;
+    ]
 
 and show_string_literal (literal : Syntax.string_literal) =
   show_optional show_path literal.tag

@@ -1659,11 +1659,12 @@ and build_for_loop form env (written : Syntax.statement) (iterable : Syntax.expr
                   { statements = [ statement ]; value = None })))
   | _ -> raise_bug "the checker recorded no iteration for a `for` loop"
 
-and build_cost form env ~origin ({ amortized; resource = written; bound } : Syntax.cost) : Core.cost
-    =
+and build_cost form env ~origin ({ amortized; expected; resource = written; bound } : Syntax.cost) :
+    Core.cost =
   {
     origin;
     amortized;
+    expected;
     resource = convert_resource form written;
     bound =
       (match bound with
