@@ -35,17 +35,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "moving a broken definition changes nothing in its tree" | As above. | Neutral |
 | "an example's diagnostics include those of the methods declared inside it" | As above: stage1 has no parse of one definition apart from its file. | Neutral |
 
-## Documents
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a signature without a body in an example is checked" | stage0 parses a document's examples with a snippet grammar that accepts a signature without a body, so `fn f(x: Int64)` followed by a clause reports only `parser.needs_parentheses`. stage1 has no snippet parser; it parses an example as a file and also reports `parser.missing_body`. | Neutral |
-| "Menhir resolves the grammar's three known conflicts by precedence, and no other" | stage0 holds a reference grammar in Menhir beside its parser; stage1 has only its parser, so it has no grammar whose conflicts a test can count. | Neutral |
-| "<document> block <n> parses cleanly, and the grammar accepts it" | stage1's document tests check that every block parses with stage1's parser. The second half, that the Menhir reference grammar accepts the block's tokens, has no stage1 counterpart. | Neutral |
-| "GUIDE.md blocks 11 to 20 check, and prove unless they are excerpts" | stage1 rejects the guide's `provide` of an implementation such as `MemoryFiles` or `CapturedConsole` with `capabilities.not_an_implementation` and `capabilities.provide_mode`. | Regression |
-| "GUIDE.md blocks 21 to 30 check, and prove unless they are excerpts" | As above. | Regression |
-| "GUIDE.md blocks 31 to 38 check, and prove unless they are excerpts" | As above. | Regression |
-
 ## Patterns
 
 | stage0 test | Divergence | Verdict |
@@ -103,171 +92,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "exponential DAG in definition body aborts at the 2 MB query limit" | As above. | Neutral |
 | "many small facts exceeding 2 MB abort at the query limit" | As above. | Neutral |
 
-## Incremental database
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a client whose background process exits without serving gets an error at once" | stage1 has no incremental database: every command recomputes each pass from the sources, so nothing records, reuses, or invalidates a result. | Regression |
-| "a background process does not listen in a cache that other users can write, where they could replace its socket" | As above. | Regression |
-| "the files of a background process that ended without removing them are removed, and a running process keeps its own" | As above. | Regression |
-| "a test executable given an argument exits at once instead of running its tests" | As above. | Regression |
-| "the background process answers each request and sends its progress" | As above. | Regression |
-| "a drain reports each stage from zero units to its total, and nothing at its end" | As above. | Regression |
-| "a caller's checked body reads the callee's interface and not its body" | As above. | Regression |
-| "a contract reads no resolved names of its body" | As above. | Regression |
-| "a checked body reads its callee's signature check" | As above. | Regression |
-| "a checked body records one read of its callee's interface and signature check" | As above. | Regression |
-| "an edit that fails a callee's signature check, and leaves its interface as it was, checks the caller's body again" | As above. | Regression |
-| "a type's facts read interfaces and type facts, and no signature check" | As above. | Regression |
-| "a caller's checked body and proof read no place or text of the callee" | As above. | Regression |
-| "an import check reads no text of its file" | As above. | Regression |
-| "a package check reads no place" | As above. | Regression |
-| "a reformat inside a definition recomputes no proof" | As above. | Regression |
-| "a reformat inside a definition with a type error recomputes no check of it" | As above. | Regression |
-| "moving a definition to another file of its module recomputes no definition's part" | As above. | Regression |
-| "an edit to a body recomputes no part of a caller" | As above. | Regression |
-| "an edit to a signature recomputes the callers" | As above. | Regression |
-| "an edit to an ensures recomputes the callers' proofs and not their checks" | As above. | Regression |
-| "an edit to a constant recomputes the contracts whose patterns name it" | As above. | Regression |
-| "adding the definition that a call names fixes the call" | As above. | Regression |
-| "saving between an edit and its proofs keeps the call graph whole" | As above. | Regression |
-| "removing a definition deletes its parts and fails its callers" | As above. | Regression |
-| "a field that makes a type not plain recomputes the types that hold it" | As above. | Regression |
-| "a body that compares a type reads the impls of the trait for the type" | As above. | Regression |
-| "an impl of another trait for a type leaves the bodies that compare the type" | As above. | Regression |
-| "a checked body reads its contract and not the interfaces that its contract calls" | As above. | Regression |
-| "a call that closes a cycle recomputes the proofs of the cycle's members and no other" | As above. | Regression |
-| "removing the call that closes a cycle splits its recursion group" | As above. | Regression |
-| "a function's call edges read the dependencies of no package" | As above. | Regression |
-| "a construction that runs a field default that fails adds no call edge to the default's callee" | As above. | Regression |
-| "a type whose invariant calls a function that builds the type is one proof group with it, and no recursion group" | As above. | Regression |
-| "a function that uses a type whose invariant does not reach it has no proof group" | As above. | Regression |
-| "a function whose contract calls it is its own proof group" | As above. | Regression |
-| "a derived method's call edges read its body MIR" | As above. | Regression |
-| "a function that passes a derived impl where a bound needs one has a proof" | As above. | Regression |
-| "a definition may abort where it or a callee allocates" | As above. | Regression |
-| "a caller whose call edges failed may abort, whatever the order of the units" | As above. | Regression |
-| "a caller is run after a callee that an edit to its own callee made stale" | As above. | Regression |
-| "a caller is run after a callee that another of its callees made stale, whatever the order of the units" | As above. | Regression |
-| "a definition does not abort through code that never runs" | As above. | Regression |
-| "a call through a bound or of a function value is an abort site unless it states no allocation" | As above. | Regression |
-| "a recursion group may abort where one member allocates" | As above. | Regression |
-| "a field's type whose impl calls back joins the recursion group of a function that passes the derived impl where a bound needs one" | As above. | Regression |
-| "a trait leaving a type's `derives` list takes the derived method out of the call graph" | As above. | Regression |
-| "an inherited method's call edges read the MIR of its trait's provided body" | As above. | Regression |
-| "an impl's method that calls the caller of a method the impl inherits joins their recursion group" | As above. | Regression |
-| "removing a function that a function of its package calls matches a cold build" | As above. | Regression |
-| "removing a function that another package calls matches a cold build" | As above. | Regression |
-| "removing an impl that a provided method reaches through `Self` matches a cold build" | As above. | Regression |
-| "removing a provided method that another package's call graph reaches through an impl matches a cold build" | As above. | Regression |
-| "a dependency's body that fails reports its error and hides a recursion through it only until the body is fixed" | As above. | Regression |
-| "adding a file and then removing it recomputes no part of the other file's definitions" | As above. | Regression |
-| "reformatting a callee recomputes no caller's proof" | As above. | Regression |
-| "an edit to a callee's body recomputes its lowered code and not its caller's" | As above. | Regression |
-| "an edit to a callee's body renders the callee's development unit and not its caller's" | As above. | Regression |
-| "an edit to a file renders the release units of that file's items and of no other" | As above. | Regression |
-| "listing the linked items of a program again renders no unit" | As above. | Regression |
-| "a field added to a type renders the development units that define the type" | As above. | Regression |
-| "a callee that leaves a program leaves the development units of the items that stay" | As above. | Regression |
-| "a call that is removed with its callee collects the callee's lowered code" | As above. | Regression |
-| "a removed reference collects exactly the items that only it reached" | As above. | Regression |
-| "a recursive call that stops passing a part recomputes the calls of its group without a decrease" | As above. | Regression |
-| "removing a computed constant collects the item of its evaluation" | As above. | Regression |
-| "removing a test collects the items that only it reached" | As above. | Regression |
-| "lowering a package lowers its own tests and not another package's" | As above. | Regression |
-| "removing a type collects the items at that type without computing them" | As above. | Regression |
-| "the key of an item names every type defined as todo that the item reaches" | As above. | Regression |
-| "an edit to a function and to one that it reaches through an unchanged function lowers both" | As above. | Regression |
-| "lowering the code that the tests of one package reach lowers no code of a package that it does not depend on" | As above. | Regression |
-| "keying the tests of one package after an edit to a package that it depends on and to a third package keys no item of the third" | As above. | Regression |
-| "defining a type that was todo lowers the code that reaches it again" | As above. | Regression |
-| "a type that comes to contain itself in place fails the lowered code that lays it out" | As above. | Regression |
-| "an edit to a constant recomputes the constants that fold it, which lower no copy of it" | As above. | Regression |
-| "adding a dependency to a manifest fixes the dependent's use of it" | As above. | Regression |
-| "adding a package and then removing it matches a cold build each time" | As above. | Regression |
-| "a new version of a loaded package recomputes only the readers of what changed" | As above. | Regression |
-| "a database saved after a cold build and reopened recomputes nothing" | As above. | Regression |
-| "a database reopened with a changed file recomputes what propagating the change does" | As above. | Regression |
-| "a database reopened without a file it saved removes the file's definitions" | As above. | Regression |
-| "a database saved after a change set reopens as the propagated database" | As above. | Regression |
-| "a database saved after a partial drain reopens with its stale parts" | As above. | Regression |
-| "a database saved before the call graph drops removed definitions reopens without their recursion groups" | As above. | Regression |
-| "a database saved after a package is removed reopens without the package" | As above. | Regression |
-| "a database closed before a change set commits reopens as it was before the change set" | As above. | Regression |
-| "a database written by another compiler is rebuilt" | As above. | Regression |
-| "a database file that SQLite cannot read is rebuilt" | As above. | Regression |
-| "a database written to .truss and reopened recomputes nothing" | As above. | Regression |
-| "a copy of a project with a changed file recomputes what propagating the change does" | As above. | Regression |
-| "a second overlay keeps the proofs that the first computed" | As above. | Regression |
-| "a database that holds an overlay is closed without a commit" | As above. | Regression |
-| "an overlay whose files equal the saved files is committed as the saved files" | As above. | Regression |
-| "a propagation with no stale part counts no work" | As above. | Regression |
-| "a computed part whose value comes out unchanged is counted as unchanged, not written" | As above. | Regression |
-| "a lookup that a computation repeats is a read and not another distinct read" | As above. | Regression |
-| "removing a definition counts the removal of its checked body as a write" | As above. | Regression |
-| "counting an operation counts the work of a database that the operation copies" | As above. | Regression |
-| "a module whose declarations come out unchanged is counted as unchanged, not written" | As above. | Regression |
-| "adding a file to a module recomputes the namespace, which reads the files" | As above. | Regression |
-| "adding the module that a use names matches a cold build" | As above. | Regression |
-| "adding a module re-resolves no definition that does not name it" | As above. | Regression |
-| "removing a module re-resolves no definition that does not name it" | As above. | Regression |
-| "removing the module that a use names re-resolves the user" | As above. | Regression |
-| "a line added above the use items moves their diagnostics and resolves no definition again" | As above. | Regression |
-| "a read of a part whose computation raised a compiler bug raises that bug" | As above. | Regression |
-| "a part whose computation raised a compiler bug is computed at the next input" | As above. | Regression |
-| "a part whose computation raised an exception that is no compiler bug is computed at the next input" | As above. | Regression |
-| "a request that reads a fact computes nothing" | As above. | Regression |
-| "listing a file's diagnostics runs as many statements for twenty definitions as for one" | As above. | Regression |
-| "no statement of a build from nothing grows faster than the project" | As above. | Regression |
-| "listing the linked items of a program after an edit to one body runs as many statements for forty modules as for four, and renders the edited unit in as many steps" | As above. | Regression |
-| "the readers of a module are the definitions and the files that name it" | As above. | Regression |
-| "listing a file's diagnostics reads no part" | As above. | Regression |
-| "a dependency is reported while no body of its package uses it" | As above. | Regression |
-| "an edit inside a reference cycle keys the cycle and the code that reaches it again" | As above. | Regression |
-| "a test key records no read, in a reference cycle or out of one" | As above. | Regression |
-| "a blocked proof in a package with no error is a compiler bug" | As above. | Regression |
-| "every kind of written definition has a proof" | As above. | Regression |
-| "a package build writes no edge that only records a read" | As above. | Regression |
-| "a package database records the diagnostics of its package, and none when it checks" | As above. | Regression |
-| "a package build runs its check on the package's diagnostics before it saves the file" | As above. | Regression |
-| "two databases built from different files differ in their rows" | As above. | Regression |
-| "a verdict says whether the solver proved its obligation" | As above. | Regression |
-| "deciding a file again without a change decides no definition" | As above. | Regression |
-| "an edit to one body decides that definition and no other" | As above. | Regression |
-| "a database decided again after an edit equals one decided from nothing" | As above. | Regression |
-| "an edit above a definition decides it no further, and its states move with it" | As above. | Regression |
-| "draining Check_imports executes a constant number of SQL statements" | As above. | Regression |
-| "Check_imports reports duplicate, missing, shadowed, and unused imports across files" | As above. | Regression |
-| "a compiler bug in Check_imports isolates only the failing file" | As above. | Regression |
-| "a non-bug exception in Check_imports leaves every file stale for retry" | As above. | Regression |
-| "listing manifest problems reports unused dependencies across many packages" | As above. | Regression |
-| "exporting a package from a proven database strips proofs and matches a cold build" | As above. | Regression |
-| "TRUSS_TEST accepts a comma-separated list of substrings" | As above. | Regression |
-| "a passing test's pass is recorded, and only a changed test runs again" | stage1 records no test result, so every run builds and runs each test again, and no record is ever `cached`. | Regression |
-| "renaming a definition that a test reaches changes its key" | stage1 records no test result, so it derives no key for a test from the code the test reaches, and groups no items into components to derive one. | Regression |
-| "changing the code a test reaches changes its key" | As above. | Regression |
-| "a caller's key reads its callee's code only through the callee's key" | As above. | Regression |
-| "items that call each other are one component, after the ones they reach" | As above. | Regression |
-| "an item that calls only itself is a component of its own" | As above. | Regression |
-| "a test that reaches items that call each other has a key" | As above. | Regression |
-| "the items of a group have keys of their own" | As above. | Regression |
-| "a development build of a program that was built before reads no unit's text" | stage1 keeps no unit text between builds, so a second build renders and compiles every unit again. | Regression |
-| "a release build of a program that was built before reads no unit's text" | As above. | Regression |
-| "a release build reads the value that a development build evaluated" | stage1 stores no evaluated value, so each build evaluates its computed constants again. | Regression |
-| "a command reads the result that an earlier command recorded, and builds no program" | As above. | Regression |
-| "a stored run is read by its input hash, and Z3 is not run" | stage1 stores no solver run, so every check runs Z3 again for each query. `solve_all` reports each run and its input hash, but nothing reads a run back. | Regression |
-| "an unknown answer's reason is read back from its stored runs" | As above. | Regression |
-| "a falsifiable answer is read back from its stored runs" | As above. | Regression |
-| "deciding an edited body runs Z3 only for the queries that changed" | As above. | Regression |
-| "code that reads a dependency's computed constant knows its value, and trusts compiled code" | stage1 loads a dependency from its sources and builds no package database, so a dependency's constant is evaluated with the dependent's own program, not read from the dependency's stored evaluation. | Regression |
-| "a project evaluates no assertion by evaluation of a package that it loads" | `run_evaluation_pass` collects the evaluations of every definition in the program, so a check evaluates each `by evaluation` assertion and computed constant of every dependency, the standard library included, again. | Regression |
-
-## Standard library loading
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a standard library database that cannot be loaded is loaded by the next caller, not refused for the rest of the process" | The test covers loading the standard library into stage0's incremental database. stage1 reads the standard library's sources for each command and has no database to load. | Neutral |
-
 ## Registry
 
 | stage0 test | Divergence | Verdict |
@@ -304,30 +128,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "a package holds a capability that its user holds, whether each manifest writes it by its name or by its full path" | As above. | Regression |
 | "where a lock file differs from the one a build gives is told for each package" | As above. | Regression |
 
-## Lock files
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "a lock file exists while it is held, and its release removes it" | stage0 serializes its background processes with lock files. stage1 has no background process, so it takes no lock. | Neutral |
-| "another process cannot take a held lock until its holder releases it" | As above. | Neutral |
-| "a lock this process holds reads as held, and checking does not release it" | As above. | Neutral |
-| "another process's lock reads as held" | As above. | Neutral |
-| "taking a lock this process already holds is a compiler bug" | As above. | Neutral |
-| "a process waiting for a lock takes the file that replaces the released one" | As above. | Neutral |
-
-## Object cache
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "collecting past the budget removes the cache file used least recently" | stage1 keeps no cache of compiled objects, so each build compiles every unit again. | Regression |
-| "collecting within the budget keeps an unused cache file" | As above. | Regression |
-| "a new cache's directory can be read and written by its user alone" | As above. | Regression |
-| "a cache is refused in a directory that its group or other users can write, where they could plant compiled objects" | As above. | Regression |
-| "a cache is refused at a path that is not a directory" | As above. | Regression |
-| "with HOME unset, the default cache is in the home directory of the user's account, not in the shared temporary directory" | As above. | Regression |
-| "an object that a build finds again is as new as that build" | As above: stage1 finds no object again. | Regression |
-| "a release object names its Truss file and no directory it was built in" | stage1 writes each unit's C source into the objects directory and compiles it there, and maps only the working directory with `-fdebug-prefix-map`. A release object therefore names the objects directory of the machine that built it, so two builds in different directories give different objects. | Regression |
-
 ## File-system paths
 
 | stage0 test | Divergence | Verdict |
@@ -345,52 +145,6 @@ A regression is fixed in stage1, and its test is ported with the fix.
 | "the parent of a nested path ignores a trailing slash" | As above. | Neutral |
 | "the empty directory and the file-system root have no parent" | As above. | Neutral |
 | "normalizing removes . and a name followed by .., and keeps the .. that leave a relative path" | As above. | Neutral |
-
-## Database encoding
-
-| stage0 test | Divergence | Verdict |
-|---|---|---|
-| "zero is one byte" | The test covers the CBOR encoding of stage0's database records. stage1 has no database, so it encodes no records. | Neutral |
-| "23 is the largest one-byte integer" | As above. | Neutral |
-| "24 takes a one-byte argument" | As above. | Neutral |
-| "1000 takes a two-byte argument" | As above. | Neutral |
-| "1000000 takes a four-byte argument" | As above. | Neutral |
-| "a trillion takes an eight-byte argument" | As above. | Neutral |
-| "the largest 64-bit integer is not a bignum" | As above. | Neutral |
-| "2^64 is a positive bignum" | As above. | Neutral |
-| "-1 is major type 1" | As above. | Neutral |
-| "-1000" | As above. | Neutral |
-| "-2^64 is not a bignum" | As above. | Neutral |
-| "-2^64 - 1 is a negative bignum" | As above. | Neutral |
-| "0.0 is a half float" | As above. | Neutral |
-| "-0.0 keeps its sign" | As above. | Neutral |
-| "1.5 is a half float" | As above. | Neutral |
-| "65504.0 is the largest half float" | As above. | Neutral |
-| "the smallest half subnormal" | As above. | Neutral |
-| "the smallest normal half float" | As above. | Neutral |
-| "the largest half subnormal" | As above. | Neutral |
-| "2^-25 is below every half float, so a single" | As above. | Neutral |
-| "65520.0 rounds to infinity as a half, so a single" | As above. | Neutral |
-| "the smallest single subnormal" | As above. | Neutral |
-| "2^-150 is below every single float, so a double" | As above. | Neutral |
-| "100000.0 is a single float" | As above. | Neutral |
-| "1.1 needs a double" | As above. | Neutral |
-| "infinity is a half float" | As above. | Neutral |
-| "every NaN is one encoding" | As above. | Neutral |
-| "false" | As above. | Neutral |
-| "null" | As above. | Neutral |
-| "text is major type 3" | As above. | Neutral |
-| "bytes are major type 2" | As above. | Neutral |
-| "arrays nest" | As above. | Neutral |
-| "a tag" | As above. | Neutral |
-| "map keys are sorted by their encoding, whatever order they are given in" | As above. | Neutral |
-| "a negative tag has no encoding" | As above. | Neutral |
-| "a map that repeats a key has no encoding" | As above. | Neutral |
-| "decoding an encoding gives back its value" | As above. | Neutral |
-| "-0.0 keeps its sign through decoding" | As above. | Neutral |
-| "a NaN decodes to a NaN" | As above. | Neutral |
-| "a list is found only when every item decodes" | As above. | Neutral |
-| "an integer is found only when it fits an int" | As above. | Neutral |
 
 ## Processes
 
