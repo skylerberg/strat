@@ -1093,7 +1093,25 @@ stage0's database.
 
 - **A pass reports its progress to a callback that the driver passes.**
   The callback uses the driver's capabilities through `uses generic
-  Granted`, so a package needs no grant of `Console` to report.
+  Granted`, so a package needs no grant of `Console` to report. The
+  `pipeline` package reports a `pipeline.Progress`: a step of a pass, an
+  activity, the backend's progress, or `Idle` when a pass ends. The
+  driver draws each one on its status line.
+
+### Pipeline
+
+- **The `pipeline` package runs the passes, and the driver runs the
+  commands.** `pipeline.check_frontend` lexes, parses, declares, resolves,
+  elaborates interfaces, infers, and runs the package and usage checks.
+  `pipeline.lower_and_check_ownership` builds the MIR and checks
+  ownership, and `pipeline.prove` evaluates constants and proves. Each
+  returns its diagnostics as a list of `pipeline.Reported`, which names
+  the pass that reported each one. The driver renders them as text or
+  JSON, and stops after a pass that reported an error.
+- **A definition whose resolution failed is not inferred.** The resolver
+  has reported its errors, and inference cannot type a name that did not
+  resolve. stage0's database blocks the inference of such a definition in
+  the same way.
 - **The driver's status line redraws at each hundredth of a pass's
   units.** A lambda cannot mutate a variable that it captures, so the
   callback keeps no record of what it drew. It draws when the count of
@@ -1149,10 +1167,26 @@ deterministic, and compares no golden file. Its form follows from Truss:
   operation it cannot prove safe, such as an index it cannot prove in
   bounds, checks the condition itself and crashes, as `testing.element`
   does.
+- **A test that checks a program is in the `probes` package.** It builds
+  the probe's packages in memory, runs the pipeline on them, and selects
+  the diagnostics of the passes that its stage0 suite ran:
+  `inference.tests.truss` selects the resolver's, the interfaces', and
+  inference's. The package exists for its tests: they load the standard
+  library, which needs `FileRead` and `Environment` granted to
+  `packages`, and no other package's code does that.
+- **A probe uses the standard library that its stage0 suite used.** The
+  resolver's tests give the `standard` package four small files, as stage0
+  does, and take milliseconds. A probe that needs the whole standard
+  library loads it from disk and takes about two seconds, almost all of
+  it in declaring, resolving, and elaborating the library.
 - **CI runs `truss test` on each package that has a test file,** with
   stage0's compiler, in `.github/scripts/stage1-tests.sh`. A test that uses
   at most `Panic` and `RunForever` is cached until the code it reaches
   changes.
+- **A check of a package checks the test files of its dependencies.**
+  `truss check -C stage1/toolchain/driver` checks the tests of every
+  package that the driver reaches, but not those of `probes`, which no
+  package depends on.
 - **A stage0 test of a behavior that stage1 cannot have is not ported.**
   stage1 reads source as a `String`, which is always valid UTF-8, so the
   lexer's tests of bytes that are not UTF-8 have no stage1 counterpart.

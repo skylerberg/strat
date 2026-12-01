@@ -148,7 +148,10 @@ Before you push, run only:
    "Checking stage1 in a worktree" describes:
    `truss test -C stage1/toolchain/lexer` for a change in the lexer.
    `truss test` checks and proves the package, then builds and runs its
-   tests. A change under `stage1/` alone skips item 1.
+   tests. A change to a stage after the parser also runs
+   `truss test -C stage1/toolchain/probes`, whose tests check programs
+   through the whole pipeline. A change under `stage1/` alone skips
+   item 1.
 
 Then push. If CI reports a failure, fix it and push again.
 
