@@ -2,8 +2,13 @@ type t =
   | Equal
   | Ordered
   | Ordering
+  | Encode
   | Hash
   | Hasher
+  | After_no_words
+  | After_concatenation
+  | Concatenation_preserves_divergence
+  | Encodings_diverge
   | Copyable
   | Plain
   | Storable

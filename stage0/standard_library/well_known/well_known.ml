@@ -2,8 +2,13 @@ type t =
   | Equal
   | Ordered
   | Ordering
+  | Encode
   | Hash
   | Hasher
+  | After_no_words
+  | After_concatenation
+  | Concatenation_preserves_divergence
+  | Encodings_diverge
   | Copyable
   | Plain
   | Storable
@@ -183,8 +188,13 @@ let items =
     (Equal, [ "core" ], "Equal");
     (Ordered, [ "core" ], "Ordered");
     (Ordering, [ "core" ], "Ordering");
+    (Encode, [ "core" ], "Encode");
     (Hash, [ "core" ], "Hash");
     (Hasher, [ "core" ], "Hasher");
+    (After_no_words, [ "core" ], "after_no_words");
+    (After_concatenation, [ "core" ], "after_concatenation");
+    (Concatenation_preserves_divergence, [ "core" ], "concatenation_preserves_divergence");
+    (Encodings_diverge, [ "core" ], "encodings_diverge");
     (Copyable, [ "core" ], "Copyable");
     (Plain, [ "core" ], "Plain");
     (Storable, [ "core" ], "Storable");

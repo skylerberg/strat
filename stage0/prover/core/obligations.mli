@@ -24,6 +24,7 @@ val make_deferred :
   deferred option
 
 val emit_deferred : Query.t -> deferred -> unit
+val is_in_law_proof : State.symbolic_state -> bool
 
 val oblige_isolated :
   ?cited:Names.key * Source.origin ->
