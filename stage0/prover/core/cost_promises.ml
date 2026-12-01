@@ -115,6 +115,17 @@ let is_seed_call = function
       Well_known.is Run_seed callee
   | _ -> false
 
+let mentions_seed = Logic.exists_subterm is_seed_call
+
+let rec reveal_seed term =
+  Logic.map_bottom_up
+    (function
+      | Logic.Symbol (Logic.Symbol.Named_term named) as symbol ->
+          let revealed = reveal_seed named in
+          if mentions_seed revealed then revealed else symbol
+      | other -> other)
+    term
+
 let total_over_seeds (symbolic_state : State.symbolic_state) bound =
   let total_path = Well_known.make_path Seed_total in
   let measure_type =
@@ -175,8 +186,6 @@ let rec expand_monomials (term : Logic.term) =
         operands
   | atom -> [ { coefficient = Z.one; factors = [ atom ] } ]
 
-let mentions_seed = Logic.exists_subterm is_seed_call
-
 let total_of_average (symbolic_state : State.symbolic_state) bound =
   List.fold_left
     (fun total { coefficient; factors } ->
@@ -202,7 +211,7 @@ let check_expected_promise (symbolic_state : State.symbolic_state) ~(at : State.
         match cost.bound with
         | Order_of amount
           when cost.resource = expected.resource && cost.amortized = expected.amortized ->
-            Some (cost, snd (Validity.read_specification reading amount))
+            Some (cost, reveal_seed (snd (Validity.read_specification reading amount)))
         | Order_of _ | At_most _ | Exactly _ -> None)
       costs
   in

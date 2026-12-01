@@ -179,16 +179,17 @@ let compute_callee_amount ?(method_cost : (Language.Metric.t -> Logic.term) opti
             else None)
           clauses.costs
       in
+      let counts_potential (cost : Mir.cost) =
+        cost.amortized
+        || (counts_provider_potential && match cost.bound with Order_of _ -> true | _ -> false)
+      in
       let compute_amount ((symbolic_state : State.symbolic_state), (cost : Mir.cost)) =
         let exact_target =
           match (cost.resource, counter.resource) with
           | Calls (Capability _), Calls (Capability_method _) -> false
           | _ -> true
         in
-        let counts_potential =
-          cost.amortized
-          || (counts_provider_potential && match cost.bound with Order_of _ -> true | _ -> false)
-        in
+        let counts_potential = counts_potential cost in
         {
           Costs.amount =
             compute_promised_amount after counter cost.bound
@@ -250,7 +251,21 @@ let compute_callee_amount ?(method_cost : (Language.Metric.t -> Logic.term) opti
                   | _ -> Costs.make_conditional_amount reaches (unknown ())))
         | Metric _ -> (
             match find_first_clauses () with
-            | Some (clause :: _) -> compute_amount clause
+            | Some (((_, first) as clause) :: rest) ->
+                let alike =
+                  List.filter
+                    (fun (_, (cost : Mir.cost)) ->
+                      cost.amortized = first.amortized
+                      && counts_potential cost = counts_potential first)
+                    rest
+                in
+                List.fold_left
+                  (fun (least : Costs.charge) clause ->
+                    {
+                      least with
+                      amount = Logic.smaller least.amount (compute_amount clause).amount;
+                    })
+                  (compute_amount clause) alike
             | Some [] | None -> (
                 match (method_cost, counter.resource, counter.counting) with
                 | Some compute_cost, Metric Time, Units ->
