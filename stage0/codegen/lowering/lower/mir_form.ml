@@ -476,10 +476,10 @@ and lower_call_into state (call : Mir.call) destination ~origin =
       let value = Mir_places.lower_operand_place state function_value in
       Targets.lower_indirect_call state ~function_type ~value
         ~site:(Some (Mir_places.locate_site state origin))
-        (List.map
-           (fun argument ->
-             let _, _, place = Mir_calls.lower_argument_place state argument in
-             place)
+        (List.map2
+           (fun (mode, parameter_ty) (argument : Mir.argument) ->
+             Mir_calls.lower_argument_as state mode parameter_ty argument.value)
+           function_type.parameters
            (Mir.list_parameter_arguments call))
         destination
 

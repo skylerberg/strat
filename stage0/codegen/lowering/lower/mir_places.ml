@@ -460,9 +460,10 @@ and write_view state ~(source : Lowered.place) ~source_ty ~(destination : Lowere
       Definitions.raise_bug "a view of %s as %s" (Ground.to_string source_ty)
         (Ground.to_string destination_ty)
 
-let rec copy_from_view state ~(source : Lowered.place) ~source_ty ~(destination : Lowered.place)
-    destination_ty =
+let rec rebuild_from_view state ~write_equal ~(source : Lowered.place) ~source_ty
+    ~(destination : Lowered.place) destination_ty =
   let env = state.Lowering.context.env in
+  let rebuild_from_view = rebuild_from_view ~write_equal in
   let copy_field ~variant (name, (member : Memory_layout.member)) source_fields =
     let project : Lowered.projection =
       match variant with
@@ -472,7 +473,7 @@ let rec copy_from_view state ~(source : Lowered.place) ~source_ty ~(destination 
     match (member, List.assoc_opt name source_fields) with
     | Typed field_ty, Some (Memory_layout.Typed source_field_ty) ->
         let built = Lowering.allocate_local state (Value field_ty) in
-        copy_from_view state ~source:(Lowered.project source project) ~source_ty:source_field_ty
+        rebuild_from_view state ~source:(Lowered.project source project) ~source_ty:source_field_ty
           ~destination:built field_ty;
         (name, Lowered.Move built)
     | _ -> Definitions.raise_bug "a copy of a view with a field %s that its value lacks" name
@@ -482,9 +483,7 @@ let rec copy_from_view state ~(source : Lowered.place) ~source_ty ~(destination 
       (Memory_layout.erase_copied_views env source_ty)
       (Memory_layout.erase_copied_views env destination_ty)
     = 0
-  then
-    Drop_and_copy.copy_into state.context.drop_and_copy state.builder ~destination ~source
-      destination_ty
+  then write_equal state ~source ~destination destination_ty
   else
     match
       ( Memory_layout.find_view_target env source_ty,
@@ -492,8 +491,8 @@ let rec copy_from_view state ~(source : Lowered.place) ~source_ty ~(destination 
         Memory_layout.compute_shape env destination_ty )
     with
     | Some viewed, _, _ ->
-        copy_from_view state ~source:(Lowered.project source Deref) ~source_ty:viewed ~destination
-          destination_ty
+        rebuild_from_view state ~source:(Lowered.project source Deref) ~source_ty:viewed
+          ~destination destination_ty
     | None, Record source_fields, Record destination_fields ->
         Emit_c.Ir_builder.emit state.builder
           (Assign
@@ -550,6 +549,30 @@ let rec copy_from_view state ~(source : Lowered.place) ~source_ty ~(destination 
     | None, _, _ ->
         Definitions.raise_bug "a copy of %s as %s" (Ground.to_string source_ty)
           (Ground.to_string destination_ty)
+
+let copy_from_view =
+  rebuild_from_view ~write_equal:(fun (state : Lowering.state) ~source ~destination ty ->
+      Drop_and_copy.copy_into state.context.drop_and_copy state.builder ~destination ~source ty)
+
+let borrow_as_read state ~(source : Lowered.place) ~source_ty parameter_ty =
+  let env = state.Lowering.context.env in
+  let erase_held_views ty =
+    Memory_layout.erase_copied_views env
+      (Option.value (Memory_layout.find_view_target env ty) ~default:ty)
+  in
+  let differs_in_held_views =
+    Option.is_none (Memory_layout.find_view_target env parameter_ty)
+    && Ground.compare (Ground.erase_views source_ty) (Ground.erase_views parameter_ty) = 0
+    && Ground.compare (erase_held_views source_ty) (erase_held_views parameter_ty) <> 0
+  in
+  if not differs_in_held_views then source
+  else
+    let stand_in = Lowering.allocate_local state (Value parameter_ty) in
+    rebuild_from_view state
+      ~write_equal:(fun (state : Lowering.state) ~source ~destination _ ->
+        Emit_c.Ir_builder.emit state.builder (Assign (destination, Use (Copy source))))
+      ~source ~source_ty ~destination:stand_in parameter_ty;
+    stand_in
 
 let make_discard_place state = Lowering.allocate_temporary state (Ground.make_builtin Unit)
 

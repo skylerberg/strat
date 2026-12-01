@@ -38,6 +38,9 @@ val copy_from_view :
   Ground.ty ->
   unit
 
+val borrow_as_read :
+  Lowering.state -> source:Lowered.place -> source_ty:Ground.ty -> Ground.ty -> Lowered.place
+
 val write_view :
   Lowering.state ->
   source:Lowered.place ->

@@ -420,3 +420,48 @@ let () =
         \  }\n\
          }\n"
         "test 0 passed\n")
+
+let () =
+  Codegen_support.test "a let of a field of a view that a call returns views the field" (fun () ->
+      Codegen_support.expect_output
+        "type Item(rest: List[Int64])\n\n\
+         type Holder(items: List[Item])\n\n\
+         fn Holder.first(self) -> view Item {\n\
+        \  self.items[0]\n\
+         }\n\n\
+         fn count(holder: Holder) -> UInt64 {\n\
+        \  let rest = holder.first().rest\n\
+        \  var total: UInt64 = 0\n\
+        \  for _ in holder.first().rest {\n\
+        \    total += 1\n\
+        \  }\n\
+        \  rest.length() + total\n\
+         }\n\n\
+         test \"the fields of a returned view are counted twice\" {\n\
+        \  let holder = Holder(items: [Item(rest: [1, 2])])\n\
+        \  assert count(holder) == 4\n\
+         }\n"
+        "test 0 passed\n")
+
+let () =
+  Codegen_support.test
+    "a lambda that reads an element passed as a view of a wrapper reads the viewed fields"
+    (fun () ->
+      Codegen_support.expect_output
+        "type Value = Number(value: Int64) | Text(value: String)\n\n\
+         fn are_numbers(table: Map[String, Value]) -> Bool {\n\
+        \  table.all(fn(entry) { entry.value is Number(..) && entry.key.length() == 1 })\n\
+         }\n\n\
+         test \"every entry is a number\" {\n\
+        \  var table: Map[String, Value] = Map.with_capacity(2)\n\
+        \  mut table.insert(\"a\", Value.Number(value: 1))\n\
+        \  mut table.insert(\"b\", Value.Number(value: 2))\n\
+        \  assert are_numbers(table)\n\
+         }\n\n\
+         test \"a text entry is not a number\" {\n\
+        \  var table: Map[String, Value] = Map.with_capacity(2)\n\
+        \  mut table.insert(\"a\", Value.Number(value: 1))\n\
+        \  mut table.insert(\"b\", Value.Text(value: \"x\"))\n\
+        \  assert !are_numbers(table)\n\
+         }\n"
+        "test 0 passed\ntest 1 passed\n")

@@ -3,6 +3,7 @@ use support.language
 use support.path
 use syntax
 use type_checker.catalog_inference
+use type_checker.core
 use type_checker.interface
 use type_checker.names
 use type_checker.types
@@ -10,7 +11,6 @@ use type_checker.types
 type ImmutableReason =
   | ReadOnly(name: String)
   | Captured(name: String)
-  | LentReadOnly
   | NotAPlace
 
 type ModeKeywordInfo(
@@ -118,12 +118,67 @@ fn find_immutable(
         Some(ImmutableReason.NotAPlace)
       }
     }
-    Call(..) => match find_lent_mode(state.resolved, state.tables, value) {
-      Some(Mut) => None
-      Some(_) => Some(ImmutableReason.LentReadOnly)
-      None => Some(ImmutableReason.NotAPlace)
+    Call(..) => if is_lent(state.resolved, state.tables, value) {
+      None
+    } else {
+      Some(ImmutableReason.NotAPlace)
     }
     _ => Some(ImmutableReason.NotAPlace)
+  }
+}
+
+type IndexView(self_type: types.Type, trait_reference: types.TraitReference)
+
+fn find_index_view(state: InferenceState, value: syntax.Expression) -> Option[IndexView] {
+  match value.kind {
+    Parenthesized(inner) => find_index_view(state, value: inner)
+    Bracket(..) => match find_call(state.tables, value.id) {
+      Some(call) => match call.callee {
+        TraitMethod(method_info) if well_known.is_method(
+          well_known.Method.IndexAt,
+          path.ItemPath.Method(
+            owner: method_info.trait_reference.trait_path.copy(),
+            name: method_info.name.copy(),
+          ),
+        ) =>
+          Some(
+            IndexView(
+              self_type: method_info.self_type.copy(),
+              trait_reference: method_info.trait_reference.copy(),
+            ),
+          )
+        _ => None
+      }
+      None => None
+    }
+    _ => None
+  }
+}
+
+fn is_index_view(state: InferenceState, value: syntax.Expression) -> Bool {
+  find_index_view(state, value) is Some(_)
+}
+
+fn read_mutated_type(
+  state: mut InferenceState,
+  program: names.Program,
+  interface_table: interface.InterfaceTable,
+  value: syntax.Expression,
+  value_type: types.Type,
+) -> types.Type
+  uses Panic, RunForever
+{
+  match find_index_view(state, value) {
+    Some(index_view) => resolve_associated_type(
+      mut state,
+      program,
+      interface_table,
+      index_view.self_type,
+      trait_reference: index_view.trait_reference,
+      associated: well_known.Associated.IndexOutput,
+      origin: core.Origin.Written(node_id: value.id),
+    )
+    None => value_type.copy()
   }
 }
 
@@ -151,6 +206,18 @@ fn use_mutable_index(
         if state_find_evidence(mut state, program, interface_table, method_info.self_type, trait_reference: index_mut)
           is Some(_)
         {
+          let output = resolve_associated_type(
+            mut state,
+            program,
+            interface_table,
+            method_info.self_type,
+            trait_reference: method_info.trait_reference,
+            associated: well_known.Associated.IndexOutput,
+            origin: core.Origin.Written(node_id: value.id),
+          )
+          if value.id < state.tables.types.length() {
+            state.tables.types[value.id] = Some(output.copy())
+          }
           var updated_args: List[CallArgument] = []
           for argument in call.arguments {
             if argument.core_argument_index == 0 {
@@ -180,8 +247,8 @@ fn use_mutable_index(
                 ),
                 arguments: own updated_args,
                 omitted_defaults: call.omitted_defaults.copy(),
-                callee_result: call.callee_result.copy(),
-                lent_mode: Some(language.Mode.Mut),
+                callee_result: own output,
+                is_lending: true,
               ),
             ),
           )
@@ -244,7 +311,7 @@ fn find_viewing_base(
     Parenthesized(inner) | Mode(inner, ..) => find_viewing_base(mut state, program, interface_table, place: inner)
     Member(base, ..) | Bracket(base, ..) => {
       let base_type = match state.tables.types.get(base.id) {
-        Some(Some(value_type)) => Some(value_type.copy())
+        Some(Some(value_type)) if !is_index_view(state, value: base) => Some(value_type.copy())
         _ => None
       }
       if base_type is Some(value_type) {
@@ -306,14 +373,6 @@ fn mutate_place(
           name: name.copy(),
         ),
       )
-      Some(LentReadOnly) => {
-        if mutation == catalog_inference.Mutation.Assignment {
-          report(
-            mut state.diagnostics,
-            catalog_inference.InferenceDiagnostic.LentReadOnlyAssigned(origin: value.id),
-          )
-        }
-      }
       Some(NotAPlace) => {
         if mutation == catalog_inference.Mutation.Assignment {
           match find_mode_keyword(state, value) {
@@ -383,17 +442,14 @@ fn check_keyword_operand(
   }
 }
 
-fn note_place_without_keyword(
-  state: mut InferenceState,
-  env: Env,
-  place: syntax.Expression,
-  needs: language.Mode,
-) {
+fn note_place_without_keyword(state: mut InferenceState, env: Env, place: syntax.Expression) {
   match place.kind {
-    Parenthesized(inner) => note_place_without_keyword(mut state, env, inner, needs)
+    Parenthesized(inner) => note_place_without_keyword(mut state, env, inner)
     _ => {
       if env_runs(env) {
-        mut state.places_without_keyword.push(PlaceWithoutKeyword(node_id: place.id, mode: needs))
+        mut state.places_without_keyword.push(
+          PlaceWithoutKeyword(node_id: place.id, mode: language.Mode.Own),
+        )
       }
     }
   }
@@ -403,7 +459,7 @@ type ArgumentForm =
   | WithMode(mode: language.Mode, inner: syntax.Expression)
   | KeywordOnTemporary
   | PlaceForm
-  | LentForm(mode: language.Mode)
+  | LentForm
   | TemporaryForm
 
 fn classify_argument(state: InferenceState, value: syntax.Expression) -> ArgumentForm {
@@ -417,48 +473,12 @@ fn classify_argument(state: InferenceState, value: syntax.Expression) -> Argumen
       Operation(_) => {}
     }
   }
-  match find_lent_mode(state.resolved, state.tables, value) {
-    Some(mode) => ArgumentForm.LentForm(mode: mode)
-    None => if is_place(state.resolved, state.tables, value) {
-      ArgumentForm.PlaceForm
-    } else {
-      ArgumentForm.TemporaryForm
-    }
-  }
-}
-
-fn is_known_not_plain(state: mut InferenceState, program: names.Program, interface_table: interface.InterfaceTable, value_type: types.Type) -> Bool
-  uses Panic, RunForever
-{
-  state_decide_property(mut state, program, interface_table, types.Property.Plain, value_type) is Fails
-}
-
-fn find_lent_field_mode(
-  state: mut InferenceState,
-  program: names.Program,
-  interface_table: interface.InterfaceTable,
-  value: syntax.Expression,
-  value_type: types.Type,
-) -> Option[language.Mode]
-  uses Panic, RunForever
-{
-  let yielded_mode = state.yielded.get(value.id)
-  let form = classify_argument(state, value)
-  match yielded_mode {
-    Some(Read) => match form {
-      WithMode(mode: Mut, ..) => Some(language.Mode.Read)
-      PlaceForm | LentForm(_) => if is_known_not_plain(mut state, program, interface_table, value_type) {
-        Some(language.Mode.Read)
-      } else {
-        None
-      }
-      _ => None
-    }
-    Some(Mut) => match form {
-      WithMode(mode: Mut, ..) => Some(language.Mode.Mut)
-      _ => None
-    }
-    _ => None
+  if is_lent(state.resolved, state.tables, value) {
+    ArgumentForm.LentForm
+  } else if is_place(state.resolved, state.tables, value) {
+    ArgumentForm.PlaceForm
+  } else {
+    ArgumentForm.TemporaryForm
   }
 }
 
@@ -499,18 +519,11 @@ fn check_mode(
           recipient: recipient.copy(),
         ),
       )
-      LentForm(Mut) => mutate_place(
+      LentForm => mutate_place(
         mut state,
         env,
         mutation: catalog_inference.Mutation.PassedMut,
         value: value,
-      )
-      LentForm(_) => report(
-        mut state.diagnostics,
-        catalog_inference.InferenceDiagnostic.LentReadOnlyArgument(
-          origin: value.id,
-          recipient: recipient.copy(),
-        ),
       )
       TemporaryForm | WithMode(mode: Own, ..) => report(
         mut state.diagnostics,
@@ -533,13 +546,7 @@ fn check_mode(
           )
         }
       }
-      PlaceForm => {
-        if state.yielded.get(value.id) == Some(language.Mode.Mut) {
-          note_place_without_keyword(mut state, env, value, needs: language.Mode.Mut)
-        } else {
-          note_place_without_keyword(mut state, env, value, needs: language.Mode.Own)
-        }
-      }
+      PlaceForm => note_place_without_keyword(mut state, env, value)
       WithMode(mode: Mut, ..) => report(
         mut state.diagnostics,
         catalog_inference.InferenceDiagnostic.MutForOwn(
@@ -547,7 +554,7 @@ fn check_mode(
           recipient: recipient.copy(),
         ),
       )
-      TemporaryForm | LentForm(_) | WithMode(mode: Read, ..) | KeywordOnTemporary => {}
+      TemporaryForm | LentForm | WithMode(mode: Read, ..) | KeywordOnTemporary => {}
     }
   }
 }
@@ -565,20 +572,10 @@ fn find_view_of_borrowed_place(
   if !env_runs(env) {
     return None
   }
-  let form = classify_argument(state, value)
-  let yielded_mode = state.yielded.get(value.id)
-  let is_borrowed_form = match form {
-    PlaceForm | LentForm(Read) => true
-    _ => false
-  }
-  let is_read_yielded = match yielded_mode {
-    None | Some(Read) => true
-    _ => false
-  }
-  if is_borrowed_form && is_read_yielded {
+  if classify_argument(state, value) is PlaceForm {
     let normalized = state_normalize(mut state, program, interface_table, value_type: actual)
-    if types.is_viewable(normalized) {
-      return Some(types.make_view(normalized))
+    if state_is_header(mut state, program, interface_table, normalized) {
+      return Some(state_make_view(mut state, program, interface_table, normalized))
     }
   }
   None
@@ -635,6 +632,6 @@ fn infer_view_of_borrowed_place(
 
 fn note_owned_value(state: mut InferenceState, env: Env, value: syntax.Expression) {
   if classify_argument(state, value) is PlaceForm {
-    note_place_without_keyword(mut state, env, value, needs: language.Mode.Own)
+    note_place_without_keyword(mut state, env, value)
   }
 }

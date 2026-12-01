@@ -39,6 +39,15 @@ let lower_call_with_places state (callee : Mir.callee) (places : Lowered.place l
   in
   Targets.lower_item_call state item ~signature ~substitution ~arguments ~destination ~site ()
 
+let lower_argument_as state (mode : Language.Mode.t) parameter_ty (value : Mir.operand) =
+  let place = Mir_places.lower_operand_place state value in
+  match mode with
+  | Read ->
+      Mir_places.borrow_as_read state ~source:place
+        ~source_ty:(Mir_places.compute_operand_type state value)
+        parameter_ty
+  | Mut | Own -> place
+
 let evaluate_arguments (state : Lowering.state) (signature : Types.signature) substitution
     (call : Mir.call) =
   let parameters = Definitions.list_interface_parameters signature
@@ -48,9 +57,8 @@ let evaluate_arguments (state : Lowering.state) (signature : Types.signature) su
       (List.length parameters);
   List.map2
     (fun (mode, ty) (argument : Mir.argument) ->
-      ( mode,
-        Monomorphic.ground state.context.monomorphic substitution ty,
-        Mir_places.lower_operand_place state argument.value ))
+      let parameter_ty = Monomorphic.ground state.context.monomorphic substitution ty in
+      (mode, parameter_ty, lower_argument_as state mode parameter_ty argument.value))
     parameters arguments
 
 let lower_argument_place state ({ mode; value; _ } : Mir.argument) =
