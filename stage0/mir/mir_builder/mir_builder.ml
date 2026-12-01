@@ -3,7 +3,7 @@ let list_evaluated_asserts (code : Mir.t) =
   Mir.iter_code
     (fun (statement : Mir.statement) ->
       match statement.kind with
-      | Basic (Evaluated_assert asserted) ->
+      | Evaluated_assert asserted ->
           evaluated := (Source.locate_origin statement.origin, asserted) :: !evaluated
       | _ -> ())
     code;

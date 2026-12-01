@@ -31,9 +31,8 @@ let list_nested_blocks (statement : Tree.statement) : Tree.block list =
                   | Method_cost _ | Map _ ) );
             _;
           }
-      | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _
-      | Ghost_assert _ | Proof _ | Evaluated_assert _ )
-  | Yield _
+      | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ )
+  | Ghost_assert _ | Proof _ | Evaluated_assert _ | Yield _
   | Jump (Return _ | Break | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
       []
 
@@ -130,8 +129,8 @@ let visit_statement_places visit (statement : Tree.statement) =
   | Jump (Return returned) -> Option.iter visit_operand returned
   | Jump (Cancel { returned; _ }) -> Option.iter (fun (value, _) -> visit_operand value) returned
   | Jump (Break | Continue | Unreachable | Written_unreachable | Todo)
-  | Basic (Live _ | Dead _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _)
-  | While _ | Fork _ | Resume _ ->
+  | Basic (Live _ | Dead _ | Loan_end _)
+  | Ghost_assert _ | Proof _ | Evaluated_assert _ | While _ | Fork _ | Resume _ ->
       ()
 
 let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
@@ -139,8 +138,8 @@ let rec visit_block ~on_locals ~on_value visit (block : Tree.block) =
     (fun (statement : Tree.statement) ->
       visit statement;
       (match statement.kind with
-      | Basic (Ghost_assert { condition; _ }) -> visit_formula ~on_locals ~on_value visit condition
-      | Basic (Proof code | Evaluated_assert code) -> visit_code ~on_locals ~on_value visit code
+      | Ghost_assert { condition; _ } -> visit_formula ~on_locals ~on_value visit condition
+      | Proof code | Evaluated_assert code -> visit_code ~on_locals ~on_value visit code
       | While { loop; _ } | For { loop; _ } -> visit_loop ~on_locals ~on_value visit loop
       | Basic
           ( Assign _ | Call _ | Lend _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _
@@ -289,10 +288,9 @@ let list_changed_places ~list_modified (blocks : Tree.block list) =
         | Jump (Cancel { winner; returned; _ }) ->
             note_local origin winner;
             Option.iter (fun (_, local) -> note_local origin local) returned
-        | Basic
-            ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
-            | Proof _ | Evaluated_assert _ )
-        | Assert_by_bit_vector _ | While _ | Fork _ | Resume _
+        | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
+        | Ghost_assert _ | Proof _ | Evaluated_assert _ | Assert_by_bit_vector _ | While _ | Fork _
+        | Resume _
         | For { iteration = Range _; _ }
         | Yield { mode = Read | Own; _ }
         | Jump (Return _ | Break | Continue | Unreachable | Written_unreachable | Todo) ->
@@ -307,9 +305,8 @@ let find_callee (statement : Tree.statement) : Tree.callee option =
   match statement.kind with
   | Basic (Call { call; _ } | Lend { call; _ }) -> Some call.callee
   | For { iteration = Pull { next; _ }; _ } -> Some next
-  | Basic
-      ( Assign _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _
-      | Proof _ | Evaluated_assert _ )
+  | Basic (Assign _ | Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
+  | Ghost_assert _ | Proof _ | Evaluated_assert _
   | For { iteration = Range _; _ }
   | Choose _ | Assert_by_bit_vector _ | While _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _
     ->

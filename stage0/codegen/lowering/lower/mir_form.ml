@@ -170,7 +170,7 @@ and lower_basic state (basic : Mir.basic) ~origin =
       in
       lower_call_into state call destination ~origin
   | Lend { part; call } -> lend state part call ~origin
-  | Live _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _ -> ()
+  | Live _ | Loan_start _ | Loan_end _ -> ()
   | Dead locals -> List.iter (Mir_drops.end_local state) locals
   | Assert condition ->
       let holds = Mir_places.lower_operand state condition in
@@ -755,9 +755,9 @@ and lower_terminator state (region : Mir_drops.region) (ending : Mir.Graph.termi
   | Yield { mode; part; resume } ->
       Lowering.run_in_statement state (fun () -> lend_part state ~mode part);
       Mir_drops.goto state region resume
-  | For { iteration; part; body; after; loop; _ } ->
+  | For { node; schedule; origin; iteration; part; body; after; _ } ->
       Mir_drops.claim state region after;
-      lower_for_loop state region ~iteration ~part ~body ~loop;
+      lower_for_loop state region ~node ~schedule ~origin ~iteration ~part ~body;
       Mir_drops.goto state region after
   | Fork { fork; concurrent = true; branches; join } ->
       lower_concurrent_block state region ~fork ~branches ~join
@@ -799,12 +799,11 @@ and lower_loop_body (state : Lowering.state) (region : Mir_drops.region) ~part ~
   state.frame <- caller;
   run_region state inner ~entry:(body, 0)
 
-and lower_for_loop state (region : Mir_drops.region) ~(iteration : Mir.iteration) ~part ~body
-    ~(loop : Mir.loop) =
-  let origin = loop.origin in
-  let task : Mir.task = Iteration { loop = loop.node } in
+and lower_for_loop state (region : Mir_drops.region) ~node ~(schedule : Language.Loop_mode.t)
+    ~origin ~(iteration : Mir.iteration) ~part ~body =
+  let task : Mir.task = Iteration { loop = node } in
   let each = lower_loop_body state region ~part ~body in
-  match loop.schedule with
+  match schedule with
   | Concurrent ->
       Mir_tasks.with_group state (fun group ->
           let spawning =
@@ -818,8 +817,7 @@ and lower_for_loop state (region : Mir_drops.region) ~(iteration : Mir.iteration
           in
           Mir_loops.lower_for_each state ~schedule:(Spawned spawning) ~iteration ~each ~origin)
   | Parallel -> Mir_loops.lower_for_each state ~schedule:Chunked ~iteration ~each ~origin
-  | Language.Loop_mode.Sequential ->
-      Mir_loops.lower_for_each state ~schedule:Sequential ~iteration ~each ~origin
+  | Sequential -> Mir_loops.lower_for_each state ~schedule:Sequential ~iteration ~each ~origin
 
 let lower_code (state : Lowering.state) path ~parameters ?lending () =
   let code_mir = Loop_parts.end_parts (Mir_places.read_mir_graph state.context path) in

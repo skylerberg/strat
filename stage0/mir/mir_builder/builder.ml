@@ -6,7 +6,8 @@ let rec holds_break (block : Mir.block) =
       match statement.kind with
       | Jump Break -> true
       | While _ | For _ -> false
-      | Basic _ | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _
+      | Basic _ | Ghost_assert _ | Proof _ | Evaluated_assert _ | Choose _ | Assert_by_bit_vector _
+      | Fork _ | Provide _ | Resume _ | Yield _
       | Jump (Return _ | Continue | Cancel _ | Unreachable | Written_unreachable | Todo) ->
           List.exists holds_break (Mir.list_nested_blocks statement))
     block.statements
@@ -371,7 +372,6 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
                               value;
                               type_ = implementation.type_;
                               provides = implementation.provides;
-                              origin = implementation.origin;
                             })
                           (In_order.evaluate_operand builder
                              (fun () ->
@@ -382,16 +382,16 @@ let rec lower_expression ?final_return builder (node : Core.expression) : Mir.op
             let block =
               Emitter.build_block builder (fun () ->
                   Emitter.run_in_value_scope builder origin (fun () ->
-                      List.iter
-                        (fun (provided : Mir.provided) ->
+                      List.iter2
+                        (fun (implementation : Core.implementation) (provided : Mir.provided) ->
                           match provided.value with
                           | Borrow _ ->
                               ignore
                                 (Emitter.start_loan builder provided.value
                                    (if provided.mode = Mut then Mut else Read)
-                                   Provide_body provided.origin)
+                                   Provide_body implementation.origin)
                           | _ -> ())
-                        provided;
+                        implementations provided;
                       lower_block builder body))
             in
             let held =
@@ -638,7 +638,7 @@ and lower_held_expression builder (value : Core.expression) =
 and lower_lent builder (lending : Core.expression) ~duration : Mir.place option =
   match lending.kind with
   | Call ({ lends = Some mode; _ } as called) ->
-      let* call = lower_call builder called ~node:lending.id ~origin:lending.origin in
+      let* call = lower_call builder called ~origin:lending.origin in
       let part = Emitter.allocate_local builder (Lent mode) lending.type_ lending.origin in
       Emitter.add_lent_part builder part;
       Emitter.emit builder (Basic (Lend { part; call })) lending.origin;
@@ -704,11 +704,11 @@ and lower_target builder (target : Core.operand Core.target) : Mir.operand Core.
 and lower_callee builder (callee : Core.callee) : Mir.callee option =
   Option.map (fun target -> { Mir.target; uses = callee.uses }) (lower_target builder callee.target)
 
-and lower_call builder (called : Core.call) ~node ~origin : Mir.call option =
+and lower_call builder (called : Core.call) ~origin : Mir.call option =
   let* callee = lower_callee builder called.callee in
   let* arguments = In_order.run_arguments builder called (plan_argument builder) in
   let* lent_captures = lend_modified_captures builder called in
-  Some { Mir.callee; arguments = arguments @ lent_captures; node; origin }
+  Some { Mir.callee; arguments = arguments @ lent_captures; origin }
 
 and lend_modified_captures builder (called : Core.call) =
   let rec list_modified_captures (written : Core.expression) =
@@ -760,7 +760,7 @@ and lower_call_value builder (node : Core.expression) (called : Core.call) =
       in
       Emitter.hold builder node.type_ origin (Operation { operation; type_arguments; operands })
   | _ ->
-      let* call = lower_call builder called ~node:node.id ~origin:node.origin in
+      let* call = lower_call builder called ~origin:node.origin in
       if diverges node.type_ then begin
         Emitter.emit builder (Basic (Call { destination = None; call })) origin;
         Emitter.jump builder Unreachable origin;
@@ -1191,7 +1191,6 @@ and test builder (pattern : Core.pattern) (scrutinee : Mir.place) ~branch_on =
                               is_lent_capture = false;
                             };
                           ];
-                        node = pattern.id;
                         origin = pattern.origin;
                       };
                   }))
@@ -1485,10 +1484,10 @@ and lower_statement builder (node : Core.statement) =
             Emitter.jump builder Unreachable origin
       | Proof proof ->
           Emitter.emit builder
-            (Basic (Proof (of_proof ~entry_locals:(Emitter.entry_locals builder) ~origin proof)))
+            (Proof (of_proof ~entry_locals:(Emitter.entry_locals builder) ~origin proof))
             origin
       | Assert { condition = { value; _ }; by = Some Evaluation } ->
-          Emitter.emit builder (Basic (Evaluated_assert (of_expression value))) value.origin
+          Emitter.emit builder (Evaluated_assert (of_expression value)) value.origin
       | Assert { condition = { value; executable = true }; by = None } -> (
           match lower_expression builder value with
           | Some condition -> Emitter.emit builder (Basic (Assert condition)) value.origin
@@ -1507,12 +1506,11 @@ and lower_statement builder (node : Core.statement) =
           | None -> ())
       | Assert { condition = { value; executable = false }; by = (Some Bit_vector | None) as by } ->
           Emitter.emit builder
-            (Basic
-               (Ghost_assert
-                  {
-                    condition = lower_attached_formula builder value;
-                    by_bit_vector = Option.is_some by;
-                  }))
+            (Ghost_assert
+               {
+                 condition = lower_attached_formula builder value;
+                 by_bit_vector = Option.is_some by;
+               })
             origin
       | Yield { mode; part = written } -> (
           match lower_yielded builder mode written with

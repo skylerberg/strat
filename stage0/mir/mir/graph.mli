@@ -10,13 +10,15 @@ type statement_kind =
 type statement = { kind : statement_kind; origin : Source.origin }
 
 type loop_head = {
+  node : Tree.node;
+  schedule : Language.Loop_mode.t;
+  origin : Source.origin;
   iteration : Tree.iteration;
   part : Tree.local;
-  elements : Tree.elements option;
+  lent_element : Tree.local option;
   body : block;
   blocks : block list;
   after : block;
-  loop : Tree.loop;
 }
 
 type terminator =

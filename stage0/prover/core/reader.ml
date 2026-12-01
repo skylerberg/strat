@@ -795,6 +795,11 @@ and read_statement (symbolic_state : State.symbolic_state) run (statement : Mir.
   Termination.reject_recursion_through_higher_order_argument symbolic_state location statement;
   match statement.kind with
   | Basic basic -> read_basic symbolic_state run statement basic
+  | Ghost_assert { condition; by_bit_vector } ->
+      read_ghost_assert symbolic_state condition ~by_bit_vector
+  | Proof code ->
+      Some (State.restrict symbolic_state (Logic.not_ (Values.run_ghost_code symbolic_state code)))
+  | Evaluated_assert code -> read_evaluated_assert symbolic_state statement code
   | Assert_by_bit_vector { names; code; _ } ->
       read_bit_vector_assertion symbolic_state run statement names code
   | Provide { target; provided; body; _ } ->
@@ -1295,66 +1300,67 @@ and read_basic (symbolic_state : State.symbolic_state) run (statement : Mir.stat
       Assertions.check_assertion symbolic_state ~origin:statement.origin ~bit_vector:None
         (read_operand symbolic_state run condition);
       Some symbolic_state
-  | Ghost_assert { condition; by_bit_vector } ->
-      let symbolic_state, term = Validity.read_specification symbolic_state condition in
-      let list_named () =
-        List.map
-          (fun parameter ->
-            match condition.locals.(parameter) with
-            | { kind = Source { local; _ }; type_; _ } -> (local, type_)
-            | { kind = Temporary | Lent _; _ } ->
-                Facts.raise_bug "an assertion's formula that takes no local")
-          condition.parameters
-      in
-      Assertions.check_assertion symbolic_state ~origin:condition.origin
-        ~bit_vector:
-          (if by_bit_vector then
-             Some
-               ( list_named (),
-                 fun isolated ->
-                   snd (symbolic_state.environment.read_formula isolated condition ~arguments:[]) )
-           else None)
-        term;
-      Some symbolic_state
-  | Proof code ->
-      Some (State.restrict symbolic_state (Logic.not_ (Values.run_ghost_code symbolic_state code)))
-  | Evaluated_assert code ->
-      let definition = symbolic_state.source.key.path
-      and condition = Source.locate_origin statement.origin in
-      let symbol = Logic.Symbol.Evaluated_assertion { definition; condition } in
-      Query.declare symbolic_state.query (Logic.Constant (symbol, Logic.Bool));
-      Values.note_run symbolic_state (Assertion { definition; condition }) symbol;
-      let _, holds =
-        State.run_as_specification ~is_ghost:true symbolic_state (fun specification ->
-            Lambdas.run_code specification code ~type_:Types.bool)
-      in
-      Facts.assume symbolic_state (Logic.equal (Logic.Symbol symbol) holds);
-      let location = Facts.locate symbolic_state statement.origin in
-      Obligations.oblige ~is_proven_by_evaluation:true symbolic_state location
-        (match statement.origin with
-        | Written _ ->
-            Assertion_may_fail { clause = Facts.quote symbolic_state.source statement.origin }
-        | Desugared _ ->
-            Desugared_assertion_may_fail
+
+and read_ghost_assert (symbolic_state : State.symbolic_state) (condition : Mir.formula)
+    ~by_bit_vector =
+  let symbolic_state, term = Validity.read_specification symbolic_state condition in
+  let list_named () =
+    List.map
+      (fun parameter ->
+        match condition.locals.(parameter) with
+        | { kind = Source { local; _ }; type_; _ } -> (local, type_)
+        | { kind = Temporary | Lent _; _ } ->
+            Facts.raise_bug "an assertion's formula that takes no local")
+      condition.parameters
+  in
+  Assertions.check_assertion symbolic_state ~origin:condition.origin
+    ~bit_vector:
+      (if by_bit_vector then
+         Some
+           ( list_named (),
+             fun isolated ->
+               snd (symbolic_state.environment.read_formula isolated condition ~arguments:[]) )
+       else None)
+    term;
+  Some symbolic_state
+
+and read_evaluated_assert (symbolic_state : State.symbolic_state) (statement : Mir.statement)
+    (code : Mir.t) =
+  let definition = symbolic_state.source.key.path
+  and condition = Source.locate_origin statement.origin in
+  let symbol = Logic.Symbol.Evaluated_assertion { definition; condition } in
+  Query.declare symbolic_state.query (Logic.Constant (symbol, Logic.Bool));
+  Values.note_run symbolic_state (Assertion { definition; condition }) symbol;
+  let _, holds =
+    State.run_as_specification ~is_ghost:true symbolic_state (fun specification ->
+        Lambdas.run_code specification code ~type_:Types.bool)
+  in
+  Facts.assume symbolic_state (Logic.equal (Logic.Symbol symbol) holds);
+  let location = Facts.locate symbolic_state statement.origin in
+  Obligations.oblige ~is_proven_by_evaluation:true symbolic_state location
+    (match statement.origin with
+    | Written _ ->
+        Assertion_may_fail { clause = Facts.quote symbolic_state.source statement.origin }
+    | Desugared _ ->
+        Desugared_assertion_may_fail
+          {
+            call =
               {
-                call =
-                  {
-                    at = location;
-                    callee =
-                      List.find_map
-                        (fun (asserted : Mir.statement) ->
-                          match asserted.kind with
-                          | Basic (Call { call; _ }) ->
-                              (Call_edges.resolve_callee
-                                 symbolic_state.environment.lookups.interface
-                                 symbolic_state.substitution call.callee.target)
-                                .target
-                          | _ -> None)
-                        (List.rev code.body.code.statements);
-                  };
-              })
-        holds;
-      Some symbolic_state
+                at = location;
+                callee =
+                  List.find_map
+                    (fun (asserted : Mir.statement) ->
+                      match asserted.kind with
+                      | Basic (Call { call; _ }) ->
+                          (Call_edges.resolve_callee symbolic_state.environment.lookups.interface
+                             symbolic_state.substitution call.callee.target)
+                            .target
+                      | _ -> None)
+                    (List.rev code.body.code.statements);
+              };
+          })
+    holds;
+  Some symbolic_state
 
 and read_call_statement (symbolic_state : State.symbolic_state) run ~destination (call : Mir.call) =
   let result_type =

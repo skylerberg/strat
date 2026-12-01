@@ -171,17 +171,19 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
             close (index, emitted)
               (For
                  {
+                   node = loop.node;
+                   schedule = loop.schedule;
+                   origin = loop.origin;
                    iteration;
                    part;
-                   elements =
-                     Option.map
-                       (fun (elements : Mir.elements) ->
-                         { elements with count = { elements.count with statements = [] } })
-                       elements;
+                   lent_element =
+                     Option.bind elements (fun (elements : Mir.elements) ->
+                         match elements.element with
+                         | Lent_by_call lent -> Some lent
+                         | Sequence_element _ -> None);
                    body = inside;
                    blocks = inside :: list_blocks_since first;
                    after;
-                   loop;
                  })
               origin;
             emit_rest after
@@ -294,6 +296,7 @@ let expand_body (body : Mir.body) : Mir.Graph.body =
                 @ emitted )
               terminator origin;
             None
+        | Ghost_assert _ | Proof _ | Evaluated_assert _ -> emit targets current rest
         | Basic basic ->
             let index, emitted = current in
             emit targets (index, { kind = Basic basic; origin } :: emitted) rest)

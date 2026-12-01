@@ -114,8 +114,8 @@ let list_loop_counters (environment : State.environment) (query : Query.t) local
       (fun (statement : Mir.statement) ->
         (match statement.kind with
         | While { loop; _ } | For { loop; _ } -> note loop
-        | Basic _ | Choose _ | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _
-        | Jump _ ->
+        | Basic _ | Ghost_assert _ | Proof _ | Evaluated_assert _ | Choose _
+        | Assert_by_bit_vector _ | Fork _ | Provide _ | Resume _ | Yield _ | Jump _ ->
             ());
         List.iter visit (Mir.list_nested_blocks statement))
       block.statements

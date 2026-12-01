@@ -17,15 +17,16 @@ let check context (mir : Mir.Graph.t) =
           match block.terminator with
           | For
               {
-                loop = { schedule = (Parallel | Concurrent) as schedule; origin; _ };
+                schedule = (Parallel | Concurrent) as schedule;
+                origin;
                 iteration;
                 part;
-                elements;
+                lent_element;
                 body = inside;
                 _;
               } -> (
-              (match elements with
-              | Some { element = Lent_by_call lent; _ } when body.locals.(lent).kind = Lent Mut ->
+              (match lent_element with
+              | Some lent when body.locals.(lent).kind = Lent Mut ->
                   Context.report context
                     (Lent_element_race
                        {
@@ -33,7 +34,7 @@ let check context (mir : Mir.Graph.t) =
                          schedule;
                          collection = find_collection_type body ~inside lent;
                        })
-              | Some { element = Lent_by_call _ | Sequence_element _; _ } | None -> ());
+              | Some _ | None -> ());
               match (schedule, iteration) with
               | Concurrent, Pull _ when Context.is_view context body.locals.(part).type_ ->
                   Context.report context

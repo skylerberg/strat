@@ -139,18 +139,23 @@ let () =
           in
           if List.length ends < 2 then Harness.fail "the continue does not end the iteration");
   Harness.test "a loop over a list binds each element place and calls no `element`" (fun () ->
-      let body = (lower_graph Fixtures.Mir.for_loop_with_a_break).body in
-      (match
-         List.find_map
-           (fun (_, (terminator : Mir.Graph.terminator)) ->
-             match terminator with For { elements; _ } -> elements | _ -> None)
-           (list_terminators body)
-       with
-      | Some
-          {
-            element = Sequence_element { place = { projections = [ Element _ ]; _ }; mode = Read };
-            _;
-          } ->
+      let tree, graph = lower_tree_and_graph Fixtures.Mir.for_loop_with_a_break in
+      let body = graph.body in
+      let loop_elements = ref [] in
+      Mir.iter_code
+        (fun (statement : Mir.statement) ->
+          match statement.kind with
+          | For { elements; _ } -> loop_elements := elements :: !loop_elements
+          | _ -> ())
+        tree;
+      (match !loop_elements with
+      | [
+       Some
+         {
+           element = Sequence_element { place = { projections = [ Element _ ]; _ }; mode = Read };
+           _;
+         };
+      ] ->
           ()
       | _ -> Harness.fail "the loop's element is not the place of the list's element");
       if
@@ -164,10 +169,10 @@ let () =
       match
         List.find_map
           (fun (_, (terminator : Mir.Graph.terminator)) ->
-            match terminator with For { elements; _ } -> elements | _ -> None)
+            match terminator with For { lent_element; _ } -> lent_element | _ -> None)
           (list_terminators body)
       with
-      | Some { element = Lent_by_call part; _ } ->
+      | Some part ->
           if
             not
               (List.exists
@@ -177,7 +182,7 @@ let () =
                    | _ -> false)
                  (list_statements body))
           then Harness.fail "no call lends the loop's element"
-      | _ -> Harness.fail "the loop's element is not lent by a call");
+      | None -> Harness.fail "the loop's element is not lent by a call");
   Harness.test "a loop over a collection runs its body for each element, and a break exits it"
     (fun () ->
       let mir = lower_graph Fixtures.Mir.for_loop_with_a_break in
@@ -186,12 +191,11 @@ let () =
         List.find_map
           (fun (_, terminator) ->
             match (terminator : Mir.Graph.terminator) with
-            | For { iteration = Range _; elements = Some _; blocks; after; _ } ->
-                Some (blocks, after)
+            | For { iteration = Range _; blocks; after; _ } -> Some (blocks, after)
             | _ -> None)
           (list_terminators body)
       with
-      | None -> Harness.fail "no loop over a collection's positions that lends each element"
+      | None -> Harness.fail "no loop over a collection's positions"
       | Some (blocks, after) ->
           if
             not
@@ -775,7 +779,7 @@ let () =
         (fun (statement : Mir.statement) ->
           match statement.kind with
           | While { loop; compared; _ } -> loops := (loop, compared) :: !loops
-          | Basic (Proof _) -> incr proofs
+          | Proof _ -> incr proofs
           | _ -> ())
         mir;
       (match !loops with

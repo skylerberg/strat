@@ -58,7 +58,7 @@ type argument = {
   is_lent_capture : bool;
 }
 
-type call = { callee : callee; arguments : argument list; node : node; origin : Source.origin }
+type call = { callee : callee; arguments : argument list; origin : Source.origin }
 type capture = { local : source_local; type_ : Types.ty; place : place; is_modified : bool }
 
 type yielded =
@@ -70,7 +70,6 @@ type provided = {
   value : operand;
   type_ : Types.ty;
   provides : provided_capability list;
-  origin : Source.origin;
 }
 
 type loan_duration =
@@ -205,12 +204,12 @@ and basic =
       duration : loan_duration;
     }
   | Loan_end of int list
-  | Ghost_assert of { condition : formula; by_bit_vector : bool }
-  | Proof of t
-  | Evaluated_assert of t
 
 and statement_kind =
   | Basic of basic
+  | Ghost_assert of { condition : formula; by_bit_vector : bool }
+  | Proof of t
+  | Evaluated_assert of t
   | Choose of { target : place; choice : choice }
   | Assert_by_bit_vector of { condition : operand; names : local list; code : block }
   | While of {

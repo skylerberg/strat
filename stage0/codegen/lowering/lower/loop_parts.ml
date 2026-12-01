@@ -65,7 +65,7 @@ let list_tasks blocks (body : Mir.Graph.block list) : Mir.task list =
   List.concat_map
     (fun block ->
       match (lookup_block blocks block).terminator with
-      | For { loop; _ } -> [ Mir.Iteration { loop = loop.node } ]
+      | For { node; _ } -> [ Mir.Iteration { loop = node } ]
       | Fork { fork; branches; _ } -> List.mapi (fun index _ -> Mir.Branch { fork; index }) branches
       | Goto _ | Branch _ | Join _ | Iteration_end _ | Yield _ | Return _ | Cancel _ | Resume _
       | Unreachable | Written_unreachable | Todo ->
@@ -110,14 +110,14 @@ let end_body_parts (body : Mir.Graph.body) : Mir.Graph.body =
   let blocks = Dynarray.of_array body.blocks in
   for block = 0 to Array.length body.blocks - 1 do
     match lookup_block blocks block with
-    | { terminator = For { iteration = Pull _; part; blocks = loop_body; loop; _ }; _ } ->
-        let dead : Mir.Graph.statement = { kind = Basic (Dead [ part ]); origin = loop.origin } in
+    | { terminator = For { iteration = Pull _; part; blocks = loop_body; origin; _ }; _ } ->
+        let dead : Mir.Graph.statement = { kind = Basic (Dead [ part ]); origin } in
         List.iter
           (fun ending ->
             let basic = lookup_block blocks ending in
             set_block blocks ending { basic with statements = basic.statements @ [ dead ] })
           (list_own_iteration_ends blocks loop_body);
-        end_on_exits blocks ~body:loop_body ~part ~origin:loop.origin
+        end_on_exits blocks ~body:loop_body ~part ~origin
     | _ -> ()
   done;
   { body with blocks = Mir.Graph.canonicalize (Array.map Option.some (Dynarray.to_array blocks)) }

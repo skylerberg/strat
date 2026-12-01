@@ -1,9 +1,6 @@
 let is_bookkeeping (statement : Mir.Graph.statement) =
   match statement.kind with
-  | Basic
-      (Live _ | Dead _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _)
-    ->
-      true
+  | Basic (Live _ | Dead _ | Loan_start _ | Loan_end _) -> true
   | Basic (Assign _ | Call _ | Lend _ | Assert _ | Echo _) | Provide_start _ | Provide_end -> false
 
 let rec only_returns (body : Mir.Graph.body) block ~seen =

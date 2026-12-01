@@ -804,8 +804,7 @@ let emit_statement builder (statement : Mir.Graph.statement) =
           if duration = Loop_body then
             Hashtbl.replace builder.loop_body_starts builder.position.block
               (builder.position.index + 1)
-      | Loan_end loans -> emit builder (End_loans loans) origin
-      | Ghost_assert _ | Proof _ | Evaluated_assert _ -> ())
+      | Loan_end loans -> emit builder (End_loans loans) origin)
 
 let pull builder (iteration : Mir.iteration) origin =
   match iteration with
@@ -942,9 +941,7 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
       loop_elements =
         Array.to_list body.blocks
         |> List.filter_map (fun (basic : Mir.Graph.basic_block) ->
-            match basic.terminator with
-            | For { elements = Some { element = Lent_by_call part; _ }; _ } -> Some part
-            | _ -> None);
+            match basic.terminator with For { lent_element; _ } -> lent_element | _ -> None);
       loop_body_starts = Hashtbl.create 4;
       unassigned_locals = [];
       lent_part_bindings = [];
@@ -1000,11 +997,10 @@ let of_body context moves (body : Mir.Graph.body) ~returns_to_caller : t =
     Array.to_list (Array.mapi (fun block basic -> (block, basic)) body.blocks)
     |> List.filter_map (fun (loop_block, (basic : Mir.Graph.basic_block)) ->
         match basic.terminator with
-        | For { body = inside; blocks; loop = { schedule = Parallel | Concurrent; _ } as loop; _ }
-          ->
+        | For { body = inside; blocks; schedule = (Parallel | Concurrent) as schedule; _ } ->
             Some
               {
-                schedule = loop.schedule;
+                schedule;
                 body =
                   List.filter
                     (fun position ->

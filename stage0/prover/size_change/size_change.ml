@@ -148,10 +148,9 @@ let list_written_places (statement : Mir.statement) : Mir.place list =
       | Use { place; _ } | Borrow { place; _ } | Take { place; _ } -> [ place ]
       | Immediate _ -> [])
   | For { iteration = Pull { cursor; _ }; _ } -> [ cursor ]
-  | Basic
-      ( Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _
-      | Evaluated_assert _ )
-  | For _ | Assert_by_bit_vector _ | While _ | Fork _ | Resume _ | Yield _ | Jump _ ->
+  | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_start _ | Loan_end _)
+  | Ghost_assert _ | Proof _ | Evaluated_assert _ | For _ | Assert_by_bit_vector _ | While _
+  | Fork _ | Resume _ | Yield _ | Jump _ ->
       []
 
 let rec list_written_locals (block : Mir.block) =
@@ -1044,10 +1043,10 @@ and walk_statement walk state (statement : Mir.statement) =
           join joined (fst (walk_block walk state exit.resumed)))
         None exits
   | Assert_by_bit_vector { code; _ } -> fst (walk_block walk state code)
-  | Basic (Proof code | Evaluated_assert code) ->
+  | Proof code | Evaluated_assert code ->
       walk_nested_code walk state code;
       Some state
-  | Basic (Ghost_assert _) -> Some state
+  | Ghost_assert _ -> Some state
   | Basic (Live _ | Dead _ | Assert _ | Echo _ | Loan_end _ | Loan_start _) ->
       Some (forget_written state)
   | Yield _ -> Some state
@@ -1108,7 +1107,7 @@ let rec iter_called_statements visit (code : Mir.t) =
     (fun (statement : Mir.statement) ->
       visit statement;
       match statement.kind with
-      | Basic (Proof nested | Evaluated_assert nested) -> iter_called_statements visit nested
+      | Proof nested | Evaluated_assert nested -> iter_called_statements visit nested
       | _ -> ())
     code
 

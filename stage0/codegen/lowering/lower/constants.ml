@@ -298,10 +298,7 @@ and fold_body ~visiting ~depth ~steps state (mir : Mir.Graph.t)
     | Basic (Call { destination; call = called }) -> fold_call destination called
     | Basic (Assert condition) -> (
         match fold_operand condition with Some (Static_scalar (Bool true)) -> Some () | _ -> None)
-    | Basic
-        (Live _ | Dead _ | Loan_start _ | Loan_end _ | Ghost_assert _ | Proof _ | Evaluated_assert _)
-      ->
-        Some ()
+    | Basic (Live _ | Dead _ | Loan_start _ | Loan_end _) -> Some ()
     | Basic (Assign _ | Lend _ | Echo _) | Provide_start _ | Provide_end -> None
   in
   let rec run block =

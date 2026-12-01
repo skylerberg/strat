@@ -119,6 +119,15 @@ develop as well as make it easier to bootstrap the compiler in parts.
   graph and the proof graph, and `size_change` decides termination. A
   library that only reads the MIR, such as `moves`, depends on `mir` alone,
   so a change to lowering or to callee resolution rebuilds none of it.
+- **The control-flow graph holds no ghost code.** A `proof` block, an
+  assertion that the prover proves or evaluates, and a loop's clauses are
+  statements and fields of the tree, which the prover reads. Ownership and
+  code generation read the graph, and neither reads ghost code there, so
+  the expansion to the graph drops it and no reader of the graph matches
+  it. The code of an assertion by evaluation has a graph of its own, which
+  the stored parts hold beside the definition's. A loop head of the graph
+  holds none of the loop's clauses, and of the loop's elements only the
+  local that a call lends each element into.
 - **Only the type checker, `mir`, `mir_builder`, the database, and tests
   depend on `core`.** A stage after the type checker that depended on
   `core` could read a core expression, and a fact that it derived from one
