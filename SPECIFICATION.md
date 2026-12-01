@@ -1485,6 +1485,17 @@ fn probe(count: UInt64) -> UInt64
 - A program has one seed, `core.seed()`, of type `core.Seed`. The
   runtime draws it uniformly from the values of `core.Seed` when the program
   starts, and proofs know only that it is one of them.
+- `TRUSS_SEED=point,scale,shift` in a program's environment sets its seed
+  instead, so a run can be repeated.
+- A constant whose value reads `core.seed()`, directly or through another
+  constant, is computed when the program starts, after the seed is drawn,
+  and before any other code runs. Constants that read each other start in
+  the order of their reads. A constant `Set` or `Map` is such a constant,
+  since its index hashes its keys. Proofs know such a constant only
+  through the contracts of the calls that build it.
+- `assert condition by evaluation` cannot read `core.seed()`: the
+  condition is evaluated at compile time, and the seed is drawn at run
+  time.
 - A plain cost bound holds for every seed. `cost expected R O(f)` bounds the
   average over every seed of the cost, for every input.
 - `expected` applies only to `O(...)` bounds on `time`, `allocations`, or

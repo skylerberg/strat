@@ -13,6 +13,7 @@ type fragment = Fragment.t
 
 let item (fragment : fragment) = fragment.item
 let references (fragment : fragment) = fragment.references
+let reads_seed (fragment : fragment) = fragment.reads_seed
 let called (fragment : fragment) = fragment.called
 let sites (fragment : fragment) = fragment.sites
 let failures (fragment : fragment) = fragment.failures
@@ -78,6 +79,19 @@ let make_data_fragment env (data : Lowered.data) =
   let definition = C_data.render_data emission data in
   Fragment.make emission ~kind:Static_data
     ~references:(Emission.list_references emission)
+    ~functions:[] ~definition
+
+let make_global_fragment env ~item ~ty ~computed_by =
+  let emission = Emission.create env ~item in
+  let ( ++ ) = C_text.( ++ ) in
+  let definition =
+    C_types.render_value_type emission.types ty
+    ++ C_text.Text " "
+    ++ Emission.render_item emission item
+    ++ C_text.Text ";\n"
+  in
+  Fragment.make emission ~kind:Static_data
+    ~references:(computed_by :: Emission.list_references emission)
     ~functions:[] ~definition
 
 let make_table_fragment env (table : Lowered.table) =

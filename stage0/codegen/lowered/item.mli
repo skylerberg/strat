@@ -7,6 +7,7 @@ type t =
   | Untyped_drop of Ground.ty
   | Encode of Ground.ty
   | Evaluator of t
+  | Initializer of t
   | Assertion of { definition : Path.t; condition : int }
   | Generated of generated
   | Table of table

@@ -379,7 +379,7 @@ let translate_runtime (symbolic_state : State.symbolic_state) ~(site : Invocatio
                    ==> not_ (equal at (int 0))) ))
       | None -> ());
       Lazy.force known
-  | Handle_from | Handle_descriptor ->
+  | Handle_from | Handle_descriptor | Seed_part ->
       Facts.raise_bug "`%s`, whose semantics is its contract, read as a term"
         (Intrinsic.show_operation (Runtime runtime))
   | Crash | Handle_release | Run_test | Report_tests_to | Live_blocks | Coroutine_start
@@ -430,8 +430,8 @@ let keeps_potential : Intrinsic.operation -> bool = function
       | Storage_range | Storage_as | Storage_model | Array_model | Storage_address )
   | Runtime
       ( Crash | Handle_from | Handle_descriptor | Run_test | Report_tests_to | Live_blocks
-      | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key | System_is_os _
-      | System_is_architecture _ | Libc_number _ ) ->
+      | Seed_part | Environment_entry | Coroutine_resume | Coroutine_suspend | Shared_key
+      | System_is_os _ | System_is_architecture _ | Libc_number _ ) ->
       true
   | Buffer
       ( Storage_empty | Storage_with_capacity | Storage_set_capacity | Storage_lengthen

@@ -81,6 +81,22 @@ let () =
          message 76\n\
          Evaluating `example.table` stopped: todo reached\n\
         \  at example/main.truss:2:3\n");
+  Codegen_support.test "a constant drawn from the seed is computed when the program starts"
+    (fun () ->
+      Unix.putenv "TRUSS_SEED" "1,2,3";
+      Codegen_support.expect_output Fixtures.Lowering.constant_drawn_from_the_seed "test 0 passed\n");
+  Codegen_support.test
+    "a constant set, and a constant read from it, are computed when the program starts, under any \
+     seed" (fun () ->
+      List.iter
+        (fun seed ->
+          Unix.putenv "TRUSS_SEED" seed;
+          Codegen_support.expect_output Fixtures.Lowering.constant_set_and_a_constant_read_from_it
+            "test 0 passed\n")
+        [ "1,2,3"; "4,5,6" ]);
+  Codegen_support.test "a program reads the seed that TRUSS_SEED states" (fun () ->
+      Unix.putenv "TRUSS_SEED" "1,2,3";
+      Codegen_support.expect_output Fixtures.Lowering.tests_reading_the_seed "test 0 passed\n");
   Codegen_support.test "a constant whose evaluation uses too much CPU time cannot be built"
     (fun () ->
       let database, _ = Codegen_support.load Fixtures.Lowering.constant_computed_by_a_long_loop in

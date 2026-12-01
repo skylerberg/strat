@@ -31,6 +31,7 @@ type t = {
   calls : (Path.t * int) list;
   called : Lowered.Item.t list;
   failures : (C_runtime.failure * Lowered.site) list;
+  reads_seed : bool;
   hash : string;
 }
 
