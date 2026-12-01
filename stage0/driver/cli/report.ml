@@ -5,6 +5,7 @@ type t = {
   proofs : Proofs.t Lazy.t option;
   proven : file list Lazy.t;
   problems : Project.problem list;
+  holes : Holes.t list Lazy.t;
 }
 
 let make_shown_file snapshot database file diagnostics =
@@ -63,9 +64,18 @@ let gather ~proofs database snapshot packages =
               files
         | None -> []);
     problems;
+    holes = lazy (Holes.gather snapshot database files);
   }
 
-let of_files files = { checked = files; proofs = None; proven = Lazy.from_val []; problems = [] }
+let of_files files =
+  {
+    checked = files;
+    proofs = None;
+    proven = Lazy.from_val [];
+    problems = [];
+    holes = Lazy.from_val [];
+  }
+
 let force_proofs report = Option.map Lazy.force report.proofs
 let list_files report = report.checked @ Lazy.force report.proven
 let list_diagnostics report = List.concat_map (fun file -> file.diagnostics) (list_files report)
@@ -91,14 +101,17 @@ let to_json report =
         file.diagnostics)
     (list_files report)
 
-let make_document report fields =
+let make_document ?(shows_holes = false) report fields =
   Json.make_document ~diagnostics:(to_json report)
     (( "problems",
        Json.List
          (List.map (fun problem -> Json.String (Project.show_problem problem)) report.problems) )
-    :: fields)
+     :: fields
+    @
+    if shows_holes then [ ("holes", Json.List (List.map Holes.to_json (Lazy.force report.holes))) ]
+    else [])
 
-let print report =
+let print ?(shows_holes = false) report =
   let is_colored = Output.is_colored () in
   let print_files =
     List.iter (fun file ->
@@ -109,18 +122,21 @@ let print report =
   List.iter (fun problem -> Output.eprint (Project.show_problem problem ^ "\n\n")) report.problems;
   print_files report.checked;
   print_files (Lazy.force report.proven);
-  let errors =
-    Diagnostic.paint_severity ~is_colored Error
-      (Diagnostic.show_count (count_errors report) "error" "errors")
-  and warnings =
-    Diagnostic.paint_severity ~is_colored Warning
-      (Diagnostic.show_count (count_warnings report) "warning" "warnings")
-  in
-  match (count_errors report, count_warnings report) with
-  | 0, 0 -> ()
-  | _, 0 -> Output.eprintf "%s\n" errors
-  | 0, _ -> Output.eprintf "%s\n" warnings
-  | _ -> Output.eprintf "%s and %s\n" errors warnings
+  let holes = Lazy.force report.holes in
+  if shows_holes then List.iter (fun hole -> Output.eprint (Holes.render hole)) holes;
+  let paint severity = Diagnostic.paint_severity ~is_colored severity in
+  match
+    List.filter_map
+      (fun (count, singular, plural, paint) ->
+        if count = 0 then None else Some (paint (Diagnostic.show_count count singular plural)))
+      [
+        (count_errors report, "error", "errors", paint Error);
+        (count_warnings report, "warning", "warnings", paint Warning);
+        (List.length holes, "hole", "holes", Fun.id);
+      ]
+  with
+  | [] -> ()
+  | counts -> Output.eprintf "%s\n" (Output.show_list counts)
 
 exception Errors of t
 

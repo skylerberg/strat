@@ -108,8 +108,6 @@ probe, so the test has nothing to read.
 
 | stage0 test | Divergence | Verdict |
 |---|---|---|
-| "a hole has the type it must have and the names in scope with theirs" | stage1's driver has no `hole` command, so nothing says the type a hole must have. | Regression |
-| "a hole whose type nothing fixes, such as one interpolated, is not decided yet" | As above. | Regression |
 | "a name that is not a package's makes nothing" | stage1's driver has no `new` command. | Regression |
 | "a new package with an owner is made in a directory named without it" | As above. | Regression |
 | "a new package checks cleanly" | As above. | Regression |
@@ -120,13 +118,6 @@ probe, so the test has nothing to read.
 | "build refuses a program whose proof relies on a function whose body is a todo" | As above. | Regression |
 | "build refuses a program that gives generic code an impl whose law proof is a hole" | As above. | Regression |
 | "build refuses a program that gives generic code an unfinished impl of a trait with a law" | As above. | Regression |
-| "a hole blocks the tests that can reach it, and only those" | stage1 lists no holes, so nothing says which tests and which `main` a hole blocks, and the type that a hole must have. | Regression |
-| "a hole in a capability's method blocks the tests and main that call the method" | As above. | Regression |
-| "a hole in a theorem that main's proofs rely on blocks main" | As above. | Regression |
-| "a hole blocks a test that also reaches a type defined as todo" | As above. | Regression |
-| "a hole blocks the tests that can reach it while other code has errors" | As above. | Regression |
-| "a type defined as todo is a hole" | As above. | Regression |
-| "a type defined as todo blocks main and the tests that reach it, and only those" | As above. | Regression |
 | "a file narrows the tests to those defined in it" | stage1's `test` command matches each path it is given against the file's path from the project's root, so a path written from elsewhere, such as an absolute path, selects no test. | Regression |
 | "the file-system root as a path keeps every test" | As above: `/` is no prefix of any path from the project's root, so it selects no test. | Regression |
 | "the status line is cut by characters, never inside one" | stage1's status line hands its text to the terminal whole and cuts nothing to the terminal's width, so a status longer than the terminal wraps, and erasing it with `\r` leaves its first rows on the screen. | Regression |

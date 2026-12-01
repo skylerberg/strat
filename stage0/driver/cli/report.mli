@@ -5,8 +5,8 @@ val gather : proofs:bool -> Database.t -> Workspace.snapshot -> Path.package lis
 val of_files : file list -> t
 val force_proofs : t -> Proofs.t option
 val has_errors : t -> bool
-val make_document : t -> (string * Json.t) list -> Json.t
-val print : t -> unit
+val make_document : ?shows_holes:bool -> t -> (string * Json.t) list -> Json.t
+val print : ?shows_holes:bool -> t -> unit
 
 exception Errors of t
 

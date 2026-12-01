@@ -643,8 +643,6 @@ let build_program backend ~main ~output ~is_kept =
     ~startup:(Startup.render_program_start (Emit_c.make_symbol root))
     ~output
 
-let list_reached_todo_types lookups root = list_todo_types lookups (Lowering.make_root root)
-
 let evaluate backend evaluated =
   let lowered =
     List.map (fun item -> capture_failure (fun () -> read_lowered backend item)) evaluated
