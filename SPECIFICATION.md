@@ -1382,7 +1382,9 @@ fn List[Element].push(mut self, item: own Element)
   plain bound, they add the callee's bound plus the net potential change of
   values the call mutates, consumes, or returns. They also count potential
   introduced directly by value construction and field writes.
-- **Plain callers** count a callee's plain bound when present. When calling
+- **Plain callers** count a callee's plain bound when present. A callee may
+  state several plain bounds on one resource; each holds, so a call counts
+  the least of them. When calling
   an amortized-only callee, they count its bound plus any net potential
   spent (potential saved by one call may offset potential spent by a later
   call, but never pays for caller steps). Pushing onto a freshly created
@@ -1432,7 +1434,10 @@ fn probe(count: UInt64) -> UInt64
   `t` with `core.seed()` replaced by `s`. A theorem called in a `proof`
   block, such as `core.seed_total_is_bounded`, bounds each
   `core.seed_total`.
-- Callers count a callee's plain bound, never its expected bound.
+- Callers count a callee's plain bound, never its expected bound. A function
+  may state a worst-case plain bound beside one that names `core.seed()`,
+  such as `O(log(n))` beside `O(1 + collisions(core.seed()))`, and callers
+  count the least of them.
 
 ### Function types
 

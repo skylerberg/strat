@@ -571,6 +571,12 @@ let larger left right =
   | _ when left = right -> left
   | _ -> ite (greater_equal left right) left right
 
+let smaller left right =
+  match (left, right) with
+  | Integer x, Integer y -> Integer (Z.min x y)
+  | _ when left = right -> left
+  | _ -> ite (less_equal left right) left right
+
 let at_least_zero term = larger term (Integer Z.zero)
 
 let combine_linear (sums, constant) =

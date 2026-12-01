@@ -144,6 +144,7 @@ val add : term -> term -> term
 val subtract : term -> term -> term
 val multiply : term -> term -> term
 val larger : term -> term -> term
+val smaller : term -> term -> term
 val at_least_zero : term -> term
 val linearize : term -> (term * Z.t) list * Z.t
 val combine_linear : (term * Z.t) list * Z.t -> term
