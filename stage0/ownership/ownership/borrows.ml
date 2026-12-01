@@ -456,7 +456,7 @@ let check_body context (actions : Actions.t) moves =
         | Drop _ | Bind_lent_part | Pass_owned_function _ | Start_loan _ | End_loans _ | Arguments _
           ->
             ());
-    { mutations = !mutations; calls = !calls; uses = !uses }
+    { mutations = !mutations; calls = List.rev !calls; uses = !uses }
   in
   List.iter
     (fun ({ schedule; branches } : Actions.fork_join_block) ->
