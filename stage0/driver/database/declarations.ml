@@ -261,6 +261,13 @@ let make_lookups store ~(note : Kind.lookup -> int -> string -> unit) ~is_packag
       (fun package trait ->
         note Impls_of_trait (Ids.of_path trait) (Path.show_package package);
         List.map snd (list_impl_entries package (Impls_of_trait (Ids.of_path trait))));
+    list_impls_of_trait_for_type =
+      (fun package ~trait ~type_ ->
+        let trait = Ids.of_path trait and type_ = Ids.of_path type_ in
+        note Impls_of_trait_for_type
+          (Ids.of_trait_for_type ~trait ~type_)
+          (Path.show_package package);
+        List.map snd (list_impl_entries package (Impls_of_trait_for_type { trait; type_ })));
     list_law_proofs =
       (fun package (name : Names.law_proof_name) ->
         note Law_proofs
@@ -356,7 +363,11 @@ let list_replaced_lookups store ~before ~after : (Kind.lookup * int * string) li
     | _ -> fail "import")
   @ list_differing "impl" [ "package"; "trait"; "type" ] (function
     | [| Text package; Integer trait; Integer type_ |] ->
-        [ (Kind.Impls_of_type, type_, package); (Impls_of_trait, trait, package) ]
+        [
+          (Kind.Impls_of_type, type_, package);
+          (Impls_of_trait, trait, package);
+          (Impls_of_trait_for_type, Ids.of_trait_for_type ~trait ~type_, package);
+        ]
     | _ -> fail "impl")
   @ list_differing "law_proof" [ "package"; "trait"; "law"; "type" ] (function
     | [| Text package; Integer trait; Text law; Integer type_ |] ->
@@ -648,7 +659,21 @@ let write_module store (module_ : Path.module_) ~(files : (Path.file * string) l
       (list_differing (fun (_, _, _, type_) -> type_));
     List.iter
       (fun trait -> add Impls_of_trait trait package_name)
-      (list_differing (fun (_, _, trait, _) -> trait))
+      (list_differing (fun (_, _, trait, _) -> trait));
+    let list_impls_in_order impls pair =
+      List.map snd
+        (List.sort compare
+           (List.filter_map
+              (fun (definition, position, trait, type_) ->
+                if (trait, type_) = pair then Some (position, definition) else None)
+              impls))
+    in
+    List.iter
+      (fun ((trait, type_) as pair) ->
+        if list_impls_in_order impls_before pair <> list_impls_in_order impls_after pair then
+          add Impls_of_trait_for_type (Ids.of_trait_for_type ~trait ~type_) package_name)
+      (List.sort_uniq compare
+         (List.map (fun (_, _, trait, type_) -> (trait, type_)) (impls_before @ impls_after)))
   end;
   List.iter
     (fun (row : Store.law_proof) ->

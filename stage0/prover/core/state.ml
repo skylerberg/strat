@@ -130,6 +130,7 @@ type passed = {
   type_ : Types.ty;
   declared_type : Types.ty;
   term : Logic.term;
+  is_lent_capture : bool;
 }
 
 type lambda_code = { code : Mir.body; lambdas : Mir.body array }
@@ -264,6 +265,9 @@ let collapse_unchanged_condition ~(outer : symbolic_state) ~(entered : symbolic_
 
 let without_obligations (symbolic_state : symbolic_state) =
   { symbolic_state with makes_obligations = false }
+
+let with_obligations (symbolic_state : symbolic_state) =
+  { symbolic_state with makes_obligations = true }
 
 let run_without_obligations (symbolic_state : symbolic_state) run =
   Option.map

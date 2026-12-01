@@ -130,6 +130,7 @@ type passed = {
   type_ : Types.ty;
   declared_type : Types.ty;
   term : Logic.term;
+  is_lent_capture : bool;
 }
 
 type lambda_code = { code : Mir.body; lambdas : Mir.body array }
@@ -183,6 +184,7 @@ val collapse_unchanged_condition :
   outer:symbolic_state -> entered:symbolic_state -> symbolic_state -> symbolic_state
 
 val without_obligations : symbolic_state -> symbolic_state
+val with_obligations : symbolic_state -> symbolic_state
 
 val run_without_obligations :
   symbolic_state -> (symbolic_state -> symbolic_state option) -> symbolic_state option

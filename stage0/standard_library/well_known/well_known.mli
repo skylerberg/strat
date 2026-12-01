@@ -2,8 +2,13 @@ type t =
   | Equal
   | Ordered
   | Ordering
+  | Encode
   | Hash
   | Hasher
+  | After_no_words
+  | After_concatenation
+  | Concatenation_preserves_divergence
+  | Encodings_diverge
   | Seed
   | Run_seed
   | Seed_total
@@ -113,6 +118,7 @@ type method_ =
   | From_elements_from_elements
   | From_entries_from_entries
   | Sequence_length
+  | Sequence_range
   | Sequence_sum
   | Finite_set_contains
   | Finite_set_size

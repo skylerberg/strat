@@ -15,7 +15,7 @@ let check context (mir : Mir.Graph.t) =
         match block.terminator with
         | Yield { part; _ } -> check_part ~variant:None part
         | Goto _ | Branch _ | For _ | Fork _ | Join _ | Iteration_end _ | Return _ | Cancel _
-        | Resume _ | Unreachable | Written_unreachable | Todo ->
+        | Unreachable | Written_unreachable | Todo ->
             ())
       body.blocks
   in

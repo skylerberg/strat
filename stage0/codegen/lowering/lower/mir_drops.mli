@@ -9,14 +9,13 @@ type region = {
   lowered : (Mir.Graph.block, Lowered.block) Hashtbl.t;
   mutable pending : (Mir.Graph.block * Lowered.block * entry) list;
   depth : int;
-  start : entry;
   enclosing : region option;
   ending : (Mir.node * Lowered.block) option;
 }
 
 val make_region : ?ending:Mir.node * Lowered.block -> ?enclosing:region -> Lowering.state -> region
 val restore : Lowering.state -> entry -> unit
-val resolve_jump : ?entry:entry -> Lowering.state -> region -> Mir.Graph.block -> Lowered.block
+val resolve_jump : Lowering.state -> region -> Mir.Graph.block -> Lowered.block
 val claim : Lowering.state -> region -> Mir.Graph.block -> unit
 val goto : Lowering.state -> region -> Mir.Graph.block -> unit
 val continue_loop : Lowering.state -> unit

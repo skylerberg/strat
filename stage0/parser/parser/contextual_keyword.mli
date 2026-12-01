@@ -8,6 +8,7 @@ type t =
   | By
   | Bit_vector
   | Evaluation
+  | Captures
 
 val spellings : (string * t) list
 val of_token : Token.kind -> t option

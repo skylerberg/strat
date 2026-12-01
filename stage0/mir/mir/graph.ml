@@ -10,6 +10,7 @@ type statement_kind =
   | Provide_end
 
 type statement = { kind : statement_kind; origin : Source.origin }
+type resumption = { winner : Tree.local; exits : early_exit list }
 
 type loop_head = {
   iteration : Tree.iteration;
@@ -18,6 +19,7 @@ type loop_head = {
   body : block;
   blocks : block list;
   after : block;
+  resumption : resumption option;
   loop : Tree.loop;
 }
 
@@ -25,19 +27,23 @@ type terminator =
   | Goto of block
   | Branch of { condition : Tree.operand; yes : block; no : block }
   | For of loop_head
-  | Fork of { fork : Tree.node; concurrent : bool; branches : branch list; join : block option }
-  | Join of { fork : Tree.node; next : block }
+  | Fork of {
+      fork : Tree.node;
+      concurrent : bool;
+      branches : branch list;
+      join : block option;
+      resumption : resumption option;
+    }
+  | Join of { fork : Tree.node }
   | Iteration_end of { loop : block }
   | Yield of { mode : Language.Mode.t; part : Tree.yielded; resume : block }
   | Return of Tree.operand option
   | Cancel of {
       task : Tree.task;
-      task_end : block option;
       winner : Tree.local;
       number : int;
       returned : (Tree.operand * Tree.local) option;
     }
-  | Resume of { winner : Tree.local; exits : early_exit list; next : block }
   | Unreachable
   | Written_unreachable
   | Todo
@@ -57,17 +63,63 @@ type body = {
 
 type t = { body : body; lambdas : body array }
 
-let list_successors = function
-  | Goto block -> [ block ]
-  | Branch { yes; no; _ } -> [ yes; no ]
-  | For { body; after; _ } -> [ body; after ]
-  | Fork { branches = first :: _; _ } -> [ first.entry ]
-  | Fork { branches = []; _ } -> []
-  | Join { next; _ } -> [ next ]
-  | Yield { resume; _ } -> [ resume ]
-  | Cancel { task_end; _ } -> Option.to_list task_end
-  | Resume { exits; next; _ } -> List.map (fun exit -> exit.resume) exits @ [ next ]
-  | Iteration_end _ | Return _ | Unreachable | Written_unreachable | Todo -> []
+let list_exits = function
+  | Some resumption -> List.map (fun exit -> exit.resume) resumption.exits
+  | None -> []
+
+let find_group : Tree.task -> Tree.node = function
+  | Branch { fork; _ } -> fork
+  | Iteration { loop } -> loop
+
+let ends_branch read fork block =
+  match read block with Some (Join { fork = joined }) -> joined = fork | _ -> false
+
+let make_successors ~is_chained (read : block -> terminator option) count =
+  let group_exits = Hashtbl.create 4 and chained = Hashtbl.create 4 in
+  for block = 0 to count - 1 do
+    match read block with
+    | Some (For head) -> Hashtbl.replace group_exits head.loop.node (list_exits head.resumption)
+    | Some (Fork { fork; branches; join; resumption; _ }) ->
+        Hashtbl.replace group_exits fork (list_exits resumption);
+        Option.iter
+          (fun join ->
+            if is_chained then
+              let ends =
+                List.map
+                  (fun (branch : branch) ->
+                    match List.find_opt (ends_branch read fork) branch.blocks with
+                    | Some ended -> ended
+                    | None -> raise_bug "a joined block has a branch that never ends")
+                  branches
+              in
+              List.iter2 (Hashtbl.replace chained) (block :: ends)
+                (List.map (fun (branch : branch) -> branch.entry) branches @ [ join ]))
+          join
+    | Some _ | None -> ()
+  done;
+  let list_group_exits group = Option.value (Hashtbl.find_opt group_exits group) ~default:[] in
+  let list_loop_successors (head : loop_head) =
+    [ head.body; head.after ] @ list_exits head.resumption
+  in
+  fun block ->
+    match read block with
+    | None -> []
+    | Some terminator -> (
+        match (Hashtbl.find_opt chained block, terminator) with
+        | Some next, (Fork { fork; _ } | Join { fork }) -> next :: list_group_exits fork
+        | None, Fork { fork; branches; _ } ->
+            List.map (fun branch -> branch.entry) branches @ list_group_exits fork
+        | None, Join { fork } -> list_group_exits fork
+        | _, Goto block -> [ block ]
+        | _, Branch { yes; no; _ } -> [ yes; no ]
+        | _, For head -> list_loop_successors head
+        | _, Iteration_end { loop } -> (
+            match read loop with
+            | Some (For head) -> list_loop_successors head
+            | _ -> raise_bug "the end of an iteration names block %d, which is no loop" loop)
+        | _, Yield { resume; _ } -> [ resume ]
+        | _, Cancel { task; _ } -> list_group_exits (find_group task)
+        | _, (Return _ | Unreachable | Written_unreachable | Todo) -> [])
 
 let canonicalize (closed : basic_block option array) =
   let read_block block =
@@ -75,15 +127,46 @@ let canonicalize (closed : basic_block option array) =
     | Some basic -> basic
     | None -> raise_bug "block %d is reached and was never closed" block
   in
+  let read block = Option.map (fun basic -> basic.terminator) closed.(block) in
+  let list_successors = make_successors ~is_chained:false read (Array.length closed) in
   let visited = Array.make (Array.length closed) false and order = ref [] in
-  let rec visit block =
-    if not visited.(block) then begin
-      visited.(block) <- true;
-      List.iter visit (list_successors (read_block block).terminator);
-      order := block :: !order
+  let visit_from root =
+    let reached = ref [] in
+    let rec visit block =
+      if not visited.(block) then begin
+        visited.(block) <- true;
+        ignore (read_block block);
+        List.iter visit (list_successors block);
+        reached := block :: !reached
+      end
+    in
+    visit root;
+    order := !order @ !reached
+  in
+  let is_joined branches fork =
+    List.for_all
+      (fun (branch : branch) ->
+        List.exists (fun block -> visited.(block) && ends_branch read fork block) branch.blocks)
+      branches
+  in
+  let rec reach_joins () =
+    let joins =
+      List.filter_map
+        (fun block ->
+          match read block with
+          | Some (Fork { fork; branches; join = Some join; _ })
+            when (not visited.(join)) && is_joined branches fork ->
+              Some join
+          | _ -> None)
+        !order
+    in
+    if joins <> [] then begin
+      List.iter visit_from joins;
+      reach_joins ()
     end
   in
-  visit 0;
+  visit_from 0;
+  reach_joins ();
   let renumbered = Array.make (Array.length closed) None in
   List.iteri (fun index block -> renumbered.(block) <- Some index) !order;
   let read_target block =
@@ -92,6 +175,14 @@ let canonicalize (closed : basic_block option array) =
     | None -> raise_bug "a jump to block %d, which is unreachable" block
   in
   let renumber_blocks blocks = List.filter_map (fun block -> renumbered.(block)) blocks in
+  let renumber_resumption =
+    Option.map (fun resumption ->
+        {
+          resumption with
+          exits =
+            List.map (fun exit -> { exit with resume = read_target exit.resume }) resumption.exits;
+        })
+  in
   let innermost = Hashtbl.create 4 in
   List.iter
     (fun loop ->
@@ -122,37 +213,24 @@ let canonicalize (closed : basic_block option array) =
             body = read_target loop.body;
             blocks = renumber_blocks loop.blocks;
             after = read_target loop.after;
+            resumption = renumber_resumption loop.resumption;
           }
     | Fork fork ->
         Fork
           {
             fork with
             branches =
-              List.filter_map
+              List.map
                 (fun (branch : branch) ->
-                  Option.map
-                    (fun entry -> { entry; blocks = renumber_blocks branch.blocks })
-                    renumbered.(branch.entry))
+                  { entry = read_target branch.entry; blocks = renumber_blocks branch.blocks })
                 fork.branches;
-            join = Option.bind fork.join (fun join -> renumbered.(join));
+            join =
+              (if is_joined fork.branches fork.fork then Option.map read_target fork.join else None);
+            resumption = renumber_resumption fork.resumption;
           }
-    | Join { fork; next } -> Join { fork; next = read_target next }
     | Yield yielded -> Yield { yielded with resume = read_target yielded.resume }
-    | Cancel cancel ->
-        Cancel
-          {
-            cancel with
-            task_end = Option.bind cancel.task_end (fun task_end -> renumbered.(task_end));
-          }
-    | Resume { winner; exits; next } ->
-        Resume
-          {
-            winner;
-            exits = List.map (fun exit -> { exit with resume = read_target exit.resume }) exits;
-            next = read_target next;
-          }
     | Iteration_end _ -> Iteration_end { loop = renumber_loop at }
-    | (Return _ | Unreachable | Written_unreachable | Todo) as other -> other
+    | (Join _ | Cancel _ | Return _ | Unreachable | Written_unreachable | Todo) as other -> other
   in
   Array.of_list
     (List.map
@@ -161,6 +239,7 @@ let canonicalize (closed : basic_block option array) =
          { basic with terminator = renumber block basic.terminator })
        !order)
 
+let list_entry_locals (body : body) = body.parameters @ body.captures
 let find_iteration_loop = function Iteration_end { loop } -> Some loop | _ -> None
 
 let read_loop_head (body : body) loop =
@@ -168,15 +247,7 @@ let read_loop_head (body : body) loop =
   | For head -> head
   | _ -> raise_bug "the end of an iteration names block %d, which is no loop" loop
 
-let list_block_successors (body : body) block =
-  let terminator = body.blocks.(block).terminator in
-  (match find_iteration_loop terminator with
-    | Some loop ->
-        let head = read_loop_head body loop in
-        [ head.body; head.after ]
-    | None -> [])
-  @ list_successors terminator
-
-module For_testing = struct
-  let list_successors = list_successors
-end
+let list_block_successors (body : body) =
+  make_successors ~is_chained:true
+    (fun block -> Some body.blocks.(block).terminator)
+    (Array.length body.blocks)

@@ -9,6 +9,7 @@ let items : Well_known.t list =
     Equal;
     Ordered;
     Ordering;
+    Encode;
     Hash;
     Hasher;
     Default;

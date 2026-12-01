@@ -360,6 +360,25 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
         (fun (_, required) -> Facts.assume inside required)
         (Callbacks.read_requires stated arguments);
       let counters, inside = Counters.enter_lambda inside function_type written.code in
+      let modified_captures =
+        List.filter_map
+          (fun capture ->
+            match written.code.locals.(capture).kind with
+            | Source { local; mode = Mut; _ } ->
+                Some
+                  ( local,
+                    Encoding.substitute_type symbolic_state written.code.locals.(capture).type_ )
+            | Source _ | Temporary | Lent _ -> None)
+          written.code.captures
+      in
+      let inside =
+        List.fold_left
+          (fun inside (local, capture_type) ->
+            let entry = Encoding.arrive inside "capture" capture_type in
+            Validity.assume_valid inside capture_type entry;
+            State.update_local inside (Core_local local) entry)
+          inside modified_captures
+      in
       let mut_parameters =
         List.filter_map Fun.id
           (List.mapi
@@ -408,13 +427,18 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
               Validity.check_valid exit_ location output_type term ~deep:true ~moment:Lambda_result)
             returned;
           List.iter
-            (fun (_, local, input_type) ->
+            (fun (local, lent_type, moment) ->
               Option.iter
-                (fun term ->
-                  Validity.check_valid exit_ location input_type term ~deep:true
-                    ~moment:Lambda_mut_parameter)
+                (fun term -> Validity.check_valid exit_ location lent_type term ~deep:true ~moment)
                 (Locals.find_opt (Core_local local) exit_.locals))
-            mut_parameters;
+            (List.map
+               (fun (_, local, input_type) ->
+                 (local, input_type, Catalog.Prover.Lambda_mut_parameter))
+               mut_parameters
+            @ List.map
+                (fun (local, capture_type) ->
+                  (local, capture_type, Catalog.Prover.Lambda_modified_capture))
+                modified_captures);
           let finals = read_exits exit_ in
           let exit_values =
             List.mapi
@@ -460,7 +484,8 @@ let read_lambda ?(capture_free = false) (symbolic_state : State.symbolic_state)
         | Some _ | None ->
             let term = Encoding.arrive symbolic_state "lambda" ty in
             let mode = if states_application then Application else Relation read_exits in
-            generalize_lambda symbolic_state ~capture_free function_type term execution mode;
+            if modified_captures = [] then
+              generalize_lambda symbolic_state ~capture_free function_type term execution mode;
             term
       in
       if states_application then link_logic_value term;
@@ -516,5 +541,6 @@ let make_passed_values (symbolic_state : State.symbolic_state) ~at (callee : Cal
                  type_ = Encoding.substitute_type symbolic_state site.type_;
                  declared_type = Encoding.substitute_declared_type symbolic_state site.type_;
                  term;
+                 is_lent_capture = false;
                } ))
        values arguments)
