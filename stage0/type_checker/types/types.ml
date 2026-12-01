@@ -31,6 +31,7 @@ and function_type = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  may_modify_captures : bool;
 }
 
 and result = Returns of ty | Lends of ty
@@ -255,6 +256,12 @@ let find_viewed = function
   | _ -> None
 
 let strip_view type_ = Option.value ~default:type_ (find_viewed type_)
+
+let may_modify_captures type_ =
+  match strip_view type_ with
+  | Function function_type -> function_type.may_modify_captures
+  | _ -> false
+
 let is_view type_ = Option.is_some (find_viewed type_)
 
 let make_view viewed =
@@ -436,12 +443,11 @@ and substitute_trait substitution (trait : trait_reference) =
 
 and substitute_function substitution (function_type : function_type) =
   {
+    function_type with
     inputs =
       List.map (fun (mode, type_) -> (mode, substitute substitution type_)) function_type.inputs;
     output = substitute substitution function_type.output;
     uses = substitute_capabilities substitution function_type.uses;
-    costs = function_type.costs;
-    modifies = function_type.modifies;
   }
 
 let map_substitution ~argument ~capabilities substitution =
@@ -547,6 +553,17 @@ let rec exists ?(resolve = Fun.id) transform type_ =
       List.exists (fun (_, type_) -> exists type_) inputs || exists output
   | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
 
+let rec holds_modifying_function type_ =
+  may_modify_captures type_
+  ||
+  match type_ with
+  | Function { output; _ } -> holds_modifying_function output
+  | Named { arguments; _ } ->
+      List.exists
+        (function Type type_ -> holds_modifying_function type_ | Value _ -> false)
+        arguments
+  | Projection _ | Parameter _ | Never | Integer | Variable _ | Hole | Error _ -> false
+
 let is_specification_only = function
   | Integer -> true
   | Named { path = Top { module_; _ }; _ } -> module_ = Well_known.specification
@@ -628,6 +645,7 @@ let has_same_clauses (left : function_type) (right : function_type) =
   left.uses = right.uses
   && List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
   && List.sort_uniq compare left.modifies = List.sort_uniq compare right.modifies
+  && left.may_modify_captures = right.may_modify_captures
 
 let bound_implies (provided : cost_bound) (required : cost_bound) =
   match (provided, required) with
@@ -747,6 +765,7 @@ and show_function (function_type : function_type) =
       (fun (part : modified) ->
         show_modified_part ~root:(Printf.sprintf "input%d" part.position) part)
       function_type.modifies
+    @ if function_type.may_modify_captures then [ "captures" ] else []
   in
   let costs =
     List.map
@@ -973,6 +992,7 @@ let make_function_type (signature : signature) =
               signature.uses;
           costs = signature.costs;
           modifies = List.sort_uniq compare signature.modifies;
+          may_modify_captures = false;
         }
 
 type field = { field_name : string; field_type : ty; field_has_default : bool }

@@ -1,8 +1,4 @@
-type cleanup =
-  | Drop_value of Lowered.place
-  | Free_pointed of Lowered.place
-  | Join_group of Lowered.statement
-
+type cleanup = Drop_value of Lowered.place | Join_group of Lowered.statement
 type scope_kind = Bindings | Statement
 type scope = { kind : scope_kind; mutable owned : cleanup list }
 
@@ -218,9 +214,6 @@ let drop_scope state (scope : scope) =
     (function
       | Drop_value place ->
           if not (List.mem place state.moved) then Emit_c.Ir_builder.emit state.builder (Drop place)
-      | Free_pointed pointer ->
-          Emit_c.Ir_builder.emit state.builder
-            (Call { target = Intrinsic Free; arguments = [ Copy pointer ]; result = Discarded })
       | Join_group join -> Emit_c.Ir_builder.emit state.builder join)
     scope.owned
 

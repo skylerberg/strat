@@ -32,6 +32,20 @@ let make_arity_error state site ~has_receiver (value : Syntax.expression) ~param
          given = argument_count;
        })
 
+let rec check_modifying_function_use (state : State.state) (written : Syntax.expression) =
+  match written.kind with
+  | Parenthesized inner -> check_modifying_function_use state inner
+  | Name name -> (
+      match Modes.find_immutable_name state name with
+      | Some (Captured _) ->
+          State.report state
+            (Unlisted_modifying_capture { at = Written written.id; name = name.text })
+      | Some (Read_only _ | Lent_read_only | Not_a_place) | None -> ())
+  | Lambda _ -> ()
+  | _ ->
+      State.report state
+        (Copied_modifying_function { at = Written written.id; copy = Computed_copy })
+
 let rec check_function_value_call state env (value : Syntax.expression) (callee : Syntax.expression)
     arguments =
   let callee_type = Conversions.read_checked_head state env callee in
@@ -42,6 +56,7 @@ let rec check_function_value_call state env (value : Syntax.expression) (callee 
            ~parameter_count:(List.length function_type.inputs)
            ~argument_count:(List.length arguments))
   | Types.Function function_type -> (
+      if function_type.may_modify_captures then check_modifying_function_use state callee;
       let label_errors =
         List.filter_map
           (fun (argument : Syntax.argument) ->
@@ -199,6 +214,8 @@ and check_passed state env (value : Syntax.expression) ~recipient ~(mode : Langu
     State.record state value actual;
     Modes.check_keyword_operand state env ~keyword:value ~mutates:false inner
   end;
+  if Types.may_modify_captures (State.normalize state actual) then
+    check_modifying_function_use state inner;
   if mode = Own then Modes.infer_view_of_borrowed_place state env value ~actual ~expected:type_;
   Conversions.coerce state env ~argument:mode value ~actual ~expected:type_;
   Modes.check_mode state env value ~recipient mode actual;

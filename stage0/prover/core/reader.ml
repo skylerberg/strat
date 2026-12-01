@@ -409,7 +409,7 @@ let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee
     (arguments : Mir.argument list) =
   Lambdas.make_passed_values symbolic_state ~at callee
     (List.mapi
-       (fun position ({ mode; value; function_ } : Mir.argument) ->
+       (fun position ({ mode; value; function_; is_lent_capture } : Mir.argument) ->
          match function_ with
          | Some (Lambda_expression { body; origin; type_ }) ->
              State.Lambda_argument
@@ -432,6 +432,7 @@ let evaluate_call_values (symbolic_state : State.symbolic_state) run ~at (callee
                  term =
                    State.reading_callback symbolic_state (fun reading ->
                        read_operand reading run value);
+                 is_lent_capture;
                })
        arguments)
 

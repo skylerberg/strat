@@ -279,8 +279,12 @@ let rec elaborate_type context (written : Syntax.type_expression) : Types.ty =
       | Ok parameter -> elaborate_associated context (Types.Parameter parameter) parameter key
       | Error report -> Types.Error report)
   | Function_type function_type -> (
+      if function_type.may_modify_captures then
+        ignore
+          (record_diagnostic context.diagnostics
+             (Misplaced_captures_clause { at = Written written.id }));
       match elaborate_function_type context function_type with
-      | Ok function_type -> Types.Function function_type
+      | Ok elaborated -> Types.Function elaborated
       | Error report -> Types.Error report)
   | View_type viewed -> (
       match elaborate_type context viewed with
@@ -603,6 +607,14 @@ and elaborate_common_clauses context ~parameters clauses =
   let modifies_entries = elaborate_modifies context ~parameters clauses in
   (uses, modifies_entries)
 
+and elaborate_parameter_type context (written : Syntax.type_expression) : Types.ty =
+  match written.kind with
+  | Function_type ({ may_modify_captures = true; _ } as function_type) -> (
+      match elaborate_function_type context function_type with
+      | Ok elaborated -> Types.Function { elaborated with may_modify_captures = true }
+      | Error report -> Types.Error report)
+  | _ -> elaborate_type context written
+
 and elaborate_function_type context (written : Syntax.function_type) :
     (Types.function_type, Catalog.reported) Stdlib.result =
   let inputs =
@@ -631,6 +643,7 @@ and elaborate_function_type context (written : Syntax.function_type) :
           uses;
           costs = List.sort_uniq compare costs;
           modifies = List.sort_uniq compare (list_modified_parts modifies_entries);
+          may_modify_captures = false;
         }
   | Error report -> Error report
 
@@ -976,7 +989,7 @@ let elaborate_signature context ~owner ~head ~self_type (written : Syntax.signat
               {
                 Types.name = name.text;
                 mode;
-                type_ = elaborate_type context type_;
+                type_ = elaborate_parameter_type context type_;
                 has_default = Option.is_some default;
               }
         | Self_parameter _ | Parameter_error -> None)

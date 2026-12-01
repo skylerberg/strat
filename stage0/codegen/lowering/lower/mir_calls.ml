@@ -40,8 +40,9 @@ let lower_call_with_places state (callee : Mir.callee) (places : Lowered.place l
   Targets.lower_item_call state item ~signature ~substitution ~arguments ~destination ~site ()
 
 let evaluate_arguments (state : Lowering.state) (signature : Types.signature) substitution
-    (arguments : Mir.argument list) =
-  let parameters = Definitions.list_interface_parameters signature in
+    (call : Mir.call) =
+  let parameters = Definitions.list_interface_parameters signature
+  and arguments = Mir.list_parameter_arguments call in
   if List.length parameters <> List.length arguments then
     Definitions.raise_bug "a call with %d arguments for %d parameters" (List.length arguments)
       (List.length parameters);

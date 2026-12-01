@@ -539,6 +539,12 @@ let describe : Interface.t -> Nodes.description = function
               "`%s` restates `%s.%s`, so it adds only `ensures` and `cost` clauses. The parts that \
                its implementations change are those that `%s.%s` names."
               name (Path.show declared_by) name (Path.show declared_by) name))
+  | Misplaced_captures_clause { at = origin } ->
+      make Misplaced_captures_clause (Build.at origin)
+        (say
+           "`modifies captures` belongs on the type of a function's parameter. A function stored \
+            in a field or returned could modify its captures after their scope ends, a use after \
+            free, so a function of that type is only called or passed on.")
   | Indexed_modified_part { at = origin } ->
       make Not_a_field_path (Build.at origin)
         (say

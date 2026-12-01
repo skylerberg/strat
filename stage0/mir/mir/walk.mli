@@ -14,6 +14,7 @@ val list_mut_provided_places : Tree.provided list -> Tree.place list
 type changed = { origin : Source.origin; place : Tree.place; is_elements : bool }
 
 val classify_changed_part : changed -> string list * bool
+val list_parameter_arguments : Tree.call -> Tree.argument list
 
 val list_changed_places :
   list_modified:(Tree.callee -> int -> Types.modified list option) ->

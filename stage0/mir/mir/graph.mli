@@ -56,6 +56,7 @@ type body = {
 type t = { body : body; lambdas : body array }
 
 val canonicalize : basic_block option array -> basic_block array
+val list_entry_locals : body -> Tree.local list
 val find_iteration_loop : terminator -> block option
 val read_loop_head : body -> block -> loop_head
 val list_block_successors : body -> block -> block list

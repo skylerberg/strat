@@ -25,11 +25,13 @@ val lower_implementation_evidence :
 
 val lookup_evidence : Lowering.state -> Path.t -> Lowered.operand
 
+type capture = { place : Lowered.place; type_ : Ground.ty; is_writable : bool }
+
 val lower_nested_function :
   Lowering.state ->
   function_type:Ground.function_type ->
   output:Types.result option ->
-  captures:(Lowered.place * Ground.ty) list ->
+  captures:capture list ->
   body:
     (Lowering.state ->
     captures:Lowered.place list ->

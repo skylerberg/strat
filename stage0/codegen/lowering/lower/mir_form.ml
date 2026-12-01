@@ -332,8 +332,12 @@ and lower_rvalue_into ?types_ty state (rvalue : Mir.rvalue) (destination : Lower
           | _ -> None)
         ~captures:
           (List.map
-             (fun (capture : Mir.capture) ->
-               (Mir_places.lower_place state capture.place, Lowering.ground state capture.type_))
+             (fun (capture : Mir.capture) : Targets.capture ->
+               {
+                 place = Mir_places.lower_place state capture.place;
+                 type_ = Lowering.ground state capture.type_;
+                 is_writable = capture.is_modified;
+               })
              captures)
         ~body:(fun inner ~captures:capture_places parameter_places ->
           inner.frame <-
@@ -377,7 +381,7 @@ and lower_call_into state (call : Mir.call) destination ~origin =
   | Function _ | Trait_method _ -> (
       let path, instantiation = Mir_calls.resolve_item state call.callee in
       let signature, substitution = Mir_calls.read_callee_signature state path instantiation in
-      let arguments = Mir_calls.evaluate_arguments state signature substitution call.arguments in
+      let arguments = Mir_calls.evaluate_arguments state signature substitution call in
       match signature.output with
       | Returns _ ->
           Targets.lower_item_call state
@@ -395,7 +399,7 @@ and lower_call_into state (call : Mir.call) destination ~origin =
       let arguments =
         Mir_calls.evaluate_arguments state
           { signature with receiver = None }
-          Types.no_substitution call.arguments
+          Types.no_substitution call
       in
       if Targets.lacks_assumed_evidence state capability then Lowering.emit_unreachable_block state
       else if Path.equal capability Definitions.panic_path then
@@ -444,7 +448,7 @@ and lower_call_into state (call : Mir.call) destination ~origin =
            (fun argument ->
              let _, _, place = Mir_calls.lower_argument_place state argument in
              place)
-           call.arguments)
+           (Mir.list_parameter_arguments call))
         destination
 
 and lend state part (call : Mir.call) ~origin =
@@ -453,7 +457,7 @@ and lend state part (call : Mir.call) ~origin =
     | Function _ | Trait_method _ ->
         let path, instantiation = Mir_calls.resolve_item state call.callee in
         let signature, substitution = Mir_calls.read_callee_signature state path instantiation in
-        let arguments = Mir_calls.evaluate_arguments state signature substitution call.arguments in
+        let arguments = Mir_calls.evaluate_arguments state signature substitution call in
         let part_ty =
           match signature.output with
           | Lends ty -> Monomorphic.ground state.context.monomorphic substitution ty

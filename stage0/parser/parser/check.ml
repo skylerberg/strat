@@ -35,7 +35,7 @@ let rec check_expression cursor context (value : Syntax.expression) =
   | Break | Continue -> check_loop_exit cursor context value
   | _ -> ());
   match value.kind with
-  | Lambda { parameters; body } ->
+  | Lambda { parameters; body; _ } ->
       List.iter
         (fun (parameter : Syntax.lambda_parameter) ->
           Option.iter

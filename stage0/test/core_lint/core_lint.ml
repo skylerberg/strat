@@ -667,7 +667,7 @@ let check_form (interface : Interface.Lookups.t) (source_lookups : Names.source)
              | Lambda { result; captures; _ } ->
                  check_type "a lambda's result" result;
                  List.iter
-                   (fun ({ local; type_ } : Core.capture) ->
+                   (fun ({ local; type_; _ } : Core.capture) ->
                      check_place (Local { local; type_; origin = node.origin }))
                    captures
              | Provide { implementations; _ } ->

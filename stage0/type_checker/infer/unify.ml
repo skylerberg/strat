@@ -269,6 +269,7 @@ let rec unify ?(modulo_views = false) ?(is_header = fun _ -> false) ?(is_nested 
   | Function left, Function right ->
       List.sort_uniq compare left.costs = List.sort_uniq compare right.costs
       && List.sort_uniq compare left.modifies = List.sort_uniq compare right.modifies
+      && left.may_modify_captures = right.may_modify_captures
       && List.length left.inputs = List.length right.inputs
       && List.for_all2
            (fun (left_mode, left) (right_mode, right) ->

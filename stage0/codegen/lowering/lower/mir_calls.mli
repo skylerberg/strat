@@ -18,7 +18,7 @@ val evaluate_arguments :
   Lowering.state ->
   Types.signature ->
   Types.substitution ->
-  Mir.argument list ->
+  Mir.call ->
   (Language.Mode.t * Ground.ty * Lowered.place) list
 
 val lower_argument_place :

@@ -7,19 +7,23 @@ let find_mode_keyword (state : State.state) (value : Syntax.expression) =
       Some (mode, operand, Places.classify_keyword_operand state.resolved state.tables operand)
   | _ -> None
 
+let find_capturing_lambda (state : State.state) declaration =
+  match state.lambdas with
+  | lambda :: _ when not (State.contains state ~outer:lambda.id ~inner:declaration) -> Some lambda
+  | _ -> None
+
 let find_immutable_name state (name : Syntax.name) =
   match State.find_target state name with
   | Some (Local id) -> (
-      let captured =
-        match state.lambdas with
-        | lambda :: _ -> not (State.contains state ~outer:lambda ~inner:id)
-        | [] -> false
-      in
-      match Hashtbl.find_opt state.locals id with
-      | _ when captured -> Some (Captured name.text)
-      | Some local ->
+      match (find_capturing_lambda state id, Hashtbl.find_opt state.locals id) with
+      | Some lambda, Some local when List.mem id lambda.State.modified ->
+          if Types.may_modify_captures (State.normalize state local.type_) then
+            Some (Read_only name.text)
+          else None
+      | Some _, _ -> Some (Captured name.text)
+      | None, Some local ->
           if local.binding = Var || local.mode = Mut then None else Some (Read_only name.text)
-      | None -> None)
+      | None, None -> None)
   | Some (Definition _ | Law_parameter _) -> Some (Read_only name.text)
   | _ -> None
 
@@ -28,10 +32,11 @@ let rec find_immutable state (env : State.env) (value : Syntax.expression) : imm
   | Name name -> find_immutable_name state name
   | Member (_, name) when Option.is_some (State.find_target state name) ->
       find_immutable_name state name
-  | Self_value ->
-      if state.lambdas <> [] then Some (Captured "self")
-      else if env.self_mode = Language.Mode.Mut then None
-      else Some (Read_only "self")
+  | Self_value -> (
+      match state.lambdas with
+      | lambda :: _ when List.mem state.definition.id lambda.State.modified -> None
+      | _ :: _ -> Some (Captured "self")
+      | [] -> if env.self_mode = Language.Mode.Mut then None else Some (Read_only "self"))
   | Member (base, _) | Bracket (base, _) | Parenthesized base -> find_immutable state env base
   | Mode (Mut, inner) when Option.is_some (Places.find_keyword_operation inner) ->
       find_immutable state env inner

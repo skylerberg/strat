@@ -31,6 +31,7 @@ and function_type = {
   uses : capability_set;
   costs : cost list;
   modifies : modified list;
+  may_modify_captures : bool;
 }
 
 and result = Returns of ty | Lends of ty
@@ -86,6 +87,8 @@ val find_builtin : ty -> Language.Builtin_type.t option
 val is_well_known : Well_known.t -> ty -> bool
 val find_viewed : ty -> ty option
 val strip_view : ty -> ty
+val may_modify_captures : ty -> bool
+val holds_modifying_function : ty -> bool
 val is_view : ty -> bool
 val make_view : ty -> ty
 val erase_views : ty -> ty

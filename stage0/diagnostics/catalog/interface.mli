@@ -206,6 +206,7 @@ type t =
   | Restated_requires of { at : Source.origin; name : string; declared_by : Path.t }
   | Restated_decreases of { at : Source.origin; name : string; declared_by : Path.t }
   | Restated_modifies of { at : Source.origin; name : string; declared_by : Path.t }
+  | Misplaced_captures_clause of { at : Source.origin }
   | Indexed_modified_part of { at : Source.origin }
   | Not_a_modified_part of { at : Source.origin }
   | Modified_non_parameter of { at : Source.origin; name : string }
