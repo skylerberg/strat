@@ -1051,6 +1051,13 @@ let list_field_types interface =
         variants
   | Todo_type | Builtin_type _ -> []
 
+let list_instance_field_types interface arguments =
+  match interface.shape with
+  | Record _ | Sum _ ->
+      let substitution = make_substitution interface.type_generics arguments in
+      List.map (substitute substitution) (list_field_types interface)
+  | Todo_type | Builtin_type _ -> []
+
 type associated_type = { associated_name : string; associated_bounds : trait_reference list }
 
 type trait_method = {

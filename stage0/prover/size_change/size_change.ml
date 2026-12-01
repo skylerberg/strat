@@ -237,14 +237,6 @@ let combine left right =
 
 let enclose = function Whole -> Within | occurrence -> occurrence
 
-let list_instance_fields (type_interface : Types.type_interface) arguments =
-  List.map
-    (fun (field : Types.field) -> field.field_type)
-    (Option.value ~default:[] (Types.instantiate_fields type_interface arguments)
-    @ List.concat_map
-        (fun (variant : Types.variant) -> Option.value ~default:[] variant.fields)
-        (Option.value ~default:[] (Types.instantiate_variants type_interface arguments)))
-
 let rec classify interface ~parameter ~visiting (ty : Types.ty) =
   let ty = Types.strip_view ty in
   if not (mentions parameter ty) then Absent
@@ -269,7 +261,7 @@ let rec classify interface ~parameter ~visiting (ty : Types.ty) =
                   combine occurrence
                     (enclose (classify interface ~parameter ~visiting:(path :: visiting) field)))
                 Absent
-                (list_instance_fields type_interface arguments)
+                (Types.list_instance_field_types type_interface arguments)
           | Some _ | None -> Out_of_reach ty)
     | Function { output; _ } -> if mentions parameter output then Out_of_reach ty else Consumed
     | Projection _ | Never | Integer | Variable _ | Hole | Error _ -> Out_of_reach ty
@@ -326,7 +318,7 @@ let classify_holding interface ~heads (root : Types.ty) =
                         Enclosing
                           (List.map
                              (discover ~visiting:next_visiting)
-                             (list_instance_fields type_interface arguments))
+                             (Types.list_instance_field_types type_interface arguments))
                     | None -> Opaque_elements { ty; elements = list_element_indices arguments })
               | Function { inputs; output; _ } ->
                   let output = discover ~visiting output in
@@ -377,7 +369,7 @@ let holds_itself interface (ty : Types.ty) =
       | Some type_interface ->
           List.exists
             (fun field -> classify_holding interface ~heads:[ path ] field <> Absent)
-            (list_instance_fields type_interface arguments)
+            (Types.list_instance_field_types type_interface arguments)
       | None -> false)
   | _ -> false
 

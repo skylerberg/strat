@@ -144,13 +144,11 @@ let rec find_part_that_is_not_data (state : State.state) ~visited ~allows_parame
       | Some _ -> find_in_arguments ()
       | None when List.exists (Types.equal named) visited -> None
       | None ->
-          let interface = Interface.Definition.read_type_interface state.lookups.interface path in
-          let substitution = Types.make_substitution interface.type_generics arguments in
           List.find_map
-            (fun field ->
-              find_part_that_is_not_data state ~visited:(named :: visited) ~allows_parameters
-                (Types.substitute substitution field))
-            (Types.list_field_types interface))
+            (find_part_that_is_not_data state ~visited:(named :: visited) ~allows_parameters)
+            (Types.list_instance_field_types
+               (Interface.Definition.read_type_interface state.lookups.interface path)
+               arguments))
   | Parameter _ | Projection _ ->
       if allows_parameters then None else Some Catalog.Inference.Type_parameter
   | Never | Integer | Variable _ | Hole | Error _ -> None

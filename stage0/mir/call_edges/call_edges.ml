@@ -51,12 +51,7 @@ let list_instance_field_types (interface : Interface.Lookups.t) (ty : Types.ty) 
   | Named { path; arguments } -> (
       match Interface.Definition.find_interface interface path with
       | Some (Interface.Environment.Type_interface type_interface) ->
-          List.map
-            (fun (field : Types.field) -> field.field_type)
-            (Option.value ~default:[] (Types.instantiate_fields type_interface arguments)
-            @ List.concat_map
-                (fun (variant : Types.variant) -> Option.value ~default:[] variant.fields)
-                (Option.value ~default:[] (Types.instantiate_variants type_interface arguments)))
+          Types.list_instance_field_types type_interface arguments
       | Some _ | None -> [])
   | _ -> []
 
@@ -698,19 +693,6 @@ let list_potential_dependencies lookups type_ =
     (list_formula_dependencies lookups Types.no_substitution)
     (list_potential_clauses lookups type_)
 
-let list_field_types (interface : Interface.Lookups.t) path =
-  match Interface.Definition.find_type_interface interface path with
-  | Some { shape = Record fields; _ } ->
-      List.map (fun (field : Types.field) -> field.field_type) fields
-  | Some { shape = Sum variants; _ } ->
-      List.concat_map
-        (fun (variant : Types.variant) ->
-          List.map
-            (fun (field : Types.field) -> field.field_type)
-            (Option.value ~default:[] variant.fields))
-        variants
-  | Some _ | None -> []
-
 let list_signature_types (lookups : lookups) path =
   match Interface.Definition.find_interface lookups.interface path with
   | Some (Function_interface signature | Test_interface signature | Theorem_interface signature) ->
@@ -719,7 +701,7 @@ let list_signature_types (lookups : lookups) path =
       @ [ (match signature.output with Returns type_ | Lends type_ -> type_) ]
   | Some (Constant_interface _) ->
       [ Interface.Definition.read_constant_type lookups.interface path ]
-  | Some (Type_interface _) -> list_field_types lookups.interface path
+  | Some (Type_interface type_interface) -> Types.list_field_types type_interface
   | Some (Trait_interface _ | Impl_interface _ | Law_proof_interface _ | Error_interface _) | None
     ->
       []
@@ -774,7 +756,7 @@ let list_instance_dependencies (lookups : lookups) (instance : Types.ty) =
     | Named { path; arguments = _ :: _ as arguments } when not (Type_table.mem entered type_) -> (
         Type_table.replace entered type_ ();
         match Interface.Definition.find_type_interface lookups.interface path with
-        | Some { type_generics; _ } ->
+        | Some ({ type_generics; _ } as type_interface) ->
             let substitution = bind_generics Types.no_substitution type_generics arguments in
             if List.exists (Path.equal path) enclosing then
               list_code_passed_to_generics lookups.interface type_generics substitution
@@ -792,7 +774,7 @@ let list_instance_dependencies (lookups : lookups) (instance : Types.ty) =
                           list_from ~enclosing:(path :: enclosing) part @ !dependencies)
                       (substitute_type lookups.interface substitution field_type);
                     !dependencies)
-                  (list_field_types lookups.interface path)
+                  (Types.list_field_types type_interface)
         | None -> [])
     | _ -> []
   in
