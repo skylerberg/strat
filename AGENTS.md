@@ -5,9 +5,15 @@
 These rules apply to everything written in this repository: identifiers,
 error messages, documents, commit messages, and pull request descriptions.
 
-Do not write comments, in code or in any other tracked file: CI rejects
-them. A name, the code, or a test states the reason instead, as
-[IMPLEMENTATION.md](IMPLEMENTATION.md#comments) describes.
+Do not write comments, in code or in any other tracked file. Nothing
+checks a comment against the code, so a comment goes stale. State a
+reason, an invariant, or a pitfall in a name, in code that cannot be
+misused, or in a test named after the failure it prevents. A rule of the
+language belongs in [SPECIFICATION.md](SPECIFICATION.md).
+
+CI rejects a comment in any tracked file with `stage0/tools/comments`.
+The tool also rejects a file type whose comment syntax it does not know,
+so a new file type cannot bring in unchecked comments.
 
 The reader is a compiler engineer, human or agent. Write what you would say
 to one aloud. Clear writing here means precise terms and direct sentences.
